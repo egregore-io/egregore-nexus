@@ -1,0 +1,436 @@
+import { createClient } from "@libsql/client";
+import { describe, expect, it } from "vitest";
+
+import { migrateGatewayStore } from "../store/migrations";
+import {
+  canonicalDmHistory,
+  canonicalMessageById,
+  canonicalAgentShow,
+  canonicalAgentAccessGrantsByAgentId,
+  canonicalAgentSessionTarget,
+  canonicalMembers,
+  canonicalMetadata,
+  canonicalNotifications,
+  canonicalRuntimes,
+  canonicalThreadHistory,
+  canonicalThreadMembers,
+  canonicalThreads,
+  canonicalTopics,
+} from "./canonical";
+
+describe("canonical Gateway REST reads", () => {
+  it("preserves projected locality/access and refuses unknown entity kinds", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.execute({
+      sql: `INSERT INTO bus_messages
+        (message_id, kind, from_name, to_name, body, provenance_json, created_at)
+        VALUES (?, 'dm', 'outside', 'operator', 'hello', ?, 1)`,
+      args: [
+        "m_external",
+        JSON.stringify({
+          from: "outside",
+          kind: "human",
+          locality: "external",
+          access: "guest",
+        }),
+      ],
+    });
+
+    await expect(canonicalMessageById(db, "m_external", "operator"))
+      .resolves.toMatchObject({
+        provenance: { kind: "human", locality: "external", access: "guest" },
+      });
+    await db.execute({
+      sql: "UPDATE bus_messages SET provenance_json = ? WHERE message_id = ?",
+      args: [JSON.stringify({ kind: "remote.human" }), "m_external"],
+    });
+    await expect(canonicalMessageById(db, "m_external", "operator"))
+      .rejects.toThrow(/unknown entity kind/);
+    db.close();
+  });
+
+  it("serves threads, DMs, topics, notifications and opaque cursor pages", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
+      "INSERT INTO identities VALUES ('a_blake','blake',NULL,'agent','agent','{}',1)",
+      "INSERT INTO threads VALUES ('t_design','design',NULL,1,1)",
+      "INSERT INTO thread_members VALUES ('t_design','a_alpha',1,NULL)",
+      "INSERT INTO topics VALUES ('builds',1,1)",
+      "INSERT INTO topic_subscriptions VALUES ('builds','a_alpha',NULL,'0',1,1)",
+      `INSERT INTO bus_messages
+        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
+         thread_id, topic, summary, body, provenance_json, created_at) VALUES
+        ('m_t1','thread','alpha','a_alpha','design',NULL,'t_design',NULL,NULL,'first','{}',10),
+        ('m_t2','thread','browser-user','a_browser','design',NULL,'t_design',NULL,NULL,'second',
+         '{"from":"browser-user","kind":"human","project":"default","thread":"design"}',11),
+        ('m_d1','dm','alpha','a_alpha','blake','a_blake',NULL,NULL,NULL,'dm','{}',12)`,
+      "INSERT INTO notifications VALUES ('n_1','m_d1','build','{\"agentId\":\"a_blake\"}',NULL,'done',13)",
+    ], "write");
+
+    expect(await canonicalThreads(db)).toMatchObject([
+      { name: "design", members: ["alpha"], lastAt: 11 },
+    ]);
+    const page = await canonicalThreadHistory(db, "design", { limit: 1 });
+    expect(page.rows).toMatchObject([{
+      messageId: "m_t2",
+      from: "browser-user",
+      fromKind: "human",
+      body: "second",
+    }]);
+    expect(page.after).toEqual(expect.any(String));
+    expect((await canonicalThreadHistory(db, "design", {
+      limit: 10,
+      before: page.before,
+    })).rows).toMatchObject([{ messageId: "m_t1" }]);
+    expect((await canonicalDmHistory(db, "blake", "alpha", { limit: 10 })).rows)
+      .toMatchObject([{ messageId: "m_d1" }]);
+    expect(await canonicalTopics(db)).toEqual([{ topic: "builds", subscribers: 1 }]);
+    expect(await canonicalNotifications(db, { limit: 10 })).toMatchObject([
+      { notifId: "n_1", source: "build", routedTo: ["a_blake"] },
+    ]);
+    db.close();
+  });
+
+  it("projects legacy-name thread memberships when no stable identity row is joined", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      "INSERT INTO threads VALUES ('t_lens','lens-check',NULL,1,1)",
+      "INSERT INTO thread_members VALUES ('t_lens','legacy-name:Human Example',1,NULL)",
+      "INSERT INTO thread_members VALUES ('t_lens','legacy-name:lens-codex',2,NULL)",
+      "INSERT INTO identities VALUES ('a_claude','lens-claude',NULL,'agent','agent','{}',1)",
+      "INSERT INTO thread_members VALUES ('t_lens','a_claude',3,NULL)",
+    ], "write");
+
+    const listed = await canonicalThreads(db);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.name).toBe("lens-check");
+    expect([...listed[0]!.members].sort()).toEqual([
+      "Human Example", "lens-claude", "lens-codex",
+    ]);
+    await expect(canonicalThreadMembers(db, "lens-check")).resolves.toEqual({
+      name: "lens-check",
+      members: ["Human Example", "lens-codex", "lens-claude"],
+    });
+    db.close();
+  });
+
+  it("resolves an agent-session name from Gateway-owned identity/runtime state", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_codex','codex','alex','lead','admin',
+         '{"project":"default","ownerProject":"default"}',1)`,
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+        ('r_old','a_codex','s_old','codex','headless',NULL,NULL,NULL,'stopped',2),
+        ('r_live','a_codex','s_live','codex','headless',NULL,NULL,NULL,'busy',3)`,
+    ], "write");
+
+    await expect(canonicalAgentSessionTarget(db, "codex")).resolves.toEqual({
+      sessionId: "s_live",
+      owner: expect.objectContaining({
+        agentId: "a_codex",
+        name: "codex",
+        ownerName: "alex",
+        tier: "admin",
+      }),
+    });
+    db.close();
+  });
+
+  it("uses a stable agent id exclusively when display metadata is stale", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_real','current-name',NULL,'agent','agent','{}',1),
+        ('a_other','stale-name',NULL,'agent','agent','{}',1)`,
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+        ('r_real','a_real','s_real','codex','headless',NULL,NULL,NULL,'online',2),
+        ('r_other','a_other','s_other','claude','headless',NULL,NULL,NULL,'online',2)`,
+    ], "write");
+
+    await expect(canonicalAgentSessionTarget(db, {
+      agentId: "a_real",
+      name: "stale-name",
+    })).resolves.toEqual({
+      sessionId: "s_real",
+      owner: expect.objectContaining({ agentId: "a_real", name: "current-name" }),
+    });
+    db.close();
+  });
+
+  it("uses a stable session id exclusively when display metadata is stale", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_real','current-name',NULL,'agent','agent','{}',1),
+        ('a_other','stale-name',NULL,'agent','agent','{}',1)`,
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+        ('r_real','a_real','s_real','codex','headless',NULL,NULL,NULL,'online',2),
+        ('r_other','a_other','s_other','claude','headless',NULL,NULL,NULL,'online',2)`,
+    ], "write");
+
+    await expect(canonicalAgentSessionTarget(db, {
+      sessionId: "s_real",
+      name: "stale-name",
+    })).resolves.toEqual({
+      sessionId: "s_real",
+      owner: expect.objectContaining({ agentId: "a_real", name: "current-name" }),
+    });
+    db.close();
+  });
+
+  it("prefers an exact session id over a newer colliding runtime id", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_session_owner','session-owner',NULL,'agent','agent','{}',1),
+        ('a_runtime_alias','runtime-alias',NULL,'agent','agent','{}',1)`,
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+        ('r_session_owner','a_session_owner','s_collision','codex','headless',NULL,NULL,NULL,'online',2),
+        ('s_collision','a_runtime_alias','s_alias','claude','headless',NULL,NULL,NULL,'online',99)`,
+    ], "write");
+
+    await expect(canonicalAgentSessionTarget(db, { sessionId: "s_collision" }))
+      .resolves.toEqual({
+        sessionId: "s_collision",
+        owner: expect.objectContaining({ agentId: "a_session_owner", name: "session-owner" }),
+      });
+    await expect(
+      canonicalAgentSessionTarget(db, {
+        agentId: "a_runtime_alias",
+        sessionId: "s_collision",
+        exact: true,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      canonicalAgentSessionTarget(db, {
+        agentId: "a_session_owner",
+        sessionId: "r_session_owner",
+        exact: true,
+      }),
+    ).resolves.toBeUndefined();
+    db.close();
+  });
+
+  it("prefers an exact stable agent id over a colliding display alias on every agent read", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_collision','id-owner',NULL,'agent','agent','{"marker":"id"}',1),
+        ('a_alias_owner','a_collision',NULL,'agent','agent','{"marker":"alias"}',2)`,
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+        ('r_id','a_collision','s_id','codex','headless',NULL,NULL,NULL,'online',2),
+        ('r_alias','a_alias_owner','s_alias','claude','headless',NULL,NULL,NULL,'online',2)`,
+    ], "write");
+
+    await expect(canonicalAgentSessionTarget(db, "a_collision")).resolves.toMatchObject({
+      sessionId: "s_id",
+      owner: { agentId: "a_collision", name: "id-owner" },
+    });
+    await expect(canonicalAgentShow(db, "a_collision")).resolves.toMatchObject({
+      agent: { agentId: "a_collision", name: "id-owner" },
+    });
+    await expect(canonicalAgentShow(db, "a_collision", { project: "other" }))
+      .resolves.toMatchObject({
+        agent: { agentId: "a_collision", name: "id-owner" },
+      });
+    await expect(canonicalMetadata(db, "agent", "a_collision")).resolves.toMatchObject({
+      metadata: { marker: "id" },
+    });
+    db.close();
+  });
+
+  it("uses exact-id-first globally unique identity resolution for DM history", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_alias_owner','a_collision',NULL,'agent','agent','{}',1),
+        ('a_collision','id-owner',NULL,'agent','agent','{}',2),
+        ('a_duplicate_one','duplicate',NULL,'agent','agent','{}',3),
+        ('a_duplicate_two','duplicate',NULL,'agent','agent','{}',4)`,
+      `INSERT INTO bus_messages
+        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
+         body, provenance_json, created_at) VALUES
+        ('m_exact','dm','sender','a_sender','id-owner','a_collision','exact','{}',10),
+        ('m_alias','dm','sender','a_sender','a_collision','a_alias_owner','alias','{}',11)`,
+    ], "write");
+
+    await expect(canonicalDmHistory(db, "a_collision", "sender", { limit: 10 }))
+      .resolves.toMatchObject({ rows: [{ messageId: "m_exact" }] });
+    await expect(canonicalDmHistory(db, "duplicate", "sender", { limit: 10 }))
+      .rejects.toThrow("ambiguous agent name");
+    db.close();
+  });
+
+  it("loads delegated agent-session grants from canonical identity projection metadata", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.execute({
+      sql: `INSERT INTO identities VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        "a_managed",
+        "managed",
+        "owner",
+        "agent",
+        "agent",
+        JSON.stringify({
+          accessGrants: [{
+            principalProject: "stale-project",
+            principalName: "stale-delegate",
+            principalAgentId: "a_delegate",
+            role: "viewer",
+          }],
+        }),
+        1,
+      ],
+    });
+
+    await expect(canonicalAgentAccessGrantsByAgentId(db, "a_managed"))
+      .resolves.toEqual([{
+        agentId: "a_managed",
+        principalProject: "stale-project",
+        principalName: "stale-delegate",
+        principalAgentId: "a_delegate",
+        role: "viewer",
+      }]);
+    db.close();
+  });
+
+  it("rejects an ambiguous projected agent name instead of taking limit one", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_duplicate_one','duplicate',NULL,'agent','agent','{}',1),
+        ('a_duplicate_two','duplicate',NULL,'agent','agent','{}',2)`,
+    ], "write");
+
+    await expect(canonicalAgentSessionTarget(db, "duplicate"))
+      .rejects.toThrow("ambiguous agent name");
+    await expect(canonicalAgentShow(db, "duplicate"))
+      .rejects.toThrow("ambiguous agent name");
+    await expect(canonicalMetadata(db, "agent", "duplicate"))
+      .rejects.toThrow("ambiguous agent name");
+    db.close();
+  });
+
+  it.each(["agent", "local.agent", "external.agent", "trusted.agent"])(
+    "projects coherent fleet harnesses for %s members",
+    async (kind) => {
+      const db = createClient({ url: ":memory:" });
+      await migrateGatewayStore(db);
+      await db.batch([
+        `INSERT INTO identities VALUES
+          ('a_alpha','alpha','alex','lead','admin',
+           '{"project":"default","kind":"${kind}","currentWork":"shipping"}',1),
+          ('a_blake','blake',NULL,'agent','agent',
+           '{"project":"other","kind":"agent"}',1)`,
+        `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+          ('r_old','a_alpha','s_old','codex','headless','acp','/old',NULL,'stopped',2),
+          ('r_live','a_alpha','s_live','codex','headed','tmux','/work',NULL,'busy',3),
+          ('r_blake','a_blake','s_blake','claude','headless','acp','/work',NULL,'online',4)`,
+      ], "write");
+
+      await expect(canonicalMembers(db, {
+        includeOffline: false,
+        project: "default",
+      })).resolves.toEqual([
+        expect.objectContaining({
+          name: "alpha",
+          agentId: "a_alpha",
+          sessionId: "s_live",
+          agent: "codex",
+          kind,
+          presence: "busy",
+          currentWork: "shipping",
+        }),
+      ]);
+      await expect(canonicalRuntimes(db, {
+        includeStopped: true,
+        project: "default",
+      })).resolves.toEqual([
+        expect.objectContaining({ runtimeId: "r_live", name: "alpha", active: true, harness: "codex" }),
+        expect.objectContaining({ runtimeId: "r_old", name: "alpha", active: false, harness: "codex" }),
+      ]);
+      db.close();
+    },
+  );
+
+  it("does not invent roster harnesses for non-agents or missing evidence", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      const cases = [
+        ...["human", "local.human", "external.human", "trusted.human",
+          "app", "local.app", "notification", "local.notification",
+          "remote.agent", "local.agent.extra", "unknown"].map((kind) => ({
+          kind, harness: "codex", expected: undefined,
+        })),
+        { kind: "local.agent", harness: "", expected: undefined },
+        { kind: "local.agent", harness: "unknown", expected: "unknown" },
+      ];
+      for (const [index, value] of cases.entries()) {
+        const id = `a_${index}`;
+        await db.execute({
+          sql: "INSERT INTO identities VALUES (?, ?, NULL, 'agent', 'agent', ?, 1)",
+          args: [id, id, JSON.stringify({ kind: value.kind })],
+        });
+        await db.execute({
+          sql: `INSERT INTO runtime_descriptors
+            (runtime_id, agent_id, session_id, harness, mode, backend, status, updated_at)
+            VALUES (?, ?, ?, ?, 'headed', 'tmux', 'online', 1)`,
+          args: [`r_${index}`, id, `s_${index}`, value.harness],
+        });
+      }
+      await db.execute(`INSERT INTO identities VALUES
+        ('a_absent','absent',NULL,'agent','agent','{"kind":"local.agent"}',1),
+        ('a_default','default',NULL,'agent','agent',
+          '{"kind":"local.agent","defaultHarness":"claude"}',1)`);
+      const members = await canonicalMembers(db, { includeOffline: true });
+      for (const [index, value] of cases.entries()) {
+        const member = members.find((row) => row.agentId === `a_${index}`);
+        expect(member?.kind).toBe(value.kind);
+        if (value.expected === undefined) expect(member).not.toHaveProperty("agent");
+        else expect(member?.agent).toBe(value.expected);
+      }
+      expect(members.find((row) => row.agentId === "a_absent")).not.toHaveProperty("agent");
+      expect(members.find((row) => row.agentId === "a_default")?.agent).toBe("claude");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps project and display role inside metadata instead of agent.show", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.execute(`INSERT INTO identities VALUES
+      ('a_alpha','alpha','alex','reviewer','agent',
+       '{"project":"lens","lens":{"project":"workbench","role":"reviewer"}}',1)`);
+
+    const shown = await canonicalAgentShow(db, "a_alpha");
+    expect(shown?.agent).toMatchObject({
+      agentId: "a_alpha",
+      name: "alpha",
+      disabled: false,
+    });
+    expect(shown?.agent).not.toHaveProperty("project");
+    expect(shown?.agent).not.toHaveProperty("role");
+    expect(await canonicalMetadata(db, "agent", "a_alpha")).toMatchObject({
+      metadata: {
+        project: "lens",
+        lens: { project: "workbench", role: "reviewer" },
+      },
+    });
+    db.close();
+  });
+});

@@ -1,0 +1,45 @@
+{
+  "name": "@egregore/nexus",
+  "version": "0.1.6",
+  "private": false,
+  "os": [
+    "linux",
+    "win32"
+  ],
+  "license": "Apache-2.0",
+  "description": "The complete Egregore Nexus CLI, transport daemon, Gateway, and WebUI.",
+  "bin": {
+    "nexus": "bin/nexus.mjs",
+    "nexus-gateway": "bin/nexus-gateway.mjs",
+    "nexus-webui": "bin/nexus-webui.mjs"
+  },
+  "scripts": {
+    "prepack": "node scripts/check-version.mjs"
+  },
+  "files": [
+    "bin/nexus.mjs",
+    "bin/nexus-gateway.mjs",
+    "bin/nexus-webui.mjs",
+    "scripts/check-version.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@egregore/nexus-cli": "0.1.6",
+    "@egregore/nexus-gateway": "0.1.6"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egregore-io/egregore-nexus.git",
+    "directory": "packages/nexus"
+  },
+  "homepage": "https://github.com/egregore-io/egregore-nexus#readme",
+  "bugs": {
+    "url": "https://github.com/egregore-io/egregore-nexus/issues"
+  }
+}
