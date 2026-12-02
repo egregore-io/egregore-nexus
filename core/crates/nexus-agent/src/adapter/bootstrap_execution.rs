@@ -906,6 +906,7 @@ impl AcpMessageSender for BootstrapDriver {
                     _reservation: reservation,
                     admitted: None,
                     outcome: None,
+                    primary: None,
                     bootstrap: Some(BootstrapWrite {
                         scope: Arc::downgrade(&self.scope),
                         admitted: Some(tx),
