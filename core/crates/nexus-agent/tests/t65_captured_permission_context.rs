@@ -336,3 +336,30 @@ async fn invalid_captured_authority_cannot_fall_back_to_lowlevel_allow_port() {
     assert_eq!(response["outcome"]["outcome"], "cancelled");
     assert!(ports.permissions.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn independent_native_connections_cannot_reuse_operator_offer_identity() {
+    let fixture = Fixture::new();
+    let ports = Arc::new(Ports::default());
+    for label in ["first", "second"] {
+        let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap())
+            .with_hook_context(Some(context(&ports)));
+        let path = fixture.outcome(label);
+        let response = run_engine(
+            &engine,
+            &command(&path, Some(json!({"command":"printf parity"}))),
+            &path,
+        )
+        .await;
+        assert_eq!(response["outcome"]["optionId"], "native.allow.session");
+    }
+    let requests = ports.permissions.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].runtime_id, requests[1].runtime_id);
+    assert_eq!(requests[0].session_id, requests[1].session_id);
+    assert_eq!(requests[0].tool_call_id, requests[1].tool_call_id);
+    assert_ne!(
+        requests[0].request_id, requests[1].request_id,
+        "reused native callback IDs must not collide or revive stale operator offers"
+    );
+}
