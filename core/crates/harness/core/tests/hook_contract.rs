@@ -65,11 +65,7 @@ fn permission_request_record_handles_optional_and_legacy_integer_deadlines() {
 #[test]
 fn generic_harness_defaults_to_unavailable_with_zero_side_effects() {
     let harness = GenericHarness::new("future", "future-cli");
-    for mode in [
-        HarnessMode::Headed,
-        HarnessMode::HeadlessAcp,
-        HarnessMode::AppServer,
-    ] {
+    for mode in [HarnessMode::Headed, HarnessMode::AppServer] {
         let caps = harness.hook_capabilities(mode);
         assert_eq!(caps.schema_version, HOOK_CONTRACT_SCHEMA_VERSION);
         assert_eq!(caps.harness, "future");
@@ -82,6 +78,48 @@ fn generic_harness_defaults_to_unavailable_with_zero_side_effects() {
             caps.acp_mapping_for(HookKind::Request, "session/request_permission"),
             AcpMapping::None
         );
+    }
+}
+
+#[test]
+fn generic_headless_distinguishes_host_audits_from_unproved_vendor_hooks() {
+    for token in ["pi", "other", "future"] {
+        let harness = GenericHarness::new(token, "must-not-run-for-capability-lookup");
+        let caps = harness.hook_capabilities(HarnessMode::HeadlessAcp);
+        assert_eq!(caps.harness, token);
+        assert_eq!(
+            caps.vendor_version, None,
+            "a generic token cannot certify a vendor release"
+        );
+        for event in ["session/request_permission", "elicitation/create"] {
+            assert!(matches!(caps.support_for(HookKind::Request,event),
+                nexus_harness_core::CapabilitySupport::Unavailable { reason } if !reason.is_empty()));
+        }
+        for event in [
+            "session/request_permission.settled",
+            "elicitation/create.settled",
+        ] {
+            assert!(matches!(caps.support_for(HookKind::Listener,event),
+                nexus_harness_core::CapabilitySupport::Emulated { boundary } if !boundary.is_empty()));
+            assert_eq!(
+                caps.acp_mapping_for(HookKind::Listener, event),
+                AcpMapping::None,
+                "a local settlement audit is not a fabricated session/update or native completion"
+            );
+        }
+        assert!(
+            matches!(caps.support_for(HookKind::Listener,"session/update"),
+            nexus_harness_core::CapabilitySupport::Unavailable { reason } if reason.contains("record"))
+        );
+        for (kind, event) in [
+            (HookKind::Listener, "elicitation/complete"),
+            (HookKind::Listener, "SessionStart"),
+            (HookKind::Gate, "PreToolUse"),
+            (HookKind::Injector, "session/prompt"),
+            (HookKind::DelegatedExecution, "worktree"),
+        ] {
+            assert!(!caps.support_for(kind, event).is_available());
+        }
     }
 }
 
