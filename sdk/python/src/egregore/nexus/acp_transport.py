@@ -28,7 +28,7 @@ def connector():
         from websockets.asyncio.client import ClientConnection, connect
         from websockets.frames import Frame, Opcode
     except ImportError:
-        raise AcpFeatureError('install egregore-nexus-sdk[acp] for ACP duplex') from None
+        raise AcpFeatureError('install egregore-nexus[acp] for ACP duplex') from None
     if websockets.__version__ != '17.2':
         raise AcpFeatureError('ACP duplex requires the pinned websockets==17.2 extra')
 

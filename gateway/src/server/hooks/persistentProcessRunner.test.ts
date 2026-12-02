@@ -39,8 +39,8 @@ beforeAll(() => {
   execFileSync(uv, ["pip", "install", "--offline", "--no-deps", "--python", installedPython, join(wheelDirectory, "wheels", wheel)], settings);
   const venvPythonLib = readdirSync(join(wheelDirectory, "venv/lib")).find(name => name.startsWith("python"))!;
   for (const file of ["__init__.py", "hooks/__init__.py", "hooks/events.py", "hooks/runner.py"]) {
-    expect(readFileSync(join(wheelDirectory, "venv/lib", venvPythonLib, "site-packages/egregore_nexus", file)))
-      .toEqual(readFileSync(join(repository, "sdk/python/src/egregore_nexus", file)));
+    expect(readFileSync(join(wheelDirectory, "venv/lib", venvPythonLib, "site-packages/egregore/nexus", file)))
+      .toEqual(readFileSync(join(repository, "sdk/python/src/egregore/nexus", file)));
   }
 }, 20_000);
 afterAll(() => { if (wheelDirectory) rmSync(wheelDirectory, { recursive: true, force: true }); });
@@ -59,15 +59,15 @@ describe("persistent local process runner", () => {
   function pythonRunner(source: string): PersistentProcessRunner {
     const directory = mkdtempSync(join(tmpdir(), "nexus-python-worker-")); directories.push(directory);
     const script = join(directory, "entry.py"); writeFileSync(script, source);
-    const worker = new PersistentProcessRunner({ command: [installedPython, "-I", "-m", "egregore_nexus.hooks.runner",
+    const worker = new PersistentProcessRunner({ command: [installedPython, "-I", "-m", "egregore.nexus.hooks.runner",
       "--script", script, "--generation", generation], generation }); runners.push(worker); return worker;
   }
 
   it("admits the shared producer shapes through the new installed isolated wheel", async () => {
     const shapes = JSON.parse(readFileSync(join(repository,
       "core/crates/nexus-contracts/fixtures/processing.producers.v1.json"), "utf8"));
-    const worker = pythonRunner(`from egregore_nexus.hooks import output_hook, HookResult
-from egregore_nexus.hooks.events import _thaw
+    const worker = pythonRunner(`from egregore.nexus.hooks import output_hook, HookResult
+from egregore.nexus.hooks.events import _thaw
 @output_hook
 def output(event):
     document = _thaw(event.document)
@@ -93,9 +93,9 @@ def output(event):
     const server = createServer(); server.listen(0, "127.0.0.1"); await once(server, "listening");
     const address = server.address() as { port: number };
     const connection = once(server, "connection");
-    const worker = pythonRunner(`from egregore_nexus.hooks import output_hook
+    const worker = pythonRunner(`from egregore.nexus.hooks import output_hook
 import sys, socket, os
-assert 'egregore_nexus.reader' not in sys.modules
+assert 'egregore.nexus.reader' not in sys.modules
 assert 'httpx' not in sys.modules
 assert 'pact' not in sys.modules
 calls = 0
@@ -122,7 +122,7 @@ async def output(event):
   });
 
   it("isolates Python and buffered libc stdout from the protocol", async () => {
-    const worker = pythonRunner(`from egregore_nexus.hooks import output_hook
+    const worker = pythonRunner(`from egregore.nexus.hooks import output_hook
 import ctypes
 libc = ctypes.CDLL(None)
 print('private diagnostic')
@@ -139,7 +139,7 @@ def output(event):
   });
 
   it("fences a GIL-held native fd1 write over pipe capacity without deadlock", async () => {
-    const worker = pythonRunner(`from egregore_nexus.hooks import output_hook
+    const worker = pythonRunner(`from egregore.nexus.hooks import output_hook
 import ctypes
 libc = ctypes.PyDLL(None)
 libc.write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
@@ -204,7 +204,7 @@ def output(event):
   });
 
   it("passes an opaque attempt ID but unchanged work and content to the installed Python callback", async () => {
-    const worker = pythonRunner(`from egregore_nexus.hooks import output_hook
+    const worker = pythonRunner(`from egregore.nexus.hooks import output_hook
 @output_hook
 def output(event):
     assert event.protocol == 'nexus.processing/v1'

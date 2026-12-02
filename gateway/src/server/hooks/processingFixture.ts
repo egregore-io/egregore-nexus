@@ -21,8 +21,8 @@ export function installedProcessingPython() {
     execFileSync(uv, ["pip", "install", "--offline", "--no-deps", "--python", executable, join(directory, "wheels", wheel)], settings);
     const venvPythonLib = readdirSync(join(directory, "venv/lib")).find(name => name.startsWith("python"))!;
     for (const file of ["__init__.py", "hooks/__init__.py", "hooks/events.py", "hooks/runner.py"]) {
-      if (!readFileSync(join(directory, "venv/lib", venvPythonLib, "site-packages/egregore_nexus", file))
-        .equals(readFileSync(join(processingRepository, "sdk/python/src/egregore_nexus", file)))) throw new Error("installed wheel/source mismatch");
+      if (!readFileSync(join(directory, "venv/lib", venvPythonLib, "site-packages/egregore/nexus", file))
+        .equals(readFileSync(join(processingRepository, "sdk/python/src/egregore/nexus", file)))) throw new Error("installed wheel/source mismatch");
     }
     return { executable, close: () => rmSync(directory, { recursive: true, force: true }) };
   } catch (error) { rmSync(directory, { recursive: true, force: true }); throw error; }

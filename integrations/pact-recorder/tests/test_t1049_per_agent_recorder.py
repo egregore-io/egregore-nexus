@@ -45,7 +45,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
     def test_part_a_segment_rotation_disabled_by_default(self):
         from nexus_pact_recorder import hook_storage
         from nexus_pact_recorder.hook_runner import HookLaneRecorder
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
 
         self.assertIsNone(hook_storage.DEFAULT_MAX_SEGMENT_BYTES)
 
@@ -71,7 +71,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
         from nexus_pact_recorder.hook_history import read_history, read_status
         from nexus_pact_recorder.hook_runner import HookLaneRecorder
         from nexus_pact_recorder.hook_storage import AgentHookRecorder
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
 
         b_a1_s1 = _binding("agent-alpha", "session-1")
         b_a1_s2 = _binding("agent-alpha", "session-2")
@@ -322,7 +322,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
         from nexus_pact_recorder.hook_history import read_history, read_status
         from nexus_pact_recorder.hook_maintenance import maintain_agent_recording
         from nexus_pact_recorder.hook_runner import HookLaneRecorder
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
 
         b1 = _binding("agent-maint", "session-1")
         b2 = _binding("agent-maint", "session-2")
@@ -408,7 +408,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
         from pactree import file as pact_file
         from nexus_pact_recorder.hook_history import read_history, read_status
         from nexus_pact_recorder.hook_runner import HookLaneRecorder
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
 
         b1 = _binding("agent-s0", "session-1")
         b2 = _binding("agent-s0", "session-2")
@@ -456,7 +456,7 @@ class T1049PerAgentRecorderTests(unittest.TestCase):
         """Worker-internal OffPathMaintenanceManager: non-blocking, P2 #1 wait on close, P2 #2 status-gated reset."""
         import io
         from nexus_pact_recorder.hook_runner import HookLaneRecorder
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
 
         now = [100.0]
         spawned_cmds: list[list[str]] = []

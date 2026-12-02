@@ -20,7 +20,7 @@ import importlib.abc, importlib.util, json, sys
 assert sys.flags.isolated == 1
 class RejectRuntime(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'pactree', 'nexus_pact_recorder', 'egregore_nexus'}:
+        if fullname.split('.')[0] in {'pactree', 'nexus_pact_recorder'} or (fullname + '.').startswith('egregore.nexus.'):
             raise AssertionError('Lens is a read-only projection, not a recorder')
 sys.meta_path.insert(0, RejectRuntime())
 spec = importlib.util.spec_from_file_location('lens_hook_projection', sys.argv[1])
@@ -32,8 +32,8 @@ print(json.dumps(module.project_history(request['page'], request['binding']), en
 describe.skipIf(!python || !binary || !lensSource || !lensPython)("actual Core hook → installed SDK/PACT → Lens", () => {
   it("records with Lens absent across Core restart and recorder-service reopen without a cursor or resume", async () => {
     execFileSync(python!, ["-I", "-c", String.raw`
-import pathlib, sys, pactree, egregore_nexus, nexus_pact_recorder
-for module in (pactree, egregore_nexus, nexus_pact_recorder):
+import pathlib, sys, pactree, egregore.nexus, nexus_pact_recorder
+for module in (pactree, egregore.nexus, nexus_pact_recorder):
     assert pathlib.Path(module.__file__).is_relative_to(sys.prefix)
 assert sys.flags.isolated == 1
 `], { timeout: 10_000 });

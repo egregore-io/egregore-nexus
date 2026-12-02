@@ -73,6 +73,12 @@
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
   Change an explicit list with `nexus link visibility <peer> --add <list>` and
   `--remove <list>` (repeatable); removing while visibility is all is refused.
+- Rename the Python SDK to the shared namespace: import `egregore.nexus` (was
+  `egregore_nexus`), distribution `egregore-nexus` (was `egregore-nexus-sdk`), with no
+  compatibility alias. The Gateway hook runner now launches `-m egregore.nexus.hooks.runner`,
+  so the SDK installed in the hook interpreter must be upgraded together with the Gateway.
+  Add the lazy `Nexus(url=..., token=...)` entry point and the default `nexus` client.
+
 - Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
   send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
   and typed reception and request-settled facts. Wire shapes only; no retry or policy.

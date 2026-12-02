@@ -2,7 +2,7 @@
 
 Configured entry example::
 
-    from egregore_nexus.hooks import input_hook, output_hook
+    from egregore.nexus.hooks import input_hook, output_hook
 
     @input_hook
     def normalize(event):
@@ -15,7 +15,7 @@ Configured entry example::
 Run an installed SDK with a qualified Python executable, isolated import mode,
 one absolute script and an explicit configuration generation::
 
-    /ABS/python -I -m egregore_nexus.hooks.runner --script /ABS/hooks.py --generation PIN
+    /ABS/python -I -m egregore.nexus.hooks.runner --script /ABS/hooks.py --generation PIN
 
 Gateway owns this child's stdin/stdout JSONL invocation channel. No callback,
 or an explicit continue result, preserves the event. Functions return HookResult,
