@@ -73,6 +73,9 @@
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
   Change an explicit list with `nexus link visibility <peer> --add <list>` and
   `--remove <list>` (repeatable); removing while visibility is all is refused.
+- Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
+  send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
+  and typed reception and request-settled facts. Wire shapes only; no retry or policy.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake

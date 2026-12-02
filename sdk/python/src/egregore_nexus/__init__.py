@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
     from .acp_channel import AcpChannel, AcpRemoteError, AcpClosedError, AcpCapacityError, AcpIncompleteCloseError, AcpCloseError
     from .acp_transport import AcpFeatureError
+    from .acp_extensions import NEXUS_SESSION_METHODS, NexusReception, NexusRequestSettled, nexus_extensions, nexus_session_event
     from .acp import AcpError, SessionAcp
     from .reader import (
         BufferLimitError, Client, Delivery, EventStream, GatewayError, NexusError,
@@ -18,6 +19,7 @@ __all__ = [
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
+    "NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event",
     "AcpError", "SessionAcp",
     "BufferLimitError", "Client", "Delivery", "EventStream", "GatewayError", "NexusError",
     "ProtocolError", "RetryPolicy", "StreamGap", "StreamLimits", "StreamRemoteError",
@@ -45,6 +47,9 @@ def __getattr__(name):
     elif name in ("AcpChannel", "AcpRemoteError", "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError"):
         from . import acp_channel
         value = getattr(acp_channel, name)
+    elif name in ("NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event"):
+        from . import acp_extensions
+        value = getattr(acp_extensions, name)
     elif name in ("AcpError", "SessionAcp"):
         from . import acp
         value = getattr(acp, name)
