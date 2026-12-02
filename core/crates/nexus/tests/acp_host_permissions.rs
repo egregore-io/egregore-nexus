@@ -115,9 +115,21 @@ async fn exercise(enrolled: bool) {
         };
         assert_eq!(item.agent_id, row.agent_id.unwrap());
         assert_eq!(item.runtime_id, launched.session_id.0);
+        assert_eq!(
+            item.session_id, launched.session_id.0,
+            "permission cards must route through the canonical Lens session subscription"
+        );
+        assert_eq!(item.params["sessionId"], launched.session_id.0);
+        assert_eq!(
+            broker
+                .open_pending_for_session(&launched.session_id.0)
+                .len(),
+            1
+        );
         assert_ne!(
-            item.session_id, item.runtime_id,
-            "native root and Nexus RID stay distinct"
+            row.harness_session_id.as_deref(),
+            Some(item.session_id.as_str()),
+            "native root remains separate from the Lens routing session"
         );
         assert_eq!(
             item.params["toolCall"]["rawInput"]["command"],

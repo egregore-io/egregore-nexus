@@ -170,7 +170,10 @@ async fn captured_runtime_and_ports_override_child_identity_and_lowlevel_port() 
     let permission = &permissions[0];
     assert_eq!(permission.runtime_id, "s_captured_runtime");
     assert_eq!(permission.deadline_ms, Some(300_000));
-    assert_ne!(permission.session_id, permission.runtime_id);
+    assert_eq!(
+        permission.session_id, permission.runtime_id,
+        "host-owned permission must use its Lens routing session"
+    );
     assert_eq!(permission.raw_input.as_ref(), Some(&input));
     assert_eq!(permission.options.len(), 2);
     assert_eq!(permission.options[0].option_id, "native.deny.once");
