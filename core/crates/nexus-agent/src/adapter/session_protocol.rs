@@ -1335,10 +1335,9 @@ impl Bridge {
         // existing native byte budget. Never leave a waiting question on an unbounded actor.
         let bytes = self.reserve_write(original.raw_json(), false).ok()?;
         state.next_elicitation = state.next_elicitation.checked_add(1)?;
-        let request_id = format!(
-            "acp-elicitation:{}:{}:{native_id}",
-            self.owner, state.next_elicitation
-        );
+        // Native callback IDs remain private response-map keys. The connection generation and
+        // checked sequence provide a unique bounded operator identity without native ID content.
+        let request_id = format!("acp-elicitation:{}:{}", self.owner, state.next_elicitation);
         let instance = Arc::new(());
         state
             .primary_elicitations

@@ -4575,7 +4575,10 @@ async fn run_connection(
                         let log_dispatch = log_dispatch.clone();
                         let hook_record_port = hook_record_port.clone();
                         let mut perm_cancel_rx = perm_cancel_rx.clone();
-                        let request_id = responder.id().to_string();
+                        // Native JSON-RPC IDs are local to a process and may repeat after
+                        // reconnect or in another agent. The shared operator broker needs a
+                        // fresh offer identity; the owned responder retains the native ID.
+                        let request_id = format!("acp-permission:{}:{}", connection_owner, nexus_common::new_binding_id());
                         let options_spec: Vec<nexus_harness_core::PermissionOptionSpec> = request
                             .options
                             .iter()
