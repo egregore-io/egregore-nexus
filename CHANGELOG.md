@@ -33,6 +33,12 @@
   and change it later with `nexus link visibility <peer> <selection>`. Lists accept local
   agent names, IDs and existing Nexus admin groups; the default is all. Hidden agents are
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
+- Rename the Python SDK to the shared namespace: import `egregore.nexus` (was
+  `egregore_nexus`), distribution `egregore-nexus` (was `egregore-nexus-sdk`), with no
+  compatibility alias. The Gateway hook runner now launches `-m egregore.nexus.hooks.runner`,
+  so the SDK installed in the hook interpreter must be upgraded together with the Gateway.
+  Add the lazy `Nexus(url=..., token=...)` entry point and the default `nexus` client.
+
 - Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
   send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
   and typed reception and request-settled facts. Wire shapes only; no retry or policy.

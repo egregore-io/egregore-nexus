@@ -8,7 +8,7 @@ import asyncio
 from pathlib import Path
 import sys
 
-from egregore_nexus import Client
+from egregore.nexus import Client
 
 from .consumer import consume
 from .evidence import recording_identity, source_identity, validate_binding

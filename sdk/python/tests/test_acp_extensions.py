@@ -3,11 +3,11 @@ import unittest
 
 from websockets.asyncio.server import serve
 
-from egregore_nexus import (
+from egregore.nexus import (
     AcpProtocolError, AcpRemoteError, Client, NEXUS_SESSION_METHODS, NexusReception, NexusRequestSettled,
     nexus_extensions, nexus_session_event,
 )
-from egregore_nexus.acp_json import parse_acp
+from egregore.nexus.acp_json import parse_acp
 
 
 def notification(method, params):

@@ -1,9 +1,27 @@
 # Nexus Python SDK
 
 Python 3.11+; dependency: `httpx>=0.28.1,<0.29`. Distribution name:
-`egregore-nexus-sdk`; import name: `egregore_nexus`.
+`egregore-nexus`; import name: `egregore.nexus`.
 This repository-local package is Apache-2.0 licensed; no published PyPI release
 is implied.
+
+## Entry point
+
+```python
+from egregore.nexus import nexus            # lazy default, configured from the environment
+from egregore.nexus import Nexus
+
+mine = Nexus(url="http://127.0.0.1:4100", token=token)   # explicit
+```
+
+`Nexus` talks only to the Gateway. Nothing is read or opened until first use: an omitted `url`
+or `token` falls back to `NEXUS_GATEWAY_URL` / `NEXUS_REST_TOKEN` at that point, and a missing
+value raises `NexusConfigError` naming the variable. `nexus.client` is the shared Gateway
+`Client`; `await nexus.close()` closes what was opened. The token never appears in `repr`.
+
+`egregore` is a namespace shared with the Egregore framework. This distribution ships only
+`egregore/nexus/` and no `egregore/__init__.py`. The import name was `egregore_nexus` and the
+distribution `egregore-nexus-sdk` before this change; there is no compatibility alias.
 
 ## Automatic local agent hook
 
@@ -17,7 +35,7 @@ Install this SDK into the Python environment selected by Gateway and configure
 The complete script can be:
 
 ```python
-from egregore_nexus.hooks import output_hook
+from egregore.nexus.hooks import output_hook
 
 @output_hook
 def observe(event):
@@ -82,7 +100,7 @@ authoritative state afterward instead of automatically replaying a setter.
 
 ## Owned raw ACP channel (optional extra)
 
-Install `egregore-nexus-sdk[acp]` in your application's environment. This extra pins
+Install `egregore-nexus[acp]` in your application's environment. This extra pins
 `websockets==17.2` (BSD-3-Clause); the base package remains Python 3.11+ with only
 httpx. WebSocket support is imported lazily. There is no local runtime discovery,
 credential lookup, daemon IPC, token creation, proxy inheritance, redirect,
@@ -91,7 +109,7 @@ reconnection, or mutation replay in this client.
 For an ACP-only owner, including an explicitly supplied human session:
 
 ```python
-from egregore_nexus import AcpAuth, AcpClient
+from egregore.nexus import AcpAuth, AcpClient
 
 auth = AcpAuth(human_cookie=human_session_value, csrf=matching_csrf_value)
 # Alternatively: AcpAuth(bearer=bearer_token).
@@ -148,7 +166,7 @@ of one owner's channels (16 total); byte/frame bounds below remain per channel.
 The existing bearer/HTTP owner also provides the channel:
 
 ```python
-from egregore_nexus import Client
+from egregore.nexus import Client
 
 async def permission(request, context):
     # Explicitly decide from request.value["params"]["options"]. This example denies.
@@ -263,7 +281,7 @@ or local deployment. Nexus's WebSocket route is a custom ACP transport.
 one request, never retried, with the conversation pinned to `primary`:
 
 ```python
-from egregore_nexus import NEXUS_SESSION_METHODS, nexus_extensions, nexus_session_event
+from egregore.nexus import NEXUS_SESSION_METHODS, nexus_extensions, nexus_session_event
 
 offered = nexus_extensions(await channel.initialize())      # () when none are advertised
 session = channel.attach_existing()
@@ -291,7 +309,7 @@ the `session/prompt` it describes.
 
 ```python
 import os
-from egregore_nexus import Client, StreamGap
+from egregore.nexus import Client, StreamGap
 
 async def observe():
     async with Client("https://gateway.example", os.environ["NEXUS_TOKEN"]) as client:

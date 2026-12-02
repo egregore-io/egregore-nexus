@@ -144,7 +144,7 @@ class HookMaintenancePolicyTests(unittest.TestCase):
 
     def test_hook_runner_append_and_close_never_call_maintain(self):
         import pactree
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
         from nexus_pact_recorder.hook_runner import HookLaneRecorder
 
         actual_open = pactree.open_append_writer

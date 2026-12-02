@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 import httpx
-from egregore_nexus import Client, RetryPolicy
+from egregore.nexus import Client, RetryPolicy
 from nexus_pact_recorder.protocol import RecorderError, validate_batch
 
 FIXTURE = Path(__file__).resolve().parents[3] / 'sdk/fixtures/session-events.v1.json'

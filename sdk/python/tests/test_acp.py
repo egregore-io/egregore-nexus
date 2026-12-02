@@ -4,7 +4,7 @@ import unittest
 
 import httpx
 
-from egregore_nexus import Client, GatewayError, ProtocolError, TransportError
+from egregore.nexus import Client, GatewayError, ProtocolError, TransportError
 
 
 HEADERS = {'x-nexus-agent-id': 'a', 'x-nexus-session-id': 's'}
@@ -85,7 +85,7 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
                     await (acp.state() if fault in ['header', 'binding'] else acp.set_config_option('native-model', 'a'))
 
     async def test_native_error_is_typed_not_an_invented_success(self):
-        from egregore_nexus.acp import AcpError
+        from egregore.nexus.acp import AcpError
         def serve(request):
             call = json.loads(request.content)
             return httpx.Response(200, headers=HEADERS, json={'jsonrpc': '2.0', 'id': call['id'],

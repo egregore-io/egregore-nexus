@@ -185,7 +185,7 @@ _owner: HookLaneRecorder | None = None
 
 
 def _register():
-    from egregore_nexus.hooks import output_hook
+    from egregore.nexus.hooks import output_hook
     require(_owner is not None, "not_started")
     output_hook(_owner.observe)
 
@@ -198,8 +198,8 @@ def _write_all(protocol_fd: int, output: bytes) -> None:
 
 
 def _handle_single(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
-    from egregore_nexus.hooks.events import HookEvent, encode_frame, parse_request
-    from egregore_nexus.hooks.runner import _validate_result
+    from egregore.nexus.hooks.events import HookEvent, encode_frame, parse_request
+    from egregore.nexus.hooks.runner import _validate_result
 
     identity = {key: request.get(key) for key in ("protocol", "requestId", "invocationId", "generation")}
     try:
@@ -223,7 +223,7 @@ def _handle_single(request: dict, generation: str, owner: HookLaneRecorder) -> d
 
 
 def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
-    from egregore_nexus.hooks.events import HookEvent, encode_frame, parse_request, _token as sdk_token
+    from egregore.nexus.hooks.events import HookEvent, encode_frame, parse_request, _token as sdk_token
 
     identity = {key: request.get(key) for key in ("protocol", "requestId", "generation")}
     allowed_keys = {"protocol", "requestId", "generation", "events"}
@@ -271,8 +271,8 @@ def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> di
 
 
 def _serve(generation: str, protocol_fd: int, owner: HookLaneRecorder) -> int:
-    from egregore_nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
-    from egregore_nexus.hooks.runner import _integer, _pairs
+    from egregore.nexus.hooks.events import MAX_FRAME_BYTES, encode_frame
+    from egregore.nexus.hooks.runner import _integer, _pairs
 
     while True:
         frame = sys.stdin.buffer.readline(MAX_FRAME_BYTES + 1)

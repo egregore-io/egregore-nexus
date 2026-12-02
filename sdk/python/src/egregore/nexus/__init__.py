@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ._nexus import Nexus, NexusConfigError, nexus
     from .acp_client import AcpAuth, AcpClient
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
     from .acp_channel import AcpChannel, AcpRemoteError, AcpClosedError, AcpCapacityError, AcpIncompleteCloseError, AcpCloseError
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "Nexus", "NexusConfigError", "nexus",
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
@@ -32,7 +34,10 @@ def __getattr__(name):
     # imports keep the same public classes without constructing a Client.
     if name not in __all__:
         raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
-    if name in ("NexusError", "ProtocolError", "TransportError"):
+    if name in ("Nexus", "NexusConfigError", "nexus"):
+        from . import _nexus
+        value = getattr(_nexus, name)
+    elif name in ("NexusError", "ProtocolError", "TransportError"):
         from . import errors
         value = getattr(errors, name)
     elif name in ("AcpAuth", "AcpClient"):

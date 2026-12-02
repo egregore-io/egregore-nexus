@@ -116,7 +116,7 @@ describe("authenticated SDK session reader boundary", () => {
       const gateway = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
       child = spawn(process.env.SDK_TEST_PYTHON!, ["-I", "-c", `
 import asyncio, json, os, sys
-from egregore_nexus import Client
+from egregore.nexus import Client
 async def main():
     async with Client(os.environ["SDK_GATEWAY"], os.environ["SDK_TOKEN"]) as client:
         async with client.sessions.bind("a_fixture", "s_fixture").events.open() as stream:

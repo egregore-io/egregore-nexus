@@ -66,7 +66,7 @@ class HookRunnerTests(unittest.TestCase):
         self.assertEqual(self.history.read_status(self.root, BINDING)["receipt"]["version"]["revision"], "1")
 
     def test_lru_pool_keeps_warm_lanes_open_and_evicts_lru_at_capacity(self):
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
         owner = self.runner.HookLaneRecorder(self.root, BINDING["gateway"], GENERATION, max_open_lanes=16)
         self.addCleanup(owner.close)
         from nexus_pact_recorder.hook_storage import HookRecorder
@@ -113,7 +113,7 @@ class HookRunnerTests(unittest.TestCase):
         self.assertTrue(all(item.recorder.closed for item in opened_all))
 
     def test_single_lane_error_evicts_only_failed_lane_preserving_healthy_open_lanes(self):
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
         from nexus_pact_recorder.hook_storage import HookRecorder
         owner = self.runner.HookLaneRecorder(self.root, BINDING["gateway"], GENERATION, max_open_lanes=16)
         self.addCleanup(owner.close)
@@ -193,7 +193,7 @@ class HookRunnerTests(unittest.TestCase):
             self.assertEqual(child.returncode, 0, child.stderr)
 
     def test_failed_native_callback_is_not_implicit_continue(self):
-        from egregore_nexus.hooks import HookEvent
+        from egregore.nexus.hooks import HookEvent
         from nexus_pact_recorder.hook_storage import HookRecorder
         owner = self.runner.HookLaneRecorder(self.root, BINDING["gateway"], GENERATION)
         self.addCleanup(owner.close)
@@ -224,11 +224,11 @@ class HookRunnerTests(unittest.TestCase):
 import importlib.abc, sys
 class NoReaders(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname in ('egregore_nexus.reader', 'nexus_pact_recorder.consumer', 'nexus_pact_recorder.service'):
+        if fullname in ('egregore.nexus.reader', 'nexus_pact_recorder.consumer', 'nexus_pact_recorder.service'):
             raise AssertionError('forbidden subscriber')
 sys.meta_path.insert(0, NoReaders())
 import nexus_pact_recorder.hook_runner, nexus_pact_recorder.hook_service
-from egregore_nexus.hooks import HookEvent
+from egregore.nexus.hooks import HookEvent
 '''
         child = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True, timeout=10)
         self.assertEqual(child.returncode, 0, child.stderr)
