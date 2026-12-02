@@ -6,7 +6,10 @@ daemon-launched headless sessions. It publishes the same pending requests to Len
 
 Before constructing a registered ACP adapter, the host captures its durable agent ID, exact
 Nexus runtime ID, agent-bound permission port, record port and elicitation port. Native
-session IDs remain distinct. Child environment variables, native metadata, public ACP
+session IDs remain distinct: Lens-facing offer envelopes and parameters use the canonical
+Nexus session, while native response ownership and hook source provenance retain the vendor
+root. Broker offer IDs are unique across native connections and repeated callback IDs.
+Child environment variables, native metadata, public ACP
 attachments and unregistered adapter construction cannot enrol themselves in this authority.
 Service clones made before broker assembly share the late composition slot. Existing native
 bindings keep their captured authority; attaching a broker does not upgrade an open binding.

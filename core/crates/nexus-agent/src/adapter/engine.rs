@@ -4604,7 +4604,11 @@ async fn run_connection(
                             .collect();
                         let perm_req = nexus_harness_core::PermissionRequestRecord {
                             request_id: request_id.clone(),
-                            session_id: request.session_id.0.to_string(),
+                            // Lens/Gateway subscriptions key on the canonical Nexus session,
+                            // never the vendor conversation root. The owned native request and
+                            // hook provenance retain that root for response/source validation.
+                            session_id: captured_runtime_id.clone()
+                                .unwrap_or_else(|| request.session_id.0.to_string()),
                             // Explicit low-level engine ports retain legacy connection scope;
                             // production always supplies the captured durable runtime identity.
                             runtime_id: captured_runtime_id.clone()

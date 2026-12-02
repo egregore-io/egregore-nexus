@@ -1384,7 +1384,7 @@ impl Bridge {
         };
         let request = PermissionRequestRecord {
             request_id: lease.request_id.clone(),
-            session_id: root.to_owned(),
+            session_id: context.ports.runtime_id.to_string(),
             runtime_id: context.ports.runtime_id.to_string(),
             harness: context.harness.clone(),
             mode: HarnessMode::HeadlessAcp,
@@ -1421,10 +1421,12 @@ impl Bridge {
         };
         // The same broker appends the body-free observed record before publishing the offer.
         // Request text/schema stay only in its bounded pending-question surface.
+        let mut operator_params = params.clone();
+        operator_params["sessionId"] = Value::String(context.ports.runtime_id.to_string());
         let offer = ElicitationRequestRecord {
             hook_record,
             permission_record: request.clone(),
-            acp_params: params.clone(),
+            acp_params: operator_params,
             agent_id: context.ports.agent_id.to_string(),
         };
         let deadline = tokio::time::Instant::now() + context.deadline;
