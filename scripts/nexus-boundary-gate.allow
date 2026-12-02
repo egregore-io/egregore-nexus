@@ -36,7 +36,6 @@ name core/crates/nexus-identity/src/registry.rs|1
 name core/crates/nexus-pty/src/command.rs|39
 name core/crates/nexus-pty/src/tmux.rs|26
 name core/crates/nexus/src/cli/ambient.rs|1
-name core/crates/nexus/src/cli/commands/attach.rs|2
 name core/crates/nexus/src/cli/commands/lifecycle.rs|48
 name core/crates/nexus/src/cli/commands/mcp/mod.rs|15
 name core/crates/nexus/src/cli/commands/mod.rs|4

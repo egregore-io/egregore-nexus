@@ -119,8 +119,10 @@ nexus launch --name resumed-opencode --tui --detach opencode --session <session-
 A resume tail selects the headed path on its own; `--headless` with `codex resume` is rejected with
 `codex resume requires a headed launch`.
 
-`nexus attach <name-or-session>` attaches only to a headed runtime. `nexus resume` revives without
-taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
+`nexus attach <name-or-session>` attaches only to a live headed runtime. It never launches,
+revives or resumes one: when the runtime is stopped, has no live local terminal target, or is
+headless, attach exits non-zero without submitting any daemon command and points to
+`nexus resume`. `nexus resume` revives without taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
 existing Nexus session ID and preserves its stored conversation and transport. It never
 falls through to a fresh launch selected by a mutable name or provider-native ID. A changed
 Nexus session ID in the result is refused rather than silently following a replacement.
