@@ -42,6 +42,9 @@
 - Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
   send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
   and typed reception and request-settled facts. Wire shapes only; no retry or policy.
+- Add `nexus launch --fresh` and the `freshName` spawn identity policy: a fresh-only launch
+  is refused with `DUPLICATE_NAME` before anything starts when the requested name already
+  belongs to any agent or session, instead of silently reusing that identity.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake

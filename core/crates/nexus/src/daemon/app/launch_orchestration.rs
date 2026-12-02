@@ -8,6 +8,61 @@ fn is_passive_test_program(program: &str) -> bool {
 }
 
 impl AppState {
+    /// Enforce [`nexus_contracts::SpawnIdentityPolicy::FreshName`]: the requested name must not belong to any
+    /// existing agent (matched case-insensitively, in any project, online or not) or session.
+    /// Other policies pass through untouched. Performs reads only.
+    async fn refuse_existing_name_for_fresh_launch(
+        &self,
+        req: &SpawnRequest,
+        requests_native_resume: bool,
+    ) -> Result<(), nexus_contracts::ContractError> {
+        if spawn_identity_policy(req) != nexus_contracts::SpawnIdentityPolicy::FreshName {
+            return Ok(());
+        }
+        let invalid = |message: &str| nexus_contracts::ContractError {
+            code: nexus_contracts::codes::INVALID_PARAMS,
+            message: message.into(),
+        };
+        let name = match req.name.as_deref().map(AgentRef::parse) {
+            Some(AgentRef::Name(name)) if !name.is_empty() => name,
+            Some(AgentRef::Id(_)) => {
+                return Err(invalid(
+                    "a fresh-only launch needs a new name, not an existing agent id",
+                ))
+            }
+            _ => return Err(invalid("a fresh-only launch requires a name")),
+        };
+        if requests_native_resume || req.resume.as_deref().is_some_and(|key| !key.is_empty()) {
+            return Err(invalid(
+                "a fresh-only launch cannot resume a native session",
+            ));
+        }
+        let existing_agent = Agents::new(&self.store)
+            .find_all_by_name_case_insensitive(&name)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .into_iter()
+            .next()
+            .map(|agent| agent.agent_id);
+        let existing = match existing_agent {
+            Some(agent_id) => Some(agent_id),
+            None => Sessions::new(&self.store)
+                .find_by_name_any_project(&name)
+                .await
+                .map_err(|e| e.to_contract_error())?
+                .map(|row| row.session_id.0),
+        };
+        match existing {
+            Some(owner) => Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::DUPLICATE_NAME,
+                message: format!(
+                    "{name} already exists ({owner}); a fresh-only launch never reuses an existing name"
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn launch_agent_inner(
         &self,
         mut req: SpawnRequest,
@@ -26,6 +81,10 @@ impl AppState {
         if req.initial_prompt.is_some() && req.resume.is_some() {
             return Err(Self::initial_prompt_not_fresh_error());
         }
+        // Fresh-only launches are refused here, before any reuse, reclaim, resume or spawn path
+        // can run for an existing name.
+        self.refuse_existing_name_for_fresh_launch(&req, requested_native_key.is_some())
+            .await?;
         let mut project = req
             .project
             .clone()

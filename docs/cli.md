@@ -74,6 +74,11 @@ Important launch rules:
   stored records are [migrated separately](adding-a-harness.md#agy-token-compatibility).
 - A name is optional. Without `--name` the agent starts unnamed and claims its own name with
   `nexus rename` once it is up.
+- `--fresh` (with `--name`) is fresh-only: if any existing agent or session already carries that
+  name, online or not, in any project, the launch is refused with a duplicate-name error and
+  nothing is started. Agent names are compared case-insensitively. Without `--fresh`, launching
+  an existing name reuses that agent's identity. `--fresh` rejects an `a_*` agent id and any
+  resume/reuse tail.
 - In a non-interactive shell, launch defaults to headless. In an interactive terminal, Nexus
   offers the headed path unless `--headless` is explicit.
 - `--tui` selects a headed runtime. Its default backend is daemon-owned raw PTY; `--backend tmux`

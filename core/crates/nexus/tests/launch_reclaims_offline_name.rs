@@ -2076,3 +2076,147 @@ fn cleanup_archive(path: &str) {
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
+
+fn fresh_request(name: &str) -> SpawnRequest {
+    SpawnRequest {
+        kind: hid("codex"),
+        name: Some(name.into()),
+        identity_policy: Some(SpawnIdentityPolicy::FreshName),
+        cwd: Some("/tmp/new-cwd".into()),
+        project: Some(PROJECT.into()),
+        role: None,
+        initial_prompt: None,
+        resume: None,
+        harness_args: Vec::new(),
+        headless: true,
+        backend: None,
+    }
+}
+
+async fn session_exists(store: &Store, session: &str) -> bool {
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = ?1",
+            [session],
+        )
+        .await
+        .unwrap();
+    rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap() > 0
+}
+
+#[tokio::test]
+async fn t66_fresh_launch_refuses_an_existing_offline_agent_name_without_launching() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    Agents::new(&store)
+        .create(new_agent("a_ada", "ada"))
+        .await
+        .unwrap();
+    let state = state_with_store(store.clone()).await;
+
+    for name in ["ada", "ADA"] {
+        let error = state
+            .launch_agent(fresh_request(name), PROJECT, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, nexus_contracts::codes::DUPLICATE_NAME, "{name}");
+        assert!(error.message.contains("a_ada"), "{}", error.message);
+    }
+
+    assert!(!session_exists(&store, NEW_SESSION).await);
+    assert_eq!(
+        Agents::new(&store)
+            .find_all_by_name_case_insensitive("ada")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(AgentRuntimes::new(&store)
+        .active_for_agent("a_ada")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Control: without the fresh policy the same request reuses `a_ada` and launches.
+    let mut reuse = fresh_request("ada");
+    reuse.identity_policy = Some(SpawnIdentityPolicy::ExplicitName);
+    let reused = state.launch_agent(reuse, PROJECT, None).await.unwrap();
+    assert_eq!(reused.session_id.0, NEW_SESSION);
+}
+
+#[tokio::test]
+async fn t66_fresh_launch_refuses_a_name_held_only_by_a_dead_session_row() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    Sessions::new(&store).create(offline_row()).await.unwrap();
+    let state = state_with_store(store.clone()).await;
+
+    let error = state
+        .launch_agent(fresh_request(AGENT_NAME), PROJECT, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, nexus_contracts::codes::DUPLICATE_NAME);
+    assert!(error.message.contains(OLD_SESSION), "{}", error.message);
+    assert!(!session_exists(&store, NEW_SESSION).await);
+    let row = Sessions::new(&store)
+        .find_by_name(PROJECT, AGENT_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.session_id.0, OLD_SESSION);
+}
+
+#[tokio::test]
+async fn t66_fresh_launch_with_an_unused_name_creates_a_new_identity() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    Agents::new(&store)
+        .create(new_agent("a_ada", "ada"))
+        .await
+        .unwrap();
+    let state = state_with_store(store.clone()).await;
+
+    let response = state
+        .launch_agent(fresh_request("brand-new"), PROJECT, None)
+        .await
+        .unwrap();
+
+    assert_eq!(response.session_id.0, NEW_SESSION);
+    let agent = Agents::new(&store)
+        .find_by_name("brand-new")
+        .await
+        .unwrap()
+        .expect("fresh identity exists");
+    assert_ne!(agent.agent_id, "a_ada");
+}
+
+#[tokio::test]
+async fn t66_fresh_launch_rejects_agent_ids_missing_names_and_resume() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    Agents::new(&store)
+        .create(new_agent("a_ada", "ada"))
+        .await
+        .unwrap();
+    let state = state_with_store(store.clone()).await;
+
+    let mut by_id = fresh_request("a_ada");
+    by_id.identity_policy = Some(SpawnIdentityPolicy::FreshName);
+    let mut unnamed = fresh_request("unused");
+    unnamed.name = None;
+    let mut resuming = fresh_request("unused");
+    resuming.resume = Some("new-codex-thread".into());
+
+    for request in [by_id, unnamed, resuming] {
+        let error = state
+            .launch_agent(request, PROJECT, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, nexus_contracts::codes::INVALID_PARAMS);
+        assert!(error.message.contains("fresh-only"), "{}", error.message);
+    }
+    assert!(!session_exists(&store, NEW_SESSION).await);
+}
