@@ -327,7 +327,7 @@ pub(crate) fn codex_resume_agent_owner_matches(
 ) -> bool {
     match spawn_identity_policy(req) {
         SpawnIdentityPolicy::Implicit => true,
-        SpawnIdentityPolicy::ExplicitName => {
+        SpawnIdentityPolicy::ExplicitName | SpawnIdentityPolicy::FreshName => {
             owner.project == project && req.name.as_deref() == owner.name.as_deref()
         }
         SpawnIdentityPolicy::ExplicitAgentId => {
@@ -343,7 +343,7 @@ pub(crate) fn codex_resume_session_owner_matches(
 ) -> bool {
     match spawn_identity_policy(req) {
         SpawnIdentityPolicy::Implicit => true,
-        SpawnIdentityPolicy::ExplicitName => {
+        SpawnIdentityPolicy::ExplicitName | SpawnIdentityPolicy::FreshName => {
             owner.project == project && req.name.as_deref() == owner.name.as_deref()
         }
         SpawnIdentityPolicy::ExplicitAgentId => req.name.as_deref() == owner.agent_id.as_deref(),
