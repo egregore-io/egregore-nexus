@@ -33,3 +33,19 @@ requests use this route when emitted as owned native permission or elicitation c
 Negotiated mode setters are separate from consent. Native question dialects, AGY skill
 discovery, real bus tools and Lens policy eligibility need their own retained witnesses.
 No provider flags are widened and no unsupported native action is reported as implemented.
+
+## Hook contract scope (T-341 Slice A)
+
+The captured record port is the same daemon broker used for decisions. Permission observation
+is appended before opening its offer; elicitation uses the broker's record-first admission.
+Both emit bounded, body-free settlement audits. Append failure never authorizes the action.
+This covers request/audit recording, not ordinary lifecycle `session/update` hook recording.
+
+`GenericHarness` explicitly describes HeadlessAcp callbacks as unavailable until the exact
+vendor/version and runtime enrollment are qualified. It declares Nexus-owned settlement
+audits as emulated at their named record-port boundaries, without a native ACP mapping.
+Lifecycle recording remains unavailable even though the ACP stream projection exists.
+The generic vendor version stays unknown; there is no claim for native `elicitation/complete`,
+pre-tool interception, subagent/background lifecycle hooks or other unimplemented hook kinds.
+Static capability metadata grants no operator authority and does not replace captured ports
+or the native request/connection checks. Other modes retain the fail-closed empty default.

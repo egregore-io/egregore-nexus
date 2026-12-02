@@ -169,6 +169,16 @@ async fn exercise(enrolled: bool, question: bool) {
                     "printf parity"
                 );
             }
+            let observed = broker.read_hook_records().unwrap();
+            assert!(observed.iter().any(|record| {
+                record.event == item.method
+                    && record.runtime_id == item.runtime_id
+                    && record.payload["requestId"] == item.request_id
+            }), "the production record port must persist observation before the offer is actionable");
+            assert!(!outcome.exists(), "native callback must still be waiting before the Lens decision");
+            let recorded = serde_json::to_string(&observed).unwrap();
+            assert!(!recorded.contains("printf parity") && !recorded.contains("Choose fixture"),
+                "record-first evidence must not retain action/question bodies");
             let reply = |runtime_id: String| {
                 if question {
                     DecisionReplyPayload::Elicitation {

@@ -537,6 +537,52 @@ impl Harness for GenericHarness {
     fn agent_token(&self) -> &'static str {
         self.token
     }
+
+    fn hook_capabilities(&self, mode: HarnessMode) -> HarnessHookCapabilities {
+        let mut capabilities = HarnessHookCapabilities::unavailable(self.token, mode);
+        if mode != HarnessMode::HeadlessAcp {
+            return capabilities;
+        }
+        // Static harness metadata is not runtime enrollment or vendor certification. The
+        // shared host can broker a verified, owned callback without claiming that an arbitrary
+        // future vendor emits it. In particular, streaming projection is not hook recording.
+        for (event, mapping) in [
+            (
+                "session/request_permission",
+                AcpMapping::SessionRequestPermission,
+            ),
+            ("elicitation/create", AcpMapping::ElicitationCreate),
+        ] {
+            capabilities.entries.push(HookCapabilityEntry {
+                kind: HookKind::Request,
+                event: event.into(),
+                support: CapabilitySupport::Unavailable {
+                    reason: "captured host broker routing implemented; exact generic vendor/version callback emission and runtime enrollment remain unqualified".into(),
+                },
+                acp_mapping: mapping,
+            });
+        }
+        for (event, boundary) in [
+            ("session/request_permission.settled", "AcpEngine one-shot permission settlement audit through the captured HookRecordPort"),
+            ("elicitation/create.settled", "owned primary elicitation settlement audit through the captured HookRecordPort"),
+        ] {
+            capabilities.entries.push(HookCapabilityEntry {
+                kind: HookKind::Listener,
+                event: event.into(),
+                support: CapabilitySupport::Emulated { boundary: boundary.into() },
+                acp_mapping: AcpMapping::None,
+            });
+        }
+        capabilities.entries.push(HookCapabilityEntry {
+            kind: HookKind::Listener,
+            event: "session/update".into(),
+            support: CapabilitySupport::Unavailable {
+                reason: "ACP stream projection does not provide record-first lifecycle HookRecordPort emission".into(),
+            },
+            acp_mapping: AcpMapping::SessionUpdate,
+        });
+        capabilities
+    }
 }
 
 /// Harness-level launch contract error.
