@@ -230,8 +230,8 @@ async fn primary_elicitation_captures_host_identity_and_native_root_without_body
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].agent_id, "host-agent");
     assert_eq!(requests[0].permission_record.runtime_id, "host-runtime");
-    assert_eq!(requests[0].permission_record.session_id, "host-runtime");
-    assert_eq!(requests[0].acp_params["sessionId"], "host-runtime");
+    assert_eq!(requests[0].permission_record.session_id, "native-root-1");
+    assert_eq!(requests[0].acp_params["sessionId"], "native-root-1");
     assert_eq!(
         requests[0].hook_record.session_id, "native-root-1",
         "native source provenance is retained outside Lens routing identity"

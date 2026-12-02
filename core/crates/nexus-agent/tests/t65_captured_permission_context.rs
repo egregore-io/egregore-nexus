@@ -170,9 +170,9 @@ async fn captured_runtime_and_ports_override_child_identity_and_lowlevel_port() 
     let permission = &permissions[0];
     assert_eq!(permission.runtime_id, "s_captured_runtime");
     assert_eq!(permission.deadline_ms, Some(300_000));
-    assert_eq!(
+    assert_ne!(
         permission.session_id, permission.runtime_id,
-        "host-owned permission must use its Lens routing session"
+        "native record provenance remains distinct until the host broker boundary"
     );
     assert_eq!(permission.raw_input.as_ref(), Some(&input));
     assert_eq!(permission.options.len(), 2);
