@@ -4,6 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { AcpChannel } from './acp-channel.mjs';
 export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
+export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp-extensions.mjs';
 export { JsonNumber, AcpProtocolError, parseAcpJson, parseAcpMessage, stringifyAcpJson } from './acp-json.mjs';
 
 export class GatewayError extends Error {

@@ -67,7 +67,49 @@ export interface AcpPrimarySession {
   prompt(content: readonly AcpInput[], options?: RequestOptions): Promise<AcpPromptResult>;
   /** Explicit native notification; successful write is not cancellation evidence. */
   cancel(options?: RequestOptions): Promise<void>;
+  /** `_nexus/session/send_queued_now`. One request, never retried; a refusal or unadvertised method rejects with AcpRemoteError. */
+  sendQueuedNow(options?: RequestOptions): Promise<NexusControlOutcome>;
+  /** `_nexus/session/background_task`. Offered only when advertised; see nexusExtensions(). */
+  backgroundTask(options?: RequestOptions): Promise<NexusControlOutcome>;
+  /** `_nexus/session/queue/snapshot`: Core's durable queue for this session. Numbers stay JsonNumber. */
+  queueSnapshot(options?: RequestOptions): Promise<LosslessObject>;
+  /** `_nexus/session/queue/mutate`. A revision conflict rejects with AcpRemoteError code -32000 and leaves the channel open. */
+  queueMutate(mutation: NexusQueueMutation, options?: RequestOptions): Promise<LosslessObject>;
 }
+export type NexusControlOutcome = LosslessObject & ({ readonly outcome: 'sent' } | { readonly outcome: 'not_sent'; readonly reason: string });
+export interface NexusQueueMutation {
+  action: 'cancel' | 'edit' | 'reorder' | 'redirect_now';
+  /** Caller-chosen idempotency label; must be nonempty. */
+  clientMutationId: string;
+  commandId?: string;
+  expectedRevision?: number;
+  text?: string;
+  commandIds?: readonly string[];
+  expectedRevisions?: readonly { commandId: string; revision: number }[];
+}
+export const NEXUS_SESSION_METHODS: Readonly<{
+  sendQueuedNow: '_nexus/session/send_queued_now'; backgroundTask: '_nexus/session/background_task';
+  reception: '_nexus/session/reception'; requestSettled: '_nexus/session/request_settled';
+  queueSnapshot: '_nexus/session/queue/snapshot'; queueMutate: '_nexus/session/queue/mutate';
+}>;
+/** Extension methods advertised in `initialize` `_meta.nexus.extensions`; `[]` when absent. */
+export function nexusExtensions(initializeResult: LosslessJson): readonly string[];
+export interface NexusReceptionEvent {
+  readonly type: 'reception'; readonly sessionId: string;
+  /** `terminal_received`, then `api_accepted`; later stages may be added. */
+  readonly stage: string;
+  /** Present on `terminal_received`: `submitted`, `native_queued` or `written`. */
+  readonly admission: string | undefined;
+  readonly hasRequestId: boolean;
+  /** The JSON-RPC id of the `session/prompt` this fact belongs to. */
+  readonly requestId: LosslessJson | undefined;
+}
+export interface NexusRequestSettledEvent {
+  readonly type: 'request_settled'; readonly sessionId: string; readonly requestId: string;
+  readonly state: string; readonly resolvedBy: string;
+}
+/** Classify a frame from `updates()`; `undefined` for anything that is not a Nexus session fact. */
+export function nexusSessionEvent(frame: AcpWireMessage): NexusReceptionEvent | NexusRequestSettledEvent | undefined;
 export class AcpChannel {
   readonly intent: 'initial-launch-authentication' | undefined;
   private constructor();

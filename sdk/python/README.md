@@ -257,6 +257,36 @@ These tests establish synthetic local WebSocket behavior, not shipping
 Core/Gateway/provider integration, official standardized WebSocket transport,
 or local deployment. Nexus's WebSocket route is a custom ACP transport.
 
+### Nexus session extensions
+
+`attach_existing()` also has typed calls for the `_nexus/session/*` extensions. Each call is
+one request, never retried, with the conversation pinned to `primary`:
+
+```python
+from egregore_nexus import NEXUS_SESSION_METHODS, nexus_extensions, nexus_session_event
+
+offered = nexus_extensions(await channel.initialize())      # () when none are advertised
+session = channel.attach_existing()
+pushed = await session.send_queued_now()                     # {'outcome': 'sent'} or {'outcome': 'not_sent', 'reason': ...}
+if NEXUS_SESSION_METHODS['background_task'] in offered:
+    await session.background_task()
+queue = await session.queue_snapshot()                       # Core's durable queue; numbers stay JsonNumber
+await session.queue_mutate('edit', 'm-1', command_id=command_id, expected_revision=4, text='new text')
+
+async for frame in channel.updates():
+    fact = nexus_session_event(frame)                         # None for session/update and anything else
+    ...                                                       # NexusReception or NexusRequestSettled
+```
+
+`send_queued_now` and `background_task` exist only on headed terminal bindings that advertise
+them; an unadvertised or refused method raises the peer's own `AcpRemoteError` (`-32601`
+unsupported, `-32000` with `data['reason']` when the outcome is not confirmed). A queue revision
+conflict is also `-32000`, carries the conflict body in `data`, and leaves the channel open.
+`queue_mutate` accepts `cancel`, `edit`, `reorder` and `redirect_now`; an unknown action or an
+empty `client_mutation_id` raises `ValueError` before anything is sent. A result or fact with
+the wrong shape raises `AcpProtocolError`. `NexusReception.request_id` is the JSON-RPC id of
+the `session/prompt` it describes.
+
 ## Optional network session reader
 
 ```python

@@ -44,6 +44,37 @@ support; no text substitute is produced. New/load/authentication/resource lifecy
 helpers are deliberately absent. Explicit client capabilities do not upgrade the
 already-running native connection. There is no token bootstrap or unattended allow policy.
 
+### Nexus session extensions
+
+The primary view also has typed calls for the `_nexus/session/*` extensions. Each call is one
+request, never retried, with the conversation pinned to `primary`:
+
+```js
+import { nexusExtensions, nexusSessionEvent, NEXUS_SESSION_METHODS } from '@egregore/nexus-sdk';
+
+const offered = nexusExtensions(await channel.initialize());   // [] when none are advertised
+const session = channel.attachExisting();
+const pushed = await session.sendQueuedNow();                  // { outcome: 'sent' } | { outcome: 'not_sent', reason }
+if (offered.includes(NEXUS_SESSION_METHODS.backgroundTask)) await session.backgroundTask();
+const queue = await session.queueSnapshot();                   // Core's durable queue; numbers stay JsonNumber
+await session.queueMutate({ action: 'edit', clientMutationId: 'm-1', commandId, expectedRevision: 4, text: 'new text' });
+
+for await (const frame of channel.updates()) {
+  const fact = nexusSessionEvent(frame);                        // undefined for session/update and anything else
+  if (fact?.type === 'reception') console.log(fact.stage, fact.admission);
+  if (fact?.type === 'request_settled') console.log(fact.requestId, fact.state, fact.resolvedBy);
+}
+```
+
+`sendQueuedNow` and `backgroundTask` exist only on headed terminal bindings that advertise
+them; calling an unadvertised or refused method rejects with the peer's own `AcpRemoteError`
+(`-32601` unsupported, `-32000` with `data.reason` when the outcome is not confirmed). A queue
+revision conflict is also `-32000`, carries the conflict body in `error.data`, and leaves the
+channel open. `queueMutate` accepts `cancel`, `edit`, `reorder` and `redirect_now`; an unknown
+action or field, or an empty `clientMutationId`, throws `TypeError` before anything is sent.
+A result or fact with the wrong shape throws `AcpProtocolError` rather than being guessed at.
+Reception facts carry the JSON-RPC id of their `session/prompt` as `requestId`.
+
 The separate explicit `connect({ intent: 'initial-launch-authentication' })` option selects
 only a server-trusted retained authentication-required initial launch. Omission preserves
 the primary path; invalid values fail before socket creation. `channel.intent` is read-only,

@@ -33,6 +33,9 @@
   and change it later with `nexus link visibility <peer> <selection>`. Lists accept local
   agent names, IDs and existing Nexus admin groups; the default is all. Hidden agents are
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
+- Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
+  send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
+  and typed reception and request-settled facts. Wire shapes only; no retry or policy.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake
