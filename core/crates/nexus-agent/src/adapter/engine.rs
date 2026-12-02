@@ -4380,6 +4380,28 @@ fn acp_session_update_hook_metadata(
 /// Preserve native tool input exactly. When a harness supplies only content/locations, retain
 /// those complete tool-call details rather than presenting an empty permission to the operator.
 /// Bound the entire request, including offered option labels, before it can enter policy.
+/// Synchronous retirement belongs to the exact offer, including when its waiting task is
+/// cancelled before completion. Dropping a decision future alone cannot close a remote offer.
+struct PermissionOfferRetirement {
+    port: Arc<dyn nexus_harness_core::HookDecisionPort>,
+    request_id: String,
+    armed: bool,
+}
+
+impl PermissionOfferRetirement {
+    fn retire(&mut self) {
+        if std::mem::replace(&mut self.armed, false) {
+            self.port.retire_offer(&self.request_id);
+        }
+    }
+}
+
+impl Drop for PermissionOfferRetirement {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 fn permission_disclosure(request: &RequestPermissionRequest) -> Option<serde_json::Value> {
     const MAX_PERMISSION_REQUEST_BYTES: usize = 64 * 1024;
     let bytes = serde_json::to_vec(request).ok()?;
@@ -4622,12 +4644,16 @@ async fn run_connection(
                             PERMISSION_SETTLED_RECORD_MAX_TIMEOUT,
                             |d| d.min(PERMISSION_SETTLED_RECORD_MAX_TIMEOUT),
                         );
+                        let retirement = PermissionOfferRetirement {
+                            port: port.clone(), request_id: request_id.clone(), armed: true,
+                        };
                         // Spawn under `perm_tasks` supervision so waiting for record IO or an
                         // operator/policy answer never deadlocks incoming notifications while
                         // still cancelling and joining cleanly on connection close/kill.
                         let mut tasks = perm_tasks.lock().unwrap();
                         while tasks.try_join_next().is_some() {}
                         tasks.spawn(async move {
+                            let mut retirement = retirement;
                             let one_shot =
                                 nexus_harness_core::OneShotPermissionResponder::new(perm_req.clone());
                             let request_deadline =
@@ -4662,6 +4688,7 @@ async fn run_connection(
                                 tokio::select! {
                                     biased;
                                     _ = wait_for_permission_cancel(&mut perm_cancel_rx) => {
+                                        retirement.retire();
                                         if one_shot.retire_before_write() {
                                             let retired = nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                                 reason: nexus_harness_core::DecisionCancelReason::Disconnected,
@@ -4699,6 +4726,7 @@ async fn run_connection(
                             }
 
                             if *perm_cancel_rx.borrow() {
+                                retirement.retire();
                                 if one_shot.retire_before_write() {
                                     let retired = nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                         reason: nexus_harness_core::DecisionCancelReason::Disconnected,
@@ -4734,6 +4762,7 @@ async fn run_connection(
                                 tokio::select! {
                                     biased;
                                     _ = wait_for_permission_cancel(&mut perm_cancel_rx) => {
+                                        retirement.retire();
                                         if one_shot.retire_before_write() {
                                             let retired = nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                                 reason: nexus_harness_core::DecisionCancelReason::Disconnected,
@@ -4786,6 +4815,7 @@ async fn run_connection(
                             };
 
                             if *perm_cancel_rx.borrow() {
+                                retirement.retire();
                                 if one_shot.retire_before_write() {
                                     let retired = nexus_harness_core::PermissionDecisionOutcome::Cancelled {
                                         reason: nexus_harness_core::DecisionCancelReason::Disconnected,
@@ -4803,6 +4833,10 @@ async fn run_connection(
                                 }
                                 return;
                             }
+
+                            // The answer is no longer waiting for policy. In particular a
+                            // dropped timed-out future must not leave a clickable stale offer.
+                            retirement.retire();
 
                             let final_outcome = match one_shot.authorize_single_write(&candidate_outcome) {
                                 Ok(()) => candidate_outcome,
