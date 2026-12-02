@@ -6,7 +6,7 @@
 use std::process::ExitCode;
 
 use clap::Args;
-use nexus_contracts::{codes, ContractError, SessionId, SpawnResponse};
+use nexus_contracts::{codes, ContractError, SessionId};
 use nexus_store::command_kinds;
 use serde_json::json;
 
@@ -25,8 +25,10 @@ pub struct AttachArgs {
 
 /// Resolve a headed runtime from the store and attach to its local terminal session.
 ///
-/// If the stored runtime points at a dead local target, revive it through the same daemon-owned
-/// launch command used by `nexus launch --detach`, then attach to the newly materialized session.
+/// Attach is a pure viewer operation: it never launches, revives or resumes a runtime. When the
+/// stored runtime has no live local terminal target, or no attach descriptor can be resolved, it
+/// exits non-zero without submitting any daemon command. Bringing a stopped runtime back is the
+/// explicit operator `nexus resume`, which addresses the exact canonical session.
 pub async fn attach(
     store: &StoreClient,
     read: &ReadClient,
@@ -46,62 +48,32 @@ pub async fn attach(
             ExitCode::from(1)
         }
         Ok(descriptor) => match local_attach_target_is_live(&descriptor) {
-            Some(false) => revive_and_attach(store, read, &a.name, None).await,
+            Some(false) => refuse_attach(&a.name, None),
             Some(true) | None => record_then_exec_pty_attach(store, &descriptor).await,
         },
-        Err(e) => revive_and_attach(store, read, &a.name, Some(e)).await,
+        Err(e) => refuse_attach(&a.name, Some(&e)),
     }
 }
 
-async fn revive_and_attach(
-    store: &StoreClient,
-    read: &ReadClient,
-    target: &str,
-    original_error: Option<ContractError>,
-) -> ExitCode {
-    let plan = match read.attach_revive_plan(target).await {
-        Ok(plan) => plan,
-        Err(plan_error) => {
-            eprintln!(
-                "error: {}",
-                attach_repair_error_message(original_error.as_ref(), &plan_error)
-            );
-            return ExitCode::from(1);
-        }
-    };
+fn refuse_attach(target: &str, cause: Option<&ContractError>) -> ExitCode {
+    eprintln!("error: {}", attach_refusal_message(target, cause));
+    ExitCode::from(1)
+}
 
-    eprintln!(
-        "[attach] no live local terminal target for {}; reviving {:?} runtime ...",
-        plan.name, plan.spawn.kind
-    );
-    let resp: SpawnResponse = match store
-        .command(command_kinds::harness::LAUNCH, &plan.spawn)
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            eprintln!("error: revive launch failed: {}", e.message);
-            return ExitCode::from(1);
-        }
-    };
-    let descriptor = match read
-        .pty_attach_descriptor_for_session(&resp.session_id)
-        .await
-    {
-        Ok(descriptor) => descriptor,
-        Err(e) => {
-            eprintln!("error: revived runtime has no attach target: {}", e.message);
-            return ExitCode::from(1);
-        }
-    };
-    if matches!(local_attach_target_is_live(&descriptor), Some(false)) {
-        eprintln!(
-            "error: revived runtime {} did not materialize a local attach target",
-            resp.session_id.0
-        );
-        return ExitCode::from(1);
+/// Explain why `nexus attach` refused, naming the explicit resume command instead of reviving.
+///
+/// `cause` is the descriptor lookup failure, when there was one; without it the stored runtime
+/// resolved but its local terminal target is not live.
+pub fn attach_refusal_message(target: &str, cause: Option<&ContractError>) -> String {
+    match cause {
+        Some(error) => format!(
+            "{}\nhint: attach never starts a runtime; if {target} is stopped, run `nexus resume {target}` first",
+            error.message
+        ),
+        None => format!(
+            "{target} has no live local terminal target; attach never starts a runtime. Run `nexus resume {target}`, then `nexus attach {target}`"
+        ),
     }
-    record_then_exec_pty_attach(store, &descriptor).await
 }
 
 /// Record the metadata-only `attach` lifecycle event before yielding the process to the terminal
@@ -173,13 +145,6 @@ pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
 
 pub(super) fn attach_banner(backend: &str) -> String {
     format!("[attach] attaching via {backend} (close terminal/pane to detach; agent keeps running) ...")
-}
-
-fn attach_repair_error_message<'a>(
-    _original_error: Option<&'a ContractError>,
-    plan_error: &'a ContractError,
-) -> &'a str {
-    &plan_error.message
 }
 
 fn attach_lifecycle_error_message(session: &SessionId, error: &ContractError) -> String {
@@ -318,24 +283,6 @@ mod tests {
         assert_eq!(
             liveness_probe_argv(&descriptor),
             Some(["future-probe".to_string(), "opaque-target".to_string()].as_slice())
-        );
-    }
-
-    #[test]
-    fn revive_plan_error_wins_over_stale_descriptor_error() {
-        let descriptor_error = ContractError {
-            code: codes::NOT_FOUND,
-            message: "error connecting to /tmp/stale.sock".to_string(),
-        };
-        let plan_error = ContractError {
-            code: codes::INVALID_PARAMS,
-            message: "cannot revive headed Claude runtime without a stored --resume session id"
-                .to_string(),
-        };
-
-        assert_eq!(
-            attach_repair_error_message(Some(&descriptor_error), &plan_error),
-            "cannot revive headed Claude runtime without a stored --resume session id"
         );
     }
 

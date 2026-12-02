@@ -167,6 +167,9 @@
   Gateway immediately to refresh the existing stamped queue observation instead of waiting
   for its periodic refresh. Keep acknowledgment separate from native idle evidence and add
   non-secret timing diagnostics. See `docs/contracts/stop-observation.md` (T-937).
+- `nexus attach` never launches, revives or resumes a runtime. A stopped, dead or headless
+  target now exits non-zero without submitting any daemon command and points to the explicit
+  `nexus resume`; previously attach submitted a name-resolved headed launch for it.
 
 - Preserve the canonical Nexus session ID on explicit operator resume by routing the exact
   stored target through the shared lifecycle instead of a name/native-key launch heuristic.
