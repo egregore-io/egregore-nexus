@@ -1,5 +1,6 @@
 //! Real daemon composition and a disposable ACP peer: operator requests must be enrolled by the
 //! host, attributed to the durable agent, and retain the action the operator is asked to approve.
+use futures::FutureExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,159 +83,167 @@ async fn exercise(enrolled: bool, question: bool) {
     if enrolled {
         state = state.with_hook_decisions(broker.clone());
     }
-    state.wait_for_runtime_identity_ready().await.unwrap();
-    let launched = state
-        .launch_agent(
-            serde_json::from_value(json!({
-                "kind":"opencode", "name":"permission-fixture", "headless":true,
-                "cwd":private.path()
-            }))
-            .unwrap(),
-            "default",
-            None,
-        )
-        .await
-        .unwrap();
-    let row = Sessions::new(&store)
-        .find_by_session_id(&launched.session_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let executor = before_enrollment.agent.clone();
-    let sid = launched.session_id.clone();
-    let task = tokio::spawn(async move {
-        executor
-            .inject_turn(
-                &sid,
-                &NexusBatch {
-                    counts: BatchCounts {
-                        dms: 0,
-                        thread: 0,
-                        total: 0,
-                    },
-                    dms: vec![],
-                    threads: vec![],
-                    dm_message_ids: vec![],
-                    thread_message_ids: vec![],
-                    message_ids: vec![],
-                },
+    let checked = std::panic::AssertUnwindSafe(async {
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let launched = state
+            .launch_agent(
+                serde_json::from_value(json!({
+                    "kind":"opencode", "name":"permission-fixture", "headless":true,
+                    "cwd":private.path()
+                }))
+                .unwrap(),
+                "default",
+                None,
             )
             .await
-    });
-    if enrolled {
-        let pending = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(item) = broker.open_pending_all().into_iter().next() {
-                    break item;
+            .unwrap();
+        let row = Sessions::new(&store)
+            .find_by_session_id(&launched.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let executor = before_enrollment.agent.clone();
+        let sid = launched.session_id.clone();
+        let task = tokio::spawn(async move {
+            executor
+                .inject_turn(
+                    &sid,
+                    &NexusBatch {
+                        counts: BatchCounts {
+                            dms: 0,
+                            thread: 0,
+                            total: 0,
+                        },
+                        dms: vec![],
+                        threads: vec![],
+                        dm_message_ids: vec![],
+                        thread_message_ids: vec![],
+                        message_ids: vec![],
+                    },
+                )
+                .await
+        });
+        if enrolled {
+            let pending = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = broker.open_pending_all().into_iter().next() {
+                        break item;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+            })
+            .await;
+            let item = match pending {
+                Ok(item) => item,
+                Err(_) => {
+                    state.teardown_owned_transports_for_shutdown().await;
+                    task.abort();
+                    let _ = task.await;
+                    panic!("native permission must reach the Lens broker");
+                }
+            };
+            assert_eq!(item.agent_id, row.agent_id.unwrap());
+            assert_eq!(item.runtime_id, launched.session_id.0);
+            assert_eq!(
+                item.session_id, launched.session_id.0,
+                "permission cards must route through the canonical Lens session subscription"
+            );
+            assert_eq!(item.params["sessionId"], launched.session_id.0);
+            assert_eq!(
+                broker
+                    .open_pending_for_session(&launched.session_id.0)
+                    .len(),
+                1
+            );
+            assert_ne!(
+                row.harness_session_id.as_deref(),
+                Some(item.session_id.as_str()),
+                "native root remains separate from the Lens routing session"
+            );
+            if question {
+                assert_eq!(item.method, "elicitation/create");
+                assert_eq!(item.params["message"], "Choose fixture");
+            } else {
+                assert_eq!(
+                    item.params["toolCall"]["rawInput"]["command"],
+                    "printf parity"
+                );
+            }
+            let reply = |runtime_id: String| {
+                if question {
+                    DecisionReplyPayload::Elicitation {
+                        runtime_id,
+                        action: "accept".into(),
+                        content: Some(json!({"choice":"fixture"})),
+                    }
+                } else {
+                    DecisionReplyPayload::Permission {
+                        runtime_id,
+                        outcome: json!({"outcome":"selected","optionId":"allow-once"}),
+                    }
+                }
+            };
+            // Wrong-runtime replies cannot authorize this native request.
+            assert!(matches!(
+                broker
+                    .respond_from_lens(
+                        &item.session_id,
+                        &item.request_id,
+                        reply("wrong-runtime".into())
+                    )
+                    .await,
+                DecisionReplyResult::Invalid(_)
+            ));
+            assert!(matches!(
+                broker
+                    .respond_from_lens(
+                        &item.session_id,
+                        &item.request_id,
+                        reply(item.runtime_id.clone())
+                    )
+                    .await,
+                DecisionReplyResult::Settled(_)
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !outcome.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await;
-        let item = match pending {
-            Ok(item) => item,
-            Err(_) => {
-                state.teardown_owned_transports_for_shutdown().await;
-                task.abort();
-                let _ = task.await;
-                panic!("native permission must reach the Lens broker");
-            }
-        };
-        assert_eq!(item.agent_id, row.agent_id.unwrap());
-        assert_eq!(item.runtime_id, launched.session_id.0);
-        assert_eq!(
-            item.session_id, launched.session_id.0,
-            "permission cards must route through the canonical Lens session subscription"
-        );
-        assert_eq!(item.params["sessionId"], launched.session_id.0);
-        assert_eq!(
-            broker
-                .open_pending_for_session(&launched.session_id.0)
-                .len(),
-            1
-        );
-        assert_ne!(
-            row.harness_session_id.as_deref(),
-            Some(item.session_id.as_str()),
-            "native root remains separate from the Lens routing session"
-        );
-        if question {
-            assert_eq!(item.method, "elicitation/create");
-            assert_eq!(item.params["message"], "Choose fixture");
-        } else {
-            assert_eq!(
-                item.params["toolCall"]["rawInput"]["command"],
-                "printf parity"
-            );
-        }
-        let reply = |runtime_id: String| {
-            if question {
-                DecisionReplyPayload::Elicitation {
-                    runtime_id,
-                    action: "accept".into(),
-                    content: Some(json!({"choice":"fixture"})),
-                }
-            } else {
-                DecisionReplyPayload::Permission {
-                    runtime_id,
-                    outcome: json!({"outcome":"selected","optionId":"allow-once"}),
-                }
-            }
-        };
-        // Wrong-runtime replies cannot authorize this native request.
-        assert!(matches!(
-            broker
-                .respond_from_lens(
-                    &item.session_id,
-                    &item.request_id,
-                    reply("wrong-runtime".into())
-                )
-                .await,
-            DecisionReplyResult::Invalid(_)
-        ));
-        assert!(matches!(
-            broker
-                .respond_from_lens(
-                    &item.session_id,
-                    &item.request_id,
-                    reply(item.runtime_id.clone())
-                )
-                .await,
-            DecisionReplyResult::Settled(_)
-        ));
-    }
-    tokio::time::timeout(Duration::from_secs(5), task)
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !outcome.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let native: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&outcome).unwrap()).unwrap();
+        if enrolled {
+            if question {
+                assert_eq!(
+                    native,
+                    json!({"action":"accept","content":{"choice":"fixture"}})
+                );
+            } else {
+                assert_eq!(native["outcome"]["optionId"], "allow-once");
+            }
+            assert!(
+                !broker.read_hook_records().unwrap().is_empty(),
+                "record before native answer"
+            );
+        } else {
+            assert_eq!(native["outcome"]["outcome"], "cancelled");
+            assert!(broker.open_pending_all().is_empty());
         }
     })
-    .await
-    .unwrap();
-    let native: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&outcome).unwrap()).unwrap();
-    if enrolled {
-        if question {
-            assert_eq!(
-                native,
-                json!({"action":"accept","content":{"choice":"fixture"}})
-            );
-        } else {
-            assert_eq!(native["outcome"]["optionId"], "allow-once");
-        }
-        assert!(
-            !broker.read_hook_records().unwrap().is_empty(),
-            "record before native answer"
-        );
-    } else {
-        assert_eq!(native["outcome"]["outcome"], "cancelled");
-        assert!(broker.open_pending_all().is_empty());
-    }
+    .catch_unwind()
+    .await;
+    // The intended RED assertion must not strand a native peer or its pending question.
     state.teardown_owned_transports_for_shutdown().await;
+    if let Err(payload) = checked {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 #[tokio::test]
