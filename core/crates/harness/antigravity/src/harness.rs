@@ -100,19 +100,19 @@ impl AntigravityAdapter {
     /// Construct an Antigravity adapter that spawns the real `agy acp` binary for `ctx`.
     pub fn new(ctx: LaunchCtx) -> Self {
         let launch_cwd = ctx.cwd.as_deref().map(Path::new);
-        let (mut command, binary_error) =
-            match antigravity_command_in_context(launch_cwd, &ctx.env) {
-                Ok(cmd) => (cmd, None),
-                Err(err) => (
-                    HarnessCommand {
-                        program: default_native_program(),
-                        args: vec!["acp".into()],
-                        cwd: ctx.cwd.clone(),
-                        ..Default::default()
-                    },
-                    Some(err),
-                ),
-            };
+        let (mut command, binary_error) = match antigravity_command_in_context(launch_cwd, &ctx.env)
+        {
+            Ok(cmd) => (cmd, None),
+            Err(err) => (
+                HarnessCommand {
+                    program: default_native_program(),
+                    args: vec!["acp".into()],
+                    cwd: ctx.cwd.clone(),
+                    ..Default::default()
+                },
+                Some(err),
+            ),
+        };
         let has_auto_update = ctx
             .env
             .iter()
@@ -123,18 +123,15 @@ impl AntigravityAdapter {
                 .push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
         }
         command.env.extend(ctx.env.iter().cloned());
-        let hub_error = if let Some(hub) = ctx.mcp_hub.as_ref() {
-            prepare_acp_mcp_hub_settings(&mut command, &ctx, hub).err()
-        } else {
-            None
-        };
         let stripped_env: Vec<String> = STRIPPED_AMBIENT_API_KEYS
             .iter()
             .filter(|&&key| !ctx.env.iter().any(|(explicit, _)| explicit == key))
             .map(|&key| key.to_string())
             .collect();
         let mut adapter = Self::build(command, stripped_env, ctx);
-        adapter.preparation_error = hub_error.or(binary_error);
+        // Resolution and settings/bootstrap preparation are independent fail-closed gates.
+        adapter.preparation_error =
+            combine_preparation_errors([binary_error, adapter.preparation_error.take()]);
         adapter
     }
 
@@ -153,12 +150,31 @@ impl AntigravityAdapter {
         Self::build(command, Vec::new(), ctx)
     }
 
-    fn build(command: HarnessCommand, mut stripped_env: Vec<String>, ctx: LaunchCtx) -> Self {
+    fn build(mut command: HarnessCommand, mut stripped_env: Vec<String>, ctx: LaunchCtx) -> Self {
         for key in &ctx.env_remove {
             if !stripped_env.iter().any(|existing| existing == key) {
                 stripped_env.push(key.clone());
             }
         }
+        let (bootstrap, bootstrap_error) = match prepare_bus_bootstrap(&mut command, &ctx) {
+            Ok(bootstrap) => (bootstrap, None),
+            Err(error) => (None, Some(error)),
+        };
+        let hub_error = if let Some(hub) = ctx.mcp_hub.as_ref() {
+            prepare_acp_mcp_hub_settings(&mut command, &ctx, hub, bootstrap.as_ref()).err()
+        } else {
+            if let Some(bootstrap) = bootstrap.as_ref() {
+                insert_settings_arg(&mut command, &bootstrap.settings_path);
+            }
+            None
+        };
+        if bootstrap.is_some() {
+            command.cwd = ctx
+                .workspace_bootstrap
+                .as_deref()
+                .map(|path| path.to_string_lossy().into_owned());
+        }
+        let preparation_error = combine_preparation_errors([bootstrap_error, hub_error]);
         let engine = AcpEngine::for_harness(
             HarnessId::new(crate::HARNESS_ID).expect("builtin harness id is valid"),
         )
@@ -174,7 +190,7 @@ impl AntigravityAdapter {
             stripped_env,
             engine,
             ctx,
-            preparation_error: None,
+            preparation_error,
         }
     }
 
@@ -192,6 +208,30 @@ impl AntigravityAdapter {
     pub fn preparation_error(&self) -> Option<&str> {
         self.preparation_error.as_deref()
     }
+}
+
+fn combine_preparation_errors(errors: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let errors: Vec<String> = errors.into_iter().flatten().collect();
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
+fn insert_settings_arg(command: &mut HarnessCommand, settings_path: &Path) {
+    let insert_at = command
+        .args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(command.args.len());
+    command.args.splice(
+        insert_at..insert_at,
+        [
+            "--settings".into(),
+            settings_path.to_string_lossy().into_owned(),
+        ],
+    );
 }
 
 fn ctx_env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -225,13 +265,16 @@ fn prepare_acp_mcp_hub_settings(
     command: &mut HarnessCommand,
     ctx: &LaunchCtx,
     hub: &nexus_common::McpHubLaunchConfig,
+    bootstrap: Option<&crate::native::bridge::AcpBusBootstrap>,
 ) -> Result<(), String> {
     let id_hint = ctx_env_value(&ctx.env, "NEXUS_SESSION_ID")
         .or_else(|| ctx_env_value(&ctx.env, "NEXUS_AGENT_ID"))
         .or(ctx.bus_name.as_deref())
         .map(safe_acp_dir_component)
         .unwrap_or_else(|| format!("acp-{}", std::process::id()));
-    let settings_path = if let Some(nexus_home) = ctx_env_value(&ctx.env, "NEXUS_HOME") {
+    let settings_path = if let Some(bootstrap) = bootstrap {
+        bootstrap.settings_path.clone()
+    } else if let Some(nexus_home) = ctx_env_value(&ctx.env, "NEXUS_HOME") {
         std::path::PathBuf::from(nexus_home)
             .join("agy-acp")
             .join(&id_hint)
@@ -242,18 +285,25 @@ fn prepare_acp_mcp_hub_settings(
             .join(&id_hint)
             .join(crate::native::bridge::SETTINGS_FILE)
     };
-    let (custom_settings, mut remaining_args) =
+    let (custom_settings, remaining_args) =
         crate::headed::extract_and_strip_settings_args(&command.args)
             .map_err(|err| format!("parse Antigravity ACP --settings override: {err}"))?;
-    let resolved_custom = custom_settings.map(|raw| {
-        let path = std::path::PathBuf::from(&raw);
-        if path.is_relative() {
-            if let Some(cwd) = command.cwd.as_deref() {
-                return std::path::Path::new(cwd).join(path);
+    // Only a successful host-authorized bootstrap supplies this runtime-owned base. Its
+    // strict, read-only copy of any operator settings already has mandatory private trust
+    // applied. Never use an arbitrary user path as evidence of completed bootstrap.
+    let resolved_custom = if let Some(bootstrap) = bootstrap {
+        Some(bootstrap.settings_path.clone())
+    } else {
+        custom_settings.map(|raw| {
+            let path = std::path::PathBuf::from(&raw);
+            if path.is_relative() {
+                if let Some(cwd) = command.cwd.as_deref() {
+                    return std::path::Path::new(cwd).join(path);
+                }
             }
-        }
-        path
-    });
+            path
+        })
+    };
     let user_settings_path = ctx_env_value(&ctx.env, "NEXUS_ANTIGRAVITY_USER_SETTINGS_PATH")
         .map(std::path::PathBuf::from)
         .or_else(crate::native::bridge::default_user_settings_path);
@@ -264,16 +314,47 @@ fn prepare_acp_mcp_hub_settings(
         hub,
     )
     .map_err(|err| format!("write Antigravity ACP MCP Hub settings: {err}"))?;
-    let settings_arg = settings_path.to_string_lossy().into_owned();
-    if let Some(sep_idx) = remaining_args.iter().position(|a| a == "--") {
-        remaining_args.insert(sep_idx, settings_arg);
-        remaining_args.insert(sep_idx, "--settings".to_string());
-    } else {
-        remaining_args.push("--settings".to_string());
-        remaining_args.push(settings_arg);
-    }
     command.args = remaining_args;
+    insert_settings_arg(command, &settings_path);
     Ok(())
+}
+
+fn prepare_bus_bootstrap(
+    command: &mut HarnessCommand,
+    ctx: &LaunchCtx,
+) -> Result<Option<crate::native::bridge::AcpBusBootstrap>, String> {
+    let Some(private_workspace) = ctx.workspace_bootstrap.as_deref() else {
+        return Ok(None);
+    };
+    if [
+        ctx.bus_name.as_deref(),
+        ctx.bus_project.as_deref(),
+        ctx.bus_client_key.as_deref(),
+    ]
+    .iter()
+    .any(|value| value.is_none_or(|value| value.trim().is_empty()))
+    {
+        return Err("Antigravity ACP bus bootstrap requires captured bus identity".into());
+    }
+    let (custom_settings, remaining_args) =
+        crate::headed::extract_and_strip_settings_args(&command.args)
+            .map_err(|error| format!("Antigravity ACP bus bootstrap settings: {error}"))?;
+    let custom_settings = custom_settings.map(|raw| {
+        let path = std::path::PathBuf::from(raw);
+        if path.is_relative() {
+            if let Some(cwd) = command.cwd.as_deref() {
+                return Path::new(cwd).join(path);
+            }
+        }
+        path
+    });
+    let bootstrap = crate::native::bridge::prepare_acp_bus_bootstrap_with_custom_base(
+        private_workspace,
+        custom_settings.as_deref(),
+    )
+    .map_err(|error| format!("Antigravity ACP bus bootstrap failed: {error}"))?;
+    command.args = remaining_args;
+    Ok(Some(bootstrap))
 }
 
 fn default_native_program() -> String {

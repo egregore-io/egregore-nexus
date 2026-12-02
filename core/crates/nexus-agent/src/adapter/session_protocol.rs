@@ -43,6 +43,44 @@ pub(super) mod bootstrap_execution;
 const MAX_CONTEXT_CREATION_ATTEMPTS: usize = 8;
 const MAX_NATIVE_CONTEXT_ID_BYTES: usize = 4096;
 
+#[derive(Clone)]
+struct PrimaryHookContext {
+    ports: super::engine::AcpHookContext,
+    harness: String,
+    deadline: std::time::Duration,
+}
+
+/// Dropping an owned waiter must also retire the broker offer. No answer payload survives here.
+struct PrimaryElicitationLease {
+    bridge: Weak<Bridge>,
+    context: PrimaryHookContext,
+    request_id: String,
+    native_id: String,
+    instance: Arc<()>,
+    _slot: OwnedSemaphorePermit,
+    _bytes: WriteReservation,
+}
+
+impl Drop for PrimaryElicitationLease {
+    fn drop(&mut self) {
+        self.context
+            .ports
+            .elicitation_port
+            .retire_offer(&self.request_id);
+        if let Some(bridge) = self.bridge.upgrade() {
+            let mut state = bridge.state.lock().unwrap();
+            if state
+                .primary_elicitations
+                .get(&self.native_id)
+                .is_some_and(|instance| Arc::ptr_eq(instance, &self.instance))
+            {
+                state.primary_elicitations.remove(&self.native_id);
+                state.legacy_origins.remove(&self.native_id);
+            }
+        }
+    }
+}
+
 /// Separate public ingress and native transport policies. The native limit also
 /// applies to the legacy SDK lane, unlike the smaller attachment ingress limit.
 #[derive(Clone, Debug)]
@@ -337,6 +375,7 @@ struct LegacyWrite {
     admitted: Option<oneshot::Sender<Result<(), String>>>,
     outcome: Option<oneshot::Sender<LegacyWriteOutcome>>,
     bootstrap: Option<bootstrap_execution::BootstrapWrite>,
+    primary: Option<(String, tokio_util::sync::CancellationToken)>,
 }
 
 pub(super) struct PreparedLegacyPromptWrite {
@@ -372,6 +411,8 @@ struct State {
     native_requests: HashMap<String, NativeRequest>,
     legacy_writes: HashMap<String, LegacyWrite>,
     legacy_origins: HashMap<String, AcpMessage>,
+    primary_elicitations: HashMap<String, Arc<()>>,
+    next_elicitation: u64,
     incoming: Option<Incoming>,
     creation_captured: bool,
     creation_workspace: Option<String>,
@@ -397,6 +438,8 @@ pub(super) struct Bridge {
     bootstrap_slot: Arc<Semaphore>,
     stop: Notify,
     promotion_timeout: Mutex<std::time::Duration>,
+    hook_context: std::sync::OnceLock<PrimaryHookContext>,
+    hook_tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 impl Bridge {
     pub fn new(
@@ -435,7 +478,46 @@ impl Bridge {
             bootstrap_slot,
             stop: Notify::new(),
             promotion_timeout: Mutex::new(super::engine::SESSION_OPEN_TIMEOUT),
+            hook_context: std::sync::OnceLock::new(),
+            hook_tasks: Mutex::new(tokio::task::JoinSet::new()),
         })
+    }
+    /// Only trusted engine assembly supplies daemon-owned AID/RID and decision ports, before I/O.
+    pub(super) fn capture_hook_context(
+        &self,
+        ports: super::engine::AcpHookContext,
+        harness: String,
+        deadline: std::time::Duration,
+    ) {
+        if ports.agent_id.0.trim().is_empty() || ports.runtime_id.0.trim().is_empty() {
+            return;
+        }
+        let _ = self.hook_context.set(PrimaryHookContext {
+            ports,
+            harness,
+            deadline: deadline.max(std::time::Duration::from_millis(1)).min(
+                std::time::Duration::from_millis(
+                    nexus_harness_core::MAX_SYNCHRONOUS_HOOK_DEADLINE_MS,
+                ),
+            ),
+        });
+    }
+
+    /// Teardown cancels first, then joins the bounded owned decision/audit waiters.
+    pub(super) async fn drain_hook_tasks(&self) {
+        let mut tasks = {
+            let mut guard = self.hook_tasks.lock().unwrap();
+            std::mem::replace(&mut *guard, tokio::task::JoinSet::new())
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
     }
     pub(super) fn set_promotion_timeout(&self, timeout: std::time::Duration) {
         *self.promotion_timeout.lock().unwrap() = timeout;
@@ -699,6 +781,7 @@ impl Bridge {
                 admitted: None,
                 outcome: None,
                 bootstrap: None,
+                primary: None,
             },
         );
         Ok((sent, capture))
@@ -842,6 +925,7 @@ impl Bridge {
                 admitted: Some(admitted_tx),
                 outcome: None,
                 bootstrap: None,
+                primary: None,
             },
         );
         Ok((sent, admitted_rx))
@@ -895,6 +979,7 @@ impl Bridge {
                 admitted: None,
                 outcome: None,
                 bootstrap: None,
+                primary: None,
             },
         );
         if tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
@@ -923,6 +1008,14 @@ impl Bridge {
         responder: Responder<T>,
         response: Result<T, agent_client_protocol::Error>,
     ) -> Result<oneshot::Receiver<LegacyWriteOutcome>, agent_client_protocol::Error> {
+        self.send_legacy_response_guarded(responder, response, None)
+    }
+    fn send_legacy_response_guarded<T: agent_client_protocol::JsonRpcResponse>(
+        &self,
+        responder: Responder<T>,
+        response: Result<T, agent_client_protocol::Error>,
+        primary: Option<(&str, &tokio_util::sync::CancellationToken)>,
+    ) -> Result<oneshot::Receiver<LegacyWriteOutcome>, agent_client_protocol::Error> {
         let id = responder.id();
         let result = match response.clone() {
             Ok(value) => Ok(value.into_json(responder.method()).map_err(|_| {
@@ -945,7 +1038,13 @@ impl Bridge {
             |_| agent_client_protocol::Error::new(-32000, "native ACP serialization refused"),
         )?;
         let mut state = self.state.lock().unwrap();
-        if !state.connected {
+        if !state.connected
+            || primary.is_some_and(|(root, cancel)| {
+                cancel.is_cancelled()
+                    || state.root.as_deref() != Some(root)
+                    || self.native_state.lock().unwrap().owner != self.owner
+            })
+        {
             return Err(agent_client_protocol::Error::new(
                 -32000,
                 "native ACP connection unavailable",
@@ -977,6 +1076,7 @@ impl Bridge {
                 admitted: None,
                 outcome: Some(outcome_tx),
                 bootstrap: None,
+                primary: primary.map(|(root, cancel)| (root.to_owned(), cancel.clone())),
             },
         );
         if tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
@@ -1027,6 +1127,7 @@ impl Bridge {
     }
     pub fn disconnect(&self) {
         let mut state = self.state.lock().unwrap();
+        state.observation_root.cancel();
         for pending in state.pending.values() {
             if let Some(observation) = &pending.observation {
                 observation.stop("native_disconnected_before_result");
@@ -1070,6 +1171,7 @@ impl Bridge {
             }
         }
         state.legacy_origins.clear();
+        state.primary_elicitations.clear();
         state.incoming.take();
         state.creation.take();
         state.children.clear();
@@ -1200,6 +1302,233 @@ impl Bridge {
         AcpAttachment::new(resolved, profile, driver, Box::new(Receiver { scope, rx }))
     }
 
+    /// Admits only the daemon's exact bound primary. Public attachment/secondary callbacks
+    /// retain their existing owner, and pre-session/request-scoped callbacks stay unsupported.
+    fn admit_primary_elicitation(
+        self: &Arc<Self>,
+        original: &AcpMessage,
+    ) -> Option<(PrimaryElicitationLease, tokio_util::sync::CancellationToken)> {
+        let context = self.hook_context.get()?.clone();
+        let params = &original.value()["params"];
+        if original.method() != Some("elicitation/create")
+            || !matches!(params["mode"].as_str(), Some("form" | "url"))
+        {
+            return None;
+        }
+        let root = params["sessionId"].as_str()?;
+        let native_id = id_key(original.id()?);
+        let mut state = self.state.lock().unwrap();
+        if !state.connected
+            || state.root.as_deref() != Some(root)
+            || !state.pending.is_empty()
+            || state.observation_root.is_cancelled()
+            || self.native_state.lock().unwrap().owner != self.owner
+            || state.legacy_origins.contains_key(&native_id)
+            || state
+                .legacy_writes
+                .contains_key(&format!("response:{native_id}"))
+        {
+            return None;
+        }
+        let slot = self.inbound_slots.clone().try_acquire_owned().ok()?;
+        // Three retained representations (wire, parsed request and broker params) share the
+        // existing native byte budget. Never leave a waiting question on an unbounded actor.
+        let bytes = self.reserve_write(original.raw_json(), false).ok()?;
+        state.next_elicitation = state.next_elicitation.checked_add(1)?;
+        let request_id = format!(
+            "acp-elicitation:{}:{}:{native_id}",
+            self.owner, state.next_elicitation
+        );
+        let instance = Arc::new(());
+        state
+            .primary_elicitations
+            .insert(native_id.clone(), instance.clone());
+        state
+            .legacy_origins
+            .insert(native_id.clone(), original.clone());
+        Some((
+            PrimaryElicitationLease {
+                bridge: Arc::downgrade(self),
+                context,
+                request_id,
+                native_id,
+                instance,
+                _slot: slot,
+                _bytes: bytes,
+            },
+            state.observation_root.clone(),
+        ))
+    }
+
+    async fn serve_primary_elicitation(
+        lease: PrimaryElicitationLease,
+        cancel: tokio_util::sync::CancellationToken,
+        original: AcpMessage,
+        responder: Responder<Value>,
+    ) {
+        use nexus_harness_core::{
+            AcpMapping, DecisionCancelReason, ElicitationDecisionOutcome, ElicitationRequestRecord,
+            HarnessHookRecord, HarnessMode, HookKind, HookPortError, OneShotPermissionResponder,
+            PermissionDecisionOutcome, PermissionOptionKindSpec, PermissionOptionSpec,
+            PermissionRequestRecord, HOOK_CONTRACT_SCHEMA_VERSION,
+        };
+        let context = &lease.context;
+        let params = &original.value()["params"];
+        let root = params["sessionId"].as_str().expect("admitted primary root");
+        let deadline_ms = context.deadline.as_millis().min(u64::MAX as u128) as u64;
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64
+        };
+        let request = PermissionRequestRecord {
+            request_id: lease.request_id.clone(),
+            session_id: root.to_owned(),
+            runtime_id: context.ports.runtime_id.to_string(),
+            harness: context.harness.clone(),
+            mode: HarnessMode::HeadlessAcp,
+            tool_call_id: params["toolCallId"]
+                .as_str()
+                .unwrap_or(&lease.request_id)
+                .to_owned(),
+            tool_title: None,
+            options: ["accept", "decline", "cancel"]
+                .into_iter()
+                .map(|action| PermissionOptionSpec {
+                    option_id: action.into(),
+                    name: action.into(),
+                    kind: PermissionOptionKindSpec::Other,
+                })
+                .collect(),
+            deadline_ms: Some(deadline_ms),
+            raw_input: None,
+        };
+        let one_shot = OneShotPermissionResponder::new(request.clone());
+        let _ = one_shot.claim();
+        let hook_record = HarnessHookRecord {
+            schema_version: HOOK_CONTRACT_SCHEMA_VERSION,
+            occurrence_id: format!("{}:observed", lease.request_id),
+            harness: context.harness.clone(),
+            mode: HarnessMode::HeadlessAcp,
+            kind: HookKind::Request,
+            event: "elicitation/create".into(),
+            session_id: root.into(),
+            runtime_id: request.runtime_id.clone(),
+            recorded_at_ms: now_ms(),
+            acp_mapping: AcpMapping::ElicitationCreate,
+            payload: serde_json::json!({"requestId": lease.request_id, "deadlineMs": deadline_ms}),
+        };
+        // The same broker appends the body-free observed record before publishing the offer.
+        // Request text/schema stay only in its bounded pending-question surface.
+        let offer = ElicitationRequestRecord {
+            hook_record,
+            permission_record: request.clone(),
+            acp_params: params.clone(),
+            agent_id: context.ports.agent_id.to_string(),
+        };
+        let deadline = tokio::time::Instant::now() + context.deadline;
+        let cancelled = |reason, source: &str| PermissionDecisionOutcome::Cancelled {
+            reason,
+            answered_by: source.into(),
+        };
+        let (mut outcome, mut result) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (
+                cancelled(DecisionCancelReason::Disconnected, "system:disconnected"),
+                serde_json::json!({"action":"cancel"}),
+            ),
+            answer = tokio::time::timeout_at(deadline, context.ports.elicitation_port.request_elicitation(offer)) => {
+                match answer {
+                    Ok(Ok(ElicitationDecisionOutcome::Answered { action, content, answered_by }))
+                        if matches!(action.as_str(), "accept" | "decline" | "cancel") => {
+                        let mut result = serde_json::json!({"action":action});
+                        if let Some(content) = content { result["content"] = content; }
+                        (PermissionDecisionOutcome::Selected { option_id: action, answered_by }, result)
+                    },
+                    Ok(Ok(ElicitationDecisionOutcome::Cancelled { reason, answered_by })) => (
+                        PermissionDecisionOutcome::Cancelled { reason, answered_by },
+                        serde_json::json!({"action":"cancel"}),
+                    ),
+                    Err(_) | Ok(Err(HookPortError::DecisionTimeout { .. })) => (cancelled(DecisionCancelReason::Timeout, "system:timeout"), serde_json::json!({"action":"cancel"})),
+                    Ok(Err(HookPortError::RecordAppendFailed(_))) => (cancelled(DecisionCancelReason::RecordWriteFailed, "system:record_write_failed"), serde_json::json!({"action":"cancel"})),
+                    _ => (cancelled(DecisionCancelReason::Refused, "system:refused"), serde_json::json!({"action":"cancel"})),
+                }
+            },
+        };
+        // A timeout/cancellation drops its broker waiter; retire the still-open offer before
+        // staging the fail-closed native response, rather than leaving an actionable orphan.
+        context
+            .ports
+            .elicitation_port
+            .retire_offer(&lease.request_id);
+        let valid_result = |result: &Value| {
+            let wire =
+                serde_json::json!({"jsonrpc":"2.0", "id":original.id().unwrap(), "result":result})
+                    .to_string();
+            AcpMessage::parse(1, &wire)
+                .and_then(|response| response.validate_response_to(&original))
+                .is_ok()
+        };
+        if !valid_result(&result) {
+            outcome = cancelled(
+                DecisionCancelReason::InvalidOption,
+                "system:invalid_response",
+            );
+            result = serde_json::json!({"action":"cancel"});
+        }
+        // Retirement is checked again atomically with native response admission. Never retry
+        // after an uncertain write, even with cancellation, and never write to a new root.
+        if cancel.is_cancelled() {
+            one_shot.retire_before_write();
+            outcome = cancelled(DecisionCancelReason::Disconnected, "system:disconnected");
+        } else if one_shot.authorize_single_write(&outcome).is_ok() {
+            let ack = lease.bridge.upgrade().and_then(|bridge| {
+                bridge
+                    .send_legacy_response_guarded(responder, Ok(result), Some((root, &cancel)))
+                    .ok()
+            });
+            match ack {
+                Some(ack) => {
+                    match tokio::time::timeout(std::time::Duration::from_secs(1), ack).await {
+                        Ok(Ok(LegacyWriteOutcome::WrittenAndFlushed)) => {
+                            one_shot.confirm_local_write();
+                        }
+                        Ok(Ok(LegacyWriteOutcome::ClosedBeforeWrite(_))) => {
+                            one_shot.retire_pre_write_refusal();
+                        }
+                        _ => {
+                            one_shot.mark_delivery_unknown();
+                        }
+                    }
+                }
+                None => {
+                    one_shot.retire_pre_write_refusal();
+                }
+            }
+        }
+        let audit = one_shot.audit_record(&outcome, now_ms());
+        let settled = HarnessHookRecord {
+            schema_version: HOOK_CONTRACT_SCHEMA_VERSION,
+            occurrence_id: format!("{}:settled", lease.request_id),
+            harness: context.harness.clone(),
+            mode: HarnessMode::HeadlessAcp,
+            kind: HookKind::Listener,
+            event: "elicitation/create.settled".into(),
+            session_id: root.into(),
+            runtime_id: request.runtime_id,
+            recorded_at_ms: audit.recorded_at_ms,
+            acp_mapping: AcpMapping::None,
+            payload: serde_json::to_value(audit).unwrap_or_else(|_| serde_json::json!({})),
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            context.ports.record_port.append_record(settled),
+        )
+        .await;
+    }
+
     /// The SDK's generic handler consumes exactly one bounded raw sidecar.
     /// Owned client requests are claimed before the typed auto-approval handler.
     pub fn dispatch(self: &Arc<Self>, dispatch: Dispatch) -> AcpPortResult<Handled<Dispatch>> {
@@ -1313,13 +1642,35 @@ impl Bridge {
             // No fabricated response/cancel: explicit cancel or EOF can settle it.
             (Dispatch::Request(..), None) if public_turn => Ok(Handled::Yes),
             (Dispatch::Request(request, responder), None) => {
+                if request.method == "elicitation/create" {
+                    if let Some((lease, cancel)) = self.admit_primary_elicitation(&message) {
+                        let mut tasks = self.hook_tasks.lock().unwrap();
+                        while tasks.try_join_next().is_some() {}
+                        tasks.spawn(Self::serve_primary_elicitation(
+                            lease, cancel, message, responder,
+                        ));
+                        return Ok(Handled::Yes);
+                    }
+                    // An ambiguous reused native ID must not overwrite an admitted waiter.
+                    let key = id_key(&responder.id());
+                    let state = self.state.lock().unwrap();
+                    let overlap = state.legacy_origins.contains_key(&key)
+                        || state.legacy_writes.contains_key(&format!("response:{key}"));
+                    drop(state);
+                    if overlap {
+                        self.native_failure("native ACP elicitation request identity overlap");
+                        return Ok(Handled::Yes);
+                    }
+                }
                 let id = id_key(&responder.id());
                 let primary = root.is_some_and(|root| self.allows_primary_projection(root));
-                self.state
-                    .lock()
-                    .unwrap()
-                    .legacy_origins
-                    .insert(id, message);
+                {
+                    let mut state = self.state.lock().unwrap();
+                    // A completed primary question may still be auditing while native reuses
+                    // its ID for another callback. Its old cleanup cannot own this new origin.
+                    state.primary_elicitations.remove(&id);
+                    state.legacy_origins.insert(id, message);
+                }
                 if request.method == "session/request_permission"
                     && primary
                     && self.state.lock().unwrap().pending.is_empty()
@@ -1999,8 +2350,17 @@ impl Bridge {
                 })
             }) || legacy
                 .as_ref()
-                .and_then(|v| v.bootstrap.as_ref())
-                .is_some_and(|v| v.revoked());
+                .and_then(|write| write.primary.as_ref())
+                .is_some_and(|(root, cancel)| {
+                    let state = self.state.lock().unwrap();
+                    cancel.is_cancelled()
+                        || state.root.as_deref() != Some(root.as_str())
+                        || self.native_state.lock().unwrap().owner != self.owner
+                })
+                || legacy
+                    .as_ref()
+                    .and_then(|v| v.bootstrap.as_ref())
+                    .is_some_and(|v| v.revoked());
             let stale_cancel = overridden.as_ref().is_some_and(|write| {
                 write.cancel_owner.as_ref().is_some_and(|(key, _)| {
                     let state = self.state.lock().unwrap();
@@ -2012,6 +2372,11 @@ impl Bridge {
                 })
             });
             if revoked_before_commit || stale_cancel {
+                if let Some(tx) = legacy.as_mut().and_then(|write| write.outcome.take()) {
+                    let _ = tx.send(LegacyWriteOutcome::ClosedBeforeWrite(
+                        "native ACP response owner retired".into(),
+                    ));
+                }
                 if let Some(observation) = overridden
                     .as_ref()
                     .and_then(|write| write.observation.as_ref())

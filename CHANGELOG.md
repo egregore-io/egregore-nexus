@@ -141,6 +141,10 @@
   path in the agent's launch context (`cwd` + `env`) and checked via a bounded, cancellation-safe
   process-group preflight before spawn; fail closed on missing, relative, or legacy binaries while
   keeping explicit `NEXUS_CLAUDE_ACP_CMD` operator overrides as an intentional bypass (`T-668`).
+- Enrol daemon-owned headless ACP permission and question callbacks in the existing
+  operator decision broker with captured agent/runtime identity and native action details;
+  prepare AGY's bus skill in its private session bootstrap without changing provider policy.
+
 - Adopt surviving legacy `mux v1` hosts with daemon-fenced ordinary prompt delivery and automatic upgrade to `mux v2` on natural restart, while keeping `v2`-only host-fenced controls fail-closed on `v1`.
 - Recognize AGY mode hints when a running-task tray or `esc to cancel` footer appears below the composer so automated prompts submit once without triggering a clear loop.
 - Recognize AGY mode hints when the shortcuts footer wraps and back off repeated

@@ -47,12 +47,14 @@ pub use native_bootstrap::{
 };
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, EnvVariable, HttpHeader, InitializeRequest, LoadSessionRequest,
-    McpServer as SchemaMcpServer, McpServerHttp, McpServerStdio, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    StopReason, TextContent, ToolCallStatus, ToolKind,
+    CancelNotification, ClientCapabilities, ContentBlock, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationUrlCapabilities, EnvVariable, HttpHeader,
+    InitializeRequest, LoadSessionRequest, McpServer as SchemaMcpServer, McpServerHttp,
+    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent, ToolCallStatus,
+    ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Handled};
@@ -860,14 +862,16 @@ impl AcpSessionCreation {
     }
 }
 
-/// Trusted daemon enrollment for one ACP runtime (`T-341` / `T-65` seam). Native session IDs,
-/// metadata and child environment never supply this authority. Every port is bound to the captured
-/// agent by the host; cloning the context preserves that exact runtime's hook scope.
+/// Trusted daemon enrollment for one ACP runtime. Native session IDs, metadata and child
+/// environment never supply this authority. Every port is bound to the captured agent by the
+/// host; cloning the context preserves that exact runtime's permission and question scope.
 #[derive(Clone)]
 pub struct AcpHookContext {
     pub agent_id: nexus_contracts::AgentId,
     pub runtime_id: nexus_contracts::SessionId,
+    pub permission_port: Arc<dyn nexus_harness_core::HookDecisionPort>,
     pub record_port: Arc<dyn nexus_harness_core::HookRecordPort>,
+    pub elicitation_port: Arc<dyn nexus_harness_core::ElicitationBrokerPort>,
 }
 
 impl AcpHookContext {
@@ -888,8 +892,10 @@ impl std::fmt::Debug for AcpHookContext {
 /// Public secondary creation never invokes those builders or copies session_meta/env.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchCtx {
-    /// Trusted, per-runtime hook enrollment, absent on unowned/raw adapter launches.
+    /// Trusted, per-runtime broker enrollment, absent on unowned/raw adapter launches.
     pub hook_context: Option<AcpHookContext>,
+    /// Private session bootstrap root selected by the daemon, never caller cwd or child env.
+    pub workspace_bootstrap: Option<std::path::PathBuf>,
     /// Trusted factory metadata, never selected from child env/session metadata.
     pub native_authentication: AcpNativeAuthPolicy,
     /// Working directory for the harness.
@@ -1501,8 +1507,8 @@ pub struct AcpEngine {
     env_remove: Vec<String>,
     /// Trusted launch authority retained independently of the private ACP connection UUID.
     hook_context: Option<AcpHookContext>,
-    /// Optional decision port for forwarding standard ACP `session/request_permission` requests
-    /// (`T-118` / `T-341`). When `None`, legacy unattended auto-approval behavior is preserved.
+    /// Explicit low-level decision port for hermetic/admin engine assembly. Production adapters
+    /// enroll through `hook_context`; absence of either enrollment always cancels requests.
     permission_port: Option<Arc<dyn nexus_harness_core::HookDecisionPort>>,
     /// Optional record-first port (`T-209`) for persisting observed hook/permission records
     /// before forwarding or publishing.
@@ -1798,15 +1804,15 @@ impl AcpEngine {
         }
     }
 
-    /// Capture daemon-verified identity and hook ports before native initialization.
-    /// The captured record port takes precedence over low-level test port builders.
+    /// Capture daemon-verified identity and all hook ports before native initialization.
+    /// The captured ports take precedence over low-level test port builders.
     pub fn with_hook_context(mut self, context: Option<AcpHookContext>) -> Self {
         self.hook_context = context;
         self
     }
 
-    /// Attach a [`nexus_harness_core::HookDecisionPort`] to forward standard ACP v1
-    /// `session/request_permission` requests instead of legacy unattended auto-approval.
+    /// Explicit low-level enrollment for standard ACP v1 permission requests. Production
+    /// adapters use [`Self::with_hook_context`] to bind trusted agent and runtime identity.
     pub fn with_permission_port(
         mut self,
         port: Arc<dyn nexus_harness_core::HookDecisionPort>,
@@ -2335,6 +2341,33 @@ impl AcpEngine {
             }
             None => (None, None),
         };
+        // Production enrollment uses the same finite operator wait as headed permissions.
+        // Preserve standalone legacy test/admin engines' explicit optional-deadline API.
+        let permission_deadline = self
+            .permission_deadline
+            .or_else(|| {
+                self.hook_context.as_ref().map(|_| {
+                    Duration::from_millis(nexus_harness_core::DEFAULT_PERMISSION_DEADLINE_MS)
+                })
+            })
+            .map(|deadline| {
+                deadline.min(Duration::from_millis(
+                    nexus_harness_core::MAX_SYNCHRONOUS_HOOK_DEADLINE_MS,
+                ))
+            });
+        if let Some(context) = self
+            .hook_context
+            .clone()
+            .filter(AcpHookContext::has_authority)
+        {
+            protocol.capture_hook_context(
+                context,
+                harness_name.clone(),
+                permission_deadline.unwrap_or_else(|| {
+                    Duration::from_millis(nexus_harness_core::DEFAULT_PERMISSION_DEADLINE_MS)
+                }),
+            );
+        }
         tokio::spawn(run_connection(
             stdin,
             stdout,
@@ -2352,9 +2385,17 @@ impl AcpEngine {
             closed_tx,
             kill_signal_rx,
             protocol.clone(),
-            self.permission_port.clone(),
+            match self.hook_context.as_ref() {
+                Some(context) if context.has_authority() => Some(context.permission_port.clone()),
+                Some(_) => None,
+                None => self.permission_port.clone(),
+            },
             effective_hook_record_port,
-            self.permission_deadline,
+            self.hook_context
+                .as_ref()
+                .filter(|context| context.has_authority())
+                .map(|context| context.runtime_id.to_string()),
+            permission_deadline,
             lifecycle_recorder.clone(),
             lifecycle_worker,
             self.lifecycle_record_timeout,
@@ -4336,6 +4377,23 @@ fn acp_session_update_hook_metadata(
     }
 }
 
+/// Preserve native tool input exactly. When a harness supplies only content/locations, retain
+/// those complete tool-call details rather than presenting an empty permission to the operator.
+/// Bound the entire request, including offered option labels, before it can enter policy.
+fn permission_disclosure(request: &RequestPermissionRequest) -> Option<serde_json::Value> {
+    const MAX_PERMISSION_REQUEST_BYTES: usize = 64 * 1024;
+    let bytes = serde_json::to_vec(request).ok()?;
+    if bytes.len() > MAX_PERMISSION_REQUEST_BYTES {
+        return None;
+    }
+    request
+        .tool_call
+        .fields
+        .raw_input
+        .clone()
+        .or_else(|| serde_json::to_value(&request.tool_call).ok())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(
     stdin: tokio::process::ChildStdin,
@@ -4356,6 +4414,7 @@ async fn run_connection(
     protocol: Arc<super::session_protocol::Bridge>,
     permission_port: Option<Arc<dyn nexus_harness_core::HookDecisionPort>>,
     hook_record_port: Option<Arc<dyn nexus_harness_core::HookRecordPort>>,
+    captured_runtime_id: Option<String>,
     permission_deadline: Option<Duration>,
     lifecycle_recorder: Option<Arc<AcpLifecycleRecorder>>,
     lifecycle_worker: Option<tokio::task::JoinHandle<()>>,
@@ -4367,6 +4426,7 @@ async fn run_connection(
     // (which silences raw ACP SDK wire traces) so explicit audit logs inside `on_receive_request`
     // still reach the daemon's real subscriber.
     let log_dispatch = tracing::dispatcher::get_default(|d| d.clone());
+    let has_hook_authority = captured_runtime_id.is_some();
     let (transport, peer) = agent_client_protocol::Channel::duplex();
     let bridge = protocol.clone().run(stdin, stdout, peer);
 
@@ -4497,14 +4557,18 @@ async fn run_connection(
                 let connection_owner = connection_owner.clone();
                 let log_dispatch = log_dispatch.clone();
                 let permission_port = permission_port.clone();
+                let captured_runtime_id = captured_runtime_id.clone();
                 let hook_record_port = hook_record_port.clone();
                 let perm_cancel_rx = perm_cancel_rx.clone();
                 let perm_tasks = perm_tasks.clone();
                 // Forward standard ACP v1 `session/request_permission` through the enrolled
-                // `HookDecisionPort` (T-118 / T-341) when configured; otherwise preserve legacy
-                // unattended auto-approval behavior for unenrolled runtimes.
+                // `HookDecisionPort` when explicitly enrolled; otherwise cancel without granting.
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    if let Some(port) = permission_port.clone() {
+                    // Never replace an unreadable/oversized permission disclosure with an
+                    // approvable summary. The exact offered choices and bounded native details
+                    // must reach policy together, or the request is cancelled before policy.
+                    let disclosure = permission_disclosure(&request);
+                    if let (Some(port), Some(raw_input)) = (permission_port.clone(), disclosure) {
                         let protocol = protocol.clone();
                         let harness_name = harness_name.clone();
                         let connection_owner = connection_owner.clone();
@@ -4538,7 +4602,10 @@ async fn run_connection(
                         let perm_req = nexus_harness_core::PermissionRequestRecord {
                             request_id: request_id.clone(),
                             session_id: request.session_id.0.to_string(),
-                            runtime_id: connection_owner.clone(),
+                            // Explicit low-level engine ports retain legacy connection scope;
+                            // production always supplies the captured durable runtime identity.
+                            runtime_id: captured_runtime_id.clone()
+                                .unwrap_or_else(|| connection_owner.clone()),
                             harness: harness_name.clone(),
                             mode: nexus_harness_core::HarnessMode::HeadlessAcp,
                             tool_call_id: request.tool_call.tool_call_id.0.to_string(),
@@ -4546,7 +4613,7 @@ async fn run_connection(
                             options: options_spec,
                             deadline_ms: permission_deadline
                                 .map(|d| d.as_millis().min(u64::MAX as u128) as u64),
-                            raw_input: None,
+                            raw_input: Some(raw_input),
                         };
                         let settled_record_timeout = permission_deadline.map_or(
                             PERMISSION_SETTLED_RECORD_MAX_TIMEOUT,
@@ -4835,8 +4902,12 @@ async fn run_connection(
                             tool = %request.tool_call.tool_call_id.0,
                             option = "cancelled",
                             option_kind = "cancelled",
-                            reason = "no_permission_port",
-                            "cancelled unattached ACP permission request (zero silent auto-answer)"
+                            reason = if permission_port.is_some() {
+                                "permission_disclosure_out_of_bounds"
+                            } else {
+                                "no_permission_port"
+                            },
+                            "cancelled ACP permission request without approvable broker enrollment"
                         );
                     });
                     if protocol
@@ -4861,7 +4932,19 @@ async fn run_connection(
             let protocol = protocol.clone();
             async move |connection: ConnectionTo<Agent>| {
             // Step 1 — initialize handshake (the canonical place to call block_task).
-            let init = match protocol.send_legacy_request(&connection, InitializeRequest::new(ProtocolVersion::LATEST)) {
+            let mut initialize = InitializeRequest::new(ProtocolVersion::LATEST);
+            if has_hook_authority {
+                // Only advertise modes whose callbacks have a captured broker scope. Raw/admin
+                // engines remain unsupported rather than offering an unanswered capability.
+                initialize = initialize.client_capabilities(
+                    ClientCapabilities::new().elicitation(
+                        ElicitationCapabilities::new()
+                            .form(ElicitationFormCapabilities::new())
+                            .url(ElicitationUrlCapabilities::new()),
+                    ),
+                );
+            }
+            let init = match protocol.send_legacy_request(&connection, initialize) {
                 Ok(sent) => sent.block_task().await,
                 Err(error) => Err(error),
             };
@@ -4983,6 +5066,7 @@ async fn run_connection(
     updates.reset_block_ids();
     native_state.lock().unwrap().close(&connection_owner);
     protocol.disconnect();
+    protocol.drain_hook_tasks().await;
     let mut join_set = std::mem::take(&mut *perm_tasks.lock().unwrap());
     if !join_set.is_empty() {
         let drain_grace = permission_deadline

@@ -485,6 +485,7 @@ impl AppState {
             agent.attach_acp_host(Arc::new(acp_host::DaemonAcpHost {
                 store: self.store.clone(),
                 broker: broker.clone(),
+                nexus_home: std::path::PathBuf::from(&self.nexus_home),
             }));
         }
         if let Some(pty) = &self.pty {

@@ -1,6 +1,6 @@
-//! Enrol registered headless ACP runtimes in the daemon-owned hook record port (`T-341` / `T-65` seam).
-//! Permission-decision authority stays unenrolled here (`permission_port` remains `None`).
+//! Enrol registered headless ACP bindings in the existing operator decision broker.
 
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,19 +11,28 @@ use nexus_contracts::{AgentId, ContractError, SessionId};
 use nexus_store::repos::{AgentRuntimes, Agents, Sessions};
 use nexus_store::Store;
 
-use crate::daemon::hook_decisions::HookDecisionBroker;
+use crate::daemon::hook_decisions::{AgentDecisionPort, HookDecisionBroker};
 
 pub(super) struct DaemonAcpHost {
     pub store: Arc<Store>,
     pub broker: Arc<HookDecisionBroker>,
+    pub nexus_home: PathBuf,
+}
+
+fn component(value: &str) -> Result<&str, ContractError> {
+    let mut parts = Path::new(value).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(_)), None) if !value.is_empty() => Ok(value),
+        _ => Err(NexusError::Invalid("invalid ACP bootstrap identity".into()).to_contract_error()),
+    }
 }
 
 #[async_trait]
 impl AcpHostFactory for DaemonAcpHost {
     async fn capture(&self, runtime: &SessionId) -> Result<CapturedAcpHost, ContractError> {
         // Resolve the paired rows under the identity authority's writer fence (distinct from the
-        // transport store's mutex on a split store). No adapter constructor or operator callback
-        // runs while this guard is held.
+        // transport store's mutex on a split store). No adapter constructor, filesystem bootstrap
+        // or operator callback runs while this guard is held.
         let _identity_fence = self.store.lock_identity_write().await;
         let row = Sessions::new(&self.store)
             .find_by_session_id(runtime)
@@ -60,12 +69,21 @@ impl AcpHostFactory for DaemonAcpHost {
                     .to_contract_error(),
             );
         }
+        let workspace_bootstrap = self
+            .nexus_home
+            .join("agents")
+            .join(component(aid)?)
+            .join("sessions")
+            .join(component(&runtime.0)?);
         Ok(CapturedAcpHost {
             hooks: AcpHookContext {
                 agent_id: AgentId(aid.to_string()),
                 runtime_id: runtime.clone(),
+                permission_port: Arc::new(AgentDecisionPort::new(self.broker.clone(), aid)),
                 record_port: self.broker.clone(),
+                elicitation_port: self.broker.clone(),
             },
+            workspace_bootstrap,
         })
     }
 }

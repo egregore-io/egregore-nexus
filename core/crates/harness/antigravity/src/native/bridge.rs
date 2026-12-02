@@ -13,6 +13,144 @@ use serde_json::{json, Value};
 /// The `nexus-bus` skill bundled inside the launch-local Antigravity plugin.
 pub const SKILL_MD: &str = include_str!("../skill.md");
 
+/// ACP-only assets under an explicitly authorized private session workspace.
+/// The standard ACP session request remains the sole Nexus MCP descriptor source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpBusBootstrap {
+    pub settings_path: PathBuf,
+    pub plugin_dir: PathBuf,
+}
+
+/// Prepare a skill-only plugin for the host's captured private ACP workspace.
+///
+/// This argument is trusted host metadata, never the requested user workspace or a value
+/// discovered in the child environment. Trust only this private root; omit `permissions`
+/// entirely so provider-owned deny/ask policy remains inherited. Native headed hooks and
+/// plugin MCP configuration are deliberately absent. This is bootstrap, not a sandbox.
+pub fn prepare_acp_bus_bootstrap(private_workspace: &Path) -> std::io::Result<AcpBusBootstrap> {
+    prepare_acp_bus_bootstrap_with_custom_base(private_workspace, None)
+}
+
+/// Copy an explicit operator settings object read-only using the same strict bounded loader
+/// as MCP Hub composition, then replace `trustedWorkspaces` with the captured private root.
+/// Other fields, including operator permissions/deny/ask policy, remain intact. The returned
+/// settings path is runtime-generated bootstrap provenance, never the original operator path;
+/// MCP Hub exclusions can subsequently compose into this single private settings file.
+pub fn prepare_acp_bus_bootstrap_with_custom_base(
+    private_workspace: &Path,
+    custom_settings_path: Option<&Path>,
+) -> std::io::Result<AcpBusBootstrap> {
+    use sha2::{Digest, Sha256};
+
+    if !private_workspace.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ACP bootstrap workspace must be an absolute host-owned path",
+        ));
+    }
+    // Validate existing parents before creating or chmod-ing anything. The caller may supply
+    // a not-yet-created private root, but a symlinked ancestor must never redirect those writes.
+    let mut existing = private_workspace;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "ACP bootstrap workspace has no existing parent",
+                    )
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if private_workspace.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) || std::fs::canonicalize(existing)? != existing
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "ACP bootstrap workspace must not traverse symlinked or noncanonical parents",
+        ));
+    }
+    let digest = Sha256::digest(private_workspace.as_os_str().as_encoded_bytes());
+    let suffix: String = digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let plugin_name = format!("nexus-acp-bus-{suffix}");
+    // An operator input must stay read-only even if it names a previous runtime output.
+    let settings_path = private_workspace.join(".nexus/acp-bus").join(SETTINGS_FILE);
+    if let Some(custom_path) = custom_settings_path {
+        let plugin_dir = private_workspace.join(".agents/plugins").join(&plugin_name);
+        for output in [
+            settings_path,
+            plugin_dir.join("plugin.json"),
+            plugin_dir.join("skills/nexus-bus/SKILL.md"),
+        ] {
+            if let (Ok(source), Ok(destination)) = (
+                std::fs::canonicalize(custom_path),
+                std::fs::canonicalize(output),
+            ) {
+                if source == destination {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "custom Antigravity --settings must not name a private bootstrap output",
+                    ));
+                }
+            }
+        }
+    }
+    // Validate the complete custom input before creating any bootstrap assets.
+    let mut settings = match custom_settings_path {
+        Some(path) => load_custom_settings_object(path)?,
+        None => serde_json::Map::new(),
+    };
+    settings.insert(
+        "trustedWorkspaces".into(),
+        json!([path_to_text(private_workspace)]),
+    );
+    ensure_owned_dir_no_symlink(private_workspace, 0o700)?;
+    let plugin_dir = ensure_chain_no_symlink(
+        private_workspace,
+        &[".agents", "plugins", &plugin_name],
+        0o700,
+    )?;
+    for asset in ["hooks.json", "mcp_config.json"] {
+        match std::fs::symlink_metadata(plugin_dir.join(asset)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ACP bus plugin must not contain headed hooks or duplicate MCP assets",
+                ))
+            }
+        }
+    }
+    write_file_atomic_no_symlink(
+        &plugin_dir.join("plugin.json"),
+        &serde_json::to_vec_pretty(&json!({"name": plugin_name}))?,
+        0o600,
+    )?;
+    install_plugin_bus_skill(&plugin_dir)?;
+    let settings_dir = ensure_chain_no_symlink(private_workspace, &[".nexus", "acp-bus"], 0o700)?;
+    let settings_path = settings_dir.join(SETTINGS_FILE);
+    write_file_atomic_no_symlink(
+        &settings_path,
+        &serde_json::to_vec_pretty(&Value::Object(settings))?,
+        0o600,
+    )?;
+    Ok(AcpBusBootstrap {
+        settings_path,
+        plugin_dir,
+    })
+}
+
 /// Plugin folder name under `<cwd>/.agents/plugins/`.
 pub const PLUGIN_NAME: &str = "nexus-bridge";
 

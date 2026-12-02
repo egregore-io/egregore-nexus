@@ -727,6 +727,7 @@ async fn main() -> Result<()> {
                         None => Vec::new(),
                     };
                     let mut fields = ToolCallUpdateFields::new();
+                    fields.raw_input = spec.get("rawInput").cloned();
                     if let Some(title) = title {
                         fields = fields.title(title);
                     }
