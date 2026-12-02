@@ -242,3 +242,44 @@ async fn explicit_bootstrap_without_captured_identity_fails_before_writing_or_sp
     assert_eq!(std::fs::read_dir(&private.0).unwrap().count(), 0);
     assert_eq!(std::fs::read_dir(&workspace.0).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolved_program_does_not_mask_captured_bus_bootstrap_refusal() {
+    use std::os::unix::fs::PermissionsExt;
+    let private = Root::new();
+    let workspace = Root::new();
+    let program = private.0.join("native-must-not-start");
+    let marker = private.0.join("unexpected-native-launch");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf spawned > \"$BOOTSTRAP_MARKER\"\nexit 42\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ctx = context(&private, &workspace);
+    ctx.bus_client_key = None;
+    ctx.env.extend([
+        (
+            "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
+            program.to_string_lossy().into_owned(),
+        ),
+        (
+            "BOOTSTRAP_MARKER".into(),
+            marker.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let adapter = AntigravityAdapter::new(ctx);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), adapter.open_session())
+        .await
+        .expect("bootstrap refusal must settle without launching native")
+        .expect_err("valid executable resolution cannot override missing bootstrap authority");
+    assert!(
+        error.to_string().contains("requires captured bus identity"),
+        "refusal must come from captured bootstrap authority: {error}"
+    );
+    assert!(
+        !marker.exists(),
+        "native process must not start on bootstrap refusal"
+    );
+}
