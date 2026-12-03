@@ -15,6 +15,13 @@
 //! - `DELETE /providers/:provider_id` — Scoped provider-token/admin clean deregistration.
 //! - `POST /providers/:provider_id/invocations/poll` & `.../:request_id/result` — Portless pull
 //!   invocation queue for dynamic providers.
+//!
+//! Dynamic provider control-plane error bodies are `{"error": "<human text>", "code": "<code>"}`.
+//! `code` is stable and machine-readable; the lifecycle codes a publisher acts on are
+//! `lease_expired` (410: lease lapsed, register again), `registration_replaced` (409 for a
+//! superseded `registrationId`, 410 for a held poll/heartbeat on the replaced registration, 403
+//! for a replaced registration's token: a newer registration owns the id, do not take it back),
+//! and `provider_offline` (410: unregistered or Hub shutdown). See `HubError::code`.
 //! - `POST /tokens/issue` / `POST /tokens/revoke` — Persistent agent-bound token lifecycle.
 //! - `GET /focus/:agent_key` / `PUT /focus/:agent_key` — Per-agent soft focus toggle (+ SSE notify).
 
@@ -518,41 +525,59 @@ fn auth_provider_or_admin(
     provider_id: &str,
 ) -> Result<Arc<DynamicProvider>, Response> {
     let Some(token) = extract_bearer(headers) else {
-        return Err((
+        return Err(provider_auth_err(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing Authorization bearer token" })),
-        )
-            .into_response());
+            "unauthorized",
+            "missing Authorization bearer token".into(),
+        ));
     };
     let is_admin = constant_time_secret_eq(token, hub.admin_token());
     match hub.get_dynamic_provider(provider_id) {
         Some(provider) => {
             if is_admin || provider.verify_provider_token(token) {
                 Ok(provider)
-            } else {
-                Err((
+            } else if provider.is_superseded_token(token) {
+                // The token belongs to an earlier registration of this provider id that a newer
+                // registration replaced. Status stays `403`; `code` names the cause so the old
+                // publisher retires instead of re-registering over the new owner.
+                Err(provider_auth_err(
                     StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "invalid provider or admin bearer token" })),
-                )
-                    .into_response())
+                    HubError::RegistrationReplaced(provider_id.to_string()).code(),
+                    format!(
+                        "provider token belongs to a replaced registration of '{provider_id}'"
+                    ),
+                ))
+            } else {
+                Err(provider_auth_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "invalid provider or admin bearer token".into(),
+                ))
             }
         }
         None => {
             if is_admin {
-                Err((
+                let err = HubError::ProviderNotFound(provider_id.to_string());
+                Err(provider_auth_err(
                     StatusCode::NOT_FOUND,
-                    Json(json!({ "error": format!("dynamic provider '{provider_id}' not found") })),
-                )
-                    .into_response())
+                    err.code(),
+                    format!("dynamic provider '{provider_id}' not found"),
+                ))
             } else {
-                Err((
+                Err(provider_auth_err(
                     StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "invalid provider bearer token" })),
-                )
-                    .into_response())
+                    "unauthorized",
+                    "invalid provider bearer token".into(),
+                ))
             }
         }
     }
+}
+
+/// Error body for the dynamic provider control plane: human `error` text plus a stable
+/// machine `code` (see [`HubError::code`]); `unauthorized` / `forbidden` cover bearer failures.
+fn provider_auth_err(status: StatusCode, code: &str, error: String) -> Response {
+    (status, Json(json!({ "error": error, "code": code }))).into_response()
 }
 
 fn dynamic_err_response(err: HubError) -> Response {
@@ -562,11 +587,17 @@ fn dynamic_err_response(err: HubError) -> Response {
         HubError::DuplicateProvider(_)
         | HubError::ToolNameCollision(_)
         | HubError::StaleRegistration(_) => StatusCode::CONFLICT,
-        HubError::ProviderOffline(_) => StatusCode::GONE,
+        HubError::ProviderOffline(_)
+        | HubError::LeaseExpired(_)
+        | HubError::RegistrationReplaced(_) => StatusCode::GONE,
         HubError::PermissionDenied(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "error": err.to_string() }))).into_response()
+    (
+        status,
+        Json(json!({ "error": err.to_string(), "code": err.code() })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -642,7 +673,10 @@ async fn handle_heartbeat_dynamic_provider(
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid heartbeat JSON: {err}") })),
+                    Json(json!({
+                        "error": format!("invalid heartbeat JSON: {err}"),
+                        "code": "invalid_arguments",
+                    })),
                 )
                     .into_response();
             }
@@ -699,7 +733,10 @@ async fn handle_poll_dynamic_invocation(
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid poll JSON: {err}") })),
+                    Json(json!({
+                        "error": format!("invalid poll JSON: {err}"),
+                        "code": "invalid_arguments",
+                    })),
                 )
                     .into_response();
             }
@@ -732,7 +769,10 @@ async fn handle_submit_dynamic_result(
             .into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("unknown or expired invocation '{request_id}'") })),
+            Json(json!({
+                "error": format!("unknown or expired invocation '{request_id}'"),
+                "code": "unknown_invocation",
+            })),
         )
             .into_response(),
         Err(err) => dynamic_err_response(err),

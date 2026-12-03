@@ -52,6 +52,38 @@ pub const MAX_PENDING_PULL_INVOCATIONS: usize = 64;
 pub const DEFAULT_POLL_WAIT_MS: u64 = 25_000;
 /// Maximum long-poll wait duration (ms) for `pull` providers.
 pub const MAX_POLL_WAIT_MS: u64 = 30_000;
+/// How many superseded provider-token digests a live registration remembers for its provider
+/// id, so a publisher still holding a replaced registration's token is told
+/// `registration_replaced` instead of a bare `403`.
+pub const MAX_SUPERSEDED_TOKENS: usize = 8;
+
+/// Why a dynamic provider registration went offline. Recorded once, at the moment of the
+/// online -> offline transition, and reported to the publisher as a stable error `code`
+/// (see [`HubError::code`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationEnd {
+    /// The lease lapsed before a heartbeat renewed it (`lease_expired`).
+    LeaseExpired,
+    /// A newer registration for the same provider id replaced this one (`registration_replaced`).
+    Replaced,
+    /// The provider was explicitly unregistered (`provider_offline`).
+    Unregistered,
+    /// The Hub shut the provider down (`provider_offline`).
+    Shutdown,
+}
+
+impl RegistrationEnd {
+    /// The publisher-facing error for a request that reaches a registration that ended this way.
+    pub fn to_error(self, provider_id: &str) -> HubError {
+        match self {
+            RegistrationEnd::LeaseExpired => HubError::LeaseExpired(provider_id.to_string()),
+            RegistrationEnd::Replaced => HubError::RegistrationReplaced(provider_id.to_string()),
+            RegistrationEnd::Unregistered | RegistrationEnd::Shutdown => {
+                HubError::ProviderOffline(provider_id.to_string())
+            }
+        }
+    }
+}
 
 /// Invocation transport declared by a dynamic provider on registration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,7 +488,8 @@ enum DynamicTransportState {
 
 struct LeaseState {
     expires_at: Instant,
-    offline: bool,
+    /// `Some` once the registration went offline, naming why. First transition wins.
+    ended: Option<RegistrationEnd>,
 }
 
 /// Live dynamic provider registered into [`crate::McpHub`].
@@ -468,6 +501,9 @@ pub struct DynamicProvider {
     token_hash: [u8; 32],
     tools: RwLock<Vec<ToolSpec>>,
     lease: StdMutex<LeaseState>,
+    /// SHA-256 digests of provider tokens issued to earlier registrations of this provider id
+    /// that this registration replaced (newest last, at most [`MAX_SUPERSEDED_TOKENS`]).
+    superseded_tokens: StdMutex<VecDeque<[u8; 32]>>,
     shutdown_tx: watch::Sender<bool>,
     transport: DynamicTransportState,
 }
@@ -524,8 +560,9 @@ impl DynamicProvider {
             tools: RwLock::new(specs),
             lease: StdMutex::new(LeaseState {
                 expires_at,
-                offline: false,
+                ended: None,
             }),
+            superseded_tokens: StdMutex::new(VecDeque::new()),
             shutdown_tx,
             transport,
         });
@@ -554,6 +591,55 @@ impl DynamicProvider {
         bool::from(candidate.ct_eq(&self.token_hash))
     }
 
+    /// Remember `prev`'s provider token (and the tokens `prev` itself superseded) as replaced by
+    /// this registration. Called by the Hub while it swaps `prev` out for `self`.
+    pub(crate) fn inherit_superseded(&self, prev: &DynamicProvider) {
+        let mut inherited: VecDeque<[u8; 32]> = prev
+            .superseded_tokens
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
+        inherited.push_back(prev.token_hash);
+        while inherited.len() > MAX_SUPERSEDED_TOKENS {
+            inherited.pop_front();
+        }
+        if let Ok(mut mine) = self.superseded_tokens.lock() {
+            *mine = inherited;
+        }
+    }
+
+    /// Constant-time check whether `raw_token` was issued to an earlier registration of this
+    /// provider id that a newer registration (this one or one before it) replaced.
+    pub fn is_superseded_token(&self, raw_token: &str) -> bool {
+        let candidate = sha256_bytes(raw_token.as_bytes());
+        let Ok(q) = self.superseded_tokens.lock() else {
+            return false;
+        };
+        let mut hit = false;
+        for digest in q.iter() {
+            hit |= bool::from(candidate.ct_eq(digest));
+        }
+        hit
+    }
+
+    /// Why this registration went offline, if it has.
+    pub fn end_reason(&self) -> Option<RegistrationEnd> {
+        self.lease.lock().ok().and_then(|lease| lease.ended)
+    }
+
+    /// The publisher-facing error for a request that finds this registration offline: names the
+    /// recorded cause, or `lease_expired` when the lease lapsed but the reaper has not yet run.
+    pub fn offline_error(&self) -> HubError {
+        let Ok(lease) = self.lease.lock() else {
+            return HubError::ProviderOffline(self.id.clone());
+        };
+        match lease.ended {
+            Some(end) => end.to_error(&self.id),
+            None if Instant::now() >= lease.expires_at => HubError::LeaseExpired(self.id.clone()),
+            None => HubError::ProviderOffline(self.id.clone()),
+        }
+    }
+
     pub fn check_registration_id(&self, expected: Option<&str>) -> Result<(), HubError> {
         if let Some(reg) = expected {
             if reg != self.registration_id {
@@ -574,7 +660,7 @@ impl DynamicProvider {
     ) -> Result<usize, HubError> {
         self.check_registration_id(registration_id)?;
         if !self.online() {
-            return Err(HubError::ProviderOffline(self.id.clone()));
+            return Err(self.offline_error());
         }
         let specs = build_tool_specs(&self.id, decls)?;
         let count = specs.len();
@@ -582,8 +668,10 @@ impl DynamicProvider {
         Ok(count)
     }
 
-    /// Atomically renew the provider's lease TTL. Fails with [`HubError::ProviderOffline`] if the
-    /// lease already expired or the provider was marked offline (preventing zombie resurrection).
+    /// Atomically renew the provider's lease TTL. Fails (preventing zombie resurrection) if the
+    /// lease already lapsed ([`HubError::LeaseExpired`]), a newer registration replaced this one
+    /// ([`HubError::RegistrationReplaced`]), or it was unregistered or shut down
+    /// ([`HubError::ProviderOffline`]).
     pub fn heartbeat(
         &self,
         registration_id: Option<&str>,
@@ -594,8 +682,11 @@ impl DynamicProvider {
         let now = Instant::now();
         {
             let mut lease = self.lease.lock().expect("lease lock poisoned");
-            if lease.offline || now >= lease.expires_at {
-                return Err(HubError::ProviderOffline(self.id.clone()));
+            if let Some(end) = lease.ended {
+                return Err(end.to_error(&self.id));
+            }
+            if now >= lease.expires_at {
+                return Err(HubError::LeaseExpired(self.id.clone()));
             }
             lease.expires_at = now + ttl;
         }
@@ -606,14 +697,17 @@ impl DynamicProvider {
         })
     }
 
-    /// Transition this provider offline, waking all waiting long-pollers and failing all
-    /// in-flight/queued invocations cleanly with [`HubError::ProviderOffline`].
+    /// Transition this provider offline for `reason`, waking all waiting long-pollers and failing
+    /// all in-flight/queued invocations cleanly with [`HubError::ProviderOffline`].
+    /// The first recorded reason wins; later calls keep it.
     /// Returns `true` if this call performed the online -> offline transition.
-    pub fn mark_offline(&self) -> bool {
+    pub fn mark_offline(&self, reason: RegistrationEnd) -> bool {
         let transitioned = {
             let mut lease = self.lease.lock().expect("lease lock poisoned");
-            let was_offline = lease.offline;
-            lease.offline = true;
+            let was_offline = lease.ended.is_some();
+            if !was_offline {
+                lease.ended = Some(reason);
+            }
             !was_offline
         };
         self.shutdown_tx.send_replace(true);
@@ -625,7 +719,7 @@ impl DynamicProvider {
 
     /// Long-poll for the next queued invocation (`pull` transport only).
     /// Returns `Ok(Some(payload))` when work arrives, `Ok(None)` when `wait_ms` elapses idle, or
-    /// `Err(HubError::ProviderOffline)` if the provider went offline/unregistered/expired.
+    /// the registration's [`Self::offline_error`] if it went offline while (or before) polling.
     pub async fn poll_next_invocation(
         &self,
         registration_id: Option<&str>,
@@ -646,7 +740,7 @@ impl DynamicProvider {
 
         loop {
             if !self.online() {
-                return Err(HubError::ProviderOffline(self.id.clone()));
+                return Err(self.offline_error());
             }
             let notified = state.work_notify.notified();
             tokio::pin!(notified);
@@ -662,7 +756,7 @@ impl DynamicProvider {
             tokio::select! {
                 biased;
                 _ = shutdown_rx.wait_for(|&s| s) => {
-                    return Err(HubError::ProviderOffline(self.id.clone()));
+                    return Err(self.offline_error());
                 }
                 res = tokio::time::timeout_at(deadline, &mut notified) => {
                     if res.is_err() {
@@ -729,7 +823,7 @@ impl McpProvider for DynamicProvider {
     fn online(&self) -> bool {
         self.lease
             .lock()
-            .map(|lease| !lease.offline && Instant::now() < lease.expires_at)
+            .map(|lease| lease.ended.is_none() && Instant::now() < lease.expires_at)
             .unwrap_or(false)
     }
 
@@ -893,10 +987,10 @@ impl McpProvider for DynamicProvider {
     async fn reap_idle(&self) -> bool {
         let transitioned = {
             let mut lease = self.lease.lock().expect("lease lock poisoned");
-            if lease.offline || Instant::now() < lease.expires_at {
+            if lease.ended.is_some() || Instant::now() < lease.expires_at {
                 false
             } else {
-                lease.offline = true;
+                lease.ended = Some(RegistrationEnd::LeaseExpired);
                 true
             }
         };
@@ -910,6 +1004,6 @@ impl McpProvider for DynamicProvider {
     }
 
     async fn shutdown(&self) {
-        self.mark_offline();
+        self.mark_offline(RegistrationEnd::Shutdown);
     }
 }

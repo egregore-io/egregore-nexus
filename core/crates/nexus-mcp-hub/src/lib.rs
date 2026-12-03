@@ -41,7 +41,7 @@ use crate::browser_pool::{PlaywrightPoolConfig, SharedPlaywrightProvider};
 use crate::builtin_bus::NexusBusProvider;
 use crate::dynamic::{
     DynamicProvider, DynamicToolDecl, HeartbeatResponse, RegisterDynamicProviderRequest,
-    RegisterDynamicProviderResponse,
+    RegisterDynamicProviderResponse, RegistrationEnd,
 };
 use crate::focus::FocusStore;
 use crate::session::SessionTable;
@@ -276,7 +276,7 @@ impl McpHub {
             (providers.remove(provider_id), dyn_map.remove(provider_id))
         };
         if let Some(d) = removed_dyn {
-            d.mark_offline();
+            d.mark_offline(RegistrationEnd::Unregistered);
         }
         if removed.is_some() {
             self.sessions.notify_tools_list_changed_all();
@@ -324,12 +324,15 @@ impl McpHub {
                     return Err(HubError::DuplicateProvider(id));
                 }
             }
+            if let Some(prev) = dyn_map.get(&id) {
+                provider.inherit_superseded(prev);
+            }
             let prev = dyn_map.insert(id.clone(), Arc::clone(&provider));
             providers.insert(id, provider as Arc<dyn McpProvider>);
             prev
         };
         if let Some(old) = old_dyn {
-            old.mark_offline();
+            old.mark_offline(RegistrationEnd::Replaced);
         }
         self.sessions.notify_tools_list_changed_all();
         Ok(resp)
@@ -385,7 +388,7 @@ impl McpHub {
             dyn_map.remove(provider_id)
         };
         if let Some(d) = removed {
-            d.mark_offline();
+            d.mark_offline(RegistrationEnd::Unregistered);
             self.sessions.notify_tools_list_changed_all();
         }
         Ok(())

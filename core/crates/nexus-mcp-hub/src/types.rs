@@ -251,6 +251,14 @@ pub enum HubError {
     ProviderNotFound(String),
     #[error("provider '{0}' is offline")]
     ProviderOffline(String),
+    /// A dynamic provider registration went offline because its lease lapsed before it was
+    /// renewed. The registration is gone; the publisher may register again.
+    #[error("provider '{0}' is offline: lease expired")]
+    LeaseExpired(String),
+    /// A dynamic provider registration went offline because a newer registration for the same
+    /// provider id replaced it. The publisher holding the old registration must not take it back.
+    #[error("provider '{0}' is offline: registration replaced")]
+    RegistrationReplaced(String),
     #[error("stale registration: {0}")]
     StaleRegistration(String),
     #[error("invalid arguments: {0}")]
@@ -282,6 +290,8 @@ impl HubError {
             HubError::SessionNotFound(_) => -32001,
             HubError::PermissionDenied(_) | HubError::SessionForbidden(_) => -32003,
             HubError::ProviderOffline(_)
+            | HubError::LeaseExpired(_)
+            | HubError::RegistrationReplaced(_)
             | HubError::ProviderNotFound(_)
             | HubError::VaultUnavailable(_) => -32004,
             HubError::Timeout(_) => -32005,
@@ -291,6 +301,39 @@ impl HubError {
             | HubError::Upstream(_)
             | HubError::Vault(_)
             | HubError::Internal(_) => -32000,
+        }
+    }
+
+    /// Stable machine-readable error code carried as `code` in Hub HTTP error bodies.
+    ///
+    /// Clients must branch on this value, never on the human `error` text. The dynamic provider
+    /// lifecycle codes are:
+    /// - `lease_expired`: the registration's lease lapsed before a heartbeat renewed it.
+    /// - `registration_replaced`: a newer registration for the same provider id exists
+    ///   (including any request naming a superseded `registrationId`).
+    /// - `provider_offline`: the registration ended for another reason (explicit unregister,
+    ///   Hub shutdown, or an offline provider with no recorded cause).
+    pub fn code(&self) -> &'static str {
+        match self {
+            HubError::InvalidIdentifier(_) => "invalid_identifier",
+            HubError::DuplicateProvider(_) => "duplicate_provider",
+            HubError::ToolNameCollision(_) => "tool_name_collision",
+            HubError::UnknownTool(_) => "unknown_tool",
+            HubError::ProviderNotFound(_) => "provider_not_found",
+            HubError::ProviderOffline(_) => "provider_offline",
+            HubError::LeaseExpired(_) => "lease_expired",
+            HubError::RegistrationReplaced(_) | HubError::StaleRegistration(_) => {
+                "registration_replaced"
+            }
+            HubError::InvalidArguments(_) => "invalid_arguments",
+            HubError::PermissionDenied(_) => "permission_denied",
+            HubError::SessionNotFound(_) => "session_not_found",
+            HubError::SessionForbidden(_) => "session_forbidden",
+            HubError::Timeout(_) => "timeout",
+            HubError::Upstream(_) => "upstream_error",
+            HubError::VaultUnavailable(_) => "vault_unavailable",
+            HubError::Vault(_) => "vault_error",
+            HubError::Internal(_) => "internal_error",
         }
     }
 }
