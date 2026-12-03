@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from .acp_transport import AcpFeatureError
     from .acp_extensions import NEXUS_SESSION_METHODS, NexusReception, NexusRequestSettled, nexus_extensions, nexus_session_event
     from .acp import AcpError, SessionAcp
+    from .mcp import Mcp, McpError
     from .reader import (
         BufferLimitError, Client, Delivery, EventStream, GatewayError, NexusError,
         ProtocolError, RetryPolicy, StreamGap, StreamLimits, StreamRemoteError,
@@ -24,6 +25,7 @@ __all__ = [
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
     "NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event",
     "AcpError", "SessionAcp",
+    "Mcp", "McpError",
     "BufferLimitError", "Client", "Delivery", "EventStream", "GatewayError", "NexusError",
     "ProtocolError", "RetryPolicy", "StreamGap", "StreamLimits", "StreamRemoteError",
     "StreamSource", "TransportError",
@@ -59,6 +61,9 @@ def __getattr__(name):
     elif name in ("NEXUS_SESSION_METHODS", "NexusReception", "NexusRequestSettled", "nexus_extensions", "nexus_session_event"):
         from . import acp_extensions
         value = getattr(acp_extensions, name)
+    elif name in ("Mcp", "McpError"):
+        from . import mcp
+        value = getattr(mcp, name)
     elif name in ("AcpError", "SessionAcp"):
         from . import acp
         value = getattr(acp, name)

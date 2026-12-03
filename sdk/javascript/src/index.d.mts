@@ -14,6 +14,8 @@ export class Client {
   readonly agents: { bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } } };
   /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
   readonly messaging: Messaging;
+  /** MCP tools through the Gateway's /api/mcp (client half). */
+  readonly mcp: Mcp;
   /** Fences synchronously, aborts HTTP waits, and joins owned duplex transports. Never rejects. */
   close(): Promise<void>;
 }
@@ -176,4 +178,30 @@ export class Messaging {
   leave(thread: string, options?: RequestOptions): Promise<Json>;
   members(options?: RequestOptions & { includeOffline?: boolean }): Promise<JsonObject[]>;
   whoami(options?: RequestOptions): Promise<JsonObject>;
+/** One tool as MCP tools/list describes it. */
+export interface McpTool {
+  name: string;
+  title?: string;
+  description: string;
+  inputSchema: { [key: string]: Json };
+  outputSchema?: { [key: string]: Json };
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+  [key: string]: Json | undefined;
+}
+/** MCP CallToolResult. A tool that ran and failed has isError: true. */
+export interface McpCallResult {
+  content: Json[];
+  isError?: boolean;
+  structuredContent?: Json;
+  [key: string]: Json | undefined;
+}
+export interface McpCallOptions extends RequestOptions { idempotencyKey?: string }
+/** The Gateway answered with a JSON-RPC error (unknown tool, bad arguments, provider offline...). */
+export class McpError extends Error { readonly code: number; readonly remoteMessage: string; readonly data?: Json }
+export class Mcp {
+  private constructor();
+  /** Every tool the caller may call; follows nextCursor. */
+  tools(options?: RequestOptions): Promise<McpTool[]>;
+  /** Call one tool by wire name; throws McpError when the Gateway refuses the call. */
+  call(name: string, args?: { [key: string]: Json } | null, options?: McpCallOptions): Promise<McpCallResult>;
 }

@@ -1,0 +1,122 @@
+{
+  "description": "Gateway POST /api/mcp (JSON-RPC 2.0) wire cases shared by the Python and JavaScript SDK tests. 'call' and 'kwargs' use Python names; the JavaScript tests map them to camelCase (idempotency_key -> idempotencyKey). Each case is a sequence of exchanges; JSON-RPC ids count from 1 per Mcp instance. Shapes verified against gateway/src/server/mcp/http.ts and gateway/src/routes/api/mcp.ts at 26bea721; result and error shapes match nexus-mcp-hub http.rs/types.rs at 84e131f3 (CallToolResult, tools/list wire tool, _meta.idempotencyKey).",
+  "version": 1,
+  "gateway": "http://gateway.test:4100",
+  "token": "fixture-token",
+  "cases": [
+    {
+      "name": "list tools",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+           {"name": "dm", "description": "Send a private direct message to another agent or human by name.",
+            "inputSchema": {"type": "object", "required": ["to", "message"], "properties": {"to": {"type": "string"}, "message": {"type": "string"}, "summary": {"type": "string"}}}},
+           {"name": "notes__search", "title": "Search notes", "description": "Search notes.",
+            "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}
+         ]}}}}
+      ],
+      "result": [
+        {"name": "dm", "description": "Send a private direct message to another agent or human by name.",
+         "inputSchema": {"type": "object", "required": ["to", "message"], "properties": {"to": {"type": "string"}, "message": {"type": "string"}, "summary": {"type": "string"}}}},
+        {"name": "notes__search", "title": "Search notes", "description": "Search notes.",
+         "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}
+      ]
+    },
+    {
+      "name": "list tools follows nextCursor",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "a", "description": "", "inputSchema": {"type": "object"}}], "nextCursor": "c2"}}}},
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"cursor": "c2"}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "b", "description": "", "inputSchema": {"type": "object"}}]}}}}
+      ],
+      "result": [
+        {"name": "a", "description": "", "inputSchema": {"type": "object"}},
+        {"name": "b", "description": "", "inputSchema": {"type": "object"}}
+      ]
+    },
+    {
+      "name": "call a tool",
+      "call": "call", "args": ["post", {"thread": "design", "message": "hello"}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "post", "arguments": {"thread": "design", "message": "hello"}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "{\n  \"messageId\": \"m_1\"\n}"}], "isError": false}}}}
+      ],
+      "result": {"content": [{"type": "text", "text": "{\n  \"messageId\": \"m_1\"\n}"}], "isError": false}
+    },
+    {
+      "name": "call with no arguments and an idempotency key",
+      "call": "call", "args": ["notes__search"], "kwargs": {"idempotency_key": "k1"},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "notes__search", "arguments": {}, "_meta": {"idempotencyKey": "k1"}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "{\"hits\":2}"}], "isError": false, "structuredContent": {"hits": 2}}}}}
+      ],
+      "result": {"content": [{"type": "text", "text": "{\"hits\":2}"}], "isError": false, "structuredContent": {"hits": 2}}
+    },
+    {
+      "name": "a tool that ran and failed is a result, not an exception",
+      "call": "call", "args": ["post", {"thread": "design"}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "post", "arguments": {"thread": "design"}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "missing required argument 'message'"}], "isError": true}}}}
+      ],
+      "result": {"content": [{"type": "text", "text": "missing required argument 'message'"}], "isError": true}
+    },
+    {
+      "name": "unknown tool is a JSON-RPC error",
+      "call": "call", "args": ["nope", {}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "nope", "arguments": {}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "unknown tool 'nope'"}}}}
+      ],
+      "error": {"type": "McpError", "code": -32601, "message": "unknown tool 'nope'"}
+    },
+    {
+      "name": "offline provider is a JSON-RPC error (hub code -32004)",
+      "call": "call", "args": ["notes__search", {}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "notes__search", "arguments": {}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32004, "message": "provider 'notes' is offline", "data": {"providerId": "notes"}}}}}
+      ],
+      "error": {"type": "McpError", "code": -32004, "message": "provider 'notes' is offline", "data": {"providerId": "notes"}}
+    },
+    {
+      "name": "missing Principal is an HTTP error",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 401, "body": {"error": {"code": "unauthorized", "message": "missing or invalid Principal"}}}}
+      ],
+      "error": {"type": "GatewayError", "status": 401}
+    },
+    {
+      "name": "mismatched response id is refused",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 7, "result": {"tools": []}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    },
+    {
+      "name": "malformed tools/call result is refused",
+      "call": "call", "args": ["post", {}], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "post", "arguments": {}}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"content": "text"}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    },
+    {
+      "name": "malformed tools/list result is refused",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"description": "no name"}]}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    }
+  ]
+}
