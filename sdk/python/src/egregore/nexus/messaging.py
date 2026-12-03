@@ -60,10 +60,20 @@ class Messaging:
         client = self._client()
         if client._closed:
             raise RuntimeError('client is closed')
+        # Enrolled like ACP requests, so Client.close() cancels calls in flight.
+        task = asyncio.create_task(self._http(client, method, path, params, body))
+        client._acp_requests.add(task)
         try:
-            return await asyncio.wait_for(self._http(client, method, path, params, body), timeout=_DEADLINE_S)
+            return await asyncio.wait_for(task, timeout=_DEADLINE_S)
         except (TimeoutError, asyncio.TimeoutError) as error:
             raise TransportError('Gateway deadline exceeded; a send may still have been accepted; not retried') from error
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if client._closed and task.cancelled() and not (current and current.cancelling()):
+                raise RuntimeError('client is closed; a send may still have been accepted') from None
+            raise
+        finally:
+            client._acp_requests.discard(task)
 
     @staticmethod
     async def _http(client, method, path, params, body):
@@ -238,4 +248,3 @@ class Messaging:
     async def whoami(self) -> dict:
         """The caller's own identity as the Gateway sees it."""
         return self._object(await self._request('GET', '/whoami'))
-

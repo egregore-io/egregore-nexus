@@ -170,7 +170,9 @@ export class Messaging {
     return list(await this.#request('GET', path, { query, signal }));
   }
   /** A thread's messages: the newest page, a page `before` a cursor, or the page `after` one.
-   * `waitMs` (with `after`) long-polls up to 30 s for the next message. */
+   * `waitMs` (with `after`) long-polls up to 30 s for the next message. `afterRowid` breaks ties between
+   * messages with the same timestamp. Both are passed through as given; a Gateway read path that does not
+   * support one ignores it. */
   async threadHistory(thread, options) { return this.#history('/threads/' + segment(thread, 'thread') + '/history', options); }
   /** The caller's DM history with one member, paged like `threadHistory`. */
   async dmHistory(member, options) { return this.#history('/dms/' + segment(member, 'name') + '/history', options); }
