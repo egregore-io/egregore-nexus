@@ -677,12 +677,12 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       }),
     );
     expect(deskHistoryRes.status).toBe(200);
-    const deskThreadRows = (await deskHistoryRes.json()) as Array<{ fromName?: string; body: string }>;
+    const deskThreadRows = (await deskHistoryRes.json()) as Array<{ from: string; body: string }>;
     expect(deskThreadRows).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ fromName: "claude@box2", body: "status green via post" }),
-        expect.objectContaining({ fromName: "claude@box2", body: "status green via explicit reply" }),
-        expect.objectContaining({ fromName: "claude@box2", body: "status green via context reply" }),
+        expect.objectContaining({ from: "claude@box2", body: "status green via post" }),
+        expect.objectContaining({ from: "claude@box2", body: "status green via explicit reply" }),
+        expect.objectContaining({ from: "claude@box2", body: "status green via context reply" }),
       ]),
     );
     expect(deskThreadRows.some((r) => r.body === "must not send without reply context")).toBe(false);
@@ -1374,11 +1374,11 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       }),
     );
     expect(box2HistoryRes.status).toBe(200);
-    const box2History = (await box2HistoryRes.json()) as Array<{ fromName?: string; body: string }>;
+    const box2History = (await box2HistoryRes.json()) as Array<{ from: string; body: string }>;
     expect(box2History).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ fromName: "Earl@desk", body: "hello from desk" }),
-        expect.objectContaining({ fromName: "claude", body: "hello from claude" }),
+        expect.objectContaining({ from: "Earl@desk", body: "hello from desk" }),
+        expect.objectContaining({ from: "claude", body: "hello from claude" }),
       ]),
     );
 
@@ -1388,11 +1388,11 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       }),
     );
     expect(deskHistoryRes.status).toBe(200);
-    const deskHistory = (await deskHistoryRes.json()) as Array<{ fromName?: string; body: string }>;
+    const deskHistory = (await deskHistoryRes.json()) as Array<{ from: string; body: string }>;
     expect(deskHistory).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ fromName: "Earl", body: "hello from desk" }),
-        expect.objectContaining({ fromName: "claude@box2", body: "hello from claude" }),
+        expect.objectContaining({ from: "Earl", body: "hello from desk" }),
+        expect.objectContaining({ from: "claude@box2", body: "hello from claude" }),
       ]),
     );
   });
