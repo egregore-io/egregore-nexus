@@ -49,8 +49,10 @@ The native workflow builds and tests `darwin-arm64` on `macos-15` and `darwin-x6
 `macos-15-intel`. It verifies the final ad-hoc signature and saves each binary as a standalone
 archive with SHA-256 checksums. Both binaries also ship in the same multi-platform npm CLI
 tarball. Candidate jobs install all three npm tarballs in a clean prefix, run the installed
-CLI, and start, health-check, and stop an isolated daemon and loopback Gateway. Provider
-sessions, login-item behavior, and GUI notarization require separate qualification.
+CLI, install the daemon LaunchAgent, and restart it through `nexus daemon start`. The
+jobs health-check the loopback Gateway and deliver a DM and reply through a scripted
+`other` client. Cleanup stops the Gateway and removes the LaunchAgent. Provider
+sessions, automatic startup after login, and GUI notarization require separate qualification.
 
 Publication is manual. Run the candidate checks first, publish the exact tarballs under a
 non-latest tag, and run clean registry checks on both Macs for the exact version. After

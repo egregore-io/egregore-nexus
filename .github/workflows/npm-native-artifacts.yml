@@ -277,7 +277,7 @@ jobs:
         run: |
           node scripts/nexus-macos-npm-install-smoke.mjs --mode candidate \
             --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
-            --tarballs dist/npm --runtime required --output "dist/macos-candidate-${{ matrix.arch }}.json"
+            --tarballs dist/npm --runtime launchd-e2e --output "dist/macos-candidate-${{ matrix.arch }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -151,7 +151,7 @@ grep -Fq 'rust_target: aarch64-apple-darwin' "$WORKFLOW"
 grep -Fq 'rust_target: x86_64-apple-darwin' "$WORKFLOW"
 grep -Fq 'needs: npm-tarballs' "$WORKFLOW"
 grep -Fq -- '--mode candidate' "$WORKFLOW"
-grep -Fq -- '--runtime required' "$WORKFLOW"
+grep -Fq -- '--runtime launchd-e2e' "$WORKFLOW"
 grep -Fq 'codesign --verify --strict' "$WORKFLOW"
 grep -Fq 'nexus-release-${{ matrix.target }}' "$WORKFLOW"
 for target in darwin-arm64 darwin-x64; do

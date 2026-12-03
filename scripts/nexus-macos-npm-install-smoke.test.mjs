@@ -32,6 +32,7 @@ test('arguments enforce SemVer, native architectures, and unambiguous install mo
   assert.throws(() => parseArgs(args.map((v) => v === '/tmp/receipt.json' ? '' : v)), /output/);
   assert.throws(() => parseArgs([...args, '--arch', 'x64']), /duplicate/);
   assert.equal(parseArgs([...args, '--runtime', 'required']).runtime, 'required');
+  assert.equal(parseArgs([...args, '--runtime', 'launchd-e2e']).runtime, 'launchd-e2e');
   assert.throws(() => parseArgs([...args, '--runtime', 'optional']), /runtime/);
   assert.throws(() => parseArgs([...args, '--selector', 'latest']), /selector/);
   const registry = ['--mode', 'registry', '--version', '1.2.3-rc.1+build.9', '--arch', 'x64', '--output', '/tmp/r'];
@@ -163,6 +164,68 @@ test('runtime smoke verifies loopback and tears down both services after failed 
   ]);
   assert.equal(fs.existsSync(runtimeCalls[0].home), false);
   assert.equal(JSON.parse(fs.readFileSync(f.options.output)).runtime.status, 'failed');
+});
+
+test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', async (t) => {
+  const { runSmoke } = await load();
+  const f = fixture(t);
+  const installRun = f.deps.run;
+  const commands = [];
+  let pid = 400;
+  let running = false;
+  f.deps.githubHosted = true;
+  f.deps.run = (command, argv, options) => {
+    const home = options.env.NEXUS_HOME;
+    if (!home) return installRun(command, argv, options);
+    commands.push([command.split('/').at(-1), ...argv]);
+    const plist = join(home, 'Library/LaunchAgents/io.egregore.nexus.daemon.plist');
+    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    if (command === '/bin/launchctl') {
+      return running && argv[1].endsWith('.daemon')
+        ? ok(`pid = ${pid}\n`)
+        : { status: 113, stdout: '', stderr: '' };
+    }
+    if (argv[0] === 'daemon') {
+      if (argv[1] === 'install') {
+        fs.mkdirSync(join(home, 'Library/LaunchAgents'), { recursive: true });
+        fs.writeFileSync(plist, '');
+      }
+      if (['install', 'start'].includes(argv[1])) {
+        running = true;
+        fs.writeFileSync(join(home, 'daemon.pid'), String(++pid));
+        fs.writeFileSync(join(home, 'daemon-ipc.sock'), '');
+      }
+      if (argv[1] === 'stop') running = false;
+      if (argv[1] === 'uninstall') fs.unlinkSync(plist);
+    }
+    if (argv[0] === 'gateway' && argv[1] === 'start') {
+      fs.writeFileSync(join(home, 'gateway.json'), '{"url":"http://127.0.0.1:31928"}');
+    }
+    if (argv[0]?.endsWith('/nexus-macos-echo-smoke.mjs')) {
+      return ok('{"harness":"other","requestId":"m_request","replyId":"m_reply"}');
+    }
+    return ok();
+  };
+  const receipt = runSmoke({ ...f.options, runtime: 'launchd-e2e' }, f.deps);
+  assert.equal(receipt.runtime.status, 'passed');
+  assert.equal(receipt.runtime.launchd.installedPid, '401');
+  assert.equal(receipt.runtime.launchd.startedPid, '402');
+  assert.deepEqual(receipt.runtime.echo, { harness: 'other', requestId: 'm_request', replyId: 'm_reply' });
+  assert.deepEqual(commands.filter(([command]) => command === 'nexus'), [
+    ['nexus', 'daemon', 'install'], ['nexus', 'daemon', 'stop'], ['nexus', 'daemon', 'start'],
+    ['nexus', 'gateway', 'start'], ['nexus', 'gateway', 'stop', '--force'],
+    ['nexus', 'daemon', 'stop'], ['nexus', 'daemon', 'uninstall'],
+  ]);
+  assert.equal(running, false);
+});
+
+test('LaunchAgent mode refuses hosts outside GitHub-hosted Actions', async (t) => {
+  const { runSmoke } = await load();
+  const f = fixture(t);
+  assert.throws(() => runSmoke({ ...f.options, runtime: 'launchd-e2e' }, {
+    ...f.deps, githubHosted: false,
+  }), /GitHub-hosted/);
+  assert.deepEqual(f.calls, []);
 });
 
 test('registry fixture queries exact public dist metadata for all three packages', async (t) => {

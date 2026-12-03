@@ -102,7 +102,8 @@ v0.1.0 supports fresh stores only. The release gate must prove:
   the expected Mach-O architecture and a valid ad-hoc signature.
 - Confirm the single npm CLI tarball contains both Darwin executables. Retain a passing
   clean-prefix smoke receipt on each Mac runner for the same three npm tarballs. It
-  covers `nexus --version`, daemon start and stop, and loopback Gateway health.
+  covers `nexus --version`, LaunchAgent install and restart, loopback Gateway health,
+  a model-free DM and reply, and LaunchAgent removal.
 - After staging the npm tarballs on a non-latest tag, run the exact-version registry
   workflow on both Macs. Repeat with the bare umbrella install after promoting `latest`.
 
