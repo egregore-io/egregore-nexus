@@ -55,6 +55,15 @@ class Nexus:
             self._client = Client(self.url, self._resolve(self._token, TOKEN_ENV, 'token'))
         return self._client
 
+    @property
+    def messaging(self):
+        """Typed bus calls (post, DM, history, threads, membership, presence).
+
+        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        """
+        from .messaging import Messaging
+        return Messaging(lambda: self.client)
+
     async def close(self) -> None:
         """Close what this object opened. Safe to call when nothing was opened; reusable after."""
         client, self._client = self._client, None

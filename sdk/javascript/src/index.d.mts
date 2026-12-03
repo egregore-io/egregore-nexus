@@ -5,11 +5,15 @@ export interface AcpState { version: 1; binding: Binding; backend: 'acp' | 'head
 export interface Models { version: 1; binding: Binding; configOptions: Json[]; selectors: Json[]; configured: Json[]; methods: string[]; availability: 'available' | 'unsupported'; reason: string | null }
 export class GatewayError extends Error { statusCode: number }
 export class ProtocolError extends Error {}
+/** The Gateway was not reached or missed the 35 s deadline; a send may still have been accepted. Not retried. */
+export class TransportError extends Error {}
 export class AcpError extends Error { code: number; data?: Json }
 export class Client {
   constructor(gateway: string, token: string, options?: { fetch?: typeof globalThis.fetch });
   readonly sessions: { bind(agentId: string, sessionId: string): { acp: SessionAcp } };
   readonly agents: { bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } } };
+  /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
+  readonly messaging: Messaging;
   /** Fences synchronously, aborts HTTP waits, and joins owned duplex transports. Never rejects. */
   close(): Promise<void>;
 }
@@ -134,4 +138,40 @@ export class SessionAcp {
   setConfigOption(configId: string, value: string | boolean, options?: RequestOptions): Promise<{ configOptions: Json[] }>;
   setMode(modeId: string, options?: RequestOptions): Promise<Record<string, Json>>;
   cancel(options?: RequestOptions): Promise<void>;
+}
+
+export type JsonObject = { [key: string]: Json };
+export interface SendOptions extends RequestOptions {
+  summary?: string;
+  mention?: readonly string[];
+  /** Set it when the caller may retry a send whose outcome is unknown. */
+  idempotencyKey?: string;
+}
+export interface SendAck extends JsonObject { messageId: string }
+/** `before` pages backward, `after` forward; `afterRowid` and `waitMs` (0..30000) require `after`. */
+export type HistoryOptions = RequestOptions & { limit?: number } & (
+  | { before?: number | string; after?: undefined; afterRowid?: undefined; waitMs?: undefined }
+  | { before?: undefined; after: number | string; afterRowid?: number; waitMs?: number });
+export interface ThreadRoster extends JsonObject { members: Json[] }
+/** Gateway `/api/v1` messaging. Every call is one request, never retried; argument errors throw TypeError before sending,
+ * non-2xx throws GatewayError, a wrong response shape throws ProtocolError. */
+export class Messaging {
+  private constructor();
+  post(thread: string, body: string, options?: SendOptions): Promise<SendAck>;
+  dm(name: string, body: string, options?: SendOptions): Promise<SendAck>;
+  dmById(agentId: string, body: string, options?: SendOptions): Promise<SendAck>;
+  publish(topic: string, body: string, options?: SendOptions): Promise<SendAck>;
+  reply(body: string, options?: SendOptions): Promise<SendAck>;
+  read(messageId: string, options?: RequestOptions): Promise<JsonObject>;
+  threadHistory(thread: string, options?: HistoryOptions): Promise<JsonObject[]>;
+  dmHistory(name: string, options?: HistoryOptions): Promise<JsonObject[]>;
+  threads(options?: RequestOptions): Promise<JsonObject[]>;
+  createThread(name: string, options?: RequestOptions & { members?: readonly string[] }): Promise<Json>;
+  threadMembers(thread: string, options?: RequestOptions): Promise<ThreadRoster>;
+  addMember(thread: string, member: string, options?: RequestOptions): Promise<Json>;
+  removeMember(thread: string, member: string, options?: RequestOptions): Promise<Json>;
+  join(thread: string, options?: RequestOptions): Promise<Json>;
+  leave(thread: string, options?: RequestOptions): Promise<Json>;
+  members(options?: RequestOptions & { includeOffline?: boolean }): Promise<JsonObject[]>;
+  whoami(options?: RequestOptions): Promise<JsonObject>;
 }

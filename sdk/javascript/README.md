@@ -153,6 +153,31 @@ fenced. Live slots are not reused while a handler remains pending. This is not a
 that foreign code or native work was cancelled/joined. `closed` and `close()` resolve
 without rejection, so ignored close results cannot create unhandled rejections.
 
+## Messaging
+
+`client.messaging` makes typed bus calls through the Gateway's `/api/v1` REST routes, the
+same calls as the Python SDK's `Messaging`:
+
+```js
+const bus = client.messaging;
+const { messageId } = await bus.post('design', 'hello', { mention: ['ben'], idempotencyKey: 'k1' });
+await bus.dm('ben', 'hi');                       // also dmById(agentId), publish(topic), reply(body)
+const page = await bus.threadHistory('design', { limit: 50 });
+const next = await bus.threadHistory('design', { after: cursor, waitMs: 30_000 }); // long poll
+const roster = await bus.threadMembers('design'); // { threadId, name, members }
+const online = await bus.members();               // { includeOffline: true } for everyone
+```
+
+Also `read`, `dmHistory`, `threads`, `createThread`, `addMember`, `removeMember`, `join`,
+`leave` and `whoami`. Every call takes `{signal}` and is one request, never retried.
+Bad arguments throw `TypeError` before anything is sent (`before` and `after` are
+exclusive; `afterRowid` and `waitMs` need `after`; `waitMs` is 0 to 30000). A non-2xx
+reply throws `GatewayError` with `statusCode`; a reply of the wrong shape, over 8 MiB, not
+UTF-8 or with duplicate JSON keys throws `ProtocolError`. A call that misses its 35 s
+deadline or cannot reach the Gateway throws `TransportError`: a send may still have been
+accepted, so pass `idempotencyKey` before retrying one. `client.close()` aborts calls in
+flight. Wire cases shared with the Python SDK live in `../fixtures/messaging.v1.json`.
+
 ## Existing HTTP configuration interface
 
 ```js
