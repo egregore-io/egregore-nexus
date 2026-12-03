@@ -83,7 +83,7 @@ function workspaceDetails(cargo) {
     throw new VersionError("Cargo workspace must contain at least one member");
   }
 
-  const names = new Set();
+  const manifests = new Map();
   for (const member of members) {
     if (typeof member !== "string" || member.includes("*")) {
       throw new VersionError(`unsupported Cargo workspace member: ${String(member)}`);
@@ -92,12 +92,12 @@ function workspaceDetails(cargo) {
     const manifest = readRequired(relative);
     const nameMatch = manifest.match(/^name = "([^"]+)"$/m);
     if (!nameMatch) throw new VersionError(`${relative} must declare one package name`);
-    if (names.has(nameMatch[1])) {
+    if (manifests.has(nameMatch[1])) {
       throw new VersionError(`duplicate Cargo workspace package name: ${nameMatch[1]}`);
     }
-    names.add(nameMatch[1]);
+    manifests.set(nameMatch[1], relative);
   }
-  return names;
+  return manifests;
 }
 
 function transformCargo(cargo, version) {
@@ -125,6 +125,17 @@ function transformCargo(cargo, version) {
   if (pins === 0) throw new VersionError("Cargo workspace has no exact internal path pins");
   transformed = `${before}${updatedSection}${after}`;
   return transformed;
+}
+
+function transformCargoMember(manifest, packageName, version) {
+  // Some crates enable test-support through an exact self dev-dependency.
+  // Unlike a workspace dependency, its version lives in the member manifest.
+  return manifest.replace(/^([A-Za-z0-9_-]+)\s*=\s*\{[^\n]+\}$/gm, (line, dependency) => {
+    if (dependency !== packageName || !/\bpath\s*=\s*"\."/.test(line)) return line;
+    return line.replace(/(\bversion\s*=\s*")=[^"]+(")/, (_match, prefix, suffix) =>
+      `${prefix}=${version}${suffix}`,
+    );
+  });
 }
 
 function transformCargoLock(lock, workspaceNames, version) {
@@ -183,13 +194,17 @@ function transformations() {
   const version = canonicalVersion();
   const originals = new Map(VERSION_FILES.map((relative) => [relative, readRequired(relative)]));
   const cargo = originals.get("core/Cargo.toml");
-  const workspaceNames = workspaceDetails(cargo);
+  const workspace = workspaceDetails(cargo);
+  for (const relative of workspace.values()) originals.set(relative, readRequired(relative));
   const outputs = new Map(originals);
   outputs.set("core/Cargo.toml", transformCargo(cargo, version));
   outputs.set(
     "core/Cargo.lock",
-    transformCargoLock(originals.get("core/Cargo.lock"), workspaceNames, version),
+    transformCargoLock(originals.get("core/Cargo.lock"), new Set(workspace.keys()), version),
   );
+  for (const [name, relative] of workspace) {
+    outputs.set(relative, transformCargoMember(originals.get(relative), name, version));
+  }
   for (const relative of JSON_MANIFESTS) {
     outputs.set(relative, transformJson(relative, originals.get(relative), version));
   }
