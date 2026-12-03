@@ -5,9 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { AcpChannel } from './acp-channel.mjs';
 import { Messaging, DEADLINE_MS, readGatewayJson } from './messaging.mjs';
 export { Messaging } from './messaging.mjs';
+import { Mcp } from './mcp.mjs';
 export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
 export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp-extensions.mjs';
 export { JsonNumber, AcpProtocolError, parseAcpJson, parseAcpMessage, stringifyAcpJson } from './acp-json.mjs';
+export { Mcp, McpError } from './mcp.mjs';
 
 export class GatewayError extends Error {
   constructor(statusCode) { super(`Gateway returned HTTP ${statusCode}; not retried`); this.name = 'GatewayError'; this.statusCode = statusCode; }
@@ -42,6 +44,7 @@ export class Client {
       identifier(agentId, 'agentId'); identifier(sessionId, 'expectedSessionId');
       return Object.freeze({ acp: Object.freeze({ connect: options => this.#connect(agentId, sessionId, options) }) });
     } });
+    this.mcp = new Mcp({ gateway: this.#gateway, token: this.#token, fetch: this.#fetch, isClosed: () => this.#closed, active: this.#active });
     // Typed bus calls; the request closure keeps the token private to this Client.
     this.messaging = new Messaging((method, path, options) => this.#request(method, path, options));
   }

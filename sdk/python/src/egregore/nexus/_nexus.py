@@ -64,6 +64,15 @@ class Nexus:
         from .messaging import Messaging
         return Messaging(lambda: self.client)
 
+    @property
+    def mcp(self):
+        """MCP tools through the Gateway (``tools()``, ``call()``).
+
+        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        """
+        from .mcp import Mcp
+        return Mcp(lambda: self.client)
+
     async def close(self) -> None:
         """Close what this object opened. Safe to call when nothing was opened; reusable after."""
         client, self._client = self._client, None
