@@ -57,6 +57,25 @@ pub fn headed_pty_args_with_identity(
     ]
 }
 
+/// Headed (TUI) PTY args for codex using the single `"nexus-bus"` MCP Hub entry + launch-local
+/// suppression (`-c` overrides only, zero tokens in `argv`).
+pub fn headed_pty_args_with_mcp_hub(hub: &nexus_common::McpHubLaunchConfig) -> Vec<String> {
+    let mut args = headed_cli_args_with_mcp_hub(hub);
+    args.push("--dangerously-bypass-approvals-and-sandbox".into());
+    args
+}
+
+/// Headed CLI (`nexus launch codex`) args using the single `"nexus-bus"` MCP Hub entry +
+/// launch-local suppression (`-c` overrides only, zero tokens in `argv`).
+pub fn headed_cli_args_with_mcp_hub(hub: &nexus_common::McpHubLaunchConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    for override_arg in crate::app_server::supervisor::codex_mcp_hub_config_overrides(hub) {
+        args.push("-c".into());
+        args.push(override_arg);
+    }
+    args
+}
+
 /// Headed CLI (`nexus launch codex`) args. DISTINCT from `headed_pty_args`: two
 /// separate `-c` overrides, NO bypass flag. IDENTICAL to the former lifecycle codex
 /// arm (build_harness_command). Preserved as-is; not unified with the PTY form.

@@ -10,4 +10,5 @@ pub mod native;
 pub mod skill;
 
 pub use harness::hermes_command;
+pub use harness::hermes_command_in_context;
 pub use harness::HermesAdapter;

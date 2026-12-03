@@ -159,3 +159,10 @@ impl CommandOutputExt for Command {
         }
     }
 }
+
+#[test]
+fn launch_local_hook_captures_post_model_switch() {
+    let dir = temp_dir("model-switch");
+    assert!(settings_hooks(&dir)["PostModelSwitch"].is_array());
+    std::fs::remove_dir_all(dir).unwrap();
+}

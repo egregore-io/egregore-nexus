@@ -279,3 +279,330 @@ fn old_projection_settlement_cannot_replace_newer_native_terminal() {
     tracker.record_turn_start_acceptance("thread", "t2");
     assert_eq!(tracker.active_turn_id("thread"), None);
 }
+
+#[tokio::test]
+async fn t549_codex_rollout_offset_fence_isolates_repeat_ping_and_normalizes_crlf() {
+    let dir = std::env::temp_dir().join(format!("nexus-codex-unit-t549-{}", std::process::id()));
+    let sessions = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join("rollout-fake-thread.jsonl");
+    std::fs::write(
+        &rollout,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":"fake-thread"}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"ping\nline2"}}),
+        ),
+    )
+    .unwrap();
+    let meta = std::fs::symlink_metadata(&rollout).unwrap();
+    let before_offset = meta.len();
+    let file_id = crate::app_server::bridge::rollout_file_identity(&meta);
+    let tracker = CodexTurnTracker::default();
+    tracker.set_rollout_source("fake-thread", Some(sessions), Some(rollout.clone()));
+
+    let queued = tracker.queue_accepted_user_input_echo("fake-thread", "ping\r\nline2".into());
+    tracker.record_accepted_user_input_echo_for_queued(&queued, "t1");
+
+    // Pre-existing rollout row before snapshot must never confirm the new submission.
+    assert!(tracker
+        .take_rollout_user_message("fake-thread", "ping\nline2", before_offset, Some(&file_id))
+        .is_empty());
+
+    // A row written strictly after snapshot confirms exact normalized text even with CRLF -> LF.
+    let confirmed = tracker.take_rollout_user_message(
+        "fake-thread",
+        "ping\nline2",
+        before_offset + 64,
+        Some(&file_id),
+    );
+    assert_eq!(
+        confirmed,
+        vec![(Some("t1".to_string()), "ping\r\nline2".to_string())]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r1_codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
+    use nexus_common::input_receipt::{parse_rfc3339_timestamp, InputReceiptKind, RowTimestamp};
+    use nexus_common::time::format_rfc3339_ns;
+
+    let dir = std::env::temp_dir().join(format!("nexus-codex-unit-r1-{}", std::process::id()));
+    let sessions = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join("rollout-fake-thread.jsonl");
+    std::fs::write(
+        &rollout,
+        serde_json::json!({"type":"session_meta","payload":{"id":"fake-thread"}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    let tracker = CodexTurnTracker::default();
+    tracker.set_rollout_source("fake-thread", Some(sessions), Some(rollout.clone()));
+
+    let q1 = tracker.queue_accepted_user_input_echo("fake-thread", "ping".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q1, "t1");
+    let after_reg_ns = nexus_common::time::now_ns();
+    let older_ts_raw = format_rfc3339_ns(after_reg_ns - 5_000_000_000);
+    let older_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-old".into()),
+        text: "ping".into(),
+        raw_timestamp: Some(older_ts_raw.clone()),
+        timestamp: parse_rfc3339_timestamp(&older_ts_raw),
+        end_offset: 256,
+        file_id: Some("rotated-file".into()),
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("fake-thread", &older_row)
+        .is_empty());
+
+    // Coarse whole-second same-second timestamp on a rotated file must fail closed.
+    let same_sec = after_reg_ns.div_euclid(1_000_000_000);
+    let coarse_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-coarse".into()),
+        text: "ping".into(),
+        raw_timestamp: Some(format_rfc3339_ns(same_sec * 1_000_000_000)),
+        timestamp: Some(RowTimestamp::from_unix_ns(same_sec * 1_000_000_000, false)),
+        end_offset: 320,
+        file_id: Some("rotated-file".into()),
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("fake-thread", &coarse_row)
+        .is_empty());
+
+    // Missing timestamp on rotated file must fail closed.
+    let no_ts_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-no-ts".into()),
+        text: "ping".into(),
+        raw_timestamp: None,
+        timestamp: None,
+        end_offset: 384,
+        file_id: Some("rotated-file".into()),
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("fake-thread", &no_ts_row)
+        .is_empty());
+
+    // Fresh post-registration subsecond timestamp on rotated file confirms once.
+    let fresh_ns = after_reg_ns + 50_000;
+    let fresh_raw = format_rfc3339_ns(fresh_ns);
+    let fresh_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-fresh-1".into()),
+        text: "ping".into(),
+        raw_timestamp: Some(fresh_raw.clone()),
+        timestamp: parse_rfc3339_timestamp(&fresh_raw),
+        end_offset: 448,
+        file_id: Some("rotated-file".into()),
+    };
+    assert_eq!(
+        tracker.take_rollout_user_message_row("fake-thread", &fresh_row),
+        vec![(
+            Some("t1".into()),
+            InputReceiptKind::exact_prompt(),
+            "ping".into()
+        )]
+    );
+
+    // Registering another identical pending input and replaying the same row even in a third
+    // rotated file must fail the persistent single-consumption fence.
+    let q2 = tracker.queue_accepted_user_input_echo("fake-thread", "ping".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q2, "t2");
+    let replayed = crate::app_server::turn_completion::RolloutUserMessageRow {
+        end_offset: 128,
+        file_id: Some("rotated-file-2".into()),
+        ..fresh_row
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("fake-thread", &replayed)
+        .is_empty());
+
+    // A genuinely new second row confirms the second pending input.
+    let fresh_ns_2 = nexus_common::time::now_ns() + 50_000;
+    let fresh_raw_2 = format_rfc3339_ns(fresh_ns_2);
+    let fresh_row_2 = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-fresh-2".into()),
+        text: "ping".into(),
+        raw_timestamp: Some(fresh_raw_2.clone()),
+        timestamp: parse_rfc3339_timestamp(&fresh_raw_2),
+        end_offset: 256,
+        file_id: Some("rotated-file-2".into()),
+    };
+    assert_eq!(
+        tracker.take_rollout_user_message_row("fake-thread", &fresh_row_2),
+        vec![(
+            Some("t2".into()),
+            InputReceiptKind::exact_prompt(),
+            "ping".into()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r2_codex_exact_prompt_rejects_quoted_nexus_with_edited_body_while_bus_matches_id() {
+    let tracker = CodexTurnTracker::default();
+    let quoted = "<nexus id=\"m_example\">ORIGINAL</nexus>".to_string();
+    let q_exact = tracker.queue_accepted_user_input_echo("t-r2", quoted.clone());
+    tracker.record_accepted_user_input_echo_for_queued(&q_exact, "turn-exact");
+    assert!(tracker
+        .take_accepted_user_input_echoes(
+            "t-r2",
+            "turn-exact",
+            "<nexus id=\"m_example\">CHANGED</nexus>",
+        )
+        .is_empty());
+    assert_eq!(
+        tracker.take_accepted_user_input_echoes("t-r2", "turn-exact", &quoted),
+        vec![quoted.clone()]
+    );
+
+    let q_bus = tracker.queue_bus_accepted_user_input_echo("t-r2", quoted.clone());
+    tracker.record_accepted_user_input_echo_for_queued(&q_bus, "turn-bus");
+    assert_eq!(
+        tracker.take_accepted_user_input_echoes(
+            "t-r2",
+            "turn-bus",
+            "<nexus id=\"m_example\">CHANGED</nexus>",
+        ),
+        vec![quoted]
+    );
+}
+
+#[test]
+fn r3_codex_exact_prompt_preserves_leading_and_trailing_spaces() {
+    let tracker = CodexTurnTracker::default();
+    let padded = "  keep spaces  \n".to_string();
+    let q = tracker.queue_accepted_user_input_echo("t-r3", padded.clone());
+    tracker.record_accepted_user_input_echo_for_queued(&q, "turn-r3");
+    assert!(tracker
+        .take_accepted_user_input_echoes("t-r3", "turn-r3", "keep spaces")
+        .is_empty());
+    assert_eq!(
+        tracker.take_accepted_user_input_echoes("t-r3", "turn-r3", "  keep spaces  \r\n"),
+        vec![padded]
+    );
+}
+
+#[test]
+fn r1_codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
+    use nexus_common::input_receipt::{parse_rfc3339_timestamp, InputReceiptKind, RowTimestamp};
+    use nexus_common::time::format_rfc3339_ns;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-codex-unit-r1-same-inode-{}",
+        std::process::id()
+    ));
+    let sessions = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join("rollout-same-thread.jsonl");
+    std::fs::write(
+        &rollout,
+        serde_json::json!({"type":"session_meta","payload":{"id":"same-thread"}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    let meta = std::fs::symlink_metadata(&rollout).unwrap();
+    let before_offset = meta.len();
+    let same_fid = crate::app_server::bridge::rollout_file_identity(&meta);
+
+    let (tracker, same_sec, after_reg_ns) = loop {
+        let tracker = CodexTurnTracker::default();
+        tracker.set_rollout_source("same-thread", Some(sessions.clone()), Some(rollout.clone()));
+        let before_sec = nexus_common::time::now_ns().div_euclid(1_000_000_000);
+        let q1 = tracker.queue_accepted_user_input_echo("same-thread", "same-ping".into());
+        tracker.record_accepted_user_input_echo_for_queued(&q1, "t1");
+        let after_ns = nexus_common::time::now_ns();
+        if before_sec == after_ns.div_euclid(1_000_000_000) {
+            break (tracker, before_sec, after_ns);
+        }
+    };
+
+    // Same-inode append past EOF with explicitly older sub-second timestamp must be rejected.
+    let older_raw = format_rfc3339_ns(after_reg_ns - 5_000_000_000);
+    let stale_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-same-old".into()),
+        text: "same-ping".into(),
+        raw_timestamp: Some(older_raw.clone()),
+        timestamp: parse_rfc3339_timestamp(&older_raw),
+        end_offset: before_offset + 64,
+        file_id: Some(same_fid.clone()),
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("same-thread", &stale_row)
+        .is_empty());
+
+    // Same-inode append past EOF with strictly older coarse second must be rejected.
+    let prev_sec = same_sec - 1;
+    let prev_coarse_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-same-prev-coarse".into()),
+        text: "same-ping".into(),
+        raw_timestamp: Some(format_rfc3339_ns(prev_sec * 1_000_000_000)),
+        timestamp: Some(RowTimestamp::from_unix_ns(prev_sec * 1_000_000_000, false)),
+        end_offset: before_offset + 96,
+        file_id: Some(same_fid.clone()),
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("same-thread", &prev_coarse_row)
+        .is_empty());
+
+    // Same-inode append past EOF with coarse same-second timestamp confirms t1.
+    let coarse_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-same-coarse".into()),
+        text: "same-ping".into(),
+        raw_timestamp: Some(format_rfc3339_ns(same_sec * 1_000_000_000)),
+        timestamp: Some(RowTimestamp::from_unix_ns(same_sec * 1_000_000_000, false)),
+        end_offset: before_offset + 128,
+        file_id: Some(same_fid.clone()),
+    };
+    assert_eq!(
+        tracker.take_rollout_user_message_row("same-thread", &coarse_row),
+        vec![(
+            Some("t1".into()),
+            InputReceiptKind::exact_prompt(),
+            "same-ping".into()
+        )]
+    );
+
+    // Same-inode fresh post-registration sub-second append confirms t2.
+    let q2 = tracker.queue_accepted_user_input_echo("same-thread", "same-fresh".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q2, "t2");
+    let fresh_raw = format_rfc3339_ns(nexus_common::time::now_ns() + 50_000);
+    let fresh_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-same-fresh".into()),
+        text: "same-fresh".into(),
+        raw_timestamp: Some(fresh_raw.clone()),
+        timestamp: parse_rfc3339_timestamp(&fresh_raw),
+        end_offset: before_offset + 192,
+        file_id: Some(same_fid.clone()),
+    };
+    assert_eq!(
+        tracker.take_rollout_user_message_row("same-thread", &fresh_row),
+        vec![(
+            Some("t2".into()),
+            InputReceiptKind::exact_prompt(),
+            "same-fresh".into()
+        )]
+    );
+
+    // Same-inode timestamp-less append strictly past EOF confirms t3.
+    let q3 = tracker.queue_accepted_user_input_echo("same-thread", "same-timeless".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q3, "t3");
+    let timeless_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-same-timeless".into()),
+        text: "same-timeless".into(),
+        raw_timestamp: None,
+        timestamp: None,
+        end_offset: before_offset + 256,
+        file_id: Some(same_fid),
+    };
+    assert_eq!(
+        tracker.take_rollout_user_message_row("same-thread", &timeless_row),
+        vec![(
+            Some("t3".into()),
+            InputReceiptKind::exact_prompt(),
+            "same-timeless".into()
+        )]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

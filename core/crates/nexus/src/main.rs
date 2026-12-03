@@ -22,52 +22,105 @@ use nexus::daemon::AppState;
 use nexus_common::{init_tracing, new_session_id, now, Config, NexusError};
 use nexus_store::repos::DaemonState;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Configure glibc arena count and mmap threshold BEFORE creating any Tokio worker or blocking
+    // threads so every subsequent allocation uses the bounded arena configuration.
+    nexus::daemon::memory::configure_process_allocator();
+
     // The daemon is its own pre-parse arm; every other subcommand is a CLI client call routed
     // through `cli::run`. We dispatch on `argv[1]` but still parse each arm through clap so `--help`
     // works for both `nexus daemon --help` and `nexus <client-cmd> --help`.
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 1 {
-        match nexus::first_run::maybe_setup(&[]).await {
-            Ok(true) => return ExitCode::SUCCESS,
-            Ok(false) => {}
+    if args.get(1).map(String::as_str) == Some("mux-host") {
+        let runtime = match nexus::daemon::memory::build_tokio_runtime(
+            nexus::daemon::memory::ProcessRuntimeMode::MuxHost,
+        ) {
+            Ok(rt) => rt,
             Err(error) => {
-                eprintln!("error: {error}");
+                eprintln!("error: build mux-host runtime: {error}");
                 return ExitCode::from(1);
             }
-        }
+        };
+        return runtime.block_on(async move {
+            match nexus_mux::run_mux_host_from_args(&args[2..]).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        });
     }
     if args.get(1).map(String::as_str) == Some("daemon") {
         // Parse through clap so `daemon --help`/bad-args behave correctly (clap exits for --help
         // and parse errors). Bare `nexus daemon` remains foreground-compatible and is equivalent to
         // `nexus daemon run`.
         let daemon = nexus::daemon::lifecycle::DaemonCli::parse().into_daemon_args();
-        match daemon.command {
-            None
-            | Some(nexus::daemon::lifecycle::DaemonCommand::Run)
-            | Some(nexus::daemon::lifecycle::DaemonCommand::Start(
-                nexus::daemon::lifecycle::StartArgs {
-                    foreground: true, ..
-                },
-            )) => {}
-            Some(command) => return nexus::daemon::lifecycle::run_lifecycle_command(command).await,
-        }
-        return match run_daemon().await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{}", daemon_error_message(e.as_ref()));
-                ExitCode::from(1)
+        let is_daemon_run = matches!(
+            daemon.command,
+            None | Some(nexus::daemon::lifecycle::DaemonCommand::Run)
+                | Some(nexus::daemon::lifecycle::DaemonCommand::Start(
+                    nexus::daemon::lifecycle::StartArgs {
+                        foreground: true,
+                        ..
+                    },
+                ))
+        );
+        let mode = if is_daemon_run {
+            nexus::daemon::memory::ProcessRuntimeMode::Daemon
+        } else {
+            nexus::daemon::memory::ProcessRuntimeMode::Cli
+        };
+        let runtime = match nexus::daemon::memory::build_tokio_runtime(mode) {
+            Ok(rt) => rt,
+            Err(error) => {
+                eprintln!("error: build daemon runtime: {error}");
+                return ExitCode::from(1);
             }
         };
+        return runtime.block_on(async move {
+            if let Some(command) = daemon.command {
+                if !is_daemon_run {
+                    return nexus::daemon::lifecycle::run_lifecycle_command(command).await;
+                }
+            }
+            match run_daemon().await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{}", daemon_error_message(e.as_ref()));
+                    ExitCode::from(1)
+                }
+            }
+        });
     }
 
-    let cli = Cli::parse();
-    if let Err(error) = nexus::first_run::maybe_setup(&args[1..]).await {
-        eprintln!("error: {error}");
-        return ExitCode::from(1);
-    }
-    cli::run(cli).await
+    let runtime = match nexus::daemon::memory::build_tokio_runtime(
+        nexus::daemon::memory::ProcessRuntimeMode::Cli,
+    ) {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("error: build cli runtime: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    runtime.block_on(async move {
+        if args.len() == 1 {
+            match nexus::first_run::maybe_setup(&[]).await {
+                Ok(true) => return ExitCode::SUCCESS,
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        let cli = Cli::parse();
+        if let Err(error) = nexus::first_run::maybe_setup(&args[1..]).await {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+        cli::run(cli).await
+    })
 }
 
 fn daemon_error_message(e: &(dyn std::error::Error + 'static)) -> String {
@@ -141,12 +194,34 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         error
     })
     .ok();
-    let state =
-        AppState::wire_pty_with_gateway_stream(store.clone(), &config, Some(gateway_stream));
+    let hook_decisions_broker =
+        nexus::daemon::hook_decisions::HookDecisionBroker::open(&lifecycle_paths.home)?;
+    #[cfg(unix)]
+    let hook_decision_server = nexus::daemon::hook_decisions::spawn_hook_decision_server(
+        hook_decisions_broker.clone(),
+        &lifecycle_paths.home,
+    )?;
+    // Attach the durable hook-decision broker BEFORE `spawn_boot_respawn` runs so adopted headed
+    // runtimes receive screen approval tracking, revived app-server runtimes receive brokered
+    // approvals, and synchronous hook runtimes find `endpoint.json` immediately on boot.
+    let state = AppState::wire_pty_with_gateway_stream_and_hook_decisions(
+        store.clone(),
+        &config,
+        Some(gateway_stream),
+        Some(hook_decisions_broker),
+    );
 
     // --- Store-backed ingress: producers submit command rows; the daemon executes them. ---
     state.wait_for_runtime_identity_ready().await?;
+    if state.is_startup_revive_degraded() {
+        tracing::error!(
+            target: "nexus::boot",
+            degraded_reason = nexus::daemon::app::STARTUP_REVIVE_DEGRADED_PLAN_CAPTURE_FAILED,
+            "nexus daemon started in narrow degraded mode; startup revive disabled and recovery witnesses preserved"
+        );
+    }
     tracing::info!("nexus daemon runtime identity directory restored");
+    nexus_store::repos::daemon_state::recover_prompt_receipts(&state.store).await?;
     let mut command_worker = nexus::daemon::command_worker::spawn(state.clone());
     tracing::info!("nexus daemon command worker running");
     let daemon_ipc = nexus::daemon::daemon_ipc::spawn_daemon_ipc(
@@ -154,6 +229,11 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         boot_epoch.clone(),
         &lifecycle_paths.home,
     )?;
+    let proc_worker_watcher = nexus::daemon::subagents::spawn_proc_worker_watcher(
+        store.clone(),
+        state.subagents.clone(),
+        nexus::daemon::subagents::DEFAULT_PROC_WORKER_WATCH_INTERVAL,
+    );
     tracing::info!(
         endpoint = %daemon_ipc.endpoint().path.display(),
         "nexus daemon local IPC running"
@@ -166,17 +246,52 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         _ = shutdown_signal() => {},
         _ = state.wait_for_shutdown_request() => {},
     }
-    nexus::daemon::command_worker::begin_shutdown(&state).await;
-    // Stop accepting fresh IPC connections after the ingress fence is durable. Requests already
-    // inside the server linearize on the same store write gate: accepted rows drain here, while
-    // later requests fail before insertion and reconnect to the next daemon boot.
-    drop(daemon_ipc);
+    // Single shared <5s shutdown deadline across every graceful teardown phase so worst-case
+    // daemon restart stays strictly within 5s even if IPC, command lanes, or a transport is
+    // wedged (phases 1-5 cap sum: 1.00 + 0.75 + 1.50 + 1.00 + 0.35 = 4.60s, leaving 0.40s for
+    // finalize_shutdown).
+    let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let remaining_until = |deadline: tokio::time::Instant| {
+        deadline.saturating_duration_since(tokio::time::Instant::now())
+    };
+    // Arm shutdown unconditionally BEFORE the bounded `begin_shutdown` await so a timeout waiting
+    // on `store.write_lock()` can never skip setting `command_worker_shutting_down`.
+    state.arm_command_worker_shutdown();
+    let begin_budget = remaining_until(shutdown_deadline).min(Duration::from_millis(1_000));
+    if tokio::time::timeout(
+        begin_budget,
+        nexus::daemon::command_worker::begin_shutdown(&state),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("nexus daemon begin_shutdown exceeded budget; proceeding with teardown");
+    }
+    // Stop accepting fresh IPC and hook-decision connections and stop the worker watcher
+    // concurrently within the shared budget.
+    let server_budget = remaining_until(shutdown_deadline).min(Duration::from_millis(750));
+    let stop_proc_workers = tokio::time::timeout(server_budget, proc_worker_watcher.shutdown());
+    #[cfg(unix)]
+    let (_, _, watcher_stopped) = tokio::join!(
+        daemon_ipc.shutdown_with_budget(server_budget),
+        hook_decision_server.shutdown_with_budget(server_budget),
+        stop_proc_workers,
+    );
+    #[cfg(not(unix))]
+    let (_, watcher_stopped) = tokio::join!(
+        daemon_ipc.shutdown_with_budget(server_budget),
+        stop_proc_workers,
+    );
+    if watcher_stopped.is_err() {
+        tracing::warn!("nexus daemon worker watcher exceeded shutdown budget");
+    }
     let graceful_drain = async {
         let worker_result = (&mut command_worker).await;
         nexus::daemon::command_worker::wait_for_active_turns(&state).await;
         worker_result
     };
-    match tokio::time::timeout(Duration::from_secs(30), graceful_drain).await {
+    let drain_budget = remaining_until(shutdown_deadline).min(Duration::from_millis(1_500));
+    match tokio::time::timeout(drain_budget, graceful_drain).await {
         Ok(Ok(())) => tracing::info!("nexus daemon command lanes drained for shutdown"),
         Ok(Err(error)) => {
             tracing::warn!(%error, "nexus daemon command worker ended abnormally during shutdown")
@@ -188,16 +303,31 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     tracing::info!("nexus daemon tearing down recorded transports for shutdown");
-    let transports = state.teardown_owned_transports_for_shutdown().await;
+    let teardown_budget = remaining_until(shutdown_deadline)
+        .saturating_sub(Duration::from_millis(650))
+        .min(Duration::from_millis(1_000));
+    let transports = match tokio::time::timeout(
+        teardown_budget,
+        state.teardown_owned_transports_for_shutdown(),
+    )
+    .await
+    {
+        Ok(count) => count,
+        Err(_) => {
+            tracing::warn!("nexus daemon transport teardown exceeded remaining shutdown budget");
+            0
+        }
+    };
     tracing::info!(
         transports,
         "nexus daemon transport teardown attempts complete"
     );
-    // Managed offline still needs model admission during transport teardown. This separate
-    // model-only budget bounds the waiter, not owned work or total daemon shutdown time.
-    let model_result = state
-        .drain_model_reporting_for_shutdown(Duration::from_secs(5))
-        .await;
+    // Managed offline still needs model admission during transport teardown; stay strictly within
+    // the shared 5s deadline while reserving 400ms for `finalize_shutdown`.
+    let model_budget = remaining_until(shutdown_deadline)
+        .saturating_sub(Duration::from_millis(400))
+        .min(Duration::from_millis(350));
+    let model_result = state.drain_model_reporting_for_shutdown(model_budget).await;
     finalize_shutdown(
         model_result,
         nexus::daemon::lifecycle::reap_claimed_command_intents(&store),

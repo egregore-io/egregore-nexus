@@ -13,10 +13,13 @@
 // live in the handlers (each a thin translator). This file only routes, guards,
 // and maps errors.
 import type { ApiRequest, ApiResponse, ApiDeps, Handler, HandlerCtx } from "./http";
-import { fail, GatewayError, ok, ValidationError } from "./http";
+import { extractPreconditionDetails, fail, GatewayError, ok, ValidationError } from "./http";
 import * as h from "./handlers";
+import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
+import { sanitizeStatusErrorClass } from "@server/store/storageErrors";
+import { canonicalSessionEventsCapability, canonicalSessionEventsOperation, sessionStreamSecuritySchemes } from "../stream/sessionStreamContract";
 
 export type { ApiRequest, ApiResponse, ApiDeps, ReadDbGetter } from "./http";
 
@@ -32,9 +35,29 @@ interface Route {
   projection: RouteProjection;
 }
 
+// Share the underlying readiness read while storage is busy. A timed-out HTTP
+// request cannot cancel SQLite, so keep that read until it actually settles.
+type CanonicalStoreGetter = NonNullable<ApiDeps["canonicalDb"]>;
+const storeProbes = new WeakMap<CanonicalStoreGetter, Promise<unknown>>();
+async function probeCanonicalStore(getStore: CanonicalStoreGetter) {
+  let probe = storeProbes.get(getStore);
+  if (!probe) {
+    probe = Promise.resolve().then(getStore).then(db => db.execute("SELECT 1"))
+      .finally(() => storeProbes.delete(getStore));
+    storeProbes.set(getStore, probe);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([probe, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("store probe timed out")), 250);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
 const PREFIX = "/api/v1";
 
 interface RouteProjection {
+  transport?: "custom-websocket";
   read?: string;
   command?: string;
   commands?: string[];
@@ -57,21 +80,64 @@ type ProjectedRoute = Omit<Route, "handler">;
 // disjoint by design (static segments distinguish e.g. `/agents/:id` from
 // `/agents/:id/metadata`, longest-static wins via specificity sort below).
 const ROUTES: Route[] = [
+  { method: "GET", pattern: "/health/live", auth: false, projection: { read: "health.live" },
+    handler: async () => ok({ status: "ok" }) },
   // health (unauthenticated probe)
   // Health exercises the canonical Gateway store. Legacy fixtures may still inject the old read
   // view, but production must not make daemon presentation reads part of Gateway readiness.
   { method: "GET", pattern: "/health", auth: false, projection: { read: "health" }, handler: async ({ deps }) => {
       try {
         if (deps.canonicalDb) {
-          await (await deps.canonicalDb()).execute("SELECT 1");
+          await probeCanonicalStore(deps.canonicalDb);
         } else {
           const db = await deps.db();
           await (db as { $client: { execute(sql: string): Promise<unknown> } }).$client.execute("SELECT 1");
         }
-        return { status: 200, body: { status: "ok", store: deps.canonicalDb ? "gateway" : "legacy" } };
+        const projection = sanitizeProjectionStatus(deps.projectionStatus?.());
+        const hooks = sanitizeHookStatus(deps.hookStatus?.());
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            store: deps.canonicalDb ? "gateway" : "legacy",
+            ...(projection ? { projection } : {}),
+            ...(hooks ? { hooks } : {}),
+          },
+        };
       } catch (e) {
-        return { status: 503, body: { status: "degraded", store: "unreachable", detail: String((e as Error)?.message ?? e).slice(0, 200) } };
+        return {
+          status: 503,
+          body: {
+            status: "degraded",
+            store: "unreachable",
+            detail: sanitizeStatusErrorClass(e, "store_unavailable"),
+          },
+        };
       }
+    } },
+  { method: "GET", pattern: "/projection/status", auth: false, projection: { read: "projection.status" }, handler: async ({ deps }) => {
+      const live = sanitizeProjectionStatus(deps.projectionStatus?.());
+      if (live) return ok(live);
+      return ok({
+        status: "ok" as const,
+        lastError: null,
+        since: null,
+        throughSeq: null,
+        daemonEpoch: null,
+        consecutiveFailures: 0,
+      });
+    } },
+  { method: "GET", pattern: "/hooks/status", auth: false, projection: { read: "hooks.status" }, handler: async ({ deps }) => {
+      const live = sanitizeHookStatus(deps.hookStatus?.());
+      if (live) return ok(live);
+      return ok({
+        status: "ok" as const,
+        lastError: null,
+        since: null,
+        consecutiveFailures: 0,
+        pendingReceipts: 0,
+        abandonedReceipts: 0,
+      });
     } },
   { method: "GET", pattern: "/capabilities", projection: { read: "rest.capabilities" }, handler: getCapabilities },
   { method: "GET", pattern: "/openapi", projection: { read: "rest.openapi" }, handler: getOpenApi },
@@ -148,6 +214,41 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "POST", pattern: "/admin/transport/secrets", projection: { command: "gateway.transport.secret.set" }, handler: h.postTransportSecret },
   { method: "DELETE", pattern: "/admin/transport/secrets/:key", projection: { command: "gateway.transport.secret.rm" }, handler: h.deleteTransportSecret },
+  { method: "GET", pattern: "/admin/settings/agent-memory", projection: { read: "local.settings.agentMemory.get" }, handler: h.getAdminAgentMemory },
+  { method: "PUT", pattern: "/admin/settings/agent-memory", projection: { command: "local.settings.agentMemory.set" }, handler: h.putAdminAgentMemory },
+  { method: "GET", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { read: "local.settings.agentMemory.getAgent" }, handler: h.getAdminAgentMemoryAgent },
+  { method: "PUT", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { command: "local.settings.agentMemory.setAgent" }, handler: h.putAdminAgentMemoryAgent },
+  { method: "DELETE", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { command: "local.settings.agentMemory.deleteAgent" }, handler: h.deleteAdminAgentMemoryAgent },
+
+  // ── peer links (two-node Gateway federation) ──
+  { method: "POST", pattern: "/peer/invite-preview", auth: false, projection: { read: "peer.invite.inspect" }, handler: h.postPeerInvitePreview },
+  { method: "GET", pattern: "/links", projection: { read: "peer.link.list" }, handler: h.getLinks },
+  { method: "POST", pattern: "/links", projection: { command: "gateway.peer.link.upsert", status: 201 }, handler: h.postLink },
+  { method: "GET", pattern: "/links/invites", projection: { read: "peer.link.invites.list" }, handler: h.getLinkInvites },
+  { method: "POST", pattern: "/links/invites", projection: { command: "gateway.peer.invite.create", status: 201 }, handler: h.postLinkInvite },
+  { method: "DELETE", pattern: "/links/invites/:inviteId", projection: { command: "gateway.peer.invite.revoke" }, handler: h.deleteLinkInvite },
+  { method: "POST", pattern: "/links/accept/preview", projection: { read: "peer.invite.preview" }, handler: h.postLinkAcceptPreview },
+  { method: "POST", pattern: "/links/accept", projection: { command: "gateway.peer.invite.accept", status: 201 }, handler: h.postLinkAccept },
+  { method: "GET", pattern: "/links/:node", projection: { read: "peer.link.detail" }, handler: h.getLinkDetail },
+  { method: "POST", pattern: "/links/:node/approve", projection: { command: "gateway.peer.link.approve" }, handler: h.postLinkApprove },
+  { method: "POST", pattern: "/links/:node/refuse", projection: { command: "gateway.peer.link.refuse" }, handler: h.postLinkRefuse },
+  { method: "DELETE", pattern: "/links/:node", projection: { command: "gateway.peer.link.remove" }, handler: h.deleteLink },
+  { method: "GET", pattern: "/links/:node/grants", projection: { read: "peer.link.grants.list" }, handler: h.getLinkGrants },
+  { method: "POST", pattern: "/links/:node/grants", projection: { command: "gateway.peer.grant.upsert", status: 201 }, handler: h.postLinkGrant },
+  { method: "DELETE", pattern: "/links/:node/grants", projection: { command: "gateway.peer.grant.revokeAll" }, handler: h.deleteLinkGrantsAll },
+  { method: "DELETE", pattern: "/links/:node/grants/:subjectKind/:subjectId", projection: { command: "gateway.peer.grant.revoke" }, handler: h.deleteLinkGrant },
+  { method: "GET", pattern: "/links/:node/threads", projection: { read: "peer.link.threads.list" }, handler: h.getLinkThreads },
+  { method: "POST", pattern: "/links/:node/threads", projection: { command: "gateway.peer.link.thread.share", status: 201 }, handler: h.postLinkThread },
+  { method: "DELETE", pattern: "/links/:node/threads/:thread", projection: { command: "gateway.peer.link.thread.unshare" }, handler: h.deleteLinkThread },
+  { method: "GET", pattern: "/agent-sessions/:id/presence", projection: { read: "peer.session.presence" }, handler: h.getSessionPresence },
+  { method: "GET", pattern: "/sessions/:id/presence", projection: { read: "peer.session.presence" }, handler: h.getSessionPresence },
+  { method: "GET", pattern: "/sessions/:id/hitl-status", projection: { read: "peer.session.hitlStatus" }, handler: h.getSessionHitlStatus },
+
+  // ── peer relay (opt-in byte-splice relay for NATed peer links) ──
+  { method: "GET", pattern: "/relay/members", projection: { read: "peer.relay.members.list" }, handler: h.getRelayMembers },
+  { method: "POST", pattern: "/relay/members", projection: { command: "gateway.peer.relay.member.create", status: 201 }, handler: h.postRelayMember },
+  { method: "DELETE", pattern: "/relay/members/:id", projection: { command: "gateway.peer.relay.member.revoke" }, handler: h.deleteRelayMember },
+  { method: "GET", pattern: "/relay/status", projection: { read: "peer.relay.status" }, handler: h.getRelayStatus },
 
   // ── notification sources ──
   { method: "GET", pattern: "/sources", projection: { read: "source.list" }, handler: h.getSources },
@@ -158,12 +259,38 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/sources/:name/rotate", projection: { command: COMMAND_KINDS.sourceRotate }, handler: h.postSourceRotate },
   { method: "DELETE", pattern: "/sources/:name", projection: { command: COMMAND_KINDS.sourceRemove }, handler: h.deleteSource },
   { method: "POST", pattern: "/sources/:name/push", auth: false, projection: { command: COMMAND_KINDS.sourcePush }, handler: h.postSourcePush },
+
+  // ── MCP hub provider registry (Gateway proxy; provider bound to the registering Principal) ──
+  { method: "POST", pattern: "/mcp/providers", projection: { command: "gateway.mcp.provider.register" }, handler: h.postMcpProvider },
+  { method: "POST", pattern: "/mcp/providers/:id/heartbeat", projection: { command: "gateway.mcp.provider.heartbeat" }, handler: h.postMcpProviderHeartbeat },
+  { method: "PUT", pattern: "/mcp/providers/:id/catalog", projection: { command: "gateway.mcp.provider.catalog" }, handler: h.putMcpProviderCatalog },
+  { method: "DELETE", pattern: "/mcp/providers/:id", projection: { command: "gateway.mcp.provider.unregister", status: 204 }, handler: h.deleteMcpProvider },
+  { method: "POST", pattern: "/mcp/providers/:id/invocations/poll", projection: { command: "gateway.mcp.provider.poll" }, handler: h.postMcpProviderPoll },
+  { method: "POST", pattern: "/mcp/providers/:id/invocations/:requestId/result", projection: { command: "gateway.mcp.provider.result" }, handler: h.postMcpProviderResult },
+
+  // ── MCP access-control list (operators: Admin tier + admin:*) ──
+  { method: "GET", pattern: "/mcp/acl", projection: { read: "gateway.mcp.acl.get" }, handler: h.getMcpAcl },
+  { method: "PUT", pattern: "/mcp/acl", projection: { command: "gateway.mcp.acl.set" }, handler: h.putMcpAcl },
+  { method: "GET", pattern: "/mcp/acl/effective", projection: { read: "gateway.mcp.acl.effective" }, handler: h.getMcpAclEffective },
+  { method: "POST", pattern: "/mcp/acl/preview", projection: { read: "gateway.mcp.acl.preview" }, handler: h.postMcpAclPreview },
+  { method: "GET", pattern: "/mcp/acl/audit", projection: { read: "gateway.mcp.acl.audit" }, handler: h.getMcpAclAudit },
+  { method: "GET", pattern: "/mcp/acl/denials", projection: { read: "gateway.mcp.acl.denials" }, handler: h.getMcpAclDenials },
 ];
 
-// Edge-owned credential routes are handled in the TanStack catch-all before the
+// Edge-owned credential and stream routes are handled in the TanStack catch-all before the
 // pure router. They still belong to `/api/v1` discovery, so keep their projection
 // beside the router table instead of in a stale handlers-local list.
 const EDGE_ROUTES: ProjectedRoute[] = [
+  { method: "GET", pattern: "/peer/ws", auth: false, projection: { read: "peer.link.channel", transport: "custom-websocket", status: 101 } },
+  { method: "GET", pattern: "/peer/relay", auth: false, projection: { read: "peer.relay.channel", transport: "custom-websocket", status: 101 } },
+  { method: "GET", pattern: "/agents/:agentId/acp", projection: { read: "agent.acp.channel", transport: "custom-websocket", status: 101 } },
+  { method: "GET", pattern: "/agent-sessions/:sessionId/events", projection: { read: "agent.session.events" } },
+  { method: "GET", pattern: "/members/events", projection: { read: "member.events" } },
+  { method: "GET", pattern: "/sessions/:sessionId/config", projection: { read: "agent.acp.state" } },
+  { method: "GET", pattern: "/sessions/:sessionId/models", projection: { read: "agent.acp.models" } },
+  { method: "POST", pattern: "/sessions/:sessionId/acp", projection: { read: "agent.acp.state", commands: [...ACP_CONFIG_METHODS] } },
+  { method: "GET", pattern: "/sessions/:sessionId/acp-requests", projection: { read: "agent.acp.requests" } },
+  { method: "POST", pattern: "/sessions/:sessionId/acp-requests/:requestId/respond", projection: { command: "agent.acp.request.respond" } },
   { method: "POST", pattern: "/auth/operator-token", projection: { credential: "auth.operatorToken", status: 201 } },
   { method: "POST", pattern: "/auth/tokens", projection: { credential: "auth.token.issue", status: 201 } },
   { method: "POST", pattern: "/auth/tokens/refresh", auth: false, projection: { credential: "auth.token.refresh", status: 201 } },
@@ -185,14 +312,25 @@ function restPath(pattern: string): string {
 }
 
 async function getCapabilities({ deps }: HandlerCtx) {
+  const sendNow = await deps.sendNowAvailable?.().catch(() => false) === true;
   return ok({
     version: 1,
+    features: { sendNow },
     principle: "REST is a projection of the daemon command/read spine",
     protocol: {
       gateway: "0.1.6",
       surfaces: {
         eventsLane: { version: 1, replay: "afterSeq-ring" },
         sessionLane: { version: 1, replay: "cursor" },
+        canonicalSessionEvents: canonicalSessionEventsCapability,
+        acpSessionConfig: { version: 1, protocol: "acp-jsonrpc", transport: "bound-http", readExtension: "_nexus/session/state",
+          methods: [...ACP_READ_METHODS, ...ACP_CONFIG_METHODS],
+          scope: { read: "agent:read", write: "agent:configure" }, perSessionNegotiation: true, configOnly: true },
+        acpSessionChannel: { version: 1, protocol: "acp-jsonrpc", transport: "custom-websocket",
+          path: "/api/v1/agents/{agentId}/acp", bindingQuery: "expectedSessionId", replay: false,
+          controllerOnly: true, methods: "per-session-profile", maxFrameBytes: 16777216,
+          scope: { connect: ["agent:read", "message:send", "agent:configure"] },
+          limitations: ["existing native primary conversation only", "not a standardized ACP WebSocket transport", "no non-owning observer attachment"] },
         threadDmRead: { version: 1, replay: "durable-cursor" },
         notify: { version: 1, idempotency: true },
         hooks: { version: 1, events: [...HOOK_EVENTS] },
@@ -208,6 +346,7 @@ async function getOpenApi() {
     openapi: "3.1.0",
     info: { title: "Nexus REST API", version: "1" },
     paths: openApiPaths(restCapabilityRoutes()),
+    components: { securitySchemes: sessionStreamSecuritySchemes },
   });
 }
 
@@ -222,6 +361,16 @@ function openApiPaths(routes: RestCapabilityRoute[]) {
       },
     };
   }
+  paths[canonicalSessionEventsCapability.path]!.get = canonicalSessionEventsOperation;
+  paths["/api/v1/agents/{agentId}/acp"]!.get = {
+    operationId: "agent_acp_channel", "x-nexus-transport": "custom-websocket",
+    description: "Authenticated WebSocket upgrade carrying raw ACP JSON-RPC text frames; not a REST response or standardized ACP WebSocket transport.",
+    parameters: [{ name: "agentId", in: "path", required: true, schema: { type: "string" } },
+      { name: "expectedSessionId", in: "query", required: true, schema: { type: "string" } }],
+    responses: { 101: { description: "Live exact-session controller channel" }, 400: { description: "Invalid selector" },
+      401: { description: "Identity required" }, 403: { description: "Scope, origin, CSRF or control denied" },
+      404: { description: "Exact target not found" }, 409: { description: "Binding changed" }, 503: { description: "Backend unavailable or unsupported" } },
+  };
   return paths;
 }
 
@@ -305,6 +454,9 @@ function statusForGatewayCode(code: number): number {
       if (code === -32001) return 401;
       if (code === -32002) return 403;
       if (code === -32004) return 404;
+      if (code === -32012) return 409;
+      if (code === -32014) return 412;
+      if (code === -32015) return 403;
       return 502; // a daemon-reported failure we don't recognize → bad gateway
   }
 }
@@ -318,7 +470,9 @@ function statusForGatewayCode(code: number): number {
 export async function handle(req: ApiRequest, deps: ApiDeps): Promise<ApiResponse> {
   const rel = stripPrefix(req.path);
   if (rel === null) return fail(404, `no route for ${req.path}`);
-  const pathSegments = rel.split("/").filter(Boolean);
+  // Never collapse empty segments: "/a//b" is not an alias of "/a/b" (see canonicalApiPath).
+  const pathSegments = rel === "/" ? [] : rel.slice(1).split("/");
+  if (pathSegments.includes("")) return fail(404, `no route for ${req.path}`);
 
   const method = req.method.toUpperCase();
   let methodMismatch = false;
@@ -355,9 +509,88 @@ function mapError(e: unknown): ApiResponse {
   }
   if (e instanceof GatewayError) {
     const status = statusForGatewayCode(e.code);
+    if (status === 412) {
+      const info = extractPreconditionDetails(e.details);
+      const etag = info?.etag;
+      return fail(
+        412,
+        e.message,
+        "precondition_failed",
+        {
+          ...(info?.currentRevision !== undefined ? { currentRevision: info.currentRevision } : {}),
+          ...(etag ? { etag } : {}),
+        },
+        etag ? { ETag: etag } : undefined,
+      );
+    }
     // Pass the command/gateway user-facing message through; never a stack.
     return fail(status, e.message);
   }
   // Unknown/unexpected → 500 with a generic message (no internals, no stack).
   return fail(500, "internal error");
+}
+
+function sanitizeProjectionStatus(
+  raw: ReturnType<NonNullable<ApiDeps["projectionStatus"]>>,
+) {
+  if (!raw) return undefined;
+  return {
+    status: raw.status === "degraded" ? ("degraded" as const) : ("ok" as const),
+    lastError:
+      raw.lastError === null
+        ? null
+        : sanitizeStatusErrorClass(raw.lastError, "projection_error"),
+    since: typeof raw.since === "number" ? raw.since : null,
+    throughSeq: typeof raw.throughSeq === "number" ? raw.throughSeq : null,
+    daemonEpoch: typeof raw.daemonEpoch === "string" ? raw.daemonEpoch : null,
+    consecutiveFailures:
+      typeof raw.consecutiveFailures === "number" ? raw.consecutiveFailures : 0,
+  };
+}
+
+function sanitizeHookStatus(
+  raw: ReturnType<NonNullable<ApiDeps["hookStatus"]>>,
+) {
+  if (!raw) return undefined;
+  const gate = raw.blockingGate;
+  const sanitizedGate = gate
+    ? {
+        status: gate.status === "degraded" ? ("degraded" as const) : ("ok" as const),
+        registeredHooks: typeof gate.registeredHooks === "number" ? gate.registeredHooks : 0,
+        activeLanes: typeof gate.activeLanes === "number" ? gate.activeLanes : 0,
+        pendingEvents: typeof gate.pendingEvents === "number" ? gate.pendingEvents : 0,
+        pendingVerdictWrites:
+          typeof gate.pendingVerdictWrites === "number" ? gate.pendingVerdictWrites : 0,
+        totals: {
+          allowed: typeof gate.totals?.allowed === "number" ? gate.totals.allowed : 0,
+          modified: typeof gate.totals?.modified === "number" ? gate.totals.modified : 0,
+          blocked: typeof gate.totals?.blocked === "number" ? gate.totals.blocked : 0,
+          timedOut: typeof gate.totals?.timedOut === "number" ? gate.totals.timedOut : 0,
+          errored: typeof gate.totals?.errored === "number" ? gate.totals.errored : 0,
+          aclSkipped: typeof gate.totals?.aclSkipped === "number" ? gate.totals.aclSkipped : 0,
+        },
+        lastError:
+          gate.lastError === null
+            ? null
+            : sanitizeStatusErrorClass(gate.lastError, "hook_processing_error"),
+      }
+    : undefined;
+  return {
+    status:
+      raw.status === "degraded" || sanitizedGate?.status === "degraded"
+        ? ("degraded" as const)
+        : ("ok" as const),
+    lastError:
+      raw.lastError === null
+        ? null
+        : sanitizeStatusErrorClass(raw.lastError, "hook_receipt_error"),
+    since: typeof raw.since === "number" ? raw.since : null,
+    consecutiveFailures:
+      typeof raw.consecutiveFailures === "number" ? raw.consecutiveFailures : 0,
+    pendingReceipts:
+      typeof raw.pendingReceipts === "number" ? raw.pendingReceipts : 0,
+    abandonedReceipts:
+      typeof raw.abandonedReceipts === "number" ? raw.abandonedReceipts : 0,
+    ...(sanitizedGate ? { blockingGate: sanitizedGate } : {}),
+  };
 }

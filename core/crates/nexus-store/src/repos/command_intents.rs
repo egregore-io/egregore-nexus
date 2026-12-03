@@ -96,6 +96,7 @@ pub struct CommandIntents<'a> {
 /// delivery occurred; transport loss and response/receipt timeouts are always `Uncertain`.
 pub enum PromptCommandOutcome<'a> {
     Completed(&'a str),
+    AcceptedByTransport(&'a str),
     Rejected(&'a str),
     Uncertain,
 }
@@ -148,6 +149,72 @@ impl<'a> CommandIntents<'a> {
         Ok(updated == 1)
     }
 
+    /// Put a prompt attempt that was reported natively queued (or settled delivery outcome
+    /// unknown) back to pending once the harness proves nothing was submitted: its delivery kept
+    /// running in the background and ended with its paste taken back. Only this exact claim, and
+    /// only from those two settlements; a newer attempt or any other outcome is never touched.
+    /// Queue order is unchanged; the command is retried.
+    pub async fn reopen_prompt_claim_known_not_accepted(
+        &self,
+        claim: &CommandIntentRow,
+    ) -> Result<bool, NexusError> {
+        let uncertain = prompt_uncertain_error_json();
+        let updated = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE command_intents SET status = 'pending', claimed_at = NULL, started_at = NULL, \
+             lease_until = NULL, result_json = NULL, error_json = NULL, completed_at = NULL, \
+             revision = revision + 1 \
+             WHERE command_id = ?1 AND claimed_at = ?2 AND attempts = ?3 \
+               AND kind = 'harness.prompt' AND started_at IS NOT NULL \
+               AND ((status = 'done' AND json_valid(result_json)
+                   AND json_extract(result_json, '$.receipt') IN ('native_queued','transport_written')) \
+                 OR (status = 'error' AND error_json = ?4))",
+                params![
+                    claim.command_id.as_str(),
+                    claim.claimed_at,
+                    claim.attempts,
+                    uncertain
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        if updated > 0 {
+            self.store.notify_command_intent_inserted();
+        }
+        Ok(updated == 1)
+    }
+
+    /// Close a completed `native_queued` or `transport_written` prompt claim once the harness
+    /// confirms delivery from its native JSON record. Bumping `revision` fires
+    /// `trg_command_intent_queue_update` so subscribers receive a newer `completed` transition
+    /// without `nativeQueued`, and `GET /api/conversation/prompt` stops reporting it queued.
+    pub async fn confirm_prompt_delivered(
+        &self,
+        command_id: &str,
+        attempts: i64,
+        result_json: &str,
+    ) -> Result<bool, NexusError> {
+        let updated = self
+            .store
+            .execute_identity_parameterized_write(
+                "confirm_prompt_delivered",
+                "UPDATE command_intents SET result_json = ?3, revision = revision + 1 \
+             WHERE command_id = ?1 AND attempts = ?2 \
+               AND kind IN ('harness.prompt', 'harness.steer') \
+               AND status = 'done' \
+               AND json_valid(result_json) \
+               AND json_extract(result_json, '$.receipt') IN ('native_queued', 'transport_written')",
+                params![command_id, attempts, result_json],
+            )
+            .await?;
+        if updated > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(updated == 1)
+    }
+
     /// Settle one attempt without permitting a late callback to overwrite a newer/terminal row.
     pub async fn settle_prompt_claim(
         &self,
@@ -157,7 +224,8 @@ impl<'a> CommandIntents<'a> {
     ) -> Result<bool, NexusError> {
         let uncertain = prompt_uncertain_error_json();
         let (status, result, error) = match outcome {
-            PromptCommandOutcome::Completed(result) => ("done", Some(result), None),
+            PromptCommandOutcome::Completed(result)
+            | PromptCommandOutcome::AcceptedByTransport(result) => ("done", Some(result), None),
             PromptCommandOutcome::Rejected(error) => ("error", None, Some(error)),
             PromptCommandOutcome::Uncertain => ("error", None, Some(uncertain.as_str())),
         };
@@ -192,6 +260,8 @@ impl<'a> CommandIntents<'a> {
     /// Expired armed prompt deliveries are unknown, not reclaimable. Their detached native
     /// work may still finish; this terminal explicitly does not assert that delivery stopped.
     pub async fn expire_started_prompt_claims(&self, now: i64) -> Result<u64, NexusError> {
+        let audited =
+            super::daemon_state::settle_unconfirmed_prompt_receipts(self.store, Some(now)).await?;
         let updated = self
             .store
             .identity_conn()
@@ -208,7 +278,7 @@ impl<'a> CommandIntents<'a> {
         if updated > 0 {
             self.store.events().command_intent_completed().signal();
         }
-        Ok(updated)
+        Ok(updated + audited)
     }
     /// Bind a repo to the shared store connection.
     pub fn new(store: &'a Store) -> Self {
@@ -632,8 +702,9 @@ impl<'a> CommandIntents<'a> {
             .await
     }
 
-    /// Native operator queues may accept input during an older bus turn. The daemon supplies
-    /// exact currently opted-in runtime IDs; startup and command-claim exclusions still apply.
+    /// Native operator queues may accept input without waiting behind older unsettled bus
+    /// obligations, whether the session currently has an active turn or is idle. The daemon
+    /// supplies exact opted-in runtime IDs; startup and command-claim exclusions still apply.
     pub async fn claim_next_ready_harness_prompt_with_native_queues(
         &self,
         now: i64,
@@ -641,6 +712,28 @@ impl<'a> CommandIntents<'a> {
         active_sessions: &[String],
         native_queue_sessions: &[String],
     ) -> Result<Option<CommandIntentRow>, NexusError> {
+        self.claim_next_ready_harness_prompt_with_native_queue_predicate(
+            now,
+            lease_ms,
+            active_sessions,
+            |session| native_queue_sessions.contains(&session.0),
+        )
+        .await
+    }
+
+    /// Predicate variant of [`claim_next_ready_harness_prompt_with_native_queues`] so the daemon
+    /// can evaluate native-queue capability for each resolved target session regardless of whether
+    /// that session currently has an active turn.
+    pub async fn claim_next_ready_harness_prompt_with_native_queue_predicate<F>(
+        &self,
+        now: i64,
+        lease_ms: i64,
+        active_sessions: &[String],
+        mut accepts_native_queue: F,
+    ) -> Result<Option<CommandIntentRow>, NexusError>
+    where
+        F: FnMut(&nexus_contracts::SessionId) -> bool,
+    {
         for candidate in self
             .claim_candidates(now, crate::command_kinds::harness::PROMPT)
             .await?
@@ -654,7 +747,7 @@ impl<'a> CommandIntents<'a> {
                     .await?
                 || (!target
                     .as_ref()
-                    .is_some_and(|row| native_queue_sessions.contains(&row.session_id.0))
+                    .is_some_and(|row| accepts_native_queue(&row.session_id))
                     && self
                         .has_older_unsettled_delivery(&candidate, target.as_ref())
                         .await?)
@@ -757,6 +850,27 @@ impl<'a> CommandIntents<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether at least one pending (or reclaimable) `harness.prompt` command intent currently
+    /// targets `session_id`. Used when a setup screen clears so the daemon reserves the composer
+    /// lane for a pending Lens prompt before waking held bus deliveries.
+    pub async fn has_pending_harness_prompt_for_session(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        for candidate in self
+            .claim_candidates(now, crate::command_kinds::harness::PROMPT)
+            .await?
+        {
+            if let Some(target) = self.resolve_target_session(&candidate).await? {
+                if target.session_id.0 == session_id {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     async fn claim_candidates(
@@ -1538,6 +1652,7 @@ impl<'a> CommandIntents<'a> {
     /// Reap claimed rows whose dispatch boundary did not finish within the daemon's bounded
     /// graceful drain. These rows are externally ambiguous and must not be replayed automatically.
     pub async fn reap_claimed_for_shutdown(&self, now: i64) -> Result<u64, NexusError> {
+        let audited = super::daemon_state::recover_prompt_receipts(self.store).await?;
         let error_json = r#"{"message":"daemon shutdown"}"#;
         let uncertain = prompt_uncertain_error_json();
         let updated = self
@@ -1556,7 +1671,7 @@ impl<'a> CommandIntents<'a> {
         if updated > 0 {
             self.store.events().command_intent_completed().signal();
         }
-        Ok(updated)
+        Ok(updated + audited)
     }
 
     /// Delete terminal command-intent rows older than the caller's retention cutoff.

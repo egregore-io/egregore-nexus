@@ -13,7 +13,8 @@
 import { useIdentityName } from "@app/identity";
 import type { ReactNode } from "react";
 
-import { Composer } from "./Composer";
+import { Composer, type MentionCandidate } from "./Composer";
+import { useMentionCandidates } from "./liveData";
 import { PaneHead } from "./PaneHead";
 import { Thread, type ThreadTextRenderer } from "./Thread";
 import type { AguiAgent } from "./aguiConversation";
@@ -21,12 +22,30 @@ import { useGatewayMessageHistory } from "./messageHistory";
 import type { ConversationView } from "./conversationView";
 import type { ThreadItem } from "./types";
 
+/**
+ * History key for a pane. Local DMs read by stable agent id. Remote DMs read by the qualified
+ * `name@node`: the Gateway stores both directions of a remote DM under that name, so its
+ * history long-poll wakes on replies from the remote agent.
+ */
+function conversationIdFor(view: ConversationView): string | undefined {
+  const target = view.target;
+  if (!target) return undefined;
+  if (target.verb === "dm") {
+    if (view.remoteNode && target.name) return `dm:${target.name}`;
+    return `dm:${target.agentId ?? target.name ?? "unknown"}`;
+  }
+  return target.verb === "post" ? target.thread : undefined;
+}
+
 export interface ConversationPaneProps {
   view: ConversationView;
   /** Thread content to render (the live AG-UI rows; `[]` for an empty thread). */
   items: ThreadItem[];
-  /** Send the composer's text. Omitted → the composer is inert. */
-  onSend?: (text: string) => void | Promise<void>;
+  /** Send the composer's text (with its `@` mentions). Omitted → the composer is inert. */
+  onSend?: (text: string, options?: { mention: string[] }) => void | Promise<void>;
+  /** Members offered for `@` autocomplete. */
+  mentionCandidates?: MentionCandidate[];
+  composerStatus?: string;
   /** Lane-specific paragraph renderer. Defaults to Thread's Streamdown renderer. */
   textRenderer?: ThreadTextRenderer;
   /** Route-owned controls rendered in the pane header. */
@@ -38,7 +57,9 @@ export function ConversationPane({
   items,
   onSend,
   textRenderer,
+  composerStatus,
   actions,
+  mentionCandidates,
 }: ConversationPaneProps) {
   return (
     <section className="flex min-h-0 flex-1 flex-col">
@@ -47,6 +68,8 @@ export function ConversationPane({
         topic={view.topic}
         glyph={view.glyph}
         presence={view.presence}
+        remoteNode={view.remoteNode}
+        sharedWith={view.sharedWith}
         faces={view.faces}
         actions={actions}
       />
@@ -56,9 +79,12 @@ export function ConversationPane({
         textRenderer={textRenderer}
       />
       <Composer
+        status={composerStatus}
         placeholder={view.composerPlaceholder ?? `Message ${view.title}`}
         label={view.composerLabel ?? `Message ${view.title}`}
         onSend={onSend}
+        disabledReason={view.composerDisabledReason}
+        mentionCandidates={mentionCandidates}
       />
     </section>
   );
@@ -92,12 +118,9 @@ export function LiveConversationPane({ view, thread, actions }: LiveConversation
   const you = operator
     ? { who: operator, glyph: operator.charAt(0).toUpperCase() }
     : undefined;
-  // Persistence key: DMs are keyed `dm:<name>`, channels/teams by thread name —
+  // Persistence key: DMs are keyed `dm:<id or name>`, channels/teams by thread name —
   // so each conversation replays from its own canonical daemon history.
-  const conversationId =
-    view.target.verb === "dm" ? `dm:${view.target.agentId ?? view.target.name ?? "unknown"}`
-    : view.target.verb === "post" ? view.target.thread
-    : undefined;
+  const conversationId = conversationIdFor(view);
   const { messages, send } = useGatewayMessageHistory({
     target: view.target,
     you,
@@ -135,17 +158,26 @@ export function LiveChannelPane({ view, thread, agent, actions }: LiveChannelPan
   const you = operator
     ? { who: operator, glyph: operator.charAt(0).toUpperCase() }
     : undefined;
-  const conversationId =
-    view.target.verb === "dm" ? `dm:${view.target.agentId ?? view.target.name ?? "unknown"}`
-    : view.target.verb === "post" ? view.target.thread
-    : undefined;
+  const conversationId = conversationIdFor(view);
   const { messages, send } = useGatewayMessageHistory({
     target: view.target,
     you,
     conversationId: conversationId ?? thread ?? view.key,
   });
   const items: ThreadItem[] = messages;
-  return <ConversationPane view={view} items={items} onSend={send} actions={actions} />;
+  // Channels offer their members (local names and remote `name@node`) for `@` mentions.
+  const mentionCandidates: MentionCandidate[] = useMentionCandidates(
+    view.target.verb === "post" ? view.target.thread : undefined,
+  );
+  return (
+    <ConversationPane
+      view={view}
+      items={items}
+      onSend={send}
+      actions={actions}
+      mentionCandidates={mentionCandidates}
+    />
+  );
 }
 
 /** Shown when a route has no conversation selected. */

@@ -1,11 +1,13 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it } from "vitest";
 
+import { RuntimeSubagentKind } from "@shared/types";
 import { migrateGatewayStore } from "../store/migrations";
 import {
   canonicalDmHistory,
   canonicalMessageById,
   canonicalAgentShow,
+  canonicalAgentRuntimesFor,
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
   canonicalMembers,
@@ -71,7 +73,7 @@ describe("canonical Gateway REST reads", () => {
     ], "write");
 
     expect(await canonicalThreads(db)).toMatchObject([
-      { name: "design", members: ["ada"], lastAt: 11 },
+      { threadId: "t_design", name: "design", members: ["ada"], lastAt: 11 },
     ]);
     const page = await canonicalThreadHistory(db, "design", { limit: 1 });
     expect(page.rows).toMatchObject([{
@@ -107,11 +109,13 @@ describe("canonical Gateway REST reads", () => {
 
     const listed = await canonicalThreads(db);
     expect(listed).toHaveLength(1);
+    expect(listed[0]?.threadId).toBe("t_lens");
     expect(listed[0]?.name).toBe("lens-check");
     expect([...listed[0]!.members].sort()).toEqual([
       "Human Example", "lens-claude", "lens-codex",
     ]);
     await expect(canonicalThreadMembers(db, "lens-check")).resolves.toEqual({
+      threadId: "t_lens",
       name: "lens-check",
       members: ["Human Example", "lens-codex", "lens-claude"],
     });
@@ -132,6 +136,7 @@ describe("canonical Gateway REST reads", () => {
 
     await expect(canonicalAgentSessionTarget(db, "codex")).resolves.toEqual({
       sessionId: "s_live",
+      runtimeId: "r_live",
       owner: expect.objectContaining({
         agentId: "a_codex",
         name: "codex",
@@ -159,6 +164,7 @@ describe("canonical Gateway REST reads", () => {
       name: "stale-name",
     })).resolves.toEqual({
       sessionId: "s_real",
+      runtimeId: "r_real",
       owner: expect.objectContaining({ agentId: "a_real", name: "current-name" }),
     });
     db.close();
@@ -181,6 +187,7 @@ describe("canonical Gateway REST reads", () => {
       name: "stale-name",
     })).resolves.toEqual({
       sessionId: "s_real",
+      runtimeId: "r_real",
       owner: expect.objectContaining({ agentId: "a_real", name: "current-name" }),
     });
     db.close();
@@ -201,6 +208,7 @@ describe("canonical Gateway REST reads", () => {
     await expect(canonicalAgentSessionTarget(db, { sessionId: "s_collision" }))
       .resolves.toEqual({
         sessionId: "s_collision",
+        runtimeId: "r_session_owner",
         owner: expect.objectContaining({ agentId: "a_session_owner", name: "session-owner" }),
       });
     await expect(
@@ -230,6 +238,9 @@ describe("canonical Gateway REST reads", () => {
       `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
         ('r_id','a_collision','s_id','codex','headless',NULL,NULL,NULL,'online',2),
         ('r_alias','a_alias_owner','s_alias','claude','headless',NULL,NULL,NULL,'online',2)`,
+      `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
+        ('a_collision', '{"marker":"id"}', 1, 1),
+        ('a_alias_owner', '{"marker":"alias"}', 1, 2)`,
     ], "write");
 
     await expect(canonicalAgentSessionTarget(db, "a_collision")).resolves.toMatchObject({
@@ -244,7 +255,11 @@ describe("canonical Gateway REST reads", () => {
         agent: { agentId: "a_collision", name: "id-owner" },
       });
     await expect(canonicalMetadata(db, "agent", "a_collision")).resolves.toMatchObject({
+      agentId: "a_collision",
       metadata: { marker: "id" },
+      revision: 1,
+      etag: '"1"',
+      hasAuthoritativeRow: true,
     });
     db.close();
   });
@@ -321,6 +336,8 @@ describe("canonical Gateway REST reads", () => {
       .rejects.toThrow("ambiguous agent name");
     await expect(canonicalMetadata(db, "agent", "duplicate"))
       .rejects.toThrow("ambiguous agent name");
+    await expect(canonicalMetadata(db, "agent", "duplicate"))
+      .rejects.toMatchObject({ code: 400 });
     db.close();
   });
 
@@ -410,12 +427,19 @@ describe("canonical Gateway REST reads", () => {
     }
   });
 
-  it("keeps project and display role inside metadata instead of agent.show", async () => {
+  it("keeps project and display role inside metadata instead of agent.show, reading agent_metadata not system envelope", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.execute(`INSERT INTO identities VALUES
-      ('a_ada','ada','alex','reviewer','agent',
-       '{"project":"lens","lens":{"project":"workbench","role":"reviewer"}}',1)`);
+    await db.batch([
+      `INSERT INTO identities VALUES
+        ('a_ada','ada','alex','reviewer','agent',
+         '{"project":"lens","kind":"local.agent","defaultHarness":"codex"}',1)`,
+      `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
+        ('a_ada', '{"lens":{"project":"workbench","role":"reviewer"}}', 3, 2)`,
+      `INSERT INTO identities VALUES
+        ('a_unseeded','unseeded',NULL,'agent','agent',
+         '{"project":"lens","kind":"local.agent","accessGrants":[]}',1)`,
+    ], "write");
 
     const shown = await canonicalAgentShow(db, "a_ada");
     expect(shown?.agent).toMatchObject({
@@ -425,12 +449,96 @@ describe("canonical Gateway REST reads", () => {
     });
     expect(shown?.agent).not.toHaveProperty("project");
     expect(shown?.agent).not.toHaveProperty("role");
-    expect(await canonicalMetadata(db, "agent", "a_ada")).toMatchObject({
+    expect(await canonicalMetadata(db, "agent", "a_ada")).toEqual({
+      entity: "agent",
+      id: "a_ada",
+      agentId: "a_ada",
       metadata: {
-        project: "lens",
         lens: { project: "workbench", role: "reviewer" },
       },
+      revision: 3,
+      etag: '"3"',
+      hasAuthoritativeRow: true,
     });
+    expect(await canonicalMetadata(db, "agent", "unseeded")).toEqual({
+      entity: "agent",
+      id: "unseeded",
+      agentId: "a_unseeded",
+      metadata: {},
+      revision: 0,
+      etag: '"0"',
+      hasAuthoritativeRow: false,
+    });
+    db.close();
+  });
+
+  it("attaches live subagents only to active runtimes across canonical runtime, agent, and member reads", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      "INSERT INTO identities VALUES ('a_ada','ada',NULL,'agent','agent','{}',1)",
+      "INSERT INTO identities VALUES ('a_grace','grace',NULL,'agent','agent','{}',1)",
+      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_ada_live','a_ada','s_ada_live','codex','pty','native',NULL,NULL,'online',3)",
+      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_ada_stopped','a_ada','s_ada_stopped','claude','pty','native',NULL,NULL,'stopped',2)",
+      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_grace_stopped','a_grace','s_grace_stopped','codex','pty','native',NULL,NULL,'stopped',1)",
+    ], "write");
+
+    const subagent = {
+      id: "agent-1",
+      who: "Explore",
+      kind: RuntimeSubagentKind.ClaudeSubagent,
+      task: "scan repo",
+      startedAt: 1795947816000,
+      model: "claude-sonnet-4-6",
+      live: true,
+    };
+    const subagentsByRuntimeId = {
+      r_ada_live: [subagent],
+      r_ada_stopped: [subagent],
+      r_grace_stopped: [subagent],
+    };
+
+    const runtimes = await canonicalRuntimes(db, { includeStopped: true, subagentsByRuntimeId });
+    expect(runtimes.find((r) => r.runtimeId === "r_ada_live")?.subagents).toEqual([subagent]);
+    expect(runtimes.find((r) => r.runtimeId === "r_ada_stopped")?.subagents).toBeUndefined();
+
+    const agentRuntimes = await canonicalAgentRuntimesFor(db, "a_ada", {
+      includeStopped: true,
+      subagentsByRuntimeId,
+    });
+    expect(agentRuntimes?.runtimes.find((r) => r.runtimeId === "r_ada_live")?.subagents).toEqual([subagent]);
+    expect(agentRuntimes?.runtimes.find((r) => r.runtimeId === "r_ada_stopped")?.subagents).toBeUndefined();
+
+    const shown = await canonicalAgentShow(db, "a_ada", { subagentsByRuntimeId });
+    expect(shown?.runtimes[0]?.subagents).toEqual([subagent]);
+
+    const members = await canonicalMembers(db, { includeOffline: true, subagentsByRuntimeId });
+    expect(members.find((m) => m.name === "ada")?.subagents).toEqual([subagent]);
+    expect(members.find((m) => m.name === "grace")?.subagents).toBeUndefined();
+
+    db.close();
+  });
+
+  it("normalizes stored headed mux/tmux viewer backends to pty transport for terminal attachment", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      "INSERT INTO identities VALUES ('a_mux','neon',NULL,'agent','agent','{}',1)",
+      "INSERT INTO identities VALUES ('a_tmux','legacy',NULL,'agent','agent','{}',1)",
+      "INSERT INTO identities VALUES ('a_codex','theo',NULL,'agent','agent','{}',1)",
+      "INSERT INTO identities VALUES ('a_acp','headless',NULL,'agent','agent','{}',1)",
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
+        ('r_mux','a_mux','r_mux','agy','headed','mux','/work',NULL,'online',4),
+        ('r_tmux','a_tmux','r_tmux','claude','headed','tmux','/work',NULL,'online',3),
+        ('r_codex','a_codex','r_codex','codex','headed','codex-appserver','/work',NULL,'online',2),
+        ('r_acp','a_acp','r_acp','claude','headless','acp','/work',NULL,'online',1)`,
+    ], "write");
+
+    const runtimes = await canonicalRuntimes(db);
+    expect(runtimes.find((r) => r.runtimeId === "r_mux")?.transport).toBe("pty");
+    expect(runtimes.find((r) => r.runtimeId === "r_tmux")?.transport).toBe("pty");
+    expect(runtimes.find((r) => r.runtimeId === "r_codex")?.transport).toBe("codex-appserver");
+    expect(runtimes.find((r) => r.runtimeId === "r_acp")?.transport).toBe("acp");
     db.close();
   });
 });

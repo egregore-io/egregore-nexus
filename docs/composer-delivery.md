@@ -1,9 +1,10 @@
 # Session composer delivery
 
-An ordinary session Send uses `harness.prompt`. Admission depends on the backend: a
-backend with an opted-in native input queue (headed Claude) accepts the text during
-ongoing work without interrupting it, while other backends queue it until the target
-can accept a new turn. A client must not choose strict steer merely because
+An ordinary session Send uses `harness.prompt` immediately. Admission depends on the
+concrete adapter: headed Claude and agy independently declare native composer queues,
+bound Codex app-server declares non-cancelling native steering, and headless ACP
+retains ordered messages in Nexus until its main-turn boundary. See the
+[per-harness contract and live observation gates](contracts/busy-input-delivery.md). A client must not choose strict steer merely because
 its activity display says the agent is busy. That display can be stale by the time
 the request arrives. Explicit steer remains a separate active-turn operation.
 
@@ -14,6 +15,17 @@ must preserve configured intent or report unsupported operation. Omitted options
 retain the default admission for that backend (native queue where supported, boundary
 prompt otherwise); no WebSocket activity is required
 to decide how ordinary Send is delivered.
+
+On a headed Codex or Claude session, typing `/model <id>` submits
+`_nexus/session/queue_model_switch` against the exact agent and session. The
+Gateway applies the same configuration scope and target access checks as the
+structured model switch. A legacy name must resolve to one canonical identity.
+The HTTP response and WebSocket `input.ack` carry the `sessionId` and the
+`modelSwitch` state returned by Core. The acknowledgement creates no prompt,
+turn or durable composer queue entry. After an unsupported operation or lost
+acknowledgement, the Gateway returns the error without retrying the mutation.
+The WebUI displays the requested model beside the composer and restores a rejected
+command to an empty draft so the operator can correct it.
 
 Steer dispatch applies the same validation before reviving or calling a harness.
 Queue redirection preserves the original request JSON, so converted pending rows
@@ -42,8 +54,8 @@ successful steer; they do not certify live provider completion.
 Daemon and Gateway HTTP `prompt`, `steer`, `interrupt`, `compact`, and queue-mutation requests accept optional
 `expectedSessionId` together with a nonempty stable `agentId`. Explicit null, empty,
 non-string, or partial selectors are invalid before durable enqueue or mutation
-effects. Omission preserves existing name/id resolution and revival, including
-slash-command handling. The selector is `expectedSessionId`, not an unrelated HTTP `sessionId` field. This contract does not establish Lens carrier integration.
+effects. Omission preserves existing name/id resolution and revival for ordinary prompts.
+Model controls require an existing session. The selector is `expectedSessionId`, not an unrelated HTTP `sessionId` field. This contract does not establish Lens carrier integration.
 
 Agent-session WebSocket input, steer, interrupt, queue mutation, and structured
 command frames require nonempty `agentId` and `expectedSessionId` matching the
@@ -293,10 +305,11 @@ boot-scoped transport database. This does not enable automatic delivery:
 - Only exact-claim, proven pre-entry nonacceptance may defer the same row. Its
   original queue position and id are preserved. No general error or timeout is
   reinterpreted by message text as retry permission.
-- Expiry or shutdown of an unresolved armed row reports `DELIVERY_UNCERTAIN`
-  (`-32011`). The agent may still receive or finish the message. This is not a
-  known rejection and must not offer automatic retry. Late callbacks cannot
-  overwrite this terminal or trigger another send.
+- Expiry or shutdown of an unresolved, armed native receipt for a tagged prompt
+  records the outcome privately and keeps the command at its last written or
+  queued status. Older untagged prompts and explicit steer use
+  `DELIVERY_UNCERTAIN` (`-32011`). The agent may still receive the message.
+  The command's terminal state prevents automatic retry.
 - Uncertainty receipts remain as unresolved delivery obligations and are excluded
   from ordinary terminal-result retention. Known outcomes retain normal bounded
   retention. This does not promise deduplication after a known receipt expires.
@@ -332,3 +345,117 @@ The combined native-auto admission/lifecycle path, its capability advertisement,
 and active-eligible scheduling remain disabled until their combined tests pass.
 Pre-existing unstarted automatic rows are explicitly rejected without native
 delivery; already-armed rows remain uncertain rather than being re-executed.
+
+
+## Bus delivery during native questions and approvals
+
+When the hook decision broker has an open question or approval for a headed session,
+incoming bus mail stays queued. Attached terminal viewers see “bus message waiting:
+waiting on a question” through the existing delivery notice. An answer, decline,
+cancellation or native resolution wakes that session’s delivery loop. The loop
+checks for remaining requests and resumes normal delivery once they have settled.
+
+## Headed composer delivery (T-539)
+
+Bus turns and operator prompts on headed raw-PTY and tmux terminals (Claude and Antigravity)
+share one composer driver. It pastes and presses Enter as soon as the composer shows the paste,
+inline or as the TUI's collapsed `[Pasted text #N ...]` placeholder for it. There is no wait for
+idle, no whole-screen redraw fingerprint and no wait for the expansion hint to clear. While our
+paste is still in the composer and nothing confirms it, Enter is pressed again every 1.5
+seconds, at most three more times. The text itself is written once and never replayed.
+
+Ownership comes from what the driver did: the composer was empty before its paste and no real
+keystroke has arrived since. Key-bearing attached input counts; focus, mouse and terminal
+replies do not. A keystroke after the paste hands the composer to the operator: no further keys
+are sent and nothing is cleared.
+
+Delivery is confirmed when the input's ID appears in the harness's own record. Bus turns
+carry `id="m_…"` on each native `<nexus>` message, including headed human DMs. Native bus rendering puts
+the first envelope's ID early on the first line for terminals that preview only that line.
+For a Lens `harness.prompt`, Core appends one line, `[nexus:<command_id>]`, to the
+native input using the globally unique daemon command row identity (while public events and
+receipts continue to carry the caller's `clientMessageId`). The ID uses RFC 3986 percent encoding
+of UTF-8 bytes, with uppercase hex and unescaped ASCII letters, digits, `-`, `_`, `.` and `~`.
+The tag uses ASCII only. Lens's canonical input event retains the authored prompt. Slash commands
+run through their native command path without the tag.
+
+| Harness | Delivery evidence |
+| --- | --- |
+| Claude | `UserPromptSubmit` hook, a transcript `user` row, or a `queued_command` prompt attachment |
+| Antigravity | `PreInvocation` input or a transcript `USER_INPUT` row. A digest-only hook requires the transcript for a tagged input |
+| Codex | App-server `userMessage` record |
+| OpenCode | Persisted native text part posted by the plugin to `/accepted` |
+| Hermes | `processing_started` payload from the subscribed adapter |
+| Headless ACP | The submitted prompt and the existing first-model-event receipt |
+
+An input record can contain several pending IDs. Each matching input settles once,
+including when a human appended text. Input IDs never match by prefix or prompt body.
+Untagged compatibility calls keep their native receipt handling. Claude's local slash
+commands can use its `<command-name>` and `<command-args>` transcript record.
+
+Claude and Antigravity report native queue admission when a new queue row above the
+composer shows the ID. If the preview omits the ID, at least 12 non-whitespace
+characters from the start of exactly one pending input can establish queue admission.
+This also applies to previews beginning with `<nexus-batch>`. An ambiguous prefix
+or a collapsed placeholder leaves Lens at written while the daemon waits for the
+submit record. Codex can acknowledge queue admission through `turn/steer`, with the
+native message supplying the delivery receipt.
+`send_now` sends the queue entry the harness currently offers for immediate submission.
+
+An open question or permission request holds the write or Enter, including Claude's
+model confirmation. Operator prompts take the lane ahead of bus input that has yet to
+paste. Retained queue receipts wait independently of the ordinary completion timeout.
+If the settle window closes without a receipt, Nexus warns and writes an audit row in
+the identity database's `daemon_state` table. Keys begin with `delivery_unknown:` and
+the value contains the message ID, session, harness, and reason. Lens keeps the latest
+written or queued state without an error event. Unknown deliveries never enter the
+dead-letter queue and never replay.
+
+After a terminal output gap, the daemon discards its cached screen and recovers through the
+ordered PTY byte stream (both raw PTYs and `tmux`, whose `pipe-pane` relays raw pane bytes
+without taking an unsynchronized snapshot cut). Bordered-composer bindings (`Claude`,
+`Antigravity`) run a two-phase width epoch: Phase 1 resizes to a distinct nudge width and waits
+to witness a full-width composer redraw at that nudge width (rejecting delayed pre-nudge
+same-size frames), and Phase 2 restores the target width and restores coherence only upon a
+visible-grid full-screen clear on the active buffer (`CSI 2 J` or `ESC c`, revoked on any
+alternate-screen buffer switch `?47`/`?1047`/`?1049`—never `CSI 0 J`, scrollback-only `CSI 3 J`,
+or alt-screen switches) followed by a completed frame bracket (`CSI ? 2026 h` .. `CSI ? 2026 l`
+synchronized update or matched DECTCEM cursor hide/show `CSI ? 25 l` .. `CSI ? 25 h`, as used
+under `tmux` when mode 2026 is not advertised) showing a closed full-width composer. Non-composer
+bindings
+(such as OpenCode, Codex TUI viewers, or generic shells) recover on settled non-empty output
+outside a synchronized update. While proof is absent, snapshots and composer writes remain
+unavailable (`FullWidthComposer` bindings fail closed during sign-in/approval dialogs without
+composer chrome until composer chrome returns; separate read-only viewer recovery for dialogs
+without composer chrome is tracked independently) and recovery retries with backoff. A paste
+awaiting its first Enter stays held until the driver can read the composer.
+
+Antigravity can paint a permission-rule startup warning on the same row as its top composer
+border. The driver accepts that shared row and requires both borders and a cursor inside the
+composer before pasting or pressing Enter. A permission or selection dialog can still take the
+keyboard and hold the paste.
+
+The legacy idle-turn `send_turn` path (`/compact` through the transport) keeps the earlier
+driver. The owned-paste recovery journal is no longer reached by bus delivery.
+
+Targeted screen replays are derived from sanitized AGY 1.5.18 captures; derived adversarial
+screens do not establish native submission. The opt-in real Claude TUI fixture uses `--bare`,
+a fresh home and a synthetic loopback provider, with a dropped first Enter. It tests native
+composer behavior and the exact outgoing API input, not operator authentication or paid model
+behavior. Production hook correlation and durable claim/notification behavior have separate
+controls. No AGY authenticated session is started by that fixture.
+
+
+## Wrapped headed footers and pre-entry retries (T-632)
+
+AGY's painted mode hint is matched against the composer rules and the first
+shortcuts-footer row, even when status text soft-wraps below it. A matching
+foreground is still required; real typed text and unknown hints remain drafts.
+
+A failed bounded clear skips draft recovery only when no terminal write callback
+was entered and the exact original remains readable. A coherent VT mirror can
+still predate a destructive key's delayed repaint; accepted writes and write errors
+therefore keep restoration or explicit local draft recovery. Failed clearing never
+pastes the pending message or sends Enter. Newer human input is never overwritten.
+Repeated non-setup pre-entry holds still use 50/100/200/400/800/1600/3200
+milliseconds then a 5-second cap, preserving the original command identity.

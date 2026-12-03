@@ -3,7 +3,7 @@ use agent_client_protocol::schema::v1::{
     PlanEntryPriority, PlanEntryStatus, SessionInfoUpdate, SessionUpdate, TextContent, ToolCall,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
-use nexus_acp_stream::translate;
+use nexus_acp_stream::{translate, AcpBlockIdTracker, StreamEvent};
 use nexus_contracts::AgentUpdateKind;
 
 const MAX_FIELD_BYTES: usize = 8 * 1024;
@@ -198,4 +198,50 @@ fn tool_call_update_without_kind_stays_a_partial_patch() {
         event.data.get("tool").is_none(),
         "no kind → no derivable tool on a patch"
     );
+}
+
+#[test]
+fn block_id_tracker_stamps_stable_ids_and_rotates_on_channel_tool_and_reset() {
+    let mut tracker = AcpBlockIdTracker::new();
+
+    let mut t1 = StreamEvent::thinking("plan ");
+    let mut t2 = StreamEvent::thinking("more");
+    let mut m1 = StreamEvent::text("hello ");
+    let mut cmds = StreamEvent {
+        kind: AgentUpdateKind::Commands,
+        data: serde_json::json!({ "commands": [] }),
+    };
+    let mut m2 = StreamEvent::text("world");
+    let mut tool = StreamEvent {
+        kind: AgentUpdateKind::ToolCall,
+        data: serde_json::json!({ "id": "tc_1", "tool": "shell" }),
+    };
+    let mut m3 = StreamEvent::text("after tool");
+
+    tracker.stamp(&mut t1);
+    tracker.stamp(&mut t2);
+    tracker.stamp(&mut m1);
+    tracker.stamp(&mut cmds);
+    tracker.stamp(&mut m2);
+    tracker.stamp(&mut tool);
+    tracker.stamp(&mut m3);
+
+    let thought_id = t1.data["itemId"].as_str().expect("thought itemId");
+    assert_eq!(t2.data["itemId"].as_str(), Some(thought_id));
+    assert!(thought_id.starts_with("acp_thought_"));
+
+    let msg1_id = m1.data["itemId"].as_str().expect("msg1 itemId");
+    assert_eq!(m2.data["itemId"].as_str(), Some(msg1_id));
+    assert!(msg1_id.starts_with("acp_msg_"));
+    assert_ne!(msg1_id, thought_id);
+
+    let msg2_id = m3.data["itemId"].as_str().expect("msg2 itemId");
+    assert_ne!(msg2_id, msg1_id);
+
+    // Reset (e.g. turn end / error / cancel) rotates to a fresh ID on the next chunk.
+    tracker.reset();
+    let mut m4 = StreamEvent::text("next turn");
+    tracker.stamp(&mut m4);
+    let msg3_id = m4.data["itemId"].as_str().expect("msg3 itemId");
+    assert_ne!(msg3_id, msg2_id);
 }

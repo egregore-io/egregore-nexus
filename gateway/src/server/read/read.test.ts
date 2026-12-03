@@ -101,6 +101,42 @@ describe("read-view queries (seeded in-memory libSQL)", () => {
     expect(all.map((m) => m.name)).toContain("dylan");
   });
 
+  it("listMembers preserves not_responding and needs_setup even when heartbeat is stale or null", async () => {
+    const localDb = await seedDb();
+    const nowMs = Date.now();
+    const expiredHb = nowMs - 600_000;
+    await localDb.$client.batch(
+      [
+        `INSERT INTO sessions
+          (session_id, name, agent, kind, tier, project, presence, last_heartbeat, created_at, agent_id) VALUES
+          ('s_unresp','unresponsive-agent','claude','agent','agent','nexus','not_responding',${expiredHb},${expiredHb},'a_unresp'),
+          ('s_setup','setup-agent','codex','agent','agent','nexus','needs_setup',NULL,${expiredHb},'a_setup'),
+          ('s_stale_online','stale-agent','claude','agent','agent','nexus','online',${expiredHb},${expiredHb},'a_stale')`,
+      ],
+      "write",
+    );
+
+    const visible = await listMembers(localDb, {
+      includeOffline: false,
+      now: nowMs,
+      heartbeatTtlMs: 30_000,
+    });
+    const byName = new Map(visible.map((m) => [m.name, m]));
+    expect(byName.get("unresponsive-agent")?.presence).toBe("not_responding");
+    expect(byName.get("setup-agent")?.presence).toBe("needs_setup");
+    expect(byName.has("stale-agent")).toBe(false);
+
+    const all = await listMembers(localDb, {
+      includeOffline: true,
+      now: nowMs,
+      heartbeatTtlMs: 30_000,
+    });
+    const allByName = new Map(all.map((m) => [m.name, m]));
+    expect(allByName.get("unresponsive-agent")?.presence).toBe("not_responding");
+    expect(allByName.get("setup-agent")?.presence).toBe("needs_setup");
+    expect(allByName.get("stale-agent")?.presence).toBe("offline");
+  });
+
   it("agentOwnerByName projects managed owner fields", async () => {
     const owner = await agentOwnerByName(db, "ben");
     expect(owner?.ownerName).toBe("erin");

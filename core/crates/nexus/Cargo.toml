@@ -25,6 +25,7 @@ nexus-dispatch = { workspace = true }
 nexus-identity = { workspace = true }
 nexus-bus = { workspace = true }
 nexus-agent = { workspace = true }
+nexus-harness-antigravity = { workspace = true }
 nexus-harness-claude = { workspace = true }
 nexus-harness-core = { workspace = true }
 nexus-harness-codex = { workspace = true }
@@ -33,9 +34,12 @@ nexus-harness-hermes = { workspace = true }
 nexus-search = { workspace = true }
 nexus-notify = { workspace = true }
 nexus-admin = { workspace = true }
+nexus-mux = { workspace = true }
 nexus-pty = { workspace = true }
 nexus-transcript = { workspace = true }
+nexus-mcp-hub = { workspace = true }
 portable-pty = "0.9.0"
+vt100 = "0.15"
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
@@ -59,6 +63,9 @@ uuid = { workspace = true }
 sha2 = { workspace = true }
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "process"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
@@ -71,13 +78,18 @@ windows-sys = { version = "0.61.2", features = [
 
 [[bin]]
 # Re-expose the hermetic fake Codex app-server so nexus crate integration tests
-# get CARGO_BIN_EXE_nexus_fake_codex_app_server. Same pattern as nexus-harness-codex
-# re-using nexus-agent's fake_acp_agent source.
+# get CARGO_BIN_EXE_nexus_fake_codex_app_server.
 name = "nexus_fake_codex_app_server"
 path = "../../crates/harness/codex/src/bin/fake_codex_app_server.rs"
 
+[features]
+# Test-only white-box hooks used by nexus integration tests; never enabled in production builds.
+test-support = ["nexus-harness-codex/test-support"]
+
 [dev-dependencies]
-tokio = { workspace = true }
+egregore-nexus = { version = "=0.1.7", path = ".", features = ["test-support"] }
+nexus-harness-codex = { workspace = true, features = ["test-stream"] }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 portable-pty = "0.9.0"
 

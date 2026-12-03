@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS agents (
   disabled_at     INTEGER,
   created_at      INTEGER NOT NULL,
   metadata_json   TEXT,
+  metadata_revision INTEGER NOT NULL DEFAULT 0,
   owner_name      TEXT,
   owner_project   TEXT,
   owner_session_id TEXT,

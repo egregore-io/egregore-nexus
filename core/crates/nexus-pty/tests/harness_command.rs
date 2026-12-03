@@ -72,3 +72,35 @@ fn hermes_command_uses_gateway_run() {
 
     assert_eq!(args, ["hermes", "gateway", "run"]);
 }
+
+#[test]
+fn resolved_absolute_executable_paths_preserve_harness_arguments() {
+    let claude_args = argv(harness_command(
+        "/opt/custom/bin/claude",
+        "ada",
+        "default",
+        "/usr/bin/nexus",
+        None,
+    ));
+    assert_eq!(claude_args[0], "/opt/custom/bin/claude");
+    assert!(claude_args.iter().any(|arg| arg == "--mcp-config"));
+
+    let codex_args = argv(harness_command(
+        "/opt/custom/bin/codex",
+        "ada",
+        "lens",
+        "/usr/bin/nexus",
+        None,
+    ));
+    assert_eq!(codex_args[0], "/opt/custom/bin/codex");
+    assert!(codex_args.iter().any(|arg| arg == "-c"));
+
+    let hermes_args = argv(harness_command(
+        "/opt/custom/bin/hermes",
+        "ada",
+        "qa",
+        "/usr/bin/nexus",
+        None,
+    ));
+    assert_eq!(hermes_args, ["/opt/custom/bin/hermes", "gateway", "run"]);
+}

@@ -1,20 +1,36 @@
 import type { Client, Transaction } from "@libsql/client";
 import { parseRuntimeModelReport, readStoredModelReport } from "./modelReport";
+import { parseRuntimeSupervisionChange, parseRuntimeSupervisionReport, readStoredSupervisionReport } from "./supervisionReport";
 
 import {
+  advanceProjectionCursor,
+  getProjectionCursor,
+  insertProjectionEvent,
   applyProjectionEvent,
+  type ApplyProjectionEventOptions,
   type GatewayProjectionRecord,
 } from "../store/repos/events";
+import { enqueueAfterCommitObligation } from "../store/repos/afterCommitObligations";
+import { agentRoleChangeAuditStatement } from "../mcp/acl";
 import {
   enqueueObligationsForMessage,
   notifyTransportOutbox,
 } from "../transport/outbox";
+
+export interface ApplyCanonicalProjectionOptions extends ApplyProjectionEventOptions {
+  /**
+   * When true, atomically record a durable post-commit admission obligation inside the
+   * exact same SQLite transaction as a newly inserted `bus_messages` row.
+   */
+  recordAfterCommitObligation?: boolean;
+}
 
 export interface CanonicalProjectionEvent extends GatewayProjectionRecord {
   version: number;
   kind:
     | "identity.upserted"
     | "identity.removed"
+    | "identity.metadata.updated"
     | "runtime.upserted"
     | "runtime.stopped"
     | "thread.declared"
@@ -24,33 +40,111 @@ export interface CanonicalProjectionEvent extends GatewayProjectionRecord {
     | "message.accepted"
     | "delivery.settled"
     | "notification.emitted"
-    | "presence.changed";
+    | "presence.changed"
+    | "runtime.subagents.changed"
+    | "runtime.supervision.changed";
 }
 
 /** Apply one canonical daemon fact and advance its cursor in the same Gateway transaction. */
 export async function applyCanonicalProjection(
   db: Client,
   event: CanonicalProjectionEvent,
+  options?: ApplyCanonicalProjectionOptions,
 ): Promise<"applied" | "duplicate"> {
   if (event.version !== 1) {
     throw new Error(`unsupported projection version ${event.version}`);
   }
-  const result = await applyProjectionEvent(db, "daemon", event, async (tx, context) => {
-    if (context.epochChanged) {
-      await tx.execute({
-        sql: `UPDATE runtime_descriptors
-              SET status = 'stopped', updated_at = ?
-              WHERE lower(status) NOT IN ('stopped', 'offline')`,
-        args: [event.occurredAt],
-      });
-    }
-    await materialize(tx, event);
-  });
+  const recordAfterCommitObligation = options?.recordAfterCommitObligation ?? false;
+  const result = await applyProjectionEvent(
+    db,
+    "daemon",
+    event,
+    async (tx, context) => {
+      if (context.epochChanged) {
+        await tx.execute({
+          sql: `UPDATE runtime_descriptors
+                SET status = 'stopped', updated_at = ?
+                WHERE lower(status) NOT IN ('stopped', 'offline')`,
+          args: [event.occurredAt],
+        });
+      }
+      await materialize(tx, event, recordAfterCommitObligation);
+    },
+    options,
+  );
   if (result === "applied" && event.kind === "message.accepted") notifyTransportOutbox();
   return result;
 }
 
-async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Promise<void> {
+/** Fast path for a contiguous burst of fresh descriptors. Replays, poison and epoch
+ * changes use the ordinary per-frame path, including its collision and gap handling. */
+export async function commitDescriptorBurst(
+  db: Client, events: CanonicalProjectionEvent[], beforeCommit: () => void,
+): Promise<boolean> {
+  const tx = await db.transaction("write");
+  try {
+    const first = events[0]!;
+    const cursor = await getProjectionCursor(tx, "daemon");
+    if ((cursor && cursor.daemonEpoch !== first.daemonEpoch) || first.seq !== (cursor?.throughSeq ?? 0) + 1) {
+      return false;
+    }
+    // Identity rows are full replacements keyed by agent. Runtime descriptors do
+    // not read them. Within this transaction only the last row per agent is visible.
+    const identities = new Map<string, CanonicalProjectionEvent>();
+    for (const event of events) {
+      await insertProjectionEvent(tx, event);
+      if (event.kind === "identity.upserted") {
+        identities.set(requiredString(objectPayload(event.payload), "agentId"), event);
+      } else {
+        // Runtime changes have revision, ownership and liveness ordering rules.
+        await materialize(tx, event, false);
+      }
+    }
+    for (const identity of identities.values()) await materialize(tx, identity, false);
+    await advanceProjectionCursor(tx, "daemon", events.at(-1)!);
+    beforeCommit();
+    await tx.commit();
+    return true;
+  } finally {
+    if (!tx.closed) await tx.rollback();
+  }
+}
+
+/**
+ * Purge a deleted or reconciled identity and its Gateway descriptor/membership rows while
+ * retaining historical bus messages, delivery outcomes, and notifications.
+ */
+export async function purgeIdentityProjectionRows(
+  tx: Transaction,
+  agentId: string,
+): Promise<void> {
+  await tx.execute({
+    sql: "DELETE FROM runtime_descriptors WHERE agent_id = ?",
+    args: [agentId],
+  });
+  await tx.execute({
+    sql: "DELETE FROM agent_metadata WHERE agent_id = ?",
+    args: [agentId],
+  });
+  await tx.execute({
+    sql: "DELETE FROM thread_members WHERE agent_id = ?",
+    args: [agentId],
+  });
+  await tx.execute({
+    sql: "DELETE FROM topic_subscriptions WHERE agent_id = ?",
+    args: [agentId],
+  });
+  await tx.execute({
+    sql: "DELETE FROM identities WHERE agent_id = ?",
+    args: [agentId],
+  });
+}
+
+async function materialize(
+  tx: Transaction,
+  event: CanonicalProjectionEvent,
+  recordAfterCommitObligation: boolean,
+): Promise<void> {
   const payload = objectPayload(event.payload);
   switch (event.kind) {
     case "identity.upserted": {
@@ -73,13 +167,24 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
           event.occurredAt,
         ],
       });
+      if (isPlainObject(payload.agentMetadata)) {
+        const revision = optionalNonNegativeInteger(payload.metadataRevision) ?? 0;
+        await upsertAgentMetadata(tx, agentId, payload.agentMetadata, revision, event.occurredAt);
+      }
+      return;
+    }
+    case "identity.metadata.updated": {
+      const agentId = requiredString(payload, "agentId");
+      const metadata = isPlainObject(payload.metadata) ? payload.metadata : objectOrEmpty(payload.metadata);
+      const revision = requiredNonNegativeInteger(payload, "revision");
+      await upsertAgentMetadata(tx, agentId, metadata, revision, event.occurredAt);
       return;
     }
     case "identity.removed": {
-      await tx.execute({
-        sql: "DELETE FROM identities WHERE agent_id = ?",
-        args: [requiredString(payload, "agentId")],
-      });
+      const agentId = requiredString(payload, "agentId");
+      // Identity deletion retires every retained runtime for that exact owner.
+      // Keep message history; a stop/eviction is deliberately not an identity delete.
+      await purgeIdentityProjectionRows(tx, agentId);
       return;
     }
     case "runtime.upserted": {
@@ -87,12 +192,16 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
       const agentId = requiredString(payload, "agentId");
       const transport = optionalString(payload.transport);
       const report = payload.modelReport == null ? undefined : parseRuntimeModelReport(payload.modelReport);
+      const supervision = payload.supervisionReport == null ? undefined : parseRuntimeSupervisionReport(payload.supervisionReport);
       const previous = (await tx.execute({
-        sql: "SELECT agent_id, model_report_revision, model_report_json FROM runtime_descriptors WHERE runtime_id = ?",
+        sql: "SELECT agent_id, model_report_revision, model_report_json, supervision_revision, supervision_report_json FROM runtime_descriptors WHERE runtime_id = ?",
         args: [runtimeId],
       })).rows[0];
       if (previous) {
         const stored = readStoredModelReport(previous.model_report_revision, previous.model_report_json);
+        const storedSupervision = readStoredSupervisionReport(previous.supervision_revision, previous.supervision_report_json);
+        if (storedSupervision && supervision && supervision.revision < storedSupervision.revision) return;
+        if (storedSupervision && previous.agent_id !== agentId && (!supervision || supervision.revision <= storedSupervision.revision)) return;
         // A captured full runtime body with an older report is obsolete too: accepting its
         // liveness could revive a stopped runtime while retaining the newer inactive report.
         // Equal-revision same-owner status writes and absent-report legacy frames retain their
@@ -100,6 +209,15 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
         if (stored && report && report.reportRevision < stored.reportRevision) return;
         if (stored && previous.agent_id !== agentId && (!report || report.reportRevision <= stored.reportRevision)) return;
       }
+      const mode = optionalString(payload.mode)
+        ?? (transport === "pty" || transport === "codex-appserver" || transport === "opencode-plugin"
+          ? "headed"
+          : "headless");
+      const projectedTransport = canonicalProjectedTransport(
+        mode,
+        transport,
+        optionalString(payload.backend),
+      );
       await tx.execute({
         sql: `INSERT INTO runtime_descriptors
               (runtime_id, agent_id, session_id, harness, mode, backend, cwd,
@@ -115,8 +233,8 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
           agentId,
           optionalString(payload.sessionId) ?? runtimeId,
           optionalString(payload.harness) ?? "unknown",
-          optionalString(payload.mode) ?? (transport === "pty" ? "headed" : "headless"),
-          optionalString(payload.backend) ?? transport,
+          mode,
+          projectedTransport,
           optionalString(payload.cwd),
           optionalString(payload.nativeResumeKey),
           payload.active === false ? "stopped" : optionalString(payload.presence) ?? "online",
@@ -130,6 +248,24 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
           args: [report.reportRevision, JSON.stringify(report), runtimeId, agentId, report.reportRevision],
         });
       }
+      if (supervision) {
+        await tx.execute({
+          sql: `UPDATE runtime_descriptors SET supervision_revision = ?, supervision_report_json = ?
+                WHERE runtime_id = ? AND agent_id = ? AND supervision_revision < ?`,
+          args: [supervision.revision, JSON.stringify(supervision), runtimeId, agentId, supervision.revision],
+        });
+      }
+      return;
+    }
+    case "runtime.supervision.changed": {
+      const { agentId, runtimeId, supervisionReport: report } = parseRuntimeSupervisionChange(payload);
+      // Report-only effects may describe stopped/backoff/capped runtimes. They
+      // never create a runtime, relabel its owner, or assert native liveness.
+      await tx.execute({
+        sql: `UPDATE runtime_descriptors SET supervision_revision = ?, supervision_report_json = ?
+              WHERE runtime_id = ? AND agent_id = ? AND supervision_revision < ?`,
+        args: [report.revision, JSON.stringify(report), runtimeId, agentId, report.revision],
+      });
       return;
     }
     case "runtime.stopped": {
@@ -148,6 +284,11 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
           requiredString(payload, "runtimeId"),
         ],
       });
+      return;
+    }
+    case "runtime.subagents.changed": {
+      requiredString(payload, "runtimeId");
+      requiredString(payload, "agentId");
       return;
     }
     case "thread.declared": {
@@ -247,14 +388,19 @@ async function materialize(tx: Transaction, event: CanonicalProjectionEvent): Pr
         ],
       });
       if (inserted.rowsAffected > 0) {
+        const messageId = requiredString(payload, "messageId");
+        const createdAt = optionalNumber(payload.createdAt) ?? event.occurredAt;
         await enqueueObligationsForMessage(tx, {
-          messageId: requiredString(payload, "messageId"),
+          messageId,
           kind: requiredString(payload, "scope"),
           toName: optionalString(payload.toName) ?? undefined,
           threadId: optionalString(payload.threadId) ?? undefined,
           body: requiredString(payload, "body"),
-          createdAt: optionalNumber(payload.createdAt) ?? event.occurredAt,
+          createdAt,
         });
+        if (recordAfterCommitObligation) {
+          await enqueueAfterCommitObligation(tx, event, messageId, createdAt);
+        }
       }
       return;
     }
@@ -348,6 +494,62 @@ function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/** Resolve the projected runtime transport stored in `runtime_descriptors.backend`.
+ *  `payload.transport` is the runtime transport (`"pty"`, `"acp"`, `"codex-appserver"`,
+ *  `"opencode-plugin"`), whereas `payload.backend` comes from `identity_sessions.backend`
+ *  (viewer multiplexer such as `"mux"` or legacy `"tmux"`). Prefer `transport`, and map
+ *  headed viewer backends (`"mux"` / `"tmux"`) onto `"pty"` so adopted headed agents keep
+ *  their terminal capability across daemon restarts. */
+function canonicalProjectedTransport(
+  mode: string,
+  transport: string | null,
+  backend: string | null,
+): string | null {
+  const chosen = transport ?? backend;
+  if (mode === "headed" && (chosen === "mux" || chosen === "tmux")) {
+    return "pty";
+  }
+  return chosen;
+}
+
 function optionalNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function optionalNonNegativeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function requiredNonNegativeInteger(payload: Record<string, unknown>, key: string): number {
+  const parsed = optionalNonNegativeInteger(payload[key]);
+  if (parsed === null) {
+    throw new Error(`projection payload requires non-negative integer ${key}`);
+  }
+  return parsed;
+}
+
+async function upsertAgentMetadata(
+  tx: Transaction,
+  agentId: string,
+  metadata: Record<string, unknown>,
+  revision: number,
+  updatedAt: number,
+): Promise<void> {
+  // A role change is ACL-relevant (MCP ACL `role:` subjects): audit it before the row moves.
+  const roleAudit = await agentRoleChangeAuditStatement(tx, agentId, metadata, revision, updatedAt);
+  if (roleAudit) await tx.execute(roleAudit);
+  await tx.execute({
+    sql: `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(agent_id) DO UPDATE SET
+            metadata_json = excluded.metadata_json,
+            revision = excluded.revision,
+            updated_at = excluded.updated_at
+          WHERE excluded.revision >= agent_metadata.revision`,
+    args: [agentId, JSON.stringify(metadata), revision, updatedAt],
+  });
 }

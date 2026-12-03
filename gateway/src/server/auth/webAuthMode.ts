@@ -58,7 +58,7 @@ export function resolveWebAuthMode(
       case "remote-agent":
         return "remote-agent";
       case "peer":
-        throw new Error("NEXUS_WEB_AUTH_MODE=peer is not implemented");
+        return "peer";
       default:
         throw new Error(
           `invalid NEXUS_WEB_AUTH_MODE: ${explicit}; expected local-operator, remote-human, remote-agent, or peer`,
@@ -139,7 +139,12 @@ export function isLocalOperatorCaller(
 export function requiresHumanLogin(method: string, path: string): boolean {
   const upper = method.toUpperCase();
   const cleanPath = path.replace(/\/+$/, "") || "/";
-  if (upper === "GET" && cleanPath === "/api/v1/health") return false;
+  if (
+    upper === "GET"
+    && (cleanPath === "/api/v1/health" || cleanPath === "/api/v1/health/live"
+      || cleanPath === "/api/v1/projection/status"
+      || cleanPath === "/api/v1/hooks/status")
+  ) return false;
   if (upper === "POST" && cleanPath === "/api/v1/notify") return false;
   if (upper === "POST" && /^\/api\/v1\/sources\/[^/]+\/push$/.test(cleanPath)) {
     return false;

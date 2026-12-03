@@ -32,9 +32,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod acp_host;
 mod adoption;
 mod delivery_recovery;
+mod initial_launch;
 mod launch_lifecycle;
+pub use launch_lifecycle::is_presence_durably_offline;
 mod launch_orchestration;
 mod native_resume;
 mod observed_adapter;
@@ -42,16 +45,23 @@ mod observed_native;
 mod port_launch;
 mod presence_lifecycle;
 mod revive;
+mod revive_headed;
 mod routing_recovery;
 mod runtime_registration;
+mod runtime_supervision;
+mod startup_revive;
+mod startup_revive_notices;
+pub(crate) mod stop_observation;
 mod teardown;
+
+pub use startup_revive::STARTUP_REVIVE_DEGRADED_PLAN_CAPTURE_FAILED;
 
 use tokio::sync::broadcast;
 
 use nexus_common::{now, Config, NexusError, RuntimeProcessIds};
 use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::{
-    AdminGroupAssignRequest, AdminGroupAssignResponse, AdminPort, AgentAccessGrantRequest,
+    codes, AdminGroupAssignRequest, AdminGroupAssignResponse, AdminPort, AgentAccessGrantRequest,
     AgentAccessGrantResponse, AgentAccessRevokeRequest, AgentAccessRevokeResponse,
     AgentCreateRequest, AgentCreateResponse, AgentCredentialCreateRequest,
     AgentCredentialCreateResponse, AgentCredentialRevokeRequest, AgentCredentialRevokeResponse,
@@ -59,9 +69,9 @@ use nexus_contracts::{
     AgentRuntimeListRequest, AgentRuntimeListResponse, AgentShowRequest, AgentShowResponse,
     AgentTurnExecutionPort, AssignProjectRequest, AssignProjectResponse, AssignRoleRequest,
     AssignRoleResponse, BusPort, Caller, ContractError, DispatchPort, EventSink, GrantTierRequest,
-    GrantTierResponse, HarnessId, IdentityPort, Kind, Message, MetadataResponse,
-    MetadataSetRequest, NotifyPort, PushRequest, PushResponse, ReadRequest, SearchPort,
-    SpawnRequest, SpawnResponse, Tier, WsEvent,
+    GrantTierResponse, HarnessId, IdentityPort, Kind, Message, MetadataGetRequest,
+    MetadataResponse, MetadataSetRequest, NotifyPort, PushRequest, PushResponse, ReadRequest,
+    RpcError, SearchPort, SpawnRequest, SpawnResponse, Tier, WsEvent,
 };
 use nexus_dispatch::{AgentRegistry, Bell};
 use nexus_harness_core::HeadedRuntimeKind;
@@ -75,6 +85,10 @@ use nexus_store::repos::{
 use nexus_store::types::{AgentRuntimeRow, SessionRow};
 use nexus_store::Store;
 
+use crate::daemon::antigravity_native_forwarder::{
+    antigravity_native_paths_for_runtime, spawn_antigravity_native_forwarder_with_approval_tracker,
+    GatewayAntigravityToolObservationSink, DEFAULT_ANTIGRAVITY_NATIVE_FORWARDER_POLL_MS,
+};
 use crate::daemon::boot_readiness::{run_boot, BootReadiness, InitialPresenceOutcome};
 use crate::daemon::claude_native_forwarder::{
     claude_native_paths_for_runtime, spawn_claude_native_forwarder_with_tool_events,
@@ -96,6 +110,7 @@ use crate::daemon::opencode_native_forwarder::{
 };
 use crate::daemon::pty_reply_reader::spawn_pty_reply_reader;
 use crate::daemon::pty_supervisor::{headed_runtime_kind, PtySupervisor};
+
 use crate::daemon::runtime_revive_gate::RuntimeReviveGate;
 use crate::daemon::services::identity_admin::IdentityAdminService;
 pub(crate) use crate::daemon::services::loop_wiring::CodexResumeIdentity;
@@ -114,7 +129,10 @@ pub use crate::daemon::services::runtime_helpers::{
 };
 use crate::daemon::services::source::SourceService;
 pub use crate::daemon::services::ws_sink::WsSink;
-use crate::daemon::transcript_archive::{archive_claude_once, archive_codex_once};
+use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::transcript_archive::{
+    archive_antigravity_once, archive_claude_once, archive_codex_once,
+};
 use crate::harness_registry::harness_registry_by_id;
 
 const PENDING_RESPAWN_BASE_BACKOFF_MS: i64 = 30_000;
@@ -177,6 +195,28 @@ fn session_wake_state(paused: bool) -> nexus_dispatch::AgentState {
     }
 }
 
+/// Operator-owned daemon environment only, not project configuration or channel input. Bad
+/// values are startup errors, never silently interpreted as permission to execute bootstrap.
+fn acp_creation_policy() -> nexus_agent::adapter::engine::AcpSessionCreation {
+    let setting = match std::env::var("NEXUS_ACP_SESSION_CREATION") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => panic!("NEXUS_ACP_SESSION_CREATION must be valid UTF-8"),
+    };
+    nexus_agent::adapter::engine::AcpSessionCreation::parse_setting(setting.as_deref())
+        .expect("invalid trusted ACP session creation setting")
+}
+
+fn acp_authentication_policy() -> nexus_agent::adapter::engine::AcpNativeAuthPolicy {
+    use nexus_agent::adapter::engine::AcpNativeAuthPolicy;
+    match std::env::var("NEXUS_ACP_AUTHENTICATION") {
+        Err(std::env::VarError::NotPresent) => AcpNativeAuthPolicy::Deny,
+        Ok(value) if value == "deny" => AcpNativeAuthPolicy::Deny,
+        Ok(value) if value == "agent-methods" => AcpNativeAuthPolicy::AgentMethods,
+        _ => panic!("NEXUS_ACP_AUTHENTICATION must be deny or agent-methods"),
+    }
+}
+
 pub(crate) struct RegisterRuntimeRequest<'a> {
     session: &'a SessionId,
     agent_id: &'a str,
@@ -215,6 +255,10 @@ pub struct AppState {
     pub ws: WsSink,
     pub identity: Arc<dyn IdentityPort>,
     pub agent: Arc<dyn AgentTurnExecutionPort>,
+    /// Independent live protocol seam; text-turn test doubles never gain ACP implicitly.
+    pub acp_sessions: Arc<dyn nexus_contracts::AcpSessionPort>,
+    pub(crate) acp_channel_shutdown: tokio_util::sync::CancellationToken,
+    pub(crate) acp_channel_registry: Arc<super::services::acp_channel::ChannelRegistry>,
     pub realtime: Arc<dyn DispatchPort>,
     pub bus: Arc<dyn BusPort>,
     pub search: Arc<dyn SearchPort>,
@@ -236,11 +280,10 @@ pub struct AppState {
     reap_size_threshold_mb: i64,
     /// Minimum interval between scheduled operational retention passes.
     reap_interval_ms: i64,
-    /// Operator-configured default terminal backend for headed launches (`launch_backend` in
-    /// nexus.toml / `NEXUS_LAUNCH_BACKEND`). `None` = built-in default ("pty"). Validated to
-    /// "pty" | "tmux" at wire time so a typo fails the boot loudly instead of silently
-    /// resolving to an unexpected owner.
-    launch_backend: Option<String>,
+    /// Whether previously active daemon-owned sessions should revive automatically on daemon boot.
+    revive_on_startup: bool,
+    /// Built-in startup-revive coordinator (shared concurrency cap, active attempts, owed notices).
+    pub(crate) startup_revive: Arc<startup_revive::StartupReviveCoordinator>,
     /// HMAC secret the gateway-forwarded `notify` signature is verified against (edge-only).
     pub hmac_secret: String,
     /// Loop-spawn wiring (present only on the [`AppState::wire`] production path). When `None`
@@ -252,22 +295,41 @@ pub struct AppState {
     /// same dead fossil must not hammer harness launch paths on every boot or bell. This map is
     /// process-local so an operator restart can retry after fixing the underlying row.
     pending_respawn_backoff: Arc<Mutex<HashMap<SessionId, PendingRespawnBackoff>>>,
+    /// Lens prompts put back to pending after "nothing was submitted" wait out their retry
+    /// backoff here, by target session: the prompt worker claims no prompt for the session
+    /// before the instant (so the retried one still goes first). The row itself is pending at
+    /// once, so a daemon restart (which forgets this map) retries it at once, never strands it.
+    pub(crate) prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// One structured harness replacement per durable runtime. Boot adoption and the first queued
     /// delivery can request the same revive concurrently; overlapping relaunches would replace
     /// each other's bridge/terminal pair.
-    runtime_revive_gate: RuntimeReviveGate,
+    pub(crate) runtime_revive_gate: RuntimeReviveGate,
     /// Closes the boot race between command ingress and reconstruction of the volatile runtime
     /// directory. Command workers must not reject a valid surviving bridge credential while its
     /// persistent identity capsule is still being materialized.
     boot_readiness: BootReadiness,
     /// One coordinator per wiring. Construction is synchronous and does not enable observers.
     model_reporting: Arc<ModelReporting>,
+    /// Live tracked subagents and `/proc` worker scanner registry.
+    pub subagents: Arc<RuntimeSubagentRegistry>,
     /// One-way fence for graceful daemon shutdown. Once raised, command lanes finish only the
     /// dispatch boundary they already own and refuse every later claim; newly accepted rows remain
     /// pending for the next daemon instead of becoming ambiguous during transport teardown.
     command_worker_shutting_down: Arc<AtomicBool>,
     /// Boot-local operator shutdown wake; handled by the same drain as OS signals.
     shutdown_requested: Arc<tokio::sync::Notify>,
+    /// Shutdown signal and join handle for the periodic presence-reconciler task so daemon
+    /// shutdown can freeze and join stale-presence sweeps before capturing revive state.
+    presence_reconciler_shutdown: tokio_util::sync::CancellationToken,
+    presence_reconciler: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Shutdown signal, join handle, immediate kick notify, and hysteresis tracking set for the
+    /// proactive setup/sign-in screen monitor.
+    setup_monitor_shutdown: tokio_util::sync::CancellationToken,
+    setup_monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    setup_monitor_kick: Arc<tokio::sync::Notify>,
+    setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
+    /// Sessions currently surfaced as `not_responding` due to `'delivery stuck'`.
+    delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
     /// The concrete agent service (present only on the [`AppState::wire`] path). The daemon's launch
     /// orchestration calls [`nexus_agent::Agent::open_session_for`] on it to bind the adapter under a
     /// daemon-chosen session id. `None` on the mock-port [`AppState::new`] seam → launch falls back
@@ -279,6 +341,18 @@ pub struct AppState {
     /// `None` on every other wiring (`wire`/`wire_with_registry`/`wire_with_turn_exec` for tests) →
     /// the ACP launch path is taken unchanged.
     pty: Option<Arc<PtySupervisor>>,
+    /// Optional daemon-owned durable hook decision broker (`T-118` / `T-341`).
+    pub hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+    /// Late-bound shared mirror of [`hook_decisions`](Self::hook_decisions) so clones captured
+    /// before [`with_hook_decisions`](Self::with_hook_decisions) (such as the periodic health
+    /// recovery callback) observe the attached broker.
+    shared_hook_decisions:
+        Arc<std::sync::OnceLock<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>>,
+    /// Late-bound slot forwarding the attached hook decision broker into the headed ACP bridge.
+    headed_acp_requests:
+        Option<Arc<std::sync::OnceLock<Arc<dyn super::headed_acp::HeadedRequestPort>>>>,
+    /// Live operator-configurable per-agent / per-harness memory limits and launch env (`T-661`).
+    pub(crate) agent_memory: Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>,
 }
 
 impl AppState {
@@ -311,6 +385,7 @@ impl AppState {
             admin,
             project,
             model_reporting,
+            None,
         )
     }
 
@@ -328,10 +403,17 @@ impl AppState {
         admin: Arc<dyn AdminPort>,
         project: String,
         model_reporting: Arc<ModelReporting>,
+        subagents: Option<Arc<RuntimeSubagentRegistry>>,
     ) -> Self {
         let sources = SourceService::new(store.clone(), bus.clone());
+        let subagents = subagents.unwrap_or_else(|| {
+            Arc::new(RuntimeSubagentRegistry::with_gateway_stream(
+                ws.gateway_stream_publisher(),
+            ))
+        });
         let identity_admin =
-            IdentityAdminService::new(store.clone(), Arc::new(ws.clone()), admin.clone());
+            IdentityAdminService::new(store.clone(), Arc::new(ws.clone()), admin.clone())
+                .with_subagents(subagents.clone());
         let transport_registry = TransportRegistry::new();
         let presence = PresenceWriter::new(
             store.clone(),
@@ -339,7 +421,11 @@ impl AppState {
             transport_registry.clone(),
         );
         AppState {
+            acp_channel_registry: Arc::new(super::services::acp_channel::ChannelRegistry::default()),
+            acp_channel_shutdown: tokio_util::sync::CancellationToken::new(),
+            acp_sessions: Arc::new(super::services::acp_session::UnsupportedAcpSessions),
             model_reporting,
+            subagents,
             store,
             ws,
             identity,
@@ -362,17 +448,57 @@ impl AppState {
             reap_interval_ms: crate::daemon::retention_policy::parse_reap_interval_ms(
                 &Config::default().reap_interval,
             ),
-            launch_backend: None,
+            revive_on_startup: Config::default().revive_on_startup,
+            startup_revive: Arc::new(startup_revive::StartupReviveCoordinator::from_config(
+                &Config::default(),
+            )),
             hmac_secret: String::new(),
             loop_wiring: None,
             pending_respawn_backoff: Arc::new(Mutex::new(HashMap::new())),
+            prompt_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(tokio::sync::Notify::new()),
+            presence_reconciler_shutdown: tokio_util::sync::CancellationToken::new(),
+            presence_reconciler: Arc::new(Mutex::new(None)),
+            setup_monitor_shutdown: tokio_util::sync::CancellationToken::new(),
+            setup_monitor: Arc::new(Mutex::new(None)),
+            setup_monitor_kick: Arc::new(tokio::sync::Notify::new()),
+            setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
+            delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
             agent_concrete: None,
             pty: None,
+            hook_decisions: None,
+            shared_hook_decisions: Arc::new(std::sync::OnceLock::new()),
+            headed_acp_requests: None,
+            agent_memory: Arc::new(std::sync::RwLock::new(Config::default().agent_memory)),
         }
+    }
+
+    /// Attach the daemon-owned durable hook decision broker (`T-118` / `T-341`).
+    pub fn with_hook_decisions(
+        mut self,
+        broker: Arc<crate::daemon::hook_decisions::HookDecisionBroker>,
+    ) -> Self {
+        if let Some(agent) = &self.agent_concrete {
+            agent.attach_acp_host(Arc::new(acp_host::DaemonAcpHost {
+                store: self.store.clone(),
+                broker: broker.clone(),
+            }));
+        }
+        if let Some(pty) = &self.pty {
+            if let Some(wiring) = &self.loop_wiring {
+                broker.attach_delivery_bell(wiring.bell.clone());
+            }
+            pty.attach_hook_decisions(broker.clone());
+        }
+        if let Some(slot) = &self.headed_acp_requests {
+            let _ = slot.set(broker.clone() as Arc<dyn super::headed_acp::HeadedRequestPort>);
+        }
+        let _ = self.shared_hook_decisions.set(broker.clone());
+        self.hook_decisions = Some(broker);
+        self
     }
 
     pub(crate) fn request_shutdown(&self) {
@@ -384,25 +510,96 @@ impl AppState {
         self.shutdown_requested.notified().await;
     }
 
-    pub(crate) async fn begin_command_worker_shutdown(&self) {
-        let _ingress_and_claim_fence = self.store.write_lock().lock_owned().await;
+    /// Synchronously arm the command-worker shutdown flag and background-presence fence so a
+    /// `begin_shutdown` timeout awaiting `store.write_lock()` can never skip setting
+    /// `command_worker_shutting_down`.
+    pub fn arm_command_worker_shutdown(&self) {
+        self.fence_shutdown_presence();
         self.command_worker_shutting_down
             .store(true, Ordering::Release);
         self.store.notify_command_intent_inserted();
+    }
+
+    pub(crate) async fn begin_command_worker_shutdown(&self) {
+        // Publish the shutdown flag, background-writer fence, and task cancellations synchronously
+        // on shutdown entry — BEFORE waiting on `store.write_lock()` — so a dead-harness probe,
+        // stale tick, or `begin_shutdown` timeout cannot skip shutdown fencing.
+        self.arm_command_worker_shutdown();
+        {
+            let _ingress_and_claim_fence = self.store.write_lock().lock_owned().await;
+            self.store.notify_command_intent_inserted();
+        }
+        // Wait for any already-admitted presence transition (after releasing store.write_lock so
+        // lock order stays presence -> write_lock) and join the cancelled background tasks.
+        self.freeze_background_presence_writers_for_shutdown().await;
+    }
+
+    fn fence_shutdown_presence(&self) {
+        self.presence.fence_background_offline_writers_now();
+        self.presence_reconciler_shutdown.cancel();
+        self.setup_monitor_shutdown.cancel();
+        if let Some(wiring) = &self.loop_wiring {
+            wiring.cancel_heartbeat_keeper();
+        }
+        self.freeze_runtimes_at_shutdown();
+    }
+
+    #[doc(hidden)]
+    pub async fn freeze_background_presence_writers_for_shutdown(&self) {
+        self.fence_shutdown_presence();
+        let freeze_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(750);
+        let remaining = || freeze_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let _ = tokio::time::timeout(
+            remaining(),
+            self.presence.freeze_background_offline_writers(),
+        )
+        .await;
+        if let Some(wiring) = &self.loop_wiring {
+            wiring.join_heartbeat_keeper_bounded(remaining()).await;
+        }
+        let reconciler = self
+            .presence_reconciler
+            .lock()
+            .expect("presence reconciler handle poisoned")
+            .take();
+        if let Some(mut handle) = reconciler {
+            if tokio::time::timeout(remaining(), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let setup_monitor = self
+            .setup_monitor
+            .lock()
+            .expect("setup monitor handle poisoned")
+            .take();
+        if let Some(mut handle) = setup_monitor {
+            if tokio::time::timeout(remaining(), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
 
     pub(crate) fn command_worker_is_shutting_down(&self) -> bool {
         self.command_worker_shutting_down.load(Ordering::Acquire)
     }
 
-    /// Linearize permission to enter the external prompt-acceptance boundary against shutdown.
-    ///
-    /// If shutdown owns the write fence first, the command worker receives a precise internal
-    /// signal and returns the still-unaccepted claim to `pending`. If the prompt owns the fence
-    /// first, its tracked session actor owns the handshake and the ordinary graceful drain waits
-    /// for it. The global store fence is released after the adapter's first poll, before later
-    /// awaits, so one slow provider cannot block unrelated ingress or command claims.
-    pub(crate) async fn prompt_observed_before_shutdown(
+    /// True only when captured native input hooks are enabled (disabled on this baseline).
+    pub(crate) fn captured_native_input_enabled(&self) -> bool {
+        false
+    }
+
+    /// Submit one direct headless ACP prompt through the transport-written acceptance seam.
+    /// The transport acquires `turn_lock` first, then calls back into this fence to acquire
+    /// `store.write_lock`, check shutdown, and invoke `attempt.try_enter()` as the last leaf check.
+    pub(crate) async fn submit_prompt_for_acceptance(
         &self,
         attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
         session: &SessionId,
@@ -410,12 +607,87 @@ impl AppState {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> Result<(), ContractError> {
-        self.prompt_entry_before_shutdown(
-            attempt,
-            self.agent
-                .prompt_observed(session, text, events, accepted_event),
-        )
-        .await
+        use nexus_contracts::ports::{
+            PromptAcceptanceFence, PromptAcceptanceOutcome, PromptEntryFenceGuard,
+            PromptFenceDecision, PromptTransportReceipt,
+        };
+
+        struct AppPromptEntryGuard {
+            _write_guard: tokio::sync::OwnedMutexGuard<()>,
+            attempt: Option<crate::daemon::command_worker::PromptAttempt>,
+        }
+
+        impl PromptEntryFenceGuard for AppPromptEntryGuard {
+            fn try_enter(&self) -> bool {
+                self.attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.try_enter())
+            }
+        }
+
+        struct AppPromptAcceptanceFence {
+            store: Arc<Store>,
+            command_worker_shutting_down: Arc<AtomicBool>,
+            attempt: Option<crate::daemon::command_worker::PromptAttempt>,
+        }
+
+        #[async_trait::async_trait]
+        impl PromptAcceptanceFence for AppPromptAcceptanceFence {
+            async fn acquire_before_shutdown(&self) -> PromptFenceDecision {
+                let guard = self.store.write_lock().lock_owned().await;
+                if self.command_worker_shutting_down.load(Ordering::Acquire) {
+                    if let Some(attempt) = &self.attempt {
+                        attempt.reject_for_shutdown();
+                    }
+                    return PromptFenceDecision::DeferredForShutdown;
+                }
+                PromptFenceDecision::Armed(Box::new(AppPromptEntryGuard {
+                    _write_guard: guard,
+                    attempt: self.attempt.clone(),
+                }))
+            }
+
+            fn notify_turn_released(&self) {
+                self.store.notify_command_intent_inserted();
+            }
+        }
+
+        let fence: Arc<dyn PromptAcceptanceFence> = Arc::new(AppPromptAcceptanceFence {
+            store: self.store.clone(),
+            command_worker_shutting_down: self.command_worker_shutting_down.clone(),
+            attempt: attempt.cloned(),
+        });
+        match self
+            .agent
+            .submit_prompt_for_acceptance(session, text, events, accepted_event, fence)
+            .await
+        {
+            PromptAcceptanceOutcome::BusyDeferred => {
+                if let Some(attempt) = attempt {
+                    attempt.mark_busy_deferred();
+                }
+                Err(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "target ACP session turn is busy; prompt deferred".into(),
+                })
+            }
+            PromptAcceptanceOutcome::DeferredForShutdown => Err(ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: PROMPT_DEFERRED_FOR_SHUTDOWN.into(),
+            }),
+            PromptAcceptanceOutcome::RejectedBeforeWrite(error) => Err(error),
+            PromptAcceptanceOutcome::Submitted(receipt) => match receipt.wait().await {
+                PromptTransportReceipt::AcceptedWritten => {
+                    if let Some(attempt) = attempt {
+                        attempt.mark_accepted_by_transport();
+                    }
+                    Ok(())
+                }
+                PromptTransportReceipt::WriteUncertain { code, message } => {
+                    Err(ContractError { code, message })
+                }
+            },
+        }
     }
 
     /// First-poll entry is atomic with shutdown and the attempt deadline. No fence is retained
@@ -478,11 +750,6 @@ impl AppState {
         self.reap_interval_ms
     }
 
-    /// Operator-configured default terminal backend for headed launches, when set.
-    pub(crate) fn launch_backend_default(&self) -> Option<&str> {
-        self.launch_backend.as_deref()
-    }
-
     /// Build the full production wiring from a migrated [`Store`] + [`Config`]: every concrete
     /// service in dependency order, each behind its port `Arc`, sharing one store and one
     /// shared [`EventSink`]. Uses the built-in adapter registry plus Claude/Codex (wired at
@@ -490,6 +757,7 @@ impl AppState {
     /// `MockAdapter` use [`AppState::wire_with_registry`].
     pub fn wire(store: Arc<Store>, config: &Config) -> Self {
         let mut registry = nexus_agent::AdapterRegistry::with_builtins();
+        nexus_harness_antigravity::register(&mut registry);
         nexus_harness_claude::register(&mut registry);
         nexus_harness_codex::register(&mut registry);
         crate::spawn_spec::install_spawn_specs(&mut registry);
@@ -543,7 +811,13 @@ impl AppState {
         let identity: Arc<dyn IdentityPort> = identity_svc.clone();
 
         // agent (ACP) — the concrete service IS the turn executor on this path.
-        let agent_svc = Arc::new(Agent::new(registry, identity.clone(), events.clone()));
+        let agent_memory = Arc::new(std::sync::RwLock::new(config.agent_memory.clone()));
+        let agent_svc = Arc::new(
+            Agent::new(registry, identity.clone(), events.clone())
+                .with_acp_session_creation(acp_creation_policy())
+                .with_native_authentication_policy(acp_authentication_policy())
+                .with_agent_memory(agent_memory),
+        );
         let agent: Arc<dyn AgentTurnExecutionPort> = agent_svc.clone();
 
         // Assemble the shared body around the ACP agent as the turn-exec, keeping `agent_concrete`
@@ -556,7 +830,10 @@ impl AppState {
             identity,
             agent,
             Some(agent_svc),
+            None,
+            None,
             model_reporting,
+            None,
         );
         state.spawn_boot_respawn();
         state
@@ -603,7 +880,10 @@ impl AppState {
             identity,
             turn_exec,
             None,
+            None,
+            None,
             model_reporting,
+            None,
         );
         state.spawn_boot_respawn();
         state
@@ -625,6 +905,95 @@ impl AppState {
         Self::wire_pty_with_gateway_stream(store, config, None)
     }
 
+    pub(crate) fn allow_interrupt_now(&self, session: &SessionId) -> bool {
+        self.pty
+            .as_ref()
+            .is_none_or(|pty| pty.allow_interrupt_now(session))
+    }
+
+    /// A retried Lens prompt for `session` is claimed no sooner than `until` (never shortened).
+    pub(crate) fn hold_prompt_retry(&self, session: String, until: std::time::Instant) {
+        let mut held = self.prompt_retry_not_before.lock().unwrap();
+        let at = held.entry(session).or_insert(until);
+        if *at < until {
+            *at = until;
+        }
+    }
+
+    /// Clear any pending Lens prompt retry backoff hold for `session` so a held prompt can be
+    /// claimed immediately (for example as soon as a setup screen clears).
+    pub fn clear_prompt_retry_hold(&self, session: &SessionId) {
+        clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
+    }
+
+    /// Wake the proactive setup-screen monitor immediately (e.g. after boot/adopt, headed launch
+    /// or revive, `SessionStart`, or setup-deferred prompt).
+    pub(crate) fn kick_setup_monitor(&self) {
+        self.setup_monitor_kick.notify_one();
+    }
+
+    /// Sessions whose retried Lens prompt is still within its backoff (expired ones dropped).
+    pub(crate) fn prompt_retry_held_sessions(&self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut held = self.prompt_retry_not_before.lock().unwrap();
+        held.retain(|_, until| *until > now);
+        held.keys().cloned().collect()
+    }
+
+    /// Remaining duration until the earliest pending prompt retry backoff expires, if any.
+    /// Returns `Some(Duration::ZERO)` if a hold was still recorded and just expired so the
+    /// prompt worker retries immediately instead of falling back to an idle poll.
+    pub(crate) fn next_prompt_retry_hold_remaining(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let mut held = self.prompt_retry_not_before.lock().unwrap();
+        if held.is_empty() {
+            return None;
+        }
+        let earliest = held
+            .values()
+            .min()
+            .map(|until| until.saturating_duration_since(now));
+        held.retain(|_, until| *until > now);
+        earliest
+    }
+
+    #[doc(hidden)]
+    pub fn is_prompt_retry_held(&self, session: &SessionId) -> bool {
+        let now = std::time::Instant::now();
+        let mut held = self.prompt_retry_not_before.lock().unwrap();
+        held.retain(|_, until| *until > now);
+        held.contains_key(&session.0)
+    }
+
+    #[doc(hidden)]
+    pub fn is_setup_screen_tracked(&self, session: &SessionId) -> bool {
+        self.setup_screen_active.lock().unwrap().contains(session)
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_agent_state(&self, session: &SessionId) -> Option<nexus_dispatch::AgentState> {
+        self.loop_wiring
+            .as_ref()
+            .map(|wiring| wiring.registry.get(session))
+    }
+
+    /// An allowed interrupt was not sent: its repeat cooldown is given back.
+    pub(crate) fn refund_interrupt(&self, session: &SessionId) {
+        if let Some(pty) = self.pty.as_ref() {
+            pty.refund_interrupt(session);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn wire_pty_with_registry(
+        store: Arc<Store>,
+        config: &Config,
+        registry: nexus_agent::AdapterRegistry,
+    ) -> Self {
+        Self::wire_pty_inner(store, config, None, registry, None)
+    }
+
     /// Production PTY-native wiring with an optional daemon-to-gateway stream publisher. Tests and
     /// non-gateway seams use [`AppState::wire_pty`]; the daemon binary passes a publisher so
     /// `WsSink` can push live frames after stream-store append ids are allocated.
@@ -633,8 +1002,55 @@ impl AppState {
         config: &Config,
         gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
     ) -> Self {
-        use nexus_agent::{AdapterRegistry, Agent};
+        Self::wire_pty_with_gateway_stream_and_hook_decisions(store, config, gateway_stream, None)
+    }
+
+    /// Production PTY-native wiring with an optional daemon-to-gateway stream publisher AND
+    /// pre-boot durable [`HookDecisionBroker`](crate::daemon::hook_decisions::HookDecisionBroker).
+    ///
+    /// Attaches the broker to `AppState` and `PtySupervisor` BEFORE [`Self::spawn_boot_respawn`]
+    /// starts boot adoption/revive so adopted headed runtimes and revived app-server runtimes
+    /// observe the live broker from the first millisecond of daemon boot.
+    pub fn wire_pty_with_gateway_stream_and_hook_decisions(
+        store: Arc<Store>,
+        config: &Config,
+        gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
+        hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+    ) -> Self {
+        let mut registry = nexus_agent::AdapterRegistry::with_builtins();
+        nexus_harness_antigravity::register(&mut registry);
+        nexus_harness_claude::register(&mut registry);
+        nexus_harness_codex::register(&mut registry);
+        crate::spawn_spec::install_spawn_specs(&mut registry);
+        Self::wire_pty_inner(store, config, gateway_stream, registry, hook_decisions)
+    }
+
+    fn wire_pty_inner(
+        store: Arc<Store>,
+        config: &Config,
+        gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
+        registry: nexus_agent::AdapterRegistry,
+        hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+    ) -> Self {
+        use nexus_agent::Agent;
         use nexus_identity::Identity;
+
+        // Fixed operator-owned startup authority, never a launch or channel override.
+        let headed_acp_setting = match std::env::var("NEXUS_ACP_HEADED_CODEX") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => panic!("NEXUS_ACP_HEADED_CODEX must be valid UTF-8"),
+        };
+        // Same fixed startup authority for the harness-neutral headed terminal bridge.
+        let headed_terminal_acp = {
+            let value = match std::env::var(super::headed_acp::SETTING) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => panic!("NEXUS_ACP_HEADED_TERMINAL must be valid UTF-8"),
+            };
+            super::headed_acp::HeadedAcpPolicy::from_setting(value.as_deref())
+                .unwrap_or_else(|error| panic!("{error}"))
+        };
 
         // (1) Build the shared event sink + identity ONCE — every service in the assembly, including
         // the ACP Agent, shares these exact instances. Do NOT build a second WsSink.
@@ -656,35 +1072,65 @@ impl AppState {
         ));
         let identity: Arc<dyn IdentityPort> = identity_svc.clone();
 
-        // (2) Build the ACP Agent with the SAME events sink so headless agent replies stream to the
-        // same WsSink the web console / transcript tailer reads.
-        let mut registry = AdapterRegistry::with_builtins();
-        nexus_harness_claude::register(&mut registry);
-        nexus_harness_codex::register(&mut registry);
-        crate::spawn_spec::install_spawn_specs(&mut registry);
-        let agent_svc = Arc::new(Agent::new(registry, identity.clone(), events.clone()));
+        // (2) Build the ACP Agent with the SAME events sink + live agent memory RwLock so headless
+        // agent replies stream to the same WsSink and share live memory settings with PtySupervisor.
+        let agent_memory = Arc::new(std::sync::RwLock::new(config.agent_memory.clone()));
+        let agent_svc = Arc::new(
+            Agent::new(registry, identity.clone(), events.clone())
+                .with_acp_session_creation(acp_creation_policy())
+                .with_native_authentication_policy(acp_authentication_policy())
+                .with_agent_memory(agent_memory.clone()),
+        );
 
-        // (3) Build the PTY supervisor.
-        let supervisor = Arc::new(PtySupervisor::with_runtime_store_and_gateway_stream(
-            store.clone(),
-            gateway_stream_publisher,
-        ));
+        // (3) Build the PTY supervisor and share its runtime-subagent registry + agent memory RwLock.
+        let supervisor = Arc::new(
+            PtySupervisor::with_runtime_store_and_gateway_stream(
+                store.clone(),
+                gateway_stream_publisher.clone(),
+            )
+            .with_agent_memory(agent_memory),
+        );
+        let subagents = supervisor.subagents();
 
         // (4) Wrap all three backends in a RoutingTurnExec (priority: codex → PTY → ACP):
         //   - codex app-server sessions (`turn/start` RPC)
         //   - PTY/tmux sessions (bracketed-paste write)
         //   - headless ACP sessions (default)
         // This is the daemon's single turn-executor.
-        let turn_exec: Arc<dyn AgentTurnExecutionPort> =
-            Arc::new(crate::daemon::routing_turn_exec::RoutingTurnExec::new(
+        let routing_turn_exec = Arc::new(
+            crate::daemon::routing_turn_exec::RoutingTurnExec::new(
                 supervisor.codex_transport(),
                 supervisor.transport(),
                 agent_svc.clone(),
-            ));
+            )
+            .with_supervisor(supervisor.clone()),
+        );
+        let codex_setup_hook_slot = routing_turn_exec.codex_setup_hook_slot();
+        let turn_exec: Arc<dyn AgentTurnExecutionPort> = routing_turn_exec;
+        // Live protocol attachment follows the same existing headed ownership, independently of
+        // legacy text delivery. Bound-but-unsupported never starts a hidden headless backend.
+        let priority = supervisor.codex_transport();
+        // This existing native bridge is an explicit priority owner, denied by default.
+        // Native legacy approval mode is NOT authority to expose ACP control.
+        let codex_acp = supervisor
+            .codex_transport()
+            .acp_session_port_from_setting(headed_acp_setting.as_deref())
+            .expect("invalid trusted headed ACP startup setting");
+        let headed_acp_requests = Arc::new(std::sync::OnceLock::new());
+        let acp_sessions = Arc::new(
+            super::routed_acp_sessions::RoutedAcpSessionPort::new(
+                supervisor.transport(),
+                agent_svc.clone(),
+                move |session| priority.is_bound(session) || priority.is_app_server_live(session),
+            )
+            .with_priority_port(codex_acp)
+            .with_headed_terminal(headed_terminal_acp, gateway_stream_publisher)
+            .with_headed_requests_slot(headed_acp_requests.clone()),
+        );
 
-        // (5) Assemble the shared body: realtime, bus, search, notify, admin, loop wiring — all
-        // keyed on `turn_exec` as the executor, with `agent_concrete = Some(agent_svc)` so the
-        // launch orchestration can call `open_session_for` for headless ACP sessions.
+        // (5) Assemble the shared body with `pty` and `acp_sessions` already mounted so clones
+        // captured inside `wire_shared` (including the periodic input-health recovery callback)
+        // hold the live `PtySupervisor` and routed ACP port.
         let mut state = Self::wire_shared(
             store,
             config,
@@ -693,11 +1139,24 @@ impl AppState {
             identity,
             turn_exec,
             Some(agent_svc),
+            Some(supervisor.clone()),
+            Some(acp_sessions),
             model_reporting,
+            Some(subagents),
         );
+        state.headed_acp_requests = Some(headed_acp_requests);
 
-        // (6) Mount the supervisor so launch_agent can spawn headed harnesses.
-        state.pty = Some(supervisor);
+        if let Some(broker) = hook_decisions {
+            state = state.with_hook_decisions(broker);
+        }
+
+        supervisor.transport().set_paste_recovery(Arc::new(
+            crate::daemon::bus_paste_recovery::PasteRecoveryReporter::new(
+                state.store.clone(),
+                state.bus.clone(),
+            ),
+        ));
+        state.install_codex_setup_hooks(&supervisor, &codex_setup_hook_slot);
         state.spawn_boot_respawn();
         state
     }
@@ -716,7 +1175,10 @@ impl AppState {
         identity: Arc<dyn IdentityPort>,
         agent: Arc<dyn AgentTurnExecutionPort>,
         agent_concrete: Option<Arc<nexus_agent::Agent>>,
+        pty: Option<Arc<PtySupervisor>>,
+        acp_sessions: Option<Arc<dyn nexus_contracts::acp_ports::AcpSessionPort>>,
         model_reporting: Arc<ModelReporting>,
+        subagents: Option<Arc<RuntimeSubagentRegistry>>,
     ) -> Self {
         use nexus_bus::Bus;
         use nexus_dispatch::{DispatchService, ServiceDeps};
@@ -788,6 +1250,7 @@ impl AppState {
             admin,
             String::new(),
             model_reporting,
+            subagents,
         );
         state.boot_readiness = BootReadiness::pending();
         state.presence = state
@@ -813,10 +1276,9 @@ impl AppState {
             native_forwarders: Arc::new(Mutex::new(HashMap::new())),
             raw_stream_writers: Arc::new(Mutex::new(HashSet::new())),
             presence: state.presence.clone(),
+            heartbeat_keeper_shutdown: tokio_util::sync::CancellationToken::new(),
+            heartbeat_keeper: Arc::new(Mutex::new(None)),
         };
-
-        // Keep launched agents present in `members` (they're driven over ACP and don't self-heartbeat).
-        loop_wiring.spawn_heartbeat_keeper(config.heartbeat_ttl_ms);
 
         state.hmac_secret = config.hmac_secret.clone();
         state.heartbeat_ttl_ms = config.heartbeat_ttl_ms;
@@ -824,20 +1286,58 @@ impl AppState {
         state.reap_size_threshold_mb = config.reap_size_threshold_mb;
         state.reap_interval_ms =
             crate::daemon::retention_policy::parse_reap_interval_ms(&config.reap_interval);
-        state.launch_backend = config
+        if let Some(backend) = config
             .launch_backend
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|backend| match backend {
-                "pty" | "tmux" => backend.to_string(),
+        {
+            match backend {
+                "mux" | "pty" => {}
                 other => panic!(
-                    "invalid launch_backend {other:?} in config: expected \"pty\" or \"tmux\""
+                    "invalid launch_backend {other:?} in config: expected \"mux\" or \"pty\""
                 ),
-            });
+            }
+        }
+        state.revive_on_startup = config.revive_on_startup;
+        state.startup_revive = Arc::new(startup_revive::StartupReviveCoordinator::from_config(
+            config,
+        ));
         state.loop_wiring = Some(loop_wiring);
+        if let Some(routed_acp) = acp_sessions {
+            state.acp_sessions = routed_acp;
+        } else if let Some(agent) = &agent_concrete {
+            state.acp_sessions = agent.clone();
+        }
+        state.agent_memory = pty
+            .as_ref()
+            .map(|supervisor| supervisor.agent_memory())
+            .or_else(|| {
+                agent_concrete
+                    .as_ref()
+                    .and_then(|agent| agent.agent_memory())
+            })
+            .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(config.agent_memory.clone())));
         state.agent_concrete = agent_concrete;
-        state.spawn_presence_reconciler();
+        state.pty = pty;
+        // Keep launched agents present in `members` and verify input-taking health periodically.
+        // `state.pty` and `state.acp_sessions` are already mounted above so periodic auto-resume
+        // holds the live `PtySupervisor` and routed ACP session port.
+        let recovery_state = state.clone();
+        let recovery: crate::daemon::services::loop_wiring::UnhealthySessionRecovery =
+            Arc::new(move |session| {
+                let st = recovery_state.clone();
+                Box::pin(async move { st.recover_unhealthy_session(&session).await })
+            });
+        let teardown_state = state.clone();
+        let teardown: crate::daemon::services::loop_wiring::UnhealthySessionTeardown =
+            Arc::new(move |session| {
+                let st = teardown_state.clone();
+                Box::pin(async move { st.teardown_unhealthy_session(&session).await })
+            });
+        if let Some(wiring) = &state.loop_wiring {
+            wiring.spawn_heartbeat_keeper(config.heartbeat_ttl_ms, Some(recovery), Some(teardown));
+        }
         state
     }
 
@@ -1053,6 +1553,89 @@ impl AppState {
     }
 
     /// `agent.child_streams`: owner-authorized lookup of one session's child lane.
+    pub async fn acp_session_state(
+        &self,
+        caller: &Caller,
+        req: super::services::acp_session::StateRequest,
+    ) -> Result<serde_json::Value, ContractError> {
+        use super::services::acp_session::{authorize, binding};
+        let session = SessionId(req.expected_session_id);
+        let _lifecycle = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&req.agent_id), &session)
+            .await;
+        authorize(&self.store, caller, &req.agent_id, &session, false).await?;
+        let before = binding(&self.store, &req.agent_id, &session).await?;
+        let mut state = self.agent.acp_state(&session).await?;
+        let after = binding(&self.store, &req.agent_id, &session).await?;
+        if before != after {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "active binding changed during native state read".into(),
+            });
+        }
+        state["version"] = serde_json::json!(1);
+        state["binding"] = before;
+        Ok(state)
+    }
+
+    pub async fn acp_session_call(
+        &self,
+        caller: &Caller,
+        req: super::services::acp_session::CallRequest,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        use super::services::acp_session::{allow_method, authorized_grant, binding};
+        allow_method(&req.method)?;
+        let session = SessionId(req.expected_session_id);
+        let _lifecycle = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&req.agent_id), &session)
+            .await;
+        let grant = authorized_grant(&self.store, caller, &req.agent_id, &session, true).await?;
+        let before = binding(&self.store, &req.agent_id, &session).await?;
+        if req.params["sessionId"] != session.0 {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "params.sessionId must match expectedSessionId (public Nexus session)"
+                    .into(),
+            }
+            .into());
+        }
+        if req.method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
+            serde_json::from_value::<nexus_contracts::headed_models::QueuedModelSwitchParams>(
+                req.params.clone(),
+            )
+            .map_err(|_| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "expected sessionId, modelId and optional effort".into(),
+            })?;
+        }
+        let call = self.agent.acp_call(&session, &req.method, req.params);
+        let response = if req.method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
+            use super::services::acp_session::{configure_check, MODEL_SWITCH_CHECK};
+            let check = configure_check(
+                self,
+                caller.clone(),
+                req.agent_id.clone(),
+                session.clone(),
+                grant,
+            );
+            MODEL_SWITCH_CHECK.scope(check, call).await?
+        } else {
+            call.await?
+        };
+        let after = binding(&self.store, &req.agent_id, &session).await?;
+        if before != after {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "active binding changed during native call".into(),
+            }
+            .into());
+        }
+        Ok(response)
+    }
+
+    /// `agent.child_streams`: owner-authorized lookup of one session's child lane.
     pub async fn child_streams(
         &self,
         caller: &Caller,
@@ -1069,11 +1652,188 @@ impl AppState {
         self.identity_admin.list_agent_runtimes(caller, req).await
     }
 
+    pub async fn get_entity_metadata(
+        &self,
+        caller: &Caller,
+        req: MetadataGetRequest,
+    ) -> Result<MetadataResponse, RpcError> {
+        self.identity_admin.get_entity_metadata(caller, req).await
+    }
+
     pub async fn set_entity_metadata(
         &self,
         caller: &Caller,
         req: MetadataSetRequest,
-    ) -> Result<MetadataResponse, ContractError> {
+    ) -> Result<MetadataResponse, RpcError> {
         self.identity_admin.set_entity_metadata(caller, req).await
     }
+
+    #[doc(hidden)]
+    pub fn with_nexus_home(mut self, nexus_home: impl Into<String>) -> Self {
+        self.nexus_home = nexus_home.into();
+        self
+    }
+
+    /// Snapshot the current agent memory settings as the normalized wire response.
+    pub fn agent_memory_settings_response(&self) -> nexus_common::AgentMemorySettingsResponse {
+        self.agent_memory.read().unwrap().to_response()
+    }
+
+    async fn lookup_agent_harness(&self, agent_id: &str) -> Option<String> {
+        if let Ok(Some(agent)) = Agents::new(&self.store).find_by_id(agent_id).await {
+            if let Some(harness) = agent
+                .default_harness
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+            {
+                return Some(harness);
+            }
+        }
+        if let Ok(Some(session)) = Sessions::new(&self.store).find_by_agent_id(agent_id).await {
+            if let Some(harness) = session
+                .agent
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+            {
+                return Some(harness);
+            }
+        }
+        None
+    }
+
+    /// Snapshot the effective and override memory settings for one canonical `agent_id`.
+    pub async fn agent_memory_agent_response(
+        &self,
+        agent_id: &str,
+    ) -> Result<nexus_common::AgentMemoryAgentResponse, String> {
+        nexus_common::validate_agent_id(agent_id)?;
+        let harness = self.lookup_agent_harness(agent_id).await;
+        Ok(self
+            .agent_memory
+            .read()
+            .unwrap()
+            .agent_response(agent_id, harness.as_deref()))
+    }
+
+    /// Validate, atomically persist to `<nexus_home>/agent-memory.json`, and swap the live
+    /// in-memory agent memory settings. Never kills or touches running agents.
+    pub fn update_agent_memory_settings(
+        &self,
+        next: nexus_common::AgentMemorySettings,
+    ) -> Result<nexus_common::AgentMemorySettingsResponse, String> {
+        next.validate()?;
+        let mut guard = self.agent_memory.write().unwrap();
+        nexus_common::persist_agent_memory_settings(std::path::Path::new(&self.nexus_home), &next)?;
+        let response = next.to_response();
+        *guard = next;
+        Ok(response)
+    }
+
+    /// Validate, atomically persist, and apply a per-agent memory override for `agent_id`.
+    /// Saving `mode: "inherit"` removes the override entry so the persisted map stays tidy.
+    /// Never kills or touches running agents.
+    pub async fn set_agent_memory_override(
+        &self,
+        agent_id: &str,
+        update: nexus_common::AgentMemoryAgentUpdate,
+    ) -> Result<nexus_common::AgentMemoryAgentResponse, AgentMemoryOverrideError> {
+        nexus_common::validate_agent_id(agent_id).map_err(AgentMemoryOverrideError::Invalid)?;
+        let ov = update.into_override();
+        let harness = self.lookup_agent_harness(agent_id).await;
+        let mut guard = self.agent_memory.write().unwrap();
+        let mut next = guard.clone();
+        if ov.mode == Some(nexus_common::AgentMemoryMode::Inherit) {
+            if ov.has_custom_values() {
+                return Err(AgentMemoryOverrideError::Invalid(format!(
+                    "agents.{agent_id}: mode \"inherit\" cannot set memoryHigh, memoryMax, tasksMax, agyGoMemLimit, or env"
+                )));
+            }
+            next.agents.remove(agent_id);
+        } else {
+            next.agents.insert(agent_id.to_string(), ov);
+            next.validate().map_err(AgentMemoryOverrideError::Invalid)?;
+        }
+        nexus_common::persist_agent_memory_settings(
+            std::path::Path::new(&self.nexus_home),
+            &next,
+        )
+        .map_err(AgentMemoryOverrideError::Persist)?;
+        let response = next.agent_response(agent_id, harness.as_deref());
+        *guard = next;
+        Ok(response)
+    }
+
+    /// Remove a per-agent memory override (resetting `agent_id` back to `inherit`), atomically
+    /// persisting `<nexus_home>/agent-memory.json`. Never kills or touches running agents.
+    pub async fn delete_agent_memory_override(
+        &self,
+        agent_id: &str,
+    ) -> Result<nexus_common::AgentMemoryAgentResponse, AgentMemoryOverrideError> {
+        nexus_common::validate_agent_id(agent_id).map_err(AgentMemoryOverrideError::Invalid)?;
+        let harness = self.lookup_agent_harness(agent_id).await;
+        let mut guard = self.agent_memory.write().unwrap();
+        if !guard.agents.contains_key(agent_id) {
+            return Ok(guard.agent_response(agent_id, harness.as_deref()));
+        }
+        let mut next = guard.clone();
+        next.agents.remove(agent_id);
+        nexus_common::persist_agent_memory_settings(
+            std::path::Path::new(&self.nexus_home),
+            &next,
+        )
+        .map_err(AgentMemoryOverrideError::Persist)?;
+        let response = next.agent_response(agent_id, harness.as_deref());
+        *guard = next;
+        Ok(response)
+    }
+
+    /// Resolve effective memory limits and extra launch env for `(harness, agent_id)`.
+    pub fn resolved_agent_memory(
+        &self,
+        harness: &str,
+        agent_id: Option<&str>,
+    ) -> nexus_common::ResolvedAgentMemory {
+        self.agent_memory.read().unwrap().resolve(harness, agent_id)
+    }
+
+    /// Snapshot live per-subsystem runtime counts for the daemon memory self-report.
+    pub(crate) fn memory_runtime_counts(&self) -> super::memory::DaemonRuntimeMemory {
+        let (pty_backends, terminal_screens) = self
+            .pty
+            .as_ref()
+            .map(|pty| pty.memory_stats())
+            .unwrap_or((0, 0));
+        let acp_sessions = self
+            .agent_concrete
+            .as_ref()
+            .map(|agent| agent.active_session_count())
+            .unwrap_or(0);
+        let (delivery_loops, native_forwarders) = self
+            .loop_wiring
+            .as_ref()
+            .map(|wiring| wiring.memory_stats())
+            .unwrap_or((0, 0));
+        super::memory::DaemonRuntimeMemory {
+            pty_backends,
+            terminal_screens,
+            acp_sessions,
+            delivery_loops,
+            native_forwarders,
+            subagent_buckets: self.subagents.bucket_count(),
+        }
+    }
+}
+
+/// Typed error distinguishing client validation failures (`-32602`) from disk persistence failures (`-32603`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMemoryOverrideError {
+    Invalid(String),
+    Persist(String),
+}
+
+pub(crate) fn clear_prompt_retry_hold_in(
+    prompt_retry_not_before: &Mutex<HashMap<String, std::time::Instant>>,
+    session: &SessionId,
+) {
+    prompt_retry_not_before.lock().unwrap().remove(&session.0);
 }

@@ -10,6 +10,26 @@ pub struct RuntimeProcessIds {
     pub os_pgid: u32,
 }
 
+/// Process-group and start-time identity for an observed OS process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub ids: RuntimeProcessIds,
+    pub start_time_ticks: Option<u64>,
+    pub is_live: bool,
+}
+
+/// Typed three-state result of probing an OS process identity.
+///
+/// Distinguishes positive kernel disappearance (`NotFound`) from read, parse,
+/// or platform-support uncertainty (`Unavailable`) so callers never treat
+/// an unreadable or unsupported probe as proof of process death.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessIdentityProbe {
+    Found(ProcessIdentity),
+    NotFound,
+    Unavailable(String),
+}
+
 impl RuntimeProcessIds {
     /// Build process ids only when both stored columns are present and in range.
     pub fn from_parts(os_pid: Option<i64>, os_pgid: Option<i64>) -> Option<Self> {
@@ -20,11 +40,55 @@ impl RuntimeProcessIds {
     }
 }
 
+/// Probe the OS process identity for `pid`, separating positive absence from
+/// read, parse, or platform-support uncertainty.
+pub fn probe_process_identity(pid: u32) -> ProcessIdentityProbe {
+    if pid == 0 {
+        return ProcessIdentityProbe::Unavailable("pid 0 is invalid".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => match parse_linux_proc_stat_identity(&stat, pid) {
+                Some(ident) => ProcessIdentityProbe::Found(ident),
+                None => ProcessIdentityProbe::Unavailable(format!("malformed /proc/{pid}/stat")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProcessIdentityProbe::NotFound,
+            Err(e) => ProcessIdentityProbe::Unavailable(format!("read /proc/{pid}/stat: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ProcessIdentityProbe::Unavailable(
+            "process identity probe unsupported on this platform".to_string(),
+        )
+    }
+}
+
 /// Read the current process ids for `pid`.
 #[cfg(target_os = "linux")]
 pub fn runtime_process_ids_for_pid(pid: u32) -> Option<RuntimeProcessIds> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_linux_proc_stat_process_ids(&stat, pid)
+}
+
+/// Read the current process identity (process group, start time, and liveness) for `pid`.
+#[cfg(target_os = "linux")]
+pub fn process_identity_for_pid(pid: u32) -> Option<ProcessIdentity> {
+    match probe_process_identity(pid) {
+        ProcessIdentityProbe::Found(ident) => Some(ident),
+        ProcessIdentityProbe::NotFound | ProcessIdentityProbe::Unavailable(_) => None,
+    }
+}
+
+/// Read the current process identity (process group, start time, and liveness) for `pid`.
+#[cfg(not(target_os = "linux"))]
+pub fn process_identity_for_pid(pid: u32) -> Option<ProcessIdentity> {
+    runtime_process_ids_for_pid(pid).map(|ids| ProcessIdentity {
+        ids,
+        start_time_ticks: None,
+        is_live: true,
+    })
 }
 
 /// Read the current process ids for `pid`.
@@ -65,16 +129,40 @@ pub fn runtime_process_ids_for_pid(_pid: u32) -> Option<RuntimeProcessIds> {
     None
 }
 
-/// Parse Linux `/proc/<pid>/stat` into a PID/PGID tuple.
 #[cfg(target_os = "linux")]
-fn parse_linux_proc_stat_process_ids(stat: &str, pid: u32) -> Option<RuntimeProcessIds> {
+fn linux_proc_stat_fields(stat: &str) -> Option<Vec<&str>> {
     let close = stat.rfind(") ")?;
     let after = stat.get(close + 2..)?;
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    // Field 3 (`state`) is fields[0] and field 5 (`pgrp`) is fields[2].
+    Some(after.split_whitespace().collect())
+}
+
+/// Parse Linux `/proc/<pid>/stat` into a PID/PGID tuple (retaining zombie roots for group cleanup).
+#[cfg(target_os = "linux")]
+pub fn parse_linux_proc_stat_process_ids(stat: &str, pid: u32) -> Option<RuntimeProcessIds> {
+    let fields = linux_proc_stat_fields(stat)?;
+    // Field 5 (`pgrp`) is fields[2] because fields[0] is field 3 (`state`).
     let os_pgid = fields.get(2)?.parse::<u32>().ok()?;
     Some(RuntimeProcessIds {
         os_pid: pid,
         os_pgid,
+    })
+}
+
+/// Parse Linux `/proc/<pid>/stat` into a full [`ProcessIdentity`] with start-time generation and liveness.
+#[cfg(target_os = "linux")]
+pub fn parse_linux_proc_stat_identity(stat: &str, pid: u32) -> Option<ProcessIdentity> {
+    let fields = linux_proc_stat_fields(stat)?;
+    // Field 3 (`state`) is fields[0], field 5 (`pgrp`) is fields[2], field 22 (`starttime`) is fields[19].
+    let state = *fields.first()?;
+    let os_pgid = fields.get(2)?.parse::<u32>().ok()?;
+    let start_time_ticks = fields.get(19)?.parse::<u64>().ok()?;
+    let is_live = !matches!(state, "Z" | "X" | "x");
+    Some(ProcessIdentity {
+        ids: RuntimeProcessIds {
+            os_pid: pid,
+            os_pgid,
+        },
+        start_time_ticks: Some(start_time_ticks),
+        is_live,
     })
 }

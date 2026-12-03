@@ -1,0 +1,51 @@
+{
+  "protocol": "nexus.processing/v1",
+  "valid": [
+    {"name":"plan-text","document":{"kind":"plan","data":{"text":""}},"replacement":{"kind":"plan","data":{"text":"processed:🦀"}}},
+    {"name":"plan-entries","document":{"kind":"plan","data":{"entries":[]}},"replacement":{"kind":"plan","data":{"entries":[{"step":"inspect","status":"pending"}]}}},
+    {"name":"plan-both","document":{"kind":"plan","data":{"text":"source","entries":[],"source":null}},"replacement":{"kind":"plan","data":{"text":"processed","entries":["inspect"],"source":null}}},
+    {"name":"tool-absent-output","document":{"kind":"tool_call","data":{"id":"tool1","status":"completed"}}},
+    {"name":"tool-empty-output","document":{"kind":"tool_call","data":{"id":"tool1","status":"in_progress","output":""}},"replacement":{"kind":"tool_call","data":{"id":"tool1","status":"in_progress","output":"processed"}}},
+    {"name":"tool-null-output","document":{"kind":"tool_call","data":{"id":"tool1","status":"failed","output":null}}},
+    {"name":"tool-empty-id-fallback","document":{"kind":"tool_call","data":{"id":"","status":"in_progress","output":""}}},
+    {"name":"tool-portable-source-strings","document":{"kind":"tool_call","data":{"id":" \n","tool":"","status":"completed","title":"","input":null,"output":""}},"replacement":{"kind":"tool_call","data":{"id":" \n","tool":"","status":"completed","title":"processed","input":{},"output":"processed"}}},
+    {"name":"claude-empty-content","document":{"kind":"tool_call","data":{"id":"tool1","status":"completed","content":""}}},
+    {"name":"claude-absent-content","document":{"kind":"tool_call","data":{"id":"tool1","status":"failed"}}},
+    {"name":"turn-null-reason","document":{"kind":"turn_end","data":{"reason":null}}},
+    {"name":"turn-failure","document":{"kind":"turn_end","data":{"status":"failed","error":"rate_limit","errorDetails":null}}},
+    {"name":"turn-portable-metadata","document":{"kind":"turn_end","data":{"metadata":{"flag":true,"n":1,"details":[null,""]}}}}
+  ],
+  "invalidDocuments": [
+    {"kind":"plan","data":{}},
+    {"kind":"plan","data":{"text":null}},
+    {"kind":"plan","data":{"entries":null}},
+    {"kind":"plan","data":{"text":1,"entries":[]}},
+    {"kind":"plan","data":{"text":"","entries":false}},
+    {"kind":"tool_call","data":{"status":"completed"}},
+    {"kind":"tool_call","data":{"id":null}},
+    {"kind":"tool_call","data":{"id":1}},
+    {"kind":"tool_call","data":{"id":"","tool":null}},
+    {"kind":"tool_call","data":{"id":"","tool":false}}
+  ],
+  "invalidReplacements": [
+    {"original":{"kind":"plan","data":{"entries":[]}},"replacement":{"kind":"plan","data":{"text":"invented","entries":[]}}},
+    {"original":{"kind":"plan","data":{"text":"","entries":[]}},"replacement":{"kind":"plan","data":{"entries":[]}}},
+    {"original":{"kind":"plan","data":{"text":""}},"replacement":{"kind":"plan","data":{"text":"","entries":[]}}},
+    {"original":{"kind":"plan","data":{"text":"","entries":[]}},"replacement":{"kind":"plan","data":{"text":""}}},
+    {"original":{"kind":"tool_call","data":{"id":"","status":"in_progress"}},"replacement":{"kind":"tool_call","data":{"id":"forged","status":"in_progress"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1"}},"replacement":{"kind":"tool_call","data":{"id":"tool1","tool":"invented"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1","tool":""}},"replacement":{"kind":"tool_call","data":{"id":"tool1"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1","tool":"read"}},"replacement":{"kind":"tool_call","data":{"id":"tool1","tool":"write"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1","status":"failed"}},"replacement":{"kind":"tool_call","data":{"id":"tool1","status":"completed"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1"}},"replacement":{"kind":"tool_call","data":{"id":"tool1","output":"invented"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1","output":null}},"replacement":{"kind":"tool_call","data":{"id":"tool1"}}},
+    {"original":{"kind":"tool_call","data":{"id":"tool1","content":""}},"replacement":{"kind":"tool_call","data":{"id":"tool1","content":"changed"}}},
+    {"original":{"kind":"turn_end","data":{"reason":null}},"replacement":{"kind":"turn_end","data":{}}},
+    {"original":{"kind":"turn_end","data":{"reason":null}},"replacement":{"kind":"turn_end","data":{"reason":"success"}}},
+    {"original":{"kind":"turn_end","data":{"status":"failed","error":"rate_limit","errorDetails":null}},"replacement":{"kind":"turn_end","data":{"status":"completed","error":"rate_limit","errorDetails":null}}},
+    {"original":{"kind":"turn_end","data":{"status":"failed","error":"rate_limit","errorDetails":null}},"replacement":{"kind":"turn_end","data":{"status":"failed","error":null,"errorDetails":null}}},
+    {"original":{"kind":"turn_end","data":{"status":"failed","error":"rate_limit","errorDetails":null}},"replacement":{"kind":"turn_end","data":{"status":"failed","error":"rate_limit","errorDetails":"invented"}}},
+    {"original":{"kind":"turn_end","data":{"flag":true}},"replacement":{"kind":"turn_end","data":{"flag":1}}},
+    {"original":{"kind":"turn_end","data":{}},"replacement":{"kind":"turn_end","data":{"status":"completed"}}}
+  ]
+}

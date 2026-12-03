@@ -413,4 +413,63 @@ mod hermes_tool_output_contract {
         let block = materialized_tool(&canonical_events("output", None)).await;
         assert!(block.get("output").is_none());
     }
+
+    #[tokio::test]
+    async fn materializer_preserves_item_id_on_thinking_and_text_and_client_id_on_user_input() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let session = SessionId("s_mat_ids".into());
+        let streams = StreamEvents::new(&store);
+        let events = vec![
+            (
+                AgentUpdateKind::UserInput,
+                json!({ "text": "hello", "clientMessageId": "cm_u1" }),
+            ),
+            (
+                AgentUpdateKind::Thinking,
+                json!({ "text": "step 1 ", "itemId": "acp_thought_1" }),
+            ),
+            (
+                AgentUpdateKind::Thinking,
+                json!({ "text": "step 2", "itemId": "acp_thought_1" }),
+            ),
+            (
+                AgentUpdateKind::Text,
+                json!({ "text": "answer A ", "itemId": "acp_msg_1" }),
+            ),
+            (
+                AgentUpdateKind::Text,
+                json!({ "text": "answer B", "itemId": "acp_msg_1" }),
+            ),
+            (AgentUpdateKind::TurnEnd, json!({})),
+        ];
+        for (kind, data) in events {
+            let kind_str = serde_json::to_value(kind)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string();
+            let id = streams
+                .append(&session, &kind_str, &data.to_string())
+                .await
+                .unwrap();
+            materialize_agent_update(&store, &session, id, kind, &data)
+                .await
+                .unwrap();
+        }
+        let messages = nexus_store::repos::AgentSessionMessages::new(&store)
+            .messages_for_session(&session, 10)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        let user_content: Value = serde_json::from_str(&messages[0].content_json).unwrap();
+        assert_eq!(user_content["blocks"][0]["clientMessageId"], "cm_u1");
+        let assistant_content: Value = serde_json::from_str(&messages[1].content_json).unwrap();
+        assert_eq!(assistant_content["blocks"][0]["type"], "thinking");
+        assert_eq!(assistant_content["blocks"][0]["itemId"], "acp_thought_1");
+        assert_eq!(assistant_content["blocks"][0]["text"], "step 1 step 2");
+        assert_eq!(assistant_content["blocks"][1]["type"], "text");
+        assert_eq!(assistant_content["blocks"][1]["itemId"], "acp_msg_1");
+        assert_eq!(assistant_content["blocks"][1]["text"], "answer A answer B");
+    }
 }

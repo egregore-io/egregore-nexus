@@ -8,6 +8,7 @@ import { qk } from "@server/read/keys";
 import {
   useAddThreadMember,
   useAgentFacts,
+  useAgentSessionView,
   useDmView,
   usePubFeed,
   usePubRuleFacts,
@@ -36,6 +37,21 @@ afterEach(() => {
 });
 
 describe("liveData polling", () => {
+  it("resolves a composer agent id only for the session in the route", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json([
+      { name: "same", agentId: "a_first", sessionId: "s_first", presence: "online" },
+      { name: "same", agentId: "a_second", sessionId: "s_second", presence: "online" },
+    ])));
+    const hook = renderHook(() => ({
+      bare: useAgentSessionView("same"),
+      bound: useAgentSessionView("same", "s_second"),
+      stale: useAgentSessionView("same", "s_missing"),
+    }), { wrapper });
+    await waitFor(() => expect(hook.result.current.bound.agentId).toBe("a_second"));
+    expect(hook.result.current.bare.agentId).toBeUndefined();
+    expect(hook.result.current.stale.agentId).toBeUndefined();
+  });
+
   it("keeps the DM name and adds stable identity when the roster knows it", async () => {
     vi.stubGlobal(
       "fetch",

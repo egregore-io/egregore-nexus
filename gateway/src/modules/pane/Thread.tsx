@@ -20,6 +20,7 @@ import {
   cn,
 } from "@shared/ui";
 
+import { MEMBER_NAME_CLASS, NodeBadge } from "./remoteMember";
 import { isDaySep, type Block, type Inline, type PaneMessage, type ThreadItem } from "./types";
 
 export type ThreadTextRenderer = "inline" | "streamdown";
@@ -144,6 +145,7 @@ const presenceRing: Record<string, string> = {
   online: "after:bg-online",
   busy: "after:bg-busy",
   offline: "after:bg-offline",
+  unreachable: "after:bg-transparent after:shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
 };
 
 function MessageRow({ msg, textRenderer }: { msg: PaneMessage; textRenderer: ThreadTextRenderer }) {
@@ -177,10 +179,11 @@ function MessageRow({ msg, textRenderer }: { msg: PaneMessage; textRenderer: Thr
 
       {/* body */}
       <div className="min-w-0">
-        <div className="mb-0.5 flex items-baseline gap-2">
-          <span className="text-[14px] font-semibold text-text-normal">
+        <div className="mb-0.5 flex min-w-0 items-baseline gap-2">
+          <span data-member-name="" title={msg.who} className={cn(MEMBER_NAME_CLASS, "text-[14px] font-semibold text-text-normal")}>
             {msg.who}
           </span>
+          {msg.node && <NodeBadge node={msg.node} fullName={msg.who} className="self-center" />}
           <Chip variant={msg.chip === "you" ? "you" : "default"}>{msg.chip}</Chip>
           {msg.streaming ? (
             <StreamingIndicator />

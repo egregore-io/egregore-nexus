@@ -1,5 +1,9 @@
 //! OpenCode-owned native launch and resurrection policy.
 
+pub mod hooks;
+pub mod model_selection;
+pub mod plugin_bridge;
+pub mod plugin_files;
 pub mod storage;
 /// Self-contained native serve/attach launcher; bytes copied into each captured runtime.
 pub const SERVE_SOURCE: &str = include_str!("serve.mjs");
@@ -7,8 +11,9 @@ pub const SERVE_SOURCE: &str = include_str!("serve.mjs");
 pub const HARNESS_ID: &str = "opencode";
 
 use nexus_harness_core::{
-    native_harness_program, Harness, HarnessError, HeadedRuntimeKind, NativeProcessPlatform,
-    NativeResumeEvidence, NativeResumePlan, NativeResumeStore, ResumeStyle,
+    native_harness_program, Harness, HarnessError, HarnessHookCapabilities, HarnessMode,
+    HeadedRuntimeKind, NativeProcessPlatform, NativeResumeEvidence, NativeResumePlan,
+    NativeResumeStore, ResumeStyle,
 };
 
 /// Headed OpenCode integration through its native plugin bridge.
@@ -31,6 +36,10 @@ impl Harness for OpenCodeHarness {
 
     fn display_name(&self) -> &'static str {
         "OpenCode"
+    }
+
+    fn hook_capabilities(&self, mode: HarnessMode) -> HarnessHookCapabilities {
+        hooks::opencode_hook_capabilities(mode)
     }
 
     fn has_native_thread_binding(&self) -> bool {
@@ -129,6 +138,16 @@ impl Harness for OpenCodeHarness {
             }
         }
         Ok(selected)
+    }
+
+    fn is_resume_or_reuse_tail(&self, args: &[String]) -> bool {
+        args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--session" | "-s" | "--continue" | "-c" | "continue"
+            ) || arg.starts_with("--session=")
+                || arg.starts_with("-s=")
+        })
     }
 }
 

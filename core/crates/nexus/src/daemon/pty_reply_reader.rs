@@ -61,11 +61,15 @@ async fn pty_reply_reader_loop(
     bell: Bell,
     quiet_ms: u64,
 ) {
-    let mut screen = ScreenText::new(24, 80);
+    let mut screen = ScreenText::new(
+        nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
+        nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
+    );
     let quiet = Duration::from_millis(quiet_ms);
     // Whether there has been at least one text line since the last bell ring.
     // We only ring when there was actual text, to avoid spurious bells on startup.
     let mut has_text_since_bell = false;
+    let mut current_item_id: Option<String> = None;
 
     loop {
         match tokio::time::timeout(quiet, output.recv()).await {
@@ -73,11 +77,16 @@ async fn pty_reply_reader_loop(
             Ok(Ok(bytes)) => {
                 let lines = screen.feed(&bytes);
                 for line in lines {
+                    let item_id = current_item_id
+                        .get_or_insert_with(|| {
+                            format!("pty_msg_{}", uuid::Uuid::new_v4().simple())
+                        })
+                        .clone();
                     events
                         .emit(WsEvent::AgentUpdate {
                             session_id: session.clone(),
                             kind: AgentUpdateKind::Text,
-                            data: serde_json::json!({ "text": line }),
+                            data: serde_json::json!({ "text": line, "itemId": item_id }),
                         })
                         .await;
                     has_text_since_bell = true;
@@ -109,6 +118,7 @@ async fn pty_reply_reader_loop(
                 if has_text_since_bell {
                     bell.ring(&session);
                     has_text_since_bell = false;
+                    current_item_id = None;
                 }
                 // Re-arm: fall back to the top of the loop and wait for the next turn.
             }

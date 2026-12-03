@@ -99,3 +99,20 @@ slash "/compact" = err(unsupported slash command /compact for other)
 slash "/compress" = err(unsupported slash command /compress for other)
 slash "/compact now" = err(unsupported slash command /compact for other)
 slash "/clear" = err(unsupported slash command /clear for other)
+
+[agy]
+program = "agy"
+agent_token = "agy"
+headed_runtime_kind = AntigravityNative
+uses_structured_output = true
+attach_revivable = true
+resolve_tail [] = resume=None argv=[] requires_tui=false
+resolve_tail ["--model", "opus"] = resume=None argv=["--model", "opus"] requires_tui=true
+resolve_tail ["resume", "t-999"] = resume=None argv=["resume", "t-999"] requires_tui=true
+revive_tail = err(Antigravity revive requires an exact --conversation <id>; refusing unsafe --continue)
+headed_cli_command = program="agy" args=["--mode", "auto", "--flag", "value"]
+headed_pty_command = program="agy" args=["--mode", "auto", "--flag", "value"]
+slash "/compact" = InjectVerbatim
+slash "/compress" = InjectVerbatim
+slash "/compact now" = InjectVerbatim
+slash "/clear" = InjectVerbatim

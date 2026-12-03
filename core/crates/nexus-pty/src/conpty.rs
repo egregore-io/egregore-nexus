@@ -44,6 +44,10 @@ impl HarnessInput for ConPtyBackend {
         self.session.send_turn(text).await
     }
 
+    fn submitted_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        self.session.submitted_text(text)
+    }
+
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         self.session.interrupt_active_turn().await
     }
@@ -65,6 +69,10 @@ impl TerminalBackend for ConPtyBackend {
             reader: self.session.subscribe(),
             writer: Arc::new(self.clone()),
         }
+    }
+
+    fn attach_lossless(&self) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
+        self.session.attach_lossless()
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {

@@ -28,7 +28,14 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`${path} → HTTP ${res.status}`);
+  if (!res.ok) {
+    // Keep the Gateway's reason (e.g. a 503 for a remote member whose node is unreachable).
+    const failure = (await res.json().catch(() => undefined)) as
+      | { error?: string | { message?: string } }
+      | undefined;
+    const reason = typeof failure?.error === "string" ? failure.error : failure?.error?.message;
+    throw new Error(reason || `${path} → HTTP ${res.status}`);
+  }
   return (await res.json()) as T;
 }
 

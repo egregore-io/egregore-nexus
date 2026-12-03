@@ -11,56 +11,94 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use portable_pty::{CommandBuilder, PtySize};
+use portable_pty::PtySize;
 use tokio::sync::broadcast;
 
+#[cfg(unix)]
+use nexus_common::process_ids::process_identity_for_pid;
 use nexus_common::process_ids::runtime_process_ids_for_pid;
-use nexus_common::RuntimeProcessIds;
+use nexus_common::{
+    McpHubLaunchConfig, RuntimeProcessIds, NEXUS_MCP_SUPPRESSED_SERVERS_ENV, NEXUS_MCP_TOKEN_ENV,
+    NEXUS_MCP_URL_ENV,
+};
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
-use nexus_contracts::HarnessId;
+use nexus_contracts::{HarnessId, RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_dispatch::Bell;
-use nexus_harness_claude::native::bridge::{
-    write_launch_settings_with_identity, ClaudeNativeBridgePaths,
+use nexus_harness_antigravity::headed::{
+    add_dir_targets, antigravity_resume_id_from_tail, execution_mode_from_tail,
+    extract_and_strip_settings_args, has_settings_arg,
 };
+use nexus_harness_antigravity::native::bridge::{
+    default_transcript_path_for_conversation, write_launch_bridge_with_mcp_hub_and_custom_settings,
+    AntigravityNativeBridgePaths,
+};
+use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
+use nexus_harness_antigravity::STRIPPED_AMBIENT_API_KEYS;
+use nexus_harness_claude::headed::headed_pty_args_with_mcp_hub;
+use nexus_harness_claude::native::bridge::{
+    write_launch_settings_with_mcp_hub_in_cwd, ClaudeNativeBridgePaths,
+};
+use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_mcp_hub;
 use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
 use nexus_harness_codex::{
-    remote_command_with_executable, remote_resume_command_with_executable,
-    resolve_codex_executable, BridgeLaunchOptions, BusMcp, CodexAppServerTransport, CodexBridge,
-    CodexToolObservationSink, SupervisorOpts, ThreadDiscovered,
+    remote_command_with_policy, remote_resume_command_with_executable,
+    resolve_codex_executable_in_context, BridgeLaunchOptions, BusMcp, CodexAppServerTransport,
+    CodexBridge, CodexChildEvent, CodexChildObserver, CodexToolObservationSink, QuestionPort,
+    SupervisorOpts, ThreadDiscovered,
 };
-use nexus_harness_core::native_executable::resolve_opencode_executable;
 use nexus_harness_core::{
-    Harness as HarnessContract, HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind,
+    harness_bin_env_vars, is_executable_file, native_harness_program,
+    resolve_executable_in_context, resolve_explicit_override_in_context,
+    resolve_opencode_executable_in_context, Harness as HarnessContract,
+    HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind, NativeProcessPlatform,
 };
-use nexus_pty::command::{
-    apply_headed_terminal_environment, harness_command_with_identity, HarnessIdentity,
-};
-#[cfg(windows)]
-use nexus_pty::ConPtyBackend;
+use nexus_pty::command::{harness_command_with_identity, HarnessIdentity};
 use nexus_pty::{
-    bracketed_paste, HarnessInput, PtyError, PtySession, ScreenModelBackend, TerminalBackend,
-    TmuxHarness, TurnAcceptanceObserver, TurnCompletionEvidence,
+    bracketed_paste, HarnessInput, MuxHarness, PtyError, RepaintWitness, ScreenModelBackend,
+    TerminalBackend, TuiSubmitStrategy, TurnAcceptanceObserver, TurnCompletionEvidence,
 };
 use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
 
+use crate::daemon::antigravity_native_forwarder::{
+    AntigravityAcceptedInputRegistration, AntigravityTurnCompletion,
+};
 use crate::daemon::claude_native_forwarder::ClaudeTurnCompletion;
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
-use crate::daemon::hermes_gateway::{
-    write_hermes_gateway_profile, HermesGatewayBridge, HermesGatewayProfile,
-};
+use crate::daemon::hermes_gateway::{HermesGatewayBridge, HermesGatewayProfile};
 use crate::daemon::hermes_native_forwarder::{HermesRuntimeLaunch, HermesRuntimeStateRepo};
 use crate::daemon::opencode_native_forwarder::{OpenCodeRuntimeLaunch, OpenCodeRuntimeStateRepo};
 use crate::daemon::opencode_plugin_bridge::{
-    write_opencode_plugin_files, OpenCodePluginBridge, OpenCodePluginBridgeOptions,
+    write_opencode_plugin_files, OpenCodeHeadedAcpPolicy, OpenCodePluginBridge,
+    OpenCodePluginBridgeOptions,
 };
-use crate::daemon::pty_transport::PtyTransport;
-use crate::daemon::terminal_socket::{TerminalSocketEndpoint, TerminalSocketRegistry};
+use crate::daemon::pty_transport::{HeadedBinding, PtyTransport};
+use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::terminal_socket::{
+    CtrlCInterruptGuard, CtrlCOutcome, TerminalSocketEndpoint, TerminalSocketRegistry,
+};
 use crate::harness_registry::harness_registry_by_id;
+
+#[path = "pty_supervisor/headed_delivery.rs"]
+mod headed_delivery;
+mod native_model_choice;
 
 const OPENCODE_PLUGIN_READY_TIMEOUT: Duration = Duration::from_secs(75);
 const OPENCODE_PLUGIN_READY_POLL: Duration = Duration::from_millis(200);
+
+/// Opaque incarnation witness captured from a definitively dead PTY binding so conditional
+/// retirement cannot disturb a freshly revived replacement binding.
+#[doc(hidden)]
+pub struct DeadBindingSnapshot {
+    binding: Arc<HeadedBinding>,
+    native_gateway: Option<Arc<HermesGatewayBridge>>,
+    claude_completion: Option<Arc<ClaudeTurnCompletion>>,
+    antigravity_completion: Option<Arc<AntigravityTurnCompletion>>,
+    terminal_backend: Option<Arc<dyn TerminalBackend>>,
+    screen: Option<Arc<ScreenModelBackend>>,
+    backend: Option<Arc<dyn PtyBackend>>,
+}
 
 /// Dropping a fresh launch before viewer attachment retires only its captured native owner.
 struct PendingCodexViewer {
@@ -103,23 +141,6 @@ impl CodexLaunchFailure {
     }
 }
 
-fn opencode_viewer_backend_kind(viewer_backend: &str) -> Result<&'static str, PtyError> {
-    match viewer_backend {
-        "pty" => Ok("raw"),
-        "tmux" => Ok("tmux"),
-        other => Err(PtyError::Spawn(format!(
-            "unsupported OpenCode viewer backend {other:?}; expected pty or tmux"
-        ))),
-    }
-}
-
-fn raw_pty_query_responder(runtime: HeadedRuntimeKind) -> bool {
-    // OpenCode's native plugin owns prompt/completion and its viewer has its own terminal-probe
-    // timeout. Injecting synthetic terminal replies into that TUI makes it exit after the setup
-    // turn. Other raw headed runtimes still require the daemon responder when unattended.
-    runtime != HeadedRuntimeKind::OpenCodePlugin
-}
-
 fn claude_native_resume_id_from_tail(args: &[String]) -> Option<&str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -135,129 +156,257 @@ fn claude_native_resume_id_from_tail(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Spawns native-harness TUIs and binds them to a shared [`PtyTransport`] so the existing
-/// drain/`render_batch`/`inject_turn` machinery delivers turns to a native harness.
-///
-/// Two terminal backends exist: the default daemon-owned raw [`PtySession`] and the legacy
-/// [`TmuxHarness`] opt-in. The deterministic, offline tests also use a raw [`PtySession`] running
-/// `cat` (it echoes its input, which the cat-based proofs assert on). `pty_backends` tracks the
-/// local terminal handles for raw and tmux-backed headed runtimes.
-///
-/// `codex_bridge` tracks headed codex app-server sessions. `opencode_plugins` tracks headed
-/// OpenCode native-plugin bridges. Both use a foreground TUI for the human while delivery goes
-/// through a structured server/plugin channel instead of terminal keystrokes.
+/// Which setup-screen detector applies to a bound headed screen model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupScreenKind {
+    Tui(TuiSubmitStrategy),
+    AppServerTerminal,
+    None,
+}
+
+fn detect_headed_setup_screen(
+    screen: &ScreenModelBackend,
+    strategy: TuiSubmitStrategy,
+) -> Option<&'static str> {
+    let contents = screen.contents_for_input()?;
+    let action = strategy.detect_operator_action(&contents)?;
+    screen.set_waiting_for_setup(true);
+    Some(action)
+}
+
+/// Spawns native-harness TUIs inside per-agent `nexus mux-host` processes and binds them to
+/// [`PtyTransport`] so the drain/`render_batch`/`inject_turn` machinery delivers turns cleanly
+/// and every headed agent survives `nexus-daemon` restarts with the exact same PID.
 pub struct PtySupervisor {
     transport: PtyTransport,
-    /// Lifecycle driver for the tmux terminal backend. The daemon stores bound runtime handles
-    /// behind [`PtyBackend`], while this driver owns tmux launch/adopt/kill probes.
-    tmux_backend: TmuxBackendDriver,
     /// Codex-specific bridge for headed app-server sessions.
     codex_bridge: CodexBridge,
-    /// OpenCode native-plugin bridges keyed by Nexus session id. Kept alive for the lifetime of the
-    /// tmux viewer; dropping a bridge shuts down its loopback endpoint.
+    /// OpenCode native-plugin bridges keyed by Nexus session id.
     opencode_plugins: Arc<Mutex<HashMap<SessionId, Arc<OpenCodePluginBridge>>>>,
     native_gateways: Arc<Mutex<HashMap<SessionId, Arc<HermesGatewayBridge>>>>,
     runtime_store: Option<Arc<Store>>,
     /// Optional daemon-to-gateway publisher used for Codex app-server tool-call observations.
     gateway_stream: Option<GatewayStreamPublisher>,
+    /// Shared per-runtime subagent and worker registry.
+    subagents: Arc<RuntimeSubagentRegistry>,
+    /// Operator decision broker for structured native approvals (T-473: headed Codex). Attached
+    /// once after daemon wiring; launches before it is attached decline approvals fail-closed.
+    hook_decisions:
+        Arc<std::sync::OnceLock<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>>,
     pty_backends: Arc<Mutex<HashMap<SessionId, Arc<dyn PtyBackend>>>>,
+    /// Serialize only synchronous viewer map publication and exact captured-viewer cleanup.
+    viewer_bindings: Arc<Mutex<()>>,
+    terminal_screens: Arc<Mutex<HashMap<SessionId, Arc<ScreenModelBackend>>>>,
+    setup_screen_kinds: Arc<Mutex<HashMap<SessionId, SetupScreenKind>>>,
     claude_completions: Arc<Mutex<HashMap<SessionId, Arc<ClaudeTurnCompletion>>>>,
-    claude_startup_markers: Arc<Mutex<HashMap<SessionId, (PathBuf, u64)>>>,
+    antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
+    ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
+    agent_memory: Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>,
+}
+
+/// Minimum interval between forwarded interrupts for the same session so rapid double-Ctrl+C
+/// presses cannot arm or trigger a vendor CLI's exit confirmation (T-219).
+const CTRL_C_REPEAT_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Shared Ctrl+C guard for every daemon-owned terminal socket (Lens, `nexus attach`,
+/// `nexus pty-attach`) and bus interrupt cooldown.
+pub struct PtySupervisorCtrlCGuard {
+    transport: PtyTransport,
+    codex: CodexAppServerTransport,
+    last_interrupt: Mutex<HashMap<SessionId, Instant>>,
+    cooldown: Duration,
+}
+
+impl PtySupervisorCtrlCGuard {
+    pub fn new(
+        transport: PtyTransport,
+        codex: CodexAppServerTransport,
+        cooldown: Duration,
+    ) -> Self {
+        Self {
+            transport,
+            codex,
+            last_interrupt: Mutex::new(HashMap::new()),
+            cooldown,
+        }
+    }
+
+    /// Return `true` and record the interrupt timestamp if `session` is outside the repeat
+    /// cooldown; return `false` if an interrupt was already sent recently.
+    pub fn allow_interrupt_now(&self, session: &SessionId) -> bool {
+        let now = Instant::now();
+        let mut map = self.last_interrupt.lock().unwrap();
+        map.retain(|_, prev| now.duration_since(*prev) < self.cooldown);
+        if map.contains_key(session) {
+            return false;
+        }
+        map.insert(session.clone(), now);
+        true
+    }
+
+    /// Remove any tracked interrupt cooldown entry for a torn-down session.
+    pub fn remove(&self, session: &SessionId) {
+        self.last_interrupt.lock().unwrap().remove(session);
+    }
+
+    /// An interrupt allowed by [`allow_interrupt_now`](Self::allow_interrupt_now) was not sent
+    /// (refused or failed before its key): it must not spend the repeat cooldown, so the
+    /// operator's next Stop goes through at once.
+    pub fn refund_interrupt(&self, session: &SessionId) {
+        let mut map = self.last_interrupt.lock().unwrap();
+        if map
+            .get(session)
+            .is_some_and(|prev| prev.elapsed() < self.cooldown)
+        {
+            map.remove(session);
+        }
+    }
+}
+
+#[async_trait]
+impl CtrlCInterruptGuard for PtySupervisorCtrlCGuard {
+    async fn handle_ctrl_c(&self, session: &SessionId) -> CtrlCOutcome {
+        use nexus_contracts::AgentTurnExecutionPort as _;
+        // 1. Check live busy state first; idle/unknown/unavailable is always held fail-closed.
+        if self.codex.is_bound(session) {
+            if self.codex.observe_turn(session).state != nexus_contracts::TurnState::NativeOpen {
+                return CtrlCOutcome::Held {
+                    notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
+                };
+            }
+            if !self.allow_interrupt_now(session) {
+                return CtrlCOutcome::Held {
+                    notice: "Ctrl+C held: interrupt already sent (repeat suppressed)".into(),
+                };
+            }
+            // Codex app-server RPC turn/interrupt — never raw 0x03, so Codex's exit modal never opens.
+            if self.codex.interrupt_active_turn(session).await.is_ok() {
+                return CtrlCOutcome::Interrupted;
+            }
+            self.refund_interrupt(session);
+            return CtrlCOutcome::Held {
+                notice: "Ctrl+C held: interrupt could not be dispatched".into(),
+            };
+        }
+
+        let Ok(harness) = self.transport.harness_for(session) else {
+            return CtrlCOutcome::Held {
+                notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
+            };
+        };
+        let busy = harness.has_observed_open_turn()
+            || harness.observe_turn().state == nexus_contracts::TurnState::NativeOpen;
+        if !busy {
+            return CtrlCOutcome::Held {
+                notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
+            };
+        }
+        if !self.allow_interrupt_now(session) {
+            return CtrlCOutcome::Held {
+                notice: "Ctrl+C held: interrupt already sent (repeat suppressed)".into(),
+            };
+        }
+        // Dispatches the harness's safe non-exiting interrupt (Escape 0x1b for Claude/agy/raw PTY,
+        // HTTP bridge abort for OpenCode) — never raw 0x03.
+        if harness.interrupt_active_turn().await.is_ok() {
+            CtrlCOutcome::Interrupted
+        } else {
+            self.refund_interrupt(session);
+            CtrlCOutcome::Held {
+                notice: "Ctrl+C held: interrupt could not be dispatched".into(),
+            }
+        }
+    }
 }
 
 /// Backend-neutral handle for local headed terminal runtimes.
 ///
-/// Tmux is the first production implementation. The supervisor stores raw and tmux runtime handles
-/// behind this contract so launch/adopt/respawn/read paths can move off tmux-specific maps without
-/// changing harness behavior in the same slice.
+/// [`MuxPtyBackend`] (backed by per-agent `nexus mux-host`) is the sole production
+/// implementation.
 pub trait PtyBackend: Send + Sync {
     fn kind(&self) -> &'static str;
     fn terminal_backend(&self) -> Arc<dyn TerminalBackend>;
     fn output(&self) -> broadcast::Receiver<Vec<u8>>;
     fn kill(&self) -> bool;
+    /// Companion viewer liveness, not the upstream native conversation. Unknown is not dead.
+    fn is_alive(&self) -> Option<bool> {
+        None
+    }
+    /// Non-destructive detach for daemon shutdown: closes only the daemon's client connection
+    /// while `mux-host` and the agent child stay alive for boot adoption.
+    fn detach_for_shutdown(&self) -> bool {
+        self.kill()
+    }
     fn runtime_process_ids(&self) -> Option<RuntimeProcessIds>;
 }
 
-#[derive(Clone, Copy, Default)]
-struct TmuxBackendDriver;
+/// A host-side snapshot; no process is selected again after native Stop proof.
+struct CapturedCodexViewer {
+    session: SessionId,
+    backend: Option<Arc<dyn PtyBackend>>,
+    screen: Option<Arc<ScreenModelBackend>>,
+    bindings: Arc<Mutex<()>>,
+    backends: Arc<Mutex<HashMap<SessionId, Arc<dyn PtyBackend>>>>,
+    screens: Arc<Mutex<HashMap<SessionId, Arc<ScreenModelBackend>>>>,
+    setup: Arc<Mutex<HashMap<SessionId, SetupScreenKind>>>,
+    transport: PtyTransport,
+    terminal: TerminalSocketRegistry,
+    subagents: Arc<RuntimeSubagentRegistry>,
+}
 
-impl TmuxBackendDriver {
-    fn launch(
-        &self,
-        session: &SessionId,
-        program: &str,
-        args: &[String],
-        cwd: &str,
-        size: PtySize,
-        env: &[(String, String)],
-    ) -> Result<Arc<TmuxHarness>, PtyError> {
-        let session_name = self.session_name(session);
-        TmuxHarness::launch_with_env(&session_name, program, args, cwd, size.cols, size.rows, env)
-            .map(Arc::new)
-            .map_err(PtyError::Spawn)
-    }
-
-    fn adopt(&self, session: &SessionId, cwd: &str) -> Result<Arc<TmuxHarness>, PtyError> {
-        let session_name = self.session_name(session);
-        TmuxHarness::adopt(&session_name, cwd)
-            .map(Arc::new)
-            .map_err(PtyError::Spawn)
-    }
-
-    fn session_name(&self, session: &SessionId) -> String {
-        tmux_session_name(session)
-    }
-
-    fn socket_path_for_session(&self, session: &SessionId) -> PathBuf {
-        tmux_socket_path_for_session_name(&self.session_name(session))
-    }
-
-    fn session_exists(&self, session: &SessionId) -> bool {
-        let session_name = self.session_name(session);
-        tmux_session_exists(&self.socket_path_for_session(session), &session_name)
-    }
-
-    fn kill_if_exists(&self, session: &SessionId) {
-        let session_name = self.session_name(session);
-        kill_tmux_session_if_exists(&session_name);
+impl CapturedCodexViewer {
+    /// Called with the bridge's exact lifecycle and start reservation still held, after
+    /// confirmed native Stop. The viewer publication guard excludes new terminal seats.
+    fn finish(self) -> bool {
+        let _bindings = self.bindings.lock().unwrap();
+        let mut backends = self.backends.lock().unwrap();
+        let mut screens = self.screens.lock().unwrap();
+        let same_backend = match (self.backend.as_ref(), backends.get(&self.session)) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+            _ => false,
+        };
+        let same_screen = match (self.screen.as_ref(), screens.get(&self.session)) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+            _ => false,
+        };
+        if !same_backend || !same_screen {
+            return false;
+        }
+        if let Some(backend) = &self.backend {
+            // A disconnected/dead companion must not trap a natively settled conversation.
+            // Unknown or still-live viewers retain the normal kill result requirement.
+            if backend.is_alive() != Some(false)
+                && !backend.kill()
+                && backend.is_alive() != Some(false)
+            {
+                return false;
+            }
+        }
+        backends.remove(&self.session);
+        self.transport.unbind(&self.session);
+        self.terminal.unbind(&self.session);
+        screens.remove(&self.session);
+        self.setup.lock().unwrap().remove(&self.session);
+        self.subagents.clear_runtime(&self.session.0);
+        true
     }
 }
 
-struct RawPtyBackend {
-    pty: Arc<PtySession>,
-    terminal: Arc<dyn TerminalBackend>,
+/// Sole headed PTY backend backed by a per-agent `nexus mux-host` process.
+///
+/// On daemon shutdown (`detach_for_shutdown`), only the daemon's client connection is
+/// closed; `mux-host`, the PTY master FD, authoritative VT screen, scrollback, and child
+/// process stay alive with the exact same PID for instant boot adoption.
+struct MuxPtyBackend {
+    harness: Arc<MuxHarness>,
 }
 
-impl PtyBackend for RawPtyBackend {
+impl PtyBackend for MuxPtyBackend {
     fn kind(&self) -> &'static str {
-        "raw"
-    }
-
-    fn terminal_backend(&self) -> Arc<dyn TerminalBackend> {
-        self.terminal.clone()
-    }
-
-    fn output(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.pty.subscribe()
-    }
-
-    fn kill(&self) -> bool {
-        self.pty.kill().is_ok()
-    }
-
-    fn runtime_process_ids(&self) -> Option<RuntimeProcessIds> {
-        self.pty.child_pid().and_then(runtime_process_ids_for_pid)
-    }
-}
-
-struct TmuxPtyBackend {
-    harness: Arc<TmuxHarness>,
-}
-
-impl PtyBackend for TmuxPtyBackend {
-    fn kind(&self) -> &'static str {
-        "tmux"
+        "mux"
     }
 
     fn terminal_backend(&self) -> Arc<dyn TerminalBackend> {
@@ -265,23 +414,27 @@ impl PtyBackend for TmuxPtyBackend {
     }
 
     fn output(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.harness.pipe_output()
+        self.harness.output()
     }
 
     fn kill(&self) -> bool {
         self.harness.kill().is_ok()
     }
 
+    fn is_alive(&self) -> Option<bool> {
+        Some(self.harness.is_alive())
+    }
+
+    fn detach_for_shutdown(&self) -> bool {
+        self.harness.detach();
+        true
+    }
+
     fn runtime_process_ids(&self) -> Option<RuntimeProcessIds> {
         self.harness
-            .pane_pid()
+            .child_pid()
             .and_then(runtime_process_ids_for_pid)
     }
-}
-
-struct HermesGatewayHarness {
-    tmux: Arc<TmuxHarness>,
-    bridge: Arc<HermesGatewayBridge>,
 }
 
 /// Claude native input coupled to its structured Stop/StopFailure hook boundary.
@@ -290,16 +443,1404 @@ struct ClaudeNativeHarness {
     completion: Arc<ClaudeTurnCompletion>,
 }
 
-const CLAUDE_RAW_PROMPT_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const CLAUDE_RAW_PASTE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
-const CLAUDE_RAW_SUBMIT_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
-const CLAUDE_RAW_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const CLAUDE_RAW_PASTE_SETTLE: Duration = Duration::from_millis(100);
-const CLAUDE_RAW_SUBMIT_RETRY: Duration = Duration::from_secs(1);
+struct NoopBusAcceptance;
+#[async_trait]
+impl TurnAcceptanceObserver for NoopBusAcceptance {
+    async fn accepted(&self) {}
+}
 
-/// Raw-PTY Claude input with the same readiness and verified-submit contract as the tmux driver.
-/// The daemon-owned screen model is the terminal emulator, so this remains reliable without a
-/// human attachment.
+const HEADED_RAW_PROMPT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADED_RAW_PASTE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const HEADED_RAW_SUBMIT_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADED_RAW_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const HEADED_RAW_SUBMIT_RETRY: Duration = Duration::from_secs(1);
+const CLAUDE_RAW_PROMPT_READY_TIMEOUT: Duration = HEADED_RAW_PROMPT_READY_TIMEOUT;
+const CLAUDE_RAW_PASTE_SETTLE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct HeadedComposerProfile {
+    strategy: TuiSubmitStrategy,
+    append_trailing_newline: bool,
+    paste_settle: Duration,
+    label: &'static str,
+}
+
+trait HeadedTurnState: Send + Sync {
+    fn raw_write_lane(&self) -> &Mutex<()>;
+    fn is_current(&self) -> bool;
+    fn has_open_turn(&self) -> bool;
+    fn submission_snapshot(&self) -> u64;
+    fn submission_notify(&self) -> Option<&tokio::sync::Notify> {
+        None
+    }
+    fn recovery_owner(&self) -> Option<String> {
+        None
+    }
+    fn recovery_idle(&self) -> bool {
+        false
+    }
+    /// The harness UI is asking a question or permission for this session.
+    fn question_open(&self) -> bool {
+        false
+    }
+    /// An operator prompt is waiting for the input lane; bus input that has not pasted yields.
+    fn operator_waiting(&self) -> bool {
+        false
+    }
+    /// Whether exactly one unaccepted registration can account for an ID-less queue preview.
+    fn has_unique_queue_prefix(&self, _written: &str, _prefix: &str) -> bool {
+        false
+    }
+    /// Our paste of `written` is about to be written: until our own Enter submits it, no native
+    /// receipt may bind to its registration (an identical submit already under way, such as a
+    /// human-queued copy being dequeued, belongs to someone else).
+    /// `keyed` tells whether a human key landed after the paste: then a submit may be theirs
+    /// of our paste, and binds as before.
+    fn paste_awaits_enter(&self, _written: &str, _keyed: Arc<dyn Fn() -> bool + Send + Sync>) {}
+    /// Our first Enter for the paste of `written` is about to be written: from here on a receipt
+    /// recorded after this moment may bind to its registration.
+    fn enter_pressed(&self, _written: &str) {}
+}
+
+impl HeadedTurnState for ClaudeTurnCompletion {
+    fn recovery_owner(&self) -> Option<String> {
+        Some(self.owner_id().to_string())
+    }
+    fn question_open(&self) -> bool {
+        ClaudeTurnCompletion::question_open(self)
+    }
+    fn operator_waiting(&self) -> bool {
+        ClaudeTurnCompletion::operator_waiting(self)
+    }
+    fn has_unique_queue_prefix(&self, written: &str, prefix: &str) -> bool {
+        ClaudeTurnCompletion::has_unique_queue_prefix(self, written, prefix)
+    }
+    fn paste_awaits_enter(&self, written: &str, keyed: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.hold_receipts_until_enter(written, keyed);
+    }
+    fn enter_pressed(&self, written: &str) {
+        self.release_receipts_after_enter(written);
+    }
+    fn recovery_idle(&self) -> bool {
+        self.bus_idle()
+    }
+
+    fn raw_write_lane(&self) -> &Mutex<()> {
+        &self.raw_write_lane
+    }
+
+    fn is_current(&self) -> bool {
+        ClaudeTurnCompletion::is_current(self)
+    }
+
+    fn has_open_turn(&self) -> bool {
+        ClaudeTurnCompletion::has_open_turn(self)
+    }
+
+    fn submission_snapshot(&self) -> u64 {
+        ClaudeTurnCompletion::submission_snapshot(self)
+    }
+
+    fn submission_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(self.submission_notify_handle())
+    }
+}
+
+impl HeadedTurnState for AntigravityTurnCompletion {
+    fn recovery_owner(&self) -> Option<String> {
+        Some(self.owner_id().to_string())
+    }
+    fn question_open(&self) -> bool {
+        AntigravityTurnCompletion::question_open(self)
+    }
+    fn operator_waiting(&self) -> bool {
+        AntigravityTurnCompletion::operator_waiting(self)
+    }
+    fn paste_awaits_enter(&self, written: &str, keyed: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.hold_receipts_until_enter(written, keyed);
+    }
+    fn enter_pressed(&self, written: &str) {
+        self.release_receipts_after_enter(written);
+    }
+    fn recovery_idle(&self) -> bool {
+        self.bus_idle()
+    }
+
+    fn raw_write_lane(&self) -> &Mutex<()> {
+        &self.raw_write_lane
+    }
+
+    fn is_current(&self) -> bool {
+        AntigravityTurnCompletion::is_current(self)
+    }
+
+    fn has_open_turn(&self) -> bool {
+        AntigravityTurnCompletion::has_open_turn(self)
+    }
+
+    fn submission_snapshot(&self) -> u64 {
+        AntigravityTurnCompletion::submission_snapshot(self)
+    }
+
+    fn submission_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(self.submission_notify_handle())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HeadedDeliveryConfig {
+    prompt_ready_timeout: Duration,
+    paste_commit_timeout: Duration,
+    submit_verify_timeout: Duration,
+    poll_interval: Duration,
+    submit_retry: Duration,
+    typing_quiet_window: Duration,
+    restore_empty_timeout: Duration,
+}
+
+impl Default for HeadedDeliveryConfig {
+    fn default() -> Self {
+        Self {
+            prompt_ready_timeout: HEADED_RAW_PROMPT_READY_TIMEOUT,
+            paste_commit_timeout: HEADED_RAW_PASTE_COMMIT_TIMEOUT,
+            submit_verify_timeout: HEADED_RAW_SUBMIT_VERIFY_TIMEOUT,
+            poll_interval: HEADED_RAW_POLL_INTERVAL,
+            submit_retry: HEADED_RAW_SUBMIT_RETRY,
+            typing_quiet_window: nexus_pty::HUMAN_TYPING_QUIET_WINDOW,
+            restore_empty_timeout: Duration::from_secs(3),
+        }
+    }
+}
+
+fn is_human_input_quiet(
+    snapshot: nexus_pty::HumanInputSnapshot,
+    now: Instant,
+    quiet_window: Duration,
+) -> bool {
+    match snapshot.last_input_at {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= quiet_window,
+    }
+}
+
+/// Shared T-24 typing + draft-restore raw-PTY prompt submission for every headed harness:
+/// 1. Human typing (`< HUMAN_TYPING_QUIET_WINDOW`): defer pre-entry without touching composer
+///    and surface a live waiting notice.
+/// 2. Quiet (`>= HUMAN_TYPING_QUIET_WINDOW`) with a readable draft: snapshot `human_input_seq`
+///    and exact draft, enforce pre-paste race guard, clear composer, paste + verify bus turn
+///    before Enter, wait strictly for composer `Empty`, then restore exact draft via bracketed
+///    paste without pressing Enter. Post-clear errors recover the saved draft safely.
+/// 3. Uncertain composer: defer pre-entry without clearing or submitting, and surface notice.
+/// 4. Quiet with empty composer: deliver immediately with zero clear keys and verified paste.
+async fn write_headed_raw_prompt(
+    input: &dyn HarnessInput,
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    text: &str,
+    native_queue: bool,
+) -> Result<(), String> {
+    // Legacy `send_turn` and `/compact`: never right after an interrupt key (the gap is also
+    // checked under the raw write lane before each key, see `with_raw_composer_owner`).
+    wait_daemon_keys_quiet(terminal).await;
+    write_headed_raw_prompt_with_config(
+        input,
+        terminal,
+        turn_state,
+        profile,
+        text,
+        native_queue,
+        HeadedDeliveryConfig::default(),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_headed_raw_prompt_with_config(
+    input: &dyn HarnessInput,
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    text: &str,
+    native_queue: bool,
+    config: HeadedDeliveryConfig,
+    pre_clear_hook: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<(), String> {
+    write_headed_raw_prompt_with_recovery(
+        input,
+        terminal,
+        turn_state,
+        profile,
+        text,
+        native_queue,
+        config,
+        pre_clear_hook,
+        None,
+        BusRecoveryTiming::default(),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct BusRecoveryTiming {
+    commit: Duration,
+    delay: Duration,
+    verify: Duration,
+}
+impl Default for BusRecoveryTiming {
+    fn default() -> Self {
+        Self {
+            // Native collapsed paste can show its expansion toast for eight seconds.
+            // Wait it out without relaxing the dialog or exact-composer witness.
+            commit: Duration::from_secs(12),
+            delay: Duration::from_secs(30),
+            verify: Duration::from_secs(10),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_headed_raw_prompt_with_recovery(
+    input: &dyn HarnessInput,
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    text: &str,
+    native_queue: bool,
+    config: HeadedDeliveryConfig,
+    pre_clear_hook: Option<&(dyn Fn() + Send + Sync)>,
+    bus: Option<&nexus_pty::bus_paste::BusTurnContext>,
+    timing: BusRecoveryTiming,
+) -> Result<(), String> {
+    let bus_owner = if let Some(context) = bus {
+        let owner = turn_state
+            .recovery_owner()
+            .filter(|owner| context.owner_matches(owner));
+        Some(owner.ok_or_else(|| {
+            nexus_pty::headed_pre_entry_deferred_error(
+                "bus input has no matching captured native owner",
+            )
+        })?)
+    } else {
+        None
+    };
+    let ready_deadline = Instant::now() + config.prompt_ready_timeout;
+    let mut saw_prompt = false;
+    let mut saw_typing_or_draft = false;
+    let mut last_uncertain_reason: Option<String> = None;
+    let mut logged_waiting = false;
+
+    let (before_read_input, saved_draft) = loop {
+        if !turn_state.is_current() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "native binding was replaced before bus paste",
+            ));
+        }
+        if !input.is_alive() {
+            return Err(format!(
+                "{} exited before its input prompt rendered",
+                profile.label
+            ));
+        }
+
+        if bus.is_some() && !turn_state.recovery_idle() {
+            if Instant::now() >= ready_deadline {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "native turn has not reached verified idle",
+                ));
+            }
+            tokio::time::sleep(config.poll_interval).await;
+            continue;
+        }
+
+        if !terminal.input_screen_available() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "terminal screen evidence is unavailable",
+            ));
+        }
+        let before_read = terminal.human_input_snapshot();
+        if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
+            saw_typing_or_draft = true;
+            terminal.set_waiting_delivery_notice(Some(
+                "bus message waiting: pausing while you type".into(),
+            ));
+            if Instant::now() >= ready_deadline {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "{} held while human typing remained active for {}s",
+                    profile.label,
+                    config.prompt_ready_timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(config.poll_interval).await;
+            continue;
+        }
+
+        let (full_screen, non_dim) = terminal.draft_panes_for(profile.strategy);
+        if let Some(action) = profile.strategy.detect_operator_action(&full_screen) {
+            let notice = format!("operator action required: {action}");
+            terminal.set_waiting_delivery_notice(Some(notice));
+            tracing::warn!(
+                target: "nexus::daemon::headed_delivery",
+                label = profile.label,
+                action = action,
+                "operator action required: holding bus delivery until harness setup completes"
+            );
+            return Err(nexus_pty::headed_operator_action_deferred_error(action));
+        }
+        if let Some(dialog) = profile.strategy.blocking_dialog(&full_screen) {
+            terminal.set_waiting_delivery_notice(Some(format!(
+                "bus message waiting: {}",
+                nexus_pty::WAITING_ON_A_QUESTION
+            )));
+            return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                "{}: {dialog}",
+                nexus_pty::WAITING_ON_A_QUESTION
+            )));
+        }
+        if !native_queue && turn_state.has_open_turn() {
+            if !saw_typing_or_draft {
+                return Err("native turn is already open".into());
+            }
+            if Instant::now() >= ready_deadline {
+                return Err("native turn is already open".into());
+            }
+            tokio::time::sleep(config.poll_interval).await;
+            continue;
+        }
+        let view_ctx = headed_delivery::PrePasteViewContext {
+            terminal,
+            owner: turn_state,
+            strategy: profile.strategy,
+            label: profile.label,
+            input_fence: headed_delivery::PrePasteInputFence::HumanSnapshot {
+                before: before_read,
+                typing_quiet: config.typing_quiet_window,
+            },
+        };
+        match headed_delivery::ensure_main_conversation_view(&view_ctx, &full_screen, &non_dim)
+            .await?
+        {
+            headed_delivery::PrePasteViewOutcome::MainConversation => {}
+            headed_delivery::PrePasteViewOutcome::Retry { human_input_seen } => {
+                if human_input_seen {
+                    saw_typing_or_draft = true;
+                }
+                if Instant::now() >= ready_deadline {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                        "{} held while terminal view or human input settled",
+                        profile.label
+                    )));
+                }
+                tokio::time::sleep(config.poll_interval).await;
+                continue;
+            }
+        }
+        if profile.strategy.prompt_rendered(&full_screen) {
+            saw_prompt = true;
+
+            let draft_state = profile
+                .strategy
+                .inspect_composer_draft(&full_screen, &non_dim);
+            if terminal.human_input_snapshot().seq != before_read.seq {
+                saw_typing_or_draft = true;
+                terminal.set_waiting_delivery_notice(Some(
+                    "bus message waiting: pausing while you type".into(),
+                ));
+                tokio::time::sleep(config.poll_interval).await;
+                continue;
+            }
+
+            match draft_state {
+                nexus_pty::ComposerDraftState::Empty => {
+                    if let Some(hook) = pre_clear_hook {
+                        hook();
+                    }
+                    let current = terminal.human_input_snapshot();
+                    if current.seq != before_read.seq
+                        || !is_human_input_quiet(
+                            current,
+                            Instant::now(),
+                            config.typing_quiet_window,
+                        )
+                    {
+                        saw_typing_or_draft = true;
+                        terminal.set_waiting_delivery_notice(Some(
+                            "bus message waiting: pausing while you type".into(),
+                        ));
+                        tokio::time::sleep(config.poll_interval).await;
+                        continue;
+                    }
+                    break (before_read, None);
+                }
+                nexus_pty::ComposerDraftState::Readable(draft) => {
+                    saw_typing_or_draft = true;
+                    if let Some(hook) = pre_clear_hook {
+                        hook();
+                    }
+                    // Pre-paste race guard: abort immediately if ANY human keystroke arrived
+                    // between reading the draft and clearing/pasting!
+                    let current = terminal.human_input_snapshot();
+                    if current.seq != before_read.seq
+                        || !is_human_input_quiet(
+                            current,
+                            Instant::now(),
+                            config.typing_quiet_window,
+                        )
+                    {
+                        terminal.set_waiting_delivery_notice(Some(
+                            "bus message waiting: pausing while you type".into(),
+                        ));
+                        tokio::time::sleep(config.poll_interval).await;
+                        continue;
+                    }
+                    break (before_read, Some(draft));
+                }
+                nexus_pty::ComposerDraftState::Uncertain(reason) => {
+                    saw_typing_or_draft = true;
+                    let notice = format!("bus message waiting: {reason}");
+                    terminal.set_waiting_delivery_notice(Some(notice));
+                    if !logged_waiting {
+                        tracing::warn!(
+                            target: "nexus::daemon::headed_delivery",
+                            reason = %reason,
+                            "holding bus message delivery: composer draft cannot be read with certainty; bus message is waiting"
+                        );
+                        logged_waiting = true;
+                    }
+                    last_uncertain_reason = Some(reason);
+                }
+            }
+        }
+
+        if Instant::now() >= ready_deadline {
+            if let Some(reason) = last_uncertain_reason {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "{} composer draft cannot be read with certainty ({reason}); \
+                     holding delivery without clearing or submitting",
+                    profile.label
+                )));
+            }
+            if !saw_prompt {
+                if !input.is_alive() {
+                    return Err(format!(
+                        "{} exited before its input prompt rendered",
+                        profile.label
+                    ));
+                }
+                terminal.set_waiting_delivery_notice(Some(
+                    "bus message waiting: harness input prompt not ready yet".into(),
+                ));
+                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "{} input prompt never rendered within {}s",
+                    profile.label,
+                    config.prompt_ready_timeout.as_secs()
+                )));
+            }
+            return Err("native turn is already open".into());
+        }
+        tokio::time::sleep(config.poll_interval).await;
+    };
+
+    if !turn_state.is_current() {
+        return Err(nexus_pty::headed_pre_entry_deferred_error(
+            "native binding was replaced before bus paste",
+        ));
+    }
+    if !native_queue && turn_state.has_open_turn() {
+        return Err("native turn is already open".into());
+    }
+
+    let recovered_draft = terminal
+        .recover_interrupted_draft(saved_draft.as_deref(), before_read_input.seq)
+        .map_err(|reason| {
+            terminal.set_waiting_delivery_notice(Some(reason.into()));
+            nexus_pty::headed_operator_action_deferred_error(reason)
+        })?;
+
+    let writer = terminal.attach().writer;
+    if let Some(draft) = saved_draft.as_deref() {
+        if let Err(clear_err) = clear_headed_raw_composer(
+            terminal,
+            turn_state,
+            profile,
+            draft,
+            before_read_input.seq,
+            before_read_input.mux_viewer_seq,
+            config.poll_interval,
+        )
+        .await
+        {
+            if profile.strategy == TuiSubmitStrategy::Antigravity {
+                terminal.retain_interrupted_draft(draft, before_read_input.seq);
+            }
+            restore_saved_draft_safely(
+                terminal,
+                turn_state,
+                profile,
+                draft,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config,
+            )
+            .await;
+            if profile.strategy == TuiSubmitStrategy::Antigravity {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "composer clear was interrupted before the bus message was pasted",
+                ));
+            }
+            return Err(clear_err);
+        }
+    }
+
+    let saved_draft = saved_draft.or(recovered_draft);
+    let observed_submission = turn_state.submission_snapshot();
+    let input_received = || {
+        bus.map_or_else(
+            || turn_state.submission_snapshot() > observed_submission,
+            |context| context.was_accepted(),
+        )
+    };
+    let before_paste = terminal.paste_view(profile.strategy);
+    let empty_before_paste = before_paste.output_coherent
+        && profile
+            .strategy
+            .inspect_composer_draft(&before_paste.full, &before_paste.non_dim)
+            == nexus_pty::ComposerDraftState::Empty;
+
+    let raw_payload = if profile.append_trailing_newline {
+        std::borrow::Cow::Owned(format!("{text}\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let written_text = nexus_pty::bracketed_paste_text(&raw_payload);
+    let paste = bracketed_paste(&raw_payload);
+    let staged_paste = with_raw_composer_owner_fenced(
+        terminal,
+        turn_state,
+        before_read_input.seq,
+        before_read_input.mux_viewer_seq,
+        || {
+            if bus.is_some() {
+                let current = terminal.paste_view(profile.strategy);
+                if !empty_before_paste
+                    || !turn_state.recovery_idle()
+                    || turn_state.submission_snapshot() != observed_submission
+                    || !current.output_coherent
+                    || (current.cols, current.rows) != (before_paste.cols, before_paste.rows)
+                    || current.full != before_paste.full
+                    || current.non_dim != before_paste.non_dim
+                {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        "empty composer or native readiness changed before bus paste",
+                    ));
+                }
+            }
+            Ok(terminal.begin_automated_delivery_write(&paste, before_read_input.mux_viewer_seq))
+        },
+    );
+    let write_result = match staged_paste {
+        Some(Ok(pending)) => match pending.wait().await {
+            Ok(()) => Ok(()),
+            Err(
+                err @ (PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_)),
+            ) => Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                "composer ownership changed before bus paste ({err})"
+            ))),
+            Err(err) => Err(err.to_string()),
+        },
+        Some(Err(err)) => Err(err),
+        None => {
+            if let Some(draft) = &saved_draft {
+                terminal.save_draft_for_operator(draft);
+            }
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "composer ownership changed before bus paste",
+            ));
+        }
+    };
+    if let Err(paste_err) = write_result {
+        if bus.is_some() {
+            if let Some(draft) = saved_draft.as_deref() {
+                terminal.save_draft_for_operator(draft);
+            }
+            return Err(paste_err);
+        }
+        if let Some(draft) = saved_draft.as_deref() {
+            restore_saved_draft_safely(
+                terminal,
+                turn_state,
+                profile,
+                draft,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config,
+            )
+            .await;
+        }
+        return Err(paste_err);
+    }
+
+    if let (Some(context), Some(owner)) = (bus, bus_owner.as_deref()) {
+        let result = submit_owned_bus_paste(
+            terminal,
+            turn_state,
+            profile,
+            context,
+            owner,
+            &written_text,
+            before_read_input.seq,
+            before_read_input.mux_viewer_seq,
+            observed_submission,
+            (before_paste.cols, before_paste.rows),
+            config,
+            timing,
+        )
+        .await;
+        if let Err(error) = result {
+            if let Some(draft) = saved_draft {
+                terminal.save_draft_for_operator(&draft);
+            }
+            return Err(error);
+        }
+        if let Some(draft) = saved_draft {
+            restore_saved_draft_safely(
+                terminal,
+                turn_state,
+                profile,
+                &draft,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config,
+            )
+            .await;
+        } else {
+            terminal.set_waiting_delivery_notice(None);
+        }
+        return Ok(());
+    }
+
+    // The operator/legacy submit path retains its existing prompt semantics.
+    let remember_displaced_draft = || {
+        if let Some(draft) = saved_draft.as_deref() {
+            terminal.save_draft_for_operator(draft);
+        }
+    };
+    let send_enter = || async {
+        let pending = with_raw_composer_owner_fenced(
+            terminal,
+            turn_state,
+            before_read_input.seq,
+            before_read_input.mux_viewer_seq,
+            || terminal.begin_automated_delivery_write(b"\r", before_read_input.mux_viewer_seq),
+        )
+        .ok_or_else(|| "composer ownership changed after bus paste".to_string())?;
+        pending.wait().await.map_err(|e| e.to_string())
+    };
+    let (first_needle, last_needle) = headed_raw_submit_needles(&written_text);
+    let commit_deadline = Instant::now() + config.paste_commit_timeout;
+    let mut draft_seen = false;
+    while Instant::now() < commit_deadline {
+        if !turn_state.is_current() {
+            remember_displaced_draft();
+            return Err("native binding was replaced".into());
+        }
+        if input_received() {
+            draft_seen = true;
+            break;
+        }
+        if profile
+            .strategy
+            .contains_pasted_draft(&terminal.contents(), &first_needle, &last_needle)
+        {
+            draft_seen = true;
+            break;
+        }
+        tokio::time::sleep(config.poll_interval).await;
+    }
+    if !draft_seen {
+        if let Some(draft) = saved_draft.as_deref() {
+            restore_saved_draft_safely(
+                terminal,
+                turn_state,
+                profile,
+                draft,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config,
+            )
+            .await;
+        }
+        return Err(format!(
+            "{} did not show the pasted turn in its composer within {}s; refusing to send Enter",
+            profile.label,
+            config.paste_commit_timeout.as_secs()
+        ));
+    }
+
+    let mut accepted = input_received();
+    if !accepted {
+        tokio::time::sleep(profile.paste_settle).await;
+        if !turn_state.is_current() {
+            remember_displaced_draft();
+            return Err("native binding was replaced".into());
+        }
+        if input_received() {
+            accepted = true;
+        } else {
+            if let Err(enter_err) = send_enter().await {
+                if let Some(draft) = saved_draft.as_deref() {
+                    recover_draft_after_unaccepted_submit(
+                        terminal,
+                        turn_state,
+                        profile,
+                        draft,
+                        &written_text,
+                        &first_needle,
+                        &last_needle,
+                        before_read_input.seq,
+                        before_read_input.mux_viewer_seq,
+                        config,
+                    )
+                    .await;
+                }
+                return Err(enter_err);
+            }
+            let verify_deadline = Instant::now() + config.submit_verify_timeout;
+            let mut last_enter = Instant::now();
+            while Instant::now() < verify_deadline {
+                tokio::time::sleep(config.poll_interval).await;
+                if !turn_state.is_current() {
+                    remember_displaced_draft();
+                    return Err("native binding was replaced".into());
+                }
+                if input_received() {
+                    accepted = true;
+                    break;
+                }
+                let Some(screen) = terminal.contents_for_input() else {
+                    remember_displaced_draft();
+                    return Err(
+                        "terminal screen evidence lost after submit; outcome is unknown".into(),
+                    );
+                };
+                if !profile
+                    .strategy
+                    .contains_pasted_draft(&screen, &first_needle, &last_needle)
+                {
+                    accepted = true;
+                    break;
+                }
+                if last_enter.elapsed() >= config.submit_retry {
+                    if let Err(error) = send_enter().await {
+                        remember_displaced_draft();
+                        return Err(error);
+                    }
+                    last_enter = Instant::now();
+                }
+            }
+        }
+    }
+
+    if !accepted {
+        if let Some(draft) = saved_draft.as_deref() {
+            recover_draft_after_unaccepted_submit(
+                terminal,
+                turn_state,
+                profile,
+                draft,
+                &written_text,
+                &first_needle,
+                &last_needle,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config,
+            )
+            .await;
+        }
+        return Err(format!(
+            "{} did not accept the submitted turn within {}s; draft remains visible",
+            profile.label,
+            config.submit_verify_timeout.as_secs()
+        ));
+    }
+
+    // Gap 3 + Gap 4: strictly require verified `Empty` composer before restoring saved draft;
+    // never overwrite newly typed human text, and surface an explicit notice if skipped.
+    if let Some(draft) = saved_draft {
+        restore_saved_draft_safely(
+            terminal,
+            turn_state,
+            profile,
+            &draft,
+            before_read_input.seq,
+            before_read_input.mux_viewer_seq,
+            config,
+        )
+        .await;
+    } else {
+        terminal.set_waiting_delivery_notice(None);
+    }
+    let _ = &writer;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_owned_bus_paste(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    context: &nexus_pty::bus_paste::BusTurnContext,
+    owner: &str,
+    written: &str,
+    human_sequence: u64,
+    expected_mux_viewer_seq: u64,
+    submission: u64,
+    size: (u16, u16),
+    config: HeadedDeliveryConfig,
+    timing: BusRecoveryTiming,
+) -> Result<(), String> {
+    let pasted_at = Instant::now();
+    let frame = || {
+        if !turn_state.is_current()
+            || !context.owner_matches(owner)
+            || !turn_state.recovery_idle()
+            || turn_state.submission_snapshot() != submission
+        {
+            return None;
+        }
+        let view = terminal.paste_view(profile.strategy);
+        if (view.cols, view.rows) != size {
+            return None;
+        }
+        let visible = profile.strategy.observe_owned_bus_paste(&view, written)?;
+        Some((
+            (visible.fingerprint, view.cursor_row, view.cursor_col),
+            visible.initial_enter_ready,
+        ))
+    };
+    let unchanged = || {
+        terminal.human_input_snapshot().seq == human_sequence
+            && turn_state.is_current()
+            && turn_state.submission_snapshot() == submission
+    };
+    let mut stable = None;
+    let mut observed_paste = None;
+    let initial = loop {
+        if context.was_accepted() {
+            return Err("native receipt appeared before owned Enter".into());
+        }
+        if !unchanged() || !turn_state.recovery_idle() {
+            return Err("bus composer ownership changed before initial submit".into());
+        }
+        match frame() {
+            Some((current, initial_ready)) => {
+                if observed_paste
+                    .as_ref()
+                    .is_some_and(|earlier| *earlier != current)
+                {
+                    return Err("owned bus composer redrew before initial submit".into());
+                }
+                observed_paste = Some(current);
+                if initial_ready {
+                    let since = stable.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= profile.paste_settle {
+                        break true;
+                    }
+                } else {
+                    stable = None;
+                }
+            }
+            None if observed_paste.is_some() => {
+                return Err("owned bus composer disappeared before initial submit".into());
+            }
+            None => {}
+        }
+        if pasted_at.elapsed() >= timing.commit {
+            break false;
+        }
+        tokio::time::sleep(config.poll_interval).await;
+    };
+    let Some(witness) = observed_paste else {
+        return Err("bus paste never produced a stable owned composer; no Enter sent".into());
+    };
+    let mut deadline = pasted_at + timing.delay;
+    if initial {
+        let first_enter_pending = with_raw_composer_owner_fenced(
+            terminal,
+            turn_state,
+            human_sequence,
+            expected_mux_viewer_seq,
+            || -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
+                if context.was_accepted() {
+                    return Err("native receipt appeared before owned Enter".into());
+                }
+                match frame() {
+                    Some((current, true)) if current == witness => {}
+                    Some((current, false)) if current == witness => return Ok(None),
+                    _ => return Err("owned bus composer changed before initial Enter".into()),
+                }
+                Ok(Some(terminal.begin_automated_delivery_write(
+                    b"\r",
+                    expected_mux_viewer_seq,
+                )))
+            },
+        )
+        .ok_or_else(|| "bus composer owner retired before initial Enter".to_string())??;
+        let first_enter_sent = match first_enter_pending {
+            Some(pending) => {
+                pending.wait().await.map_err(|e| e.to_string())?;
+                true
+            }
+            None => false,
+        };
+        if first_enter_sent {
+            deadline = Instant::now() + timing.delay;
+        }
+    }
+
+    let mut recovery_eligible = true;
+    loop {
+        if context.was_accepted() {
+            return Ok(());
+        }
+        if !turn_state.is_current() || terminal.human_input_snapshot().seq != human_sequence {
+            return Err("composer owner changed without the exact bus receipt".into());
+        }
+        // A clear or an unrelated redraw cannot renew permission to type.
+        recovery_eligible &= frame().is_some_and(|(current, _)| current == witness);
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(config.poll_interval).await;
+    }
+    if !recovery_eligible {
+        return Err(
+            "native bus receipt missing after composer changed; no recovery key sent".into(),
+        );
+    }
+    recover_owned_bus_paste(
+        terminal,
+        turn_state,
+        profile,
+        context,
+        &witness,
+        written,
+        submission,
+        human_sequence,
+        expected_mux_viewer_seq,
+        size.0,
+        size.1,
+        timing.verify,
+        config.poll_interval,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_owned_bus_paste(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    context: &nexus_pty::bus_paste::BusTurnContext,
+    witness: &(String, u16, u16),
+    written: &str,
+    submission: u64,
+    human_sequence: u64,
+    expected_mux_viewer_seq: u64,
+    cols: u16,
+    rows: u16,
+    verify_timeout: Duration,
+    poll: Duration,
+) -> Result<(), String> {
+    use nexus_pty::bus_paste::{BusPasteAttempt, BusPasteOutcome};
+    if context.was_accepted() {
+        return Ok(());
+    }
+    let Some(owner) = turn_state.recovery_owner() else {
+        return Err(
+            "bus paste recovery has no captured native owner; automatic input stopped".into(),
+        );
+    };
+    let Some(reporter) = context.recovery.as_ref() else {
+        return Err("bus paste recovery journal unavailable; automatic input stopped".into());
+    };
+    let evidence_matches = || {
+        if !turn_state.is_current()
+            || !context.has_receipt_probe()
+            || !context.owner_matches(&owner)
+            || !turn_state.recovery_idle()
+            || turn_state.submission_snapshot() != submission
+            || terminal.human_input_snapshot().seq != human_sequence
+        {
+            return false;
+        }
+        let view = terminal.paste_view(profile.strategy);
+        view.cols == cols
+            && view.rows == rows
+            && (view.cursor_row, view.cursor_col) == (witness.1, witness.2)
+            && profile
+                .strategy
+                .owned_bus_paste_for_recovery(&view, written)
+                .as_deref()
+                == Some(witness.0.as_str())
+    };
+    if !evidence_matches() {
+        return Err("bus paste recovery evidence changed or native input is not verified idle; automatic input stopped".into());
+    }
+    let attempt = BusPasteAttempt {
+        recipient: context.recipient.clone(),
+        message_ids: context.message_ids.clone(),
+        owner,
+        human_sequence,
+        cols,
+        rows,
+        at_ms: nexus_common::now(),
+    };
+    // Record-before-key. A duplicate/capacity/storage error leaves the once-only action refused.
+    reporter.claim(&attempt).await?;
+    enum WriteResult {
+        NotNeeded,
+        Aborted,
+        Pending(nexus_pty::PendingAutomatedWrite),
+    }
+    let result = with_raw_composer_owner_fenced(
+        terminal,
+        turn_state,
+        human_sequence,
+        expected_mux_viewer_seq,
+        || {
+            if context.was_accepted() {
+                return WriteResult::NotNeeded;
+            }
+            // Do not re-acquire the input-generation mutex held by with_raw_composer_owner_fenced.
+            let view = terminal.paste_view(profile.strategy);
+            if !turn_state.recovery_idle()
+                || !context.owner_matches(&attempt.owner)
+                || view.cols != cols
+                || view.rows != rows
+                || turn_state.submission_snapshot() != submission
+                || (view.cursor_row, view.cursor_col) != (witness.1, witness.2)
+                || profile
+                    .strategy
+                    .owned_bus_paste_for_recovery(&view, written)
+                    .as_deref()
+                    != Some(witness.0.as_str())
+            {
+                return WriteResult::Aborted;
+            }
+            WriteResult::Pending(
+                terminal.begin_automated_delivery_write(b"\r", expected_mux_viewer_seq),
+            )
+        },
+    )
+    .unwrap_or(WriteResult::Aborted);
+    match result {
+        WriteResult::NotNeeded => {
+            reporter
+                .outcome(&attempt, BusPasteOutcome::NotNeeded)
+                .await?;
+            return Ok(());
+        }
+        WriteResult::Aborted => {
+            reporter.outcome(&attempt, BusPasteOutcome::Aborted).await?;
+            return Err(
+                "owned bus paste changed while recording recovery; no recovery key sent".into(),
+            );
+        }
+        WriteResult::Pending(pending) => match pending.wait().await {
+            Ok(()) => {}
+            Err(PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_)) => {
+                reporter.outcome(&attempt, BusPasteOutcome::Aborted).await?;
+                return Err(
+                    "owned bus paste changed at mux-host before Enter; no recovery key sent".into(),
+                );
+            }
+            Err(_) => {
+                let _ = reporter.outcome(&attempt, BusPasteOutcome::Uncertain).await;
+                return Err(
+                    "automatic Enter write outcome is uncertain; further input stopped".into(),
+                );
+            }
+        },
+    }
+    tracing::info!(recipient=%attempt.recipient.0, message_ids=?attempt.message_ids,
+        owner=%attempt.owner, at_ms=attempt.at_ms, "one automatic Enter written for owned bus paste");
+    reporter
+        .outcome(&attempt, BusPasteOutcome::EnterSent)
+        .await?;
+    let deadline = Instant::now() + verify_timeout;
+    loop {
+        if context.was_accepted() {
+            reporter
+                .outcome(&attempt, BusPasteOutcome::Accepted)
+                .await?;
+            return Ok(());
+        }
+        if !turn_state.is_current()
+            || terminal.human_input_snapshot().seq != human_sequence
+            || Instant::now() >= deadline
+        {
+            reporter
+                .outcome(&attempt, BusPasteOutcome::Uncertain)
+                .await?;
+            return Err("one automatic Enter did not confirm this input's native acceptance; further input stopped and operator notification is owed".into());
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_draft_after_unaccepted_submit(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    saved_draft: &str,
+    written_bus: &str,
+    first_needle: &str,
+    last_needle: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    config: HeadedDeliveryConfig,
+) {
+    if turn_state.is_current()
+        && terminal.human_input_snapshot().seq == expected_human_seq
+        && terminal.human_input_snapshot().mux_viewer_seq == expected_mux_viewer_seq
+    {
+        if profile
+            .strategy
+            .contains_pasted_draft(&terminal.contents(), first_needle, last_needle)
+        {
+            let _ = clear_headed_raw_composer(
+                terminal,
+                turn_state,
+                profile,
+                written_bus,
+                expected_human_seq,
+                expected_mux_viewer_seq,
+                config.poll_interval,
+            )
+            .await;
+        }
+    }
+    restore_saved_draft_safely(
+        terminal,
+        turn_state,
+        profile,
+        saved_draft,
+        expected_human_seq,
+        expected_mux_viewer_seq,
+        config,
+    )
+    .await;
+}
+
+async fn restore_saved_draft_safely(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    draft: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    config: HeadedDeliveryConfig,
+) {
+    let deadline = Instant::now() + config.restore_empty_timeout;
+    while Instant::now() < deadline {
+        let snap = terminal.human_input_snapshot();
+        if !turn_state.is_current()
+            || snap.seq != expected_human_seq
+            || snap.mux_viewer_seq != expected_mux_viewer_seq
+        {
+            break;
+        }
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        if profile.strategy.inspect_composer_draft(&full, &filtered)
+            == nexus_pty::ComposerDraftState::Empty
+        {
+            let paste = bracketed_paste(draft);
+            if let Some(pending) = with_raw_composer_owner_fenced(
+                terminal,
+                turn_state,
+                expected_human_seq,
+                expected_mux_viewer_seq,
+                || terminal.begin_automated_delivery_write(&paste, expected_mux_viewer_seq),
+            ) {
+                if pending.wait().await.is_ok() {
+                    terminal.set_waiting_delivery_notice(None);
+                    return;
+                }
+            }
+            break;
+        }
+        tokio::time::sleep(config.poll_interval).await;
+    }
+
+    terminal.save_draft_for_operator(draft);
+}
+
+fn acquire_raw_write_lane<'a>(
+    terminal: &ScreenModelBackend,
+    turn_state: &'a dyn HeadedTurnState,
+) -> Option<std::sync::MutexGuard<'a, ()>> {
+    // Retirement takes this lane before revoking the binding. Keep it through
+    // the synchronous writer, which may itself wait for the PTY.
+    let owner = loop {
+        let owner = turn_state.raw_write_lane().lock().unwrap();
+        // The interrupt key is written under this lane: once it is ours and the gap after the
+        // last Escape is over, no Escape can land right before our key (Escape + Enter is
+        // Meta+Enter). The gap is waited out with the lane released.
+        match terminal.daemon_keys_quiet_remaining() {
+            None => break owner,
+            Some(left) => {
+                drop(owner);
+                std::thread::sleep(left);
+            }
+        }
+    };
+    (turn_state.is_current() && terminal.input_screen_available()).then_some(owner)
+}
+
+fn with_raw_composer_owner<T>(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    expected_seq: u64,
+    action: impl FnOnce() -> T,
+) -> Option<T> {
+    let _owner = acquire_raw_write_lane(terminal, turn_state)?;
+    terminal.with_input_generation(expected_seq, action)
+}
+
+fn with_raw_composer_owner_fenced<T>(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    expected_seq: u64,
+    expected_mux_viewer_seq: u64,
+    action: impl FnOnce() -> T,
+) -> Option<T> {
+    let _owner = acquire_raw_write_lane(terminal, turn_state)?;
+    terminal.with_input_generation_and_mux_seq(expected_seq, expected_mux_viewer_seq, action)
+}
+
+async fn clear_headed_raw_composer(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    draft: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    poll_interval: Duration,
+) -> Result<(), String> {
+    let max_steps = (draft.lines().count().max(1) * 3).max(6);
+    let clear_deadline = Instant::now() + Duration::from_secs(2);
+    let lost_owner = || {
+        nexus_pty::headed_pre_entry_deferred_error("composer ownership changed before bus paste")
+    };
+    let write_key = |key: &'static [u8]| async {
+        let pending = with_raw_composer_owner_fenced(
+            terminal,
+            turn_state,
+            expected_human_seq,
+            expected_mux_viewer_seq,
+            || terminal.begin_automated_delivery_write(key, expected_mux_viewer_seq),
+        )
+        .ok_or_else(lost_owner)?;
+        pending.wait().await.map_err(|err| match err {
+            PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_) => {
+                lost_owner()
+            }
+            other => other.to_string(),
+        })
+    };
+    let is_empty = || {
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        let empty = profile.strategy.inspect_composer_draft(&full, &filtered)
+            == nexus_pty::ComposerDraftState::Empty;
+        with_raw_composer_owner(terminal, turn_state, expected_human_seq, || empty)
+            .ok_or_else(lost_owner)
+    };
+    for _ in 0..max_steps {
+        if is_empty()? {
+            return Ok(());
+        }
+        write_key(&[0x01]).await?;
+        tokio::time::sleep(profile.paste_settle).await;
+        write_key(&[0x0b]).await?;
+        tokio::time::sleep(poll_interval).await;
+        if is_empty()? {
+            return Ok(());
+        }
+        write_key(&[0x15]).await?;
+        write_key(&[0x7f]).await?;
+        if Instant::now() >= clear_deadline {
+            break;
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+    if is_empty()? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} could not cleanly clear saved draft before bus delivery; aborting paste",
+            profile.label
+        ))
+    }
+}
+
+fn headed_raw_submit_needles(written: &str) -> (String, String) {
+    let normalized = written.replace("\r\n", "\n").replace('\r', "\n");
+    let first = normalized
+        .lines()
+        .filter_map(|line| {
+            let cut = line
+                .char_indices()
+                .find(|(_, ch)| ch.is_control())
+                .map(|(idx, _)| idx)
+                .unwrap_or(line.len());
+            let trimmed = line[..cut].trim();
+            (!trimmed.is_empty()).then(|| trimmed.chars().take(32).collect::<String>())
+        })
+        .next()
+        .unwrap_or_default();
+    let last = normalized
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let tail = line
+                .rsplit(|ch: char| ch.is_control())
+                .find(|segment| !segment.trim().is_empty())?
+                .trim();
+            let chars: Vec<char> = tail.chars().collect();
+            Some(
+                chars[chars.len().saturating_sub(32)..]
+                    .iter()
+                    .collect::<String>(),
+            )
+        })
+        .next()
+        .unwrap_or_default();
+    (first, last)
+}
+
+/// Classify screen-model health for headed terminal inputs without false-positiving on active
+/// human interaction or question/approval dialogs that temporarily hide the composer border.
+pub(super) fn screen_model_input_health(terminal: &ScreenModelBackend) -> nexus_pty::InputHealth {
+    if terminal.input_screen_available() {
+        return nexus_pty::InputHealth::Healthy;
+    }
+    if terminal
+        .human_input_snapshot()
+        .last_input_at
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        || terminal.waiting_delivery_notice().is_some()
+    {
+        return nexus_pty::InputHealth::Healthy;
+    }
+    nexus_pty::InputHealth::Unresponsive("terminal screen model is unavailable for input".into())
+}
+
+/// Raw-PTY Claude input with the same draft-preservation and verified-submit contract as the tmux
+/// driver. The daemon-owned screen model is the terminal emulator, so this remains reliable
+/// without a human attachment.
 struct ClaudeRawPtyInput {
     input: Arc<dyn HarnessInput>,
     terminal: Arc<ScreenModelBackend>,
@@ -308,16 +1849,196 @@ struct ClaudeRawPtyInput {
 
 #[async_trait]
 impl HarnessInput for ClaudeRawPtyInput {
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        if context.has_receipt_probe()
+            && !context.owner_matches(&self.completion.owner_id().to_string())
+        {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "bus input owner does not match the captured terminal",
+            ));
+        }
+        // A queued bus turn is accepted for scheduling; the caller waits for its hook.
+        self.deliver(
+            text,
+            &|| context.was_accepted(),
+            true,
+            true,
+            nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(text),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    fn slash_command_surface(&self) -> nexus_pty::CommandSurface {
+        nexus_pty::command_surface(&self.terminal.contents())
+    }
+
+    fn begin_checked_slash_command_step(
+        &self,
+        command: &str,
+        step: nexus_pty::SlashCommandStep,
+        expected_human_seq: Option<u64>,
+        expected_mux_viewer_seq: u64,
+        admit: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
+        self.begin_checked_slash_command_step_with_hints(
+            command,
+            &[],
+            step,
+            expected_human_seq,
+            expected_mux_viewer_seq,
+            admit,
+        )
+    }
+
+    fn begin_checked_slash_command_step_with_hints(
+        &self,
+        command: &str,
+        hints: &[String],
+        step: nexus_pty::SlashCommandStep,
+        expected_human_seq: Option<u64>,
+        expected_mux_viewer_seq: u64,
+        admit: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
+        let _keys = self.terminal.lock_key_fence();
+        let Some(screen) = self.terminal.contents_for_input() else {
+            return Ok(None);
+        };
+        let expected_seq =
+            expected_human_seq.unwrap_or_else(|| self.terminal.human_input_snapshot().seq);
+        self.terminal
+            .with_input_generation_and_mux_seq(expected_seq, expected_mux_viewer_seq, || {
+                let mut pending = None;
+                let matched = step.write_if_matching_with_hints(&screen, command, hints, |bytes| {
+                    admit()?;
+                    pending = Some(
+                        self.terminal
+                            .begin_automated_fenced_write(bytes, expected_mux_viewer_seq),
+                    );
+                    Ok(())
+                })?;
+                Ok(matched.then(|| pending.expect("write_if_matching_with_hints writes on match")))
+            })
+            .unwrap_or(Ok(None))
+    }
+
+    async fn checked_slash_command_step_with_hints(
+        &self,
+        command: &str,
+        hints: &[String],
+        step: nexus_pty::SlashCommandStep,
+        admit: &mut (dyn FnMut() -> Result<(), String> + Send),
+    ) -> Result<bool, String> {
+        let snapshot = self.terminal.human_input_snapshot();
+        let Some(pending) = self.begin_checked_slash_command_step_with_hints(
+            command,
+            hints,
+            step,
+            Some(snapshot.seq),
+            snapshot.mux_viewer_seq,
+            &mut || admit(),
+        )?
+        else {
+            return Ok(false);
+        };
+        pending
+            .wait()
+            .await
+            .map(|()| true)
+            .map_err(|err| err.to_string())
+    }
+
     async fn send_turn(&self, text: &str) -> Result<(), String> {
-        self.write_prompt(text, false).await
+        // Legacy idle-turn contract (`send_turn`, `/compact`): unchanged composer driver.
+        write_headed_raw_prompt(
+            self.input.as_ref(),
+            self.terminal.as_ref(),
+            self.completion.as_ref(),
+            Self::COMPOSER_PROFILE,
+            text,
+            false,
+        )
+        .await
+    }
+
+    fn submitted_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        nexus_pty::bracketed_paste_text(text)
+    }
+
+    fn operator_prompt_screen(&self) -> Option<&ScreenModelBackend> {
+        Some(&self.terminal)
     }
 
     async fn submit_prompt(&self, text: &str) -> Result<(), String> {
-        self.write_prompt(text, true).await
+        let before = self.completion.submission_snapshot();
+        let completion = self.completion.clone();
+        self.deliver(
+            text,
+            &move || completion.submission_snapshot() > before,
+            false,
+            false,
+            nexus_common::input_receipt::InputReceiptKind::exact_prompt(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn submit_prompt_with_receipt(
+        &self,
+        text: &str,
+        accepted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        Ok(admission(
+            self.deliver(
+                text,
+                accepted,
+                true,
+                false,
+                nexus_common::input_receipt::InputReceiptKind::exact_prompt(),
+            )
+            .await?,
+        ))
+    }
+
+    async fn submit_bus_prompt_with_receipt(
+        &self,
+        text: &str,
+        accepted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        Ok(admission(
+            self.deliver(
+                text,
+                accepted,
+                true,
+                true,
+                nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(text),
+            )
+            .await?,
+        ))
+    }
+
+    async fn send_queued_now(&self) -> Result<bool, String> {
+        wait_daemon_keys_quiet(&self.terminal).await;
+        claude_send_queued_now_async(&self.terminal, self.completion.as_ref()).await
+    }
+
+    fn supports_background_active_task(&self) -> bool {
+        true
+    }
+
+    async fn background_active_task(&self) -> Result<bool, String> {
+        wait_daemon_keys_quiet(&self.terminal).await;
+        fenced_background_task_key(&self.terminal, self.completion.as_ref()).await
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        self.input.interrupt_active_turn().await
+        // Send Escape (0x1b) rather than raw Ctrl+C (0x03) so interrupting an active Claude turn
+        // never arms or triggers Claude Code's "Press Ctrl-C again to exit" path (T-219).
+        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -327,146 +2048,1160 @@ impl HarnessInput for ClaudeRawPtyInput {
     fn is_alive(&self) -> bool {
         self.input.is_alive()
     }
+
+    fn check_input_health(&self) -> nexus_pty::InputHealth {
+        match self.input.check_input_health() {
+            nexus_pty::InputHealth::Healthy => screen_model_input_health(&self.terminal),
+            other => other,
+        }
+    }
 }
 
 impl ClaudeRawPtyInput {
-    async fn write_prompt(&self, text: &str, native_queue: bool) -> Result<(), String> {
-        let ready_deadline = Instant::now() + CLAUDE_RAW_PROMPT_READY_TIMEOUT;
-        while Instant::now() < ready_deadline {
-            if claude_raw_prompt_rendered(&self.terminal.contents()) {
-                break;
-            }
-            if !self.input.is_alive() {
-                return Err("Claude raw PTY exited before its input prompt rendered".into());
-            }
-            tokio::time::sleep(CLAUDE_RAW_POLL_INTERVAL).await;
-        }
-        if !claude_raw_prompt_rendered(&self.terminal.contents()) {
-            return Err(format!(
-                "Claude raw PTY input prompt never rendered within {}s",
-                CLAUDE_RAW_PROMPT_READY_TIMEOUT.as_secs()
-            ));
-        }
-
-        if !self.completion.is_current() {
-            return Err("native binding was replaced".into());
-        }
-        if !native_queue && self.completion.has_open_turn() {
-            return Err("native turn is already open".into());
-        }
-        let observed_submission = self.completion.submission_snapshot();
-        let writer = self.terminal.attach().writer;
-        // Match the proven tmux sequence: clear any stale draft, commit one bracketed paste, then
-        // submit only after the daemon-side screen model can see the draft.
-        // Claude treats a coalesced multi-key chunk as pasted text. Give each editing key
-        // its own UI tick before bracketed paste, as the tmux key-event path does. Otherwise
-        // U+0001/U+000B can become literal prompt content and defeat exact native receipts.
-        for key in [0x01, 0x0b] {
-            if !self.completion.is_current() {
-                return Err("native binding was replaced".into());
-            }
-            writer.write_bytes(&[key])?;
-            tokio::time::sleep(CLAUDE_RAW_PASTE_SETTLE).await;
-        }
-        if !self.completion.is_current() {
-            return Err("native binding was replaced".into());
-        }
-        writer.write_bytes(&bracketed_paste(&format!("{text}\n")))?;
-
-        let (first_needle, last_needle) = claude_raw_submit_needles(text);
-        let commit_deadline = Instant::now() + CLAUDE_RAW_PASTE_COMMIT_TIMEOUT;
-        let mut draft_seen = false;
-        while Instant::now() < commit_deadline {
-            if claude_raw_draft_in_input_box(&self.terminal.contents(), &first_needle, &last_needle)
-            {
-                draft_seen = true;
-                break;
-            }
-            tokio::time::sleep(CLAUDE_RAW_POLL_INTERVAL).await;
-        }
-
-        tokio::time::sleep(CLAUDE_RAW_PASTE_SETTLE).await;
-        writer.write_bytes(b"\r")?;
-        if !draft_seen {
-            return Ok(());
-        }
-
-        let verify_deadline = Instant::now() + CLAUDE_RAW_SUBMIT_VERIFY_TIMEOUT;
-        let mut last_enter = Instant::now();
-        while Instant::now() < verify_deadline {
-            tokio::time::sleep(CLAUDE_RAW_POLL_INTERVAL).await;
-            if self.completion.submission_snapshot() > observed_submission {
-                return Ok(());
-            }
-            if !claude_raw_draft_in_input_box(
-                &self.terminal.contents(),
-                &first_needle,
-                &last_needle,
-            ) {
-                return Ok(());
-            }
-            if last_enter.elapsed() >= CLAUDE_RAW_SUBMIT_RETRY {
-                writer.write_bytes(b"\r")?;
-                last_enter = Instant::now();
-            }
-        }
-        Err(format!(
-            "Claude raw PTY did not accept the submitted turn within {}s; draft remains visible",
-            CLAUDE_RAW_SUBMIT_VERIFY_TIMEOUT.as_secs()
-        ))
-    }
-}
-
-fn claude_raw_prompt_rendered(screen: &str) -> bool {
-    let non_empty: Vec<&str> = screen
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let start = non_empty.len().saturating_sub(12);
-    non_empty[start..].iter().any(|line| line.contains('❯'))
-}
-
-fn claude_raw_submit_needles(text: &str) -> (String, String) {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let visible: String = normalized
-        .chars()
-        .filter(|ch| !ch.is_control() || *ch == '\n')
-        .collect();
-    let first = visible.trim().chars().take(32).collect();
-    let chars: Vec<char> = visible.trim().chars().collect();
-    let last = chars[chars.len().saturating_sub(32)..].iter().collect();
-    (first, last)
-}
-
-fn claude_raw_draft_in_input_box(screen: &str, first: &str, last: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().collect();
-    let Some(prompt_line) = lines.iter().rposition(|line| line.contains('❯')) else {
-        return false;
+    const COMPOSER_PROFILE: HeadedComposerProfile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Claude,
+        append_trailing_newline: true,
+        paste_settle: CLAUDE_RAW_PASTE_SETTLE,
+        label: "headed raw PTY",
     };
-    let mut region = String::new();
-    for (offset, line) in lines[prompt_line..].iter().enumerate() {
-        if offset > 0 && line.chars().filter(|ch| *ch == '─').count() >= 8 {
-            break;
-        }
-        if offset == 0 {
-            region.push_str(line.rsplit_once('❯').map(|(_, tail)| tail).unwrap_or(""));
-        } else {
-            region.push('\n');
-            region.push_str(line);
+
+    async fn deliver(
+        &self,
+        text: &str,
+        accepted: &(dyn Fn() -> bool + Sync),
+        native_queue: bool,
+        yields_to_operator: bool,
+        receipt_kind: nexus_common::input_receipt::InputReceiptKind,
+    ) -> Result<headed_delivery::Delivered, String> {
+        headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: self.input.as_ref(),
+                terminal: self.terminal.as_ref(),
+                owner: self.completion.as_ref(),
+                strategy: Self::COMPOSER_PROFILE.strategy,
+                append_trailing_newline: Self::COMPOSER_PROFILE.append_trailing_newline,
+                label: Self::COMPOSER_PROFILE.label,
+                yields_to_operator,
+            },
+            text,
+            &headed_delivery::DeliveryEvidence {
+                accepted,
+                native_queue,
+                receipt_kind,
+            },
+            headed_delivery::DeliveryTiming {
+                paste_settle: Self::COMPOSER_PROFILE.paste_settle,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+}
+
+/// How the composer driver confirmed a prompt, as an operator-prompt admission.
+fn admission(delivered: headed_delivery::Delivered) -> nexus_contracts::OperatorPromptAdmission {
+    match delivered {
+        headed_delivery::Delivered::Accepted => nexus_contracts::OperatorPromptAdmission::Submitted,
+        headed_delivery::Delivered::Queued => {
+            nexus_contracts::OperatorPromptAdmission::NativeQueued
         }
     }
-    if region.contains("[Pasted text") {
+}
+
+/// Claude's "send now" key for its native queue. Claude 2.1.328 binds `chat:sendNow` to
+/// "ctrl+enter" and to the chord "ctrl+x ctrl+s". Ctrl+Enter reaches Claude as a distinct key only
+/// once it enabled the kitty keyboard protocol (CSI 13;5u); the chord is plain control bytes, so
+/// it works on every terminal. Written as one write under the key fence.
+const CLAUDE_SEND_QUEUED_NOW: &[u8] = b"\x18\x13";
+
+/// The interrupt key (Escape) for a headed Claude or agy terminal, written under the raw write
+/// lane and the key fence: never between a delivery's check and its own key, never interleaved
+/// with an attached keystroke. It needs no input lane, so a delivery holding the lane (its paste
+/// waiting behind a question, the operator's typing or an unreadable composer) never delays it.
+///
+/// The same backend writer and fences on raw PTY and tmux (where the lone Escape becomes
+/// `send-keys Escape`). After it no daemon key goes to this terminal for [`INTERRUPT_KEY_GAP`], so
+/// Escape is always read as its own key: a delivery's next key (Enter, a paste) never follows it
+/// in the same chunk, which Claude would read as Meta+Enter or a mangled paste.
+fn fenced_interrupt_key(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<(), String> {
+    let writer = terminal.attach().writer;
+    let _lane = owner.raw_write_lane().lock().unwrap();
+    let _keys = terminal.lock_key_fence();
+    if !owner.is_current() {
+        return Err("native binding was replaced".into());
+    }
+    terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
+    writer.write_bytes(&[0x1b])?;
+    terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
+    Ok(())
+}
+
+/// Async daemon-mediated Escape interrupt for headed Claude/agy sessions.
+///
+/// Uses `begin_automated_delivery_write` under the raw write lane, key fence, and
+/// `owner.is_current()` check: `v2` mux hosts still enforce strict `ClientFrame::FencedInput`
+/// with zero legacy fallback, while adopted `v1` mux hosts deliver Escape over daemon-fenced
+/// `ClientFrame::Input` so Lens Stop works on retained `v1` sessions until restart upgrades to `v2`.
+async fn fenced_interrupt_key_async(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<(), String> {
+    let pending = {
+        let _lane = owner.raw_write_lane().lock().unwrap();
+        let _keys = terminal.lock_key_fence();
+        if !owner.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+        terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
+        terminal.begin_automated_delivery_write(&[0x1b], expected_mux_viewer_seq)
+    };
+    pending.wait().await.map_err(|e| e.to_string())?;
+    super::app::stop_observation::record_interrupt_write();
+    terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
+    Ok(())
+}
+
+/// Enqueue Ctrl+B under the raw write lane and key fence while the binding is current and
+/// the turn is open. The mux host rejects the write if viewer input advanced in the meantime.
+async fn fenced_background_task_key(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    let pending = {
+        let _lane = owner.raw_write_lane().lock().unwrap();
+        let _keys = terminal.lock_key_fence();
+        let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+        if !owner.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        if !owner.has_open_turn() {
+            return Ok(false);
+        }
+        terminal.begin_automated_fenced_write(&[0x02], expected_mux_viewer_seq)
+    };
+    pending.wait().await.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// No daemon key follows the interrupt key sooner than this.
+const INTERRUPT_KEY_GAP: Duration = Duration::from_millis(120);
+
+/// Wait out the gap after an interrupt key before a daemon key ([`INTERRUPT_KEY_GAP`]).
+async fn wait_daemon_keys_quiet(terminal: &ScreenModelBackend) {
+    while let Some(left) = terminal.daemon_keys_quiet_remaining() {
+        tokio::time::sleep(left).await;
+    }
+}
+
+/// Claude's readable composer shows `text` somewhere in it (or a paste placeholder).
+fn composer_shows_queued_text(terminal: &ScreenModelBackend, text: &str) -> bool {
+    let (full, non_dim) = terminal.draft_panes_for(TuiSubmitStrategy::Claude);
+    TuiSubmitStrategy::Claude.composer_ink_for_paste(&full, &non_dim, text)
+        == nexus_pty::ComposerInk::Ink
+        && terminal
+            .contents_for_input()
+            .is_some_and(|screen| TuiSubmitStrategy::Claude.composer_shows_text(&screen, text))
+}
+
+/// What a native queue probe reads: whether queue rows show above a readable composer; `None`
+/// when that cannot be told (no coherent screen, a dialog or question in place of the composer,
+/// a composer that cannot be read). Never "no row" from a screen without a live composer.
+fn native_queue_rows(
+    terminal: &ScreenModelBackend,
+    strategy: TuiSubmitStrategy,
+) -> Option<Vec<String>> {
+    let screen = terminal.contents_for_input()?;
+    let (full, non_dim) = terminal.draft_panes_for(strategy);
+    if matches!(
+        strategy.composer_ink(&full, &non_dim),
+        nexus_pty::ComposerInk::Hidden | nexus_pty::ComposerInk::Unclear
+    ) {
+        return None;
+    }
+    Some(match strategy {
+        TuiSubmitStrategy::Claude => {
+            nexus_harness_claude::native::input_recovery::native_queue_entries(&screen)
+        }
+        TuiSubmitStrategy::Antigravity => {
+            nexus_harness_antigravity::native::input_queue::native_queue_entries(&screen)
+                .into_iter()
+                .map(|entry| entry.preview)
+                .collect()
+        }
+    })
+}
+
+fn queue_grew_for_input<T>(
+    before: &[T],
+    after: &[T],
+    written: &str,
+    preview: impl Fn(&T) -> &str,
+    entry_shows: impl Fn(&T, &str) -> bool,
+    unique_prefix: impl Fn(&str) -> bool,
+) -> bool {
+    use nexus_common::input_receipt::queue_preview_prefix;
+
+    let count = |entries: &[T]| {
+        entries
+            .iter()
+            .filter(|entry| entry_shows(entry, written))
+            .count()
+    };
+    if count(after) > count(before) {
         return true;
     }
-    (!first.is_empty() && region.contains(first))
-        || (!last.is_empty() && region.contains(last))
-        || region.chars().any(char::is_alphanumeric)
+    let mut old_prefixes = HashMap::new();
+    for prefix in before
+        .iter()
+        .filter_map(|entry| queue_preview_prefix(written, preview(entry)))
+    {
+        *old_prefixes.entry(prefix).or_insert(0usize) += 1;
+    }
+    after
+        .iter()
+        .filter_map(|entry| queue_preview_prefix(written, preview(entry)))
+        .any(|prefix| {
+            if let Some(old) = old_prefixes.get_mut(&prefix).filter(|old| **old > 0) {
+                *old -= 1;
+                return false;
+            }
+            unique_prefix(&prefix)
+        })
+}
+
+/// Press Claude's "send now" only while a native queue entry is visible above its composer.
+fn claude_send_queued_now(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    let writer = terminal.attach().writer;
+    let _lane = owner.raw_write_lane().lock().unwrap();
+    // No attached keystroke lands between this read and the key.
+    let _keys = terminal.lock_key_fence();
+    if !claude_send_queued_now_ready(terminal, owner)? {
+        return Ok(false);
+    }
+    writer.write_bytes(CLAUDE_SEND_QUEUED_NOW)?;
+    Ok(true)
+}
+
+async fn claude_send_queued_now_async(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    let pending = {
+        let _lane = owner.raw_write_lane().lock().unwrap();
+        let _keys = terminal.lock_key_fence();
+        if !claude_send_queued_now_ready(terminal, owner)? {
+            return Ok(false);
+        }
+        let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+        terminal.begin_automated_delivery_write(CLAUDE_SEND_QUEUED_NOW, expected_mux_viewer_seq)
+    };
+    pending.wait().await.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn claude_send_queued_now_ready(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    if !owner.is_current() {
+        return Err("native binding was replaced".into());
+    }
+    if terminal.daemon_keys_quiet_remaining().is_some() {
+        return Err("an interrupt key was just sent; send now was not pressed".into());
+    }
+    if owner.question_open() {
+        return Err(nexus_pty::WAITING_ON_A_QUESTION.into());
+    }
+    let Some(screen) = terminal.contents_for_input() else {
+        return Err("terminal screen evidence is unavailable".into());
+    };
+    if TuiSubmitStrategy::Claude.blocking_dialog(&screen).is_some() {
+        return Err(nexus_pty::WAITING_ON_A_QUESTION.into());
+    }
+    if nexus_harness_claude::native::input_recovery::native_queue_entries(&screen).is_empty() {
+        return Ok(false);
+    }
+    // Send-now acts on the composer too: never with the operator's draft in it.
+    let (full, non_dim) = terminal.draft_panes_for(TuiSubmitStrategy::Claude);
+    if TuiSubmitStrategy::Claude.inspect_composer_draft(&full, &non_dim)
+        != nexus_pty::ComposerDraftState::Empty
+    {
+        return Err("the composer holds a draft; send now was not pressed".into());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+fn claude_raw_prompt_rendered(screen: &str) -> bool {
+    TuiSubmitStrategy::Claude.prompt_rendered(screen)
+}
+
+#[cfg(test)]
+fn claude_raw_draft_in_input_box(screen: &str, first: &str, last: &str) -> bool {
+    TuiSubmitStrategy::Claude.contains_pasted_draft(screen, first, last)
+}
+
+/// Lens prompts wait this long for an open question or Claude's `/model` confirmation to settle
+/// before they give up unwritten. Bounded inside the operator prompt execution budget.
+const OPERATOR_QUESTION_HOLD: Duration = Duration::from_secs(25);
+const OPERATOR_QUESTION_RECHECK: Duration = Duration::from_millis(250);
+/// A natively queued input that is not retained as a queue admission waits this long for its
+/// hook; dispatch bounds bus turns with its own completion timeout.
+const NATIVE_QUEUE_HOOK_WAIT: Duration = Duration::from_secs(3600);
+/// "Send now" waits at most this long for the input lane.
+const SEND_NOW_LANE_WAIT: Duration = Duration::from_secs(5);
+/// A Lens prompt is reported (submitted, natively queued, held, or deferred unwritten) this
+/// long before its command attempt's deadline, so the command worker never settles it uncertain
+/// while it is still being delivered. Never more than a quarter of the attempt.
+const OPERATOR_REPORT_MARGIN: Duration = Duration::from_secs(3);
+/// Without a command attempt (a direct caller), a Lens prompt is reported this long after it
+/// started.
+const OPERATOR_REPORT_BUDGET: Duration = Duration::from_secs(40);
+/// A Lens prompt's waits before its paste (model source, question hold, input lane, composer)
+/// end this long before its report deadline (never more than a quarter of the window before
+/// it), so a prompt that was never written is reported deferred and retried.
+const OPERATOR_PREWRITE_MARGIN: Duration = Duration::from_secs(5);
+/// `/compact` waits at most this long for the input lane, then defers (retry).
+#[cfg(not(test))]
+const CONTROL_LANE_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CONTROL_LANE_WAIT: Duration = Duration::from_millis(300);
+/// Bus input waits at most this long for the input lane (well inside dispatch's completion
+/// timeout). The lane can be held by a delivery whose paste waits behind a question; the bus
+/// input then defers unwritten and is retried.
+#[cfg(not(test))]
+const BUS_INPUT_LANE_WAIT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const BUS_INPUT_LANE_WAIT: Duration = Duration::from_secs(1);
+const INPUT_LANE_BUSY: &str =
+    "the input lane stayed busy with another delivery; nothing was written";
+/// A bus input waited for the lane while an earlier bus input that held after its paste ended
+/// unsubmitted (its batch put back for retry): the earlier one goes first.
+const EARLIER_BUS_INPUT_FIRST: &str =
+    "an earlier bus input was put back for retry and goes first; nothing was written";
+/// Interrupt while a delivery holds the lane and a model switch is in progress: refused (the
+/// key never lands inside the switch) without spending the repeat cooldown, so Stop can be
+/// pressed again at once.
+const INTERRUPT_LANE_BUSY: &str =
+    "the input lane is held by a delivery while a model switch is in progress; interrupt was not sent";
+
+/// When a Lens prompt attempt must be reported, and when its waits before the paste end.
+fn operator_deadlines(started: Instant) -> (Instant, Instant) {
+    let report_by = match crate::daemon::input_priority::operator_attempt() {
+        Some(attempt) => {
+            let window = attempt.deadline.saturating_duration_since(started);
+            started + window - OPERATOR_REPORT_MARGIN.min(window / 4)
+        }
+        None => started + OPERATOR_REPORT_BUDGET,
+    };
+    let window = report_by.saturating_duration_since(started);
+    (
+        report_by,
+        started + window - OPERATOR_PREWRITE_MARGIN.min(window / 4),
+    )
+}
+
+/// After a Lens prompt ended with nothing written, bus input keeps out of the input lane this
+/// long (plus the command's requeue backoff) so the retry goes first; ended early when an
+/// operator takes the lane.
+#[cfg(not(test))]
+pub(crate) const OPERATOR_RETRY_RESERVE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(crate) const OPERATOR_RETRY_RESERVE: Duration = Duration::from_millis(500);
+
+/// A Lens prompt that ended with nothing written (taken back, or never pasted): retry it.
+fn operator_prompt_not_written(error: &str) -> bool {
+    nexus_pty::parse_headed_pre_entry_deferred(error).is_some()
+        || nexus_pty::parse_headed_operator_action_deferred(error).is_some()
+}
+
+/// The input lane, parked by a held bus delivery that ended with its paste taken back and
+/// nothing submitted. It is released only when the settlement that reported it is dropped:
+/// dispatch keeps that settlement until it has put the batch back, so the lane stays closed
+/// until then, and a bus input that was waiting for the lane meanwhile defers (see
+/// [`EARLIER_BUS_INPUT_FIRST`]) so the put-back batch keeps its place.
+#[derive(Clone)]
+struct ParkedLane(Arc<ParkedLaneSlot>);
+
+struct ParkedLaneSlot {
+    lane: Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
+    putbacks: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ParkedLane {
+    fn new(putbacks: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self(Arc::new(ParkedLaneSlot {
+            lane: Mutex::new(None),
+            putbacks,
+        }))
+    }
+
+    /// Keep `lane` when the delivery ended unsubmitted; otherwise release it now.
+    fn park_if_unsubmitted<T>(
+        &self,
+        lane: tokio::sync::OwnedMutexGuard<()>,
+        result: &Result<T, String>,
+    ) {
+        if matches!(result, Err(error) if nexus_pty::parse_headed_pre_entry_deferred(error).is_some())
+        {
+            *self.0.lane.lock().unwrap() = Some(lane);
+        }
+    }
+
+    /// A settlement that keeps the parked lane until it is dropped.
+    fn keep_until_dropped(
+        self,
+        settlement: nexus_contracts::NativeQueueSettlement,
+    ) -> nexus_contracts::NativeQueueSettlement {
+        struct KeepLane {
+            settlement: nexus_contracts::NativeQueueSettlement,
+            _parked: ParkedLane,
+        }
+        impl std::future::Future for KeepLane {
+            type Output = Result<(), String>;
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                self.settlement.as_mut().poll(cx)
+            }
+        }
+        Box::pin(KeepLane {
+            settlement,
+            _parked: self,
+        })
+    }
+}
+
+impl Drop for ParkedLaneSlot {
+    fn drop(&mut self) {
+        if let Some(lane) = self.lane.get_mut().unwrap().take() {
+            // Counted before the lane opens, so a bus input that acquires it sees the put-back.
+            self.putbacks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(lane);
+        }
+    }
+}
+
+fn is_question_hold(error: &str) -> bool {
+    nexus_pty::parse_headed_pre_entry_deferred(error)
+        .is_some_and(|reason| reason.contains(nexus_pty::WAITING_ON_A_QUESTION))
+}
+
+/// Which caller writes an observed input, and so how it holds and what a native queue receipt
+/// means for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservedInput {
+    /// A Lens prompt: goes first, holds briefly for a question, and is retained at a native
+    /// queue receipt (settled later by its hook).
+    Operator,
+    /// Explicit steer and direct prompts: wait for the submit hook.
+    Direct,
+    /// Bus input while the agent is busy: yields to operator prompts, never holds here (dispatch
+    /// parks it on a question), and returns at a native queue receipt with a settlement.
+    Bus,
+}
+
+enum ObservedAdmission {
+    Submitted,
+    Written,
+    /// An operator prompt queued natively; its registration stays bound to the later hook.
+    Retained,
+    /// A bus input queued natively; settle it when this resolves.
+    Queued(nexus_contracts::NativeQueueSettlement),
+}
+
+impl ClaudeNativeHarness {
+    /// Detect an interactive setup/sign-in/onboarding screen without writing bytes or
+    /// poisoning `ModelSourceState::Pending`.
+    fn detect_setup_screen(&self) -> Option<&'static str> {
+        let screen = self.input.operator_prompt_screen()?;
+        detect_headed_setup_screen(screen, ClaudeRawPtyInput::COMPOSER_PROFILE.strategy)
+    }
+
+    async fn wait_for_model_source_unless_setup(&self, budget: Duration) -> Result<(), String> {
+        self.completion
+            .wait_for_model_source_with_setup_probe(budget, || self.detect_setup_screen())
+            .await
+    }
+
+    async fn submit_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        interrupt: bool,
+        kind: ObservedInput,
+    ) -> Result<ObservedAdmission, String> {
+        let bus = kind == ObservedInput::Bus;
+        let operator = kind == ObservedInput::Operator;
+        let started = Instant::now();
+        // A Lens prompt is reported before its command attempt's deadline: submitted, queued,
+        // held (still delivering in the background), or deferred unwritten and retried; never
+        // left for the command worker to settle uncertain.
+        let (report_by, prewrite) = operator_deadlines(started);
+        let prewrite = operator.then_some(prewrite);
+        let source_wait = prewrite.map_or(CLAUDE_RAW_PROMPT_READY_TIMEOUT, |limit| {
+            CLAUDE_RAW_PROMPT_READY_TIMEOUT.min(limit.saturating_duration_since(Instant::now()))
+        });
+        self.wait_for_model_source_unless_setup(source_wait).await?;
+        // Hold for a question without the input lane, then take the lane (operator prompts
+        // ahead of bus input). Nothing is written while held.
+        let hold_until = prewrite.map_or(started + OPERATOR_QUESTION_HOLD, |limit| {
+            limit.min(started + OPERATOR_QUESTION_HOLD)
+        });
+        loop {
+            if self.completion.question_open() {
+                if bus || Instant::now() >= hold_until {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        nexus_pty::WAITING_ON_A_QUESTION,
+                    ));
+                }
+                tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
+                continue;
+            }
+            // A delivery can hold the lane while its paste waits behind a question or the
+            // operator's typing: give up unwritten (and be retried) rather than outlive the
+            // caller's budget. Bus input never waits past `BUS_INPUT_LANE_WAIT`.
+            let lane_deadline = if bus {
+                Instant::now() + BUS_INPUT_LANE_WAIT
+            } else {
+                hold_until
+            };
+            let putbacks = self.completion.bus_lane_putbacks();
+            let putbacks_before = putbacks.load(std::sync::atomic::Ordering::SeqCst);
+            let lane = match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(lane_deadline),
+                async {
+                    if bus {
+                        self.completion.lock_bus_input().await
+                    } else {
+                        self.completion.lock_operator_prompt_input().await
+                    }
+                },
+            )
+            .await
+            {
+                Ok(lane) => lane,
+                Err(_) => return Err(nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY)),
+            };
+            if bus && putbacks.load(std::sync::atomic::Ordering::SeqCst) != putbacks_before {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    EARLIER_BUS_INPUT_FIRST,
+                ));
+            }
+            if !self.completion.is_current() {
+                return Err(if bus {
+                    nexus_pty::headed_pre_entry_deferred_error(
+                        "native binding was replaced before the paste",
+                    )
+                } else {
+                    "native binding was replaced".into()
+                });
+            }
+            // Pre-write refusal: never evict an admitted queue receipt to make room. Bus backlog
+            // has its own capacity, so it never refuses a Lens prompt.
+            if bus && self.completion.bus_native_queue_is_full() {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "Claude's native queue receipt capacity for bus input is reached; nothing was written",
+                ));
+            }
+            if operator && self.completion.native_queue_is_full() {
+                return Err(
+                    crate::daemon::claude_native_forwarder::CLAUDE_NATIVE_QUEUE_FULL.into(),
+                );
+            }
+            match self
+                .completion
+                .before_model_sensitive_input(&*self.input)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if !bus && is_question_hold(&error) && Instant::now() < hold_until => {
+                    drop(lane);
+                    tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            let expected = self.input.submitted_text(text);
+            let accepted = if bus {
+                self.completion
+                    .register_bus_accepted_input(expected.into_owned(), observer.clone())
+            } else {
+                self.completion
+                    .register_accepted_input(expected.into_owned(), observer.clone())
+            };
+            if interrupt {
+                self.input.interrupt_active_turn().await?;
+                // Keep Ctrl-C a distinct native key event, not part of the following paste/edit
+                // chunk. This is parser settling, not invented evidence of native turn completion.
+                tokio::time::sleep(CLAUDE_RAW_PASTE_SETTLE).await;
+                if !self.completion.is_current() {
+                    return Err("native binding was replaced".into());
+                }
+            }
+            let write = self.completion.mark_prompt_write();
+            if bus {
+                return self.submit_bus(text, accepted, write, lane).await;
+            }
+            let receipt = accepted.receipt_probe();
+            let mut lane = Some(lane);
+            let admission = if operator {
+                // A Lens prompt runs like a held bus input: once its paste waits with no
+                // deadline (a question or dialog covering it, the operator typing into it, a
+                // composer that cannot be read), or its report deadline comes while it is still
+                // being delivered, it is reported natively queued (Lens shows it Queued) and
+                // finishes in the background with the lane; its own record delivers it.
+                let input = self.input.clone();
+                let owned_text = text.to_owned();
+                let probe = receipt.clone();
+                let lane = lane.take();
+                let completion = self.completion.clone();
+                match run_held_delivery(Some(report_by), prewrite, async move {
+                    let admission = input
+                        .submit_prompt_with_receipt(&owned_text, probe.as_ref())
+                        .await;
+                    if matches!(&admission, Err(error) if operator_prompt_not_written(error)) {
+                        // Retried: no bus input takes the lane before the retry does.
+                        completion.reserve_operator_retry(OPERATOR_RETRY_RESERVE);
+                    }
+                    drop(lane);
+                    admission
+                })
+                .await
+                {
+                    HeldDelivery::Finished(admission) => admission,
+                    HeldDelivery::Held(delivery) => {
+                        // Still being delivered: the paste may not be written yet, and may end
+                        // with nothing written (then the mark is undone).
+                        let marked = write.written_pending();
+                        let requeue = crate::daemon::input_priority::operator_attempt()
+                            .map(|attempt| attempt.requeue);
+                        tokio::spawn(finish_held_claude_operator_prompt(
+                            delivery,
+                            accepted,
+                            observer.clone(),
+                            requeue,
+                            marked,
+                        ));
+                        return Ok(ObservedAdmission::Retained);
+                    }
+                }
+            } else {
+                headed_delivery::with_delivery_scope(
+                    headed_delivery::DeliveryScope::default(),
+                    self.input
+                        .submit_prompt_with_receipt(text, receipt.as_ref()),
+                )
+                .await
+            };
+            let admission = match admission {
+                Ok(admission) => admission,
+                // The composer held nothing of ours (a dialog the broker does not track): wait
+                // for it like a tracked question, without the lane, then write again.
+                Err(error)
+                    if !interrupt && is_question_hold(&error) && Instant::now() < hold_until =>
+                {
+                    drop((write, accepted, lane));
+                    tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            write.written();
+            // The lane is held through the receipt (hook, transcript or native queue row).
+            drop(lane);
+            use nexus_contracts::OperatorPromptAdmission as Admission;
+            return match (admission, kind) {
+                (Admission::NativeQueued, ObservedInput::Operator) => {
+                    match retain_claude_operator(accepted, observer.clone())? {
+                        Admission::NativeQueued => Ok(ObservedAdmission::Retained),
+                        Admission::Submitted => Ok(ObservedAdmission::Submitted),
+                        Admission::Written => Ok(ObservedAdmission::Written),
+                    }
+                }
+                (Admission::NativeQueued, _) => {
+                    // Queued natively: never replayed, still pending until its hook.
+                    accepted.wait_accepted(NATIVE_QUEUE_HOOK_WAIT).await?;
+                    Ok(ObservedAdmission::Submitted)
+                }
+                (Admission::Submitted, ObservedInput::Operator) => {
+                    // The receipt is bound; let its acceptance callback finish, but never past
+                    // the report deadline: then the prompt is reported natively queued and its
+                    // bound receipt still delivers it (never settled uncertain meanwhile).
+                    let wait = report_by
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(30));
+                    if accepted.wait_accepted(wait).await.is_ok() {
+                        return Ok(ObservedAdmission::Submitted);
+                    }
+                    match retain_claude_operator(accepted, observer.clone()) {
+                        Ok(Admission::NativeQueued) => Ok(ObservedAdmission::Retained),
+                        Ok(Admission::Written) => Ok(ObservedAdmission::Written),
+                        Ok(Admission::Submitted) => Ok(ObservedAdmission::Submitted),
+                        Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
+                    }
+                }
+                (Admission::Written, _) => Ok(ObservedAdmission::Written),
+                (Admission::Submitted, _) => {
+                    // The receipt is bound; let its acceptance callback finish. Written and
+                    // receipted, so a late callback is an unknown outcome, never a failure.
+                    accepted
+                        .wait_accepted(Duration::from_secs(30))
+                        .await
+                        .map_err(nexus_pty::headed_delivery_uncertain_error)?;
+                    Ok(ObservedAdmission::Submitted)
+                }
+            };
+        }
+    }
+
+    /// Write one bus input, holding the input lane through its receipt. Returns inline when the
+    /// composer driver finishes (submitted, natively queued, or an error), or, once the driver
+    /// begins a wait after its paste that has no deadline (a question or dialog covering our
+    /// paste, the operator typing into it, a composer that cannot be read), at once with a
+    /// settlement: the driver keeps running in the background with the lane, presses Enter when
+    /// the wait ends and settles on the receipt. Dispatch never bounds that wait, so a written
+    /// message is never dead-lettered by its completion timeout; a settlement that ends with our
+    /// paste removed (nothing submitted) reports the pre-entry deferral, and dispatch retries it
+    /// (the lane stays closed until dispatch has put the batch back: [`ParkedLane`]).
+    async fn submit_bus(
+        &self,
+        text: &str,
+        accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
+        write: crate::daemon::claude_native_forwarder::PromptWriteGuard<'_>,
+        lane: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<ObservedAdmission, String> {
+        let receipt = accepted.receipt_probe();
+        let input = self.input.clone();
+        let owned_text = text.to_owned();
+        let parked = ParkedLane::new(self.completion.bus_lane_putbacks());
+        let park = parked.clone();
+        let delivery = run_held_delivery(None, None, async move {
+            let admission = input
+                .submit_bus_prompt_with_receipt(&owned_text, receipt.as_ref())
+                .await;
+            park.park_if_unsubmitted(lane, &admission);
+            admission
+        });
+        match delivery.await {
+            HeldDelivery::Finished(admission) => {
+                let admission = admission?;
+                write.written();
+                settle_claude_bus_admission(admission, accepted).await.map(
+                    |settled| match settled {
+                        None => ObservedAdmission::Submitted,
+                        Some(settlement) => ObservedAdmission::Queued(settlement),
+                    },
+                )
+            }
+            HeldDelivery::Held(delivery) => {
+                write.written();
+                Ok(ObservedAdmission::Queued(parked.keep_until_dropped(
+                    Box::pin(async move {
+                        let admission = delivery.finish().await?;
+                        match settle_claude_bus_admission(admission, accepted).await? {
+                            None => Ok(()),
+                            Some(settlement) => settlement.await,
+                        }
+                    }),
+                )))
+            }
+        }
+    }
+}
+
+/// Settle a retained operator receipt privately if its binding or queue entry disappears.
+fn watch_operator_receipt(
+    settlement: nexus_contracts::NativeQueueSettlement,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+) {
+    tokio::spawn(async move {
+        if let Err(reason) = settlement.await {
+            observer.delivery_unknown(&reason).await;
+        }
+    });
+}
+
+fn retain_claude_operator(
+    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+    let settlement = accepted.queued_settlement();
+    let admission = accepted.retain_after_queue_admission()?;
+    if admission == nexus_contracts::OperatorPromptAdmission::NativeQueued {
+        watch_operator_receipt(settlement, observer);
+    }
+    Ok(admission)
+}
+
+fn retain_agy_operator(
+    accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+) -> bool {
+    let settlement = accepted.queued_settlement();
+    let retained = accepted.retain_after_queue_admission();
+    if retained {
+        watch_operator_receipt(settlement, observer);
+    }
+    retained
+}
+
+/// A Lens prompt reported natively queued while its delivery still ran in the background: keep
+/// its registration bound to its own record (hook or transcript), put its command back to
+/// pending when it ended with nothing submitted, and keep it bound when the outcome is unknown.
+async fn finish_held_claude_operator_prompt(
+    delivery: BackgroundDelivery<nexus_contracts::OperatorPromptAdmission>,
+    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+    requeue: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
+    marked: Instant,
+) {
+    use nexus_contracts::OperatorPromptAdmission as Admission;
+    match delivery.finish().await {
+        Ok(Admission::NativeQueued) => {
+            if let Err(error) = retain_claude_operator(accepted, observer.clone()) {
+                observer.delivery_unknown(&error).await;
+            }
+        }
+        Ok(Admission::Submitted) => {
+            if let Err(error) = accepted.wait_accepted(Duration::from_secs(30)).await {
+                observer.delivery_unknown(&error).await;
+            }
+        }
+        Ok(Admission::Written) => {}
+        Err(error) if operator_prompt_not_written(&error) => {
+            // Nothing staged: its write mark must not keep `/model` waiting.
+            accepted.abandon_prompt_write(marked);
+            tracing::info!(%error, "held Lens prompt ended with nothing submitted; its command is retried");
+            if let Some(requeue) = requeue {
+                // Its place ahead of bus input lasts until the retry takes the lane.
+                accepted.reserve_operator_retry(requeue() + OPERATOR_RETRY_RESERVE);
+            }
+            drop(accepted);
+        }
+        Err(error) => {
+            observer.delivery_unknown(&error).await;
+        }
+    }
+}
+
+/// After the composer driver finished a bus input: `None` when it is delivered (its receipt
+/// bound and accepted), or the settlement of a native queue receipt.
+async fn settle_claude_bus_admission(
+    admission: nexus_contracts::OperatorPromptAdmission,
+    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
+) -> Result<Option<nexus_contracts::NativeQueueSettlement>, String> {
+    use nexus_contracts::OperatorPromptAdmission as Admission;
+    match admission {
+        Admission::NativeQueued => {
+            let settlement = accepted.queued_settlement();
+            match accepted.retain_bus_after_queue_admission() {
+                Ok(Admission::NativeQueued) => Ok(Some(settlement)),
+                Ok(Admission::Submitted) => Ok(None),
+                Ok(Admission::Written) => unreachable!("retained receipts are queued or submitted"),
+                // Queued natively, so never replayed: its outcome is unknown.
+                Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(format!(
+                    "{error} after the input was queued; delivery outcome unknown"
+                ))),
+            }
+        }
+        Admission::Written => unreachable!("bus writes carry a receipt settlement"),
+        Admission::Submitted => {
+            // The receipt is bound; let its acceptance callback finish.
+            accepted
+                .wait_accepted(Duration::from_secs(30))
+                .await
+                .map_err(nexus_pty::headed_delivery_uncertain_error)?;
+            Ok(None)
+        }
+    }
+}
+
+/// How a delivery run by [`run_held_delivery`] first resolved.
+enum HeldDelivery<T> {
+    /// The driver finished without a wait that has no deadline.
+    Finished(Result<T, String>),
+    /// The driver began such a wait and keeps running in the background.
+    Held(BackgroundDelivery<T>),
+}
+
+/// A composer delivery running in its own task. Dropped before it is held (the caller was
+/// cancelled), it is aborted like the inline delivery it replaces.
+struct BackgroundDelivery<T> {
+    task: Option<tokio::task::JoinHandle<Result<T, String>>>,
+}
+
+fn joined_delivery<T>(
+    joined: Result<Result<T, String>, tokio::task::JoinError>,
+) -> Result<T, String> {
+    joined.unwrap_or_else(|error| {
+        Err(nexus_pty::headed_delivery_uncertain_error(format!(
+            "the delivery task failed: {error}; delivery outcome unknown"
+        )))
+    })
+}
+
+impl<T> BackgroundDelivery<T> {
+    async fn finish(mut self) -> Result<T, String> {
+        let task = self.task.take().expect("delivery task");
+        joined_delivery(task.await)
+    }
+}
+
+impl<T> Drop for BackgroundDelivery<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Run a composer delivery in its own task under a [`headed_delivery::DeliveryScope`] that
+/// reports a held wait, and wait until it finishes or holds. With `report_by` (a Lens prompt),
+/// a delivery still running at that instant is reported as held too: it keeps running in the
+/// background, so the caller's own deadline never cuts a delivery off. `prewrite` bounds the
+/// driver's waits before its paste.
+async fn run_held_delivery<T: Send + 'static>(
+    report_by: Option<Instant>,
+    prewrite: Option<Instant>,
+    delivery: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> HeldDelivery<T> {
+    let (held_tx, mut held_rx) = tokio::sync::watch::channel(false);
+    let timing = crate::daemon::prompt_timing::current();
+    let delivery_fut = headed_delivery::with_delivery_scope(
+        headed_delivery::DeliveryScope {
+            prewrite_deadline: prewrite,
+            held: Some(Arc::new(held_tx)),
+        },
+        delivery,
+    );
+    let mut background = BackgroundDelivery {
+        task: Some(tokio::spawn(async move {
+            match timing {
+                Some(timing) => {
+                    crate::daemon::prompt_timing::ACTIVE_PROMPT_TIMING
+                        .scope(timing, delivery_fut)
+                        .await
+                }
+                None => delivery_fut.await,
+            }
+        })),
+    };
+    enum First<T> {
+        Done(Result<Result<T, String>, tokio::task::JoinError>),
+        Held(bool),
+    }
+    let report = async {
+        match report_by {
+            Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let first = {
+        let task = background.task.as_mut().expect("delivery task");
+        tokio::select! {
+            biased;
+            joined = task => First::Done(joined),
+            held = held_rx.wait_for(|held| *held) => First::Held(held.is_ok()),
+            () = report => First::Held(true),
+        }
+    };
+    match first {
+        First::Done(joined) => {
+            background.task = None;
+            HeldDelivery::Finished(joined_delivery(joined))
+        }
+        First::Held(true) => HeldDelivery::Held(background),
+        // The scope closed with the task before any hold was reported.
+        First::Held(false) => HeldDelivery::Finished(background.finish().await),
+    }
 }
 
 #[async_trait]
 impl HarnessInput for ClaudeNativeHarness {
+    /// Acceptance is the harness's own submit record and its records project a native turn end.
+    fn headed_acp_turns(&self) -> bool {
+        true
+    }
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.send_bus_turn_observed(text, Arc::new(NoopBusAcceptance), context)
+            .await
+    }
+    async fn send_bus_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.wait_for_model_source_unless_setup(CLAUDE_RAW_PROMPT_READY_TIMEOUT)
+            .await?;
+        // No wait for idle: a busy Claude queues the input natively. Operator prompts go first.
+        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_bus_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        if !self.completion.is_current() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "native binding was replaced before bus paste",
+            ));
+        }
+        if self.completion.question_open() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                nexus_pty::WAITING_ON_A_QUESTION,
+            ));
+        }
+        self.completion
+            .before_model_sensitive_input(&*self.input)
+            .await?;
+        let expected = self.input.submitted_text(text);
+        let accepted = self
+            .completion
+            .register_bus_accepted_input(expected, observer);
+        let context = context.with_receipt(
+            self.completion.owner_id().to_string(),
+            accepted.receipt_probe(),
+        );
+        let write = self.completion.mark_prompt_write();
+        self.input.send_bus_turn(text, &context).await?;
+        write.written();
+        drop(lane);
+        // Delivered on Claude's own receipt for this input (its UserPromptSubmit hook or
+        // transcript record), never on turn completion: a long turn is not a failed delivery.
+        accepted
+            .wait_accepted(Duration::from_secs(600))
+            .await
+            .map_err(nexus_pty::headed_delivery_uncertain_error)
+    }
+
+    fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
+        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+            .into_iter()
+            .collect()
+    }
+
+    async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
+        let (_, native_session_before, _) = self.completion.switch_state();
+        let catalog = if native_session_before.is_some() {
+            self.completion.discover_model_catalog().await
+        } else {
+            None
+        };
+        let (revision, native_session, switch, statusline_active, confirmed_choice) =
+            self.completion.switch_state_with_active();
+        let catalog = catalog
+            .as_ref()
+            .filter(|_| native_session.is_some() && native_session == native_session_before);
+        let available = native_session.is_some() && catalog.is_some();
+        let methods = if available {
+            self.acp_config_methods()
+        } else {
+            Default::default()
+        };
+        let reason = if native_session.is_none() {
+            Some("awaiting_native_session")
+        } else if catalog.is_none() {
+            Some("native_model_catalog_unavailable")
+        } else {
+            None
+        };
+        let reported_active = statusline_active.and_then(|active| {
+            if native_session.as_deref() != Some(active.native_session_id.as_str()) {
+                return None;
+            }
+            let choice_id = catalog.and_then(|cat| {
+                cat.resolve_choice_id(&active.model_id, confirmed_choice.as_deref())
+            });
+            let mut reported = serde_json::json!({
+                "kind": "configured",
+                "modelId": active.model_id,
+                "source": nexus_harness_claude::native::statusline::SOURCE,
+                "observedAt": active.observed_at,
+                "nativeSessionId": active.native_session_id,
+            });
+            if let Some(effort) = active.effort {
+                reported["effort"] = serde_json::json!(effort);
+            }
+            if let Some(choice_id) = choice_id {
+                reported["choiceId"] = serde_json::json!(choice_id);
+            }
+            Some(reported)
+        });
+        Ok(serde_json::json!({
+            "backend": "headed",
+            "revision": revision,
+            "initialize": null,
+            "session": null,
+            "methods": methods,
+            "reason": reason,
+            "modelCatalog": catalog.map(|c| c.json()),
+            "modelSwitch": switch,
+            "nativeSessionId": native_session,
+            "reportedActive": reported_active,
+        }))
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        use nexus_contracts::{
+            codes,
+            headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH},
+            ContractError,
+        };
+        if method != QUEUE_MODEL_SWITCH {
+            return Err(ContractError {
+                code: codes::METHOD_NOT_FOUND,
+                message: "unsupported native configuration method".into(),
+            }
+            .into());
+        }
+        let request: QueuedModelSwitchParams =
+            serde_json::from_value(params).map_err(|error| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: error.to_string(),
+            })?;
+        let catalog = self
+            .completion
+            .discover_model_catalog()
+            .await
+            .ok_or_else(|| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "native_model_catalog_unavailable".into(),
+            })?;
+        Ok(self
+            .completion
+            .queue_model(self.input.clone(), &catalog, request)
+            .await?)
+    }
+
+    fn busy_input_behavior(&self) -> nexus_contracts::BusyInputBehavior {
+        if self.completion.is_current() {
+            nexus_contracts::BusyInputBehavior::NativeComposerQueue
+        } else {
+            nexus_contracts::BusyInputBehavior::NexusMainTurnQueue
+        }
+    }
+
+    fn request_fast_turn_observation(&self) {
+        self.completion.request_fast_observation_poll();
+    }
+
     fn accepts_prompt_while_busy(&self) -> bool {
-        self.completion.is_current()
+        self.busy_input_behavior() == nexus_contracts::BusyInputBehavior::NativeComposerQueue
     }
 
     async fn submit_prompt_observed(
@@ -475,26 +3210,48 @@ impl HarnessInput for ClaudeNativeHarness {
         observer: Arc<dyn TurnAcceptanceObserver>,
         interrupt: bool,
     ) -> Result<(), String> {
-        self.completion
-            .wait_for_model_source(CLAUDE_RAW_PROMPT_READY_TIMEOUT)
+        self.submit_observed(text, observer, interrupt, ObservedInput::Direct)
             .await?;
-        let lane = self.completion.lock_input().await;
-        if !self.completion.is_current() {
-            return Err("native binding was replaced".into());
-        }
-        let accepted = self.completion.register_accepted_input(text, observer);
-        if interrupt {
-            self.input.interrupt_active_turn().await?;
-            // Keep Ctrl-C a distinct native key event, not part of the following paste/edit
-            // chunk. This is parser settling, not invented evidence of native turn completion.
-            tokio::time::sleep(CLAUDE_RAW_PASTE_SETTLE).await;
-            if !self.completion.is_current() {
-                return Err("native binding was replaced".into());
-            }
-        }
-        self.input.submit_prompt(text).await?;
-        drop(lane);
-        accepted.wait_accepted(Duration::from_secs(30)).await
+        Ok(())
+    }
+
+    async fn submit_bus_prompt_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::BusPromptAdmission, String> {
+        Ok(
+            match self
+                .submit_observed(text, observer, false, ObservedInput::Bus)
+                .await?
+            {
+                ObservedAdmission::Queued(settlement) => {
+                    nexus_contracts::BusPromptAdmission::NativeQueued(settlement)
+                }
+                ObservedAdmission::Submitted
+                | ObservedAdmission::Retained
+                | ObservedAdmission::Written => nexus_contracts::BusPromptAdmission::Submitted,
+            },
+        )
+    }
+
+    async fn admit_operator_prompt(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        Ok(
+            match self
+                .submit_observed(text, observer, false, ObservedInput::Operator)
+                .await?
+            {
+                ObservedAdmission::Submitted => nexus_contracts::OperatorPromptAdmission::Submitted,
+                ObservedAdmission::Written => nexus_contracts::OperatorPromptAdmission::Written,
+                ObservedAdmission::Retained | ObservedAdmission::Queued(_) => {
+                    nexus_contracts::OperatorPromptAdmission::NativeQueued
+                }
+            },
+        )
     }
 
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
@@ -512,12 +3269,1014 @@ impl HarnessInput for ClaudeNativeHarness {
     }
 
     async fn send_turn(&self, text: &str) -> Result<(), String> {
-        self.completion
-            .wait_for_model_source(CLAUDE_RAW_PROMPT_READY_TIMEOUT)
+        self.wait_for_model_source_unless_setup(CLAUDE_RAW_PROMPT_READY_TIMEOUT)
             .await?;
-        let lane = self.completion.lock_input().await;
+        // A held delivery can keep the lane with no deadline: defer, unwritten, past the bound.
+        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
         if !self.completion.is_current() {
             return Err("native binding was replaced".into());
+        }
+        if self.completion.has_open_turn() {
+            return Err("native turn is already open".into());
+        }
+        self.completion
+            .before_model_sensitive_input(&*self.input)
+            .await?;
+        let observed = self.completion.snapshot();
+        let write = self.completion.mark_prompt_write();
+        self.input.send_turn(text).await?;
+        write.written();
+        drop(lane);
+        self.completion
+            .wait_after(observed, Duration::from_secs(600))
+            .await
+    }
+
+    async fn send_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<(), String> {
+        self.wait_for_model_source_unless_setup(CLAUDE_RAW_PROMPT_READY_TIMEOUT)
+            .await?;
+        // A held delivery can keep the lane with no deadline: defer, unwritten, past the bound.
+        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        if self.completion.has_open_turn() {
+            return Err("native turn is already open".into());
+        }
+        self.completion
+            .before_model_sensitive_input(&*self.input)
+            .await?;
+        let expected = self.input.submitted_text(text);
+        let accepted = self.completion.register_accepted_input(expected, observer);
+        let write = self.completion.mark_prompt_write();
+        self.input.send_turn(text).await?;
+        write.written();
+        drop(lane);
+        accepted.wait(Duration::from_secs(600)).await
+    }
+
+    fn turn_completion_evidence(&self) -> TurnCompletionEvidence {
+        TurnCompletionEvidence::Terminal
+    }
+
+    async fn send_queued_now(&self) -> Result<bool, String> {
+        // A bus delivery can hold the lane through its receipt; never wait it out unbounded.
+        let _lane = tokio::time::timeout(SEND_NOW_LANE_WAIT, self.completion.lock_operator_input())
+            .await
+            .map_err(|_| {
+                "the input lane is busy with another delivery; send now was not pressed"
+            })?;
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        self.input.send_queued_now().await
+    }
+
+    fn supports_background_active_task(&self) -> bool {
+        self.input.supports_background_active_task()
+    }
+
+    async fn background_active_task(&self) -> Result<bool, String> {
+        if !self.input.supports_background_active_task() {
+            return Err("this terminal backend does not support backgrounding active tasks".into());
+        }
+        let _lane = tokio::time::timeout(SEND_NOW_LANE_WAIT, self.completion.lock_operator_input())
+            .await
+            .map_err(|_| {
+                "the input lane is busy with another delivery; background task key was not pressed"
+            })?;
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        if !self.completion.has_open_turn() {
+            return Ok(false);
+        }
+        self.input.background_active_task().await
+    }
+
+    async fn interrupt_active_turn(&self) -> Result<(), String> {
+        // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
+        // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
+        // safe: Escape is one key, written under the raw write lane and key fence, so it never
+        // lands between a delivery's check and its own key. A held delivery is waiting (behind a
+        // question, the operator's typing, an unreadable composer), not writing; it re-reads the
+        // composer before every key, and the operator asked for exactly this interrupt (Escape
+        // into a permission dialog cancels it, as their own Escape would). Only a model switch in
+        // progress needs the lane (its /model keys and confirmation); then Stop is refused, its
+        // repeat cooldown given back, so it can be pressed again at once. After Escape no daemon
+        // key follows within `INTERRUPT_KEY_GAP` (see `fenced_interrupt_key`).
+        let lane = self.completion.try_lock_operator_input();
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        let queued_model_first = self.completion.can_interrupt_before_queued_model();
+        // Stop never starts or awaits a queued model command before its interrupt. Refuse a
+        // staged/confirming switch at once, retaining the existing exact native-key fences.
+        if !queued_model_first && !self.completion.model_switch_quiet() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                INTERRUPT_LANE_BUSY,
+            ));
+        }
+        // Stop writes its Escape and nothing else: it never presses Enter. Queued input of ours
+        // that Escape may move back into the composer stays there for the operator (their Stop
+        // was deliberate); the orphan sweep never settles an input whose text shows there.
+        self.input.interrupt_active_turn().await?;
+        tokio::time::sleep(INTERRUPT_KEY_GAP).await;
+        drop(lane);
+        Ok(())
+    }
+
+    async fn compact(&self) -> Result<(), String> {
+        // Never wait out a held delivery: defer (retry) past the bound.
+        let _lane = tokio::time::timeout(CONTROL_LANE_WAIT, self.completion.lock_operator_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        self.completion
+            .before_model_sensitive_input(&*self.input)
+            .await?;
+        self.input.compact().await
+    }
+
+    fn is_alive(&self) -> bool {
+        self.input.is_alive()
+    }
+
+    fn check_input_health(&self) -> nexus_pty::InputHealth {
+        self.input.check_input_health()
+    }
+}
+
+/// Antigravity native input coupled to its structured `PreInvocation` / `Stop(fullyIdle=true)`
+/// hook boundary.
+struct AntigravityNativeHarness {
+    model_choice: Arc<native_model_choice::NativeModelChoice>,
+    input: Arc<dyn HarnessInput>,
+    completion: Arc<AntigravityTurnCompletion>,
+    /// Daemon-owned screen of this terminal, read for agy's native queue rows.
+    terminal: Option<Arc<ScreenModelBackend>>,
+}
+
+const ANTIGRAVITY_RAW_PASTE_SETTLE: Duration = Duration::from_millis(50);
+
+/// Raw-PTY Antigravity input waiting on the `> ` + `────────` composer box, preserving active
+/// human drafts, submitting via verified bracketed paste + CR, and interrupting via Escape.
+struct AntigravityRawPtyInput {
+    input: Arc<dyn HarnessInput>,
+    terminal: Arc<ScreenModelBackend>,
+    completion: Arc<AntigravityTurnCompletion>,
+}
+
+#[async_trait]
+impl HarnessInput for AntigravityRawPtyInput {
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        if context.has_receipt_probe()
+            && !context.owner_matches(&self.completion.owner_id().to_string())
+        {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "bus input owner does not match the captured terminal",
+            ));
+        }
+        self.deliver(
+            text,
+            &|| context.was_accepted(),
+            true,
+            nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(text),
+        )
+        .await
+    }
+
+    async fn send_turn(&self, text: &str) -> Result<(), String> {
+        // Legacy idle-turn contract (`send_turn`, `/compact`): unchanged composer driver.
+        write_headed_raw_prompt(
+            self.input.as_ref(),
+            self.terminal.as_ref(),
+            self.completion.as_ref(),
+            Self::COMPOSER_PROFILE,
+            text,
+            false,
+        )
+        .await
+    }
+
+    fn submitted_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        nexus_pty::bracketed_paste_text(text)
+    }
+
+    async fn submit_prompt(&self, text: &str) -> Result<(), String> {
+        self.deliver(
+            text,
+            &|| false,
+            false,
+            nexus_common::input_receipt::InputReceiptKind::exact_prompt(),
+        )
+        .await
+    }
+
+    async fn submit_prompt_with_receipt(
+        &self,
+        text: &str,
+        accepted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        // The native wrapper's probe covers agy's receipt and its native queue row; the wrapper
+        // tells them apart.
+        // A Lens prompt is the operator: it never yields to itself.
+        self.deliver(
+            text,
+            accepted,
+            false,
+            nexus_common::input_receipt::InputReceiptKind::exact_prompt(),
+        )
+        .await?;
+        Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+    }
+
+    async fn submit_bus_prompt_with_receipt(
+        &self,
+        text: &str,
+        accepted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        // Bus input yields the composer to a waiting Lens prompt until it pastes.
+        self.deliver(
+            text,
+            accepted,
+            true,
+            nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(text),
+        )
+        .await?;
+        Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+    }
+
+    async fn send_queued_now(&self) -> Result<bool, String> {
+        wait_daemon_keys_quiet(&self.terminal).await;
+        antigravity_send_queued_now_async(&self.terminal, self.completion.as_ref()).await
+    }
+
+    fn operator_prompt_screen(&self) -> Option<&ScreenModelBackend> {
+        Some(&self.terminal)
+    }
+
+    async fn interrupt_active_turn(&self) -> Result<(), String> {
+        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await
+    }
+
+    async fn compact(&self) -> Result<(), String> {
+        self.send_turn("/compact").await
+    }
+
+    fn is_alive(&self) -> bool {
+        self.input.is_alive()
+    }
+
+    fn check_input_health(&self) -> nexus_pty::InputHealth {
+        match self.input.check_input_health() {
+            nexus_pty::InputHealth::Healthy => screen_model_input_health(&self.terminal),
+            other => other,
+        }
+    }
+}
+
+impl AntigravityRawPtyInput {
+    const COMPOSER_PROFILE: HeadedComposerProfile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: ANTIGRAVITY_RAW_PASTE_SETTLE,
+        label: "headed raw PTY",
+    };
+
+    /// The shared composer driver. Antigravity receipts stay in its native wrapper.
+    async fn deliver(
+        &self,
+        text: &str,
+        accepted: &(dyn Fn() -> bool + Sync),
+        yields_to_operator: bool,
+        receipt_kind: nexus_common::input_receipt::InputReceiptKind,
+    ) -> Result<(), String> {
+        headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: self.input.as_ref(),
+                terminal: self.terminal.as_ref(),
+                owner: self.completion.as_ref(),
+                strategy: Self::COMPOSER_PROFILE.strategy,
+                append_trailing_newline: Self::COMPOSER_PROFILE.append_trailing_newline,
+                label: Self::COMPOSER_PROFILE.label,
+                yields_to_operator,
+            },
+            text,
+            &headed_delivery::DeliveryEvidence {
+                accepted,
+                native_queue: false,
+                receipt_kind,
+            },
+            headed_delivery::DeliveryTiming {
+                paste_settle: Self::COMPOSER_PROFILE.paste_settle,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// agy's "send immediately" for its native queue: Alt+M, only while agy offers it on a queue entry
+/// directly above its composer.
+#[allow(dead_code)]
+fn antigravity_send_queued_now(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    let writer = terminal.attach().writer;
+    let _lane = owner.raw_write_lane().lock().unwrap();
+    // No attached keystroke lands between this read and the key.
+    let _keys = terminal.lock_key_fence();
+    if !antigravity_send_queued_now_ready(terminal, owner)? {
+        return Ok(false);
+    }
+    writer.write_bytes(nexus_harness_antigravity::native::input_queue::SEND_NOW_KEY)?;
+    Ok(true)
+}
+
+async fn antigravity_send_queued_now_async(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    let pending = {
+        let _lane = owner.raw_write_lane().lock().unwrap();
+        let _keys = terminal.lock_key_fence();
+        if !antigravity_send_queued_now_ready(terminal, owner)? {
+            return Ok(false);
+        }
+        let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+        terminal.begin_automated_delivery_write(
+            nexus_harness_antigravity::native::input_queue::SEND_NOW_KEY,
+            expected_mux_viewer_seq,
+        )
+    };
+    pending.wait().await.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn antigravity_send_queued_now_ready(
+    terminal: &ScreenModelBackend,
+    owner: &dyn HeadedTurnState,
+) -> Result<bool, String> {
+    if !owner.is_current() {
+        return Err("native binding was replaced".into());
+    }
+    if terminal.daemon_keys_quiet_remaining().is_some() {
+        return Err("an interrupt key was just sent; send now was not pressed".into());
+    }
+    if owner.question_open() {
+        return Err(nexus_pty::WAITING_ON_A_QUESTION.into());
+    }
+    let Some(screen) = terminal.contents_for_input() else {
+        return Err("terminal screen evidence is unavailable".into());
+    };
+    if TuiSubmitStrategy::Antigravity
+        .blocking_dialog(&screen)
+        .is_some()
+    {
+        return Err(nexus_pty::WAITING_ON_A_QUESTION.into());
+    }
+    if !nexus_harness_antigravity::native::input_queue::send_now_available(&screen) {
+        return Ok(false);
+    }
+    // The key acts on agy's composer too: never with the operator's draft in it.
+    let (full, non_dim) = terminal.draft_panes_for(TuiSubmitStrategy::Antigravity);
+    if TuiSubmitStrategy::Antigravity.inspect_composer_draft(&full, &non_dim)
+        != nexus_pty::ComposerDraftState::Empty
+    {
+        return Err("the composer holds a draft; send now was not pressed".into());
+    }
+    Ok(true)
+}
+
+/// A queued agy input on the direct (explicit steer / direct prompt) and idle bus-turn paths waits
+/// this long for its receipt. Bus input on dispatch's native-queue path and Lens prompts return at
+/// the queue row instead and settle on the receipt later.
+const ANTIGRAVITY_NATIVE_QUEUE_RECEIPT_WAIT: Duration = Duration::from_secs(3600);
+/// After agy's own receipt is seen, the acceptance callback finishes within this bound.
+const ANTIGRAVITY_ACCEPTANCE_CALLBACK_WAIT: Duration = Duration::from_secs(30);
+
+impl AntigravityNativeHarness {
+    /// Fast pre-lane check for an interactive setup/sign-in/trust screen.
+    fn check_setup_screen(&self) -> Result<(), String> {
+        let screen = self
+            .terminal
+            .as_deref()
+            .or_else(|| self.input.operator_prompt_screen());
+        if let Some(screen) = screen {
+            if let Some(action) = detect_headed_setup_screen(
+                screen,
+                AntigravityRawPtyInput::COMPOSER_PROFILE.strategy,
+            ) {
+                return Err(nexus_pty::headed_operator_action_deferred_error(action));
+            }
+        }
+        Ok(())
+    }
+
+    /// The delivery probe for one input: agy's own receipt for it (`PreInvocation` or transcript
+    /// `USER_INPUT`), or a fresh agy queue row previewing it above the composer. The composer
+    /// driver stops pressing Enter on either; the caller tells them apart with `receipt`.
+    fn delivery_probe(
+        &self,
+        receipt: Arc<dyn Fn() -> bool + Send + Sync>,
+        written: &str,
+        receipt_kind: nexus_common::input_receipt::InputReceiptKind,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let Some(terminal) = self.terminal.clone() else {
+            return receipt;
+        };
+        let written = written.to_owned();
+        use nexus_harness_antigravity::native::input_queue::{
+            native_queue_entries, queue_entry_shows_with_kind,
+        };
+
+        let before = terminal
+            .contents_for_input()
+            .map_or_else(Vec::new, |screen| native_queue_entries(&screen));
+        let completion = self.completion.clone();
+        Arc::new(move || {
+            receipt()
+                || terminal.contents_for_input().is_some_and(|screen| {
+                    queue_grew_for_input(
+                        &before,
+                        &native_queue_entries(&screen),
+                        &written,
+                        |entry| &entry.preview,
+                        |entry, written| queue_entry_shows_with_kind(entry, written, &receipt_kind),
+                        |prefix| completion.has_unique_queue_prefix(&written, prefix),
+                    )
+                })
+        })
+    }
+
+    /// Settle after the write: delivered once agy's receipt arrives; queued (accepted, never
+    /// replayed) when only agy's queue row showed it. Failures after the write are uncertain.
+    async fn settle_written(
+        accepted: &AntigravityAcceptedInputRegistration,
+        queued: bool,
+    ) -> Result<(), String> {
+        let wait = if queued {
+            ANTIGRAVITY_NATIVE_QUEUE_RECEIPT_WAIT
+        } else {
+            ANTIGRAVITY_ACCEPTANCE_CALLBACK_WAIT
+        };
+        accepted
+            .wait_accepted(wait)
+            .await
+            .map_err(nexus_pty::headed_delivery_uncertain_error)
+    }
+
+    /// Typed input into agy, by kind (see [`ObservedInput`]). Operator input (Lens prompts):
+    /// question hold without the lane, then the lane ahead of bus input; retained at agy's queue
+    /// row. Direct input (explicit steer, direct prompts): same lane, waits for the receipt. Bus
+    /// input on dispatch's native-queue path: never held here (dispatch parks it on a question),
+    /// yields to Lens prompts until it pastes, and returns at agy's queue row with a settlement
+    /// for the later receipt, so a long agy turn never runs out dispatch's completion timeout.
+    async fn submit_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        interrupt: bool,
+        kind: ObservedInput,
+    ) -> Result<ObservedAdmission, String> {
+        self.check_setup_screen()?;
+        let bus = kind == ObservedInput::Bus;
+        let operator = kind == ObservedInput::Operator;
+        let started = Instant::now();
+        let (report_by, prewrite) = operator_deadlines(started);
+        let prewrite = operator.then_some(prewrite);
+        let hold_until = prewrite.map_or(started + OPERATOR_QUESTION_HOLD, |limit| {
+            limit.min(started + OPERATOR_QUESTION_HOLD)
+        });
+        let putbacks = self.completion.bus_lane_putbacks();
+        let lane = loop {
+            if self.completion.question_open() {
+                if bus || Instant::now() >= hold_until {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        nexus_pty::WAITING_ON_A_QUESTION,
+                    ));
+                }
+                tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
+                continue;
+            }
+            // Never wait for the lane past the caller's budget: a delivery can hold it while
+            // its paste waits behind a question or the operator's typing.
+            let lane_deadline = if bus {
+                Instant::now() + BUS_INPUT_LANE_WAIT
+            } else {
+                hold_until
+            };
+            let putbacks_before = putbacks.load(std::sync::atomic::Ordering::SeqCst);
+            let lane = match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(lane_deadline),
+                async {
+                    if bus {
+                        self.completion.lock_bus_input().await
+                    } else {
+                        self.completion.lock_operator_prompt_input().await
+                    }
+                },
+            )
+            .await
+            {
+                Ok(lane) => lane,
+                Err(_) => return Err(nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY)),
+            };
+            if bus && putbacks.load(std::sync::atomic::Ordering::SeqCst) != putbacks_before {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    EARLIER_BUS_INPUT_FIRST,
+                ));
+            }
+            if !self.completion.question_open() {
+                break lane;
+            }
+            drop(lane);
+        };
+        if !self.completion.is_current() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "native binding was replaced before bus paste",
+            ));
+        }
+        // Pre-write refusal: never evict an admitted queue receipt to make room. Bus backlog has
+        // its own capacity, so it never refuses a Lens prompt.
+        if bus && self.completion.bus_native_queue_is_full() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "agy's native queue receipt capacity for bus input is reached; nothing was written",
+            ));
+        }
+        if operator && self.completion.native_queue_is_full() {
+            return Err(
+                crate::daemon::antigravity_native_forwarder::ANTIGRAVITY_NATIVE_QUEUE_FULL.into(),
+            );
+        }
+        let expected = self.input.submitted_text(text).into_owned();
+        let receipt_kind = if bus {
+            nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(&expected)
+        } else {
+            nexus_common::input_receipt::InputReceiptKind::exact_prompt()
+        };
+        let accepted = self.completion.register_accepted_input_with_kind(
+            expected.clone(),
+            observer.clone(),
+            receipt_kind.clone(),
+        );
+        if interrupt {
+            self.input.interrupt_active_turn().await?;
+            tokio::time::sleep(ANTIGRAVITY_RAW_PASTE_SETTLE).await;
+            if !self.completion.is_current() {
+                return Err("native binding was replaced".into());
+            }
+        }
+        let receipt = accepted.receipt_probe();
+        let probe = self.delivery_probe(receipt.clone(), &expected, receipt_kind);
+        if bus {
+            return self.submit_bus(text, accepted, receipt, probe, lane).await;
+        }
+        if operator {
+            // As for Claude: held, or still delivering at its report deadline, a Lens prompt is
+            // reported natively queued and finishes in the background with the lane.
+            let input = self.input.clone();
+            let owned_text = text.to_owned();
+            let delivery_probe = probe.clone();
+            let completion = self.completion.clone();
+            match run_held_delivery(Some(report_by), prewrite, async move {
+                let result = input
+                    .submit_prompt_with_receipt(&owned_text, delivery_probe.as_ref())
+                    .await;
+                if matches!(&result, Err(error) if operator_prompt_not_written(error)) {
+                    completion.reserve_operator_retry(OPERATOR_RETRY_RESERVE);
+                }
+                drop(lane);
+                result
+            })
+            .await
+            {
+                HeldDelivery::Finished(result) => {
+                    result?;
+                }
+                HeldDelivery::Held(delivery) => {
+                    let requeue = crate::daemon::input_priority::operator_attempt()
+                        .map(|attempt| attempt.requeue);
+                    tokio::spawn(finish_held_agy_operator_prompt(
+                        delivery,
+                        accepted,
+                        receipt,
+                        observer.clone(),
+                        requeue,
+                    ));
+                    return Ok(ObservedAdmission::Retained);
+                }
+            }
+        } else {
+            headed_delivery::with_delivery_scope(
+                headed_delivery::DeliveryScope::default(),
+                self.input.submit_prompt_with_receipt(text, probe.as_ref()),
+            )
+            .await?;
+            // The lane is held through the receipt or agy's queue row, never a queued wait.
+            drop(lane);
+        }
+        let queued = !receipt();
+        if operator && queued {
+            return Ok(if retain_agy_operator(accepted, observer.clone()) {
+                ObservedAdmission::Retained
+            } else {
+                ObservedAdmission::Submitted
+            });
+        }
+        if operator {
+            // Receipted: its acceptance callback is waited for only until the report deadline;
+            // past it the prompt is reported natively queued and its receipt still delivers it.
+            let wait = report_by
+                .saturating_duration_since(Instant::now())
+                .min(ANTIGRAVITY_ACCEPTANCE_CALLBACK_WAIT);
+            if accepted.wait_accepted(wait).await.is_ok() {
+                return Ok(ObservedAdmission::Submitted);
+            }
+            return Ok(if retain_agy_operator(accepted, observer.clone()) {
+                ObservedAdmission::Retained
+            } else {
+                ObservedAdmission::Submitted
+            });
+        }
+        Self::settle_written(&accepted, queued).await?;
+        Ok(ObservedAdmission::Submitted)
+    }
+
+    /// Bus input: written holding the lane through agy's receipt or queue row, and returned at
+    /// once with a settlement when the composer driver holds after its paste with no deadline
+    /// (see the Claude counterpart).
+    async fn submit_bus(
+        &self,
+        text: &str,
+        accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
+        receipt: Arc<dyn Fn() -> bool + Send + Sync>,
+        probe: Arc<dyn Fn() -> bool + Send + Sync>,
+        lane: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<ObservedAdmission, String> {
+        let input = self.input.clone();
+        let owned_text = text.to_owned();
+        let parked = ParkedLane::new(self.completion.bus_lane_putbacks());
+        let park = parked.clone();
+        let delivery = run_held_delivery(None, None, async move {
+            let admission = input
+                .submit_bus_prompt_with_receipt(&owned_text, probe.as_ref())
+                .await;
+            park.park_if_unsubmitted(lane, &admission);
+            admission
+        });
+        match delivery.await {
+            HeldDelivery::Finished(admission) => {
+                admission?;
+                Ok(
+                    match settle_agy_bus_admission(accepted, !receipt()).await? {
+                        None => ObservedAdmission::Submitted,
+                        Some(settlement) => ObservedAdmission::Queued(settlement),
+                    },
+                )
+            }
+            HeldDelivery::Held(delivery) => Ok(ObservedAdmission::Queued(
+                parked.keep_until_dropped(Box::pin(async move {
+                    delivery.finish().await?;
+                    match settle_agy_bus_admission(accepted, !receipt()).await? {
+                        None => Ok(()),
+                        Some(settlement) => settlement.await,
+                    }
+                })),
+            )),
+        }
+    }
+}
+
+/// The agy counterpart of [`finish_held_claude_operator_prompt`].
+async fn finish_held_agy_operator_prompt(
+    delivery: BackgroundDelivery<nexus_contracts::OperatorPromptAdmission>,
+    accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
+    receipt: Arc<dyn Fn() -> bool + Send + Sync>,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+    requeue: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
+) {
+    match delivery.finish().await {
+        Ok(_) if !receipt() => {
+            // Only agy's queue row showed it: bound to its later receipt.
+            retain_agy_operator(accepted, observer.clone());
+        }
+        Ok(_) => {
+            if let Err(error) = AntigravityNativeHarness::settle_written(&accepted, false).await {
+                observer.delivery_unknown(&error).await;
+            }
+        }
+        Err(error) if operator_prompt_not_written(&error) => {
+            tracing::info!(%error, "held Lens prompt ended with nothing submitted; its command is retried");
+            if let Some(requeue) = requeue {
+                accepted.reserve_operator_retry(requeue() + OPERATOR_RETRY_RESERVE);
+            }
+            drop(accepted);
+        }
+        Err(error) => {
+            observer.delivery_unknown(&error).await;
+        }
+    }
+}
+
+/// After the composer driver finished an agy bus input: `None` when agy's receipt arrived
+/// (delivered once its acceptance callback finished), or the settlement of agy's queue row.
+async fn settle_agy_bus_admission(
+    accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
+    queued: bool,
+) -> Result<Option<nexus_contracts::NativeQueueSettlement>, String> {
+    if queued {
+        let settlement = accepted.queued_settlement();
+        if accepted.retain_bus_after_queue_admission() {
+            return Ok(Some(settlement));
+        }
+        // agy's receipt arrived meanwhile: its acceptance already finished.
+        return Ok(None);
+    }
+    AntigravityNativeHarness::settle_written(&accepted, false).await?;
+    Ok(None)
+}
+
+#[async_trait]
+impl HarnessInput for AntigravityNativeHarness {
+    /// Acceptance is the harness's own submit record and its records project a native turn end.
+    fn headed_acp_turns(&self) -> bool {
+        true
+    }
+    fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
+        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+            .into_iter()
+            .collect()
+    }
+
+    async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
+        let root = self.completion.model_binding();
+        let catalog = if root.is_some() && self.terminal.is_some() {
+            self.model_choice
+                .catalog()
+                .await
+                .map(|catalog| catalog.json())
+        } else {
+            None
+        };
+        let root = self
+            .completion
+            .model_binding()
+            .filter(|current| root.as_ref() == Some(current));
+        let available = root.is_some() && catalog.is_some();
+        let methods = if available {
+            self.acp_config_methods()
+        } else {
+            Default::default()
+        };
+        let (revision, switch) = self
+            .model_choice
+            .snapshot(&self.completion.owner_id().to_string());
+        let reported_active = root
+            .as_deref()
+            .zip(self.terminal.as_ref())
+            .and_then(|(root, terminal)| self.model_choice.configured(root, terminal));
+        Ok(serde_json::json!({
+            "backend":"headed", "revision":revision, "initialize":null, "session":null, "methods":methods,
+            "reason":(!available).then_some("native_model_catalog_unavailable"),
+            "modelCatalog":catalog.filter(|_| available), "nativeSessionId":root, "modelSwitch":switch, "reportedActive":reported_active,
+        }))
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        use nexus_contracts::{
+            codes,
+            headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH},
+            ContractError,
+        };
+        if method != QUEUE_MODEL_SWITCH {
+            return Err(ContractError {
+                code: codes::METHOD_NOT_FOUND,
+                message: "unsupported native configuration method".into(),
+            }
+            .into());
+        }
+        let unavailable = || ContractError {
+            code: codes::INVALID_PARAMS,
+            message: "native model binding or catalog is unavailable".into(),
+        };
+        let request: QueuedModelSwitchParams =
+            serde_json::from_value(params).map_err(|error| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: error.to_string(),
+            })?;
+        let root = self.completion.model_binding().ok_or_else(unavailable)?;
+        let screen = self.terminal.clone().ok_or_else(unavailable)?;
+        let catalog = self.model_choice.catalog().await.ok_or_else(unavailable)?;
+        let authorized = super::services::acp_session::capture_configure_check()?;
+        Ok(self.model_choice.queue(
+            self.completion.clone(),
+            screen,
+            root,
+            catalog,
+            request,
+            authorized,
+        )?)
+    }
+
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.send_bus_turn_observed(text, Arc::new(NoopBusAcceptance), context)
+            .await
+    }
+    async fn send_bus_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.check_setup_screen()?;
+        // No wait for idle and no "turn already open" refusal: a busy agy queues the input
+        // natively. Operator prompts go first.
+        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_bus_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        if !self.completion.is_current() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "native binding was replaced before bus paste",
+            ));
+        }
+        if self.completion.question_open() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                nexus_pty::WAITING_ON_A_QUESTION,
+            ));
+        }
+        let expected = self.input.submitted_text(text).into_owned();
+        let receipt_kind =
+            nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(&expected);
+        let accepted = self.completion.register_accepted_input_with_kind(
+            expected.clone(),
+            observer,
+            receipt_kind.clone(),
+        );
+        let receipt = accepted.receipt_probe();
+        let context = context.with_receipt(
+            self.completion.owner_id().to_string(),
+            self.delivery_probe(receipt.clone(), &expected, receipt_kind),
+        );
+        self.input.send_bus_turn(text, &context).await?;
+        drop(lane);
+        // Delivered on agy's receipt (`PreInvocation` for this input or its transcript record),
+        // never on turn completion. A queued input waits for that receipt without failing.
+        Self::settle_written(&accepted, !receipt()).await
+    }
+
+    fn busy_input_behavior(&self) -> nexus_contracts::BusyInputBehavior {
+        if self.completion.is_current() {
+            nexus_contracts::BusyInputBehavior::NativeComposerQueue
+        } else {
+            nexus_contracts::BusyInputBehavior::NexusMainTurnQueue
+        }
+    }
+
+    fn request_fast_turn_observation(&self) {
+        self.completion.request_fast_observation_poll();
+    }
+
+    fn accepts_prompt_while_busy(&self) -> bool {
+        self.busy_input_behavior() == nexus_contracts::BusyInputBehavior::NativeComposerQueue
+    }
+
+    async fn submit_prompt_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        interrupt: bool,
+    ) -> Result<(), String> {
+        self.submit_observed(text, observer, interrupt, ObservedInput::Direct)
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_bus_prompt_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::BusPromptAdmission, String> {
+        Ok(
+            match self
+                .submit_observed(text, observer, false, ObservedInput::Bus)
+                .await?
+            {
+                ObservedAdmission::Queued(settlement) => {
+                    nexus_contracts::BusPromptAdmission::NativeQueued(settlement)
+                }
+                ObservedAdmission::Submitted
+                | ObservedAdmission::Retained
+                | ObservedAdmission::Written => nexus_contracts::BusPromptAdmission::Submitted,
+            },
+        )
+    }
+
+    async fn admit_operator_prompt(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        Ok(
+            match self
+                .submit_observed(text, observer, false, ObservedInput::Operator)
+                .await?
+            {
+                ObservedAdmission::Submitted => nexus_contracts::OperatorPromptAdmission::Submitted,
+                ObservedAdmission::Written => nexus_contracts::OperatorPromptAdmission::Written,
+                ObservedAdmission::Retained | ObservedAdmission::Queued(_) => {
+                    nexus_contracts::OperatorPromptAdmission::NativeQueued
+                }
+            },
+        )
+    }
+
+    async fn send_queued_now(&self) -> Result<bool, String> {
+        // A bus delivery can hold the lane through its receipt; never wait it out unbounded.
+        let _lane = tokio::time::timeout(SEND_NOW_LANE_WAIT, self.completion.lock_operator_input())
+            .await
+            .map_err(|_| {
+                "the input lane is busy with another delivery; send now was not pressed"
+            })?;
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        self.input.send_queued_now().await
+    }
+
+    fn supports_background_active_task(&self) -> bool {
+        self.input.supports_background_active_task()
+    }
+
+    async fn background_active_task(&self) -> Result<bool, String> {
+        if !self.input.supports_background_active_task() {
+            return Err("this terminal backend does not support backgrounding active tasks".into());
+        }
+        let _lane = tokio::time::timeout(SEND_NOW_LANE_WAIT, self.completion.lock_operator_input())
+            .await
+            .map_err(|_| {
+                "the input lane is busy with another delivery; background task key was not pressed"
+            })?;
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        if !self.completion.has_open_turn() {
+            return Ok(false);
+        }
+        self.input.background_active_task().await
+    }
+
+    fn observe_turn(&self) -> nexus_contracts::TurnObservation {
+        self.completion.observe_turn()
+    }
+
+    fn has_observed_open_turn(&self) -> bool {
+        self.completion.has_open_turn()
+    }
+
+    async fn wait_for_observed_turn_completion(&self) {
+        self.completion.wait_for_idle().await;
+    }
+
+    fn invalidate_observation_owner(&self) {
+        self.completion.invalidate();
+    }
+
+    async fn send_turn(&self, text: &str) -> Result<(), String> {
+        self.check_setup_screen()?;
+        // A held delivery can keep the lane with no deadline: defer, unwritten, past the bound.
+        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+        if !self.completion.is_current() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "native binding was replaced before bus paste",
+            ));
         }
         if self.completion.has_open_turn() {
             return Err("native turn is already open".into());
@@ -535,17 +4294,21 @@ impl HarnessInput for ClaudeNativeHarness {
         text: &str,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> Result<(), String> {
-        self.completion
-            .wait_for_model_source(CLAUDE_RAW_PROMPT_READY_TIMEOUT)
-            .await?;
-        let lane = self.completion.lock_input().await;
+        self.check_setup_screen()?;
+        // A held delivery can keep the lane with no deadline: defer, unwritten, past the bound.
+        let lane = tokio::time::timeout(BUS_INPUT_LANE_WAIT, self.completion.lock_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
         if !self.completion.is_current() {
-            return Err("native binding was replaced".into());
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "native binding was replaced before bus paste",
+            ));
         }
         if self.completion.has_open_turn() {
             return Err("native turn is already open".into());
         }
-        let accepted = self.completion.register_accepted_input(text, observer);
+        let expected = self.input.submitted_text(text);
+        let accepted = self.completion.register_accepted_input(expected, observer);
         self.input.send_turn(text).await?;
         drop(lane);
         accepted.wait(Duration::from_secs(600)).await
@@ -556,17 +4319,22 @@ impl HarnessInput for ClaudeNativeHarness {
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        let _lane = self.completion.lock_input().await;
+        // As for Claude: try the lane without waiting, otherwise Escape is written without it
+        // under the raw write lane and key fence (agy has no model switch that needs the lane).
+        let lane = self.completion.try_lock_operator_input();
         if !self.completion.is_current() {
             return Err("native binding was replaced".into());
         }
         self.input.interrupt_active_turn().await?;
-        tokio::time::sleep(CLAUDE_RAW_PASTE_SETTLE).await;
+        tokio::time::sleep(INTERRUPT_KEY_GAP).await;
+        drop(lane);
         Ok(())
     }
 
     async fn compact(&self) -> Result<(), String> {
-        let _lane = self.completion.lock_input().await;
+        let _lane = tokio::time::timeout(CONTROL_LANE_WAIT, self.completion.lock_operator_input())
+            .await
+            .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
         if !self.completion.is_current() {
             return Err("native binding was replaced".into());
         }
@@ -576,24 +4344,85 @@ impl HarnessInput for ClaudeNativeHarness {
     fn is_alive(&self) -> bool {
         self.input.is_alive()
     }
+
+    fn check_input_health(&self) -> nexus_pty::InputHealth {
+        match self.input.check_input_health() {
+            nexus_pty::InputHealth::Healthy => match self.terminal.as_deref() {
+                Some(terminal) => screen_model_input_health(terminal),
+                None => nexus_pty::InputHealth::Healthy,
+            },
+            other => other,
+        }
+    }
 }
 
 /// OpenCode's loopback bridge can outlive the foreground `opencode attach` process. Delivery uses
 /// the bridge, but runtime liveness must require both halves; otherwise a dead TUI leaves a live
 /// HTTP listener, receives fresh heartbeats forever, and strands the claimed turn in `injecting`.
-struct OpenCodeHeadedHarness {
+pub struct OpenCodeHeadedHarness {
     bridge: Arc<dyn HarnessInput>,
     runtime: Arc<dyn HarnessInput>,
 }
 
 impl OpenCodeHeadedHarness {
-    fn new(bridge: Arc<dyn HarnessInput>, runtime: Arc<dyn HarnessInput>) -> Self {
+    pub fn new(bridge: Arc<dyn HarnessInput>, runtime: Arc<dyn HarnessInput>) -> Self {
         Self { bridge, runtime }
     }
 }
 
 #[async_trait]
 impl HarnessInput for OpenCodeHeadedHarness {
+    fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
+        self.bridge.acp_config_methods()
+    }
+
+    async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
+        self.bridge.acp_state().await
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.bridge.acp_call(method, params).await
+    }
+
+    async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        // Captured PTY registration owns retirement and late-acquisition fences.
+        // Attachment must not add potentially blocking native health probes.
+        self.bridge.attach_acp(target).await
+    }
+
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.bridge.send_bus_turn(text, context).await
+    }
+
+    async fn send_bus_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.bridge
+            .send_bus_turn_observed(text, observer, context)
+            .await
+    }
+
+    async fn submit_bus_prompt_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::BusPromptAdmission, String> {
+        self.bridge.submit_bus_prompt_observed(text, observer).await
+    }
     async fn send_turn(&self, text: &str) -> Result<(), String> {
         self.bridge.send_turn(text).await
     }
@@ -612,6 +4441,22 @@ impl HarnessInput for OpenCodeHeadedHarness {
         self.bridge.turn_completion_evidence()
     }
 
+    fn has_observed_open_turn(&self) -> bool {
+        self.bridge.has_observed_open_turn()
+    }
+
+    fn observe_turn(&self) -> nexus_contracts::TurnObservation {
+        self.bridge.observe_turn()
+    }
+
+    async fn wait_for_observed_turn_completion(&self) {
+        self.bridge.wait_for_observed_turn_completion().await
+    }
+
+    fn invalidate_observation_owner(&self) {
+        self.bridge.invalidate_observation_owner();
+    }
+
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         self.bridge.interrupt_active_turn().await
     }
@@ -622,6 +4467,14 @@ impl HarnessInput for OpenCodeHeadedHarness {
 
     fn is_alive(&self) -> bool {
         self.bridge.is_alive() && self.runtime.is_alive()
+    }
+
+    fn check_input_health(&self) -> nexus_pty::InputHealth {
+        if !self.bridge.is_alive() {
+            nexus_pty::InputHealth::Dead
+        } else {
+            self.runtime.check_input_health()
+        }
     }
 }
 
@@ -647,37 +4500,62 @@ impl CodexToolObservationSink for GatewayCodexToolObservationSink {
     }
 }
 
-#[async_trait]
-impl HarnessInput for HermesGatewayHarness {
-    async fn send_turn(&self, text: &str) -> Result<(), String> {
-        self.bridge.send_rendered_turn(text).await
-    }
-
-    async fn compact(&self) -> Result<(), String> {
-        self.bridge.send_rendered_turn("/compress").await
-    }
-
-    fn turn_completion_evidence(&self) -> TurnCompletionEvidence {
-        self.bridge.turn_completion_evidence()
-    }
-
-    fn is_alive(&self) -> bool {
-        self.tmux.has_session()
-    }
-}
-
-/// Hermes on the raw daemon-owned PTY, using the default backend like every other harness.
-/// Turn input goes through the gateway bridge — never
-/// the PTY — exactly as in the tmux shape; only liveness comes from the raw PTY child.
-struct HermesRawPtyHarness {
-    pty: Arc<PtySession>,
+/// Hermes on `nexus-mux`: turn input goes through the gateway bridge while liveness comes from
+/// the per-agent `mux-host` child.
+struct HermesMuxHarness {
+    mux: Arc<MuxHarness>,
     bridge: Arc<HermesGatewayBridge>,
 }
 
 #[async_trait]
-impl HarnessInput for HermesRawPtyHarness {
+impl HarnessInput for HermesMuxHarness {
+    fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
+        self.bridge.model_methods()
+    }
+
+    async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
+        Ok(self.bridge.model_state())
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.bridge.model_call(method, params)
+    }
+
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        _context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.bridge.send_bus_rendered_turn(text).await
+    }
+
+    async fn send_bus_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        _context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.bridge.send_bus_rendered_turn(text).await?;
+        observer.accepted().await;
+        Ok(())
+    }
+
     async fn send_turn(&self, text: &str) -> Result<(), String> {
         self.bridge.send_rendered_turn(text).await
+    }
+
+    /// A turn Hermes admitted is still running. Hermes has no native queue, so dispatch waits
+    /// for its boundary rather than interrupting it.
+    fn has_observed_open_turn(&self) -> bool {
+        self.bridge.turn_running()
+    }
+
+    async fn wait_for_observed_turn_completion(&self) {
+        self.bridge.wait_for_turn_idle().await;
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -689,24 +4567,84 @@ impl HarnessInput for HermesRawPtyHarness {
     }
 
     fn is_alive(&self) -> bool {
-        self.pty.child_alive()
+        self.mux.is_alive()
+    }
+
+    fn check_input_health(&self) -> nexus_pty::InputHealth {
+        self.mux.check_input_health()
+    }
+}
+
+struct RegistryCodexChildObserver(Arc<RuntimeSubagentRegistry>);
+
+impl CodexChildObserver for RegistryCodexChildObserver {
+    fn observe_child(&self, session: &SessionId, event: CodexChildEvent) {
+        match event {
+            CodexChildEvent::Started {
+                thread_id,
+                who,
+                task,
+                model,
+                started_at_ms,
+            } => {
+                self.0.upsert(
+                    &session.0,
+                    None,
+                    RuntimeSubagentSummary {
+                        id: format!("codex-thread-{thread_id}"),
+                        who: who.unwrap_or_else(|| "codex thread".to_string()),
+                        kind: RuntimeSubagentKind::CodexThread,
+                        task,
+                        started_at: started_at_ms.unwrap_or_else(nexus_common::now),
+                        model,
+                        live: true,
+                    },
+                );
+            }
+            CodexChildEvent::Ended { thread_id } => {
+                self.0
+                    .remove(&session.0, &format!("codex-thread-{thread_id}"));
+            }
+        }
+    }
+
+    fn clear_children(&self, session: &SessionId) {
+        self.0
+            .clear_kind(&session.0, RuntimeSubagentKind::CodexThread);
     }
 }
 
 impl Default for PtySupervisor {
     fn default() -> Self {
+        let transport = PtyTransport::default();
+        let codex_bridge = CodexBridge::new();
+        let subagents = Arc::new(RuntimeSubagentRegistry::new());
+        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver(subagents.clone())));
+        let ctrl_c_guard = Arc::new(PtySupervisorCtrlCGuard::new(
+            transport.clone(),
+            codex_bridge.transport(),
+            CTRL_C_REPEAT_COOLDOWN,
+        ));
         Self {
-            transport: PtyTransport::default(),
-            tmux_backend: TmuxBackendDriver,
-            codex_bridge: CodexBridge::new(),
+            transport,
+            codex_bridge,
             opencode_plugins: Arc::new(Mutex::new(HashMap::new())),
             native_gateways: Arc::new(Mutex::new(HashMap::new())),
             runtime_store: None,
             gateway_stream: None,
+            subagents,
+            hook_decisions: Arc::new(std::sync::OnceLock::new()),
             pty_backends: Arc::new(Mutex::new(HashMap::new())),
+            viewer_bindings: Arc::new(Mutex::new(())),
+            terminal_screens: Arc::new(Mutex::new(HashMap::new())),
+            setup_screen_kinds: Arc::new(Mutex::new(HashMap::new())),
             claude_completions: Arc::new(Mutex::new(HashMap::new())),
-            claude_startup_markers: Arc::new(Mutex::new(HashMap::new())),
+            antigravity_completions: Arc::new(Mutex::new(HashMap::new())),
             terminal: TerminalSocketRegistry::default(),
+            ctrl_c_guard,
+            agent_memory: Arc::new(std::sync::RwLock::new(
+                nexus_common::AgentMemorySettings::default(),
+            )),
         }
     }
 }
@@ -736,15 +4674,262 @@ fn require_headed_harness(kind: &HarnessId) -> Result<&'static dyn HarnessContra
     Ok(harness)
 }
 
-/// The tmux session name for a launched harness: a `nexus-` prefix + the session id, sanitized to
-/// tmux-safe chars (tmux forbids `.` and `:` in session names — they're target separators). Pure.
-pub fn tmux_session_name(session: &SessionId) -> String {
-    let safe: String = session
-        .0
-        .chars()
-        .map(|c| if c == '.' || c == ':' { '-' } else { c })
+/// Shared identity + placement parameters for unpublished two-stage spawns.
+#[derive(Clone, Copy)]
+pub(crate) struct SpawnTarget<'a> {
+    pub(crate) session: &'a SessionId,
+    pub(crate) agent_id: &'a str,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) project: &'a str,
+    pub(crate) client_key: &'a str,
+    pub(crate) cwd: &'a str,
+    pub(crate) size: PtySize,
+}
+
+struct PreparedHeadedLaunch {
+    prog: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    memory_limits: nexus_common::ScopeMemoryLimits,
+    memory_env_remove: Vec<String>,
+    runtime: HeadedRuntimeKind,
+    hermes_bridge: Option<(Arc<HermesGatewayBridge>, PathBuf)>,
+    claude_completion: Option<Arc<ClaudeTurnCompletion>>,
+    antigravity_completion: Option<Arc<AntigravityTurnCompletion>>,
+}
+
+/// Owned `nexus-mux` runtime spawned outside `LifecycleGate` and unpublished.
+pub(crate) struct UnpublishedMux {
+    session: SessionId,
+    runtime: HeadedRuntimeKind,
+    cwd: String,
+    mux: Arc<MuxHarness>,
+    hermes_bridge: Option<(Arc<HermesGatewayBridge>, PathBuf)>,
+    claude_completion: Option<Arc<ClaudeTurnCompletion>>,
+    antigravity_completion: Option<Arc<AntigravityTurnCompletion>>,
+    armed: bool,
+}
+
+impl UnpublishedMux {
+    pub(crate) fn dispose_loser(mut self) {
+        self.armed = false;
+        let _ = self.mux.kill();
+        if let Some((b, _)) = self.hermes_bridge.take() {
+            b.revoke_model();
+        }
+        if let Some(c) = self.claude_completion.take() {
+            c.invalidate();
+        }
+        if let Some(c) = self.antigravity_completion.take() {
+            c.invalidate();
+        }
+    }
+}
+
+impl Drop for UnpublishedMux {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.mux.kill();
+            if let Some((b, _)) = self.hermes_bridge.take() {
+                b.revoke_model();
+            }
+        }
+    }
+}
+
+/// Owned unattached `nexus-mux` adoption descriptor; dropping or disposing never kills the live
+/// `mux-host` or agent process.
+pub(crate) struct UnpublishedAdoptedMux {
+    session: SessionId,
+    runtime: HeadedRuntimeKind,
+    harness: Arc<MuxHarness>,
+    claude_launch_cwd: Option<PathBuf>,
+}
+impl UnpublishedAdoptedMux {
+    pub(crate) fn dispose_loser(self) {
+        self.harness.detach();
+    }
+}
+
+/// Owned OpenCode plugin bridge + `nexus-mux` viewer spawned outside `LifecycleGate` and unpublished.
+pub(crate) struct UnpublishedOpenCodePlugin {
+    session: SessionId,
+    bridge: Arc<OpenCodePluginBridge>,
+    viewer: Arc<MuxHarness>,
+    db_path: PathBuf,
+    opencode_session_id: Option<String>,
+    cwd: String,
+    pid: Option<u32>,
+    viewer_backend: String,
+}
+
+impl UnpublishedOpenCodePlugin {
+    pub(crate) fn dispose_loser(self) {
+        self.bridge.shutdown();
+        let _ = self.viewer.kill();
+    }
+}
+
+/// Owned Codex app-server bridge + `nexus-mux` viewer spawned outside `LifecycleGate` and unpublished.
+pub(crate) struct UnpublishedCodexAppServer {
+    session: SessionId,
+    agent_id: String,
+    bridge: nexus_harness_codex::UnpublishedCodexBridge,
+    viewer: Arc<MuxHarness>,
+    viewer_adopted: bool,
+}
+impl UnpublishedCodexAppServer {
+    #[allow(dead_code)]
+    pub(crate) fn adopted_existing(&self) -> bool {
+        self.bridge.adopted_existing()
+    }
+
+    pub(crate) fn both_adopted(&self) -> bool {
+        self.viewer_adopted && self.bridge.adopted_existing()
+    }
+
+    pub(crate) async fn dispose_loser(self) {
+        if self.viewer_adopted {
+            self.viewer.detach();
+        } else {
+            let _ = self.viewer.kill();
+        }
+        self.bridge.dispose_loser().await;
+    }
+}
+
+/// Positive proof authorizing teardown of a stale `v2` `mux-host` viewer whose upstream Codex
+/// app-server died.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StaleCodexUpstreamProof {
+    /// Upstream socket was absent/refused and `app-server.pid` positively proved process death.
+    DeadWitness(nexus_harness_codex::AppServerDeathWitness),
+    /// Shared `codex-app-server/codex.sock` is now owned by a DIFFERENT live replacement server
+    /// (`live_peer_pid != dead_recorded_pid`) while this session's recorded `app_server_pid` is
+    /// positively dead (e.g., a sibling agent already respawned the shared server on boot while
+    /// this session's `v2` mux viewer remained attached to the dead previous shared server).
+    ReplacedSharedServer { dead_recorded_pid: u32 },
+}
+
+fn is_standalone_nexus_binary(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "nexus" || name == "nexus.exe"
+}
+
+fn resolve_mux_host_binary(nexus_exe: &str) -> Option<PathBuf> {
+    if !nexus_exe.is_empty() {
+        let p = PathBuf::from(nexus_exe);
+        if is_standalone_nexus_binary(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if is_standalone_nexus_binary(&cur) {
+            return Some(cur);
+        }
+    }
+    if let Ok(e2e) = std::env::var("NEXUS_E2E_BIN") {
+        let p = PathBuf::from(e2e);
+        if is_standalone_nexus_binary(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn merge_agent_memory_env(
+    resolved: &nexus_common::ResolvedAgentMemory,
+    nexus_env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = resolved
+        .env
+        .iter()
+        .filter(|(k, v)| nexus_common::validate_launch_env_entry(k, v).is_ok())
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    format!("nexus-{safe}")
+    env.extend(nexus_env);
+    env
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_mux_cmd(
+    session: &SessionId,
+    nexus_exe: &str,
+    program: &str,
+    args: &[String],
+    cwd: &str,
+    size: PtySize,
+    env: &[(String, String)],
+    unset_keys: &[&str],
+    extra_unset_keys: &[String],
+    memory_limits: &nexus_common::ScopeMemoryLimits,
+) -> Result<Arc<MuxHarness>, PtyError> {
+    let nexus_home = default_nexus_state_dir();
+    let mut env_remove: Vec<String> = INHERITED_NEXUS_IDENTITY_ENV_KEYS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    env_remove.push("NO_COLOR".to_string());
+    for &k in unset_keys {
+        if !env_remove.iter().any(|existing| existing == k) {
+            env_remove.push(k.to_string());
+        }
+    }
+    for k in extra_unset_keys {
+        if !env_remove.iter().any(|existing| existing == k) {
+            env_remove.push(k.clone());
+        }
+    }
+    let mut final_env = env.to_vec();
+    final_env.retain(|(k, _)| k != "TERM" && k != "COLORTERM" && k != "NO_COLOR");
+    final_env.push(("TERM".to_string(), "xterm-256color".to_string()));
+    final_env.push(("COLORTERM".to_string(), "truecolor".to_string()));
+
+    let cols = if size.cols >= 2 {
+        size.cols
+    } else {
+        nexus_mux::DEFAULT_COLS
+    };
+    let rows = if size.rows >= 1 {
+        size.rows
+    } else {
+        nexus_mux::DEFAULT_ROWS
+    };
+
+    if let Some(nexus_bin) = resolve_mux_host_binary(nexus_exe) {
+        let mut req = nexus_mux::SpawnMuxRequest::new(nexus_bin, &session.0, nexus_home, program);
+        req.cols = cols;
+        req.rows = rows;
+        req.cwd = Some(PathBuf::from(cwd));
+        req.args = args.to_vec();
+        req.env = final_env;
+        req.env_remove = env_remove;
+        req.memory_high = memory_limits.memory_high.clone();
+        req.memory_max = memory_limits.memory_max.clone();
+        req.tasks_max = memory_limits.tasks_max;
+        MuxHarness::spawn(req)
+            .await
+            .map(Arc::new)
+    } else {
+        let token = uuid::Uuid::new_v4().to_string();
+        let socket_path = nexus_mux::mux_socket_path(&nexus_home, &session.0);
+        let mut cfg =
+            nexus_mux::MuxHostConfig::new(&session.0, nexus_home, socket_path, token, program);
+        cfg.cols = cols;
+        cfg.rows = rows;
+        cfg.cwd = Some(PathBuf::from(cwd));
+        cfg.args = args.to_vec();
+        cfg.env = final_env;
+        cfg.env_remove = env_remove;
+        MuxHarness::spawn_in_process_checked(cfg)
+            .await
+            .map(Arc::new)
+    }
 }
 
 impl PtySupervisor {
@@ -776,15 +4961,84 @@ impl PtySupervisor {
         runtime_store: Arc<Store>,
         gateway_stream: Option<GatewayStreamPublisher>,
     ) -> Self {
-        Self {
+        let subagents = Arc::new(RuntimeSubagentRegistry::with_gateway_stream(
+            gateway_stream.clone(),
+        ));
+        let supervisor = Self {
             runtime_store: Some(runtime_store),
             gateway_stream,
             ..Self::default()
-        }
+        };
+        supervisor.with_subagents(subagents)
+    }
+
+    /// Attach a shared [`RuntimeSubagentRegistry`] owned by [`crate::daemon::AppState`].
+    pub fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
+        self.codex_bridge
+            .set_child_observer(Arc::new(RegistryCodexChildObserver(subagents.clone())));
+        self.subagents = subagents;
+        self
+    }
+
+    /// Return the supervisor's shared [`RuntimeSubagentRegistry`].
+    pub fn subagents(&self) -> Arc<RuntimeSubagentRegistry> {
+        self.subagents.clone()
+    }
+
+    /// Attach the shared live [`AgentMemorySettings`] handle owned by [`crate::daemon::AppState`].
+    pub fn with_agent_memory(
+        mut self,
+        agent_memory: Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>,
+    ) -> Self {
+        self.agent_memory = agent_memory;
+        self
+    }
+
+    /// Return the supervisor's shared [`AgentMemorySettings`] handle.
+    pub fn agent_memory(&self) -> Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>> {
+        self.agent_memory.clone()
+    }
+
+    /// Resolve effective memory limits and extra launch env for `(harness, agent_id)`.
+    pub fn resolved_agent_memory(
+        &self,
+        harness: &str,
+        agent_id: Option<&str>,
+    ) -> nexus_common::ResolvedAgentMemory {
+        self.agent_memory.read().unwrap().resolve(harness, agent_id)
+    }
+
+    /// Attach the broker used for headed Codex requests and bus admission across headed harnesses.
+    /// The first attachment wins; later calls are ignored.
+    pub fn attach_hook_decisions(
+        &self,
+        broker: Arc<crate::daemon::hook_decisions::HookDecisionBroker>,
+    ) {
+        let _ = self.hook_decisions.set(broker);
+    }
+
+    /// Return the attached durable hook-decision broker, if configured.
+    pub fn hook_decisions(&self) -> Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>> {
+        self.hook_decisions.get().cloned()
+    }
+
+    /// The agent-scoped approval port for one Codex launch, or `None` (fail-closed) when no broker
+    /// is attached.
+    fn codex_approval_port(
+        &self,
+        agent_id: &str,
+    ) -> Option<Arc<dyn nexus_harness_core::HookDecisionPort>> {
+        self.hook_decisions.get().map(|broker| {
+            Arc::new(crate::daemon::hook_decisions::AgentDecisionPort::new(
+                broker.clone(),
+                agent_id,
+            )) as Arc<dyn nexus_harness_core::HookDecisionPort>
+        })
     }
 
     fn codex_bridge_options(
         &self,
+        agent_id: &str,
         agent_name: &str,
         known_thread_id: Option<String>,
         resume_codex_homes: Vec<PathBuf>,
@@ -807,6 +5061,22 @@ impl PtySupervisor {
             force_fresh_app_server,
             create_thread_if_missing,
             tool_observations,
+            approvals: self.codex_approval_port(agent_id),
+            // T-465: synchronous native questions reach the operator through the same broker.
+            questions: self.hook_decisions.get().map(|broker| QuestionPort {
+                broker: broker.clone() as Arc<dyn nexus_harness_core::ElicitationBrokerPort>,
+                agent_id: agent_id.to_string(),
+                // Only the active terminal binding can supply native question key evidence.
+                operator_input: Some(self.operator_input_probe()),
+            }),
+            // T-341: body-free app-server lifecycle, approval, and elicitation audit records.
+            hook_records: self
+                .hook_decisions
+                .get()
+                .map(|broker| broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>),
+            // Each launch path supplies its Codex-native args (T-473).
+            launch_args: Vec::new(),
+            memory_limits: nexus_common::ScopeMemoryLimits::default(),
         }
     }
 
@@ -833,7 +5103,7 @@ impl PtySupervisor {
         nexus_exe: &str,
         cwd: &str,
         size: PtySize,
-    ) -> Result<Arc<PtySession>, PtyError> {
+    ) -> Result<Arc<MuxHarness>, PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         let cmd = harness_command_with_identity(
             program,
@@ -846,29 +5116,42 @@ impl PtySupervisor {
             nexus_exe,
             Some(cwd),
         );
-        let pty = Arc::new(PtySession::spawn(cmd, size)?);
-        #[cfg(windows)]
-        let (input_backend, terminal_backend) = {
-            let conpty = Arc::new(ConPtyBackend::from_session(pty.clone()));
-            (
-                conpty.clone() as Arc<dyn HarnessInput>,
-                conpty as Arc<dyn TerminalBackend>,
-            )
-        };
-        #[cfg(not(windows))]
-        let (input_backend, terminal_backend) = (
-            pty.clone() as Arc<dyn HarnessInput>,
-            pty.clone() as Arc<dyn TerminalBackend>,
-        );
+        let argv: Vec<String> = cmd
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let prog = argv.first().map(String::as_str).unwrap_or(program);
+        let args = argv.get(1..).unwrap_or(&[]);
+        let resolved = self.resolved_agent_memory("other", Some(agent_id));
+        let env: Vec<(String, String)> = cmd
+            .iter_extra_env_as_str()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let env = merge_agent_memory_env(&resolved, env);
+        let scope_limits = resolved.scope_limits();
+        let mux = spawn_mux_cmd(
+            session,
+            nexus_exe,
+            prog,
+            args,
+            cwd,
+            size,
+            &env,
+            &[],
+            &resolved.unset_env,
+            &scope_limits,
+        )
+        .await?;
         self.bind_pty_backend(
             session,
-            Arc::new(RawPtyBackend {
-                pty: pty.clone(),
-                terminal: terminal_backend,
+            Arc::new(MuxPtyBackend {
+                harness: mux.clone(),
             }) as Arc<dyn PtyBackend>,
         )?;
-        self.transport.bind(session.clone(), input_backend);
-        Ok(pty)
+        self.transport
+            .bind(session.clone(), mux.clone() as Arc<dyn HarnessInput>);
+        Ok(mux)
     }
 
     /// Spawn the REAL headed harness inside the supervisor's current PTY backend, bind it to the
@@ -914,6 +5197,245 @@ impl PtySupervisor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn prepare_headed_launch(
+        &self,
+        t: SpawnTarget<'_>,
+        kind: &HarnessId,
+        nexus_exe: &str,
+        harness_args: &[String],
+        events: Option<Arc<dyn EventSink>>,
+        bell: Option<Bell>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        register_completions: bool,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<PreparedHeadedLaunch, PtyError> {
+        let harness = require_headed_harness(kind)?;
+        let launch_label = t.name.unwrap_or(t.agent_id);
+        let (program, agent, runtime) = (
+            harness.program(),
+            harness.agent_token(),
+            harness.headed_runtime_kind(),
+        );
+        let (claude_completion, antigravity_completion) = if register_completions {
+            (
+                self.capture_claude_binding(t.session, runtime, harness_args),
+                self.capture_antigravity_binding(t.session, runtime, harness_args),
+            )
+        } else {
+            (
+                (runtime == HeadedRuntimeKind::ClaudeNative).then(|| {
+                    let paths = ClaudeNativeBridgePaths::new(&default_nexus_state_dir(), t.session);
+                    let seed = claude_native_resume_id_from_tail(harness_args).map(str::to_string);
+                    Arc::new(if seed.is_some() {
+                        ClaudeTurnCompletion::for_resume(seed, Some(paths.hook_log_path))
+                    } else {
+                        ClaudeTurnCompletion::new(None, Some(paths.hook_log_path))
+                    })
+                }),
+                (runtime == HeadedRuntimeKind::AntigravityNative).then(|| {
+                    let paths = AntigravityNativeBridgePaths::new(
+                        &antigravity_nexus_state_dir(),
+                        t.session,
+                    );
+                    Arc::new(AntigravityTurnCompletion::for_resume(
+                        antigravity_resume_id_from_tail(harness_args).map(str::to_string),
+                        Some(paths.hook_log_path),
+                    ))
+                }),
+            )
+        };
+        if runtime == HeadedRuntimeKind::ClaudeNative {
+            seed_claude_trust(t.cwd);
+        }
+        let command = harness
+            .headed_pty_command(
+                &ContractHarnessIdentity {
+                    name: launch_label,
+                    project: t.project,
+                    client_key: t.client_key,
+                    agent,
+                },
+                nexus_exe,
+                harness_args,
+            )
+            .map_err(|e| PtyError::Spawn(format!("resolve {program} headed command: {e}")))?;
+        let (prog, mut args) = (command.program, command.args);
+        let prog = resolve_headed_harness_program(agent, program, &prog, Path::new(t.cwd))?;
+        if runtime == HeadedRuntimeKind::ClaudeNative {
+            let paths = self
+                .prepare_claude_native_runtime_with_mcp_hub(
+                    t.session,
+                    t.agent_id,
+                    t.name,
+                    t.project,
+                    t.client_key,
+                    nexus_exe,
+                    t.cwd,
+                    &default_nexus_state_dir(),
+                    claude_native_resume_id_from_tail(harness_args),
+                    mcp_hub.as_ref(),
+                )
+                .await?;
+            if mcp_hub.is_some() {
+                args = headed_pty_args_with_mcp_hub(&paths.mcp_config_path());
+                args.extend(harness_args.iter().cloned());
+            }
+            append_claude_settings_arg(&mut args, &paths);
+            if let Some(store) = &self.runtime_store {
+                let model = nexus_harness_claude::headed::model_flag_from_tail(harness_args);
+                let effort = nexus_harness_claude::headed::effort_flag_from_tail(harness_args);
+                if model.is_some() || effort.is_some() {
+                    ClaudeRuntimeStateRepo::new(store)
+                        .set_configured_model_effort(
+                            t.session,
+                            model.as_deref(),
+                            effort.as_deref(),
+                            false,
+                        )
+                        .await
+                        .map_err(|e| {
+                            PtyError::Io(format!("persist claude configured model/effort: {e}"))
+                        })?;
+                }
+            }
+        }
+        if runtime == HeadedRuntimeKind::AntigravityNative {
+            let (custom_settings, mut remaining_args) = if mcp_hub.is_some() {
+                resolve_headed_antigravity_settings_override(&args, Path::new(t.cwd))
+                    .map_err(PtyError::Io)?
+            } else {
+                (None, args)
+            };
+            let paths = self
+                .prepare_antigravity_native_runtime_with_mode_custom_settings_and_mcp_hub(
+                    t.session,
+                    t.agent_id,
+                    t.name,
+                    t.project,
+                    t.client_key,
+                    nexus_exe,
+                    t.cwd,
+                    &add_dir_targets(harness_args),
+                    execution_mode_from_tail(harness_args).as_deref(),
+                    &antigravity_nexus_state_dir(),
+                    antigravity_resume_id_from_tail(harness_args),
+                    custom_settings.as_deref(),
+                    mcp_hub.as_ref(),
+                )
+                .await?;
+            if mcp_hub.is_some() || !has_settings_arg(&remaining_args) {
+                append_antigravity_settings_arg(&mut remaining_args, &paths);
+            }
+            args = remaining_args;
+        }
+        if agent == "codex" {
+            if let Some(hub) = &mcp_hub {
+                args = nexus_harness_codex::headed_pty_args_with_mcp_hub(hub);
+                args.extend(harness_args.iter().cloned());
+            }
+        }
+        let resolved_memory = self.resolved_agent_memory(agent, Some(t.agent_id));
+        let mut env = merge_agent_memory_env(
+            &resolved_memory,
+            nexus_runtime_env(
+                t.session,
+                t.agent_id,
+                t.name,
+                t.project,
+                t.client_key,
+                agent,
+            ),
+        );
+        append_claude_config_env(&mut env, runtime);
+        if let Some(ref completion) = claude_completion {
+            completion.set_probe_context(
+                nexus_harness_claude::native::model_catalog::ClaudeProbeContext {
+                    cwd: Some(PathBuf::from(t.cwd)),
+                    env: env.clone(),
+                },
+            );
+        }
+        if runtime == HeadedRuntimeKind::AntigravityNative {
+            env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
+            if let Some(hub) = &mcp_hub {
+                env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
+                env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
+        if agent == "codex" {
+            if let Some(hub) = &mcp_hub {
+                env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
+        let hermes_bridge = if runtime == HeadedRuntimeKind::HermesGateway {
+            let events = events.ok_or_else(|| {
+                PtyError::Spawn("hermes gateway launch requires an event sink".into())
+            })?;
+            let bell = bell
+                .ok_or_else(|| PtyError::Spawn("hermes gateway launch requires a bell".into()))?;
+            let profile = hermes_gateway_profile(t.session, launch_label)?;
+            write_hermes_gateway_profile_with_mcp_hub(
+                &profile,
+                mcp_hub.as_ref(),
+                Some(nexus_exe),
+            )
+            .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
+            if let Some(hub) = &mcp_hub {
+                env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
+                env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+            env.push((
+                "HERMES_HOME".into(),
+                profile.home.to_string_lossy().into_owned(),
+            ));
+            let bridge = match model_reporting {
+                Some(r) => HermesGatewayBridge::start_observed(
+                    t.session.clone(),
+                    profile.bridge_socket.clone(),
+                    profile.bridge_token.clone(),
+                    events,
+                    bell,
+                    r,
+                ),
+                None => HermesGatewayBridge::start(
+                    t.session.clone(),
+                    profile.bridge_socket.clone(),
+                    profile.bridge_token.clone(),
+                    events,
+                    bell,
+                ),
+            }
+            .map_err(|e| PtyError::Spawn(format!("start native gateway bridge: {e}")))?;
+            if let Some(broker) = self.hook_decisions.get().cloned() {
+                bridge
+                    .attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
+            }
+            env.push((
+                "NEXUS_HERMES_BRIDGE_SOCKET".into(),
+                bridge.endpoint().to_string(),
+            ));
+            env.push((
+                "NEXUS_HERMES_BRIDGE_TOKEN".into(),
+                profile.bridge_token.clone(),
+            ));
+            Some((bridge, profile.home))
+        } else {
+            None
+        };
+        Ok(PreparedHeadedLaunch {
+            prog,
+            args,
+            env,
+            memory_limits: resolved_memory.scope_limits(),
+            memory_env_remove: resolved_memory.unset_env,
+            runtime,
+            hermes_bridge,
+            claude_completion,
+            antigravity_completion,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn launch_headed_pty_observed(
         &self,
         session: &SessionId,
@@ -930,177 +5452,7 @@ impl PtySupervisor {
         bell: Option<Bell>,
         model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
     ) -> Result<(), PtyError> {
-        let harness = require_headed_harness(kind)?;
-        let launch_label = name.unwrap_or(agent_id);
-        let program = harness.program();
-        let agent = harness.agent_token();
-        let runtime = harness.headed_runtime_kind();
-        let claude_completion = self.capture_claude_binding(session, runtime, harness_args);
-        // Pre-seed claude's workspace-trust for this fresh cwd. A native claude launched in an
-        // untrusted dir sits at the "trust this folder?" dialog (which `--dangerously-skip-permissions`
-        // does NOT dismiss) and never processes the daemon's injected turn — proven by the live e2e.
-        // Seeding the trust entry up front lets the harness start processing immediately. Best-effort.
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            seed_claude_trust(cwd);
-        }
-        let command = harness
-            .headed_pty_command(
-                &ContractHarnessIdentity {
-                    name: launch_label,
-                    project,
-                    client_key,
-                    agent,
-                },
-                nexus_exe,
-                harness_args,
-            )
-            .map_err(|e| PtyError::Spawn(format!("resolve {program} headed command: {e}")))?;
-        let prog = command.program;
-        let mut args = command.args;
-        if prog != program {
-            return Err(PtyError::Spawn(format!(
-                "harness registry program mismatch: requested {program}, got {prog}"
-            )));
-        }
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            let state_dir = default_nexus_state_dir();
-            let known_claude_session_id = claude_native_resume_id_from_tail(harness_args);
-            let paths = self
-                .prepare_claude_native_runtime(
-                    session,
-                    agent_id,
-                    name,
-                    project,
-                    client_key,
-                    nexus_exe,
-                    cwd,
-                    &state_dir,
-                    known_claude_session_id,
-                )
-                .await?;
-            append_claude_settings_arg(&mut args, &paths);
-        }
-        let mut env = nexus_runtime_env(session, agent_id, name, project, client_key, agent);
-        append_claude_config_env(&mut env, runtime);
-        let hermes_bridge = if runtime == HeadedRuntimeKind::HermesGateway {
-            let events = events.ok_or_else(|| {
-                PtyError::Spawn("hermes gateway launch requires an event sink".into())
-            })?;
-            let bell = bell
-                .ok_or_else(|| PtyError::Spawn("hermes gateway launch requires a bell".into()))?;
-            let profile = hermes_gateway_profile(session, launch_label)?;
-            write_hermes_gateway_profile(&profile)
-                .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
-            env.push((
-                "HERMES_HOME".to_string(),
-                profile.home.to_string_lossy().into_owned(),
-            ));
-            let bridge = match model_reporting {
-                Some(reporting) => HermesGatewayBridge::start_observed(
-                    session.clone(),
-                    profile.bridge_socket.clone(),
-                    profile.bridge_token.clone(),
-                    events,
-                    bell,
-                    reporting,
-                ),
-                None => HermesGatewayBridge::start(
-                    session.clone(),
-                    profile.bridge_socket.clone(),
-                    profile.bridge_token.clone(),
-                    events,
-                    bell,
-                ),
-            }
-            .map_err(|e| PtyError::Spawn(format!("start native gateway bridge: {e}")))?;
-            env.push((
-                "NEXUS_HERMES_BRIDGE_SOCKET".to_string(),
-                bridge.endpoint().to_string(),
-            ));
-            env.push((
-                "NEXUS_HERMES_BRIDGE_TOKEN".to_string(),
-                profile.bridge_token.clone(),
-            ));
-            Some((bridge, profile.home.clone()))
-        } else {
-            None
-        };
-        let harness = self
-            .tmux_backend
-            .launch(session, &prog, &args, cwd, size, &env)?;
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            let tmux_socket = harness.socket_path().to_string_lossy().into_owned();
-            self.persist_claude_tmux_state(&session, Some(&tmux_socket), harness.session_name())
-                .await?;
-            self.persist_claude_process_detail(session, harness.pane_pid(), None)
-                .await?;
-        }
-        if let Some((_, hermes_home)) = hermes_bridge.as_ref() {
-            self.persist_hermes_gateway_state(
-                session,
-                &hermes_home.join("state.db"),
-                cwd,
-                harness.pane_pid(),
-                "tmux",
-            )
-            .await?;
-        }
-        self.bind_tmux_backend(session, harness.clone())?;
-        if let Some((bridge, _)) = hermes_bridge {
-            let mut gateways = self.native_gateways.lock().unwrap();
-            if let Some(old) = gateways.remove(session) {
-                old.revoke_model();
-            }
-            gateways.insert(session.clone(), bridge.clone());
-            self.transport.bind(
-                session.clone(),
-                Arc::new(HermesGatewayHarness {
-                    tmux: harness.clone(),
-                    bridge,
-                }) as Arc<dyn HarnessInput>,
-            );
-        } else if runtime == HeadedRuntimeKind::ClaudeNative {
-            self.bind_claude_input(
-                session,
-                claude_completion.expect("native launch captured its owner"),
-                harness.clone(),
-            )?;
-        } else {
-            self.transport
-                .bind(session.clone(), harness.clone() as Arc<dyn HarnessInput>);
-        }
-        Ok(())
-    }
-
-    /// Spawn the REAL headed harness on a raw daemon-owned PTY (the non-tmux backend).
-    ///
-    /// De-tmux (#22) production path: same registry command build, claude trust seeding, native
-    /// runtime prep, and identity env as [`launch_headed_pty`] — but the PTY is owned by the
-    /// daemon directly and viewed through the per-session terminal socket (`nexus attach` /
-    /// `nexus pty-attach`, hostable by any terminal emulator, e.g. Alacritty). Caveat carried on
-    /// the CLI: an UNATTENDED full-screen TUI on a raw PTY may hold an injected turn incomplete
-    /// until a viewer attaches; tmux remains the opt-in for fully detached headed runs. Hermes
-    /// launches here like every other harness because its gateway bridge is
-    /// backend-agnostic; turn input flows through the bridge socket, not the PTY.
-    ///
-    /// [`launch_headed_pty`]: PtySupervisor::launch_headed_pty
-    #[allow(clippy::too_many_arguments)]
-    pub async fn launch_headed_raw_pty(
-        &self,
-        session: &SessionId,
-        kind: &HarnessId,
-        agent_id: &str,
-        name: Option<&str>,
-        project: &str,
-        client_key: &str,
-        nexus_exe: &str,
-        cwd: &str,
-        size: PtySize,
-        harness_args: &[String],
-        events: Option<Arc<dyn EventSink>>,
-        bell: Option<Bell>,
-    ) -> Result<(), PtyError> {
-        self.launch_headed_raw_pty_observed(
+        self.launch_headed_pty_observed_with_mcp_hub(
             session,
             kind,
             agent_id,
@@ -1113,13 +5465,14 @@ impl PtySupervisor {
             harness_args,
             events,
             bell,
+            model_reporting,
             None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn launch_headed_raw_pty_observed(
+    pub(crate) async fn launch_headed_pty_observed_with_mcp_hub(
         &self,
         session: &SessionId,
         kind: &HarnessId,
@@ -1134,275 +5487,217 @@ impl PtySupervisor {
         events: Option<Arc<dyn EventSink>>,
         bell: Option<Bell>,
         model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<(), PtyError> {
-        let harness = require_headed_harness(kind)?;
-        let launch_label = name.unwrap_or(agent_id);
-        let program = harness.program();
-        let agent = harness.agent_token();
-        let runtime = harness.headed_runtime_kind();
-        let claude_completion = self.capture_claude_binding(session, runtime, harness_args);
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            seed_claude_trust(cwd);
-        }
-        let command = harness
-            .headed_pty_command(
-                &ContractHarnessIdentity {
-                    name: launch_label,
-                    project,
-                    client_key,
-                    agent,
-                },
+        let t = SpawnTarget {
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            cwd,
+            size,
+        };
+        let u = self
+            .spawn_unpublished_mux_with_mcp_hub(
+                t,
+                kind,
                 nexus_exe,
                 harness_args,
+                events,
+                bell,
+                model_reporting,
+                mcp_hub,
             )
-            .map_err(|e| PtyError::Spawn(format!("resolve {program} headed command: {e}")))?;
-        let prog = command.program;
-        let mut args = command.args;
-        if prog != program {
-            return Err(PtyError::Spawn(format!(
-                "harness registry program mismatch: requested {program}, got {prog}"
-            )));
-        }
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            let state_dir = default_nexus_state_dir();
-            let known_claude_session_id = claude_native_resume_id_from_tail(harness_args);
-            let paths = self
-                .prepare_claude_native_runtime(
-                    session,
-                    agent_id,
-                    name,
-                    project,
-                    client_key,
-                    nexus_exe,
-                    cwd,
-                    &state_dir,
-                    known_claude_session_id,
-                )
-                .await?;
-            append_claude_settings_arg(&mut args, &paths);
-        }
-        let mut env = nexus_runtime_env(session, agent_id, name, project, client_key, agent);
-        append_claude_config_env(&mut env, runtime);
-        // Hermes gateway bridge — identical to the tmux arm's shape: profile + HERMES_HOME +
-        // bridge socket/token env, and the bridge listener started BEFORE the process spawns
-        // so Hermes can connect back immediately. It is backend-agnostic by design and launches
-        // on the default raw PTY like every other harness.
-        let hermes_bridge = if runtime == HeadedRuntimeKind::HermesGateway {
-            let events = events.ok_or_else(|| {
-                PtyError::Spawn("hermes gateway launch requires an event sink".into())
-            })?;
-            let bell = bell
-                .ok_or_else(|| PtyError::Spawn("hermes gateway launch requires a bell".into()))?;
-            let profile = hermes_gateway_profile(session, launch_label)?;
-            write_hermes_gateway_profile(&profile)
-                .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
-            env.push((
-                "HERMES_HOME".to_string(),
-                profile.home.to_string_lossy().into_owned(),
-            ));
-            let bridge = match model_reporting {
-                Some(reporting) => HermesGatewayBridge::start_observed(
-                    session.clone(),
-                    profile.bridge_socket.clone(),
-                    profile.bridge_token.clone(),
-                    events,
-                    bell,
-                    reporting,
-                ),
-                None => HermesGatewayBridge::start(
-                    session.clone(),
-                    profile.bridge_socket.clone(),
-                    profile.bridge_token.clone(),
-                    events,
-                    bell,
-                ),
-            }
-            .map_err(|e| PtyError::Spawn(format!("start native gateway bridge: {e}")))?;
-            env.push((
-                "NEXUS_HERMES_BRIDGE_SOCKET".to_string(),
-                bridge.endpoint().to_string(),
-            ));
-            env.push((
-                "NEXUS_HERMES_BRIDGE_TOKEN".to_string(),
-                profile.bridge_token.clone(),
-            ));
-            Some((bridge, profile.home.clone()))
+            .await?;
+        self.publish_mux(u).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_unpublished_mux(
+        &self,
+        t: SpawnTarget<'_>,
+        kind: &HarnessId,
+        nexus_exe: &str,
+        harness_args: &[String],
+        events: Option<Arc<dyn EventSink>>,
+        bell: Option<Bell>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+    ) -> Result<UnpublishedMux, PtyError> {
+        self.spawn_unpublished_mux_with_mcp_hub(
+            t,
+            kind,
+            nexus_exe,
+            harness_args,
+            events,
+            bell,
+            model_reporting,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_unpublished_mux_with_mcp_hub(
+        &self,
+        t: SpawnTarget<'_>,
+        kind: &HarnessId,
+        nexus_exe: &str,
+        harness_args: &[String],
+        events: Option<Arc<dyn EventSink>>,
+        bell: Option<Bell>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<UnpublishedMux, PtyError> {
+        let p = self
+            .prepare_headed_launch(
+                t,
+                kind,
+                nexus_exe,
+                harness_args,
+                events,
+                bell,
+                model_reporting,
+                false,
+                mcp_hub,
+            )
+            .await?;
+        let unset: &[&str] = if p.runtime == HeadedRuntimeKind::AntigravityNative {
+            STRIPPED_AMBIENT_API_KEYS
+        } else if p.runtime == HeadedRuntimeKind::ClaudeNative {
+            // Never allow an ambient CLAUDE_CODE_EFFORT_LEVEL to override /effort on headed PTYs.
+            &["CLAUDE_CODE_EFFORT_LEVEL"]
         } else {
-            None
+            &[]
         };
-        let mut cmd = CommandBuilder::new(&prog);
-        scrub_inherited_nexus_identity_env(&mut cmd);
-        for a in &args {
-            cmd.arg(a);
-        }
-        cmd.cwd(cwd);
-        for (k, v) in &env {
-            cmd.env(k, v);
-        }
-        apply_headed_terminal_environment(&mut cmd);
-        let pty = Arc::new(PtySession::spawn(cmd, size)?);
-        #[cfg(windows)]
-        let (input_backend, terminal_backend) = {
-            let conpty = Arc::new(ConPtyBackend::from_session(pty.clone()));
-            (
-                conpty.clone() as Arc<dyn HarnessInput>,
-                conpty as Arc<dyn TerminalBackend>,
-            )
-        };
-        #[cfg(not(windows))]
-        let (input_backend, terminal_backend) = (
-            pty.clone() as Arc<dyn HarnessInput>,
-            pty.clone() as Arc<dyn TerminalBackend>,
-        );
+        let mux = spawn_mux_cmd(
+            t.session,
+            nexus_exe,
+            &p.prog,
+            &p.args,
+            t.cwd,
+            t.size,
+            &p.env,
+            unset,
+            &p.memory_env_remove,
+            &p.memory_limits,
+        )
+        .await?;
+        Ok(UnpublishedMux {
+            session: t.session.clone(),
+            runtime: p.runtime,
+            cwd: t.cwd.to_string(),
+            mux,
+            hermes_bridge: p.hermes_bridge,
+            claude_completion: p.claude_completion,
+            antigravity_completion: p.antigravity_completion,
+            armed: true,
+        })
+    }
+
+    pub(crate) async fn publish_mux(&self, mut u: UnpublishedMux) -> Result<(), PtyError> {
+        let (session, runtime, mux) = (&u.session, u.runtime, u.mux.clone());
+        let input_backend = mux.clone() as Arc<dyn HarnessInput>;
         if runtime == HeadedRuntimeKind::ClaudeNative {
-            self.persist_claude_process_detail(session, pty.child_pid(), None)
+            self.persist_claude_process_detail(session, mux.child_pid(), None)
+                .await?;
+        } else if runtime == HeadedRuntimeKind::AntigravityNative {
+            self.persist_antigravity_process_detail(session, mux.child_pid())
                 .await?;
         }
-        if let Some((_, hermes_home)) = hermes_bridge.as_ref() {
+        if let Some((_, hermes_home)) = u.hermes_bridge.as_ref() {
             self.persist_hermes_gateway_state(
                 session,
                 &hermes_home.join("state.db"),
-                cwd,
-                pty.child_pid(),
-                "pty",
+                &u.cwd,
+                mux.child_pid(),
+                "mux",
             )
             .await?;
         }
-        let terminal_model = self.bind_pty_backend(
+        if let Some(o) = u.claude_completion.as_ref() {
+            if let Some(old) = self
+                .claude_completions
+                .lock()
+                .unwrap()
+                .insert(session.clone(), o.clone())
+            {
+                old.invalidate();
+            }
+        }
+        if let Some(o) = u.antigravity_completion.as_ref() {
+            if let Some(old) = self
+                .antigravity_completions
+                .lock()
+                .unwrap()
+                .insert(session.clone(), o.clone())
+            {
+                old.invalidate();
+            }
+        }
+        let terminal = self.bind_pty_backend_for_witness(
             session,
-            Arc::new(RawPtyBackend {
-                pty: pty.clone(),
-                terminal: terminal_backend,
+            Arc::new(MuxPtyBackend {
+                harness: mux.clone(),
             }) as Arc<dyn PtyBackend>,
+            repaint_witness_for(runtime),
         )?;
-        // Turn input for hermes goes through the gateway bridge, never the PTY; the raw PTY
-        // still serves attach/viewer output like any other harness.
-        if let Some((bridge, _)) = hermes_bridge {
-            let mut gateways = self.native_gateways.lock().unwrap();
-            if let Some(old) = gateways.remove(session) {
+        if let Some((bridge, _)) = u.hermes_bridge.take() {
+            if let Some(old) = self
+                .native_gateways
+                .lock()
+                .unwrap()
+                .insert(session.clone(), bridge.clone())
+            {
                 old.revoke_model();
             }
-            gateways.insert(session.clone(), bridge.clone());
             self.transport.bind(
                 session.clone(),
-                Arc::new(HermesRawPtyHarness {
-                    pty: pty.clone(),
-                    bridge,
-                }) as Arc<dyn HarnessInput>,
+                Arc::new(HermesMuxHarness { mux, bridge }) as Arc<dyn HarnessInput>,
             );
         } else if runtime == HeadedRuntimeKind::ClaudeNative {
-            let completion = claude_completion.expect("native launch captured its owner");
+            let completion = u
+                .claude_completion
+                .take()
+                .expect("native launch captured its owner");
             self.bind_claude_input(
                 session,
                 completion.clone(),
                 Arc::new(ClaudeRawPtyInput {
                     input: input_backend,
-                    terminal: terminal_model,
-                    completion: completion.clone(),
+                    terminal,
+                    completion,
+                }),
+            )?;
+        } else if runtime == HeadedRuntimeKind::AntigravityNative {
+            let completion = u
+                .antigravity_completion
+                .take()
+                .expect("native launch captured its owner");
+            self.bind_antigravity_input(
+                session,
+                completion.clone(),
+                Arc::new(AntigravityRawPtyInput {
+                    input: input_backend,
+                    terminal,
+                    completion,
                 }),
             )?;
         } else {
             self.transport.bind(session.clone(), input_backend);
         }
+        u.armed = false;
         Ok(())
     }
+}
 
-    /// REVIVE an existing session whose harness died: re-launch the harness under the SAME
-    /// [`SessionId`] (so the tmux session name, transcript dir, and the web `/agent/<name>:<sid>`
-    /// view + its finalized `agent_session_*` history all carry over) and re-bind it to the
-    /// transport. The caller passes the harness contract's revive tail, so native resume flags stay
-    /// centralized in the adapter instead of being hard-coded in the supervisor. Best-effort kills
-    /// any stale binding for the id first. The caller restarts the transcript tailer + the drain
-    /// loop.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn respawn_headed_pty(
-        &self,
-        session: &SessionId,
-        kind: &HarnessId,
-        name: &str,
-        project: &str,
-        client_key: &str,
-        nexus_exe: &str,
-        cwd: &str,
-        size: PtySize,
-        harness_args: &[String],
-    ) -> Result<(), PtyError> {
-        // Clear any lingering (dead) binding + tmux server for this id so the relaunch is clean.
-        self.kill(session);
-        let harness = require_headed_harness(kind)?;
-        let program = harness.program();
-        let agent = harness.agent_token();
-        let runtime = harness.headed_runtime_kind();
-        let claude_completion = self.capture_claude_binding(session, runtime, harness_args);
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            seed_claude_trust(cwd);
-        }
-        let command = harness
-            .headed_pty_command(
-                &ContractHarnessIdentity {
-                    name,
-                    project,
-                    client_key,
-                    agent,
-                },
-                nexus_exe,
-                harness_args,
-            )
-            .map_err(|e| PtyError::Spawn(format!("resolve {program} revive command: {e}")))?;
-        let prog = command.program;
-        let mut args = command.args;
-        if prog != program {
-            return Err(PtyError::Spawn(format!(
-                "harness registry program mismatch: requested {program}, got {prog}"
-            )));
-        }
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            let state_dir = default_nexus_state_dir();
-            let known_claude_session_id = claude_native_resume_id_from_tail(harness_args);
-            let paths = self
-                .prepare_claude_native_runtime(
-                    session,
-                    name,
-                    Some(name),
-                    project,
-                    client_key,
-                    nexus_exe,
-                    cwd,
-                    &state_dir,
-                    known_claude_session_id,
-                )
-                .await?;
-            append_claude_settings_arg(&mut args, &paths);
-        }
-        let mut env = nexus_runtime_env(session, name, Some(name), project, client_key, agent);
-        append_claude_config_env(&mut env, runtime);
-        let harness = self
-            .tmux_backend
-            .launch(session, &prog, &args, cwd, size, &env)?;
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            let tmux_socket = harness.socket_path().to_string_lossy().into_owned();
-            self.persist_claude_tmux_state(session, Some(&tmux_socket), harness.session_name())
-                .await?;
-        }
-        self.bind_tmux_backend(session, harness.clone())?;
-        if runtime == HeadedRuntimeKind::ClaudeNative {
-            self.bind_claude_input(
-                session,
-                claude_completion.expect("native revive captured its owner"),
-                harness.clone(),
-            )?;
-        } else {
-            self.transport
-                .bind(session.clone(), harness.clone() as Arc<dyn HarnessInput>);
-        }
-        Ok(())
-    }
-
+impl PtySupervisor {
     /// Prepare launch-local Claude native bridge files and persist sidecar runtime state.
     ///
     /// This is separated from tmux launch so tests can verify Claude's native bridge setup without
     /// spawning a real Claude process. The bridge remains harness-local: it writes settings/hooks
     /// under `state_dir` and never adds daemon RPC, WebSocket, Unix-socket, or gateway control APIs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_claude_native_runtime(
         &self,
         session: &SessionId,
@@ -1415,10 +5710,39 @@ impl PtySupervisor {
         state_dir: &Path,
         known_claude_session_id: Option<&str>,
     ) -> Result<ClaudeNativeBridgePaths, PtyError> {
+        self.prepare_claude_native_runtime_with_mcp_hub(
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            nexus_exe,
+            cwd,
+            state_dir,
+            known_claude_session_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_claude_native_runtime_with_mcp_hub(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        state_dir: &Path,
+        known_claude_session_id: Option<&str>,
+        mcp_hub: Option<&McpHubLaunchConfig>,
+    ) -> Result<ClaudeNativeBridgePaths, PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         nexus_harness_claude::skill::install_bus_skill(cwd);
         let paths = ClaudeNativeBridgePaths::new(state_dir, session);
-        write_launch_settings_with_identity(
+        write_launch_settings_with_mcp_hub_in_cwd(
             &paths,
             launch_label,
             Some(session),
@@ -1426,23 +5750,351 @@ impl PtySupervisor {
             nexus_exe,
             client_key,
             "claude",
+            Some(Path::new(cwd)),
+            mcp_hub,
         )
         .map_err(|e| PtyError::Io(format!("write claude native bridge settings: {e}")))?;
         if let Some(store) = &self.runtime_store {
-            ClaudeRuntimeStateRepo::new(store)
-                .upsert_launch(ClaudeRuntimeLaunch {
+            let repo = ClaudeRuntimeStateRepo::new(store);
+            let existing = repo
+                .find_by_runtime_id(session)
+                .await
+                .map_err(|e| PtyError::Io(format!("read claude runtime state: {e}")))?;
+            // On daemon reboot or reattach without a prior sidecar row, seed existing hook and
+            // message-delta logs to EOF so historical turns are not replayed as live events.
+            let mut initial_cursors =
+                nexus_harness_claude::storage::ClaudeRuntimeInitialCursors::default();
+            if existing.is_none() {
+                if let Ok(meta) = std::fs::symlink_metadata(&paths.hook_log_path) {
+                    if meta.file_type().is_file() {
+                        initial_cursors.hook_cursor = i64::try_from(meta.len()).unwrap_or(0);
+                        initial_cursors.hook_file_id = Some(
+                            nexus_harness_claude::native::forwarder::file_identity(&meta),
+                        );
+                    }
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&paths.message_delta_log_path) {
+                    if meta.file_type().is_file() {
+                        initial_cursors.message_delta_cursor =
+                            i64::try_from(meta.len()).unwrap_or(0);
+                        initial_cursors.message_delta_file_id = Some(
+                            nexus_harness_claude::native::forwarder::file_identity(&meta),
+                        );
+                    }
+                }
+            }
+            repo.upsert_launch_with_initial_cursors(
+                ClaudeRuntimeLaunch {
                     runtime_id: session.clone(),
                     bridge_dir: paths.bridge_dir.clone(),
                     claude_session_id: known_claude_session_id.map(str::to_string),
                     launch_cwd: PathBuf::from(cwd),
-                    transcript_path: Some(paths.bridge_dir.join("transcript.jsonl")),
+                    transcript_path: existing
+                        .is_none()
+                        .then(|| paths.bridge_dir.join("transcript.jsonl")),
                     bridge_pid: None,
                     hook_pids_json: None,
-                })
-                .await
-                .map_err(|e| PtyError::Io(format!("persist claude runtime state: {e}")))?;
+                },
+                initial_cursors,
+            )
+            .await
+            .map_err(|e| PtyError::Io(format!("persist claude runtime state: {e}")))?;
         }
         Ok(paths)
+    }
+
+    /// Prepare launch-local Antigravity bridge files (`.agents/plugins/nexus-bridge/` +
+    /// `--settings` trust file + hook helper script) and persist sidecar runtime state.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_antigravity_native_runtime(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        extra_trusted_dirs: &[String],
+        state_dir: &Path,
+        known_antigravity_session_id: Option<&str>,
+    ) -> Result<AntigravityNativeBridgePaths, PtyError> {
+        self.prepare_antigravity_native_runtime_with_mode(
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            nexus_exe,
+            cwd,
+            extra_trusted_dirs,
+            None,
+            state_dir,
+            known_antigravity_session_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_antigravity_native_runtime_with_mode(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        extra_trusted_dirs: &[String],
+        execution_mode: Option<&str>,
+        state_dir: &Path,
+        known_antigravity_session_id: Option<&str>,
+    ) -> Result<AntigravityNativeBridgePaths, PtyError> {
+        self.prepare_antigravity_native_runtime_with_mode_and_mcp_hub(
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            nexus_exe,
+            cwd,
+            extra_trusted_dirs,
+            execution_mode,
+            state_dir,
+            known_antigravity_session_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_antigravity_native_runtime_with_mode_and_mcp_hub(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        extra_trusted_dirs: &[String],
+        execution_mode: Option<&str>,
+        state_dir: &Path,
+        known_antigravity_session_id: Option<&str>,
+        mcp_hub: Option<&McpHubLaunchConfig>,
+    ) -> Result<AntigravityNativeBridgePaths, PtyError> {
+        self.prepare_antigravity_native_runtime_with_mode_custom_settings_and_mcp_hub(
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            nexus_exe,
+            cwd,
+            extra_trusted_dirs,
+            execution_mode,
+            state_dir,
+            known_antigravity_session_id,
+            None,
+            mcp_hub,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_antigravity_native_runtime_with_mode_custom_settings_and_mcp_hub(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        extra_trusted_dirs: &[String],
+        execution_mode: Option<&str>,
+        state_dir: &Path,
+        known_antigravity_session_id: Option<&str>,
+        custom_settings_path: Option<&Path>,
+        mcp_hub: Option<&McpHubLaunchConfig>,
+    ) -> Result<AntigravityNativeBridgePaths, PtyError> {
+        let launch_label = name.unwrap_or(agent_id);
+        let paths = AntigravityNativeBridgePaths::new(state_dir, session);
+        write_launch_bridge_with_mcp_hub_and_custom_settings(
+            &paths,
+            Path::new(cwd),
+            extra_trusted_dirs,
+            custom_settings_path,
+            launch_label,
+            Some(session),
+            project,
+            nexus_exe,
+            client_key,
+            "agy",
+            mcp_hub,
+        )
+        .map_err(|e| PtyError::Io(format!("write antigravity native bridge files: {e}")))?;
+        if let Some(store) = &self.runtime_store {
+            let repo = AntigravityRuntimeStateRepo::new(store);
+            let existing = repo
+                .find_by_runtime_id(session)
+                .await
+                .map_err(|e| PtyError::Io(format!("read antigravity runtime state: {e}")))?;
+            // If respawning or resuming without a prior sidecar row, seed BOTH the existing
+            // hook log EOF cursor and the transcript path + pre-launch EOF cursor so old turns
+            // and old hook records are not replayed while new turns stream cleanly.
+            let mut seeded_transcript = None;
+            let mut seeded_cursor = None;
+            let mut seeded_hook_cursor = None;
+            if existing.is_none() {
+                if let Ok(meta) = std::fs::symlink_metadata(&paths.hook_log_path) {
+                    if meta.file_type().is_file() {
+                        seeded_hook_cursor = i64::try_from(meta.len()).ok();
+                    }
+                }
+                if let Some(conv_id) = known_antigravity_session_id {
+                    if let Ok(home) = std::env::var("HOME") {
+                        if let Some(candidate) =
+                            default_transcript_path_for_conversation(Path::new(&home), conv_id)
+                        {
+                            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                                if meta.file_type().is_file() {
+                                    seeded_transcript = Some(candidate);
+                                    seeded_cursor = i64::try_from(meta.len()).ok();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            repo.upsert_launch(AntigravityRuntimeLaunch {
+                runtime_id: session.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                antigravity_session_id: known_antigravity_session_id.map(str::to_string),
+                launch_cwd: PathBuf::from(cwd),
+                transcript_path: seeded_transcript.clone(),
+                bridge_pid: None,
+                add_dirs: extra_trusted_dirs.to_vec(),
+                execution_mode: execution_mode.map(str::to_string),
+            })
+            .await
+            .map_err(|e| PtyError::Io(format!("persist antigravity runtime state: {e}")))?;
+            if let Some(hook_cursor) = seeded_hook_cursor {
+                repo.set_cursors(session, Some(hook_cursor), None)
+                    .await
+                    .map_err(|e| PtyError::Io(format!("seed native hook cursor: {e}")))?;
+            }
+            if let (Some(path), Some(cursor)) = (seeded_transcript, seeded_cursor) {
+                repo.set_transcript_path_and_cursor(session, path, cursor)
+                    .await
+                    .map_err(|e| {
+                        PtyError::Io(format!("seed antigravity transcript cursor: {e}"))
+                    })?;
+            }
+        }
+        Ok(paths)
+    }
+
+    pub(crate) fn existing_antigravity_turn_completion(
+        &self,
+        session: &SessionId,
+    ) -> Option<Arc<AntigravityTurnCompletion>> {
+        self.antigravity_completions
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+    }
+
+    pub(crate) fn antigravity_turn_completion(
+        &self,
+        session: &SessionId,
+    ) -> Arc<AntigravityTurnCompletion> {
+        self.antigravity_completions
+            .lock()
+            .unwrap()
+            .entry(session.clone())
+            .or_insert_with(|| Arc::new(AntigravityTurnCompletion::for_adoption(None)))
+            .clone()
+    }
+
+    fn capture_antigravity_binding(
+        &self,
+        session: &SessionId,
+        runtime: HeadedRuntimeKind,
+        args: &[String],
+    ) -> Option<Arc<AntigravityTurnCompletion>> {
+        if runtime != HeadedRuntimeKind::AntigravityNative {
+            return None;
+        }
+        let paths = AntigravityNativeBridgePaths::new(&antigravity_nexus_state_dir(), session);
+        let owner = Arc::new(AntigravityTurnCompletion::for_resume(
+            antigravity_resume_id_from_tail(args).map(str::to_string),
+            Some(paths.hook_log_path),
+        ));
+        if let Some(old) = self
+            .antigravity_completions
+            .lock()
+            .unwrap()
+            .insert(session.clone(), owner.clone())
+        {
+            old.invalidate();
+        }
+        Some(owner)
+    }
+
+    pub(crate) fn with_antigravity_owner<T>(
+        &self,
+        session: &SessionId,
+        owner: &Arc<AntigravityTurnCompletion>,
+        attach: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let owners = self.antigravity_completions.lock().unwrap();
+        if !owners
+            .get(session)
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+            || !owner.is_current()
+        {
+            return None;
+        }
+        Some(attach())
+    }
+
+    fn bind_antigravity_input(
+        &self,
+        session: &SessionId,
+        owner: Arc<AntigravityTurnCompletion>,
+        input: Arc<dyn HarnessInput>,
+    ) -> Result<(), PtyError> {
+        // Hold input while agy asks a question or permission for this session. The broker may
+        // be attached after launch, so the probe reads it at each check.
+        let broker = self.hook_decisions.clone();
+        let probe_session = session.clone();
+        owner.set_question_probe(Arc::new(move || {
+            broker
+                .get()
+                .is_some_and(|broker| broker.has_pending_for_session(&probe_session))
+        }));
+        // Retained queue receipts expire once agy's native queue no longer shows them.
+        let screens = self.terminal_screens.clone();
+        let queue_session = session.clone();
+        owner.set_queue_rows_probe(Arc::new(move || {
+            let terminal = screens.lock().unwrap().get(&queue_session).cloned()?;
+            native_queue_rows(&terminal, TuiSubmitStrategy::Antigravity)
+        }));
+        let terminal = self.terminal_screen(session);
+        self.with_antigravity_owner(session, &owner, || {
+            self.transport.bind(
+                session.clone(),
+                Arc::new(AntigravityNativeHarness {
+                    model_choice: Arc::default(),
+                    input,
+                    completion: owner.clone(),
+                    terminal,
+                }),
+            )
+        })
+        .ok_or_else(|| PtyError::Io("native observation binding was replaced during launch".into()))
     }
 
     /// Backend kind currently bound to a local headed runtime.
@@ -1452,6 +6104,17 @@ impl PtySupervisor {
             .unwrap()
             .get(id)
             .map(|backend| backend.kind())
+    }
+
+    pub(crate) fn existing_claude_turn_completion(
+        &self,
+        session: &SessionId,
+    ) -> Option<Arc<ClaudeTurnCompletion>> {
+        self.claude_completions
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
     }
 
     pub(crate) fn claude_turn_completion(&self, session: &SessionId) -> Arc<ClaudeTurnCompletion> {
@@ -1473,10 +6136,12 @@ impl PtySupervisor {
             return None;
         }
         let paths = ClaudeNativeBridgePaths::new(&default_nexus_state_dir(), session);
-        let owner = Arc::new(ClaudeTurnCompletion::new(
-            claude_native_resume_id_from_tail(args).map(str::to_string),
-            Some(paths.hook_log_path),
-        ));
+        let resume_seed = claude_native_resume_id_from_tail(args).map(str::to_string);
+        let owner = Arc::new(if resume_seed.is_some() {
+            ClaudeTurnCompletion::for_resume(resume_seed, Some(paths.hook_log_path))
+        } else {
+            ClaudeTurnCompletion::new(None, Some(paths.hook_log_path))
+        });
         if let Some(old) = self
             .claude_completions
             .lock()
@@ -1513,6 +6178,61 @@ impl PtySupervisor {
         owner: Arc<ClaudeTurnCompletion>,
         input: Arc<dyn HarnessInput>,
     ) -> Result<(), PtyError> {
+        // Hold input while Claude asks a question or permission for this session. The broker
+        // may be attached after launch, so the probe reads it at each check.
+        let broker = self.hook_decisions.clone();
+        let probe_session = session.clone();
+        owner.set_question_probe(Arc::new(move || {
+            broker
+                .get()
+                .is_some_and(|broker| broker.has_pending_for_session(&probe_session))
+        }));
+        // Retained queue receipts expire once Claude's native queue no longer shows them.
+        let screens = self.terminal_screens.clone();
+        let queue_session = session.clone();
+        owner.set_queue_rows_probe(Arc::new(move || {
+            let terminal = screens.lock().unwrap().get(&queue_session).cloned()?;
+            native_queue_rows(&terminal, TuiSubmitStrategy::Claude)
+        }));
+        // A retained queue receipt whose text is back in the composer (Claude's Esc, the
+        // operator's Up) is not gone from Claude: never swept while it shows there.
+        let screens = self.terminal_screens.clone();
+        let composer_session = session.clone();
+        owner.set_composer_probe(Arc::new(move |text: &str| {
+            let Some(terminal) = screens.lock().unwrap().get(&composer_session).cloned() else {
+                return false;
+            };
+            composer_shows_queued_text(&terminal, text)
+        }));
+        if let Some(store) = self.runtime_store.clone() {
+            let persist_session = session.clone();
+            owner.set_model_effort_persister(Arc::new(
+                move |model: String, effort: Option<String>| {
+                    let store = store.clone();
+                    let session = persist_session.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            if let Err(err) = ClaudeRuntimeStateRepo::new(&store)
+                                .set_configured_model_effort(
+                                    &session,
+                                    Some(&model),
+                                    effort.as_deref(),
+                                    true,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    target: "nexus::pty_supervisor",
+                                    session = %session,
+                                    error = %err,
+                                    "failed to persist confirmed Claude model/effort selection"
+                                );
+                            }
+                        });
+                    }
+                },
+            ));
+        }
         self.with_claude_owner(session, &owner, || {
             self.transport.bind(
                 session.clone(),
@@ -1523,55 +6243,6 @@ impl PtySupervisor {
             )
         })
         .ok_or_else(|| PtyError::Io("native observation binding was replaced during launch".into()))
-    }
-
-    /// Snapshot Claude's hook log before a cold respawn. Delivery waits for a newly appended
-    /// SessionStart record, so terminal text cannot be injected into a resumed TUI before Claude
-    /// has installed its prompt handler.
-    pub(crate) fn arm_claude_startup_wait(&self, session: &SessionId) {
-        let paths = ClaudeNativeBridgePaths::new(&default_nexus_state_dir(), session);
-        let offset = std::fs::metadata(&paths.hook_log_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        self.claude_startup_markers
-            .lock()
-            .unwrap()
-            .insert(session.clone(), (paths.hook_log_path, offset));
-    }
-
-    pub(crate) fn wait_for_claude_startup(&self, session: &SessionId) -> Result<(), String> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let Some((hook_log, offset)) = self.claude_startup_markers.lock().unwrap().remove(session)
-        else {
-            return Ok(());
-        };
-        let deadline = Instant::now() + Duration::from_secs(75);
-        loop {
-            let started = std::fs::File::open(&hook_log)
-                .ok()
-                .and_then(|mut file| {
-                    file.seek(SeekFrom::Start(offset)).ok()?;
-                    let mut appended = String::new();
-                    file.read_to_string(&mut appended).ok()?;
-                    Some(appended.contains("\"event\":\"SessionStart\""))
-                })
-                .unwrap_or(false);
-            if started {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(
-                    "Claude native resume did not emit SessionStart before input-ready timeout"
-                        .to_string(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    pub(crate) fn clear_claude_startup_wait(&self, session: &SessionId) {
-        self.claude_startup_markers.lock().unwrap().remove(session);
     }
 
     /// Output stream for the bound local PTY backend.
@@ -1588,6 +6259,178 @@ impl PtySupervisor {
     /// Raw PTY and tmux-backed headed runtimes bind this side-channel. ACP/headless runtimes do not.
     pub fn terminal_endpoint(&self, id: &SessionId) -> Option<TerminalSocketEndpoint> {
         self.terminal.endpoint(id)
+    }
+
+    /// Key-only history for the runtime's live terminal binding.
+    fn operator_input_probe(&self) -> nexus_harness_core::OperatorInputProbe {
+        use nexus_harness_core::OperatorInputObservation::{Observed, Unavailable};
+
+        let terminal = self.terminal.clone();
+        Arc::new(move |runtime_id: &str| {
+            terminal
+                .key_input_snapshot(&SessionId(runtime_id.to_string()))
+                .map_or(Unavailable, |(incarnation, last_key_input_at)| Observed {
+                    incarnation,
+                    last_key_input_at,
+                })
+        })
+    }
+
+    /// Daemon-owned live screen model for a bound headed runtime, when present.
+    pub fn terminal_screen(&self, id: &SessionId) -> Option<Arc<ScreenModelBackend>> {
+        self.terminal_screens.lock().unwrap().get(id).cloned()
+    }
+
+    /// Snapshot all currently bound headed screen models alongside their setup-screen kind.
+    pub fn headed_screens(&self) -> Vec<(SessionId, Arc<ScreenModelBackend>, SetupScreenKind)> {
+        let screens = self.terminal_screens.lock().unwrap();
+        let kinds = self.setup_screen_kinds.lock().unwrap();
+        screens
+            .iter()
+            .map(|(session, screen)| {
+                let kind = kinds.get(session).copied().unwrap_or(SetupScreenKind::None);
+                (session.clone(), screen.clone(), kind)
+            })
+            .collect()
+    }
+
+    /// Explicitly record which setup-screen detector applies to a bound headed session.
+    pub fn set_setup_screen_kind(&self, session: &SessionId, kind: SetupScreenKind) {
+        self.setup_screen_kinds
+            .lock()
+            .unwrap()
+            .insert(session.clone(), kind);
+    }
+
+    /// Whether `id` is a headed app-server terminal session whose bound terminal screen is
+    /// currently held on an interactive setup/sign-in screen (preserving hysteresis across blank
+    /// or recovering frames once `waiting_for_setup` is active).
+    pub(crate) fn codex_setup_screen_held(&self, id: &SessionId) -> bool {
+        let is_app_server_terminal = self.setup_screen_kinds.lock().unwrap().get(id).copied()
+            == Some(SetupScreenKind::AppServerTerminal);
+        if !is_app_server_terminal {
+            return false;
+        }
+        let Some(screen) = self.terminal_screen(id) else {
+            return false;
+        };
+        if !screen.input_screen_available() {
+            return screen.is_waiting_for_setup();
+        }
+        let contents = screen.contents();
+        if nexus_pty::detect_codex_setup_screen(&contents).is_some() {
+            screen.set_waiting_for_setup(true);
+            return true;
+        }
+        if nexus_pty::codex_prompt_rendered(&contents) {
+            return false;
+        }
+        screen.is_waiting_for_setup()
+    }
+
+    /// Whether `id` is a headed app-server terminal session whose live terminal screen currently
+    /// displays a detected setup/sign-in screen.
+    pub(crate) fn codex_setup_screen_visible(&self, id: &SessionId) -> bool {
+        let is_app_server_terminal = self.setup_screen_kinds.lock().unwrap().get(id).copied()
+            == Some(SetupScreenKind::AppServerTerminal);
+        if !is_app_server_terminal {
+            return false;
+        }
+        let Some(screen) = self.terminal_screen(id) else {
+            return false;
+        };
+        screen.input_screen_available()
+            && nexus_pty::detect_codex_setup_screen(&screen.contents()).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn bind_codex_test_terminal(
+        &self,
+        session: &SessionId,
+        backend: Arc<dyn TerminalBackend>,
+    ) -> Result<Arc<ScreenModelBackend>, PtyError> {
+        let terminal =
+            self.bind_terminal_backend(session, backend, RepaintWitness::SettledFrame)?;
+        self.set_setup_screen_kind(session, SetupScreenKind::AppServerTerminal);
+        Ok(terminal)
+    }
+
+    /// Reserve the composer input lane for a pending Lens operator prompt ahead of held bus input.
+    pub fn reserve_operator_retry_for_session(&self, session: &SessionId, hold: Duration) {
+        if let Some(completion) = self
+            .claude_completions
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+        {
+            completion.reserve_operator_retry(hold);
+        }
+        if let Some(completion) = self
+            .antigravity_completions
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+        {
+            completion.reserve_operator_retry(hold);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn bind_claude_test_terminal(
+        &self,
+        session: &SessionId,
+        backend: Arc<dyn TerminalBackend>,
+        input: Arc<dyn HarnessInput>,
+    ) -> Result<(Arc<ScreenModelBackend>, Arc<ClaudeTurnCompletion>), PtyError> {
+        let terminal = self.bind_terminal_backend(
+            session,
+            backend,
+            RepaintWitness::FullWidthComposer(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy),
+        )?;
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native-test".into()), None));
+        if let Some(old) = self
+            .claude_completions
+            .lock()
+            .unwrap()
+            .insert(session.clone(), completion.clone())
+        {
+            old.invalidate();
+        }
+        self.bind_claude_input(
+            session,
+            completion.clone(),
+            Arc::new(ClaudeRawPtyInput {
+                input,
+                terminal: terminal.clone(),
+                completion: completion.clone(),
+            }),
+        )?;
+        Ok((terminal, completion))
+    }
+
+    pub(crate) fn bus_delivery_waiting_on_question(&self, id: &SessionId) -> bool {
+        let waiting = self
+            .hook_decisions
+            .get()
+            .is_some_and(|broker| broker.has_pending_for_session(id));
+        if let Some(terminal) = self.terminal_screen(id) {
+            terminal.set_waiting_on_question(waiting);
+        }
+        waiting
+    }
+
+    /// Active waiting-delivery / draft-restore notice surfaced for a bound headed runtime.
+    pub fn waiting_delivery_notice(&self, id: &SessionId) -> Option<String> {
+        self.terminal.waiting_delivery_notice(id)
+    }
+
+    /// Active `'delivery stuck'` reason surfaced for a bound headed runtime when an unreadable
+    /// composer blocked delivery past its alert threshold.
+    pub fn delivery_stuck_reason(&self, id: &SessionId) -> Option<String> {
+        self.terminal_screen(id)
+            .and_then(|screen| screen.delivery_stuck_reason())
     }
 
     /// Whether `id` is backed by the headed OpenCode native-plugin bridge.
@@ -1607,32 +6450,594 @@ impl PtySupervisor {
             .with_current_model_binding(reporting, callback)
     }
 
-    /// Adopt an already-running daemon-owned tmux harness after a daemon restart.
-    ///
-    /// Launches use deterministic tmux socket/session names derived from the Nexus session id. When
-    /// the daemon process restarts, the tmux process can still be alive but absent from this
-    /// supervisor's in-memory maps; adoption reconstructs the [`TmuxHarness`] handle and re-binds it
-    /// to [`PtyTransport`] without relaunching the agent.
-    ///
-    /// This is correct only for runtimes whose input is the tmux pane. Structured headed runtimes
-    /// such as OpenCode's native-plugin bridge must relaunch their bridge instead of adopting tmux
-    /// as the turn input, otherwise a daemon restart leaves delivery pointed at a stale pane while
-    /// the completion callback belongs to the dead daemon.
-    pub fn adopt_pty_backend(
+    pub(crate) fn plugin_model_profile(&self) -> nexus_agent::adapter::NativeModelReportingProfile {
+        nexus_agent::adapter::opencode::native::model_profile()
+    }
+
+    pub(crate) fn reattach_opencode_plugin_model(
         &self,
         session: &SessionId,
-        cwd: &str,
-        runtime: HeadedRuntimeKind,
-    ) -> Result<(), PtyError> {
-        if self.pty_backends.lock().unwrap().contains_key(session) {
+        reporting: nexus_agent::adapter::NativeModelReporting,
+    ) -> Option<String> {
+        let bridges = self.opencode_plugins.lock().unwrap();
+        bridges.get(session)?.reattach_model_reporting(reporting)
+    }
+
+    /// Read-only probe of canonical `mux-host` ownership for `session`.
+    ///
+    /// Never modifies or deletes any manifest.
+    pub(crate) async fn probe_mux_owner(&self, session: &SessionId) -> nexus_mux::MuxOwnerProbe {
+        let nexus_home = default_nexus_state_dir();
+        nexus_mux::probe_canonical_owner(&nexus_home, &session.0, Duration::from_secs(2)).await
+    }
+
+    /// Remove a provably dead stale manifest for `session`.
+    pub(crate) fn remove_stale_mux_manifest(&self, session: &SessionId) {
+        let nexus_home = default_nexus_state_dir();
+        if let Err(err) = nexus_mux::remove_manifest(&nexus_home, &session.0) {
+            tracing::warn!(
+                target: "nexus::revive",
+                session = %session,
+                error = %err,
+                "failed to remove stale mux manifest"
+            );
+        }
+    }
+
+    /// Safely stop a verified stale `v2` `mux-host` viewer whose upstream `codex app-server`
+    /// is confirmed dead, and verify `probe_mux_owner` reaches `NoOwner` before returning `Ok(())`.
+    /// Never stops `v1` legacy hosts or `std::process::id()`, and enforces one total budget across
+    /// upstream revalidation, viewer RPC kill, kernel-attested scope stop, and PID signaling.
+    pub(crate) async fn stop_verified_stale_v2_mux_owner(
+        &self,
+        session: &SessionId,
+        expected: &nexus_mux::MuxManifest,
+        upstream_sock: &Path,
+        expected_witness: &nexus_harness_codex::AppServerDeathWitness,
+    ) -> Result<(), String> {
+        const STALE_V2_TEARDOWN_BUDGET: Duration = Duration::from_secs(4);
+        let proof = StaleCodexUpstreamProof::DeadWitness(expected_witness.clone());
+        self.stop_verified_stale_v2_mux_owner_inner(
+            session,
+            expected,
+            upstream_sock,
+            &proof,
+            STALE_V2_TEARDOWN_BUDGET,
+        )
+        .await
+    }
+
+    pub(crate) async fn stop_verified_stale_v2_mux_owner_with_proof(
+        &self,
+        session: &SessionId,
+        expected: &nexus_mux::MuxManifest,
+        upstream_sock: &Path,
+        proof: &StaleCodexUpstreamProof,
+    ) -> Result<(), String> {
+        const STALE_V2_TEARDOWN_BUDGET: Duration = Duration::from_secs(4);
+        self.stop_verified_stale_v2_mux_owner_inner(
+            session,
+            expected,
+            upstream_sock,
+            proof,
+            STALE_V2_TEARDOWN_BUDGET,
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn stop_verified_stale_v2_mux_owner_with_budget(
+        &self,
+        session: &SessionId,
+        expected: &nexus_mux::MuxManifest,
+        upstream_sock: &Path,
+        expected_witness: &nexus_harness_codex::AppServerDeathWitness,
+        budget: Duration,
+    ) -> Result<(), String> {
+        let proof = StaleCodexUpstreamProof::DeadWitness(expected_witness.clone());
+        self.stop_verified_stale_v2_mux_owner_inner(
+            session,
+            expected,
+            upstream_sock,
+            &proof,
+            budget,
+        )
+        .await
+    }
+
+    async fn revalidate_upstream_death_witness(
+        session: &SessionId,
+        upstream_sock: &Path,
+        proof: &StaleCodexUpstreamProof,
+        deadline: tokio::time::Instant,
+        budget: Duration,
+        stage: &str,
+    ) -> Result<(), String> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "stale v2 mux-host viewer teardown for session {} timed out after {:?} ({stage})",
+                session, budget
+            ));
+        }
+        let (upstream_state, peer_pid) = tokio::time::timeout_at(
+            deadline,
+            nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(upstream_sock),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "upstream codex socket probe timed out ({stage}) for session {}",
+                session
+            )
+        })?;
+        match proof {
+            StaleCodexUpstreamProof::DeadWitness(expected_witness) => match upstream_state {
+                nexus_harness_codex::SocketProbeState::AbsentOrRefused => {
+                    Self::assert_upstream_witness_matches(session, upstream_sock, proof, stage)
+                }
+                nexus_harness_codex::SocketProbeState::Live => {
+                    if nexus_harness_codex::is_shared_app_server_socket(upstream_sock)
+                        && peer_pid.is_some_and(|p| p != expected_witness.pid)
+                        && nexus_harness_codex::CodexAppServer::is_death_witness_still_dead(
+                            expected_witness,
+                        )
+                    {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "upstream codex app-server socket {} recovered ({stage}) for session {}",
+                            upstream_sock.display(),
+                            session
+                        ))
+                    }
+                }
+                nexus_harness_codex::SocketProbeState::Uncertain(reason) => Err(format!(
+                    "upstream codex app-server socket {} became uncertain ({reason}) ({stage}) for session {}",
+                    upstream_sock.display(),
+                    session
+                )),
+            },
+            StaleCodexUpstreamProof::ReplacedSharedServer { dead_recorded_pid } => {
+                if !nexus_harness_codex::is_shared_app_server_socket(upstream_sock) {
+                    return Err(format!(
+                        "refusing shared-server replacement teardown on non-shared socket {} ({stage}) for session {}",
+                        upstream_sock.display(),
+                        session
+                    ));
+                }
+                Self::assert_upstream_witness_matches(session, upstream_sock, proof, stage)?;
+                match upstream_state {
+                    nexus_harness_codex::SocketProbeState::Live
+                        if peer_pid.is_some_and(|p| p != *dead_recorded_pid) =>
+                    {
+                        Ok(())
+                    }
+                    nexus_harness_codex::SocketProbeState::AbsentOrRefused => Ok(()),
+                    nexus_harness_codex::SocketProbeState::Live => Err(format!(
+                        "recorded shared codex app-server pid {} is still serving {} ({stage}) for session {}",
+                        dead_recorded_pid,
+                        upstream_sock.display(),
+                        session
+                    )),
+                    nexus_harness_codex::SocketProbeState::Uncertain(reason) => Err(format!(
+                        "upstream shared codex socket {} became uncertain ({reason}) ({stage}) for session {}",
+                        upstream_sock.display(),
+                        session
+                    )),
+                }
+            }
+        }
+    }
+
+    fn assert_upstream_witness_matches(
+        session: &SessionId,
+        upstream_sock: &Path,
+        proof: &StaleCodexUpstreamProof,
+        stage: &str,
+    ) -> Result<(), String> {
+        match proof {
+            StaleCodexUpstreamProof::DeadWitness(expected_witness) => {
+                match nexus_harness_codex::CodexAppServer::recorded_process_status(upstream_sock) {
+                    nexus_harness_codex::RecordedProcessStatus::ProvenDead(witness)
+                        if witness == *expected_witness =>
+                    {
+                        Ok(())
+                    }
+                    nexus_harness_codex::RecordedProcessStatus::Alive(ids)
+                        if nexus_harness_codex::is_shared_app_server_socket(upstream_sock)
+                            && ids.os_pid != expected_witness.pid
+                            && nexus_harness_codex::CodexAppServer::is_death_witness_still_dead(
+                                expected_witness,
+                            ) =>
+                    {
+                        Ok(())
+                    }
+                    nexus_harness_codex::RecordedProcessStatus::ProvenDead(_) => Err(format!(
+                        "upstream app-server.pid death witness changed ({stage}) for session {}",
+                        session
+                    )),
+                    nexus_harness_codex::RecordedProcessStatus::Alive(ids) => Err(format!(
+                        "upstream codex app-server process (pid={}, pgid={}) recovered ({stage}) for session {}",
+                        ids.os_pid, ids.os_pgid, session
+                    )),
+                    nexus_harness_codex::RecordedProcessStatus::Unknown(reason) => Err(format!(
+                        "upstream app-server.pid became unknown ({reason}) ({stage}) for session {}",
+                        session
+                    )),
+                }
+            }
+            StaleCodexUpstreamProof::ReplacedSharedServer { dead_recorded_pid } => {
+                if !matches!(
+                    nexus_common::process_ids::probe_process_identity(*dead_recorded_pid),
+                    nexus_common::process_ids::ProcessIdentityProbe::NotFound
+                ) {
+                    return Err(format!(
+                        "recorded previous shared codex app-server pid {} is not proven dead ({stage}) for session {}",
+                        dead_recorded_pid, session
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn stop_verified_stale_v2_mux_owner_inner(
+        &self,
+        session: &SessionId,
+        expected: &nexus_mux::MuxManifest,
+        upstream_sock: &Path,
+        expected_witness: &StaleCodexUpstreamProof,
+        budget: Duration,
+    ) -> Result<(), String> {
+        if expected.protocol_version != nexus_mux::PROTOCOL_VERSION {
+            return Err(format!(
+                "refusing to stop non-v2 mux viewer for session {} (protocol_version={})",
+                session, expected.protocol_version
+            ));
+        }
+        if expected.pid == std::process::id() {
+            return Err(format!(
+                "refusing to stop mux viewer for session {} whose pid {} matches current daemon",
+                session, expected.pid
+            ));
+        }
+
+        let deadline = tokio::time::Instant::now() + budget;
+        let remaining_or_err = || {
+            deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|rem| !rem.is_zero())
+                .ok_or_else(|| {
+                    format!(
+                        "stale v2 mux-host viewer teardown for session {} timed out after {:?}",
+                        session, budget
+                    )
+                })
+        };
+
+        let _ = remaining_or_err()?;
+        let current_probe = tokio::time::timeout_at(deadline, self.probe_mux_owner(session))
+            .await
+            .map_err(|_| {
+                format!(
+                    "stale v2 mux-host viewer probe for session {} timed out within {:?}",
+                    session, budget
+                )
+            })?;
+        let current = match current_probe {
+            nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => manifest,
+            nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                if stale_manifest {
+                    self.remove_stale_mux_manifest(session);
+                }
+                return Ok(());
+            }
+            nexus_mux::MuxOwnerProbe::LiveUnverified { reason, .. } => {
+                return Err(format!(
+                    "cannot stop stale v2 mux viewer for session {}: ownership unverified ({reason})",
+                    session
+                ));
+            }
+        };
+        if current.protocol_version != nexus_mux::PROTOCOL_VERSION
+            || current.pid != expected.pid
+            || current.token != expected.token
+        {
+            return Err(format!(
+                "mux viewer ownership changed for session {} before stale v2 teardown (expected pid={}, found pid={}, protocol={})",
+                session, expected.pid, current.pid, current.protocol_version
+            ));
+        }
+        #[cfg(unix)]
+        let expected_viewer_ident = process_identity_for_pid(current.pid).filter(|i| i.is_live);
+
+        // Revalidate upstream death right at the destructive boundary before touching the viewer.
+        Self::revalidate_upstream_death_witness(
+            session,
+            upstream_sock,
+            expected_witness,
+            deadline,
+            budget,
+            "before stale v2 viewer teardown",
+        )
+        .await?;
+
+        if let Ok(rem) = remaining_or_err() {
+            if let Ok(Ok((client, _hello, _snapshot, mut events))) = tokio::time::timeout(
+                rem,
+                nexus_mux::MuxClient::connect(
+                    &current.socket_path,
+                    &current.token,
+                    nexus_mux::ClientRole::Daemon,
+                ),
+            )
+            .await
+            {
+                // Revalidate after MuxClient::connect / Hello / snapshot handshake so an upstream
+                // recovery or PID-file replacement during connect vetoes ClientFrame::Kill.
+                Self::revalidate_upstream_death_witness(
+                    session,
+                    upstream_sock,
+                    expected_witness,
+                    deadline,
+                    budget,
+                    "after mux handshake before kill",
+                )
+                .await?;
+                Self::assert_upstream_witness_matches(
+                    session,
+                    upstream_sock,
+                    expected_witness,
+                    "immediately before mux kill",
+                )?;
+                if let Ok(Ok(())) = tokio::time::timeout_at(deadline, client.kill()).await {
+                    let wait_cap = deadline.min(tokio::time::Instant::now() + Duration::from_millis(600));
+                    while tokio::time::Instant::now() < wait_cap {
+                        match tokio::time::timeout_at(wait_cap, events.recv()).await {
+                            Ok(Some(nexus_mux::MuxStreamEvent::Exit { .. })) | Ok(None) => break,
+                            Ok(Some(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        let wait_until_no_owner = |cap: Duration| async move {
+            let sub_deadline = deadline.min(tokio::time::Instant::now() + cap);
+            while tokio::time::Instant::now() < sub_deadline {
+                match tokio::time::timeout_at(sub_deadline, self.probe_mux_owner(session)).await {
+                    Ok(nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest }) => {
+                        if stale_manifest {
+                            self.remove_stale_mux_manifest(session);
+                        }
+                        return true;
+                    }
+                    Ok(_) => {
+                        let sleep_until =
+                            sub_deadline.min(tokio::time::Instant::now() + Duration::from_millis(25));
+                        tokio::time::sleep_until(sleep_until).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            false
+        };
+
+        if tokio::time::Instant::now() < deadline
+            && wait_until_no_owner(Duration::from_millis(800)).await
+        {
             return Ok(());
         }
-        let harness = self.tmux_backend.adopt(session, cwd)?;
-        let claude_completion = if runtime == HeadedRuntimeKind::ClaudeNative {
+
+        #[cfg(target_os = "linux")]
+        if let Some(unit) = current.scope_unit.as_deref() {
+            if remaining_or_err().is_ok() {
+                let attested =
+                    nexus_harness_codex::app_server::supervisor::linux_scope_unit_for_pid(
+                        current.pid,
+                        "nexus-mux-",
+                    );
+                if attested.as_deref() == Some(unit) {
+                    Self::revalidate_upstream_death_witness(
+                        session,
+                        upstream_sock,
+                        expected_witness,
+                        deadline,
+                        budget,
+                        "before scope stop",
+                    )
+                    .await?;
+                    let rem = remaining_or_err()?;
+                    let _ = nexus_harness_codex::app_server::supervisor::stop_scope_unit_bounded_async(
+                        unit,
+                        rem.min(Duration::from_millis(1200)),
+                    )
+                    .await;
+                    if tokio::time::Instant::now() < deadline
+                        && wait_until_no_owner(Duration::from_secs(1)).await
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if tokio::time::Instant::now() < deadline
+            && current.pid > 0
+            && current.pid != std::process::id()
+        {
+            if let Some(ident) = expected_viewer_ident
+                .filter(|expected_id| process_identity_for_pid(current.pid) == Some(*expected_id))
+            {
+                Self::revalidate_upstream_death_witness(
+                    session,
+                    upstream_sock,
+                    expected_witness,
+                    deadline,
+                    budget,
+                    "before SIGTERM",
+                )
+                .await?;
+                Self::assert_upstream_witness_matches(
+                    session,
+                    upstream_sock,
+                    expected_witness,
+                    "immediately before SIGTERM",
+                )?;
+                if process_identity_for_pid(current.pid) == Some(ident) {
+                    if let Ok(pid) = libc::pid_t::try_from(ident.ids.os_pid) {
+                        // SAFETY: `pid > 0` and `pid != std::process::id()`, verified live via procfs
+                        // and upstream death witness re-verified immediately before signaling.
+                        unsafe {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() < deadline
+                    && !wait_until_no_owner(Duration::from_millis(800)).await
+                {
+                    Self::revalidate_upstream_death_witness(
+                        session,
+                        upstream_sock,
+                        expected_witness,
+                        deadline,
+                        budget,
+                        "before SIGKILL",
+                    )
+                    .await?;
+                    Self::assert_upstream_witness_matches(
+                        session,
+                        upstream_sock,
+                        expected_witness,
+                        "immediately before SIGKILL",
+                    )?;
+                    if process_identity_for_pid(current.pid) == Some(ident) {
+                        if let Ok(pid) = libc::pid_t::try_from(ident.ids.os_pid) {
+                            // SAFETY: `pid > 0` and `pid != std::process::id()`, exact identity and
+                            // upstream death witness re-verified immediately before signaling.
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                        if tokio::time::Instant::now() < deadline {
+                            let _ = wait_until_no_owner(Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = remaining_or_err()?;
+        let final_probe = tokio::time::timeout_at(deadline, self.probe_mux_owner(session))
+            .await
+            .map_err(|_| {
+                format!(
+                    "final mux-owner verification for session {} timed out within {:?}",
+                    session, budget
+                )
+            })?;
+        match final_probe {
+            nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                if stale_manifest {
+                    self.remove_stale_mux_manifest(session);
+                }
+                Ok(())
+            }
+            nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => Err(format!(
+                "stale v2 mux-host viewer for session {} (pid={}) did not release socket {}",
+                session, manifest.pid, manifest.socket_path
+            )),
+            nexus_mux::MuxOwnerProbe::LiveUnverified {
+                socket_path,
+                reason,
+                ..
+            } => Err(format!(
+                "stale v2 mux-host viewer for session {} left unverified socket {}: {}",
+                session, socket_path, reason
+            )),
+        }
+    }
+
+    /// Verify whether a live `nexus mux-host` process already owns `session` so boot
+    /// adoption can re-attach with zero SIGHUP and identical agent PID.
+    pub(crate) async fn verify_mux_session_alive(
+        &self,
+        session: &SessionId,
+    ) -> Result<bool, String> {
+        match self.probe_mux_owner(session).await {
+            nexus_mux::MuxOwnerProbe::LiveVerified { .. } => Ok(true),
+            nexus_mux::MuxOwnerProbe::LiveUnverified {
+                manifest: Some(m), ..
+            } if m.session_id != session.0 => Err(format!(
+                "mux manifest owned by {}, expected {}",
+                m.session_id, session.0
+            )),
+            nexus_mux::MuxOwnerProbe::LiveUnverified { reason, .. } => Err(reason),
+            nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                if stale_manifest {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        "existing mux-host is dead during adoption check; removing stale manifest for resume"
+                    );
+                    self.remove_stale_mux_manifest(session);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    pub(crate) async fn prepare_adopted_mux(
+        &self,
+        session: &SessionId,
+        runtime: HeadedRuntimeKind,
+    ) -> Result<UnpublishedAdoptedMux, PtyError> {
+        let nexus_home = default_nexus_state_dir();
+        let harness = MuxHarness::adopt(&nexus_home, &session.0)
+            .await
+            .map(Arc::new)
+            .map_err(PtyError::Spawn)?;
+        let claude_launch_cwd = if runtime == HeadedRuntimeKind::ClaudeNative {
+            if let Some(store) = &self.runtime_store {
+                ClaudeRuntimeStateRepo::new(store)
+                    .find_by_runtime_id(session)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.launch_cwd)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(UnpublishedAdoptedMux {
+            session: session.clone(),
+            runtime,
+            harness,
+            claude_launch_cwd,
+        })
+    }
+
+    pub(crate) fn publish_adopted_mux(&self, u: UnpublishedAdoptedMux) -> Result<(), PtyError> {
+        let (session, runtime, harness, claude_launch_cwd) =
+            (&u.session, u.runtime, u.harness, u.claude_launch_cwd);
+        let claude_completion = (runtime == HeadedRuntimeKind::ClaudeNative).then(|| {
             let paths = ClaudeNativeBridgePaths::new(&default_nexus_state_dir(), session);
             let owner = Arc::new(ClaudeTurnCompletion::for_adoption(Some(
                 paths.hook_log_path,
             )));
+            let mut env = Vec::new();
+            append_claude_config_env(&mut env, runtime);
+            owner.set_probe_context(
+                nexus_harness_claude::native::model_catalog::ClaudeProbeContext {
+                    cwd: claude_launch_cwd,
+                    env,
+                },
+            );
             if let Some(old) = self
                 .claude_completions
                 .lock()
@@ -1641,22 +7046,68 @@ impl PtySupervisor {
             {
                 old.invalidate();
             }
-            Some(owner)
-        } else {
-            None
-        };
-        self.bind_tmux_backend(session, harness.clone())?;
-        if runtime == HeadedRuntimeKind::ClaudeNative {
+            owner
+        });
+        let antigravity_completion = (runtime == HeadedRuntimeKind::AntigravityNative).then(|| {
+            let paths = AntigravityNativeBridgePaths::new(&antigravity_nexus_state_dir(), session);
+            let owner = Arc::new(AntigravityTurnCompletion::for_adoption(Some(
+                paths.hook_log_path,
+            )));
+            if let Some(old) = self
+                .antigravity_completions
+                .lock()
+                .unwrap()
+                .insert(session.clone(), owner.clone())
+            {
+                old.invalidate();
+            }
+            owner
+        });
+        let terminal = self.bind_pty_backend_for_witness(
+            session,
+            Arc::new(MuxPtyBackend {
+                harness: harness.clone(),
+            }) as Arc<dyn PtyBackend>,
+            repaint_witness_for(runtime),
+        )?;
+        let input_backend = harness as Arc<dyn HarnessInput>;
+        if let Some(owner) = claude_completion {
             self.bind_claude_input(
                 session,
-                claude_completion.expect("native adoption captured its owner"),
-                harness.clone(),
+                owner.clone(),
+                Arc::new(ClaudeRawPtyInput {
+                    input: input_backend,
+                    terminal,
+                    completion: owner,
+                }),
+            )?;
+        } else if let Some(owner) = antigravity_completion {
+            self.bind_antigravity_input(
+                session,
+                owner.clone(),
+                Arc::new(AntigravityRawPtyInput {
+                    input: input_backend,
+                    terminal,
+                    completion: owner,
+                }),
             )?;
         } else {
-            self.transport
-                .bind(session.clone(), harness.clone() as Arc<dyn HarnessInput>);
+            self.transport.bind(session.clone(), input_backend);
         }
         Ok(())
+    }
+
+    pub async fn adopt_pty_backend(
+        &self,
+        session: &SessionId,
+        _cwd: &str,
+        runtime: HeadedRuntimeKind,
+    ) -> Result<(), PtyError> {
+        if self.pty_backends.lock().unwrap().contains_key(session) {
+            return Ok(());
+        }
+        let u = self.prepare_adopted_mux(session, runtime).await?;
+        self.publish_adopted_mux(u)
     }
 
     /// Kill whichever backend is bound to `id` (raw PTY, tmux, codex app-server, or OpenCode plugin)
@@ -1664,17 +7115,31 @@ impl PtySupervisor {
     /// from tracking. Best-effort; returns whether a backend was found and killed without error.
     /// This is the harness-side of `admin.delete` / `admin.remove --kill`: it runs `tmux
     /// kill-session` so the claude/codex process actually terminates (a removed agent must not
-    /// keep running headless). For codex app-server sessions, the forwarder is aborted and the
-    /// subprocess is sent SIGTERM via `CodexAppServer::shutdown`.
+    /// keep running headless). Shared Codex sessions schedule native settlement before viewer
+    /// cleanup and return dispatch acknowledgement only; the shared server remains alive.
     pub fn kill(&self, id: &SessionId) -> bool {
+        if self.codex_bridge.is_shared_session(id) {
+            let viewer = self.capture_codex_viewer(id);
+            return self
+                .codex_bridge
+                .kill_shared_with_completion(id, move || viewer.finish());
+        }
+        self.subagents.clear_runtime(&id.0);
         if let Some(bridge) = self.native_gateways.lock().unwrap().remove(id) {
             bridge.revoke_model();
         }
         if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
+        if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
+            owner.invalidate();
+        }
         let mut killed = false;
+        self.transport.unbind(id);
         self.terminal.unbind(id);
+        self.terminal_screens.lock().unwrap().remove(id);
+        self.setup_screen_kinds.lock().unwrap().remove(id);
+        self.ctrl_c_guard.remove(id);
         if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
             killed |= backend.kill();
         }
@@ -1683,6 +7148,282 @@ impl PtySupervisor {
             killed = true;
         }
         killed | self.codex_bridge.kill(id)
+    }
+
+    /// Await the selected native teardown result. Shared Codex keeps its viewer/observer on
+    /// uncertainty and retires the captured viewer only after native terminal/idle proof.
+    pub async fn kill_and_wait(&self, id: &SessionId) -> bool {
+        if self.codex_bridge.is_shared_session(id) {
+            let viewer = self.capture_codex_viewer(id);
+            return self
+                .codex_bridge
+                .kill_shared_and_wait_with_completion(id, move || viewer.finish())
+                .await;
+        }
+        self.subagents.clear_runtime(&id.0);
+        if let Some(bridge) = self.native_gateways.lock().unwrap().remove(id) {
+            bridge.revoke_model();
+        }
+        if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
+            owner.invalidate();
+        }
+        if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
+            owner.invalidate();
+        }
+        let mut killed = false;
+        self.transport.unbind(id);
+        self.terminal.unbind(id);
+        self.terminal_screens.lock().unwrap().remove(id);
+        self.setup_screen_kinds.lock().unwrap().remove(id);
+        self.ctrl_c_guard.remove(id);
+        if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
+            killed |= backend.kill();
+        }
+        if let Some(bridge) = self.opencode_plugins.lock().unwrap().remove(id) {
+            bridge.shutdown();
+            killed = true;
+        }
+        killed | self.codex_bridge.kill_and_wait(id).await
+    }
+
+    /// Capture an exact incarnation witness for a session whose bound PTY harness is definitively
+    /// dead. Returns `None` if no PTY binding is present, if a Codex app-server bridge owns the
+    /// session (retired via `kill_and_wait`), or if the bound harness is still alive.
+    pub(crate) fn capture_dead_binding_snapshot(
+        &self,
+        id: &SessionId,
+    ) -> Option<DeadBindingSnapshot> {
+        if self.codex_bridge.has(id) {
+            return None;
+        }
+        let binding = self.transport.current_binding(id)?;
+        if binding.is_alive() {
+            return None;
+        }
+        let native_gateway = self.native_gateways.lock().unwrap().get(id).cloned();
+        let claude_completion = self.claude_completions.lock().unwrap().get(id).cloned();
+        let antigravity_completion = self
+            .antigravity_completions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned();
+        let terminal_backend = self.terminal.current_backend(id);
+        let screen = self.terminal_screens.lock().unwrap().get(id).cloned();
+        let backend = self.pty_backends.lock().unwrap().get(id).cloned();
+
+        // Re-verify the transport binding did not rotate while capturing satellite handles.
+        let still_current = self
+            .transport
+            .current_binding(id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &binding));
+        if !still_current || binding.is_alive() {
+            return None;
+        }
+        Some(DeadBindingSnapshot {
+            binding,
+            native_gateway,
+            claude_completion,
+            antigravity_completion,
+            terminal_backend,
+            screen,
+            backend,
+        })
+    }
+
+    /// Conditionally retire only the exact incarnation captured in `snap`.
+    ///
+    /// If a replacement binding has already been registered for `id`, returns `false` without
+    /// touching any map belonging to the replacement incarnation. When the captured dead backend
+    /// is removed, invokes `backend.kill()` so any surviving wrapper/mux-host descendant is
+    /// explicitly reaped instead of silently dropped.
+    pub(crate) fn reap_dead_snapshot(&self, id: &SessionId, snap: &DeadBindingSnapshot) -> bool {
+        if !self.transport.unbind_if_current(id, &snap.binding) {
+            return false;
+        }
+        if let Some(expected) = &snap.native_gateway {
+            let removed = {
+                let mut map = self.native_gateways.lock().unwrap();
+                if map.get(id).is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+                    map.remove(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(bridge) = removed {
+                bridge.revoke_model();
+            }
+        }
+        if let Some(expected) = &snap.claude_completion {
+            let removed = {
+                let mut map = self.claude_completions.lock().unwrap();
+                if map.get(id).is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+                    map.remove(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(owner) = removed {
+                owner.invalidate();
+            }
+        }
+        if let Some(expected) = &snap.antigravity_completion {
+            let removed = {
+                let mut map = self.antigravity_completions.lock().unwrap();
+                if map.get(id).is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+                    map.remove(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(owner) = removed {
+                owner.invalidate();
+            }
+        }
+        if let Some(expected) = &snap.terminal_backend {
+            self.terminal.unbind_if_same(id, expected);
+        }
+        if let Some(expected) = &snap.screen {
+            let mut map = self.terminal_screens.lock().unwrap();
+            if map.get(id).is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+                map.remove(id);
+            }
+        }
+        if let Some(expected) = &snap.backend {
+            let removed = {
+                let mut map = self.pty_backends.lock().unwrap();
+                if map.get(id).is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+                    map.remove(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(backend) = removed {
+                let _ = backend.kill();
+            }
+        }
+        if !self.transport.is_bound(id) {
+            self.subagents.clear_runtime(&id.0);
+            self.setup_screen_kinds.lock().unwrap().remove(id);
+            self.ctrl_c_guard.remove(id);
+        }
+        true
+    }
+
+    /// Release daemon-side bindings (`ScreenModelBackend`, PTY backend handle, terminal socket,
+    /// completion owner, and cooldown state) for a session whose bound harness is definitively
+    /// dead, without disturbing any live or freshly revived incarnation.
+    pub(crate) fn reap_dead_session(&self, id: &SessionId) -> bool {
+        let Some(snap) = self.capture_dead_binding_snapshot(id) else {
+            return false;
+        };
+        self.reap_dead_snapshot(id, &snap)
+    }
+
+    /// Snapshot counts of retained PTY backends and daemon-side terminal screen models.
+    pub fn memory_stats(&self) -> (usize, usize) {
+        let backends = self.pty_backends.lock().unwrap().len();
+        let screens = self.terminal_screens.lock().unwrap().len();
+        (backends, screens)
+    }
+
+    /// Detach a survivable (transient systemd-scoped and currently live) `codex app-server`
+    /// during daemon shutdown without signaling it or unlinking `codex.sock` / `app-server.pid`.
+    pub(crate) fn detach_codex_for_shutdown(&self, id: &SessionId) -> bool {
+        self.codex_bridge.detach_for_shutdown(id)
+    }
+
+    /// Finalize all remaining `codex_bridge` sessions and shared `codex app-server` slots at the
+    /// end of graceful daemon shutdown: survivable scoped shared servers detach cleanly for boot
+    /// adoption while non-scoped shared servers and remaining exclusive handles are terminated.
+    pub(crate) async fn kill_remaining_codex_for_shutdown(&self) -> usize {
+        self.codex_bridge.finalize_for_shutdown().await
+    }
+
+    /// Detach one tracked backend during graceful daemon shutdown.
+    ///
+    /// Standalone headed `mux-host` backends and survivable systemd-scoped `codex-appserver`
+    /// backends (plus their companion `mux-host` viewers) detach without killing live processes so
+    /// boot adoption reattaches them; non-scoped `codex-appserver` and `opencode-plugin` tear down
+    /// both the bridge and their companion viewer `mux-host`.
+    pub async fn detach_for_shutdown(&self, id: &SessionId, force_kill_viewer: bool) -> bool {
+        // A direct graceful-detach call has not necessarily pre-detached its shared native
+        // owner. Only a positively survivable owner may skip native-first retirement.
+        let shared = self.codex_bridge.is_shared_session(id);
+        let shared_detached =
+            shared && !force_kill_viewer && self.codex_bridge.detach_for_shutdown(id);
+        if shared && !shared_detached {
+            return self.kill_and_wait(id).await;
+        }
+
+        if let Some(bridge) = self.native_gateways.lock().unwrap().remove(id) {
+            bridge.revoke_model();
+        }
+        if let Some(owner) = self.claude_completions.lock().unwrap().remove(id) {
+            owner.invalidate();
+        }
+        if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
+            owner.invalidate();
+        }
+        let mut detached = false;
+        self.transport.unbind(id);
+        self.terminal.unbind(id);
+        self.terminal_screens.lock().unwrap().remove(id);
+        self.setup_screen_kinds.lock().unwrap().remove(id);
+        self.ctrl_c_guard.remove(id);
+        let codex_had_session = shared_detached || self.codex_bridge.has(id);
+        let codex_detached = if shared_detached {
+            true
+        } else if !force_kill_viewer && codex_had_session {
+            self.codex_bridge.detach_for_shutdown(id)
+        } else {
+            false
+        };
+        let kill_viewer = force_kill_viewer
+            || (codex_had_session && !codex_detached)
+            || self.opencode_plugins.lock().unwrap().contains_key(id);
+        let mut wait_viewer_cleanup = false;
+        if let Some(backend) = self.pty_backends.lock().unwrap().remove(id) {
+            if kill_viewer {
+                let killed = backend.kill();
+                detached |= killed;
+                wait_viewer_cleanup = killed;
+            } else {
+                detached |= backend.detach_for_shutdown();
+            }
+        }
+        if let Some(bridge) = self.opencode_plugins.lock().unwrap().remove(id) {
+            bridge.shutdown();
+            detached = true;
+        }
+        let codex_killed = if codex_detached {
+            false
+        } else {
+            self.codex_bridge.kill_and_wait(id).await
+        };
+        if wait_viewer_cleanup {
+            let nexus_home = default_nexus_state_dir();
+            let sock = nexus_mux::mux_socket_path(&nexus_home, &id.0);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let manifest_gone = matches!(
+                    nexus_mux::read_manifest(&nexus_home, &id.0),
+                    Ok(None) | Err(_)
+                );
+                #[cfg(unix)]
+                let socket_gone = !Path::new(&sock).exists();
+                #[cfg(not(unix))]
+                let socket_gone = {
+                    let _ = &sock;
+                    true
+                };
+                if manifest_gone && socket_gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        detached | codex_detached | codex_killed
     }
 
     /// Kill EVERY tracked harness backend (raw PTY + tmux + codex app-server + OpenCode plugin) and clear tracking.
@@ -1695,7 +7436,12 @@ impl PtySupervisor {
         for (_, owner) in self.claude_completions.lock().unwrap().drain() {
             owner.invalidate();
         }
+        for (_, owner) in self.antigravity_completions.lock().unwrap().drain() {
+            owner.invalidate();
+        }
         self.terminal.clear();
+        self.terminal_screens.lock().unwrap().clear();
+        self.setup_screen_kinds.lock().unwrap().clear();
         let backends: Vec<_> = self
             .pty_backends
             .lock()
@@ -1724,10 +7470,107 @@ impl PtySupervisor {
         n
     }
 
+    pub(crate) fn session_liveness(&self) -> Vec<(SessionId, bool)> {
+        let mut sessions: std::collections::HashSet<_> =
+            self.pty_backends.lock().unwrap().keys().cloned().collect();
+        sessions.extend(self.codex_bridge.tracked_sessions());
+        sessions
+            .into_iter()
+            .filter_map(|id| {
+                let alive = self.bound_harness_alive(&id)?;
+                Some((id, alive))
+            })
+            .collect()
+    }
+
+    /// Local tracking snapshot only; absence is not a claim that an external process exited.
+    /// Read maps separately so no viewer-map lock is held while taking a bridge-owner lock.
+    pub(crate) fn has_tracked_backend(&self, session: &SessionId) -> bool {
+        let codex = self.codex_bridge.has(session);
+        let pty = self.pty_backends.lock().unwrap().contains_key(session);
+        let plugin = self.opencode_plugins.lock().unwrap().contains_key(session);
+        let gateway = self.native_gateways.lock().unwrap().contains_key(session);
+        let input = self.transport.harness_for(session).is_ok();
+        codex || pty || plugin || gateway || input
+    }
+
+    /// Process behind the local terminal, when this supervisor has a binding for it.
+    /// A viewer or a socket listener can outlive the agent it displays.
+    pub(crate) fn bound_harness_alive(&self, session: &SessionId) -> Option<bool> {
+        if self.codex_bridge.has(session) {
+            let transport = self.codex_transport();
+            return transport
+                .owned_process_alive(session)
+                .or_else(|| transport.is_bound(session).then_some(true));
+        }
+        self.transport
+            .harness_for(session)
+            .ok()
+            .map(|input| input.is_alive())
+    }
+
     /// A clone of the bound [`PtyTransport`] so `AppState::wire_pty` can install it in the
     /// `RoutingTurnExec`.
     pub fn transport(&self) -> PtyTransport {
         self.transport.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn bind_test_pty_backend(
+        &self,
+        session: SessionId,
+        backend: Arc<dyn PtyBackend>,
+        input: Arc<dyn HarnessInput>,
+    ) {
+        let _bindings = self.viewer_bindings.lock().unwrap();
+        self.pty_backends
+            .lock()
+            .unwrap()
+            .insert(session.clone(), backend);
+        self.transport.bind(session, input);
+    }
+
+    #[doc(hidden)]
+    pub fn capture_dead_binding_snapshot_for_test(
+        &self,
+        session: &SessionId,
+    ) -> Option<DeadBindingSnapshot> {
+        self.capture_dead_binding_snapshot(session)
+    }
+
+    #[doc(hidden)]
+    pub fn reap_dead_snapshot_for_test(
+        &self,
+        session: &SessionId,
+        snap: &DeadBindingSnapshot,
+    ) -> bool {
+        self.reap_dead_snapshot(session, snap)
+    }
+
+    #[doc(hidden)]
+    pub fn reap_dead_session_for_test(&self, session: &SessionId) -> bool {
+        self.reap_dead_session(session)
+    }
+
+    fn capture_codex_viewer(&self, session: &SessionId) -> CapturedCodexViewer {
+        let _bindings = self.viewer_bindings.lock().unwrap();
+        CapturedCodexViewer {
+            session: session.clone(),
+            backend: self.pty_backends.lock().unwrap().get(session).cloned(),
+            screen: self.terminal_screens.lock().unwrap().get(session).cloned(),
+            bindings: Arc::clone(&self.viewer_bindings),
+            backends: Arc::clone(&self.pty_backends),
+            screens: Arc::clone(&self.terminal_screens),
+            setup: Arc::clone(&self.setup_screen_kinds),
+            transport: self.transport.clone(),
+            terminal: self.terminal.clone(),
+            subagents: Arc::clone(&self.subagents),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn codex_bridge_for_test(&self) -> CodexBridge {
+        self.codex_bridge.clone()
     }
 
     /// A clone of the bound [`CodexAppServerTransport`] so `AppState::wire_pty` can install it
@@ -1767,6 +7610,55 @@ impl PtySupervisor {
         model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
         before_viewer: Option<CodexBeforeViewer<'_>>,
     ) -> Result<(), CodexLaunchFailure> {
+        self.launch_codex_appserver_with_mcp_hub(
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            nexus_exe,
+            cwd,
+            size,
+            events,
+            codex_exe,
+            model,
+            state_dir,
+            known_thread_id,
+            resume_codex_homes,
+            harness_args,
+            on_thread_discovered,
+            viewer_backend,
+            model_reporting,
+            before_viewer,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn launch_codex_appserver_with_mcp_hub(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        size: PtySize,
+        events: Arc<dyn EventSink>,
+        codex_exe: &str,
+        model: Option<String>,
+        state_dir: &str,
+        known_thread_id: Option<String>,
+        resume_codex_homes: Vec<PathBuf>,
+        harness_args: &[String],
+        on_thread_discovered: Option<ThreadDiscovered>,
+        viewer_backend: &str,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        before_viewer: Option<CodexBeforeViewer<'_>>,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<(), CodexLaunchFailure> {
         let mut cleanup = CodexLaunchCleanup::Session;
         self.start_codex_appserver_session(
             session,
@@ -1790,6 +7682,7 @@ impl PtySupervisor {
             model_reporting,
             before_viewer,
             &mut cleanup,
+            mcp_hub,
         )
         .await
         .map_err(|cause| CodexLaunchFailure { cause, cleanup })
@@ -1846,6 +7739,7 @@ impl PtySupervisor {
             model_reporting,
             None,
             &mut cleanup,
+            None,
         )
         .await
     }
@@ -1874,58 +7768,40 @@ impl PtySupervisor {
         model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
         before_viewer: Option<CodexBeforeViewer<'_>>,
         cleanup: &mut CodexLaunchCleanup,
+        mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<(), PtyError> {
         let launch_label = name.unwrap_or(agent_id);
-        // The daemon has already reserved and registered this runtime. Install the model-facing
-        // bus skill, but do not add a second SessionStart registration hook to the attached TUI:
-        // Codex presents newly written project hooks for interactive review before rendering the
-        // session, which can strand an otherwise-live headed agent behind a modal.
-        nexus_harness_codex::skill::install_skill_only(cwd);
-        let codex_exe = resolve_codex_executable(codex_exe).map_err(|error| {
-            PtyError::Spawn(format!("resolve native Codex executable: {error}"))
-        })?;
-
-        // Per-session directory under the daemon's state root: holds codex-home/ + codex.sock.
-        let session_dir = std::path::PathBuf::from(state_dir)
-            .join("codex-sessions")
-            .join(session.0.as_str());
-        let mut session_dir_builder = std::fs::DirBuilder::new();
-        session_dir_builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            session_dir_builder.mode(0o700);
-        }
-        session_dir_builder
-            .create(&session_dir)
-            .map_err(|e| PtyError::Io(format!("create session_dir {session_dir:?}: {e}")))?;
-
-        let opts = SupervisorOpts {
-            codex_exe: codex_exe.clone(),
-            session_dir,
-            codex_home: None,
-            model,
-            bus_mcp: Some(codex_appserver_bus_mcp(
-                nexus_exe,
-                launch_label,
+        let (codex_exe, opts, env, shared_memory, viewer_memory) = self.prepare_codex_opts(
+            SpawnTarget {
+                session,
+                agent_id,
+                name,
                 project,
                 client_key,
-            )),
-            cwd: Some(std::path::PathBuf::from(cwd)),
-            // Attribute any `nexus` CLI the agent runs from its shell to the AGENT, not the
-            // operator who launched the daemon. The client key is the stored daemon-owned runtime
-            // secret, not ambient shell state.
-            env: codex_appserver_env(session, agent_id, name, project, client_key, nexus_exe),
-        };
+                cwd,
+                size,
+            },
+            nexus_exe,
+            codex_exe,
+            model,
+            state_dir,
+            mcp_hub,
+        )?;
 
+        self.subagents.bind_agent(&session.0, agent_id);
         let mut bridge_options = self.codex_bridge_options(
+            agent_id,
             launch_label,
             known_thread_id.clone(),
             resume_codex_homes,
             on_thread_discovered,
             force_fresh_app_server,
         );
+        // T-473: the bridge resolves policy ownership from these args and the config of the Codex
+        // home it actually uses; a user policy is never widened, otherwise today's never-ask.
+        bridge_options.launch_args = harness_args.to_vec();
         bridge_options.model_reporting = model_reporting;
+        bridge_options.memory_limits = shared_memory.scope_limits();
         let sock_path = self
             .codex_bridge
             .launch_with_options(session.clone(), opts, events, bridge_options)
@@ -1972,82 +7848,64 @@ impl PtySupervisor {
             .map(|binding| binding.thread_id().to_owned())
             .or(tui_thread_id);
 
-        let session_name = self.tmux_backend.session_name(session);
-        if viewer_backend == "tmux" && force_fresh_app_server {
-            self.tmux_backend.kill_if_exists(session);
-        }
-        if viewer_backend == "tmux" && self.tmux_backend.session_exists(session) {
-            let tmux_socket = self.tmux_backend.socket_path_for_session(session);
-            self.persist_codex_tmux_state(
-                session,
-                Some(&tmux_socket.to_string_lossy()),
-                &session_name,
-            )
-            .await?;
-            let adopt = || {
-                let harness = self.tmux_backend.adopt(session, cwd)?;
-                self.bind_tmux_backend(session, harness)
-            };
-            match &pending.binding {
-                Some(binding) => binding
-                    .with_current(adopt)
-                    .map_err(|e| PtyError::Spawn(e.message))??,
-                None => adopt()?,
+        let _ = (viewer_backend, force_fresh_app_server);
+        // Launch the human TUI inside `nexus mux-host` against the same local app-server endpoint.
+        let sock_str = sock_path.to_string_lossy();
+        let cmd = match tui_thread_id.as_deref() {
+            Some(thread_id) => remote_resume_command_with_executable(
+                &codex_exe,
+                &sock_str,
+                thread_id,
+                Some(cwd),
+                harness_args,
+            ),
+            None => remote_command_with_policy(
+                &codex_exe,
+                &sock_str,
+                Some(cwd),
+                harness_args,
+                // Same policy the bridge resolved for this launch's app-server thread.
+                self.codex_bridge.launch_policy(session).unwrap_or_default(),
+            ),
+        };
+        let argv: Vec<String> = cmd
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let prog = argv.first().cloned().unwrap_or_else(|| codex_exe.clone());
+        let args: Vec<String> = argv.into_iter().skip(1).collect();
+        self.clear_codex_tmux_state(session).await?;
+        let viewer_limits = viewer_memory.scope_limits();
+        let viewer = spawn_mux_cmd(
+            session,
+            nexus_exe,
+            &prog,
+            &args,
+            cwd,
+            size,
+            &env,
+            &[],
+            &viewer_memory.unset_env,
+            &viewer_limits,
+        )
+        .await?;
+        let bind = || self.bind_mux_viewer(session, viewer.clone());
+        match &pending.binding {
+            Some(binding) => {
+                if let Err(err) = binding
+                    .with_current(bind)
+                    .map_err(|e| PtyError::Spawn(e.message))
+                    .and_then(|r| r)
+                {
+                    let _ = viewer.kill();
+                    return Err(err);
+                }
             }
-        } else {
-            // Launch the human TUI against the same local app-server endpoint.
-            let sock_str = sock_path.to_string_lossy();
-            let cmd = match tui_thread_id.as_deref() {
-                Some(thread_id) => remote_resume_command_with_executable(
-                    &codex_exe,
-                    &sock_str,
-                    thread_id,
-                    Some(cwd),
-                    harness_args,
-                ),
-                None => {
-                    remote_command_with_executable(&codex_exe, &sock_str, Some(cwd), harness_args)
-                }
-            };
-            let argv: Vec<String> = cmd
-                .get_argv()
-                .iter()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect();
-            let prog = argv.first().cloned().unwrap_or_else(|| "codex".to_string());
-            let args: Vec<String> = argv.into_iter().skip(1).collect();
-            let env = codex_appserver_env(session, agent_id, name, project, client_key, nexus_exe);
-            if viewer_backend == "tmux" {
-                // Persist deterministic viewer metadata before spawning. There must be no await
-                // between the owner-fenced spawn/bind and disarming pending-launch cleanup.
-                let tmux_socket = self.tmux_backend.socket_path_for_session(session);
-                self.persist_codex_tmux_state(
-                    session,
-                    Some(&tmux_socket.to_string_lossy()),
-                    &session_name,
-                )
-                .await?;
-                let launch = || {
-                    let harness = self
-                        .tmux_backend
-                        .launch(session, &prog, &args, cwd, size, &env)?;
-                    self.bind_tmux_backend(session, harness)
-                };
-                match &pending.binding {
-                    Some(binding) => binding
-                        .with_current(launch)
-                        .map_err(|e| PtyError::Spawn(e.message))??,
-                    None => launch()?,
-                }
-            } else {
-                self.clear_codex_tmux_state(session).await?;
-                let launch =
-                    || self.launch_codex_remote_raw_pty(session, &prog, &args, cwd, size, &env);
-                match &pending.binding {
-                    Some(binding) => binding
-                        .with_current(launch)
-                        .map_err(|e| PtyError::Spawn(e.message))??,
-                    None => launch()?,
+            None => {
+                if let Err(err) = bind() {
+                    let _ = viewer.kill();
+                    return Err(err);
                 }
             }
         }
@@ -2056,8 +7914,475 @@ impl PtySupervisor {
         Ok(())
     }
 
+    pub(crate) fn recommended_appserver_revive_timeout(
+        &self,
+        base: std::time::Duration,
+        state_dir: &str,
+        session: &SessionId,
+        thread_id: &str,
+        resume_homes: &[PathBuf],
+    ) -> std::time::Duration {
+        self.codex_bridge.recommended_revive_timeout(
+            base,
+            state_dir,
+            session,
+            thread_id,
+            resume_homes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_unpublished_codex_appserver(
+        &self,
+        t: SpawnTarget<'_>,
+        nexus_exe: &str,
+        events: Arc<dyn EventSink>,
+        state_dir: &str,
+        thread_id: String,
+        resume_codex_homes: Vec<PathBuf>,
+        on_thread_discovered: Option<ThreadDiscovered>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        base_timeout: std::time::Duration,
+        adopt_existing_mux: bool,
+        adopt_server_dir: Option<&Path>,
+    ) -> Result<UnpublishedCodexAppServer, PtyError> {
+        self.spawn_unpublished_codex_appserver_with_mcp_hub(
+            t,
+            nexus_exe,
+            events,
+            state_dir,
+            thread_id,
+            resume_codex_homes,
+            on_thread_discovered,
+            model_reporting,
+            base_timeout,
+            adopt_existing_mux,
+            adopt_server_dir,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_unpublished_codex_appserver_with_mcp_hub(
+        &self,
+        t: SpawnTarget<'_>,
+        nexus_exe: &str,
+        events: Arc<dyn EventSink>,
+        state_dir: &str,
+        thread_id: String,
+        resume_codex_homes: Vec<PathBuf>,
+        on_thread_discovered: Option<ThreadDiscovered>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        base_timeout: std::time::Duration,
+        adopt_existing_mux: bool,
+        adopt_server_dir: Option<&Path>,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<UnpublishedCodexAppServer, PtyError> {
+        let default_codex =
+            native_harness_program("codex", NativeProcessPlatform::current()).unwrap_or("codex");
+        let (codex_exe, mut opts, env, shared_memory, viewer_memory) =
+            self.prepare_codex_opts(t, nexus_exe, default_codex, None, state_dir, mcp_hub)?;
+        if adopt_existing_mux {
+            if let Some(dir) = adopt_server_dir {
+                opts.session_dir = dir.to_path_buf();
+            }
+        }
+        let mut bo = self.codex_bridge_options(
+            t.agent_id,
+            t.name.unwrap_or(t.agent_id),
+            Some(thread_id.clone()),
+            resume_codex_homes,
+            on_thread_discovered,
+            false,
+        );
+        // Revive has no launch args: the config of the resumed home alone decides policy.
+        bo.model_reporting = model_reporting;
+        bo.memory_limits = shared_memory.scope_limits();
+        let bridge = if adopt_existing_mux {
+            match self
+                .codex_bridge
+                .adopt_unpublished_revive_with_timeout_base(opts, events, bo, base_timeout)
+                .await
+            {
+                Ok(Some(bridge)) => bridge,
+                Ok(None) => {
+                    return Err(PtyError::HostAlreadyRunning(format!(
+                        "codex app-server for {} could not be adopted while mux viewer is still running; refusing to pair an existing viewer with a brand-new app-server or spawn a duplicate mux-host",
+                        t.session
+                    )));
+                }
+                Err(e) => {
+                    return Err(PtyError::Spawn(format!("app-server revive failed: {e}")));
+                }
+            }
+        } else {
+            self.codex_bridge
+                .spawn_unpublished_revive_with_timeout_base(opts, events, bo, base_timeout)
+                .await
+                .map_err(|e| PtyError::Spawn(format!("app-server revive failed: {e}")))?
+        };
+        let viewer = if adopt_existing_mux {
+            if !bridge.adopted_existing() {
+                bridge.dispose_loser().await;
+                return Err(PtyError::HostAlreadyRunning(format!(
+                    "codex app-server for {} could not be adopted while mux viewer is still running; refusing to pair an existing viewer with a brand-new app-server or spawn a duplicate mux-host",
+                    t.session
+                )));
+            }
+            let nexus_home = default_nexus_state_dir();
+            match MuxHarness::adopt(&nexus_home, &t.session.0).await {
+                Ok(mux) => Arc::new(mux),
+                Err(err) => {
+                    bridge.dispose_loser().await;
+                    return Err(PtyError::HostAlreadyRunning(format!(
+                        "failed to adopt existing mux viewer for {}: {err}",
+                        t.session
+                    )));
+                }
+            }
+        } else {
+            let sock = bridge.socket().to_string_lossy().into_owned();
+            let argv: Vec<String> = remote_resume_command_with_executable(
+                &codex_exe,
+                &sock,
+                &thread_id,
+                Some(t.cwd),
+                &[],
+            )
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            let viewer_limits = viewer_memory.scope_limits();
+            match spawn_mux_cmd(
+                t.session,
+                nexus_exe,
+                argv.first().map(String::as_str).unwrap_or(&codex_exe),
+                argv.get(1..).unwrap_or(&[]),
+                t.cwd,
+                t.size,
+                &env,
+                &[],
+                &viewer_memory.unset_env,
+                &viewer_limits,
+            )
+            .await
+            {
+                Ok(mux) => mux,
+                Err(err) => {
+                    bridge.dispose_loser().await;
+                    return Err(err);
+                }
+            }
+        };
+        Ok(UnpublishedCodexAppServer {
+            session: t.session.clone(),
+            agent_id: t.agent_id.to_owned(),
+            bridge,
+            viewer,
+            viewer_adopted: adopt_existing_mux,
+        })
+    }
+
+    pub(crate) async fn publish_codex_appserver(
+        &self,
+        u: UnpublishedCodexAppServer,
+    ) -> Result<(), PtyError> {
+        self.subagents.bind_agent(&u.session.0, &u.agent_id);
+        self.codex_bridge
+            .publish_revive(u.session.clone(), u.bridge)
+            .await
+            .map_err(|e| PtyError::Spawn(format!("publish app-server revive failed: {e}")))?;
+        self.clear_codex_tmux_state(&u.session).await?;
+        self.bind_mux_viewer(&u.session, u.viewer)
+    }
+
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub fn launch_codex_remote_raw_pty(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adopt_unpublished_codex_appserver_for_test(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        cwd: &str,
+        events: Arc<dyn EventSink>,
+        state_dir: &str,
+        thread_id: String,
+        resume_codex_homes: Vec<PathBuf>,
+        base_timeout: std::time::Duration,
+    ) -> Result<(), PtyError> {
+        let target = SpawnTarget {
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            cwd,
+            size: PtySize {
+                rows: nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
+                cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        };
+        let u = self
+            .spawn_unpublished_codex_appserver(
+                target,
+                "nexus",
+                events,
+                state_dir,
+                thread_id,
+                resume_codex_homes,
+                None,
+                None,
+                base_timeout,
+                true,
+                None,
+            )
+            .await?;
+        u.dispose_loser().await;
+        Ok(())
+    }
+
+    fn prepare_codex_opts(
+        &self,
+        t: SpawnTarget<'_>,
+        nexus_exe: &str,
+        codex_exe: &str,
+        model: Option<String>,
+        state_dir: &str,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<
+        (
+            String,
+            SupervisorOpts,
+            Vec<(String, String)>,
+            nexus_common::ResolvedAgentMemory,
+            nexus_common::ResolvedAgentMemory,
+        ),
+        PtyError,
+    > {
+        nexus_harness_codex::skill::install_skill_only(t.cwd);
+        let codex_exe = resolve_codex_executable_in_context(codex_exe, Some(Path::new(t.cwd)), &[])
+            .map_err(|e| PtyError::Spawn(format!("resolve native Codex executable: {e}")))?;
+        // Codex resolves the MCP bearer variable in its server process. Give a hub-backed
+        // runtime a dedicated process so other agents cannot inherit its scoped token.
+        let server_dir = if mcp_hub.is_some() {
+            Path::new(state_dir).join("codex-sessions").join(&t.session.0)
+        } else {
+            nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(Path::new(state_dir))
+        };
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            b.mode(0o700);
+        }
+        b.create(&server_dir)
+            .map_err(|e| PtyError::Io(format!("create Codex server dir {server_dir:?}: {e}")))?;
+        let viewer_memory = self.resolved_agent_memory("codex", Some(t.agent_id));
+        let shared_memory = if mcp_hub.is_some() {
+            viewer_memory.clone()
+        } else {
+            self.resolved_agent_memory("codex", None)
+        };
+        let base_env = codex_appserver_env(
+            t.session,
+            t.agent_id,
+            t.name,
+            t.project,
+            t.client_key,
+            nexus_exe,
+        );
+        let opts_env = merge_agent_memory_env(&shared_memory, base_env.clone());
+        let viewer_env = merge_agent_memory_env(&viewer_memory, base_env);
+        let bus_mcp = if mcp_hub.is_some() {
+            None
+        } else {
+            Some(codex_appserver_bus_mcp(
+                nexus_exe,
+                t.name.unwrap_or(t.agent_id),
+                t.project,
+                t.client_key,
+            ))
+        };
+        let opts = SupervisorOpts {
+            codex_exe: codex_exe.clone(),
+            session_dir: server_dir,
+            codex_home: None,
+            model,
+            bus_mcp,
+            mcp_hub,
+            cwd: Some(PathBuf::from(t.cwd)),
+            env: opts_env,
+        };
+        Ok((codex_exe, opts, viewer_env, shared_memory, viewer_memory))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_headed_launch_for_test(
+        &self,
+        session: &SessionId,
+        kind: &HarnessId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+    ) -> Result<(Vec<(String, String)>, Option<String>, Option<String>), PtyError> {
+        let prepared = self
+            .prepare_headed_launch(
+                SpawnTarget {
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    cwd,
+                    size: PtySize {
+                        rows: 24,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                },
+                kind,
+                nexus_exe,
+                &[],
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await?;
+        Ok((
+            prepared.env,
+            prepared.memory_limits.memory_high,
+            prepared.memory_limits.memory_max,
+        ))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_headed_launch_with_limits_for_test(
+        &self,
+        session: &SessionId,
+        kind: &HarnessId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+    ) -> Result<(Vec<(String, String)>, nexus_common::ScopeMemoryLimits, Vec<String>), PtyError> {
+        let prepared = self
+            .prepare_headed_launch(
+                SpawnTarget {
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    cwd,
+                    size: PtySize {
+                        rows: 24,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                },
+                kind,
+                nexus_exe,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            )
+            .await?;
+        Ok((
+            prepared.env,
+            prepared.memory_limits,
+            prepared.memory_env_remove,
+        ))
+    }
+
+    /// Return the shared server environment and the separate server and viewer scope limits.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_codex_opts_with_limits_for_test(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        codex_exe: &str,
+        cwd: &str,
+        state_dir: &str,
+    ) -> Result<
+        (
+            Vec<(String, String)>,
+            nexus_common::ScopeMemoryLimits,
+            nexus_common::ScopeMemoryLimits,
+        ),
+        PtyError,
+    > {
+        let (_exe, opts, _viewer_env, shared_memory, viewer_memory) = self.prepare_codex_opts(
+            SpawnTarget {
+                session,
+                agent_id,
+                name,
+                project,
+                client_key,
+                cwd,
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            },
+            nexus_exe,
+            codex_exe,
+            None,
+            state_dir,
+            None,
+        )?;
+        Ok((
+            opts.env,
+            shared_memory.scope_limits(),
+            viewer_memory.scope_limits(),
+        ))
+    }
+
+    fn bind_mux_viewer(
+        &self,
+        session: &SessionId,
+        harness: Arc<MuxHarness>,
+    ) -> Result<(), PtyError> {
+        self.bind_pty_backend(
+            session,
+            Arc::new(MuxPtyBackend { harness }) as Arc<dyn PtyBackend>,
+        )?;
+        self.set_setup_screen_kind(session, SetupScreenKind::AppServerTerminal);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn launch_codex_remote_raw_pty(
         &self,
         session: &SessionId,
         prog: &str,
@@ -2066,45 +8391,20 @@ impl PtySupervisor {
         size: PtySize,
         env: &[(String, String)],
     ) -> Result<(), PtyError> {
-        let mut cmd = CommandBuilder::new(prog);
-        scrub_inherited_nexus_identity_env(&mut cmd);
-        for arg in args {
-            cmd.arg(arg);
-        }
-        cmd.cwd(cwd);
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        apply_headed_terminal_environment(&mut cmd);
-        let pty = Arc::new(PtySession::spawn(cmd, size)?);
-        #[cfg(windows)]
-        let terminal_backend =
-            Arc::new(ConPtyBackend::from_session(pty.clone())) as Arc<dyn TerminalBackend>;
-        #[cfg(not(windows))]
-        let terminal_backend = pty.clone() as Arc<dyn TerminalBackend>;
-        self.bind_pty_backend(
+        let mux = spawn_mux_cmd(
             session,
-            Arc::new(RawPtyBackend {
-                pty: pty.clone(),
-                terminal: terminal_backend,
-            }) as Arc<dyn PtyBackend>,
-        )?;
-        Ok(())
-    }
-
-    async fn persist_codex_tmux_state(
-        &self,
-        session: &SessionId,
-        tmux_socket: Option<&str>,
-        tmux_session: &str,
-    ) -> Result<(), PtyError> {
-        let Some(store) = &self.runtime_store else {
-            return Ok(());
-        };
-        nexus_harness_codex::storage::CodexRuntimeStateRepo::new(store)
-            .set_tmux(session, tmux_socket, tmux_session)
-            .await
-            .map_err(|e| PtyError::Io(format!("persist codex tmux state: {e}")))
+            "",
+            prog,
+            args,
+            cwd,
+            size,
+            env,
+            &[],
+            &[],
+            &nexus_common::ScopeMemoryLimits::default(),
+        )
+        .await?;
+        self.bind_mux_viewer(session, mux)
     }
 
     async fn clear_codex_tmux_state(&self, session: &SessionId) -> Result<(), PtyError> {
@@ -2115,21 +8415,6 @@ impl PtySupervisor {
             .clear_tmux(session)
             .await
             .map_err(|e| PtyError::Io(format!("clear codex tmux state: {e}")))
-    }
-
-    async fn persist_claude_tmux_state(
-        &self,
-        session: &SessionId,
-        tmux_socket: Option<&str>,
-        tmux_session: &str,
-    ) -> Result<(), PtyError> {
-        let Some(store) = &self.runtime_store else {
-            return Ok(());
-        };
-        ClaudeRuntimeStateRepo::new(store)
-            .set_tmux(session, tmux_socket, tmux_session)
-            .await
-            .map_err(|e| PtyError::Io(format!("persist claude tmux state: {e}")))
     }
 
     async fn persist_claude_process_detail(
@@ -2145,6 +8430,20 @@ impl PtySupervisor {
             .set_process_detail(session, bridge_pid, hook_pids_json)
             .await
             .map_err(|e| PtyError::Io(format!("persist claude process detail: {e}")))
+    }
+
+    async fn persist_antigravity_process_detail(
+        &self,
+        session: &SessionId,
+        bridge_pid: Option<u32>,
+    ) -> Result<(), PtyError> {
+        let Some(store) = &self.runtime_store else {
+            return Ok(());
+        };
+        AntigravityRuntimeStateRepo::new(store)
+            .set_process_detail(session, bridge_pid)
+            .await
+            .map_err(|e| PtyError::Io(format!("persist antigravity process detail: {e}")))
     }
 
     async fn persist_hermes_gateway_state(
@@ -2191,11 +8490,19 @@ impl PtySupervisor {
         self.set_runtime_process_ledger(session, entry).await
     }
 
-    /// Persist the process ledger for a headed Codex app-server subprocess.
+    /// Persist the per-agent process ledger for a headed Codex app-server session.
+    ///
+    /// For sessions sharing the daemon-managed machine `codex app-server` (T-624), stamp THIS
+    /// session's own `mux-host` viewer PID/PGID rather than the shared app-server PID so stopping
+    /// one Codex agent can never cause boot ledger reaping to terminate sibling agents' shared
+    /// server.
     pub async fn stamp_codex_appserver_process_ledger(
         &self,
         session: &SessionId,
     ) -> Result<(), PtyError> {
+        if self.codex_bridge.is_shared_session(session) {
+            return self.stamp_bound_process_ledger(session).await;
+        }
         let Some(entry) = self.codex_bridge.process_ledger(session) else {
             return Ok(());
         };
@@ -2216,20 +8523,6 @@ impl PtySupervisor {
             .map_err(|e| PtyError::Io(format!("persist runtime process ledger: {e}")))
     }
 
-    /// Launch a headed OpenCode session with a native in-process plugin:
-    ///
-    /// 1. start a Nexus loopback bridge and bind its [`HarnessInput`] under `session`;
-    /// 2. generate a launch-local OpenCode plugin + serve shim under `state_dir`;
-    /// 3. run `node <serve-shim> [opencode-native-args...]` in the requested raw PTY or tmux
-    ///    viewer backend.
-    ///
-    /// The shim starts `opencode serve` with the plugin loaded, waits for the plugin-owned session
-    /// id, then opens a foreground `opencode attach` TUI to that exact session. Delivery never types
-    /// into tmux; the plugin drives `prompt_async` and reports `session.idle` back to the bridge.
-    /// Fresh sessions get a launch-local OpenCode DB. Operator-supplied explicit `-s` / `--session`
-    /// resumes use the native OpenCode store so the requested existing session can be resolved;
-    /// daemon revives set `resume_isolated_store` so the stored session id is resolved in the same
-    /// per-Nexus-session DB the first launch created.
     #[allow(clippy::too_many_arguments)]
     pub async fn launch_opencode_plugin(
         &self,
@@ -2248,202 +8541,260 @@ impl PtySupervisor {
         viewer_backend: &str,
         reporting: Option<nexus_agent::adapter::NativeModelReporting>,
     ) -> Result<(), PtyError> {
-        let backend_kind = opencode_viewer_backend_kind(viewer_backend)?;
-        let opencode_bin = resolve_opencode_executable(
-            std::env::var("NEXUS_OPENCODE_BIN").ok().as_deref(),
-            std::env::var("PATH").ok().as_deref(),
-        )
-        .map_err(PtyError::Spawn)?;
-        let observed = reporting.is_some();
-        let bridge = Arc::new(
-            match reporting {
-                Some(reporting) => {
-                    OpenCodePluginBridge::start_observed(
-                        session.clone(),
-                        events,
-                        OpenCodePluginBridgeOptions::default(),
-                        reporting,
-                    )
-                    .await
-                }
-                None => {
-                    OpenCodePluginBridge::start(
-                        session.clone(),
-                        events,
-                        OpenCodePluginBridgeOptions::default(),
-                    )
-                    .await
-                }
-            }
-            .map_err(|e| PtyError::Spawn(format!("opencode plugin bridge failed: {e}")))?,
-        );
-        let files = write_opencode_plugin_files(&PathBuf::from(state_dir), session)
-            .map_err(|e| PtyError::Io(format!("write opencode plugin files: {e}")))?;
-        let _ = std::fs::remove_file(&files.ready_path);
-
-        self.tmux_backend.kill_if_exists(session);
-        let mut args = vec![files.serve_path.to_string_lossy().into_owned()];
-        args.extend(harness_args.iter().cloned());
-        let nexus_exe = std::env::current_exe()
-            .map_err(|error| PtyError::Spawn(format!("capture Nexus executable: {error}")))?;
-        let mut env = opencode_plugin_env(
+        self.launch_opencode_plugin_with_mcp_hub(
             session,
             agent_id,
             name,
             project,
             client_key,
-            &nexus_exe.to_string_lossy(),
-            [
-                std::env::var("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL").as_deref() == Ok("1"),
-                std::env::var("NEXUS_SKIP_AGENT_HOOK_INSTALL").as_deref() == Ok("1"),
-            ],
-        );
-        env.push((
-            "NEXUS_NATIVE_READY_OWNER".into(),
-            bridge.endpoint().ready_owner().into(),
-        ));
-        env.push((
-            "NEXUS_OPENCODE_BRIDGE_URL".to_string(),
-            bridge.endpoint().base_url().to_string(),
-        ));
-        env.push((
-            "NEXUS_OPENCODE_BRIDGE_TOKEN".to_string(),
-            bridge.endpoint().token().to_string(),
-        ));
-        env.push((
-            "NEXUS_OPENCODE_PLUGIN_PATH".to_string(),
-            files.plugin_path.to_string_lossy().into_owned(),
-        ));
-        env.push((
-            "NEXUS_OPENCODE_HOME".to_string(),
-            files.data_dir.to_string_lossy().into_owned(),
-        ));
-        env.push((
-            "NEXUS_OPENCODE_READY_PATH".to_string(),
-            files.ready_path.to_string_lossy().into_owned(),
-        ));
-        env.push(("NEXUS_OPENCODE_BIN".to_string(), opencode_bin));
-        if resume_isolated_store {
-            env.push((
-                "NEXUS_OPENCODE_RESUME_ISOLATED".to_string(),
-                "1".to_string(),
-            ));
-        }
+            cwd,
+            size,
+            events,
+            state_dir,
+            harness_args,
+            expected_native_key,
+            resume_isolated_store,
+            viewer_backend,
+            reporting,
+            None,
+        )
+        .await
+    }
 
-        let node = std::env::var("NEXUS_NODE_BIN").unwrap_or_else(|_| "node".to_string());
-        enum ViewerRuntime {
-            Raw(Arc<PtySession>),
-            Tmux(Arc<TmuxHarness>),
-        }
-
-        let runtime = if backend_kind == "raw" {
-            let mut cmd = CommandBuilder::new(&node);
-            scrub_inherited_nexus_identity_env(&mut cmd);
-            for arg in &args {
-                cmd.arg(arg);
-            }
-            cmd.cwd(cwd);
-            for (key, value) in &env {
-                cmd.env(key, value);
-            }
-            apply_headed_terminal_environment(&mut cmd);
-            let pty = Arc::new(PtySession::spawn(cmd, size)?);
-            // Subscribe before waiting for readiness so buffered visible diagnostics can be
-            // reported. Output emitted before this subscription is not guaranteed retained.
-            let screen = ScreenModelBackend::wrap(pty.clone());
-            if let Err(err) = wait_for_opencode_plugin_ready_raw(
-                pty.as_ref(),
-                screen.as_ref(),
-                &files.ready_path,
-                OPENCODE_PLUGIN_READY_TIMEOUT,
-            )
-            .await
-            {
-                bridge.shutdown();
-                let _ = pty.kill();
-                return Err(PtyError::Spawn(err));
-            }
-            ViewerRuntime::Raw(pty)
-        } else {
-            let harness = self
-                .tmux_backend
-                .launch(session, &node, &args, cwd, size, &env)?;
-            if let Err(err) = wait_for_opencode_plugin_ready(
-                harness.as_ref(),
-                &files.ready_path,
-                OPENCODE_PLUGIN_READY_TIMEOUT,
-            )
-            .await
-            {
-                bridge.shutdown();
-                let _ = harness.kill();
-                return Err(PtyError::Spawn(err));
-            }
-            ViewerRuntime::Tmux(harness)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn launch_opencode_plugin_with_mcp_hub(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        cwd: &str,
+        size: PtySize,
+        events: Arc<dyn EventSink>,
+        state_dir: &str,
+        harness_args: &[String],
+        expected_native_key: Option<&str>,
+        resume_isolated_store: bool,
+        viewer_backend: &str,
+        reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<(), PtyError> {
+        let t = SpawnTarget {
+            session,
+            agent_id,
+            name,
+            project,
+            client_key,
+            cwd,
+            size,
         };
-        let opencode_ready = read_opencode_plugin_ready(&files.ready_path)?;
+        let u = self
+            .spawn_unpublished_opencode_plugin_with_mcp_hub(
+                t,
+                events,
+                state_dir,
+                harness_args,
+                expected_native_key,
+                resume_isolated_store,
+                viewer_backend,
+                reporting,
+                mcp_hub,
+            )
+            .await?;
+        self.publish_opencode_plugin(u).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_unpublished_opencode_plugin(
+        &self,
+        t: SpawnTarget<'_>,
+        events: Arc<dyn EventSink>,
+        state_dir: &str,
+        harness_args: &[String],
+        expected_native_key: Option<&str>,
+        resume_isolated_store: bool,
+        viewer_backend: &str,
+        reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+    ) -> Result<UnpublishedOpenCodePlugin, PtyError> {
+        self.spawn_unpublished_opencode_plugin_with_mcp_hub(
+            t,
+            events,
+            state_dir,
+            harness_args,
+            expected_native_key,
+            resume_isolated_store,
+            viewer_backend,
+            reporting,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_unpublished_opencode_plugin_with_mcp_hub(
+        &self,
+        t: SpawnTarget<'_>,
+        events: Arc<dyn EventSink>,
+        state_dir: &str,
+        harness_args: &[String],
+        expected_native_key: Option<&str>,
+        resume_isolated_store: bool,
+        viewer_backend: &str,
+        reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        mcp_hub: Option<McpHubLaunchConfig>,
+    ) -> Result<UnpublishedOpenCodePlugin, PtyError> {
+        let _ = viewer_backend;
+        let acp_policy = OpenCodeHeadedAcpPolicy::from_core_setting(
+            std::env::var_os("NEXUS_ACP_HEADED_OPENCODE").as_deref(),
+        )
+        .map_err(|e| PtyError::Spawn(e.to_string()))?;
+        let opencode_bin = resolve_opencode_executable_in_context(Some(Path::new(t.cwd)), &[])
+            .map_err(PtyError::Spawn)?;
+        let observed = reporting.is_some();
+        let bridge = Arc::new(
+            OpenCodePluginBridge::start_with_acp_policy(
+                t.session.clone(),
+                nexus_contracts::AgentId(t.agent_id.into()),
+                events,
+                OpenCodePluginBridgeOptions::default(),
+                reporting,
+                acp_policy,
+            )
+            .await
+            .map_err(|e| PtyError::Spawn(format!("opencode plugin bridge failed: {e}")))?,
+        );
+        if let Some(broker) = self.hook_decisions.get().cloned() {
+            bridge.attach_hook_record_port(broker as Arc<dyn nexus_harness_core::HookRecordPort>);
+        }
+        let files = write_opencode_plugin_files(&PathBuf::from(state_dir), t.session)
+            .map_err(|e| PtyError::Io(format!("write opencode plugin files: {e}")))?;
+        let _ = std::fs::remove_file(&files.ready_path);
+        let mut args = vec![files.serve_path.to_string_lossy().into_owned()];
+        args.extend(harness_args.iter().cloned());
+        let nexus_exe = std::env::current_exe()
+            .map_err(|e| PtyError::Spawn(format!("capture Nexus executable: {e}")))?;
+        let nexus_exe_str = nexus_exe.to_string_lossy().into_owned();
+        let resolved_memory = self.resolved_agent_memory("opencode", Some(t.agent_id));
+        let mut env = merge_agent_memory_env(
+            &resolved_memory,
+            opencode_plugin_env_with_mcp_hub(
+                t.session,
+                t.agent_id,
+                t.name,
+                t.project,
+                t.client_key,
+                &nexus_exe_str,
+                [
+                    std::env::var("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL").as_deref() == Ok("1"),
+                    std::env::var("NEXUS_SKIP_AGENT_HOOK_INSTALL").as_deref() == Ok("1"),
+                ],
+                mcp_hub.as_ref(),
+            ),
+        );
+        env.extend([
+            (
+                "NEXUS_NATIVE_READY_OWNER".into(),
+                bridge.endpoint().ready_owner().into(),
+            ),
+            (
+                "NEXUS_OPENCODE_BRIDGE_URL".into(),
+                bridge.endpoint().base_url().into(),
+            ),
+            (
+                "NEXUS_OPENCODE_BRIDGE_TOKEN".into(),
+                bridge.endpoint().token().into(),
+            ),
+            (
+                "NEXUS_OPENCODE_PLUGIN_PATH".into(),
+                files.plugin_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "NEXUS_OPENCODE_HOME".into(),
+                files.data_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "NEXUS_OPENCODE_READY_PATH".into(),
+                files.ready_path.to_string_lossy().into_owned(),
+            ),
+            ("NEXUS_OPENCODE_BIN".into(), opencode_bin),
+        ]);
+        if resume_isolated_store {
+            env.push(("NEXUS_OPENCODE_RESUME_ISOLATED".into(), "1".into()));
+        }
+        let node = std::env::var("NEXUS_NODE_BIN").unwrap_or_else(|_| "node".into());
+        let scope_limits = resolved_memory.scope_limits();
+        let viewer = spawn_mux_cmd(
+            t.session,
+            &nexus_exe_str,
+            &node,
+            &args,
+            t.cwd,
+            t.size,
+            &env,
+            &[],
+            &resolved_memory.unset_env,
+            &scope_limits,
+        )
+        .await?;
+        let screen = ScreenModelBackend::wrap(viewer.clone());
+        if let Err(err) = wait_for_opencode_plugin_ready_raw(
+            viewer.as_ref(),
+            screen.as_ref(),
+            &files.ready_path,
+            OPENCODE_PLUGIN_READY_TIMEOUT,
+        )
+        .await
+        {
+            bridge.shutdown();
+            let _ = viewer.kill();
+            return Err(PtyError::Spawn(err));
+        }
+        let ready = read_opencode_plugin_ready(&files.ready_path)?;
+        let u = UnpublishedOpenCodePlugin {
+            session: t.session.clone(),
+            bridge,
+            viewer,
+            db_path: files.data_dir.join("opencode.db"),
+            opencode_session_id: ready.session_id,
+            cwd: t.cwd.into(),
+            pid: ready.pid,
+            viewer_backend: "mux".into(),
+        };
         if observed {
-            let accepted = opencode_ready.ready_owner.as_deref()
-                == Some(bridge.endpoint().ready_owner())
-                && opencode_ready.session_id.as_deref().is_some_and(|root| {
-                    expected_native_key.is_none_or(|expected| expected == root)
-                        && bridge.bind_model_root(root)
+            let ok = ready.ready_owner.as_deref() == Some(u.bridge.endpoint().ready_owner())
+                && u.opencode_session_id.as_deref().is_some_and(|r| {
+                    expected_native_key.is_none_or(|e| e == r) && u.bridge.bind_model_root(r)
                 });
-            if !accepted {
-                bridge.shutdown();
-                match &runtime {
-                    ViewerRuntime::Raw(pty) => {
-                        let _ = pty.kill();
-                    }
-                    ViewerRuntime::Tmux(harness) => {
-                        let _ = harness.kill();
-                    }
-                }
+            if !ok {
+                u.dispose_loser();
                 return Err(PtyError::Spawn(
                     "native ready root does not match captured reporting owner".into(),
                 ));
             }
         }
+        Ok(u)
+    }
+
+    pub(crate) async fn publish_opencode_plugin(
+        &self,
+        u: UnpublishedOpenCodePlugin,
+    ) -> Result<(), PtyError> {
+        let session = &u.session;
         self.persist_opencode_plugin_state(
             session,
-            &files.data_dir.join("opencode.db"),
-            opencode_ready.session_id.as_deref(),
-            cwd,
-            opencode_ready.pid,
-            viewer_backend,
+            &u.db_path,
+            u.opencode_session_id.as_deref(),
+            &u.cwd,
+            u.pid,
+            &u.viewer_backend,
         )
         .await?;
-
-        let runtime_input: Arc<dyn HarnessInput> = match runtime {
-            ViewerRuntime::Raw(pty) => {
-                #[cfg(windows)]
-                let (input_backend, terminal_backend) = {
-                    let conpty = Arc::new(ConPtyBackend::from_session(pty.clone()));
-                    (
-                        conpty.clone() as Arc<dyn HarnessInput>,
-                        conpty as Arc<dyn TerminalBackend>,
-                    )
-                };
-                #[cfg(not(windows))]
-                let (input_backend, terminal_backend) = (
-                    pty.clone() as Arc<dyn HarnessInput>,
-                    pty.clone() as Arc<dyn TerminalBackend>,
-                );
-                self.bind_pty_backend_with_query_responder(
-                    session,
-                    Arc::new(RawPtyBackend {
-                        pty,
-                        terminal: terminal_backend,
-                    }) as Arc<dyn PtyBackend>,
-                    raw_pty_query_responder(HeadedRuntimeKind::OpenCodePlugin),
-                )?;
-                input_backend
-            }
-            ViewerRuntime::Tmux(harness) => {
-                self.bind_tmux_backend(session, harness.clone())?;
-                harness as Arc<dyn HarnessInput>
-            }
-        };
+        let runtime_input: Arc<dyn HarnessInput> = u.viewer.clone() as Arc<dyn HarnessInput>;
+        self.bind_pty_backend(
+            session,
+            Arc::new(MuxPtyBackend { harness: u.viewer }) as Arc<dyn PtyBackend>,
+        )?;
         let mut bridges = self.opencode_plugins.lock().unwrap();
         if let Some(old) = bridges.remove(session) {
             old.shutdown();
@@ -2451,11 +8802,11 @@ impl PtySupervisor {
         self.transport.bind(
             session.clone(),
             Arc::new(OpenCodeHeadedHarness::new(
-                bridge.input() as Arc<dyn HarnessInput>,
+                u.bridge.input() as Arc<dyn HarnessInput>,
                 runtime_input,
             )),
         );
-        bridges.insert(session.clone(), bridge);
+        bridges.insert(session.clone(), u.bridge);
         Ok(())
     }
 
@@ -2488,22 +8839,48 @@ impl PtySupervisor {
         &self,
         session: &SessionId,
         backend: Arc<dyn TerminalBackend>,
-        respond_to_queries: bool,
+        repaint_witness: RepaintWitness,
     ) -> Result<Arc<ScreenModelBackend>, PtyError> {
-        // Every bound terminal gets a daemon-side screen model, so a fresh attach starts
-        // from a coherent snapshot (authoritative size + full repaint) instead of a raw
-        // mid-stream byte tap (the historical mid-life-attach garble).
-        let model = ScreenModelBackend::wrap(backend);
-        // Raw ptys have no terminal emulator behind them — the daemon answers the TUI's
-        // terminal queries itself (the un-tmux'd replacement for "tmux answers them";
-        // enabling this under tmux would double-reply).
-        if respond_to_queries {
-            model.spawn_query_responder();
-        }
+        let _bindings = self.viewer_bindings.lock().unwrap();
+        self.bind_terminal_backend_locked(session, backend, repaint_witness)
+    }
+
+    fn bind_terminal_backend_locked(
+        &self,
+        session: &SessionId,
+        backend: Arc<dyn TerminalBackend>,
+        repaint_witness: RepaintWitness,
+    ) -> Result<Arc<ScreenModelBackend>, PtyError> {
+        // Every bound terminal gets a daemon-side `MuxScreen` model seeded from `mux-host`, so a
+        // fresh attach starts from a coherent snapshot with bounded scrollback and reflow.
+        // Terminal queries are answered natively inside `mux-host` via `alacritty_terminal`.
+        let model = ScreenModelBackend::wrap_with_witness(backend, repaint_witness);
         self.terminal
-            .bind(session.clone(), model.clone())
+            .bind_with_ctrl_c_guard(session.clone(), model.clone(), self.ctrl_c_guard.clone())
             .map_err(PtyError::Io)?;
+        self.terminal_screens
+            .lock()
+            .unwrap()
+            .insert(session.clone(), model.clone());
+        let kind = match repaint_witness {
+            RepaintWitness::FullWidthComposer(strategy) => SetupScreenKind::Tui(strategy),
+            RepaintWitness::SettledFrame => SetupScreenKind::None,
+        };
+        self.setup_screen_kinds
+            .lock()
+            .unwrap()
+            .insert(session.clone(), kind);
         Ok(model)
+    }
+
+    /// Share the per-session interrupt repeat cooldown with the bus `"interrupt"` route (T-219).
+    pub fn allow_interrupt_now(&self, session: &SessionId) -> bool {
+        self.ctrl_c_guard.allow_interrupt_now(session)
+    }
+
+    /// The interrupt just allowed was not sent: give back its repeat cooldown.
+    pub fn refund_interrupt(&self, session: &SessionId) {
+        self.ctrl_c_guard.refund_interrupt(session);
     }
 
     fn bind_pty_backend(
@@ -2511,84 +8888,43 @@ impl PtySupervisor {
         session: &SessionId,
         backend: Arc<dyn PtyBackend>,
     ) -> Result<Arc<ScreenModelBackend>, PtyError> {
-        let respond_to_queries = backend.kind() == "raw";
-        self.bind_pty_backend_with_query_responder(session, backend, respond_to_queries)
+        self.bind_pty_backend_for_witness(session, backend, RepaintWitness::SettledFrame)
     }
 
-    fn bind_pty_backend_with_query_responder(
+    fn bind_pty_backend_for_witness(
         &self,
         session: &SessionId,
         backend: Arc<dyn PtyBackend>,
-        respond_to_queries: bool,
+        repaint_witness: RepaintWitness,
     ) -> Result<Arc<ScreenModelBackend>, PtyError> {
-        let model =
-            self.bind_terminal_backend(session, backend.terminal_backend(), respond_to_queries)?;
+        let _bindings = self.viewer_bindings.lock().unwrap();
+        let model = self.bind_terminal_backend_locked(
+            session,
+            backend.terminal_backend(),
+            repaint_witness,
+        )?;
         self.pty_backends
             .lock()
             .unwrap()
             .insert(session.clone(), backend);
         Ok(model)
     }
-
-    fn bind_tmux_backend(
-        &self,
-        session: &SessionId,
-        harness: Arc<TmuxHarness>,
-    ) -> Result<(), PtyError> {
-        self.bind_pty_backend(
-            session,
-            Arc::new(TmuxPtyBackend {
-                harness: harness.clone(),
-            }) as Arc<dyn PtyBackend>,
-        )?;
-        Ok(())
-    }
 }
 
-async fn wait_for_opencode_plugin_ready(
-    harness: &TmuxHarness,
-    ready_path: &Path,
-    timeout: Duration,
-) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if opencode_plugin_ready_is_complete(ready_path) {
-            return Ok(());
+fn repaint_witness_for(runtime: HeadedRuntimeKind) -> RepaintWitness {
+    match runtime {
+        HeadedRuntimeKind::ClaudeNative => {
+            RepaintWitness::FullWidthComposer(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy)
         }
-        if !harness.has_session() {
-            let pane = harness.capture_pane();
-            let detail = if pane.trim().is_empty() {
-                "tmux pane exited before OpenCode plugin reported ready".to_string()
-            } else {
-                format!(
-                    "tmux pane exited before OpenCode plugin reported ready; last pane output: {}",
-                    pane.trim()
-                )
-            };
-            return Err(detail);
+        HeadedRuntimeKind::AntigravityNative => {
+            RepaintWitness::FullWidthComposer(AntigravityRawPtyInput::COMPOSER_PROFILE.strategy)
         }
-        if Instant::now() >= deadline {
-            let pane = harness.capture_pane();
-            let detail = if pane.trim().is_empty() {
-                format!(
-                    "OpenCode plugin did not report ready within {}s",
-                    timeout.as_secs()
-                )
-            } else {
-                format!(
-                    "OpenCode plugin did not report ready within {}s; last pane output: {}",
-                    timeout.as_secs(),
-                    pane.trim()
-                )
-            };
-            return Err(detail);
-        }
-        tokio::time::sleep(OPENCODE_PLUGIN_READY_POLL).await;
+        _ => RepaintWitness::SettledFrame,
     }
 }
 
 async fn wait_for_opencode_plugin_ready_raw(
-    pty: &PtySession,
+    mux: &MuxHarness,
     screen: &ScreenModelBackend,
     ready_path: &Path,
     timeout: Duration,
@@ -2598,11 +8934,10 @@ async fn wait_for_opencode_plugin_ready_raw(
         if opencode_plugin_ready_is_complete(ready_path) {
             return Ok(());
         }
-        if !pty.child_alive() {
-            // Give the reader thread a moment to drain the child's final bytes into the model.
+        if !mux.is_alive() {
             tokio::time::sleep(OPENCODE_PLUGIN_READY_POLL).await;
             return Err(with_last_screen_output(
-                "raw PTY exited before OpenCode plugin reported ready",
+                "mux PTY exited before OpenCode plugin reported ready",
                 &screen.contents(),
             ));
         }
@@ -2672,6 +9007,29 @@ fn opencode_plugin_env(
     nexus_exe: &str,
     install_opt_outs: [bool; 2],
 ) -> Vec<(String, String)> {
+    opencode_plugin_env_with_mcp_hub(
+        session,
+        agent_id,
+        name,
+        project,
+        client_key,
+        nexus_exe,
+        install_opt_outs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn opencode_plugin_env_with_mcp_hub(
+    session: &SessionId,
+    agent_id: &str,
+    name: Option<&str>,
+    project: &str,
+    client_key: &str,
+    nexus_exe: &str,
+    install_opt_outs: [bool; 2],
+    mcp_hub: Option<&McpHubLaunchConfig>,
+) -> Vec<(String, String)> {
     let mut env = nexus_runtime_env(session, agent_id, name, project, client_key, "opencode");
     // Both raw PTY and tmux receive this captured executable after inherited
     // identity scrubbing. Do not select an ambient agent's CLI or alter PATH.
@@ -2686,6 +9044,13 @@ fn opencode_plugin_env(
     .zip(install_opt_outs)
     {
         env.push((key.into(), if skip { "1" } else { "0" }.into()));
+    }
+    if let Some(hub) = mcp_hub {
+        env.push((NEXUS_MCP_URL_ENV.into(), hub.hub_url.clone()));
+        env.push((NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+        if let Ok(suppressed_json) = serde_json::to_string(&hub.suppressed_servers_for_launch()) {
+            env.push((NEXUS_MCP_SUPPRESSED_SERVERS_ENV.into(), suppressed_json));
+        }
     }
     env
 }
@@ -2726,22 +9091,21 @@ fn nexus_runtime_env(
     env
 }
 
-fn scrub_inherited_nexus_identity_env(cmd: &mut CommandBuilder) {
-    for key in [
-        "NEXUS_NAME",
-        "NEXUS_CLIENT_KEY",
-        "NEXUS_PROJECT",
-        "NEXUS_AGENT",
-        "NEXUS_AGENT_ID",
-        "NEXUS_SESSION_ID",
-        "NEXUS_RUNTIME_ID",
-        "NEXUS_TIER",
-        "NEXUS_KIND",
-        "CLAUDE_CODE_SESSION_ID",
-    ] {
-        cmd.env_remove(key);
-    }
-}
+const INHERITED_NEXUS_IDENTITY_ENV_KEYS: &[&str] = &[
+    "NEXUS_NAME",
+    "NEXUS_CLIENT_KEY",
+    "NEXUS_PROJECT",
+    "NEXUS_AGENT",
+    "NEXUS_AGENT_ID",
+    "NEXUS_SESSION_ID",
+    "NEXUS_RUNTIME_ID",
+    "NEXUS_TIER",
+    "NEXUS_KIND",
+    "CLAUDE_CODE_SESSION_ID",
+    NEXUS_MCP_URL_ENV,
+    NEXUS_MCP_TOKEN_ENV,
+    NEXUS_MCP_SUPPRESSED_SERVERS_ENV,
+];
 
 fn with_nexus_cli_path(mut env: Vec<(String, String)>, nexus_exe: &str) -> Vec<(String, String)> {
     // Codex shell snapshots can intentionally replace PATH with a conservative login-shell value.
@@ -2858,6 +9222,43 @@ fn append_claude_settings_arg(args: &mut Vec<String>, paths: &ClaudeNativeBridge
     args.push(paths.settings_path.to_string_lossy().into_owned());
 }
 
+#[doc(hidden)]
+pub fn resolve_headed_antigravity_settings_override(
+    args: &[String],
+    cwd: &Path,
+) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let (custom_settings, remaining_args) = extract_and_strip_settings_args(args)
+        .map_err(|err| format!("parse headed Antigravity --settings override: {err}"))?;
+    let resolved = custom_settings.map(|raw| {
+        let path = PathBuf::from(&raw);
+        if path.is_relative() {
+            cwd.join(path)
+        } else {
+            path
+        }
+    });
+    Ok((resolved, remaining_args))
+}
+
+#[doc(hidden)]
+pub fn append_antigravity_settings_arg(
+    args: &mut Vec<String>,
+    paths: &AntigravityNativeBridgePaths,
+) {
+    let settings_arg = paths.settings_path.to_string_lossy().into_owned();
+    if let Some(sep_idx) = args.iter().position(|a| a == "--") {
+        args.insert(sep_idx, settings_arg);
+        args.insert(sep_idx, "--settings".to_string());
+    } else {
+        args.push("--settings".to_string());
+        args.push(settings_arg);
+    }
+}
+
+fn antigravity_nexus_state_dir() -> PathBuf {
+    default_nexus_state_dir()
+}
+
 fn append_claude_config_env(env: &mut Vec<(String, String)>, runtime: HeadedRuntimeKind) {
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     append_claude_config_env_from(env, runtime, config_dir.as_deref());
@@ -2876,43 +9277,9 @@ fn append_claude_config_env_from(
     }
 }
 
-fn default_nexus_state_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".nexus")
-}
-
-fn tmux_socket_path_for_session_name(session_name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("nexus-tmux-{session_name}.sock"))
-}
-
-fn tmux_session_exists(socket: &Path, session_name: &str) -> bool {
-    std::process::Command::new("tmux")
-        .args([
-            "-S",
-            &socket.to_string_lossy(),
-            "has-session",
-            "-t",
-            session_name,
-        ])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn kill_tmux_session_if_exists(session_name: &str) {
-    let socket = tmux_socket_path_for_session_name(session_name);
-    if !tmux_session_exists(&socket, session_name) {
-        return;
-    }
-    let _ = std::process::Command::new("tmux")
-        .args([
-            "-S",
-            &socket.to_string_lossy(),
-            "kill-session",
-            "-t",
-            session_name,
-        ])
-        .status();
+#[doc(hidden)]
+pub fn default_nexus_state_dir() -> PathBuf {
+    nexus_common::resolve_nexus_home()
 }
 
 struct OpenCodePluginReady {
@@ -3023,6 +9390,40 @@ fn seed_claude_trust(cwd: &str) {
         tracing::warn!(target: "nexus::pty", "seed_claude_trust: rename failed");
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+fn resolve_headed_harness_program(
+    agent: &str,
+    expected_program: &str,
+    requested_program: &str,
+    cwd: &Path,
+) -> Result<String, PtyError> {
+    let requested_path = Path::new(requested_program);
+    if requested_program != expected_program && !requested_path.is_absolute() {
+        return Err(PtyError::Spawn(format!(
+            "harness registry program mismatch: requested {expected_program}, got {requested_program}"
+        )));
+    }
+    let overrides = harness_bin_env_vars(agent);
+    if let Some(explicit) =
+        resolve_explicit_override_in_context(agent, overrides, &[]).map_err(PtyError::Spawn)?
+    {
+        return Ok(explicit.to_string_lossy().into_owned());
+    }
+    if requested_path.is_absolute() {
+        if !is_executable_file(requested_path) {
+            return Err(PtyError::Spawn(format!(
+                "headed harness executable {} does not exist or is not executable",
+                requested_path.display()
+            )));
+        }
+        let canonical =
+            std::fs::canonicalize(requested_path).unwrap_or_else(|_| requested_path.to_path_buf());
+        return Ok(canonical.to_string_lossy().into_owned());
+    }
+    resolve_executable_in_context(agent, &[requested_program], overrides, Some(cwd), &[])
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .map_err(PtyError::Spawn)
 }
 
 #[cfg(test)]

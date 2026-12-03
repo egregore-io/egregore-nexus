@@ -1,7 +1,7 @@
 //! Lifecycle ownership for the independently installed Nexus REST/WebSocket gateway.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -26,6 +26,7 @@ const HELPER_OUTPUT_LIMIT: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayInstallation {
     pub executable: PathBuf,
+    pub args: Vec<OsString>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -59,6 +60,18 @@ impl GatewayLifecycleError {
         Self {
             code: "GATEWAY_NOT_INSTALLED",
             message: "Nexus Gateway is not installed".into(),
+            hint: Some(GATEWAY_INSTALL_HINT.into()),
+            exit_code: 3,
+        }
+    }
+
+    pub(crate) fn not_installed_searched(searched: &[String]) -> Self {
+        Self {
+            code: "GATEWAY_NOT_INSTALLED",
+            message: format!(
+                "Nexus Gateway is not installed (searched: {})",
+                searched.join("; ")
+            ),
             hint: Some(GATEWAY_INSTALL_HINT.into()),
             exit_code: 3,
         }
@@ -470,7 +483,9 @@ fn gateway_command(installation: &GatewayInstallation) -> Command {
     // Hand-rolling that wrapper is what broke Windows: `Command::arg` escapes every `"` it is
     // given, so a manually quoted path reached `cmd.exe` as a literal `\"C:\...\nexus-gateway.cmd\"`
     // and was reported as an unrecognised command.
-    Command::new(&installation.executable)
+    let mut command = Command::new(&installation.executable);
+    command.args(&installation.args);
+    command
 }
 
 fn run_gateway_store_migration(
@@ -632,9 +647,10 @@ fn follow_file_tail(path: &Path, lines: usize) -> io::Result<()> {
 }
 
 pub fn resolve_installed_gateway() -> Result<GatewayInstallation, GatewayLifecycleError> {
-    resolve_gateway_installation(
+    resolve_gateway_installation_with_exe(
         env::var_os("NEXUS_GATEWAY_BIN"),
         env::var_os("PATH"),
+        env::current_exe().ok().as_deref(),
         cfg!(windows),
     )
 }
@@ -644,15 +660,27 @@ pub fn resolve_gateway_installation(
     path: Option<OsString>,
     windows: bool,
 ) -> Result<GatewayInstallation, GatewayLifecycleError> {
+    resolve_gateway_installation_with_exe(explicit, path, None, windows)
+}
+
+pub fn resolve_gateway_installation_with_exe(
+    explicit: Option<OsString>,
+    path: Option<OsString>,
+    current_exe: Option<&Path>,
+    windows: bool,
+) -> Result<GatewayInstallation, GatewayLifecycleError> {
+    let mut searched = Vec::new();
     if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
         let executable = PathBuf::from(explicit);
         if is_runnable_file(&executable, windows) {
             return Ok(installation_for(executable));
         }
-        return Err(GatewayLifecycleError::not_installed());
+        searched.push(format!("NEXUS_GATEWAY_BIN={}", executable.display()));
+        return Err(GatewayLifecycleError::not_installed_searched(&searched));
     }
+    searched.push("NEXUS_GATEWAY_BIN (unset)".into());
 
-    let names: &[&str] = if windows {
+    let gateway_names: &[&str] = if windows {
         &[
             "nexus-gateway.exe",
             "nexus-gateway.cmd",
@@ -662,21 +690,128 @@ pub fn resolve_gateway_installation(
     } else {
         &["nexus-gateway"]
     };
-    if let Some(path) = path {
-        for directory in env::split_paths(&path) {
-            for name in names {
-                let candidate = directory.join(name);
-                if is_runnable_file(&candidate, windows) {
-                    return Ok(installation_for(candidate));
+    if let Some(candidate) = find_in_path(gateway_names, path.as_deref(), windows) {
+        return Ok(installation_for(candidate));
+    }
+    searched.push(describe_path_search("nexus-gateway", path.as_deref()));
+
+    match find_repo_checkout_gateway_script(current_exe) {
+        RepoCheckoutGateway::Found(script) => {
+            let node_names: &[&str] = if windows {
+                &["node.exe", "node.cmd", "node.bat", "node"]
+            } else {
+                &["node"]
+            };
+            if let Some(node) = find_in_path(node_names, path.as_deref(), windows) {
+                return Ok(GatewayInstallation {
+                    executable: absolutize_path(node),
+                    args: vec![script.into_os_string()],
+                });
+            }
+            searched.push(format!(
+                "repo checkout {} with {}",
+                script.display(),
+                describe_path_search("node", path.as_deref())
+            ));
+        }
+        RepoCheckoutGateway::MissingScript(expected_script) => {
+            searched.push(format!("repo checkout {}", expected_script.display()));
+        }
+        RepoCheckoutGateway::NotInCheckout => {
+            let exe_desc = current_exe
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".into());
+            searched.push(format!("repo checkout fallback from {exe_desc}"));
+        }
+    }
+
+    Err(GatewayLifecycleError::not_installed_searched(&searched))
+}
+
+enum RepoCheckoutGateway {
+    Found(PathBuf),
+    MissingScript(PathBuf),
+    NotInCheckout,
+}
+
+fn find_repo_checkout_gateway_script(current_exe: Option<&Path>) -> RepoCheckoutGateway {
+    let Some(current_exe) = current_exe else {
+        return RepoCheckoutGateway::NotInCheckout;
+    };
+    let mut missing_candidate = None;
+    let candidates = [
+        Some(current_exe.to_path_buf()),
+        fs::canonicalize(current_exe).ok(),
+    ];
+    for exe in candidates.into_iter().flatten() {
+        for ancestor in exe.ancestors() {
+            if ancestor.file_name() == Some(OsStr::new("target"))
+                && ancestor
+                    .parent()
+                    .is_some_and(|parent| parent.file_name() == Some(OsStr::new("core")))
+            {
+                if let Some(repo_root) = ancestor.parent().and_then(Path::parent) {
+                    let script = repo_root.join("gateway/scripts/nexus-gateway.mjs");
+                    if script.is_file() {
+                        return RepoCheckoutGateway::Found(absolutize_path(script));
+                    }
+                    missing_candidate.get_or_insert_with(|| absolutize_path(script));
                 }
             }
         }
     }
-    Err(GatewayLifecycleError::not_installed())
+    match missing_candidate {
+        Some(script) => RepoCheckoutGateway::MissingScript(script),
+        None => RepoCheckoutGateway::NotInCheckout,
+    }
+}
+
+fn find_in_path(names: &[&str], path: Option<&OsStr>, windows: bool) -> Option<PathBuf> {
+    let path = path?;
+    for directory in env::split_paths(path) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = directory.join(name);
+            if is_runnable_file(&candidate, windows) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn describe_path_search(binary: &str, path: Option<&OsStr>) -> String {
+    let dirs = path
+        .map(env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>();
+    if dirs.is_empty() {
+        format!("{binary} on PATH (empty)")
+    } else {
+        format!("{binary} on PATH [{}]", dirs.join(", "))
+    }
+}
+
+fn absolutize_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
 }
 
 fn installation_for(executable: PathBuf) -> GatewayInstallation {
-    GatewayInstallation { executable }
+    GatewayInstallation {
+        executable,
+        args: Vec::new(),
+    }
 }
 
 fn is_runnable_file(path: &Path, windows: bool) -> bool {

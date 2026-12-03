@@ -45,6 +45,7 @@ pub struct GatewayProjectionBacklogStats {
     pub daemon_epoch: String,
     pub events: usize,
     pub bytes: usize,
+    pub seen: usize,
     pub gaps: u64,
     pub dropped: u64,
     pub coalesced: u64,
@@ -93,6 +94,7 @@ struct State {
     sent_through: i64,
     events: VecDeque<GatewayProjectionEvent>,
     seen: HashSet<String>,
+    seen_order: VecDeque<String>,
     bytes: usize,
     pending_gap: Option<PendingGap>,
     gap_count: u64,
@@ -121,6 +123,7 @@ impl GatewayProjectionBacklog {
                 sent_through: 0,
                 events: VecDeque::new(),
                 seen: HashSet::new(),
+                seen_order: VecDeque::new(),
                 bytes: 0,
                 pending_gap: None,
                 gap_count: 0,
@@ -156,9 +159,11 @@ impl GatewayProjectionBacklog {
             version: GATEWAY_PROJECTION_VERSION,
             payload,
         };
-        state.seen.insert(event_id);
+        state.seen.insert(event_id.clone());
+        state.seen_order.push_back(event_id);
 
         if state.config.delivery_mode == GatewayProjectionDeliveryMode::BestEffort {
+            enforce_seen_limit(&mut state);
             return AppendProjection::LiveOnly(event);
         }
 
@@ -169,6 +174,7 @@ impl GatewayProjectionBacklog {
         state.bytes += event_size(&event);
         state.events.push_back(event.clone());
         enforce_limits(&mut state);
+        enforce_seen_limit(&mut state);
         AppendProjection::Buffered(event)
     }
 
@@ -286,6 +292,7 @@ impl GatewayProjectionBacklog {
         }
         state.events.clear();
         state.seen.clear();
+        state.seen_order.clear();
         state.bytes = 0;
         state.pending_gap = None;
         state.config.delivery_mode = delivery_mode;
@@ -331,6 +338,7 @@ impl GatewayProjectionBacklog {
             daemon_epoch: state.daemon_epoch.clone(),
             events: state.events.len(),
             bytes: state.bytes,
+            seen: state.seen.len(),
             gaps: state.gap_count,
             dropped: state.dropped,
             coalesced: state.coalesced,
@@ -338,6 +346,24 @@ impl GatewayProjectionBacklog {
             next_seq: state.next_seq,
             resync_required: state.resync_required,
         }
+    }
+}
+
+fn enforce_seen_limit(state: &mut State) {
+    let cap = state.config.max_events.max(state.events.len()).max(1);
+    while state.seen.len() > cap {
+        let Some(oldest) = state.seen_order.pop_front() else {
+            break;
+        };
+        if state
+            .events
+            .front()
+            .is_some_and(|buffered| buffered.event_id == oldest)
+        {
+            state.seen_order.push_front(oldest);
+            break;
+        }
+        state.seen.remove(&oldest);
     }
 }
 

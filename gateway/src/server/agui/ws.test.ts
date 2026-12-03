@@ -39,16 +39,22 @@ function textStream(chunks: string[]): ReadableStream<Uint8Array> {
 function controlledTextStream() {
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let closed = false;
   return {
     stream: new ReadableStream<Uint8Array>({
       start(c) {
         controller = c;
       },
+      cancel() {
+        closed = true;
+      },
     }),
     enqueue(chunk: string) {
-      controller?.enqueue(encoder.encode(chunk));
+      if (!closed) controller?.enqueue(encoder.encode(chunk));
     },
     close() {
+      if (closed) return;
+      closed = true;
       controller?.close();
     },
   };
@@ -825,6 +831,24 @@ describe("AG-UI WebSocket server transport", () => {
 
     expect(socket.closed).toEqual({ code: 1013, reason: "session.bp:none" });
     expect(socket.sent).toEqual([]);
+  });
+
+  it("acknowledges a typed model control without inventing a prompt queue receipt", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const modelSwitch = { requested: { modelId: "new" }, sent: null, confirmed: null };
+    const sessionInput = vi.fn(async () => Response.json({ ok: true, sessionId: "s_real", modelSwitch }));
+    const control = handleWs(socket, new Request("http://localhost/api/agui/ws?session=current-name"), {
+      observe: async () => boundSessionResponse(controlledTextStream().stream),
+      sessionInput,
+    });
+    try {
+      socket.emit("message", JSON.stringify({ t: "input", agentId: "a_real", expectedSessionId: "s_real",
+        text: "/model new", clientMessageId: "model" }));
+      await vi.waitFor(() => expect(socket.sent.map(frame => JSON.parse(frame))).toContainEqual({
+        t: "input.ack", clientMessageId: "model", sessionId: "s_real", modelSwitch,
+      }));
+    } finally { socket.close(); await control.closed; }
   });
 
   it("routes session input through prompt ingress and acknowledges durable queueing", async () => {
@@ -2424,6 +2448,59 @@ describe("AG-UI WebSocket server transport", () => {
     await control.closed;
   });
 
+  it("emits phase:post for append-mode status-only terminal results while still suppressing in_progress chunks", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const source = controlledTextStream();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=otto"),
+      {
+        observe: async () =>
+          boundSessionResponse(source.stream, {
+            name: "otto",
+            sessionId: "s_otto",
+            agentId: "a_otto",
+          }),
+      },
+    );
+
+    socket.emit("message", JSON.stringify({
+      t: "subscribe",
+      topic: "sys.agent.otto.tool_call",
+      afterSeq: 0,
+    }));
+
+    source.enqueue(
+      'data: {"type":"TOOL_CALL_START","toolCallId":"tc-ok","toolCallName":"shell"}\n\n',
+    );
+    source.enqueue(
+      'data: {"type":"TOOL_CALL_RESULT","toolCallId":"tc-ok","content":"chunk","status":"in_progress","append":true}\n\n',
+    );
+    source.enqueue(
+      'data: {"type":"TOOL_CALL_RESULT","toolCallId":"tc-ok","content":"","status":"completed","append":true}\n\n',
+    );
+    source.enqueue(
+      'data: {"type":"TOOL_CALL_START","toolCallId":"tc-err","toolCallName":"shell"}\n\n',
+    );
+    source.enqueue(
+      'data: {"type":"TOOL_CALL_RESULT","toolCallId":"tc-err","content":"","status":"failed","append":true}\n\n',
+    );
+
+    await vi.waitFor(() => {
+      const events = developerEvents(socket);
+      expect(events).toHaveLength(4);
+      expect(events[0]).toMatchObject({ phase: "pre", tool: "shell", ok: true });
+      expect(events[1]).toMatchObject({ phase: "post", tool: "shell", ok: true });
+      expect(events[2]).toMatchObject({ phase: "pre", tool: "shell", ok: true });
+      expect(events[3]).toMatchObject({ phase: "post", tool: "shell", ok: false });
+    });
+
+    source.close();
+    control.close();
+    await control.closed;
+  });
+
   it("caps cached names for starts that never complete", async () => {
     const { handleWs } = await loadWs();
     const socket = new FakeSocket();
@@ -3781,13 +3858,14 @@ describe("AG-UI WebSocket command surface (SPEC-ws-full-command-access v1)", () 
     expect(catalog).toMatchObject({
       target: "otto",
       harness: "claude",
-      catalogVersion: "v1",
+      catalogVersion: "v2",
     });
     const names = (catalog.commands as Array<{ name: string; class: string }>).map(
       (c) => [c.name, c.class],
     );
     expect(names).toEqual([
       ["compact", "gateway"],
+      ["send_now", "gateway"],
       ["model", "harness"],
       ["clear", "harness"],
     ]);
@@ -3802,9 +3880,10 @@ describe("AG-UI WebSocket command surface (SPEC-ws-full-command-access v1)", () 
     });
 
     const catalog = frames(socket).find((f) => f.t === "commands.catalog")!;
-    expect(catalog).toMatchObject({ harness: "codex", catalogVersion: "v1" });
+    expect(catalog).toMatchObject({ harness: "codex", catalogVersion: "v2" });
     expect((catalog.commands as Array<{ name: string }>).map((c) => c.name)).toEqual([
       "compact",
+      "send_now",
     ]);
   });
 
@@ -3980,7 +4059,16 @@ describe("AG-UI WebSocket command surface (SPEC-ws-full-command-access v1)", () 
       JSON.stringify({ ok: true }),
       { status: 201 },
     ));
-    const socket = await openSocket({ resolveHarness: claudeHarness, sessionInput });
+    const source = controlledTextStream();
+    const socket = await openSocket({
+      resolveHarness: claudeHarness,
+      sessionInput,
+      observe: async () => boundSessionResponse(source.stream, {
+        name: "otto",
+        agentId: "a_otto",
+        sessionId: "s_otto",
+      }),
+    });
     const send = JSON.stringify({
       t: "command",
       agentId: "a_otto",
@@ -3990,17 +4078,22 @@ describe("AG-UI WebSocket command surface (SPEC-ws-full-command-access v1)", () 
       clientCommandId: "cc_dup",
     });
 
-    socket.emit("message", send);
-    await vi.waitFor(() => {
-      expect(frames(socket).some((f) => f.t === "command.done")).toBe(true);
-    });
-    socket.emit("message", send);
-    await vi.waitFor(() => {
-      expect(frames(socket).filter((f) => f.t === "command.done")).toHaveLength(2);
-    });
+    try {
+      socket.emit("message", send);
+      await vi.waitFor(() => {
+        expect(frames(socket).some((f) => f.t === "command.done")).toBe(true);
+      });
+      expect(socket.closed).toBeNull();
+      socket.emit("message", send);
+      await vi.waitFor(() => {
+        expect(frames(socket).filter((f) => f.t === "command.done")).toHaveLength(2);
+      });
 
-    expect(sessionInput).toHaveBeenCalledTimes(1);
-    expect(frames(socket).filter((f) => f.t === "command.ack")).toHaveLength(2);
+      expect(sessionInput).toHaveBeenCalledTimes(1);
+      expect(frames(socket).filter((f) => f.t === "command.ack")).toHaveLength(2);
+    } finally {
+      socket.close(1000);
+    }
   });
 
   it("rejects an unknown command name loudly", async () => {
@@ -4190,6 +4283,14 @@ describe("AG-UI WebSocket command surface (SPEC-ws-full-command-access v1)", () 
 
     expect(destroy).toHaveBeenCalledTimes(1);
   });
+  it("rejects malformed upgrade headers without throwing out of the shared dispatcher", async () => {
+    const { attachAguiWsUpgrade } = await loadWs(); const server = new EventEmitter();
+    const attachment = await attachAguiWsUpgrade(server, {}); const destroy = vi.fn();
+    try {
+      expect(() => server.emit("upgrade", { url: "/api/v1/agents/a/acp?expectedSessionId=s", headers: { host: "[" } }, { destroy }, Buffer.alloc(0))).not.toThrow();
+      expect(destroy).toHaveBeenCalledOnce();
+    } finally { await attachment.shutdown(); }
+  });
 
   it("keeps plain input as pure passthrough — slash text is never parsed server-side", async () => {
     const sessionInput = vi.fn(async () => new Response(
@@ -4271,5 +4372,435 @@ describe("dedicated events lane (no observe target)", () => {
       .map((raw: string) => JSON.parse(raw))
       .find((f: { t: string }) => f.t === "subscribe.ack");
     expect(ack?.topic).toBe("sys.fleet.status");
+  });
+});
+
+describe("AG-UI ACP lane bridge integration", () => {
+  it("routes queue.* mutations and send_now through acpLaneBridge without falling back to legacy REST", async () => {
+    const { handleWs } = await loadWs();
+    const fetchHandler = vi.fn(async (req: Request) => {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/conversation/compact") {
+        return new Response(
+          JSON.stringify({ ok: true, result: { sessionId: "s_otto" } }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`unexpected legacy fetchHandler call: ${req.method} ${url.pathname}`);
+    });
+    const mutateQueue = vi.fn(async () => new Response(
+      JSON.stringify({
+        clientMutationId: "cm_acp_1",
+        commandId: "cmd_1",
+        sessionId: "s_otto",
+        state: "cancelled",
+        revision: 4,
+        seq: 11,
+      }),
+      { status: 200 },
+    ));
+    const sendQueuedNow = vi.fn(async () => new Response(
+      JSON.stringify({ ok: true, result: { sent: true, outcome: "sent", sessionId: "s_otto" } }),
+      { status: 200 },
+    ));
+    const socket = new FakeSocket();
+    const source = controlledTextStream();
+    const handle = handleWs(socket, new Request("http://localhost/api/agui/ws?session=otto"), {
+      observe: async () =>
+        boundSessionResponse(source.stream, {
+          name: "otto",
+          agentId: "a_otto",
+          sessionId: "s_otto",
+        }),
+      fetchHandler,
+      resolveHarness: async () => "claude",
+      acpLaneBridge: {
+        snapshotQueue: vi.fn(),
+        mutateQueue,
+        sendQueuedNow,
+        close: vi.fn(async () => {}),
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(socket.sent.some((raw) => JSON.parse(raw).t === "session.bound")).toBe(true);
+    });
+
+    socket.emit("message", JSON.stringify({
+      t: "queue.cancel",
+      agentId: "a_otto",
+      expectedSessionId: "s_otto",
+      clientMutationId: "cm_acp_1",
+      commandId: "cmd_1",
+      expectedRevision: 3,
+    }));
+    socket.emit("message", JSON.stringify({
+      t: "command",
+      agentId: "a_otto",
+      expectedSessionId: "s_otto",
+      clientCommandId: "cc_send_1",
+      name: "send_now",
+    }));
+    socket.emit("message", JSON.stringify({
+      t: "command",
+      agentId: "a_otto",
+      expectedSessionId: "s_otto",
+      clientCommandId: "cc_compact_1",
+      name: "compact",
+    }));
+
+    await vi.waitFor(() => {
+      const parsed = socket.sent.map((raw) => JSON.parse(raw));
+      expect(parsed.some((f) => f.t === "queue.mutation.ack")).toBe(true);
+      expect(parsed.some((f) => f.t === "command.done" && f.clientCommandId === "cc_send_1")).toBe(true);
+      expect(parsed.some((f) => f.t === "command.done" && f.clientCommandId === "cc_compact_1")).toBe(true);
+    });
+
+    const parsed = socket.sent.map((raw) => JSON.parse(raw));
+    expect(parsed.find((f) => f.t === "queue.mutation.ack")).toMatchObject({
+      action: "cancel",
+      clientMutationId: "cm_acp_1",
+      commandId: "cmd_1",
+      sessionId: "s_otto",
+      state: "cancelled",
+    });
+    expect(parsed.find((f) => f.t === "command.done" && f.clientCommandId === "cc_send_1")).toEqual({
+      t: "command.done",
+      clientCommandId: "cc_send_1",
+      ok: true,
+    });
+    expect(mutateQueue).toHaveBeenCalledTimes(1);
+    expect(sendQueuedNow).toHaveBeenCalledTimes(1);
+    // Compact is not translated by the bridge and still uses fetchHandler.
+    expect(fetchHandler).toHaveBeenCalledTimes(1);
+    expect(new URL(fetchHandler.mock.calls[0]![0].url).pathname).toBe("/api/conversation/compact");
+    handle.close(1000, "done");
+    source.close();
+  });
+
+  it("fails closed when acpLaneBridge rejects authorization and closes bridge on shutdown", async () => {
+    const { handleWs, attachAguiWsUpgrade } = await loadWs();
+    const fetchHandler = vi.fn(async () => {
+      throw new Error("must not silently fall back to legacy REST");
+    });
+    const bridgeClose = vi.fn(async () => {});
+    const bridge = {
+      snapshotQueue: vi.fn(),
+      mutateQueue: vi.fn(async () => new Response(JSON.stringify({ error: "denied" }), { status: 403 })),
+      sendQueuedNow: vi.fn(async () => new Response(JSON.stringify({ error: "denied" }), { status: 403 })),
+      close: bridgeClose,
+    };
+
+    const socket = new FakeSocket();
+    const source = controlledTextStream();
+    const handle = handleWs(socket, new Request("http://localhost/api/agui/ws?session=otto"), {
+      observe: async () =>
+        boundSessionResponse(source.stream, {
+          name: "otto",
+          agentId: "a_otto",
+          sessionId: "s_otto",
+        }),
+      fetchHandler,
+      resolveHarness: async () => "claude",
+      acpLaneBridge: bridge,
+    });
+
+    await vi.waitFor(() => {
+      expect(socket.sent.some((raw) => JSON.parse(raw).t === "session.bound")).toBe(true);
+    });
+
+    socket.emit("message", JSON.stringify({
+      t: "queue.edit",
+      agentId: "a_otto",
+      expectedSessionId: "s_otto",
+      clientMutationId: "cm_denied",
+      commandId: "cmd_1",
+      expectedRevision: 1,
+      text: "blocked",
+    }));
+    socket.emit("message", JSON.stringify({
+      t: "command",
+      agentId: "a_otto",
+      expectedSessionId: "s_otto",
+      clientCommandId: "cc_denied",
+      name: "send_now",
+    }));
+
+    await vi.waitFor(() => {
+      const parsed = socket.sent.map((raw) => JSON.parse(raw));
+      expect(parsed.some((f) => f.t === "queue.mutation.err")).toBe(true);
+      expect(parsed.some((f) => f.t === "command.done" && f.clientCommandId === "cc_denied")).toBe(true);
+    });
+
+    const parsed = socket.sent.map((raw) => JSON.parse(raw));
+    expect(parsed.find((f) => f.t === "queue.mutation.err")).toMatchObject({
+      action: "edit",
+      clientMutationId: "cm_denied",
+      status: 403,
+      error: "denied",
+    });
+    expect(parsed.find((f) => f.t === "command.done" && f.clientCommandId === "cc_denied")).toEqual({
+      t: "command.done",
+      clientCommandId: "cc_denied",
+      ok: false,
+      error: "denied",
+      code: "unauthorized",
+    });
+    expect(fetchHandler).not.toHaveBeenCalled();
+    handle.close(1000, "done");
+    source.close();
+
+    const server = new EventEmitter();
+    const attachment = await attachAguiWsUpgrade(server, { acpLaneBridge: bridge });
+    await attachment.shutdown();
+    expect(bridgeClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces local-vs-peer namespace isolation on WS bindResponse, queued frames, cross-namespace frames, queue mutations, and gateway commands", async () => {
+    const { handleWs } = await loadWs();
+
+    // 1. Node-less local WS receiving x-nexus-remote-node fails bindResponse before session.bound,
+    //    rejects queued pre-bound interrupt without calling interruptInput, and closes 1011.
+    {
+      const source = controlledTextStream();
+      const socket = new FakeSocket();
+      const interruptInput = vi.fn(async () => Response.json({ result: { sessionId: "s_shared" } }));
+      const control = handleWs(
+        socket,
+        new Request("http://localhost/api/agui/ws?agentId=a_shared&expectedSessionId=s_shared"),
+        {
+          observe: async () =>
+            new Response(source.stream, {
+              status: 200,
+              headers: {
+                "content-type": "text/event-stream",
+                "x-nexus-agent-id": "a_shared",
+                "x-nexus-session-id": "s_shared",
+                "x-nexus-agent-name": "shared@box2",
+                "x-nexus-remote-node": "box2",
+              },
+            }),
+          interruptInput,
+        },
+      );
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "interrupt",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          clientMessageId: "cm_queued_local",
+        }),
+      );
+      await control.closed;
+      expect(socket.closed?.code).toBe(1011);
+      // Socket closure does not join the queued interrupt handler: rejecting the lane binding
+      // resumes targetForFrame first, then its caller's catch emits the diagnostic error.
+      await vi.waitFor(() => {
+        const parsed = socket.sent.map((raw) => JSON.parse(raw));
+        expect(parsed.some((f) => f.t === "session.bound")).toBe(false);
+        expect(parsed).toContainEqual(
+          expect.objectContaining({
+            t: "interrupt.err",
+            clientMessageId: "cm_queued_local",
+          }),
+        );
+      });
+      expect(interruptInput).not.toHaveBeenCalled();
+      source.close();
+    }
+
+    // 2. Remote WS with missing or wrong x-nexus-remote-node fails bindResponse and closes 1011.
+    const wrongHeaderCases: Record<string, string>[] = [
+      {
+        "x-nexus-agent-id": "a_shared",
+        "x-nexus-session-id": "s_shared",
+        "x-nexus-agent-name": "shared",
+      },
+      {
+        "x-nexus-agent-id": "a_shared",
+        "x-nexus-session-id": "s_shared",
+        "x-nexus-agent-name": "shared@box3",
+        "x-nexus-remote-node": "box3",
+      },
+    ];
+    for (const wrongHeaders of wrongHeaderCases) {
+      const source = controlledTextStream();
+      const socket = new FakeSocket();
+      const control = handleWs(
+        socket,
+        new Request("http://localhost/api/agui/ws?agentId=a_shared&expectedSessionId=s_shared&node=box2"),
+        {
+          observe: async () =>
+            new Response(source.stream, {
+              status: 200,
+              headers: { "content-type": "text/event-stream", ...wrongHeaders },
+            }),
+        },
+      );
+      await control.closed;
+      expect(socket.closed?.code).toBe(1011);
+      expect(socket.sent.map((raw) => JSON.parse(raw)).some((f) => f.t === "session.bound")).toBe(false);
+      source.close();
+    }
+
+    // 3. Invalid/duplicate ?node= or mismatched ?session=claude@box2&node=box3 closes 1011 immediately.
+    for (const badUrl of [
+      "http://localhost/api/agui/ws?session=claude@box2&node=box3",
+      "http://localhost/api/agui/ws?agentId=a_shared&node=box2&node=box3",
+      "http://localhost/api/agui/ws?agentId=a_shared&node=",
+    ]) {
+      const observe = vi.fn();
+      const socket = new FakeSocket();
+      const control = handleWs(socket, new Request(badUrl), { observe });
+      await control.closed;
+      expect(socket.closed?.code).toBe(1011);
+      expect(observe).not.toHaveBeenCalled();
+    }
+
+    // 4. Legitimate remote WS: queued pre-bound interrupt (omitting frame.node) succeeds with target.node === "box2",
+    //    cross-namespace frames are rejected, and queue.cancel + gateway commands fail closed.
+    {
+      const source = controlledTextStream();
+      const socket = new FakeSocket();
+      let resolveObserve!: (res: Response) => void;
+      const observePromise = new Promise<Response>((resolve) => {
+        resolveObserve = resolve;
+      });
+      const interruptCalls: unknown[] = [];
+      const fetchCalls: string[] = [];
+      const control = handleWs(
+        socket,
+        new Request("http://localhost/api/agui/ws?session=claude@box2"),
+        {
+          observe: async () => observePromise,
+          interruptInput: async (input) => {
+            interruptCalls.push(input);
+            return Response.json({ result: { sessionId: "s_shared", interrupted: true } });
+          },
+          resolveHarness: async () => "claude",
+          fetchHandler: async (req) => {
+            fetchCalls.push(new URL(req.url).pathname);
+            return Response.json({ result: { sessionId: "s_shared" } });
+          },
+        },
+      );
+
+      // Queue interrupt BEFORE session.bound arrives, omitting frame.node.
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "interrupt",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          clientMessageId: "cm_remote_queued",
+        }),
+      );
+
+      resolveObserve(
+        new Response(source.stream, {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream",
+            "x-nexus-agent-id": "a_shared",
+            "x-nexus-session-id": "s_shared",
+            "x-nexus-agent-name": "claude@box2",
+            "x-nexus-remote-node": "BOX2",
+          },
+        }),
+      );
+
+      await vi.waitFor(() => {
+        const parsed = socket.sent.map((raw) => JSON.parse(raw));
+        expect(parsed.some((f) => f.t === "session.bound")).toBe(true);
+        expect(parsed.some((f) => f.t === "interrupt.ack")).toBe(true);
+      });
+      expect(JSON.parse(socket.sent[0]!)).toEqual({
+        t: "session.bound",
+        agentId: "a_shared",
+        sessionId: "s_shared",
+        node: "box2",
+      });
+      expect(interruptCalls).toEqual([
+        {
+          target: expect.objectContaining({
+            agentId: "a_shared",
+            expectedSessionId: "s_shared",
+            node: "box2",
+          }),
+          clientMessageId: "cm_remote_queued",
+        },
+      ]);
+
+      // Cross-namespace frames on bound remote lane must fail.
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "input",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          node: "box3",
+          text: "cross node",
+          clientMessageId: "cm_cross_1",
+        }),
+      );
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "input",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          target: { name: "claude", agentId: "a_shared", expectedSessionId: "s_shared" },
+          text: "unqualified target on remote lane",
+          clientMessageId: "cm_cross_2",
+        }),
+      );
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "input",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          target: { name: "claude@box3", agentId: "a_shared", expectedSessionId: "s_shared", node: "box3" },
+          text: "wrong target node",
+          clientMessageId: "cm_cross_3",
+        }),
+      );
+
+      // Remote lane refuses queue.cancel and gateway command (compact).
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "queue.cancel",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          clientMutationId: "mut_remote",
+          commandId: "cmd_1",
+          expectedRevision: 1,
+        }),
+      );
+      socket.emit(
+        "message",
+        JSON.stringify({
+          t: "command",
+          agentId: "a_shared",
+          expectedSessionId: "s_shared",
+          clientCommandId: "cc_remote_compact",
+          name: "compact",
+        }),
+      );
+
+      await vi.waitFor(() => {
+        const parsed = socket.sent.map((raw) => JSON.parse(raw));
+        expect(parsed.some((f) => f.clientMessageId === "cm_cross_1" && f.t === "input.err")).toBe(true);
+        expect(parsed.some((f) => f.clientMessageId === "cm_cross_2" && f.t === "input.err")).toBe(true);
+        expect(parsed.some((f) => f.clientMessageId === "cm_cross_3" && f.t === "input.err")).toBe(true);
+        expect(parsed.some((f) => f.clientMutationId === "mut_remote" && f.t === "queue.mutation.err")).toBe(true);
+        expect(parsed.some((f) => f.clientCommandId === "cc_remote_compact" && f.t === "command.err")).toBe(true);
+      });
+      expect(fetchCalls).toEqual([]);
+      control.close(1000, "done");
+      source.close();
+    }
   });
 });

@@ -4,30 +4,44 @@
 //! [`routing`]: routing::route_request
 //! [`AppState`]: app::AppState
 
+pub mod acp_channel_socket;
+mod adopted_idle;
 pub mod agent_session_materializer;
+pub mod antigravity_native_forwarder;
 pub mod app;
 mod boot_readiness;
+mod bus_paste_recovery;
 pub mod claude_native_forwarder;
 pub mod claude_resume_harvest;
 pub mod command_worker;
 pub mod daemon_ipc;
+mod elicitation_content;
+pub mod gateway_agent_hook;
 pub mod gateway_hook_bridge;
 pub mod gateway_projection_backlog;
 pub mod gateway_stream_socket;
 pub mod harness_launch;
+pub mod headed_acp;
 pub mod hermes_gateway;
 pub mod hermes_native_forwarder;
+pub mod hook_decisions;
+pub mod input_priority;
 pub mod lifecycle;
+pub mod mcp_hub_client;
+pub mod memory;
 mod model_reporting;
 pub mod native_forwarder;
 pub mod opencode_native_forwarder;
 pub mod opencode_plugin_bridge;
+pub mod proc_workers;
 pub mod process_guard;
 pub mod process_ledger;
+pub mod prompt_timing;
 pub mod pty_reply_reader;
 pub mod pty_supervisor;
 pub mod pty_transport;
 pub mod retention_policy;
+pub mod routed_acp_sessions;
 pub mod routing;
 pub mod routing_turn_exec;
 pub(crate) mod runtime_revive_gate;
@@ -35,6 +49,7 @@ pub mod services;
 pub mod slash_commands;
 mod source_wake;
 pub mod stream_raw_writer;
+pub mod subagents;
 pub mod terminal_socket;
 pub mod transcript_archive;
 #[cfg(windows)]

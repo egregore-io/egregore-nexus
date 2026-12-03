@@ -7,6 +7,7 @@ import {
   callDaemonCommand,
   callDaemonEnqueue,
   callDaemonQuery,
+  openDaemonAcpChannel,
   readDaemonBootId,
   type DaemonIpcRequest,
 } from "./ipc";
@@ -17,7 +18,7 @@ interface Fixture {
   close: () => Promise<void>;
 }
 
-async function fixture(result: unknown): Promise<Fixture> {
+async function fixture(result: unknown, respond = true): Promise<Fixture> {
   const home = await mkdtemp(path.join(os.tmpdir(), "nexus-gateway-ipc-"));
   await mkdir(home, { recursive: true });
   const socketPath = process.platform === "win32"
@@ -38,6 +39,7 @@ async function fixture(result: unknown): Promise<Fixture> {
         pending.subarray(4, length + 4).toString("utf8"),
       ) as DaemonIpcRequest;
       requests.push(request);
+      if (!respond) return;
       const payload = Buffer.from(JSON.stringify({
         version: 1,
         requestId: request.requestId,
@@ -84,6 +86,30 @@ const caller = {
 };
 
 describe("gateway daemon IPC", () => {
+  it("encodes only explicit bootstrap intent in the ordinary authenticated upgrade", async () => {
+    const target={agentId:'a',runtimeId:'r',sessionId:'s'};
+    const profile={version:1,protocolVersion:1,target:{...target,conversationId:null},access:'control',framing:'u32be-jsonrpc',backend:'native-acp',sendMethods:['initialize','authenticate'],limitations:[],profile:{protocolVersion:1,liveBufferCapacity:8},limits:{maxFrameBytes:16*1024*1024,queuedFramesPerDirection:16,maxIngressQueuedBytes:32*1024*1024,maxEgressQueuedBytes:32*1024*1024}};
+    for (const intent of [undefined,'initial-launch-authentication'] as const) {
+      const f=await fixture(profile);
+      try {
+        const channel=await openDaemonAcpChannel(target,caller,{nexusHome:f.home,intent});
+        await channel.close();
+        const call=f.requests[0]!.call;
+        expect(call).toEqual({mode:'query',method:'agent.acp.channel.open',params:{protocolVersion:1,...target,access:'control',...(intent===undefined?{}:{intent})}});
+      } finally {await f.close();}
+    }
+  });
+  it("cancels a held IPC request and closes its owned socket without replay", async () => {
+    const fx = await fixture(null, false);
+    try {
+      const controller = new AbortController();
+      const call = callDaemonQuery("agent.acp.call", {}, caller, { nexusHome: fx.home, signal: controller.signal, timeoutMs: 1_000 });
+      const rejected = expect(call).rejects.toThrow("cancelled; mutation outcome may be unknown");
+      await vi.waitFor(() => expect(fx.requests).toHaveLength(1));
+      controller.abort(); await rejected;
+      expect(fx.requests).toHaveLength(1);
+    } finally { await fx.close(); }
+  });
   it("reads the daemon boot epoch from the selected Nexus home", async () => {
     const fx = await fixture(null);
     try {

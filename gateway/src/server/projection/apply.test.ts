@@ -270,4 +270,285 @@ describe("canonical Gateway projection application", () => {
     expect((await db.execute("SELECT through_seq FROM projection_cursors WHERE daemon_epoch = 'same-boot'")).rows)
       .toMatchObject([{ through_seq: seq }]);
   });
+
+  it("admits runtime.subagents.changed without touching runtime_descriptors", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "subagents:1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 100,
+      kind: "identity.upserted",
+      version: 1,
+      payload: { agentId: "a_ada", name: "ada", project: "default" },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "subagents:2",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 101,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        runtimeId: "r_ada",
+        sessionId: "s_ada",
+        harness: "codex",
+        presence: "online",
+        active: true,
+      },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "subagents:3",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 102,
+      kind: "runtime.subagents.changed",
+      version: 1,
+      payload: { runtimeId: "r_ada", agentId: "a_ada" },
+    });
+    expect((await db.execute("SELECT runtime_id, status FROM runtime_descriptors")).rows).toMatchObject([
+      { runtime_id: "r_ada", status: "online" },
+    ]);
+    expect((await db.execute("SELECT through_seq FROM projection_cursors WHERE daemon_epoch = 'boot-1'")).rows)
+      .toMatchObject([{ through_seq: 3 }]);
+    await expect(applyCanonicalProjection(db, {
+      eventId: "subagents:bad",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 103,
+      kind: "runtime.subagents.changed",
+      version: 1,
+      payload: { runtimeId: "r_ada" },
+    })).rejects.toThrow(/agentId/);
+  });
+
+  it("records an MCP ACL audit row for each projected metadata.role change, once, with the daemon's actor", async () => {
+    const metadataEvent = (seq: number, revision: number, metadata: Record<string, unknown>) =>
+      applyCanonicalProjection(db, {
+        eventId: `id:meta:role:${seq}`,
+        daemonEpoch: "boot-1",
+        seq,
+        occurredAt: 1_000 + seq,
+        kind: "identity.metadata.updated",
+        version: 1,
+        payload: { agentId: "a_ada", name: "ada", metadata, revision },
+      });
+    const roleEvent = (revision: number, from: string | null, to: string | null) => ({
+      last: { op: "role", kind: "role", from, to, actor: "operator", actorId: "session:local-operator", at: 5, revision },
+      events: [],
+    });
+    const auditRows = async () => (await db.execute(
+      "SELECT revision, actor, at, changes_json FROM mcp_acl_audit ORDER BY id",
+    )).rows.map((row) => ({
+      revision: Number(row.revision), actor: String(row.actor), at: Number(row.at),
+      changes: JSON.parse(String(row.changes_json)),
+    }));
+
+    // First sighting without a daemon role event is an initial load, not an observed change.
+    await metadataEvent(1, 1, { role: "worker" });
+    expect(await auditRows()).toEqual([]);
+    // A later revision changes the role and carries the daemon's role event.
+    await metadataEvent(2, 2, { role: "lead", nexusAclAudit: roleEvent(2, "worker", "lead") });
+    // A non-role change and a replayed/stale revision record nothing.
+    await metadataEvent(3, 3, { role: "lead", nexusAclAudit: roleEvent(2, "worker", "lead"), lens: { x: 1 } });
+    await metadataEvent(4, 2, { role: "stale" });
+    // A role change without a matching daemon event records actor unknown.
+    await metadataEvent(5, 4, { lens: { x: 1 } });
+    expect(await auditRows()).toEqual([
+      {
+        revision: 0, actor: "session:local-operator", at: 1_002,
+        changes: [{ op: "role", agentId: "a_ada", role: { from: "worker", to: "lead" }, metadataRevision: 2 }],
+      },
+      {
+        revision: 0, actor: "unknown", at: 1_005,
+        changes: [{ op: "role", agentId: "a_ada", role: { from: "lead", to: null }, metadataRevision: 4 }],
+      },
+    ]);
+  });
+
+  it("applies identity.metadata.updated and identity.upserted agentMetadata monotonically and deletes on identity.removed", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "id:1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 100,
+      kind: "identity.upserted",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        project: "default",
+        agentMetadata: { lens: { jobRole: "initial" } },
+        metadataRevision: 1,
+      },
+    });
+    expect((await db.execute("SELECT agent_id, metadata_json, revision FROM agent_metadata WHERE agent_id = 'a_ada'")).rows)
+      .toMatchObject([{ agent_id: "a_ada", metadata_json: JSON.stringify({ lens: { jobRole: "initial" } }), revision: 1 }]);
+
+    await applyCanonicalProjection(db, {
+      eventId: "id:meta:3",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 101,
+      kind: "identity.metadata.updated",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        metadata: { lens: { jobRole: "lead", project: "nexus" } },
+        revision: 3,
+      },
+    });
+    // Stale revision must not rewind newer revision.
+    await applyCanonicalProjection(db, {
+      eventId: "id:meta:stale",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 102,
+      kind: "identity.metadata.updated",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        metadata: { lens: { jobRole: "stale" } },
+        revision: 2,
+      },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "id:upserted:stale",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 103,
+      kind: "identity.upserted",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        project: "default",
+        agentMetadata: { lens: { jobRole: "stale-upsert" } },
+        metadataRevision: 1,
+      },
+    });
+
+    const row = (await db.execute("SELECT metadata_json, revision FROM agent_metadata WHERE agent_id = 'a_ada'")).rows[0];
+    expect(row?.revision).toBe(3);
+    expect(JSON.parse(String(row?.metadata_json))).toEqual({
+      lens: { jobRole: "lead", project: "nexus" },
+    });
+
+    await applyCanonicalProjection(db, {
+      eventId: "id:remove",
+      daemonEpoch: "boot-1",
+      seq: 5,
+      occurredAt: 104,
+      kind: "identity.removed",
+      version: 1,
+      payload: { agentId: "a_ada" },
+    });
+    expect((await db.execute("SELECT * FROM agent_metadata WHERE agent_id = 'a_ada'")).rows).toHaveLength(0);
+  });
+
+  it("preserves runtime transport over headed viewer backend (mux/tmux) across daemon restarts", async () => {
+    const cases = [
+      {
+        runtimeId: "r_adopted_mux",
+        agentId: "a_adopted_mux",
+        harness: "agy",
+        mode: "headed",
+        backend: "mux",
+        transport: "pty",
+        expectedBackend: "pty",
+        expectedMode: "headed",
+      },
+      {
+        runtimeId: "r_adopted_tmux",
+        agentId: "a_adopted_tmux",
+        harness: "claude",
+        mode: "headed",
+        backend: "tmux",
+        transport: "pty",
+        expectedBackend: "pty",
+        expectedMode: "headed",
+      },
+      {
+        runtimeId: "r_headed_viewer_only",
+        agentId: "a_headed_viewer_only",
+        harness: "agy",
+        mode: "headed",
+        backend: "mux",
+        transport: undefined,
+        expectedBackend: "pty",
+        expectedMode: "headed",
+      },
+      {
+        runtimeId: "r_codex_headed",
+        agentId: "a_codex_headed",
+        harness: "codex",
+        mode: "headed",
+        backend: "mux",
+        transport: "codex-appserver",
+        expectedBackend: "codex-appserver",
+        expectedMode: "headed",
+      },
+      {
+        runtimeId: "r_opencode_headed",
+        agentId: "a_opencode_headed",
+        harness: "opencode",
+        mode: undefined,
+        backend: "mux",
+        transport: "opencode-plugin",
+        expectedBackend: "opencode-plugin",
+        expectedMode: "headed",
+      },
+      {
+        runtimeId: "r_headless_acp",
+        agentId: "a_headless_acp",
+        harness: "claude",
+        mode: "headless",
+        backend: "acp",
+        transport: "acp",
+        expectedBackend: "acp",
+        expectedMode: "headless",
+      },
+    ];
+
+    let seq = 0;
+    for (const c of cases) {
+      seq += 1;
+      await applyCanonicalProjection(db, {
+        eventId: `t622:id:${seq}`,
+        daemonEpoch: "boot-t622",
+        seq,
+        occurredAt: seq,
+        kind: "identity.upserted",
+        version: 1,
+        payload: { agentId: c.agentId, name: c.agentId, project: "default" },
+      });
+      seq += 1;
+      await applyCanonicalProjection(db, {
+        eventId: `t622:rt:${seq}`,
+        daemonEpoch: "boot-t622",
+        seq,
+        occurredAt: seq,
+        kind: "runtime.upserted",
+        version: 1,
+        payload: {
+          runtimeId: c.runtimeId,
+          sessionId: c.runtimeId,
+          agentId: c.agentId,
+          harness: c.harness,
+          ...(c.mode ? { mode: c.mode } : {}),
+          backend: c.backend,
+          ...(c.transport ? { transport: c.transport } : {}),
+          presence: "online",
+          active: true,
+        },
+      });
+      const row = (await db.execute({
+        sql: "SELECT mode, backend FROM runtime_descriptors WHERE runtime_id = ?",
+        args: [c.runtimeId],
+      })).rows[0];
+      expect(row).toMatchObject({ mode: c.expectedMode, backend: c.expectedBackend });
+    }
+  });
 });

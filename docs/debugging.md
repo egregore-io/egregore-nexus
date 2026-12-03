@@ -33,6 +33,18 @@ nexus members --include-offline --presence
 An agent name is display metadata. Routing and revival use the stable `a_*` identity plus its
 runtime descriptor and credential binding.
 
+### Model reporting after a restart
+
+A live native session can temporarily lack model evidence while its source metadata is not ready.
+The presence reconciler retries a missing observer attachment for a verified live, online, owned
+runtime when an initial source read failed. It does not restart the provider or override an operator
+stop. The durable runtime owner must match the session binding; a busy lifecycle operation is
+skipped until a later maintenance pass. A claim already awaiting its first response is preserved.
+
+Reporting becomes active only after a fresh native response is observed. Existing transcript rows
+are not replayed as new model evidence when an attachment recovers. Treat a configured value, a
+queued model choice and a response-reported model as separate facts.
+
 ## 2. Check Gateway health
 
 ```bash
@@ -200,3 +212,45 @@ scripts/nexus-rollback <sha>
 
 Never point disposable test scripts at an operator's live `NEXUS_HOME`. Use the bounded Docker
 validator described in [Release regression](release-regression.md).
+
+### Linux AGY waits for the login keyring
+
+At desktop boot, the user daemon can start before GNOME has unlocked the login collection.
+Starting AGY then can make its stored sign-in appear missing. Before resurrecting a stopped
+AGY runtime (headed or ACP), Nexus now asks only for the Secret Service collection's `Locked`
+property at `/org/freedesktop/secrets/collection/login`.
+
+The AGY harness invokes `/usr/bin/busctl --user --auto-start=no --timeout=2s call`
+with that fixed collection and `org.freedesktop.DBus.Properties Get ss
+org.freedesktop.Secret.Collection Locked`. Only a successful `v b false` variant reply permits
+resurrection. The explicit method call carries no-auto-start on the property request itself;
+`busctl get-property` on some systemd versions does not. Locked, absent service/collection/tool, malformed output,
+and timeout all mean `login_keyring_not_ready`. A probe has a three-second total bound and
+bounded output; no vendor process is started while held. No secret lookup, credential-file
+access, unlock call, prompt or AGY settings mutation is performed.
+
+The original route-specific planner retains its live/bound-thread identity checks. At each
+cold branch it checks readiness before reserving/committing model observers or preparing
+sidecars, returning a typed hold rather than constructing a cold launch plan.
+Startup candidates stay pending with zero additional launch attempts. The daemon rechecks
+roughly every five seconds, releasing the concurrency slot between checks so other harnesses
+can revive. Pending-mail sweeps and explicit requeues schedule recipients independently;
+shared permits cover bounded admission/probes and are released before every readiness retry. A separate per-agent spawn gate serializes
+startup and ordinary resurrection through unpublished open and fenced publication while
+leaving operator stop/removal free to take the lifecycle lease. Explicit resume captures its
+revocation witness before queueing behind that gate, so a later stop wins. Repeated sweeps
+and requeues coalesce into one background recovery owner per durable agent instead of adding
+unbounded waiters. There is no generic liveness shortcut: unknown transport state is not live proof, and explicit
+resume retains the route-specific bound-thread comparison. An unbound adoptable pane still
+requires readiness, so its disappearance cannot authorize an unprobed cold spawn. Ordinary message-triggered resurrection uses the same prerequisite and keeps the
+original operator-revocation fence; a stop or replacement while waiting cannot later revive
+the old runtime. After a hold lasts thirty seconds, a canonical notification to trisha is
+retried until accepted, deduplicated by boot epoch and runtime. It names only the runtime and
+safe reason code. Restarting the daemon preserves pending recovery candidates.
+
+Log into the desktop and unlock the login keyring through the normal desktop UI. If the
+collection or `/usr/bin/busctl` is unavailable, AGY recovery intentionally remains pending;
+check the desktop session's Secret Service rather than moving or copying credentials. This
+Linux gate does not validate token freshness, repair an expired sign-in, or change other
+platforms. An actual reboot/login/sign-in retention check is still required before claiming
+this resolves a particular installed machine; hermetic source tests do not establish that.

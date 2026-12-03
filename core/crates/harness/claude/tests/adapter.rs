@@ -120,20 +120,33 @@ async fn resume_fail_falls_back_to_new_session_on_same_connection() {
 }
 
 #[tokio::test]
-async fn builtin_real_adapter_resolves_documented_acp_command() {
-    let claude = ClaudeAdapter::new(LaunchCtx::default());
-
-    assert_eq!(
-        claude.command().program,
-        nexus_harness_core::native_npm_runner(nexus_harness_core::NativeProcessPlatform::current())
-    );
-    assert_eq!(
-        claude.command().args,
-        [
-            "-y".to_string(),
-            "@agentclientprotocol/claude-agent-acp@0.58.1".to_string(),
+async fn builtin_real_adapter_defaults_to_user_installed_claude_agent_acp_without_pinned_npx() {
+    let claude = ClaudeAdapter::new(LaunchCtx {
+        env: vec![
+            ("NEXUS_CLAUDE_ACP_CMD".into(), String::new()),
+            ("NEXUS_CLAUDE_ACP_PACKAGE".into(), String::new()),
+            ("PATH".into(), String::new()),
         ],
-        "the production bridge must stay on the live-gated ACP version; npm latest is not a compatibility contract"
+        ..Default::default()
+    });
+
+    assert_ne!(
+        claude.command().program,
+        nexus_harness_core::native_npm_runner(nexus_harness_core::NativeProcessPlatform::current()),
+        "default headless Claude must not invoke npx with a pinned version"
+    );
+    assert!(
+        claude.command().args.is_empty(),
+        "user-installed claude-agent-acp takes no npx -y package pin: {:?}",
+        claude.command().args
+    );
+    let err = claude
+        .open_session()
+        .await
+        .expect_err("missing claude-agent-acp on PATH must fail clearly");
+    assert!(
+        err.to_string().contains("claude-agent-acp"),
+        "unexpected error: {err}"
     );
 }
 

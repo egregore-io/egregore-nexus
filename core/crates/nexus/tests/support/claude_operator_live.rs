@@ -4,6 +4,8 @@
 #[ignore = "requires explicit operator permission, native Claude credentials, and a disposable directory"]
 async fn claude_operator_live_disposable_pty() {
     use super::*;
+    use nexus_pty::command::apply_headed_terminal_environment;
+    use nexus_pty::PtySession;
     fn sleep_child(pid: u32, depth: usize) -> Option<u32> {
         if depth == 0 {
             return None;
@@ -96,7 +98,9 @@ with Path(sys.argv[1]).open('a') as f: f.write(json.dumps(d)+'\n')
     )
     .unwrap();
     let mut cmd = portable_pty::CommandBuilder::new(program);
-    scrub_inherited_nexus_identity_env(&mut cmd);
+    for key in INHERITED_NEXUS_IDENTITY_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     cmd.cwd(&dir);
     for arg in ["--session-id", &root, "--name", "NexusInputProbe", "--setting-sources", "",
         "--settings", settings.to_str().unwrap(), "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}",
@@ -125,7 +129,6 @@ with Path(sys.argv[1]).open('a') as f: f.write(json.dumps(d)+'\n')
     }
     let _cleanup = Cleanup(pty.clone());
     let terminal = ScreenModelBackend::wrap(pty.clone());
-    terminal.spawn_query_responder();
     let completion = Arc::new(ClaudeTurnCompletion::new(
         Some(root.clone()),
         Some(hook_log.clone()),
@@ -133,6 +136,8 @@ with Path(sys.argv[1]).open('a') as f: f.write(json.dumps(d)+'\n')
     let captured = completion.clone();
     let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let observed = seen.clone();
+    let mut transcript_offset = 0usize;
+    let mut transcript_path: Option<std::path::PathBuf> = None;
     let poller = tokio::spawn(async move {
         let mut offset = 0usize;
         loop {
@@ -143,10 +148,45 @@ with Path(sys.argv[1]).open('a') as f: f.write(json.dumps(d)+'\n')
                     }
                     offset += line.len();
                     let value: serde_json::Value = serde_json::from_slice(line).unwrap();
+                    if let Some(p) = value
+                        .pointer("/payload/transcript_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let p = std::path::PathBuf::from(p);
+                        if transcript_path.as_ref() != Some(&p) {
+                            transcript_offset = 0;
+                            transcript_path = Some(p);
+                        }
+                    }
                     let record = parse_hook_record(&value, offset as u64);
                     observed.lock().unwrap().push(value);
                     captured.observe_hooks(&[record.clone()], Some(offset as u64), true);
                     captured.accept_native_user_input(&record).await;
+                }
+            }
+            if let Some(path) = transcript_path.as_ref() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let mut inputs = Vec::new();
+                    for line in bytes[transcript_offset..].split_inclusive(|b| *b == b'\n') {
+                        if line.last() != Some(&b'\n') {
+                            break;
+                        }
+                        transcript_offset += line.len();
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(line) {
+                            if let Some(mut input) =
+                                nexus_harness_claude::native::transcript::transcript_user_input_row(
+                                    &val,
+                                )
+                            {
+                                input.input.end_offset = transcript_offset as u64;
+                                inputs.push(input);
+                            }
+                        }
+                    }
+                    if !inputs.is_empty() {
+                        captured.accept_transcript_input_rows(&inputs).await;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

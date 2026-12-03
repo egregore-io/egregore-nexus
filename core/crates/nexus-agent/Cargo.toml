@@ -25,6 +25,7 @@ tracing = { workspace = true }
 agent-client-protocol = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
+uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Key-preserving merge of the `nexus-bus` MCP server into hermes's `config.yaml` (the hermes way

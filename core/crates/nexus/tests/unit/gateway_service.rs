@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -255,9 +256,32 @@ fn native_service_manager_commands_use_the_shared_bounded_process_boundary() {
     assert!(!source.contains(".status()"));
 }
 
+#[test]
+fn service_definitions_include_node_and_script_args_when_present() {
+    let script_spec = GatewayServiceSpec {
+        executable: PathBuf::from("/opt/homebrew/bin/node"),
+        args: vec![OsString::from("/repo/gateway/scripts/nexus-gateway.mjs")],
+        ..spec()
+    };
+
+    let plist = launchd_plist(&script_spec);
+    assert!(plist.contains(
+        "<key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>/repo/gateway/scripts/nexus-gateway.mjs</string></array>"
+    ));
+
+    let unit = systemd_unit(&script_spec);
+    assert!(unit.contains(
+        "ExecStart=\"/opt/homebrew/bin/node\" \"/repo/gateway/scripts/nexus-gateway.mjs\""
+    ));
+
+    let ps = windows_runner_script(&script_spec);
+    assert!(ps.contains("& '/opt/homebrew/bin/node' '/repo/gateway/scripts/nexus-gateway.mjs'"));
+}
+
 fn spec() -> GatewayServiceSpec {
     GatewayServiceSpec {
         executable: PathBuf::from("/opt/egregore gateway/nexus-gateway"),
+        args: Vec::new(),
         home: PathBuf::from("/home/ada/.nexus"),
         log: PathBuf::from("/home/ada/.nexus/gateway.log"),
     }

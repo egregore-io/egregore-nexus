@@ -1,12 +1,20 @@
 import type { Client, Row } from "@libsql/client";
 import { readStoredModelReport } from "../projection/modelReport";
+import { readStoredSupervisionReport } from "../projection/supervisionReport";
+import { GatewayError } from "../api/http";
+import {
+  findProjectedRemoteAgent,
+  listProjectedRemoteAgents,
+  type ProjectedRemoteAgentRow,
+} from "../peer/store";
+import { agentRoleChangeAuditStatement } from "../mcp/acl";
 
 import {
   pageCanonicalMessages,
   type CanonicalGatewayMessage,
   type MessagePageOptions,
 } from "../store/repos/messages";
-import { Kind, Scope, type Message, type Provenance } from "@shared/types";
+import { Kind, Scope, type Message, type Provenance, type RuntimeSubagentSummary } from "@shared/types";
 import { EntityKindError, parseEntityKind } from "@server/identity/entityKind";
 import type {
   AgentAccessGrantRow,
@@ -49,6 +57,7 @@ export interface CanonicalHistoryPage {
 
 export interface CanonicalAgentSessionTarget {
   sessionId?: string;
+  runtimeId?: string;
   owner: AgentOwnerRow;
 }
 
@@ -64,10 +73,24 @@ interface CanonicalRuntimeRow extends AgentRuntimeRow {
   name?: string;
 }
 
+function liveSubagentsFor(
+  subagentsByRuntimeId: Record<string, RuntimeSubagentSummary[]> | undefined,
+  runtimeId: string | undefined,
+  live: boolean,
+): RuntimeSubagentSummary[] | undefined {
+  if (!live || !runtimeId || !subagentsByRuntimeId) return undefined;
+  const rows = subagentsByRuntimeId[runtimeId];
+  return Array.isArray(rows) && rows.length > 0 ? rows : undefined;
+}
+
 /** Project the roster from Gateway-owned identity and latest-runtime state. */
 export async function canonicalMembers(
   db: Client,
-  options: { includeOffline?: boolean; project?: string } = {},
+  options: {
+    includeOffline?: boolean;
+    project?: string;
+    subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+  } = {},
 ): Promise<MemberRow[]> {
   const result = await db.execute(`
     SELECT i.agent_id, i.name, i.tier, i.metadata_json,
@@ -88,6 +111,8 @@ export async function canonicalMembers(
     if (options.includeOffline !== true && status === "offline") continue;
     const kind = optionalString(metadata.kind) ?? "agent";
     const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
+    const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
+    const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, status !== "offline");
     members.set(agentId, {
       name: optionalString(row.name) ?? agentId,
       sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
@@ -97,7 +122,29 @@ export async function canonicalMembers(
       tier: optionalString(row.tier),
       presence: status,
       currentWork: optionalString(metadata.currentWork),
+      ...(subagents ? { subagents } : {}),
     });
+  }
+  if (!options.project) {
+    const remoteAgents = await listProjectedRemoteAgents(db);
+    for (const remote of remoteAgents) {
+      if (options.includeOffline !== true && remote.presence === "offline") continue;
+      const key = `remote:${remote.node}:${remote.agentId}`;
+      if (members.has(key)) continue;
+      members.set(key, {
+        name: remote.qualifiedName,
+        sessionId: remote.sessionId ?? remote.runtimeId ?? "",
+        agentId: remote.agentId,
+        agent: remote.harness,
+        kind: "trusted.agent",
+        tier: remote.tier ?? "agent",
+        presence: remote.presence,
+        currentWork: remote.currentWork,
+        remote: true,
+        node: remote.node,
+        remoteName: remote.remoteName,
+      });
+    }
   }
   return [...members.values()];
 }
@@ -112,73 +159,188 @@ function isAgentMemberKind(kind: string): boolean {
   }
 }
 
+/** Only a positively identified other transport can keep typed model input on the text queue. */
+export async function usesLegacyModelPrompt(db: Client, agentId: string, sessionId: string): Promise<boolean> {
+  const { rows } = await db.execute({
+    sql: "SELECT mode, harness FROM runtime_descriptors WHERE agent_id=? AND session_id=? LIMIT 2",
+    args: [agentId, sessionId],
+  });
+  if (rows.length !== 1) return false;
+  const { mode, harness } = rows[0]!;
+  return mode === "headless" || (mode === "headed" && typeof harness === "string" && harness.length > 0 &&
+    harness !== "codex" && harness !== "claude");
+}
+
+/** Last daemon observation for the exact runtime certified by the configuration read. */
+export async function canonicalSessionModelReport(db: Client, binding: { agentId: string; runtimeId: string; sessionId: string }) {
+  const { rows } = await db.execute({
+    sql: "SELECT model_report_revision, model_report_json FROM runtime_descriptors WHERE agent_id=? AND runtime_id=? AND session_id=?",
+    args: [binding.agentId, binding.runtimeId, binding.sessionId],
+  });
+  const row = rows[0];
+  if (!row) throw new Error("model report binding mismatch");
+  try {
+    return { report: readStoredModelReport(row.model_report_revision, row.model_report_json) };
+  } catch {
+    return { reason: "invalid_stored_model_report" };
+  }
+}
+
 /** Project runtime fleet rows from Gateway-owned resurrection descriptors. */
 export async function canonicalRuntimes(
   db: Client,
-  options: { includeStopped?: boolean; project?: string } = {},
+  options: {
+    includeStopped?: boolean;
+    project?: string;
+    subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+  } = {},
 ): Promise<CanonicalRuntimeRow[]> {
   const result = await db.execute(`
     SELECT r.*, i.name, i.metadata_json
     FROM runtime_descriptors r
     LEFT JOIN identities i ON i.agent_id = r.agent_id
-    ORDER BY CASE WHEN lower(r.status) = 'stopped' THEN 1 ELSE 0 END ASC,
-      r.updated_at DESC
+    ORDER BY CASE
+      WHEN lower(r.status) <> 'stopped' THEN 0
+      WHEN r.supervision_revision > 0 AND json_extract(r.supervision_report_json, '$.state') <> 'disabled' THEN 1
+      ELSE 2 END ASC, r.updated_at DESC
   `);
-  return result.rows.flatMap((row) => {
+  return result.rows.flatMap((row): CanonicalRuntimeRow[] => {
     const metadata = parseObject(row.metadata_json);
     if (options.project && identityProject(metadata) !== options.project) return [];
     const active = String(row.status).toLowerCase() !== "stopped";
     if (options.includeStopped !== true && !active) return [];
     const updatedAt = Number(row.updated_at);
+    const runtimeId = String(row.runtime_id);
+    const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
     return [{
-      runtimeId: String(row.runtime_id),
+      runtimeId,
       agentId: String(row.agent_id),
       modelReport: readStoredModelReport(row.model_report_revision, row.model_report_json),
+      supervisionReport: readStoredSupervisionReport(row.supervision_revision, row.supervision_report_json),
+      ...(subagents ? { subagents } : {}),
       name: optionalString(row.name),
       harness: String(row.harness),
       cwd: optionalString(row.cwd),
-      transport: optionalString(row.backend),
+      transport: canonicalRuntimeTransport(row.mode, row.backend),
       presence: canonicalPresence(row.status),
       active,
       startedAt: updatedAt,
       stoppedAt: active ? undefined : updatedAt,
       lastHeartbeat: active ? updatedAt : undefined,
     }];
-  });
+  }).concat(
+    options.project
+      ? []
+      : (await listProjectedRemoteAgents(db)).flatMap((remote) => {
+          if (options.includeStopped !== true && !remote.active && remote.presence !== "unreachable") {
+            return [];
+          }
+          return [projectedRemoteToRuntimeRow(remote)];
+        }),
+  );
 }
 
 export async function canonicalAgentRuntimesFor(
   db: Client,
   id: string,
-  options: { includeStopped?: boolean; project?: string } = {},
+  options: {
+    includeStopped?: boolean;
+    project?: string;
+    subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+  } = {},
 ): Promise<{ agentId: string; runtimes: CanonicalRuntimeRow[] } | undefined> {
   const identity = await canonicalIdentity(db, id);
-  if (!identity) return undefined;
-  const runtimes = await canonicalRuntimes(db, {
-    includeStopped: options.includeStopped,
-  });
-  return { agentId: identity.agentId, runtimes: runtimes.filter((row) => row.agentId === identity.agentId) };
+  if (identity) {
+    const runtimes = await canonicalRuntimes(db, {
+      includeStopped: options.includeStopped,
+      subagentsByRuntimeId: options.subagentsByRuntimeId,
+    });
+    return {
+      agentId: identity.agentId,
+      runtimes: runtimes.filter((row) => !row.remote && row.agentId === identity.agentId),
+    };
+  }
+  const remote = await findProjectedRemoteAgent(db, id);
+  if (!remote) return undefined;
+  const runtime = projectedRemoteToRuntimeRow(remote);
+  const include = options.includeStopped === true || runtime.active || runtime.presence === "unreachable";
+  return {
+    agentId: remote.agentId,
+    runtimes: include ? [runtime] : [],
+  };
 }
 
 export async function canonicalAgentShow(
   db: Client,
   id: string,
-  options: { includeStopped?: boolean; project?: string } = {},
+  options: {
+    includeStopped?: boolean;
+    project?: string;
+    subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+  } = {},
 ): Promise<AgentShowRow | undefined> {
   const identity = await canonicalIdentity(db, id);
-  if (!identity) return undefined;
-  const runtimeRows = await canonicalAgentRuntimesFor(db, id, options);
-  const runtimes = runtimeRows?.runtimes ?? [];
+  if (identity) {
+    const runtimeRows = await canonicalAgentRuntimesFor(db, id, options);
+    const runtimes = runtimeRows?.runtimes ?? [];
+    return {
+      agent: {
+        agentId: identity.agentId,
+        name: identity.name,
+        defaultHarness: optionalString(identity.metadata.defaultHarness) ?? runtimes[0]?.harness,
+        tier: identity.tier,
+        disabled: identity.metadata.disabledAt !== undefined && identity.metadata.disabledAt !== null,
+        activeRuntime: runtimes.find((runtime) => runtime.active),
+      },
+      runtimes,
+    };
+  }
+  const remote = await findProjectedRemoteAgent(db, id);
+  if (!remote) return undefined;
+  const runtime = projectedRemoteToRuntimeRow(remote);
+  const runtimes = options.includeStopped === true || runtime.active || runtime.presence === "unreachable"
+    ? [runtime]
+    : [];
   return {
     agent: {
-      agentId: identity.agentId,
-      name: identity.name,
-      defaultHarness: optionalString(identity.metadata.defaultHarness) ?? runtimes[0]?.harness,
-      tier: identity.tier,
-      disabled: identity.metadata.disabledAt !== undefined && identity.metadata.disabledAt !== null,
-      activeRuntime: runtimes.find((runtime) => runtime.active),
+      agentId: remote.agentId,
+      name: remote.qualifiedName,
+      defaultHarness: remote.harness,
+      tier: remote.tier ?? "agent",
+      disabled: false,
+      activeRuntime: runtime.active ? runtime : undefined,
+      remote: true,
+      node: remote.node,
+      remoteName: remote.remoteName,
     },
     runtimes,
+  };
+}
+
+function projectedRemoteToRuntimeRow(remote: ProjectedRemoteAgentRow): CanonicalRuntimeRow {
+  let modelReport: CanonicalRuntimeRow["modelReport"];
+  if (remote.modelReportJson && remote.modelReportRevision !== undefined) {
+    try {
+      modelReport = readStoredModelReport(remote.modelReportRevision, remote.modelReportJson);
+    } catch {
+      modelReport = undefined;
+    }
+  }
+  return {
+    runtimeId: remote.runtimeId ?? remote.sessionId ?? remote.agentId,
+    agentId: remote.agentId,
+    ...(modelReport ? { modelReport } : {}),
+    name: remote.qualifiedName,
+    harness: remote.harness,
+    cwd: remote.cwd,
+    transport: remote.transport,
+    presence: remote.presence,
+    active: remote.active,
+    startedAt: remote.startedAt,
+    stoppedAt: remote.active ? undefined : remote.stoppedAt,
+    lastHeartbeat: remote.active ? remote.lastHeartbeat ?? remote.updatedAt : undefined,
+    remote: true,
+    node: remote.node,
   };
 }
 
@@ -233,7 +395,7 @@ export async function canonicalThreadMembers(
   name: string,
 ): Promise<ThreadRow | undefined> {
   const result = await db.execute({
-    sql: `SELECT t.name,
+    sql: `SELECT t.thread_id, t.name,
                  COALESCE(
                    i.name,
                    CASE
@@ -250,6 +412,7 @@ export async function canonicalThreadMembers(
   });
   if (result.rows.length === 0) return undefined;
   return {
+    threadId: String(result.rows[0]!.thread_id),
     name: String(result.rows[0]!.name),
     members: result.rows.flatMap((row) => optionalString(row.member_name) ?? []),
   };
@@ -288,6 +451,59 @@ export async function canonicalThreadHeader(
   };
 }
 
+export function formatMetadataEtag(revision: number): string {
+  return `"${revision}"`;
+}
+
+export function parseIfMatchRevision(header: string): number | null {
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  let inner = trimmed;
+  if (inner.startsWith("W/")) {
+    inner = inner.slice(2).trim();
+  }
+  if (inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2) {
+    inner = inner.slice(1, -1);
+  } else if (inner.includes('"')) {
+    return null;
+  }
+  if (!/^(0|[1-9][0-9]*)$/.test(inner)) return null;
+  const revision = Number(inner);
+  return Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
+}
+
+/**
+ * Upsert the Gateway's copy of an agent's metadata (newer-or-equal revision wins). A role change
+ * is audited in the same batch (see agentRoleChangeAuditStatement); `actor` is the request's
+ * caller, used only when the daemon's own role event is absent.
+ */
+export async function upsertCanonicalAgentMetadata(
+  db: Client,
+  agentId: string,
+  metadata: unknown,
+  revision: number,
+  updatedAt = Date.now(),
+  actor?: string,
+): Promise<void> {
+  const normalized: Record<string, unknown> =
+    metadata && typeof metadata === "object" && !Array.isArray(metadata)
+      ? (metadata as Record<string, unknown>)
+      : {};
+  const upsert = {
+    sql: `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(agent_id) DO UPDATE SET
+            metadata_json = excluded.metadata_json,
+            revision = excluded.revision,
+            updated_at = excluded.updated_at
+          WHERE excluded.revision >= agent_metadata.revision`,
+    args: [agentId, JSON.stringify(normalized), revision, updatedAt],
+  };
+  const roleAudit = await agentRoleChangeAuditStatement(db, agentId, normalized, revision, updatedAt, actor);
+  if (roleAudit) await db.batch([roleAudit, upsert], "write");
+  else await db.execute(upsert);
+}
+
 /** Read the metadata represented in the canonical Gateway projection. */
 export async function canonicalMetadata(
   db: Client,
@@ -295,8 +511,46 @@ export async function canonicalMetadata(
   id: string,
 ): Promise<MetadataReadResult | undefined> {
   if (entity === "agent") {
-    const identity = await canonicalIdentity(db, id);
-    return identity ? { entity, id, metadata: identity.metadata } : undefined;
+    const resolved = await resolveCanonicalAgentIdForMetadata(db, id);
+    if (!resolved) return undefined;
+    if (resolved.row) {
+      const revision = Number(resolved.row.revision ?? 0);
+      return {
+        entity: "agent",
+        id,
+        agentId: resolved.agentId,
+        metadata: parseObject(resolved.row.metadata_json),
+        revision,
+        etag: formatMetadataEtag(revision),
+        hasAuthoritativeRow: true,
+      };
+    }
+    const metaResult = await db.execute({
+      sql: "SELECT metadata_json, revision FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+      args: [resolved.agentId],
+    });
+    const metaRow = metaResult.rows[0];
+    if (metaRow) {
+      const revision = Number(metaRow.revision ?? 0);
+      return {
+        entity: "agent",
+        id,
+        agentId: resolved.agentId,
+        metadata: parseObject(metaRow.metadata_json),
+        revision,
+        etag: formatMetadataEtag(revision),
+        hasAuthoritativeRow: true,
+      };
+    }
+    return {
+      entity: "agent",
+      id,
+      agentId: resolved.agentId,
+      metadata: {},
+      revision: 0,
+      etag: formatMetadataEtag(0),
+      hasAuthoritativeRow: false,
+    };
   }
   let result;
   switch (entity) {
@@ -330,6 +584,79 @@ export async function canonicalMetadata(
   };
 }
 
+async function resolveCanonicalAgentIdForMetadata(
+  db: Client,
+  id: string,
+): Promise<{ agentId: string; row?: Row } | undefined> {
+  const byIdentityId = await db.execute({
+    sql: "SELECT agent_id FROM identities WHERE agent_id = ? LIMIT 1",
+    args: [id],
+  });
+  if (byIdentityId.rows[0]) {
+    return { agentId: String(byIdentityId.rows[0].agent_id) };
+  }
+  const byMetadataId = await db.execute({
+    sql: "SELECT agent_id, metadata_json, revision FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+    args: [id],
+  });
+  if (byMetadataId.rows[0]) {
+    return {
+      agentId: String(byMetadataId.rows[0].agent_id),
+      row: byMetadataId.rows[0],
+    };
+  }
+  const byName = await db.execute({
+    sql: "SELECT agent_id FROM identities WHERE name = ? ORDER BY agent_id LIMIT 2",
+    args: [id],
+  });
+  if (byName.rows.length > 1) {
+    throw new GatewayError(400, `ambiguous agent name ${JSON.stringify(id)}; address it by stable agent id`);
+  }
+  if (byName.rows[0]) {
+    return { agentId: String(byName.rows[0].agent_id) };
+  }
+  return undefined;
+}
+
+/** Resolve the canonical runtimeId for an exact (agentId, sessionId) pair, preferring live over stopped/offline. */
+export async function canonicalSessionRuntimeId(
+  db: Client,
+  agentId: string,
+  sessionId: string,
+): Promise<string | undefined> {
+  const result = await db.execute({
+    sql: `SELECT runtime_id
+          FROM runtime_descriptors
+          WHERE agent_id = ? AND session_id = ?
+          ORDER BY CASE
+            WHEN lower(COALESCE(status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+            WHEN lower(COALESCE(status, '')) IN ('stopped', 'offline') THEN 2
+            ELSE 1
+          END ASC,
+          updated_at DESC
+          LIMIT 1`,
+    args: [agentId, sessionId],
+  });
+  return optionalString(result.rows[0]?.runtime_id);
+}
+
+/** Security binding for outbound policy: exact session_id only, never display/runtime-id aliases. */
+export async function canonicalExactSessionBinding(
+  db: Client,
+  sessionId: string,
+): Promise<{ agentId: string; sessionId: string }> {
+  const result = await db.execute({
+    sql: `SELECT DISTINCT agent_id FROM runtime_descriptors WHERE session_id = ? LIMIT 2`,
+    args: [sessionId],
+  });
+  if (result.rows.length !== 1) throw new Error("outbound_gate_binding_unavailable");
+  const agentId = result.rows[0]?.agent_id;
+  if (typeof agentId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(agentId)) {
+    throw new Error("outbound_gate_binding_unavailable");
+  }
+  return { agentId, sessionId };
+}
+
 /** Resolve a display name to the newest live runtime using Gateway-owned projection state. */
 export async function canonicalAgentSessionTarget(
   db: Client,
@@ -346,30 +673,32 @@ export async function canonicalAgentSessionTarget(
   if (!target) return undefined;
   let identity: CanonicalIdentity | undefined;
   let sessionId: string | undefined;
+  let runtimeId: string | undefined;
+  const statusRank = `CASE
+              WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+              WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
+              ELSE 1
+            END ASC`;
   if (exactSessionId) {
     const runtimeColumns = `SELECT i.agent_id, i.name, i.owner, i.tier, i.metadata_json,
                    r.session_id, r.runtime_id
             FROM runtime_descriptors r
             JOIN identities i ON i.agent_id = r.agent_id`;
-    const runtimeOrder = `ORDER BY CASE
-              WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 1
-              ELSE 0
-            END ASC,
+    const runtimeOrder = `ORDER BY ${statusRank},
             r.updated_at DESC
             LIMIT 1`;
     let result = await db.execute({
-      sql: `SELECT i.agent_id, i.name, i.owner, i.tier, i.metadata_json,
-                   r.session_id, r.runtime_id
-            FROM runtime_descriptors r
-            JOIN identities i ON i.agent_id = r.agent_id
-            WHERE r.session_id = ?
+      sql: `${runtimeColumns}
+            WHERE r.session_id = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
             ${runtimeOrder}`,
-      args: [exactSessionId],
+      args: exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
     });
     if (!result.rows[0] && !strict) {
       result = await db.execute({
-        sql: `${runtimeColumns} WHERE r.runtime_id = ? ${runtimeOrder}`,
-        args: [exactSessionId],
+        sql: `${runtimeColumns}
+              WHERE r.runtime_id = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
+              ${runtimeOrder}`,
+        args: exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
       });
     }
     const row = result.rows[0];
@@ -377,6 +706,7 @@ export async function canonicalAgentSessionTarget(
     identity = canonicalIdentityFromRow(row);
     if (exactAgentId && identity.agentId !== exactAgentId) return undefined;
     sessionId = optionalString(row.session_id) ?? optionalString(row.runtime_id);
+    runtimeId = optionalString(row.runtime_id);
   } else {
     identity = exactAgentId
       ? await canonicalIdentityByAgentId(db, exactAgentId)
@@ -387,8 +717,9 @@ export async function canonicalAgentSessionTarget(
             FROM runtime_descriptors
             WHERE agent_id = ?
             ORDER BY CASE
-              WHEN lower(COALESCE(status, '')) IN ('stopped', 'offline') THEN 1
-              ELSE 0
+              WHEN lower(COALESCE(status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+              WHEN lower(COALESCE(status, '')) IN ('stopped', 'offline') THEN 2
+              ELSE 1
             END ASC,
             updated_at DESC
             LIMIT 1`,
@@ -396,14 +727,17 @@ export async function canonicalAgentSessionTarget(
     });
     sessionId = optionalString(runtime.rows[0]?.session_id)
       ?? optionalString(runtime.rows[0]?.runtime_id);
+    runtimeId = optionalString(runtime.rows[0]?.runtime_id);
   }
   return {
     ...(sessionId ? { sessionId } : {}),
+    ...(runtimeId ? { runtimeId } : {}),
     owner: {
       agentId: identity.agentId,
       name: identity.name,
       tier: identity.tier,
       ownerName: identity.owner,
+      ownerProject: optionalString(identity.metadata.ownerProject),
       ownerSessionId: optionalString(identity.metadata.ownerSessionId),
       ownerAgentId: optionalString(identity.metadata.ownerAgentId),
       sessionKind: optionalString(identity.metadata.kind),
@@ -441,6 +775,7 @@ export async function canonicalAgentAccessGrantsByAgentId(
 }
 
 export async function canonicalThreads(db: Client): Promise<Array<{
+  threadId: string;
   name: string;
   members: string[];
   lastAt?: number;
@@ -462,10 +797,11 @@ export async function canonicalThreads(db: Client): Promise<Array<{
     WHERE t.archived_at IS NULL
     ORDER BY COALESCE(last_at, t.updated_at) DESC, t.name ASC
   `);
-  const byId = new Map<string, { name: string; members: string[]; lastAt?: number; latestSeq: number }>();
+  const byId = new Map<string, { threadId: string; name: string; members: string[]; lastAt?: number; latestSeq: number }>();
   for (const row of result.rows) {
     const id = String(row.thread_id);
     const item = byId.get(id) ?? {
+      threadId: id,
       name: String(row.name),
       members: [],
       lastAt: optionalNumber(row.last_at),
@@ -494,6 +830,27 @@ export async function canonicalThreadHistory(
   return mapHistory(await pageCanonicalMessages(db, target, options));
 }
 
+export async function canonicalDmChangeKeys(
+  db: Client,
+  nameOrAgentId: string,
+): Promise<string[]> {
+  const keys = new Set<string>([
+    `dm:${nameOrAgentId}`,
+    `dm-name:${nameOrAgentId}`,
+  ]);
+  const identity = await canonicalIdentity(db, nameOrAgentId);
+  if (identity) {
+    keys.add(`dm:${identity.agentId}`);
+    keys.add(`dm-name:${identity.name}`);
+  }
+  const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
+  if (remote) {
+    keys.add(`dm:${remote.agentId}`);
+    keys.add(`dm-name:${remote.qualifiedName}`);
+  }
+  return [...keys];
+}
+
 export async function canonicalDmHistory(
   db: Client,
   nameOrAgentId: string,
@@ -501,10 +858,14 @@ export async function canonicalDmHistory(
   options: MessagePageOptions,
 ): Promise<CanonicalHistoryPage> {
   const identity = await canonicalIdentity(db, nameOrAgentId);
-  const target = !identity
-    ? { dmName: nameOrAgentId, callerName }
-    : { dmAgentId: identity.agentId, callerName };
-  return mapHistory(await pageCanonicalMessages(db, target, options));
+  if (identity) {
+    return mapHistory(
+      await pageCanonicalMessages(db, { dmAgentId: identity.agentId, callerName }, options),
+    );
+  }
+  const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
+  const dmName = remote ? remote.qualifiedName : nameOrAgentId;
+  return mapHistory(await pageCanonicalMessages(db, { dmName, callerName }, options));
 }
 
 export async function canonicalHistory(
@@ -836,6 +1197,15 @@ async function canonicalIdentity(db: Client, id: string): Promise<CanonicalIdent
   }
   const row = result.rows[0];
   return row ? canonicalIdentityFromRow(row) : undefined;
+}
+
+function canonicalRuntimeTransport(mode: unknown, backend: unknown): string | undefined {
+  const value = optionalString(backend);
+  if (!value) return undefined;
+  if (optionalString(mode) === "headed" && (value === "mux" || value === "tmux")) {
+    return "pty";
+  }
+  return value;
 }
 
 function isStamp(value: unknown): value is Provenance["stamp"] & object {

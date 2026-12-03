@@ -1,0 +1,62 @@
+# Busy input delivery (T-543)
+
+## Authority and actions
+
+Clients submit immediately to Nexus. A client queue strip projects Nexus command
+state or harness queue evidence; it must not postpone submission based on UI busy
+state. A command being accepted, a background delivery being retained, native queue
+admission, native user-input recording, and model consumption are different facts.
+In particular the legacy `nativeQueued` receipt can also describe a retained
+composer delivery: it is not conclusive evidence of a native queue row.
+
+Ordinary mail never calls an interrupt, sends Escape, or invokes session/cancel.
+The dispatch decision has no interrupt-and-send action. Both native composer queue
+and non-cancelling native steer use the ordinary queue port, never the explicit
+operator steer port, so a backend rebind cannot turn ordinary mail into cancellation.
+PTY scheduling advertises no interrupt capability; explicit operator controls remain
+separate from that scheduling probe.
+Each adapter declares `BusyInputBehavior`; the scheduler must not infer that
+behavior from another harness, the presence of a terminal, or an interrupt API.
+A readable main composer remains eligible while the main turn or children work.
+Ownership, human typing, draft preservation, questions and composer readiness still
+fence native writes. An actual subagent transcript/details view remains deferred,
+even if its footer advertises Escape to return. Delivery never navigates that view.
+
+Headless ACP retains ordered messages in the Nexus queue until its authoritative
+main prompt boundary, draining multiple waiting bus messages as one nexus-batch.
+Subagent display/count is not a delivery gate. A provider that retains a parent
+prompt RPC while its main work is idle needs a native main-idle witness; an empty
+screen or child count cannot manufacture protocol completion.
+
+## Per-harness mechanism and observation gates
+
+This table describes source routing, **not completed live qualification**. Every
+live observation below is pending a separate exact-binary, target-owner and runtime
+grant. Existing fixture tests establish bounded transport behavior only.
+
+| Harness | Ordinary busy input declared in code | Explicit send now | Does interrupt kill background subagents? | Live observation / fixture |
+| --- | --- | --- | --- | --- |
+| Headed Claude | `ClaudeNativeHarness`: NativeComposerQueue; paste then Enter, no Escape | Its own native queued-input Ctrl+Enter/control chord; never Escape or Codex cancel semantics | Unqualified for headed native control; must observe before using an interrupt with children | Operator documentation says queued input is delivered after the current tool calls within the same turn; LIVE PENDING: busy main + child, type, receipt, child survives. Fixtures `t543_busy_headed_claude_main_composer_types_without_escape_or_turn_stop`, `subagent_view_detection` |
+| Headed agy | `AntigravityNativeHarness`: independently NativeComposerQueue | Native agy queued-input key (Alt+M), not a generic session/cancel | Unqualified; must observe control and child survival independently | LIVE PENDING: busy main + child, queue row, drained PreInvocation/USER_INPUT, child survives. Fixtures `t543_busy_headed_agy_main_composer_types_without_escape_or_turn_stop`, `t539r2_agy_busy_bus_queues_natively_then_settles_on_the_drained_invocation` |
+| Codex TUI | Unclassified terminal defaults NexusMainTurnQueue; no new capability inferred from app-server | Native TUI immediate-send semantics require their own observation | Unqualified | LIVE PENDING: ordinary queued typing versus explicit immediate-send, child survival; this patch does not enable a guessed TUI mechanism |
+| Headed Codex app-server | Bound `CodexAppServerTransport`: NativeSteer (`turn/steer`), not TUI paste or cancellation | Native explicit interrupt may be used only under that harness's observed action semantics | Unqualified; verify separately from turn/steer | LIVE PENDING: ordinary steer echo, explicit interrupt outcome and child survival. Fixtures `app_server_steer` |
+| Headless ACP Claude | `AgentService`: NexusMainTurnQueue (`session/prompt` main-turn serialization); SDK streaming-input priority exposure by the actual ACP bridge is under investigation | Queue at main-idle; do not use ordinary mail to session/cancel | Operator reported Claude ACP session/cancel killed Iris's two subagents; qualified isolated reproduction still pending | LIVE PENDING: two queued messages batch at main-idle, no cancel; child survives |
+| Headless ACP Codex | `AgentService`: NexusMainTurnQueue; not headed Codex steering | Queue at main-idle unless this exact ACP mechanism is separately proven safe | Unqualified | LIVE PENDING: main-idle drain with background child; no cancel |
+| Headless ACP agy | `AgentService`: NexusMainTurnQueue; not headed agy composer queue | Queue at main-idle unless this exact ACP mechanism is separately proven safe | Unqualified | LIVE PENDING: main-idle drain with background child; no cancel |
+
+An explicit operator Stop is a different action. Explicit send-now may interrupt
+the **main** turn only according to that harness's own observed semantics. If an
+interrupt destroys background agents, keep the message queued while they run and
+push at main-idle (or after they finish), rather than cancelling them. Unknown
+interrupt impact is not a positive safety witness. The existing explicit steer
+APIs and their child-safety enforcement remain a separate qualification gate;
+this change establishes no live clearance for them.
+
+## Evidence requirements
+
+For each live row retain exact loaded daemon and adapter identities, consenting
+idle/working target ownership, main/child IDs, before/after native record offsets,
+queue admission and drain facts, and the emitted key/RPC class. Do not retain
+transcript bodies or credentials in the report. A synthetic fake cannot certify
+provider behavior. No test prompt, interrupt or live service change is authorized
+by this document.

@@ -41,6 +41,8 @@
 //! ## Module map
 //!
 //! - [`ids`] — string-backed id newtypes (`SessionId`, `MessageId`, `ThreadId`, `TopicId`, `ProjectId`).
+//! - [`acp`] — pinned stable-v1 lossless protocol data; separate from native SDK capabilities.
+//! - [`acp_ports`] — owned live attachment interfaces; no native addresses or durable work state.
 //! - [`enums`] — shared closed enums (`Kind`, `Scope`, `Tier`, `Presence`, `DeliveryState`).
 //! - [`harness`] — `HarnessId`, the validated open-set harness identifier.
 //! - [`agents`] — durable agent identities, runtime credentials, and runtime summaries.
@@ -63,6 +65,8 @@
 //! See `docs/architecture.md` for the public contract boundary.
 
 pub mod ack;
+pub mod acp;
+pub mod acp_ports;
 pub mod admin;
 pub mod agents;
 pub mod batch;
@@ -73,6 +77,8 @@ pub mod enums;
 pub mod events;
 pub mod gateway_projection;
 pub mod harness;
+pub mod headed_models;
+pub mod hook_decisions;
 pub mod hook_ports;
 pub mod hooks;
 pub mod ids;
@@ -81,6 +87,8 @@ pub mod metadata;
 pub mod model_report;
 pub mod notify;
 pub mod ports;
+pub mod processing;
+pub mod processing_ports;
 pub mod project;
 pub mod prompt;
 pub mod register;
@@ -95,13 +103,21 @@ pub mod topics;
 
 // Flat re-export surface: downstream writes `nexus_contracts::SendRequest`.
 pub use ack::{AckRequest, AckResponse, AckThreadsRequest};
+pub use acp_ports::{
+    AcpAttachment, AcpBootstrapAttachment, AcpBootstrapPromotion, AcpBootstrapPromotionGuard,
+    AcpCapabilityProfile, AcpContextDescriptor, AcpContextSeam, AcpDriverMessage, AcpInboundEvent,
+    AcpInboundMessage, AcpMessageReceiver, AcpMessageSender, AcpPortError, AcpPortResult,
+    AcpRequestResponder, AcpRequestTicket, AcpSender, AcpSessionBackend, AcpSessionPort,
+    AcpSessionTarget,
+};
 pub use admin::{
     AdminAssignRequest, AdminAssignResponse, AdminGroupAssignRequest, AdminGroupAssignResponse,
     AdminRenameRequest, AdminRenameResponse, AssignProjectRequest, AssignProjectResponse,
     AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, DlqEntry, DlqListRequest,
     DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest,
-    GrantTierResponse, MonitorRequest, RemoveRequest, RemoveResponse, RouteForwardRequest,
-    SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
+    GrantTierResponse, MonitorRequest, RemoveRequest, RemoveResponse, ReviveRequest,
+    RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
+    StartupReviveCandidateSummary, StartupReviveStatus,
 };
 pub use agents::{
     AgentAccessGrantRequest, AgentAccessGrantResponse, AgentAccessRevokeRequest,
@@ -109,7 +125,8 @@ pub use agents::{
     AgentCredentialCreateRequest, AgentCredentialCreateResponse, AgentCredentialRevokeRequest,
     AgentCredentialRevokeResponse, AgentListRequest, AgentListResponse, AgentOwnerTransferRequest,
     AgentOwnerTransferResponse, AgentRuntimeListRequest, AgentRuntimeListResponse,
-    AgentRuntimeSummary, AgentShowRequest, AgentShowResponse, AgentSummary,
+    AgentRuntimeSummary, AgentShowRequest, AgentShowResponse, AgentSummary, RuntimeSubagentKind,
+    RuntimeSubagentSummary,
 };
 pub use batch::{
     BatchCounts, BatchMessage, ConsumeRequest, InboxSubscribeRequest, InboxSubscribeResponse,
@@ -159,18 +176,20 @@ pub use notify::{
     RouteRule, NOTIFY_SIGNATURE_HEADER, NOTIFY_TIMESTAMP_HEADER,
 };
 pub use ports::{
-    AdminPort, AgentTurnExecutionPort, BusPort, Caller, ContractError, DispatchPort, EventSink,
-    IdentityPort, InjectError, InjectResult, NotifyPort, OperatorAction, PortResult,
-    PreparedBusSend, ProviderError, ProviderLimit, ProviderLimitReason, RealtimePort, ResetHint,
-    SearchPort,
+    AdminPort, AgentTurnExecutionPort, BusPort, BusyInputBehavior, Caller, ContractError,
+    DispatchPort, EventSink, IdentityPort, InjectError, InjectResult, InputHealth, NotifyPort,
+    OperatorAction, PortResult, PreparedBusSend, ProviderError, ProviderLimit, ProviderLimitReason,
+    RealtimePort, ResetHint, SearchPort,
 };
 pub use project::{Project, RegisterProjectRequest, RegisterProjectResponse};
 pub use prompt::{
-    CommandExpectedRevision, CommandQueueAction, CommandQueueEntry, CommandQueueMutationRequest,
-    CommandQueueMutationResponse, CommandQueueReceipt, CommandQueueSnapshot, CommandQueueState,
-    CommandQueueTransition, CompactRequest, CompactResponse, InterruptRequest, InterruptResponse,
-    PromptRequest, PromptResponse, SteerCapability, SteerDelivery, SteerRequest, SteerResponse,
-    TurnObservation, TurnObservationStamp, TurnState, WarmRequest, WarmResponse,
+    BusPromptAdmission, CommandExpectedRevision, CommandQueueAction, CommandQueueEntry,
+    CommandQueueMutationRequest, CommandQueueMutationResponse, CommandQueueReceipt,
+    CommandQueueSnapshot, CommandQueueState, CommandQueueTransition, CompactRequest,
+    CompactResponse, InterruptRequest, InterruptResponse, NativeQueueSettlement,
+    OperatorPromptAdmission, PromptRequest, PromptResponse, SteerCapability, SteerDelivery,
+    SteerRequest, SteerResponse, TurnObservation, TurnObservationStamp, TurnState, WarmRequest,
+    WarmResponse,
 };
 pub use register::{
     HeartbeatRequest, HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary,
@@ -187,7 +206,10 @@ pub use search::{
     HistoryEntry, HistoryRequest, HistoryResponse, SearchHit, SearchMode, SearchRequest,
     SearchResponse,
 };
-pub use send::{validate_send_body, validate_send_request, Ack, SendRequest, SendTarget};
+pub use send::{
+    is_remote_qualified_name, validate_send_body, validate_send_request, Ack, ReplyTarget,
+    SendRequest, SendTarget,
+};
 pub use source::{
     PushRequest, PushResponse, Source, SourceListResponse, SourceRef, SourceRegisterRequest,
     SourceRegisterResponse, SourceTokenResponse, SOURCE_SIGNATURE_HEADER, SOURCE_TIMESTAMP_HEADER,
@@ -200,4 +222,9 @@ pub use threads::{
 };
 pub use topics::{
     SubscribeRequest, SubscribeResponse, TopicListResponse, TopicSummary, UnsubscribeRequest,
+};
+
+pub use agents::{
+    RuntimeSupervisionReason, RuntimeSupervisionReport, RuntimeSupervisionState,
+    MAX_RUNTIME_SUPERVISION_REVISION,
 };

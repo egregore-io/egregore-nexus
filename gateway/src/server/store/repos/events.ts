@@ -30,11 +30,17 @@ export interface ProjectionApplyContext {
 }
 
 /** Apply an immutable source event, its projection, and cursor in one transaction. */
+export interface ApplyProjectionEventOptions {
+  /** Invoked on the new-insert branch immediately before `tx.commit()` (never on duplicate replays). */
+  onBeforeNewCommit?: () => void;
+}
+
 export async function applyProjectionEvent(
   db: Client,
   source: string,
   event: GatewayProjectionRecord,
   project?: (tx: Transaction, context: ProjectionApplyContext) => Promise<void>,
+  options?: ApplyProjectionEventOptions,
 ): Promise<"applied" | "duplicate"> {
   const tx = await db.transaction("write");
   try {
@@ -68,21 +74,10 @@ export async function applyProjectionEvent(
       return "duplicate";
     }
 
-    await tx.execute({
-      sql: `INSERT INTO projection_events
-            (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?)`,
-      args: [
-        event.eventId,
-        event.daemonEpoch,
-        event.seq,
-        event.kind,
-        event.occurredAt,
-        JSON.stringify(event.payload),
-      ],
-    });
+    await insertProjectionEvent(tx, event);
     await project?.(tx, { epochChanged, replayedFromPriorEpoch: false });
     await advanceProjectionCursor(tx, source, event);
+    options?.onBeforeNewCommit?.();
     await tx.commit();
     return "applied";
   } catch (error) {
@@ -95,7 +90,23 @@ export async function applyProjectionEvent(
   }
 }
 
-async function advanceProjectionCursor(
+export async function insertProjectionEvent(tx: Transaction, event: GatewayProjectionRecord): Promise<void> {
+  await tx.execute({
+    sql: `INSERT INTO projection_events
+          (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+    args: [
+      event.eventId,
+      event.daemonEpoch,
+      event.seq,
+      event.kind,
+      event.occurredAt,
+      JSON.stringify(event.payload),
+    ],
+  });
+}
+
+export async function advanceProjectionCursor(
   tx: Transaction,
   source: string,
   event: GatewayProjectionRecord,
@@ -117,7 +128,7 @@ async function advanceProjectionCursor(
 }
 
 export async function getProjectionCursor(
-  db: Client,
+  db: Pick<Client, "execute">,
   source: string,
 ): Promise<GatewayProjectionCursor | null> {
   const result = await db.execute({

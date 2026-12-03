@@ -1,3 +1,6 @@
+// Computing the composed command worker future's layout exceeds the default test crate limit.
+#![recursion_limit = "256"]
+
 use std::sync::Arc;
 
 use nexus::daemon::{command_worker, dispatch, AppState};
@@ -1000,6 +1003,8 @@ async fn command_worker_dispatches_non_message_intents_through_daemon_registry()
                 entity: MetadataEntityKind::Thread,
                 id: "store-control".into(),
                 metadata: serde_json::json!({ "launch": true }),
+                expected_revision: None,
+                replace: None,
             })
             .unwrap(),
             created_at: 3,
@@ -1077,6 +1082,7 @@ async fn command_worker_dispatches_non_message_intents_through_daemon_registry()
             idempotency_key: None,
             request_json: serde_json::to_string(&DeleteThreadRequest {
                 name: "store-control".into(),
+                expected_thread_id: None,
             })
             .unwrap(),
             created_at: 4,
@@ -1137,6 +1143,7 @@ async fn thread_delete_uses_global_name_identity_not_project_scope() {
             idempotency_key: None,
             request_json: serde_json::to_string(&DeleteThreadRequest {
                 name: "smoke_thread_1319".into(),
+                expected_thread_id: None,
             })
             .unwrap(),
             created_at: 5,
@@ -1163,6 +1170,108 @@ async fn thread_delete_uses_global_name_identity_not_project_scope() {
             .unwrap(),
         Vec::<String>::new()
     );
+}
+
+#[tokio::test]
+async fn thread_delete_command_worker_enforces_expected_thread_id_atomically() {
+    let state = test_state().await;
+    let registered = state
+        .identity
+        .register(human_register("Ada", "ck_ada"))
+        .await
+        .unwrap();
+    let replacement_id = ThreadId("t_replacement_worker".into());
+    let threads = Threads::new(&state.store);
+    threads
+        .create(&replacement_id, "sprint-sync", "default", "Ada")
+        .await
+        .unwrap();
+    threads.add_member(&replacement_id, "Ada").await.unwrap();
+
+    // 1) Stale expectedThreadId fails with CONFLICT (-32012) and zero mutations.
+    CommandIntents::new(&state.store)
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_thread_delete_conflict".into(),
+            kind: command_kinds::thread::DELETE.into(),
+            project: "default".into(),
+            caller_name: "Ada".into(),
+            caller_session_id: Some(registered.session_id.0.clone()),
+            caller_agent_id: registered.agent_id.as_ref().map(|id| id.0.clone()),
+            caller_runtime_id: Some(registered.session_id.0.clone()),
+            caller_client_key: Some("ck_ada".into()),
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: None,
+            request_json: serde_json::to_string(&DeleteThreadRequest {
+                name: "sprint-sync".into(),
+                expected_thread_id: Some("t_stale_old".into()),
+            })
+            .unwrap(),
+            created_at: 6,
+        })
+        .await
+        .unwrap();
+
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let conflict_cmd = CommandIntents::new(&state.store)
+        .get("cmd_thread_delete_conflict")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(conflict_cmd.status, "error");
+    let err_json: serde_json::Value =
+        serde_json::from_str(conflict_cmd.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_json["code"], nexus_contracts::codes::CONFLICT);
+    assert_eq!(
+        threads
+            .find_any_by_name("sprint-sync")
+            .await
+            .unwrap()
+            .unwrap()
+            .thread_id,
+        replacement_id
+    );
+    assert_eq!(threads.members(&replacement_id).await.unwrap(), vec!["Ada"]);
+
+    // 2) Matching expectedThreadId succeeds and deletes thread + members.
+    CommandIntents::new(&state.store)
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_thread_delete_match".into(),
+            kind: command_kinds::thread::DELETE.into(),
+            project: "default".into(),
+            caller_name: "Ada".into(),
+            caller_session_id: Some(registered.session_id.0.clone()),
+            caller_agent_id: registered.agent_id.as_ref().map(|id| id.0.clone()),
+            caller_runtime_id: Some(registered.session_id.0.clone()),
+            caller_client_key: Some("ck_ada".into()),
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: None,
+            request_json: serde_json::to_string(&DeleteThreadRequest {
+                name: "sprint-sync".into(),
+                expected_thread_id: Some("t_replacement_worker".into()),
+            })
+            .unwrap(),
+            created_at: 7,
+        })
+        .await
+        .unwrap();
+
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let ok_cmd = CommandIntents::new(&state.store)
+        .get("cmd_thread_delete_match")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok_cmd.status, "done");
+    assert!(threads
+        .find_any_by_name("sprint-sync")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(threads.members(&replacement_id).await.unwrap().is_empty());
 }
 
 #[tokio::test]

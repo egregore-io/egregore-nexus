@@ -16,6 +16,9 @@ use agent_client_protocol::schema::v1::{
 };
 use nexus_contracts::{AgentUpdateKind, ToolCallData};
 use serde_json::{json, Value};
+use uuid::Uuid;
+
+pub use nexus_transcript::sanitize_tool_value;
 
 /// One translated ACP `session/update`: the [`AgentUpdateKind`] tag + its pass-through `data`. The
 /// daemon relays each through its event sink as agent-session activity.
@@ -37,6 +40,14 @@ impl StreamEvent {
         }
     }
 
+    /// A [`AgentUpdateKind::Text`] event carrying `{"text": s, "itemId": id}`.
+    pub fn text_with_item_id(s: impl Into<String>, item_id: impl Into<String>) -> Self {
+        Self {
+            kind: AgentUpdateKind::Text,
+            data: json!({ "text": s.into(), "itemId": item_id.into() }),
+        }
+    }
+
     /// A [`AgentUpdateKind::Thinking`] event carrying `{"text": s}` — the agent's reasoning chunk.
     pub fn thinking(s: impl Into<String>) -> Self {
         Self {
@@ -44,14 +55,93 @@ impl StreamEvent {
             data: json!({ "text": s.into() }),
         }
     }
+
+    /// A [`AgentUpdateKind::Thinking`] event carrying `{"text": s, "itemId": id}`.
+    pub fn thinking_with_item_id(s: impl Into<String>, item_id: impl Into<String>) -> Self {
+        Self {
+            kind: AgentUpdateKind::Thinking,
+            data: json!({ "text": s.into(), "itemId": item_id.into() }),
+        }
+    }
 }
 
-/// The byte ceiling above which a string field is replaced with [`OMITTED`] (mirrors AionCore's
-/// 8 KB inline cutoff — large tool output / base64 image blobs must never reach the broadcast).
-const MAX_FIELD_BYTES: usize = 8 * 1024;
+/// Per-turn producer-side block ID tracker for ACP streams.
+///
+/// ACP `AgentMessageChunk` and `AgentThoughtChunk` notifications do not guarantee a message ID
+/// across bridges. This tracker stamps one stable `itemId` across every chunk of a contiguous
+/// assistant text or reasoning block (including chunks split for transport bounds), and rotates
+/// to a fresh `itemId` whenever the channel switches, a non-metadata event (such as `ToolCall`,
+/// `Plan`, or `UserInput`) intervenes, or the turn resets/ends/errors/cancels.
+#[derive(Debug, Default, Clone)]
+pub struct AcpBlockIdTracker {
+    active: Option<(AgentUpdateKind, String)>,
+}
 
-/// The placeholder substituted for an oversized / base64 string field.
-const OMITTED: &str = "[omitted]";
+impl AcpBlockIdTracker {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    /// Clear any open block so the next assistant text or reasoning chunk receives a fresh ID.
+    pub fn reset(&mut self) {
+        self.active = None;
+    }
+
+    /// Stamp a stable `itemId` onto a translated ACP [`StreamEvent`], preserving any non-empty
+    /// upstream `itemId` if already present and rotating on block boundaries.
+    pub fn stamp(&mut self, event: &mut StreamEvent) {
+        match event.kind {
+            AgentUpdateKind::Text | AgentUpdateKind::Thinking => {
+                let existing = event
+                    .data
+                    .get("itemId")
+                    .or_else(|| event.data.get("item_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let item_id = if let Some(id) = existing {
+                    self.active = Some((event.kind, id.clone()));
+                    id
+                } else if let Some((active_kind, active_id)) = &self.active {
+                    if *active_kind == event.kind {
+                        active_id.clone()
+                    } else {
+                        let prefix = if event.kind == AgentUpdateKind::Text {
+                            "acp_msg"
+                        } else {
+                            "acp_thought"
+                        };
+                        let id = format!("{prefix}_{}", Uuid::new_v4().simple());
+                        self.active = Some((event.kind, id.clone()));
+                        id
+                    }
+                } else {
+                    let prefix = if event.kind == AgentUpdateKind::Text {
+                        "acp_msg"
+                    } else {
+                        "acp_thought"
+                    };
+                    let id = format!("{prefix}_{}", Uuid::new_v4().simple());
+                    self.active = Some((event.kind, id.clone()));
+                    id
+                };
+                if let Value::Object(obj) = &mut event.data {
+                    obj.insert("itemId".into(), Value::String(item_id));
+                }
+            }
+            // Metadata/status updates can interleave mid-turn without splitting the assistant block.
+            AgentUpdateKind::Commands | AgentUpdateKind::Compaction => {}
+            // Tool calls, plans, user inputs, and turn ends close the active text/thinking block.
+            AgentUpdateKind::ToolCall
+            | AgentUpdateKind::Plan
+            | AgentUpdateKind::UserInput
+            | AgentUpdateKind::TurnEnd => {
+                self.reset();
+            }
+        }
+    }
+}
 
 /// Map one ACP `session/update` notification → a tagged [`StreamEvent`]. Returns `None` for a
 /// non-renderable variant (a `UserMessageChunk` echo — claude-agent-acp does not emit it for
@@ -186,47 +276,18 @@ fn commands_data(commands: &[AvailableCommand]) -> Value {
     )
 }
 
-/// Serialize a value to JSON then sanitize it (oversized / base64 string fields → [`OMITTED`]).
+/// Serialize a value to JSON then apply the shared C-TOOL v1 sanitizer.
 fn to_value_sanitized<T: serde::Serialize>(v: &T) -> Value {
-    sanitized(serde_json::to_value(v).unwrap_or(Value::Null))
+    sanitize_tool_value(serde_json::to_value(v).unwrap_or(Value::Null))
 }
 
 /// Insert an optional already-`Value` field, sanitized, only when present.
 fn insert_opt(obj: &mut serde_json::Map<String, Value>, key: &str, v: Option<&Value>) {
     if let Some(v) = v {
-        obj.insert(key.into(), sanitized(v.clone()));
+        obj.insert(key.into(), sanitize_tool_value(v.clone()));
     }
 }
 
-/// Apply the shared C-TOOL sanitization policy to native adapter input/output before emission.
-/// Recursively replaces strings over 8 KiB or inline base64 data URIs with `"[omitted]"`.
-pub fn sanitize_tool_value(value: Value) -> Value {
-    sanitized(value)
-}
-
-/// Recursively replace any string > [`MAX_FIELD_BYTES`] or a `data:…;base64,` blob with [`OMITTED`].
-/// Pure — returns a cleaned copy. Walks objects + arrays so a nested `raw_output.result` base64
-/// image is caught wherever it sits (mirrors AionCore `translate.rs:66-69`, generalized to any
-/// string field).
 fn sanitized(value: Value) -> Value {
-    match value {
-        Value::String(s) => {
-            if is_oversized_or_base64(&s) {
-                Value::String(OMITTED.to_string())
-            } else {
-                Value::String(s)
-            }
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(sanitized).collect()),
-        Value::Object(map) => {
-            Value::Object(map.into_iter().map(|(k, v)| (k, sanitized(v))).collect())
-        }
-        other => other,
-    }
-}
-
-/// True if a string should be omitted: it exceeds the byte ceiling, or it is an inline base64 data
-/// URI (`data:<mime>;base64,…`) — the multi-MB blobs that must never reach the broadcast / store.
-fn is_oversized_or_base64(s: &str) -> bool {
-    s.len() > MAX_FIELD_BYTES || s.starts_with("data:") && s.contains(";base64,")
+    sanitize_tool_value(value)
 }

@@ -1,0 +1,28 @@
+{
+  "bootEpoch": "boot_20261124_01",
+  "enabled": true,
+  "pending": 0,
+  "inProgress": 0,
+  "respawned": 1,
+  "adopted": 1,
+  "skipped": 0,
+  "failed": 0,
+  "noticePending": 1,
+  "candidates": [
+    {
+      "runtimeId": "s_alpha",
+      "agentId": "a_alpha",
+      "state": "respawned",
+      "attempts": 1,
+      "noticeStatus": "pending",
+      "reasonCode": "notice_pending_gateway"
+    },
+    {
+      "runtimeId": "s_beta",
+      "agentId": "a_beta",
+      "state": "adopted",
+      "attempts": 1,
+      "noticeStatus": "none"
+    }
+  ]
+}

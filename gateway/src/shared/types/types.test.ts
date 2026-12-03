@@ -22,11 +22,22 @@ describe("types", () => {
     expect(telemetry?.quota.observation?.windows.map(window => window.windowId)).toEqual(["five-hour", "week"]);
     expect(JSON.parse(JSON.stringify(wire))).toEqual(wire);
   });
+  it("shares the canonical optional supervision fixture independently of native model evidence", () => {
+    const wire: AgentRuntimeSummary = JSON.parse(readFileSync(
+      resolve("../core/crates/nexus-contracts/fixtures/runtime.supervision.json"), "utf8"));
+    expectTypeOf<NonNullable<AgentRuntimeSummary["supervisionReport"]>>().toHaveProperty("nextRetryAtMs");
+    expect(wire.supervisionReport).toMatchObject({ revision: 7, state: "backoff", restartAttempts: 2, attemptLimit: 3 });
+    expect(wire.active).toBe(false);
+    expect(wire.modelReport).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(wire))).toEqual(wire);
+  });
   it("re-exports generated contract names", () => {
     expectTypeOf<SendRequest>().toHaveProperty("to");
     expectTypeOf<Ack>().toHaveProperty("messageId");
     const p: Presence = Presence.Online;
     expect(p).toBe("online");
+    expect(Presence.NeedsSetup).toBe("needs_setup");
+    expect(Presence.NotResponding).toBe("not_responding");
   });
 
   it("MessageVM extends generated Message with client flags", () => {

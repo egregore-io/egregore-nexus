@@ -1,0 +1,11 @@
+{
+  "stopReason": "end_turn",
+  "usage": {
+    "inputTokens": 8905,
+    "outputTokens": 25,
+    "cachedReadTokens": 0,
+    "cachedWriteTokens": 0,
+    "thoughtTokens": 21,
+    "totalTokens": 8930
+  }
+}

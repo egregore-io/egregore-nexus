@@ -11,13 +11,18 @@
 //! resizes from `SIGWINCH`; Windows dials the daemon's named pipe, switches the console into
 //! virtual-terminal mode, and polls the window size because the console has no resize signal.
 //!
-//! Detach with `Ctrl-]` — the harness keeps running daemon-owned, exactly like a tmux detach.
+//! Close the terminal or pane to detach cleanly — the harness keeps running inside `nexus-mux`.
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use nexus_contracts::SessionId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::terminal_viewport::{
+    FocusSequenceFilter, InputActivityClassifier, LocalResizeAction, TerminalViewportState,
+    RAW_MODE_ENTER_SEQ, RAW_MODE_EXIT_SEQ,
+};
 use crate::daemon::terminal_socket::{
     read_terminal_endpoint_manifest, read_terminal_frame, write_terminal_frame, TerminalFrame,
 };
@@ -29,14 +34,31 @@ pub struct TerminalClientArgs {
     pub session: String,
 }
 
-const DETACH_BYTE: u8 = 0x1d; // Ctrl-]
+const ESC_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn write_raw_mode_enter<W: std::io::Write>(writer: &mut W) -> std::io::Result<()> {
+    writer.write_all(RAW_MODE_ENTER_SEQ)?;
+    writer.flush()
+}
+
+fn write_raw_mode_exit<W: std::io::Write>(writer: &mut W) -> std::io::Result<()> {
+    writer.write_all(RAW_MODE_EXIT_SEQ)?;
+    writer.flush()
+}
 
 pub async fn terminal_client(a: TerminalClientArgs) -> ExitCode {
-    let session = SessionId(a.session);
+    open_terminal(SessionId(a.session), false).await
+}
+
+pub(super) async fn print_saved_drafts(session: SessionId) -> ExitCode {
+    open_terminal(session, true).await
+}
+
+async fn open_terminal(session: SessionId, read_drafts: bool) -> ExitCode {
     let Some(endpoint) = read_terminal_endpoint_manifest(&session) else {
         eprintln!(
-            "error: no terminal endpoint manifest for {} — the runtime is not a live raw-PTY \
-             headed session (daemon down, session dead, or a tmux-backed runtime)",
+            "error: no terminal endpoint manifest for {} — the runtime is not a live nexus-mux \
+             headed session (daemon down or session dead)",
             session.0
         );
         return ExitCode::from(1);
@@ -54,9 +76,12 @@ pub async fn terminal_client(a: TerminalClientArgs) -> ExitCode {
     };
     let (mut sock_read, mut sock_write) = tokio::io::split(stream);
 
-    if let Err(e) =
-        write_terminal_frame(&mut sock_write, TerminalFrame::Auth(endpoint.token.clone())).await
-    {
+    let auth = if read_drafts {
+        TerminalFrame::ReadSavedDrafts(endpoint.token)
+    } else {
+        TerminalFrame::Auth(endpoint.token)
+    };
+    if let Err(e) = write_terminal_frame(&mut sock_write, auth).await {
         eprintln!("error: terminal socket auth: {e}");
         return ExitCode::from(1);
     }
@@ -97,12 +122,34 @@ pub async fn terminal_client(a: TerminalClientArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    if let Some((cols, rows)) = console::terminal_size() {
-        let _ = write_terminal_frame(&mut sock_write, TerminalFrame::Resize { cols, rows }).await;
+    if read_drafts {
+        match read_terminal_frame(&mut sock_read).await {
+            Ok(TerminalFrame::Output(bytes)) => {
+                if let Ok(drafts) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                    println!("{}", serde_json::json!(drafts));
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("error reading saved drafts: {error}"),
+        }
+        return ExitCode::from(1);
     }
+    let mut viewport = match console::terminal_size() {
+        Some((cols, rows)) => {
+            if let Err(e) =
+                write_terminal_frame(&mut sock_write, TerminalFrame::Resize { cols, rows }).await
+            {
+                eprintln!("error: send initial terminal size: {e}");
+                return ExitCode::from(1);
+            }
+            TerminalViewportState::new(cols, rows)
+        }
+        None => TerminalViewportState::new_without_initial_resize(80, 24),
+    };
 
     eprintln!(
-        "[attach] raw-pty terminal {} via {} — detach: Ctrl-] (agent keeps running)",
+        "[attach] mux terminal {} via {} — close terminal/pane to detach (agent keeps running)",
         session.0,
         endpoint.path.display()
     );
@@ -124,71 +171,211 @@ pub async fn terminal_client(a: TerminalClientArgs) -> ExitCode {
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut input = [0u8; 4096];
+    let mut focus_filter = FocusSequenceFilter::new();
+    let mut input_classifier = InputActivityClassifier::new();
+    let mut esc_flush_deadline: Option<tokio::time::Instant> = None;
 
     let code = loop {
         tokio::select! {
             frame = read_terminal_frame(&mut sock_read) => match frame {
                 Ok(TerminalFrame::Output(bytes)) => {
-                    if stdout.write_all(&bytes).await.is_err() {
-                        break 1;
+                    let rendered = viewport.on_daemon_output(&bytes);
+                    if !rendered.is_empty() {
+                        if stdout.write_all(&rendered).await.is_err() {
+                            break 1;
+                        }
+                        let _ = stdout.flush().await;
                     }
-                    let _ = stdout.flush().await;
+                }
+                Ok(TerminalFrame::Resize { cols, rows }) => {
+                    if let Some(rendered) = viewport.on_daemon_resize(cols, rows) {
+                        if !rendered.is_empty() {
+                            if stdout.write_all(&rendered).await.is_err() {
+                                break 1;
+                            }
+                            let _ = stdout.flush().await;
+                        }
+                    }
                 }
                 Ok(TerminalFrame::Error(message)) => {
-                    drop_raw_and_eprintln(&raw_guard, &format!("terminal socket error: {message}"));
+                    drop_raw_and_eprintln(
+                        &raw_guard,
+                        viewport.is_alt_screen(),
+                        &format!("terminal socket error: {message}"),
+                    );
                     break 1;
                 }
-                Ok(_) => {} // Auth/Hello/Input/Resize are not terminal output; ignore if echoed.
+                Ok(_) => {} // Auth/Hello/Input are not terminal output; ignore if echoed.
                 Err(_) => {
-                    drop_raw_and_eprintln(&raw_guard, "connection closed by daemon");
+                    drop_raw_and_eprintln(
+                        &raw_guard,
+                        viewport.is_alt_screen(),
+                        "connection closed by daemon",
+                    );
                     break 0;
                 }
             },
             read = stdin.read(&mut input) => match read {
-                Ok(0) => break 0,
-                Ok(n) => {
-                    if let Some(pos) = input[..n].iter().position(|b| *b == DETACH_BYTE) {
-                        if pos > 0 {
-                            let _ = write_terminal_frame(
-                                &mut sock_write,
-                                TerminalFrame::Input(input[..pos].to_vec()),
-                            )
-                            .await;
+                Ok(0) => {
+                    let pending = focus_filter.flush_pending();
+                    if !pending.is_empty() {
+                        input_classifier.reset();
+                        if send_terminal_input(&mut sock_write, &mut viewport, pending, true)
+                            .await
+                            .is_err()
+                        {
+                            drop_raw_and_eprintln(
+                                &raw_guard,
+                                viewport.is_alt_screen(),
+                                "connection closed by daemon",
+                            );
                         }
-                        drop_raw_and_eprintln(&raw_guard, "detached (agent keeps running)");
-                        break 0;
                     }
-                    if write_terminal_frame(
-                        &mut sock_write,
-                        TerminalFrame::Input(input[..n].to_vec()),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        drop_raw_and_eprintln(&raw_guard, "connection closed by daemon");
-                        break 0;
+                    break 0;
+                }
+                Ok(n) => {
+                    let filtered = focus_filter.feed(&input[..n]);
+                    esc_flush_deadline = focus_filter
+                        .has_pending()
+                        .then(|| tokio::time::Instant::now() + ESC_FLUSH_TIMEOUT);
+
+                    match filtered.ended_focused {
+                        Some(true) => {
+                            if let Some((cols, rows)) = viewport.on_focus_in() {
+                                if write_terminal_frame(
+                                    &mut sock_write,
+                                    TerminalFrame::Resize { cols, rows },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    drop_raw_and_eprintln(
+                                        &raw_guard,
+                                        viewport.is_alt_screen(),
+                                        "connection closed by daemon",
+                                    );
+                                    break 0;
+                                }
+                            }
+                        }
+                        Some(false) => {
+                            viewport.on_focus_out();
+                        }
+                        None => {}
+                    }
+
+                    // Every byte (including Ctrl-] and Ctrl-b) passes straight through transparently;
+                    // closing the terminal/pane detaches cleanly while mux-host keeps the agent alive.
+                    if !filtered.forward_bytes.is_empty() {
+                        let has_human = input_classifier.classify_chunk(&filtered.forward_bytes);
+                        if send_terminal_input(
+                            &mut sock_write,
+                            &mut viewport,
+                            filtered.forward_bytes,
+                            has_human,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            drop_raw_and_eprintln(
+                                &raw_guard,
+                                viewport.is_alt_screen(),
+                                "connection closed by daemon",
+                            );
+                            break 0;
+                        }
                     }
                 }
                 Err(_) => break 1,
             },
+            _ = tokio::time::sleep_until(
+                esc_flush_deadline.unwrap_or_else(tokio::time::Instant::now)
+            ), if esc_flush_deadline.is_some() => {
+                esc_flush_deadline = None;
+                let pending = focus_filter.flush_pending();
+                if !pending.is_empty() {
+                    input_classifier.reset();
+                    if send_terminal_input(&mut sock_write, &mut viewport, pending, true)
+                        .await
+                        .is_err()
+                    {
+                        drop_raw_and_eprintln(
+                            &raw_guard,
+                            viewport.is_alt_screen(),
+                            "connection closed by daemon",
+                        );
+                        break 0;
+                    }
+                }
+            },
             _ = resize.changed() => {
                 if let Some((cols, rows)) = console::terminal_size() {
-                    let _ = write_terminal_frame(
-                        &mut sock_write,
-                        TerminalFrame::Resize { cols, rows },
-                    )
-                    .await;
+                    match viewport.on_local_resize(cols, rows) {
+                        LocalResizeAction::SendResize { cols, rows } => {
+                            if write_terminal_frame(
+                                &mut sock_write,
+                                TerminalFrame::Resize { cols, rows },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                drop_raw_and_eprintln(
+                                    &raw_guard,
+                                    viewport.is_alt_screen(),
+                                    "connection closed by daemon",
+                                );
+                                break 0;
+                            }
+                        }
+                        LocalResizeAction::RenderPassive(rendered) => {
+                            if !rendered.is_empty() {
+                                if stdout.write_all(&rendered).await.is_err() {
+                                    break 1;
+                                }
+                                let _ = stdout.flush().await;
+                            }
+                        }
+                    }
                 }
             }
         }
     };
+    leave_raw_mode(&raw_guard, viewport.is_alt_screen());
     drop(raw_guard);
     ExitCode::from(code)
 }
 
-/// Leave raw mode before printing a status line so it renders on a sane terminal.
-fn drop_raw_and_eprintln(guard: &console::RawModeGuard, message: &str) {
+/// Forward stdin bytes unchanged to the daemon; only reclaim PTY ownership BEFORE forwarding
+/// when the bytes contain genuine human keyboard activity (not automatic terminal query replies).
+async fn send_terminal_input<W>(
+    sock_write: &mut W,
+    viewport: &mut TerminalViewportState,
+    bytes: Vec<u8>,
+    has_human_input: bool,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if has_human_input {
+        if let Some((cols, rows)) = viewport.on_user_input() {
+            write_terminal_frame(sock_write, TerminalFrame::Resize { cols, rows }).await?;
+        }
+    }
+    write_terminal_frame(sock_write, TerminalFrame::Input(bytes)).await
+}
+
+fn leave_raw_mode(guard: &console::RawModeGuard, alt_screen: bool) {
+    if alt_screen && !guard.is_restored() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?1049l");
+        let _ = out.flush();
+    }
     guard.restore();
+}
+
+/// Leave raw mode before printing a status line so it renders on a sane terminal.
+fn drop_raw_and_eprintln(guard: &console::RawModeGuard, alt_screen: bool, message: &str) {
+    leave_raw_mode(guard, alt_screen);
     eprintln!("\r\n[attach] {message}");
 }
 
@@ -214,6 +401,7 @@ mod console {
     /// so the user's shell is never left raw, whichever way the loop exits.
     pub struct RawModeGuard {
         original: libc::termios,
+        restored: std::sync::atomic::AtomicBool,
     }
 
     impl RawModeGuard {
@@ -227,10 +415,25 @@ mod console {
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(RawModeGuard { original })
+            let _ = super::write_raw_mode_enter(&mut std::io::stdout().lock());
+            Ok(RawModeGuard {
+                original,
+                restored: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        pub fn is_restored(&self) -> bool {
+            self.restored.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         pub fn restore(&self) {
+            if self
+                .restored
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            let _ = super::write_raw_mode_exit(&mut std::io::stdout().lock());
             unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original) };
         }
     }
@@ -336,8 +539,8 @@ mod console {
     }
 
     /// The console-mode equivalent of termios raw mode: stdin stops cooking lines, echoing, and
-    /// turning Ctrl-C into a signal (every key reaches the harness as VT input bytes, so the
-    /// `Ctrl-]` detach byte is seen here), and stdout renders the ConPTY's VT output. Both
+    /// turning Ctrl-C into a signal (every key reaches the harness as VT input bytes), and stdout
+    /// renders the ConPTY's VT output. Both
     /// original modes are restored on drop.
     pub struct RawModeGuard {
         // Raw console handles are `*mut c_void`; kept as integers so the guard stays `Send`
@@ -346,6 +549,7 @@ mod console {
         stdout: usize,
         stdin_mode: CONSOLE_MODE,
         stdout_mode: CONSOLE_MODE,
+        restored: std::sync::atomic::AtomicBool,
     }
 
     impl RawModeGuard {
@@ -367,15 +571,28 @@ mod console {
                 let _ = set_console_mode(stdin, stdin_mode);
                 return Err(e);
             }
+            let _ = super::write_raw_mode_enter(&mut std::io::stdout().lock());
             Ok(RawModeGuard {
                 stdin: stdin as usize,
                 stdout: stdout as usize,
                 stdin_mode,
                 stdout_mode,
+                restored: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
+        pub fn is_restored(&self) -> bool {
+            self.restored.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         pub fn restore(&self) {
+            if self
+                .restored
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            let _ = super::write_raw_mode_exit(&mut std::io::stdout().lock());
             let _ = set_console_mode(self.stdin as HANDLE, self.stdin_mode);
             let _ = set_console_mode(self.stdout as HANDLE, self.stdout_mode);
         }

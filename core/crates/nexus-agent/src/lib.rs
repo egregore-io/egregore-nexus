@@ -12,6 +12,7 @@
 //! back as ordered `agent.update` events. An adapter init failure surfaces as `agent.status`
 //! errored with the session retained for retry (spec §11), never silently dropped.
 
+pub mod acp_host;
 pub mod active_turns;
 pub mod adapter;
 pub mod error;

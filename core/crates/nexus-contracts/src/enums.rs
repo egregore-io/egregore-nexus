@@ -58,11 +58,13 @@ pub enum AgentAccessRole {
 /// Presence state (backend §8).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Presence {
     Online,
     Busy,
     Offline,
+    NeedsSetup,
+    NotResponding,
 }
 
 /// Per-recipient delivery state machine (backend §2.1 / §4 `in_flight.state`).

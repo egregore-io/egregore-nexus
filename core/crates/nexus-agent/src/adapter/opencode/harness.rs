@@ -39,9 +39,10 @@ use async_trait::async_trait;
 
 use nexus_common::NexusError;
 use nexus_contracts::{HarnessId, SteerCapability};
-#[cfg(windows)]
-use nexus_harness_core::native_executable::resolve_opencode_executable;
-use nexus_harness_core::{native_harness_program, NativeProcessPlatform};
+use nexus_harness_core::{
+    first_non_empty_env_in_context, native_harness_program, resolve_acp_cmd_override,
+    resolve_opencode_executable_in_context, NativeProcessPlatform, OPENCODE_BIN_ENV_VARS,
+};
 use serde_json::Value;
 
 use super::super::engine::{AcpEngine, HarnessCommand, LaunchCtx};
@@ -123,9 +124,24 @@ impl OpenCodeAdapter {
         // opencode rejects a stdio MCP server in ACP `session/new` (`-32602`), so suppress the
         // engine's stdio injection: the bus is wired via opencode's own config channel.
         ctx.suppress_acp_mcp = true;
-        let mut command = opencode_command(ctx.cwd.clone());
+        let launch_cwd = ctx.cwd.as_deref().map(Path::new);
+        let (mut command, binary_resolution_error) =
+            match opencode_command_in_context(launch_cwd, &ctx.env) {
+                Ok(cmd) => (cmd, None),
+                Err(err) => (
+                    HarnessCommand {
+                        program: default_native_program(),
+                        args: vec!["acp".into()],
+                        cwd: ctx.cwd.clone(),
+                        ..Default::default()
+                    },
+                    Some(err),
+                ),
+            };
         command.env = ctx.env.clone();
-        let preparation_error = add_launch_config(&mut command, &ctx).err();
+        let preparation_error = add_launch_config(&mut command, &ctx)
+            .err()
+            .or(binary_resolution_error);
         if let Some(cwd) = &ctx.cwd {
             if let Some(db_path) = launch_local_opencode_db(cwd, &ctx) {
                 command.env.retain(|(key, _)| key != "OPENCODE_DB");
@@ -158,7 +174,11 @@ impl OpenCodeAdapter {
             engine: AcpEngine::for_harness(
                 HarnessId::new("opencode").expect("builtin harness id is valid"),
             )
-            .with_reporting(ctx.model_reporting.clone()),
+            .with_reporting(ctx.model_reporting.clone())
+            .with_hook_context(ctx.hook_context.clone())
+            .with_native_authentication_policy(ctx.native_authentication)
+            .with_env_remove(ctx.env_remove.clone())
+            .with_memory_limits(ctx.memory_limits.clone()),
             ctx,
             preparation_error: None,
         }
@@ -191,12 +211,15 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
         .as_object_mut()
         .ok_or("OPENCODE_CONFIG_CONTENT must be an object")?;
     for key in ["agent", "mcp"] {
+        let Some(overlay_entries) = overlay.get(key).and_then(Value::as_object) else {
+            continue;
+        };
         let entries = object
             .entry(key)
             .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
             .ok_or_else(|| format!("OPENCODE_CONFIG_CONTENT {key} must be an object"))?;
-        for (name, value) in overlay[key].as_object().unwrap() {
+        for (name, value) in overlay_entries {
             if key == "agent" {
                 let agent = entries
                     .entry(name)
@@ -211,10 +234,12 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
             }
         }
     }
-    object
-        .entry("$schema")
-        .or_insert_with(|| overlay["$schema"].clone());
-    object.insert("default_agent".into(), overlay["default_agent"].clone());
+    if let Some(schema) = overlay.get("$schema") {
+        object.entry("$schema").or_insert_with(|| schema.clone());
+    }
+    if let Some(default_agent) = overlay.get("default_agent") {
+        object.insert("default_agent".into(), default_agent.clone());
+    }
     command
         .env
         .retain(|(key, _)| key != "OPENCODE_CONFIG_CONTENT");
@@ -224,20 +249,67 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
     Ok(())
 }
 
+/// Resolve the exact subprocess to put **OpenCode** into ACP mode in the intended launch context
+/// (`cwd` + `env`).
+///
+/// Resolution order:
+/// 1. Explicit non-empty `NEXUS_OPENCODE_ACP_CMD` (+ optional `NEXUS_OPENCODE_ACP_ARGS`, default
+///    `acp`). Empty or whitespace-only values are ignored as unset.
+/// 2. Explicit non-empty `NEXUS_OPENCODE_BIN` (must be an absolute, executable, host-native
+///    binary; relative or invalid overrides fail closed).
+/// 3. User-installed `opencode` (`opencode.exe` on Windows) resolved strictly left-to-right from
+///    launch-context `PATH`.
+pub fn opencode_command_in_context(
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<HarnessCommand, String> {
+    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
+    if let Some((program, args)) = resolve_acp_cmd_override(
+        "NEXUS_OPENCODE_ACP_CMD",
+        "NEXUS_OPENCODE_ACP_ARGS",
+        &["acp"],
+        env,
+    ) {
+        return Ok(HarnessCommand {
+            program,
+            args,
+            cwd: cwd_string,
+            ..Default::default()
+        });
+    }
+    let program = resolve_opencode_executable_in_context(cwd, env)?;
+    Ok(HarnessCommand {
+        program,
+        args: vec!["acp".into()],
+        cwd: cwd_string,
+        ..Default::default()
+    })
+}
+
 /// Resolve the exact subprocess to put **OpenCode** into ACP mode.
 ///
 /// Default: `opencode acp` (ACP is built into the binary; no npm bridge). Overrides:
-/// - `NEXUS_OPENCODE_ACP_CMD` — full program path (e.g. an absolute `opencode`); when set,
-///   `NEXUS_OPENCODE_ACP_ARGS` (whitespace-split) supplies its args (default `acp`).
+/// - `NEXUS_OPENCODE_ACP_CMD` — full program path (e.g. an absolute `opencode`); when set
+///   (non-empty), `NEXUS_OPENCODE_ACP_ARGS` (whitespace-split) supplies its args (default `acp`).
+/// - `NEXUS_OPENCODE_BIN` — explicit OpenCode binary path (run with `acp`).
 pub fn opencode_command(cwd: Option<String>) -> HarnessCommand {
-    if let Ok(program) = std::env::var("NEXUS_OPENCODE_ACP_CMD") {
-        let args = std::env::var("NEXUS_OPENCODE_ACP_ARGS")
-            .ok()
-            .map(|s| s.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_else(|| vec!["acp".to_string()]);
+    if let Some((program, args)) = resolve_acp_cmd_override(
+        "NEXUS_OPENCODE_ACP_CMD",
+        "NEXUS_OPENCODE_ACP_ARGS",
+        &["acp"],
+        &[],
+    ) {
         return HarnessCommand {
             program,
             args,
+            cwd,
+            ..Default::default()
+        };
+    }
+    if let Some((_, program)) = first_non_empty_env_in_context(&[], OPENCODE_BIN_ENV_VARS) {
+        return HarnessCommand {
+            program,
+            args: vec!["acp".into()],
             cwd,
             ..Default::default()
         };
@@ -252,7 +324,7 @@ pub fn opencode_command(cwd: Option<String>) -> HarnessCommand {
 
 fn default_native_program() -> String {
     #[cfg(windows)]
-    if let Ok(program) = resolve_opencode_executable(None, std::env::var("PATH").ok().as_deref()) {
+    if let Ok(program) = resolve_opencode_executable_in_context(None, &[]) {
         return program;
     }
 
@@ -271,9 +343,10 @@ fn default_native_program() -> String {
 /// `nexus mcp --as <name> --project <project> [--client-key <key>] [--agent <agent>]`.
 ///
 /// The legacy function name is retained for compatibility; it never writes a project file.
-/// Returns `None` unless the bus identity (`bus_name`/`bus_project`) is present. Honors
-/// `NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL` / `NEXUS_SKIP_AGENT_HOOK_INSTALL` (the MCP wiring is part
-/// of the launch-local bootstrap the hook flag governs).
+/// When `ctx.mcp_hub` is configured, MCP Hub `mcp["nexus-bus"]` and duplicate suppressions are
+/// always emitted regardless of `NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL` /
+/// `NEXUS_SKIP_AGENT_HOOK_INSTALL`, while identity prompt injection and legacy `nexus-bus` stdio
+/// wiring honor those skip flags (and require `bus_name`/`bus_project`).
 pub fn write_opencode_mcp_config(_cwd: &str, ctx: &LaunchCtx) -> Option<String> {
     opencode_mcp_config_content(ctx)
 }
@@ -284,7 +357,49 @@ fn opencode_mcp_config_content(ctx: &LaunchCtx) -> Option<String> {
 }
 
 fn opencode_mcp_config(ctx: &LaunchCtx) -> Option<serde_json::Value> {
-    if env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL") || env_flag("NEXUS_SKIP_AGENT_HOOK_INSTALL") {
+    let skip_bootstrap = env_flag_in_ctx(ctx, "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
+        || env_flag_in_ctx(ctx, "NEXUS_SKIP_AGENT_HOOK_INSTALL");
+    if let Some(hub) = &ctx.mcp_hub {
+        let mut mcp = serde_json::Map::new();
+        mcp.insert(
+            nexus_common::MCP_HUB_ENTRY_NAME.to_string(),
+            serde_json::json!({
+                "type": "remote",
+                "url": hub.hub_url,
+                "enabled": true,
+                "headers": {
+                    "Authorization": format!("Bearer {}", hub.token)
+                }
+            }),
+        );
+        for name in hub.suppressed_servers_for_launch() {
+            mcp.insert(name, serde_json::json!({ "enabled": false }));
+        }
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "$schema".to_string(),
+            serde_json::json!("https://opencode.ai/config.json"),
+        );
+        if !skip_bootstrap {
+            if let (Some(name), Some(project)) = (&ctx.bus_name, &ctx.bus_project) {
+                let prompt = opencode_identity_prompt(name, project);
+                root.insert("default_agent".to_string(), serde_json::json!("nexus"));
+                root.insert(
+                    "agent".to_string(),
+                    serde_json::json!({
+                        "nexus": {
+                            "mode": "primary",
+                            "description": "Nexus bus runtime identity",
+                            "prompt": prompt
+                        }
+                    }),
+                );
+            }
+        }
+        root.insert("mcp".to_string(), serde_json::Value::Object(mcp));
+        return Some(serde_json::Value::Object(root));
+    }
+    if skip_bootstrap {
         return None;
     }
     let (Some(name), Some(project)) = (&ctx.bus_name, &ctx.bus_project) else {
@@ -346,6 +461,13 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name).ok().as_deref() == Some("1")
 }
 
+fn env_flag_in_ctx(ctx: &LaunchCtx, name: &str) -> bool {
+    if let Some((_, val)) = ctx.env.iter().rev().find(|(k, _)| k == name) {
+        return val == "1";
+    }
+    env_flag(name)
+}
+
 /// Classify a structured OpenCode provider-error payload preserved by a non-ACP bridge surface.
 ///
 /// Visible message text must not be passed here; only machine-readable provider fields are used.
@@ -402,6 +524,44 @@ fn safe_path_component(value: &str) -> String {
 
 #[async_trait]
 impl Adapter for OpenCodeAdapter {
+    async fn attach_acp_observed(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        observation: super::super::AcpPrimaryObservation,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_observed(target, observation).await
+    }
+    async fn native_bootstrap_state(&self) -> super::super::engine::NativeBootstrapState {
+        self.engine.native_bootstrap_state().await
+    }
+
+    async fn attach_acp_bootstrap(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        proof: &super::super::engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_bootstrap(target, proof).await
+    }
+    async fn take_initial_launch_completion(
+        &self,
+        proof: &super::super::engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<Option<super::super::engine::AcpInitialLaunchCompletion>>
+    {
+        self.engine.take_initial_launch_completion(proof).await
+    }
+    async fn adopt_initial_launch_completion(
+        &self,
+        receipt: std::sync::Arc<super::super::engine::AcpInitialLaunchCompletion>,
+    ) -> nexus_contracts::AcpPortResult<super::super::engine::AcpInitialLaunchAdoption> {
+        self.engine.adopt_initial_launch_completion(receipt).await
+    }
+
+    async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp(target).await
+    }
     async fn open_session(&self) -> Result<(), NexusError> {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
@@ -482,12 +642,58 @@ impl Adapter for OpenCodeAdapter {
         self.engine.acp_session_id().await
     }
 
+    async fn acp_state(&self) -> Result<serde_json::Value, nexus_contracts::ContractError> {
+        self.engine.acp_state().await
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.engine.acp_call(method, params).await
+    }
+
     async fn new_session_only(&self) -> Result<(), NexusError> {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
+            .await
+    }
+
+    fn is_turn_busy(&self) -> bool {
+        self.engine.is_turn_busy()
+    }
+
+    async fn wait_for_turn_idle(&self) {
+        self.engine.wait_for_turn_idle().await
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
+    }
+
+    async fn inject_with_owned_live_relay(
+        &self,
+        prompt: String,
+        accepted_event: Option<StreamEvent>,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), super::super::AdapterInjectError> {
+        self.engine
+            .inject_with_owned_live_relay(prompt, accepted_event, on_turn_owned)
+            .await
+    }
+
+    async fn submit_prompt_for_acceptance(
+        &self,
+        prompt: String,
+        fence: std::sync::Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
+        session_scope: Box<dyn super::super::SessionAcceptanceScope>,
+    ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
+        self.engine
+            .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
     }
 }

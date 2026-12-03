@@ -59,6 +59,7 @@ normal users should use `nexus launch`.
 
 ```bash
 nexus launch claude
+nexus launch agy
 nexus launch --name ada --headless --detach codex
 nexus launch --name bea --tui codex
 nexus launch --name cy --tui --backend tmux claude
@@ -68,6 +69,9 @@ nexus attach bea
 
 Important launch rules:
 
+- Antigravity's CLI uses the canonical harness token `agy`. `nexus launch antigravity`
+  refuses with an `agy` hint; change old launch/config spellings explicitly. Existing prototype
+  stored records are [migrated separately](adding-a-harness.md#agy-token-compatibility).
 - A name is optional. Without `--name` the agent starts unnamed and claims its own name with
   `nexus rename` once it is up.
 - In a non-interactive shell, launch defaults to headless. In an interactive terminal, Nexus
@@ -87,6 +91,18 @@ Important launch rules:
 - Managed revival preserves the durable Nexus identity, harness, mode, backend, working directory,
   and exact native resume correlation where the harness exposes one.
 
+Every harness resolves the user's installed CLI from explicit absolute overrides
+(`NEXUS_CLAUDE_BIN` / `CLAUDE_CODE_EXECUTABLE`, `NEXUS_CODEX_BIN` / `CODEX_PATH`,
+`NEXUS_OPENCODE_BIN`, `NEXUS_AGY_BIN` / `NEXUS_ANTIGRAVITY_BIN`, `NEXUS_HERMES_BIN`) or
+launch-context `PATH`. Headless Claude and Codex resolve user-installed `claude-agent-acp` and
+`codex-acp` bridges from `PATH` (or explicit `NEXUS_*_ACP_CMD` / opt-in `NEXUS_*_ACP_PACKAGE`)
+and point them at the user's installed `claude` / `codex` executable instead of bundled copies or
+pinned `npx -y` versions. Headless Claude uses the installed `claude` binary as-is unless the
+resolved ACP adapter declares a minimum Claude Code version in its `package.json` metadata, in
+which case Nexus verifies it before launch. For headless Codex, configure the model in the machine
+Codex home (`CODEX_HOME` or `~/.codex`); launch and resume report an error before prompting if the
+executable is missing or the client does not offer the selected model.
+
 Examples of harness-native tails:
 
 ```bash
@@ -99,7 +115,10 @@ A resume tail selects the headed path on its own; `--headless` with `codex resum
 `codex resume requires a headed launch`.
 
 `nexus attach <name-or-session>` attaches only to a headed runtime. `nexus resume` revives without
-taking over the terminal.
+taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
+existing Nexus session ID and preserves its stored conversation and transport. It never
+falls through to a fresh launch selected by a mutable name or provider-native ID. A changed
+Nexus session ID in the result is refused rather than silently following a replacement.
 
 ## Discover
 

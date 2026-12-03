@@ -357,7 +357,7 @@ fn id_launch_request(agent_id: &str) -> SpawnRequest {
         project: Some(PROJECT.into()),
         role: None,
         initial_prompt: None,
-        resume: Some("should-not-replace-existing-thread".into()),
+        resume: None,
         harness_args: Vec::new(),
         headless: true,
         backend: None,
@@ -1840,6 +1840,228 @@ async fn admin_delete_releases_native_bindings_when_archive_final_flush_fails() 
         .await
         .unwrap()
         .is_none());
+}
+
+const DEAD_CLAUDE_AGENT: &str = "a_bea";
+const DEAD_CLAUDE_NAME: &str = "bea";
+const DEAD_CLAUDE_SESSION: &str = "s_bea_stored";
+
+/// A headed Claude runtime whose process died: the durable identity and its compatibility row
+/// survive with the stored `--resume` key, while `mark_dead_harness_offline` has deactivated the
+/// runtime row (`AgentRuntimes::stop`), exactly as after a daemon restart.
+async fn seed_dead_headed_claude(store: &Store) {
+    Agents::new(store)
+        .create(NewAgent {
+            default_harness: Some("claude".into()),
+            ..new_agent(DEAD_CLAUDE_AGENT, DEAD_CLAUDE_NAME)
+        })
+        .await
+        .unwrap();
+    Sessions::new(store)
+        .create(NewSession {
+            harness_session_id: Some(CLAUDE_NATIVE_SESSION.into()),
+            ..session_row(
+                DEAD_CLAUDE_SESSION,
+                DEAD_CLAUDE_NAME,
+                "claude",
+                "/tmp/bea-cwd",
+                "pty",
+            )
+        })
+        .await
+        .unwrap();
+    stamp_session_agent_id(store, DEAD_CLAUDE_SESSION, DEAD_CLAUDE_AGENT).await;
+    Sessions::new(store)
+        .set_presence(
+            &SessionId(DEAD_CLAUDE_SESSION.into()),
+            nexus_contracts::Presence::Offline,
+        )
+        .await
+        .unwrap();
+    let runtimes = AgentRuntimes::new(store);
+    runtimes
+        .create(NewAgentRuntime {
+            harness: "claude".into(),
+            ..active_runtime(
+                DEAD_CLAUDE_SESSION,
+                DEAD_CLAUDE_AGENT,
+                "/tmp/bea-cwd",
+                "pty",
+            )
+        })
+        .await
+        .unwrap();
+    runtimes.stop(DEAD_CLAUDE_SESSION).await.unwrap();
+}
+
+#[tokio::test]
+async fn operator_revive_of_dead_headed_claude_keeps_stored_nexus_session() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    seed_dead_headed_claude(&store).await;
+
+    let read = ReadClient::from_store_with_caller_for_tests(
+        store.clone(),
+        "operator",
+        PROJECT,
+        None,
+        None,
+        Tier::Admin,
+    );
+    // `nexus resume <name>` / `nexus attach <name>` submit exactly `plan.spawn` as harness.launch.
+    let plan = read.attach_revive_plan(DEAD_CLAUDE_NAME).await.unwrap();
+    assert_eq!(plan.session_id.0, DEAD_CLAUDE_SESSION);
+    assert_eq!(plan.spawn.resume, None);
+    assert_eq!(plan.spawn.harness_args, ["--resume", CLAUDE_NATIVE_SESSION]);
+
+    let state = state_with_store(store.clone()).await;
+    let response = state.launch_agent(plan.spawn, PROJECT, None).await.unwrap();
+
+    assert_eq!(
+        response.session_id, plan.session_id,
+        "operator revive of a headed Claude runtime must keep its Nexus session id"
+    );
+    assert!(
+        Sessions::new(&store)
+            .find_by_session_id(&SessionId(NEW_SESSION.into()))
+            .await
+            .unwrap()
+            .is_none(),
+        "operator revive must not mint a second runtime for the same identity"
+    );
+    let row = Sessions::new(&store)
+        .find_by_session_id(&plan.session_id)
+        .await
+        .unwrap()
+        .expect("stored runtime row survives");
+    assert_eq!(row.agent_id.as_deref(), Some(DEAD_CLAUDE_AGENT));
+}
+
+#[tokio::test]
+async fn fresh_claude_launch_for_dead_identity_still_mints_a_new_runtime() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    seed_dead_headed_claude(&store).await;
+
+    let state = state_with_store(store).await;
+    let mut request = claude_resume_request(DEAD_CLAUDE_NAME);
+    request.harness_args.clear();
+    let response = state.launch_agent(request, PROJECT, None).await.unwrap();
+
+    assert_eq!(response.session_id.0, NEW_SESSION);
+}
+
+#[tokio::test]
+async fn claude_resume_argv_alone_cannot_select_a_stored_runtime() {
+    // Another identity presenting Bea's Claude key does not reach Bea's Nexus session.
+    let foreign = claude_resume_request("felix");
+    // Bea's own identity asking for a different Claude conversation is not an in-place revive.
+    let mut mismatched = claude_resume_request(DEAD_CLAUDE_NAME);
+    mismatched.harness_args = vec!["--resume".into(), "claude-native-other".into()];
+    // Extra native flags ask for something other than the stored runtime's own revive.
+    let mut forked = claude_resume_request(DEAD_CLAUDE_NAME);
+    forked.harness_args.push("--fork-session".into());
+
+    for request in [foreign, mismatched, forked] {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        seed_dead_headed_claude(&store).await;
+        let state = state_with_store(store).await;
+        let label = format!("{:?} {:?}", request.name, request.harness_args);
+
+        let response = state.launch_agent(request, PROJECT, None).await.unwrap();
+
+        assert_eq!(response.session_id.0, NEW_SESSION, "{label}");
+    }
+}
+
+const DEAD_HERMES_AGENT: &str = "a_hal";
+const DEAD_HERMES_NAME: &str = "hal";
+const DEAD_HERMES_SESSION: &str = "s_hal_stored";
+const HERMES_NATIVE_SESSION: &str = "hermes-native-owned";
+
+/// Flag-style resume (`--session`) and a headed PTY row are not enough for the in-place revive
+/// of an operator resume launch: only harnesses whose contract opts in take that path, so a
+/// dead headed Hermes runtime is still handled by the ordinary launch.
+#[tokio::test]
+async fn flag_resume_launch_for_dead_headed_hermes_does_not_revive_in_place() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    Agents::new(&store)
+        .create(NewAgent {
+            default_harness: Some("hermes".into()),
+            ..new_agent(DEAD_HERMES_AGENT, DEAD_HERMES_NAME)
+        })
+        .await
+        .unwrap();
+    let sessions = Sessions::new(&store);
+    sessions
+        .create(NewSession {
+            harness_session_id: Some(HERMES_NATIVE_SESSION.into()),
+            ..session_row(
+                DEAD_HERMES_SESSION,
+                DEAD_HERMES_NAME,
+                "hermes",
+                "/tmp/hal-cwd",
+                "pty",
+            )
+        })
+        .await
+        .unwrap();
+    stamp_session_agent_id(&store, DEAD_HERMES_SESSION, DEAD_HERMES_AGENT).await;
+    sessions
+        .set_presence(
+            &SessionId(DEAD_HERMES_SESSION.into()),
+            nexus_contracts::Presence::Offline,
+        )
+        .await
+        .unwrap();
+    let runtimes = AgentRuntimes::new(&store);
+    runtimes
+        .create(NewAgentRuntime {
+            harness: "hermes".into(),
+            ..active_runtime(
+                DEAD_HERMES_SESSION,
+                DEAD_HERMES_AGENT,
+                "/tmp/hal-cwd",
+                "pty",
+            )
+        })
+        .await
+        .unwrap();
+    runtimes.stop(DEAD_HERMES_SESSION).await.unwrap();
+
+    let state = state_with_store(store.clone()).await;
+    let row = sessions
+        .find_by_session_id(&SessionId(DEAD_HERMES_SESSION.into()))
+        .await
+        .unwrap()
+        .expect("seeded row");
+    let stored_tail = state
+        .headed_revive_tail_for_row(&row, &hid("hermes"))
+        .await
+        .unwrap();
+    assert_eq!(stored_tail, ["--session", HERMES_NATIVE_SESSION]);
+    let request = SpawnRequest {
+        kind: hid("hermes"),
+        name: Some(DEAD_HERMES_NAME.into()),
+        identity_policy: None,
+        cwd: Some("/tmp/hal-cwd".into()),
+        project: Some(PROJECT.into()),
+        role: None,
+        initial_prompt: None,
+        resume: None,
+        harness_args: stored_tail,
+        headless: false,
+        backend: None,
+    };
+
+    let response = state.launch_agent(request, PROJECT, None).await.unwrap();
+
+    assert_eq!(
+        response.session_id.0, NEW_SESSION,
+        "a harness that has not opted in must not be revived in place"
+    );
 }
 
 fn cleanup_archive(path: &str) {

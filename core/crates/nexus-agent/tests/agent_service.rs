@@ -1062,3 +1062,189 @@ fn is_harness_alive_returns_some_false_for_errored_session() {
         "is_harness_alive must return Some(false) for an errored ACP session"
     );
 }
+
+/// A live-relay adapter that streams one model event for the turn, then holds the turn open
+/// until released.
+struct FirstModelEventAdapter {
+    settles_early: bool,
+    stream_model_event: bool,
+    /// Stream non-model updates (advertised commands, a compaction notice) before anything else.
+    stream_noise_first: bool,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl Adapter for FirstModelEventAdapter {
+    async fn open_session(&self) -> Result<(), NexusError> {
+        Ok(())
+    }
+
+    async fn resume(&self, _resume_key: &str) -> Result<(), NexusError> {
+        Ok(())
+    }
+
+    async fn inject(&self, _prompt: String) -> Result<(), AdapterInjectError> {
+        Ok(())
+    }
+
+    async fn stream_updates(&self) -> Result<Vec<StreamEvent>, NexusError> {
+        Ok(Vec::new())
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        self.settles_early
+    }
+
+    async fn inject_with_owned_live_relay(
+        &self,
+        _prompt: String,
+        accepted_event: Option<StreamEvent>,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        on_turn_owned(rx);
+        if let Some(event) = accepted_event {
+            let _ = tx.send(event);
+        }
+        if self.stream_noise_first {
+            let _ = tx.send(StreamEvent {
+                kind: AgentUpdateKind::Commands,
+                data: serde_json::json!({"commands": [{"name": "review", "description": "x"}]}),
+            });
+            let _ = tx.send(StreamEvent {
+                kind: AgentUpdateKind::Compaction,
+                data: serde_json::json!({"operationId": "c1", "phase": "started"}),
+            });
+        }
+        if self.stream_model_event {
+            let _ = tx.send(StreamEvent::text("working on it"));
+        }
+        self.release
+            .acquire()
+            .await
+            .expect("release semaphore remains open")
+            .forget();
+        Ok(())
+    }
+}
+
+fn observed_accepted(session: &SessionId) -> WsEvent {
+    WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({"text": "bus input"}),
+    }
+}
+
+/// T-539: durable bus input on a headless ACP session settles at the turn's first model event,
+/// not at turn completion; the turn stays observably active until it ends.
+#[tokio::test]
+async fn t539_acp_bus_settles_at_first_model_event_and_the_turn_stays_active() {
+    let sink = RecordingSink::default();
+    let agent = Agent::new(
+        AdapterRegistry::with_builtins(),
+        Arc::new(StubIdentity),
+        Arc::new(sink.clone()),
+    );
+    let adapter = Arc::new(FirstModelEventAdapter {
+        settles_early: true,
+        stream_model_event: true,
+        stream_noise_first: false,
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let session = SessionId("s_acp_first_model_event".into());
+    agent.bind_session(session.clone(), "acp-early", "demo", adapter.clone(), false);
+    assert_eq!(
+        agent.busy_input_behavior(&session),
+        nexus_contracts::BusyInputBehavior::NexusMainTurnQueue,
+        "headless ACP service owns the queue; it never types into a native TUI composer",
+    );
+    assert!(!agent.accepts_prompt_while_busy(&session));
+    assert_eq!(
+        agent.steer_capability(&session),
+        nexus_contracts::SteerCapability::None,
+        "ordinary ACP mail must not acquire interrupt-and-send from a headed adapter",
+    );
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent.inject_turn_observed(
+            &session,
+            &batch(vec![dm("ana", Kind::Agent, "hello")], vec![]),
+            Arc::new(sink.clone()),
+            observed_accepted(&session),
+        ),
+    )
+    .await
+    .expect("settles before turn completion")
+    .expect("delivered");
+    assert_eq!(agent.active_turn_sessions(), vec![session.clone()]);
+    assert_eq!(
+        agent.busy_input_behavior(&session),
+        nexus_contracts::BusyInputBehavior::NexusMainTurnQueue,
+        "a first-model-event receipt does not convert the still-active main turn into native queue admission",
+    );
+    assert!(!agent.accepts_prompt_while_busy(&session));
+    assert!(!sink.events().iter().any(|event| matches!(
+        event,
+        WsEvent::AgentUpdate {
+            kind: AgentUpdateKind::TurnEnd,
+            ..
+        }
+    )));
+
+    adapter.release.add_permits(1);
+    agent.wait_for_turn_completion(&session).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !agent.active_turn_sessions().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn ends once the adapter completes it");
+}
+
+/// Without a model event (or for an adapter whose stream can carry another turn's output) bus
+/// input keeps the completion-bound settlement.
+#[tokio::test]
+async fn t539_acp_bus_without_a_model_event_settles_at_completion() {
+    // P1-5: advertised commands or a compaction notice before the model saw the prompt are not
+    // its receipt.
+    for (settles_early, stream_model_event, stream_noise_first) in
+        [(true, false, false), (false, true, false), (true, false, true)]
+    {
+        let sink = RecordingSink::default();
+        let agent = Agent::new(
+            AdapterRegistry::with_builtins(),
+            Arc::new(StubIdentity),
+            Arc::new(sink.clone()),
+        );
+        let adapter = Arc::new(FirstModelEventAdapter {
+            settles_early,
+            stream_model_event,
+            stream_noise_first,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let session = SessionId("s_acp_completion_bound".into());
+        agent.bind_session(session.clone(), "acp-late", "demo", adapter.clone(), false);
+        let turn = tokio::spawn({
+            let agent = agent.clone();
+            let session = session.clone();
+            let sink = sink.clone();
+            async move {
+                agent
+                    .inject_turn_observed(
+                        &session,
+                        &batch(vec![dm("ana", Kind::Agent, "hello")], vec![]),
+                        Arc::new(sink),
+                        observed_accepted(&session),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!turn.is_finished());
+        adapter.release.add_permits(1);
+        turn.await.unwrap().unwrap();
+    }
+}

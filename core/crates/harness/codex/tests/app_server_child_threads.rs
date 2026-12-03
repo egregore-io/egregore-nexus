@@ -20,8 +20,9 @@ use nexus_contracts::ChildStream;
 use nexus_contracts::{AgentUpdateKind, ChildResolution};
 use nexus_harness_codex::app_server::{
     notification_thread_identity, route_notification, spawn_codex_forwarder_scoped,
-    CodexThreadScope, CodexToolObservationSink, LineageResolver, NotificationRoute, ThreadIdentity,
-    ThreadSpawnMeta,
+    spawn_codex_forwarder_with_child_observer, CodexChildEvent, CodexChildObserver,
+    CodexThreadScope, CodexToolObservationSink, LineageResolver, NotificationRoute,
+    ThreadIdentity, ThreadSpawnMeta,
 };
 use nexus_harness_codex::CodexTurnTracker;
 use nexus_harness_codex::{AutoApprove, CodexAppServer, CodexAppServerClient, SupervisorOpts};
@@ -122,6 +123,7 @@ async fn harness(opts: HarnessOpts) -> Harness {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: opts.env,
     })
@@ -880,4 +882,255 @@ fn routing_is_positive_only() {
             thread: Some(MAIN.into())
         }
     );
+}
+
+#[derive(Default)]
+struct RecordingChildObserver {
+    events: std::sync::Mutex<Vec<CodexChildEvent>>,
+    live: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl RecordingChildObserver {
+    fn events(&self) -> Vec<CodexChildEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn live_count(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
+
+    fn started_count(&self, thread_id: &str) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, CodexChildEvent::Started { thread_id: t, .. } if t == thread_id))
+            .count()
+    }
+
+    fn ended_count(&self, thread_id: &str) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, CodexChildEvent::Ended { thread_id: t } if t == thread_id))
+            .count()
+    }
+}
+
+impl CodexChildObserver for RecordingChildObserver {
+    fn observe_child(&self, _session: &SessionId, event: CodexChildEvent) {
+        match &event {
+            CodexChildEvent::Started { thread_id, .. } => {
+                self.live.lock().unwrap().insert(thread_id.clone());
+            }
+            CodexChildEvent::Ended { thread_id } => {
+                self.live.lock().unwrap().remove(thread_id);
+            }
+        }
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn clear_children(&self, _session: &SessionId) {
+        self.live.lock().unwrap().clear();
+    }
+}
+
+async fn harness_with_child_observer(
+    opts: HarnessOpts,
+    observer: Arc<RecordingChildObserver>,
+) -> Harness {
+    let dir = tempdir(opts.tag);
+    let srv = CodexAppServer::start(SupervisorOpts {
+        codex_exe: FAKE_BIN.to_string(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("codex-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
+        env: opts.env,
+    })
+    .await
+    .expect("fake app-server should start");
+    let tracker = CodexTurnTracker::default();
+    let cli = CodexAppServerClient::connect(srv.socket(), "nexus")
+        .await
+        .expect("nexus client should connect");
+    let main = cli.thread_start().await.expect("thread_start");
+    assert_eq!(main, MAIN);
+    for child in opts.child_threads {
+        cli.thread_resume(child).await.expect("attach child thread");
+    }
+    let sink = Arc::new(RecSink::default());
+    let tools = Arc::new(ToolObsSink::default());
+    let scope = match opts.lineage {
+        Some(resolver) => {
+            CodexThreadScope::bound(main, opts.rollout_root).with_lineage_resolver(resolver)
+        }
+        None => CodexThreadScope::bound(main, opts.rollout_root),
+    };
+    let forwarder = spawn_codex_forwarder_with_child_observer(
+        SessionId("s_codex".into()),
+        Arc::new(cli),
+        sink.clone(),
+        Arc::new(AutoApprove),
+        tracker.clone(),
+        Some(tools.clone()),
+        scope,
+        None,
+        Some(observer),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let driver = CodexAppServerClient::connect(srv.socket(), "driver")
+        .await
+        .expect("driver client should connect");
+    Harness {
+        _srv: srv,
+        driver,
+        sink,
+        tools,
+        tracker,
+        _forwarder: forwarder,
+    }
+}
+
+#[tokio::test]
+async fn child_observer_requires_positive_lineage_for_direct_transitive_and_rejects_foreign() {
+    let rollout_root = tempdir("rollouts-observer-lineage");
+    write_subagent_rollout(&rollout_root, CHILD, MAIN, 1);
+    write_subagent_rollout(&rollout_root, "child-grandchild", CHILD, 2);
+    write_subagent_rollout(&rollout_root, "child-unrelated", "some-other-main", 1);
+    // "child-no-meta" intentionally has no rollout meta at all.
+
+    let observer = Arc::new(RecordingChildObserver::default());
+    let h = harness_with_child_observer(
+        HarnessOpts {
+            tag: "observer-lineage",
+            child_threads: &[
+                CHILD,
+                "child-grandchild",
+                "child-unrelated",
+                "child-no-meta",
+            ],
+            rollout_root: Some(rollout_root),
+            env: vec![],
+            lineage: None,
+        },
+        observer.clone(),
+    )
+    .await;
+
+    // 1. Unrelated and unresolved foreign threads count ZERO on the child observer while still
+    // emitting their unresolved ChildAgentUpdate observation lane.
+    for foreign in ["child-unrelated", "child-no-meta"] {
+        for _ in 0..3 {
+            let before = child_turn_ends(&h.sink.0.lock().await, foreign);
+            h.driver
+                .turn_start(foreign, "foreign go")
+                .await
+                .expect("foreign turn");
+            let got = wait_for(&h.sink, |e| child_turn_ends(e, foreign) > before).await;
+            assert!(
+                child_events(&got).iter().any(|ev| matches!(
+                    ev,
+                    WsEvent::ChildAgentUpdate { child, .. }
+                        if child.id.as_deref() == Some(foreign)
+                            && child.resolution == ChildResolution::Unresolved
+                )),
+                "unresolved observation lane must be preserved for {foreign}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    }
+    assert!(
+        observer.events().is_empty(),
+        "unrelated and unresolved foreign threads must never reach child_observer: {:?}",
+        observer.events()
+    );
+    assert_eq!(observer.live_count(), 0);
+
+    // 2. Proved direct child counts once per verified turn and ends cleanly.
+    let verified_direct = child_turns_until(&h, CHILD, 0, 10, |c| {
+        c.resolution == ChildResolution::LineageVerified
+    })
+    .await;
+    assert_eq!(verified_direct.parent.as_deref(), Some(MAIN));
+    assert!(
+        observer.started_count(CHILD) >= 1,
+        "proved direct child must emit Started"
+    );
+    assert_eq!(
+        observer.started_count(CHILD),
+        observer.ended_count(CHILD),
+        "proved direct child must end cleanly"
+    );
+    assert_eq!(observer.live_count(), 0);
+
+    // 3. Proved transitive grandchild (child-grandchild -> CHILD -> MAIN) counts once and ends.
+    let verified_grand = child_turns_until(&h, "child-grandchild", 0, 12, |c| {
+        c.resolution == ChildResolution::LineageVerified
+    })
+    .await;
+    assert_eq!(verified_grand.parent.as_deref(), Some(CHILD));
+    assert!(
+        observer.started_count("child-grandchild") >= 1,
+        "proved transitive child must emit Started"
+    );
+    assert_eq!(
+        observer.started_count("child-grandchild"),
+        observer.ended_count("child-grandchild"),
+        "proved transitive child must end cleanly"
+    );
+    assert_eq!(observer.live_count(), 0);
+
+    // Unrelated and unresolved still strictly zero.
+    assert_eq!(observer.started_count("child-unrelated"), 0);
+    assert_eq!(observer.started_count("child-no-meta"), 0);
+}
+
+#[tokio::test]
+async fn child_observer_held_lineage_lookup_never_blocks_parent_or_speculatively_counts() {
+    let held = HeldResolver::new();
+    let observer = Arc::new(RecordingChildObserver::default());
+    let h = harness_with_child_observer(
+        HarnessOpts {
+            tag: "observer-held-lookup",
+            child_threads: &[CHILD],
+            rollout_root: Some(tempdir("rollouts-observer-held")),
+            env: vec![],
+            lineage: Some(held.resolver()),
+        },
+        observer.clone(),
+    )
+    .await;
+
+    // Foreign child turn triggers the held lookup without verifying lineage.
+    h.driver
+        .turn_start(CHILD, "child while held")
+        .await
+        .expect("child turn");
+    wait_for(&h.sink, |e| child_turn_ends(e, CHILD) >= 1).await;
+    assert!(
+        held.wait_entered(std::time::Duration::from_secs(2)),
+        "lineage lookup should have entered resolver on blocking pool"
+    );
+
+    // Parent turn must flow immediately while lineage lookup is held.
+    h.driver
+        .turn_start(MAIN, "parent while held")
+        .await
+        .expect("parent turn");
+    let got = wait_for(&h.sink, |e| parent_kinds(e).contains(&AgentUpdateKind::TurnEnd)).await;
+    assert_eq!(
+        parent_kinds(&got),
+        vec![AgentUpdateKind::Text, AgentUpdateKind::TurnEnd],
+        "held lineage lookup must never block parent forwarding"
+    );
+    assert!(
+        observer.events().is_empty(),
+        "unverified child must not be speculatively counted while lookup is held"
+    );
+
+    held.release();
 }

@@ -226,6 +226,67 @@ async fn optional_gateway_mode_bypasses_absence_but_required_mode_fails_typed() 
     assert_eq!(error.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
 }
 
+#[tokio::test]
+async fn connect_generation_publishes_monotonic_provider_id_strictly_after_provider_install() {
+    let bridge = GatewayHookBridge::new(4);
+    assert_eq!(bridge.connect_generation(), 0);
+    let mut rx = bridge.subscribe_connect_generation();
+    assert_eq!(*rx.borrow_and_update(), 0);
+
+    let eval_bridge = bridge.clone();
+    let waiter = tokio::spawn(async move {
+        rx.changed().await.expect("connect notification");
+        let gen = *rx.borrow_and_update();
+        let eval = eval_bridge
+            .evaluate(request("he_after_connect"), Duration::from_secs(1))
+            .await;
+        (gen, eval)
+    });
+
+    tokio::task::yield_now().await;
+    let (provider_one, mut incoming_one) = bridge.connect(capabilities("gen-1"));
+    assert_eq!(bridge.connect_generation(), 1);
+
+    let first_req = tokio::time::timeout(Duration::from_secs(1), incoming_one.recv())
+        .await
+        .expect("provider_one must immediately receive evaluate after watch wake")
+        .expect("evaluation");
+    provider_one.complete(first_req.correlation_id, Ok(response(&first_req.request)));
+
+    let (seen_gen, eval_result) = waiter.await.expect("waiter join");
+    assert_eq!(seen_gen, 1);
+    assert!(eval_result.is_ok());
+
+    // Replacement connect advances generation monotonically; disconnect never regresses it.
+    let mut rx2 = bridge.subscribe_connect_generation();
+    let (provider_two, _incoming_two) = bridge.connect(capabilities("gen-2"));
+    assert_eq!(bridge.connect_generation(), 2);
+    rx2.changed().await.expect("replacement connect wake");
+    assert_eq!(*rx2.borrow_and_update(), 2);
+
+    drop(provider_one);
+    drop(provider_two);
+    assert_eq!(
+        bridge.connect_generation(),
+        2,
+        "disconnect must not regress monotonic connect_generation"
+    );
+}
+
+#[tokio::test]
+async fn connect_generation_advances_even_with_zero_subscribers() {
+    let bridge = GatewayHookBridge::new(4);
+    assert_eq!(bridge.connect_generation(), 0);
+    let (_provider, _rx_eval) = bridge.connect(capabilities("early-gen-1"));
+    assert_eq!(
+        bridge.connect_generation(),
+        1,
+        "connect_generation must advance even when no watch subscriber exists yet"
+    );
+    let late_sub = bridge.subscribe_connect_generation();
+    assert_eq!(*late_sub.borrow(), 1);
+}
+
 async fn read_frame<R>(reader: &mut R) -> GatewayStreamFrame
 where
     R: AsyncRead + Unpin,

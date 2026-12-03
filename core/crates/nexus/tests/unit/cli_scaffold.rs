@@ -75,6 +75,10 @@ fn clap_parses_every_documented_subcommand() {
     parse(&["listen"]);
     parse(&["listen", "--timeout-ms", "5000", "--max", "10", "--once"]);
     parse(&["mcp", "--as", "ada", "--project", "lens"]);
+    parse(&["mcp-hub"]);
+    parse(&["mcp-hub", "run", "--bind", "127.0.0.1:4102"]);
+    parse(&["mcp-hub", "run", "--bind", "127.0.0.1:4102", "--allow-stub-broker"]);
+    parse(&["mcp-hub", "doctor"]);
     parse(&["--json", "whoami"]);
 }
 

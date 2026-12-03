@@ -68,8 +68,17 @@ independently of earlier model evidence. Partial, explicit abort/error, syntheti
 zeroed-compaction records do not replace usage. Native input/output/cache counters and optional
 thinking remain separate under `lastResponse`, with no computed total or native measurement time.
 These are native processed snapshots, not a guarantee of successful provider-final billing totals.
-Usage does not enable context/allowance: those statusline sources remain unverified until capture can
-preserve the user's effective selected command. Neither new headed source is a rollout claim.
+Headed Claude 2.1.261 also has a launch-local `claude.statusline` source candidate for context
+occupancy and provider rate-limit windows. Nexus configures a bounded 64 KiB isolated Python
+statusline helper that atomically writes only allowlisted numeric/ID fields to the runtime's
+bridge directory (`statusline.json`, `0600`) and chains any user-configured statusline command
+discovered from project local/shared or user settings (with a self-recursion guard and bounded
+streaming forwarding on >64 KiB stdin so oversized payloads reject capture without leaving
+temporary files or buffering unbounded input). The forwarder polls `statusline.json` off-thread,
+enforces captured-root identity, deduplicates identical polls, and keeps absent/unsupported quota
+windows `unknown` rather than inventing values. Chaining resolves ordinary local/project/user
+settings files and does not claim live-launch rollout, exhaustive effective-settings resolution,
+or universal provider quota availability. Neither headed Claude source is a rollout claim.
 
 The adapter and public report contracts support separate usage, context and account-allowance
 capabilities/observations. The headed Codex app-server collector now supplies native-session token

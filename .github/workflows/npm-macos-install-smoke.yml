@@ -1,4 +1,4 @@
-name: Experimental macOS registry install/version (runtime unqualified)
+name: macOS registry install and runtime
 
 on:
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
         run: |
           node scripts/nexus-macos-npm-install-smoke.mjs --mode registry \
             --version "$EXPECTED_VERSION" --selector "$INSTALL_SELECTOR" --arch "$EXPECTED_ARCH" \
-            --output "dist/macos-registry-$INSTALL_SELECTOR-$EXPECTED_ARCH.json"
+            --runtime required --output "dist/macos-registry-$INSTALL_SELECTOR-$EXPECTED_ARCH.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

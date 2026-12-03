@@ -383,11 +383,18 @@ pub fn codex_runtime_revive_seed(
                 .join("codex-sessions")
                 .join(runtime_id.0.as_str())
         });
-    let state_dir = session_dir
-        .parent()
-        .and_then(|codex_sessions| codex_sessions.parent())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| default_state_dir.clone());
+    let state_dir = if crate::app_server::supervisor::is_shared_app_server_dir(&session_dir) {
+        session_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| default_state_dir.clone())
+    } else {
+        session_dir
+            .parent()
+            .and_then(|codex_sessions| codex_sessions.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| default_state_dir.clone())
+    };
     let rollout_root = stored_codex_home
         .as_ref()
         .map(|codex_home| codex_home.join("sessions"))

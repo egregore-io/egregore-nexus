@@ -1024,14 +1024,284 @@ async fn strict_completion_rejects_cancelled_response_and_error_without_leaking_
         assert!(engine.take_updates().is_empty());
         assert_eq!(
             engine.observe_turn().state,
-            nexus_contracts::TurnState::Unknown,
-            "cancelled/error/handoff responses are not positive native completion"
+            if variable == "FAKE_ACP_CANCELLED_RESPONSE" {
+                nexus_contracts::TurnState::VerifiedIdle
+            } else {
+                nexus_contracts::TurnState::Unknown
+            },
+            "a canonical cancelled terminal proves idle without proving delivery; errors/handoffs do neither"
         );
         if variable == "FAKE_ACP_CANCELLED_RESPONSE" {
             engine.inject("legacy".into()).await.unwrap();
         }
         engine.kill().await;
     }
+}
+
+#[tokio::test]
+async fn cancelled_turn_followed_by_completed_turn_reports_verified_idle() {
+    use nexus_contracts::TurnState;
+    let marker = std::env::temp_dir().join(format!(
+        "acp-cancelled-once-{}.marker",
+        nexus_common::new_binding_id()
+    ));
+    let mut command = fake_command();
+    command.env.push((
+        "FAKE_ACP_CANCELLED_ONCE".into(),
+        marker.display().to_string(),
+    ));
+    let engine = AcpEngine::new();
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+
+    // A matched cancelled terminal ends native work, while strict delivery still fails.
+    let before_cancelled = engine.observe_turn();
+    assert!(engine
+        .inject_completion_observed("first cancelled".into())
+        .await
+        .is_err());
+    let cancelled = engine.observe_turn();
+    assert_eq!(cancelled.state, TurnState::VerifiedIdle);
+    assert_eq!(
+        cancelled.stamp.as_ref().unwrap().owner,
+        before_cancelled.stamp.as_ref().unwrap().owner,
+    );
+    assert!(
+        cancelled.stamp.as_ref().unwrap().revision
+            > before_cancelled.stamp.as_ref().unwrap().revision
+    );
+
+    // Turn 2 completes normally with EndTurn: because Turn 1 resolved on the wire,
+    // older_unresolved must NOT have latched, so Turn 2 must report VerifiedIdle.
+    engine
+        .inject_completion_observed("second ok".into())
+        .await
+        .expect("second turn after wire-resolved cancel must complete");
+    assert_eq!(
+        engine.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "a normal completed turn after a wire-resolved StopReason::Cancelled must report VerifiedIdle"
+    );
+    engine.kill().await;
+    let _ = std::fs::remove_file(marker);
+}
+
+/// T-937: local cancel submission is not native completion. Only the matching
+/// delayed PromptResponse(Cancelled) can move this same binding to VerifiedIdle.
+#[tokio::test]
+async fn cancelled_response_after_local_cancel_proves_idle_only_when_native_reply_arrives() {
+    use nexus_contracts::TurnState;
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut command = fake_command();
+    command.env.extend([
+        ("FAKE_ACP_CANCELLED_RESPONSE".into(), "1".into()),
+        (
+            "FAKE_ACP_RESPONSE_GATE".into(),
+            dir.join("response").display().to_string(),
+        ),
+    ]);
+    let engine = Arc::new(AcpEngine::new());
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let pending = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .inject_completion_observed("cancel this".into())
+                .await
+        }
+    });
+    wait_fixture_marker(&dir.join("response.entered")).await;
+    let submitted = engine.observe_turn();
+    assert_eq!(submitted.state, TurnState::Unknown);
+    engine.cancel_active_turn().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        engine.observe_turn(),
+        submitted,
+        "sending cancel and releasing its local waiter must not manufacture native idle",
+    );
+
+    std::fs::write(dir.join("response.release"), b"release").unwrap();
+    let observed_terminal = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.observe_turn().state != TurnState::VerifiedIdle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let cancelled = engine.observe_turn();
+    // Cleanup runs on the intended RED as well: no disposable peer remains after a failure.
+    engine.kill().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    observed_terminal
+        .expect("T937: matching cancelled native response must establish VerifiedIdle");
+    assert_eq!(
+        cancelled.stamp.as_ref().unwrap().owner,
+        submitted.stamp.as_ref().unwrap().owner
+    );
+    assert!(
+        cancelled.stamp.as_ref().unwrap().revision > submitted.stamp.as_ref().unwrap().revision
+    );
+}
+
+/// A newer cancelled terminal cannot erase an older unanswered native request.
+#[tokio::test]
+async fn unanswered_wire_request_followed_by_cancelled_turn_stays_unknown() {
+    use nexus_contracts::TurnState;
+    let marker = std::env::temp_dir().join(format!(
+        "acp-unanswered-before-cancel-{}.marker",
+        nexus_common::new_binding_id()
+    ));
+    let mut command = fake_command();
+    command.env.extend([
+        ("FAKE_ACP_CANCELLED_RESPONSE".into(), "1".into()),
+        (
+            "FAKE_ACP_NO_TURN_END_ONCE".into(),
+            marker.display().to_string(),
+        ),
+    ]);
+    let engine = Arc::new(AcpEngine::new());
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .inject_completion_observed("unanswered older".into())
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("older request reached the disposable native peer");
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second = engine
+        .inject_completion_observed("newer cancelled".into())
+        .await;
+    let observed = engine.observe_turn();
+    engine.kill().await;
+    let _ = std::fs::remove_file(marker);
+    assert!(second.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(
+        observed.state,
+        TurnState::Unknown,
+        "cancelled completion must preserve the older-unresolved authority fence",
+    );
+}
+
+#[tokio::test]
+async fn error_turn_followed_by_completed_turn_reports_verified_idle() {
+    use nexus_contracts::TurnState;
+    let marker = std::env::temp_dir().join(format!(
+        "acp-error-once-{}.marker",
+        nexus_common::new_binding_id()
+    ));
+    let mut command = fake_command();
+    command.env.push((
+        "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+        "transient error".into(),
+    ));
+    command.env.push((
+        "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+        marker.display().to_string(),
+    ));
+    let engine = AcpEngine::new();
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+
+    // Turn 1 resolves on the wire with a JSON-RPC error response: itself is not VerifiedIdle.
+    assert!(engine
+        .inject_completion_observed("first error".into())
+        .await
+        .is_err());
+    assert_eq!(engine.observe_turn().state, TurnState::Unknown);
+
+    // Turn 2 completes normally with EndTurn: because Turn 1 resolved on the wire,
+    // older_unresolved must NOT have latched, so Turn 2 must report VerifiedIdle.
+    engine
+        .inject_completion_observed("second ok".into())
+        .await
+        .expect("second turn after wire-resolved JSON-RPC error must complete");
+    assert_eq!(
+        engine.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "a normal completed turn after a wire-resolved JSON-RPC error must report VerifiedIdle"
+    );
+    engine.kill().await;
+    let _ = std::fs::remove_file(marker);
+}
+
+#[tokio::test]
+async fn unanswered_wire_request_followed_by_completed_turn_stays_unknown() {
+    use nexus_contracts::TurnState;
+    let marker = std::env::temp_dir().join(format!(
+        "acp-unanswered-once-{}.marker",
+        nexus_common::new_binding_id()
+    ));
+    let mut command = fake_command();
+    command.env.push((
+        "FAKE_ACP_NO_TURN_END_ONCE".into(),
+        marker.display().to_string(),
+    ));
+    let engine = Arc::new(AcpEngine::new());
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+
+    // Turn 1 reaches the fake harness and streams output, but NEVER sends a wire PromptResponse.
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("unanswered".into()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first prompt must reach fake harness");
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    // Turn 2 completes normally with EndTurn, but Turn 1 never resolved on the wire ->
+    // older_unresolved MUST remain latched and report TurnState::Unknown.
+    engine
+        .inject_completion_observed("second after unanswered".into())
+        .await
+        .expect("second turn must complete");
+    assert_eq!(
+        engine.observe_turn().state,
+        TurnState::Unknown,
+        "a genuinely unanswered older wire request must keep subsequent completions TurnState::Unknown"
+    );
+    engine.kill().await;
+    let _ = std::fs::remove_file(marker);
 }
 
 #[tokio::test]
@@ -1152,15 +1422,28 @@ fn fake_prompt_error_message_command(message: &str) -> HarnessCommand {
 }
 
 #[cfg(target_os = "linux")]
-fn process_group_of(pid: u32) -> Option<u32> {
+fn proc_stat_state_ppid_pgrp(pid: u32) -> Option<(char, u32, u32)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = stat.rfind(')')?;
-    let fields = stat[close + 1..].split_whitespace().collect::<Vec<_>>();
-    fields.get(2)?.parse::<u32>().ok()
+    let mut fields = stat[close + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    Some((state, ppid, pgrp))
 }
 
 #[cfg(target_os = "linux")]
+fn process_group_of(pid: u32) -> Option<u32> {
+    proc_stat_state_ppid_pgrp(pid).map(|(_, _, pgrp)| pgrp)
+}
+
+/// Returns PIDs in `pgrp` that are either still alive OR dead zombies still owned by this process.
+/// A dead (`Z`/`X`) descendant reparented away from this process (to PID 1 / `systemd --user`)
+/// is no longer live and cannot be `waitpid`'d by us (in minimal PID-namespace sandboxes PID 1
+/// may not reap reparented zombies immediately).
+#[cfg(target_os = "linux")]
 fn process_group_members(pgrp: u32) -> Vec<u32> {
+    let my_pid = std::process::id();
     let mut members = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return members;
@@ -1173,12 +1456,22 @@ fn process_group_members(pgrp: u32) -> Vec<u32> {
         else {
             continue;
         };
-        if process_group_of(pid) == Some(pgrp) {
-            members.push(pid);
+        if let Some((state, ppid, member_pgrp)) = proc_stat_state_ppid_pgrp(pid) {
+            if member_pgrp == pgrp && (!matches!(state, 'Z' | 'X' | 'x') || ppid == my_pid) {
+                members.push(pid);
+            }
         }
     }
     members.sort_unstable();
     members
+}
+
+#[cfg(target_os = "linux")]
+fn is_descendant_terminated_and_not_owned_zombie(pid: u32) -> bool {
+    match proc_stat_state_ppid_pgrp(pid) {
+        None => true,
+        Some((state, ppid, _)) => matches!(state, 'Z' | 'X' | 'x') && ppid != std::process::id(),
+    }
 }
 
 #[tokio::test]
@@ -2346,4 +2639,317 @@ async fn adapter_kill_dispatches_to_engine() {
     adapter.kill().await; // must not panic
                           // Calling kill() a second time must also be a no-op.
     adapter.kill().await;
+}
+
+/// M12c: When a headless ACP launch fails or times out during initialize (or the launch future is
+/// cancelled/timed out by daemon IPC) OR fails during `session/new`, the spawned child AND its
+/// process-group descendants (e.g. MCP child) must be terminated and reaped with zero survivors.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn m12c_failed_headless_launch_kills_and_reaps_child_and_process_group_on_timeout_and_cancel()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-m12c-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_pid_file = dir.join("child.pid");
+
+    // (1) Simulated IPC timeout / future cancellation during ACP initialize while child has a
+    //     background descendant (`sleep 30 &`, standing in for an MCP child).
+    let hang_cmd = HarnessCommand {
+        program: "sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            format!(
+                "sleep 30 &\necho $! > \"{}\"\nwait\n",
+                child_pid_file.display()
+            ),
+        ],
+        cwd: None,
+        env: vec![],
+    };
+    let engine = AcpEngine::new();
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(350),
+        engine.spawn_and_initialize(&hang_cmd),
+    )
+    .await;
+    assert!(timed_out.is_err(), "silent dummy harness must time out");
+
+    let leader_pid = engine
+        .spawned_pid()
+        .expect("engine must record spawned leader pid before timeout");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let members = process_group_members(leader_pid);
+        if !std::path::Path::new(&format!("/proc/{leader_pid}")).exists() && members.is_empty() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            // Clean up any leaked processes so the test doesn't leave orphans even on failure.
+            engine.kill().await;
+            panic!(
+                "M12c leak: process group {leader_pid} still alive after cancelled headless launch: members={members:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // (2) Explicit ACP init timeout error path must synchronously terminate & reap the process
+    //     group BEFORE returning `Err`.
+    let timed_engine = AcpEngine::new().with_init_timeout(std::time::Duration::from_millis(250));
+    let err = timed_engine
+        .spawn_and_initialize(&hang_cmd)
+        .await
+        .expect_err("silent dummy harness must fail with init timeout");
+    assert!(
+        err.to_string().contains("ACP initialize timed out"),
+        "expected init timeout error, got: {err}"
+    );
+    let timed_pid = timed_engine
+        .spawned_pid()
+        .expect("timed engine must record spawned pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let members = process_group_members(timed_pid);
+        if !std::path::Path::new(&format!("/proc/{timed_pid}")).exists() && members.is_empty() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            timed_engine.kill().await;
+            panic!(
+                "M12c leak: process group {timed_pid} still alive after init timeout error: members={members:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1: Dropping `spawn_and_initialize` BEFORE the spawned `run_connection` actor ever polls must
+/// NOT steal `Child` ownership away from process-group termination and reaping.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn r1_cancel_before_actor_first_poll_still_kills_and_reaps_entire_process_group() {
+    use std::future::Future;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        unsafe fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        unsafe fn wake(_: *const ()) {}
+        unsafe fn wake_by_ref(_: *const ()) {}
+        unsafe fn drop_waker(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-r1-cancel-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_pid_file = dir.join("descendant.pid");
+
+    let hang_cmd = HarnessCommand {
+        program: "sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            format!(
+                "sleep 30 &\necho $! > \"{}\"\nwait\n",
+                child_pid_file.display()
+            ),
+        ],
+        cwd: None,
+        env: vec![],
+    };
+
+    let engine = AcpEngine::new();
+    let mut fut = Box::pin(engine.spawn_and_initialize(&hang_cmd));
+
+    // Poll ONCE without yielding to the current-thread scheduler so `tokio::spawn(run_connection)`
+    // is queued but has NOT executed its first poll yet.
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+        "silent child must return Pending on first poll"
+    );
+
+    // Block synchronously (WITHOUT polling the Tokio runtime!) until `sh` has forked `sleep 30`
+    // and recorded its PID.
+    let fork_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !child_pid_file.exists() {
+        assert!(
+            std::time::Instant::now() < fork_deadline,
+            "timed out waiting for dummy sh to fork sleeping descendant"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let descendant_pid: u32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let leader_pid = engine
+        .spawned_pid()
+        .expect("engine must have recorded leader pid");
+    assert!(
+        process_group_members(leader_pid).contains(&descendant_pid),
+        "descendant {descendant_pid} must be alive in leader process group {leader_pid} before cancel"
+    );
+
+    // Cancel `spawn_and_initialize` BEFORE `run_connection` has ever polled.
+    drop(fut);
+
+    // Now drive the Tokio runtime so `run_connection` polls and executes group teardown + reap.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let members = process_group_members(leader_pid);
+        if !std::path::Path::new(&format!("/proc/{leader_pid}")).exists()
+            && is_descendant_terminated_and_not_owned_zombie(descendant_pid)
+            && members.is_empty()
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe {
+                libc::kill(-(leader_pid as i32), libc::SIGKILL);
+            }
+            panic!(
+                "R1 leak: dropping spawn_and_initialize before actor first poll left process group {leader_pid} alive: members={members:?}, descendant={descendant_pid}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+fn zombie_children_of_self() -> Vec<u32> {
+    let my_pid = std::process::id();
+    let mut zombies = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return zombies;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some((state, ppid, _)) = proc_stat_state_ppid_pgrp(pid) {
+            if ppid == my_pid && state == 'Z' {
+                zombies.push(pid);
+            }
+        }
+    }
+    zombies.sort_unstable();
+    zombies
+}
+
+/// T-142: `AcpEngine::spawn_and_initialize` must NOT set `PR_SET_CHILD_SUBREAPER` on the
+/// supervising daemon process. Enabling subreaper process-wide without a global `waitpid(-1)`
+/// loop traps every orphaned grandchild across the daemon subtree as a permanent zombie.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t142_acp_spawn_does_not_enable_child_subreaper() {
+    let engine = AcpEngine::new();
+    engine
+        .spawn_and_initialize(&fake_command())
+        .await
+        .expect("spawn + ACP initialize against the fake harness");
+
+    let mut flag: libc::c_int = -1;
+    // SAFETY: PR_GET_CHILD_SUBREAPER writes a single c_int into `flag`.
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_GET_CHILD_SUBREAPER,
+            &mut flag as *mut libc::c_int,
+            0,
+            0,
+            0,
+        )
+    };
+    engine.kill().await;
+
+    assert_eq!(rc, 0, "prctl(PR_GET_CHILD_SUBREAPER) must succeed");
+    assert_eq!(
+        flag, 0,
+        "AcpEngine::spawn_and_initialize must not enable PR_SET_CHILD_SUBREAPER on the daemon process"
+    );
+}
+
+/// T-142: After `AcpEngine::spawn_and_initialize`, an orphaned grandchild spawned by an unrelated
+/// short-lived subprocess must reparent to init/systemd instead of becoming an unreaped zombie
+/// owned by our daemon process.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn t142_acp_spawn_does_not_trap_orphaned_grandchildren_as_zombies() {
+    let engine = AcpEngine::new();
+    engine
+        .spawn_and_initialize(&fake_command())
+        .await
+        .expect("spawn + ACP initialize against the fake harness");
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t142-orphan-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orphan_pid_file = dir.join("orphan.pid");
+
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "sh -c 'echo $$ > \"{}\"; sleep 0.05' &",
+                orphan_pid_file.display()
+            ),
+        ])
+        .status()
+        .expect("spawn orphan-creating wrapper");
+    assert!(status.success(), "wrapper must exit cleanly");
+
+    // Wait for the orphaned grandchild to write its PID and exit.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let orphan_pid: Option<u32> = std::fs::read_to_string(&orphan_pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+
+    engine.kill().await;
+
+    // Allow any transient sibling-test direct child to finish wait(), while an unreaped
+    // subreaped zombie stays pinned to our PID indefinitely.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut zombies = zombie_children_of_self();
+    while !zombies.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        zombies = zombie_children_of_self();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        zombies.is_empty(),
+        "daemon process must not accumulate unreaped zombie children (orphan_pid={orphan_pid:?}, zombies={zombies:?})"
+    );
 }

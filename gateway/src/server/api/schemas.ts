@@ -37,7 +37,7 @@ export const sendTargetSchema = z
     }),
     z.object({ verb: z.literal("post"), thread: z.string().min(1) }),
     z.object({ verb: z.literal("publish"), topic: z.string().min(1) }),
-    z.object({ verb: z.literal("reply") }),
+    z.object({ verb: z.literal("reply"), messageId: z.string().min(1).optional() }),
   ])
   .superRefine((target, context) => {
     if (target.verb === "dm" && !target.name && !target.agentId) {
@@ -86,6 +86,9 @@ export const sendSchema = z.object({
 /** PATCH /{entity}/:id/metadata -> metadata.set. */
 export const metadataSchema = z.object({
   metadata: z.unknown(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+  expected_revision: z.number().int().nonnegative().optional(),
+  replace: z.boolean().optional(),
 });
 
 /** POST /agents → launch (admin.spawn) */
@@ -234,7 +237,643 @@ export const sourcePushSchema = z.object({
   meta: z.unknown().optional(),
 });
 
+// ── PUT /admin/settings/agent-memory ──────────────────────────────────────────
+
+const MIN_FINITE_MEMORY_BYTES = 16n * 1024n * 1024n;
+const U64_MAX = 18446744073709551615n;
+const I64_MAX = 9223372036854775807n;
+const MIN_TASKS_MAX = 1;
+const MAX_TASKS_MAX = 1_000_000;
+const MAX_HARNESS_OVERRIDES = 32;
+const MAX_AGENT_OVERRIDES = 256;
+const MAX_ENV_ENTRIES_PER_PROFILE = 64;
+const MAX_ENV_VAL_BYTES = 4096;
+
+const MEMORY_SUFFIXES: ReadonlyArray<readonly [string, bigint]> = [
+  ["TiB", 1024n ** 4n],
+  ["GiB", 1024n ** 3n],
+  ["MiB", 1024n ** 2n],
+  ["KiB", 1024n],
+  ["T", 1024n ** 4n],
+  ["G", 1024n ** 3n],
+  ["M", 1024n ** 2n],
+  ["K", 1024n],
+];
+
+const GO_MEM_LIMIT_SUFFIXES: ReadonlyArray<readonly [string, bigint]> = [
+  ["TiB", 1024n ** 4n],
+  ["GiB", 1024n ** 3n],
+  ["MiB", 1024n ** 2n],
+  ["KiB", 1024n],
+  ["B", 1n],
+];
+
+const RESERVED_ENV_PREFIXES = ["NEXUS_", "CODEX_", "DYLD_"] as const;
+const RESERVED_ENV_EXACT = new Set([
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_SESSION_ID",
+  "HERMES_HOME",
+  "OPENCODE_HOME",
+  "OPENCODE_CONFIG_DIR",
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_RUNTIME_DIR",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+]);
+
+const HARNESS_MEMORY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const AGENT_MEMORY_ID_RE = /^[a-zA-Z0-9_-]{1,256}$/;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+/**
+ * Parse a systemd memory limit string (`"2G"`, `"1500MiB"`, `"1.5G"`, `"16777216"`, `"infinity"`).
+ * Returns `null` for `"infinity"` and a `bigint` byte count (>= 16 MiB, <= u64::MAX) for finite limits.
+ */
+export function parseSystemdMemoryBytes(raw: string): bigint | null {
+  if (!raw) {
+    throw new Error("memory limit must not be empty");
+  }
+  if (raw.trim() !== raw || /[\s\p{Cc}=,/]/u.test(raw)) {
+    throw new Error("memory limit contains disallowed whitespace or control/separator characters");
+  }
+  if (raw === "infinity") {
+    return null;
+  }
+
+  let numStr = raw;
+  let multiplier = 1n;
+  let allowDecimal = false;
+  for (const [suffix, mult] of MEMORY_SUFFIXES) {
+    if (raw.endsWith(suffix)) {
+      numStr = raw.slice(0, raw.length - suffix.length);
+      multiplier = mult;
+      allowDecimal = true;
+      break;
+    }
+  }
+
+  if (!numStr) {
+    throw new Error(`invalid memory limit ${JSON.stringify(raw)}: missing numeric value`);
+  }
+
+  const dotIdx = numStr.indexOf(".");
+  let wholeStr = numStr;
+  let fracStr: string | undefined;
+  if (dotIdx !== -1) {
+    if (!allowDecimal) {
+      throw new Error(
+        `invalid memory limit ${JSON.stringify(raw)}: fractional bytes require a unit suffix (K/M/G/T)`,
+      );
+    }
+    wholeStr = numStr.slice(0, dotIdx);
+    fracStr = numStr.slice(dotIdx + 1);
+    if (
+      !wholeStr ||
+      !fracStr ||
+      fracStr.length > 3 ||
+      !/^\d+$/.test(wholeStr) ||
+      !/^\d+$/.test(fracStr)
+    ) {
+      throw new Error(`invalid memory limit ${JSON.stringify(raw)}`);
+    }
+  } else {
+    if (!/^\d+$/.test(numStr)) {
+      throw new Error(`invalid memory limit ${JSON.stringify(raw)}`);
+    }
+    if (!allowDecimal && numStr.startsWith("0")) {
+      throw new Error(`invalid byte memory limit ${JSON.stringify(raw)}`);
+    }
+  }
+
+  const whole = BigInt(wholeStr);
+  const frac = fracStr !== undefined ? BigInt(fracStr) : 0n;
+  const scale = fracStr !== undefined ? 10n ** BigInt(fracStr.length) : 1n;
+  const bytes = ((whole * scale + frac) * multiplier) / scale;
+  if (bytes === 0n) {
+    throw new Error(`memory limit ${JSON.stringify(raw)} must be greater than zero`);
+  }
+  if (bytes > U64_MAX) {
+    throw new Error(`memory limit ${JSON.stringify(raw)} exceeds u64::MAX`);
+  }
+  if (bytes < MIN_FINITE_MEMORY_BYTES) {
+    throw new Error(
+      `memory limit ${JSON.stringify(raw)} is below minimum ${MIN_FINITE_MEMORY_BYTES} bytes (16 MiB)`,
+    );
+  }
+  return bytes;
+}
+
+export function validateLaunchEnvEntry(key: string, val: string): string | undefined {
+  if (!ENV_KEY_RE.test(key)) {
+    return `environment variable name ${JSON.stringify(key)} must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$`;
+  }
+  const upper = key.toUpperCase();
+  if (RESERVED_ENV_PREFIXES.some((p) => upper.startsWith(p)) || RESERVED_ENV_EXACT.has(upper)) {
+    return `environment variable ${JSON.stringify(key)} is reserved by Nexus`;
+  }
+  if (Buffer.byteLength(val, "utf8") > MAX_ENV_VAL_BYTES) {
+    return `environment variable ${JSON.stringify(key)} value exceeds ${MAX_ENV_VAL_BYTES} bytes`;
+  }
+  if (/[\0\r\n]/.test(val)) {
+    return `environment variable ${JSON.stringify(key)} value must not contain NUL or newline characters`;
+  }
+  return undefined;
+}
+
+/**
+ * Parse a Go `GOMEMLIMIT` string using Go's `runtime/string.go::parseByteCount` grammar
+ * (`^\d+(B|KiB|MiB|GiB|TiB)?$`, strictly case-sensitive units) bounded to positive signed
+ * 64-bit integer range (`1n..=9223372036854775807n`, i.e., `1..=i64::MAX`).
+ */
+export function parseGoMemLimitBytes(raw: string): bigint {
+  if (!raw) {
+    throw new Error("agyGoMemLimit must not be empty");
+  }
+
+  let numStr = raw;
+  let multiplier = 1n;
+  for (const [suffix, mult] of GO_MEM_LIMIT_SUFFIXES) {
+    if (raw.endsWith(suffix)) {
+      numStr = raw.slice(0, raw.length - suffix.length);
+      multiplier = mult;
+      break;
+    }
+  }
+
+  if (!numStr || !/^[0-9]+$/.test(numStr)) {
+    throw new Error(
+      `invalid Go GOMEMLIMIT ${JSON.stringify(raw)}: expected positive integer bytes or integer with B/KiB/MiB/GiB/TiB suffix`,
+    );
+  }
+
+  const count = BigInt(numStr);
+  if (count === 0n) {
+    throw new Error(`Go GOMEMLIMIT ${JSON.stringify(raw)} must be greater than zero`);
+  }
+
+  const bytes = count * multiplier;
+  if (bytes > I64_MAX) {
+    throw new Error(
+      `Go GOMEMLIMIT ${JSON.stringify(raw)} overflows signed 64-bit integer range (1..=${I64_MAX})`,
+    );
+  }
+  return bytes;
+}
+
+export function validateAgyGoMemLimit(raw: string): string | undefined {
+  const envErr = validateLaunchEnvEntry("GOMEMLIMIT", raw);
+  if (envErr) return envErr;
+  if (raw === "infinity") {
+    return 'agyGoMemLimit does not accept "infinity"; use mode "none" to disable limits';
+  }
+  try {
+    parseGoMemLimitBytes(raw);
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+const memoryLimitSchema = z.string().superRefine((val, ctx) => {
+  try {
+    parseSystemdMemoryBytes(val);
+  } catch (err) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+const tasksMaxSchema = z.number().int().min(MIN_TASKS_MAX).max(MAX_TASKS_MAX);
+
+const agyGoMemLimitSchema = z.string().superRefine((val, ctx) => {
+  const err = validateAgyGoMemLimit(val);
+  if (err) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: err,
+    });
+  }
+});
+
+const agentMemoryModeSchema = z.enum(["inherit", "custom", "none"]);
+
+const globalMemorySettingsSchema = z
+  .object({
+    memoryHigh: memoryLimitSchema.nullable().optional(),
+    memoryMax: memoryLimitSchema.nullable().optional(),
+    tasksMax: tasksMaxSchema.nullable().optional(),
+    agyGoMemLimit: agyGoMemLimitSchema.nullable().optional(),
+  })
+  .strict();
+
+const memoryProfileOverrideSchema = z
+  .object({
+    mode: agentMemoryModeSchema.nullable().optional(),
+    memoryHigh: memoryLimitSchema.nullable().optional(),
+    memoryMax: memoryLimitSchema.nullable().optional(),
+    tasksMax: tasksMaxSchema.nullable().optional(),
+    agyGoMemLimit: agyGoMemLimitSchema.nullable().optional(),
+    env: z.record(z.string(), z.string()).optional(),
+  })
+  .strict();
+
+type ParsedLimit = { present: true; bytes: bigint | null } | { present: false };
+
+function parseLimitOpt(raw: string | null | undefined): ParsedLimit | "invalid" {
+  if (raw === undefined || raw === null) return { present: false };
+  try {
+    return { present: true, bytes: parseSystemdMemoryBytes(raw) };
+  } catch {
+    return "invalid";
+  }
+}
+
+function hasCustomOverrideFields(ov: z.infer<typeof memoryProfileOverrideSchema>): boolean {
+  return (
+    ov.memoryHigh != null ||
+    ov.memoryMax != null ||
+    ov.tasksMax != null ||
+    ov.agyGoMemLimit != null ||
+    (ov.env !== undefined && Object.keys(ov.env).length > 0)
+  );
+}
+
+function validateOverrideScope(
+  scope: "harnesses" | "agents",
+  id: string,
+  ov: z.infer<typeof memoryProfileOverrideSchema>,
+  globalHigh: ParsedLimit,
+  globalMax: ParsedLimit,
+  ctx: z.RefinementCtx,
+) {
+  const idRe = scope === "harnesses" ? HARNESS_MEMORY_ID_RE : AGENT_MEMORY_ID_RE;
+  if (!idRe.test(id)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [scope, id],
+      message:
+        scope === "harnesses"
+          ? `harness id ${JSON.stringify(id)} must match ^[a-z0-9][a-z0-9_-]{0,63}$`
+          : `agent id ${JSON.stringify(id)} must match ^[a-zA-Z0-9_-]{1,256}$`,
+    });
+  }
+
+  if (scope === "harnesses" && (ov.mode === "inherit" || ov.mode === "none")) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [scope, id, "mode"],
+      message: `${scope}.${id}: mode ${JSON.stringify(ov.mode)} is only supported for per-agent overrides`,
+    });
+    return;
+  }
+
+  if (scope === "agents" && (ov.mode === "inherit" || ov.mode === "none")) {
+    if (hasCustomOverrideFields(ov)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [scope, id, "mode"],
+        message: `${scope}.${id}: mode ${JSON.stringify(ov.mode)} cannot set memoryHigh, memoryMax, tasksMax, agyGoMemLimit, or env`,
+      });
+    }
+    return;
+  }
+
+  const ownHigh = parseLimitOpt(ov.memoryHigh);
+  const ownMax = parseLimitOpt(ov.memoryMax);
+  if (ownHigh !== "invalid" && ownMax !== "invalid") {
+    if (
+      ownHigh.present &&
+      ownMax.present &&
+      ownHigh.bytes !== null &&
+      ownMax.bytes !== null &&
+      ownHigh.bytes > ownMax.bytes
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [scope, id, "memoryHigh"],
+        message: `${scope}.${id}: memoryHigh must be <= memoryMax`,
+      });
+    } else {
+      const effHigh = ownHigh.present ? ownHigh : globalHigh;
+      const effMax = ownMax.present ? ownMax : globalMax;
+      if (
+        effHigh.present &&
+        effMax.present &&
+        effHigh.bytes !== null &&
+        effMax.bytes !== null &&
+        effHigh.bytes > effMax.bytes
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [scope, id, "memoryHigh"],
+          message: `${scope}.${id}: effective memoryHigh must be <= effective memoryMax`,
+        });
+      }
+    }
+  }
+
+  if (ov.agyGoMemLimit != null && ov.env && ov.env.GOMEMLIMIT !== undefined) {
+    if (ov.env.GOMEMLIMIT !== ov.agyGoMemLimit) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [scope, id, "agyGoMemLimit"],
+        message: `${scope}.${id}: agyGoMemLimit (${ov.agyGoMemLimit}) conflicts with env.GOMEMLIMIT (${ov.env.GOMEMLIMIT})`,
+      });
+    }
+  }
+
+  if (ov.env) {
+    const entries = Object.entries(ov.env);
+    if (entries.length > MAX_ENV_ENTRIES_PER_PROFILE) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [scope, id, "env"],
+        message: `${scope}.${id}.env exceeds maximum of ${MAX_ENV_ENTRIES_PER_PROFILE} entries`,
+      });
+    }
+    for (const [k, v] of entries) {
+      const err = validateLaunchEnvEntry(k, v);
+      if (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [scope, id, "env", k],
+          message: err,
+        });
+      }
+    }
+  }
+}
+
+/** PUT /admin/settings/agent-memory/agents/:agentId → local.settings.agentMemory.setAgent */
+export const agentMemoryAgentOverrideSchema = z
+  .object({
+    mode: agentMemoryModeSchema.optional(),
+    memoryHigh: memoryLimitSchema.nullable().optional(),
+    memoryMax: memoryLimitSchema.nullable().optional(),
+    tasksMax: tasksMaxSchema.nullable().optional(),
+    agyGoMemLimit: agyGoMemLimitSchema.nullable().optional(),
+    env: z.record(z.string(), z.string()).optional(),
+  })
+  .strict()
+  .superRefine((ov, ctx) => {
+    const mode = ov.mode ?? "custom";
+    if (mode === "inherit" || mode === "none") {
+      if (hasCustomOverrideFields(ov)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["mode"],
+          message: `mode ${JSON.stringify(mode)} cannot set memoryHigh, memoryMax, tasksMax, agyGoMemLimit, or env`,
+        });
+      }
+      return;
+    }
+
+    const ownHigh = parseLimitOpt(ov.memoryHigh);
+    const ownMax = parseLimitOpt(ov.memoryMax);
+    if (
+      ownHigh !== "invalid" &&
+      ownMax !== "invalid" &&
+      ownHigh.present &&
+      ownMax.present &&
+      ownHigh.bytes !== null &&
+      ownMax.bytes !== null &&
+      ownHigh.bytes > ownMax.bytes
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["memoryHigh"],
+        message: "memoryHigh must be <= memoryMax",
+      });
+    }
+
+    if (ov.agyGoMemLimit != null && ov.env && ov.env.GOMEMLIMIT !== undefined) {
+      if (ov.env.GOMEMLIMIT !== ov.agyGoMemLimit) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["agyGoMemLimit"],
+          message: `agyGoMemLimit (${ov.agyGoMemLimit}) conflicts with env.GOMEMLIMIT (${ov.env.GOMEMLIMIT})`,
+        });
+      }
+    }
+
+    if (ov.env) {
+      const entries = Object.entries(ov.env);
+      if (entries.length > MAX_ENV_ENTRIES_PER_PROFILE) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["env"],
+          message: `env exceeds maximum of ${MAX_ENV_ENTRIES_PER_PROFILE} entries`,
+        });
+      }
+      for (const [k, v] of entries) {
+        const err = validateLaunchEnvEntry(k, v);
+        if (err) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["env", k],
+            message: err,
+          });
+        }
+      }
+    }
+  });
+
+/** PUT /admin/settings/agent-memory → local.settings.agentMemory.set */
+export const agentMemorySettingsSchema = z
+  .object({
+    global: globalMemorySettingsSchema.optional(),
+    harnesses: z.record(z.string(), memoryProfileOverrideSchema).optional(),
+    agents: z.record(z.string(), memoryProfileOverrideSchema).optional(),
+    defaults: z.record(z.string(), z.unknown()).nullish(),
+    applyPolicy: z.literal("next_natural_restart").nullish(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const rawGlobalHigh = data.global?.memoryHigh === undefined ? "2G" : data.global.memoryHigh;
+    const rawGlobalMax = data.global?.memoryMax === undefined ? "3G" : data.global.memoryMax;
+    const globalHigh = parseLimitOpt(rawGlobalHigh);
+    const globalMax = parseLimitOpt(rawGlobalMax);
+
+    if (globalHigh === "invalid" || globalMax === "invalid") {
+      return;
+    }
+
+    if (
+      globalHigh.present &&
+      globalMax.present &&
+      globalHigh.bytes !== null &&
+      globalMax.bytes !== null &&
+      globalHigh.bytes > globalMax.bytes
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["global", "memoryHigh"],
+        message: "global memoryHigh must be <= memoryMax",
+      });
+    }
+
+    if (data.harnesses) {
+      const harnessEntries = Object.entries(data.harnesses);
+      if (harnessEntries.length > MAX_HARNESS_OVERRIDES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["harnesses"],
+          message: `harnesses exceeds maximum of ${MAX_HARNESS_OVERRIDES} entries`,
+        });
+      }
+      for (const [id, ov] of harnessEntries) {
+        validateOverrideScope("harnesses", id, ov, globalHigh, globalMax, ctx);
+      }
+    }
+
+    if (data.agents) {
+      const agentEntries = Object.entries(data.agents);
+      if (agentEntries.length > MAX_AGENT_OVERRIDES) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["agents"],
+          message: `agents exceeds maximum of ${MAX_AGENT_OVERRIDES} entries`,
+        });
+      }
+      for (const [id, ov] of agentEntries) {
+        validateOverrideScope("agents", id, ov, globalHigh, globalMax, ctx);
+      }
+    }
+  });
+
+const peerGrantCapabilitySchema = z.enum([
+  "session.read",
+  "session.prompt",
+  "session.interrupt",
+  "dm",
+  "thread.read",
+  "thread.post",
+  "thread.manage",
+]);
+
+export const peerLinkUpsertSchema = z
+  .object({
+    node: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "node must be a valid lowercase slug"),
+    url: z.string().trim().min(1).optional(),
+    token: z.string().trim().min(16, "pairing token must be at least 16 characters").optional(),
+    mode: z.enum(["owner", "talk"]).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.url && !data.token) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["token"],
+        message: "outbound peer links require a pairing token",
+      });
+    }
+  });
+
+export const peerInviteCreateSchema = z
+  .object({
+    node: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "node must be a valid lowercase slug")
+      .optional(),
+    mode: z.enum(["owner", "talk"]).optional(),
+    ownerName: z.string().trim().min(1).max(128).optional(),
+    expiresInMs: z.number().int().min(1_000).max(7 * 24 * 60 * 60 * 1000).optional(),
+    publicUrl: z.string().trim().min(1).optional(),
+    grants: z
+      .array(
+        z
+          .object({
+            subjectKind: z.enum(["agent", "thread"]),
+            subjectId: z.string().trim().min(1).max(256),
+            capabilities: z.array(peerGrantCapabilitySchema).max(16).optional(),
+          })
+          .strict(),
+      )
+      .max(64)
+      .optional(),
+  })
+  .strict();
+
+export const peerInvitePreviewSchema = z
+  .object({
+    inviteCode: z.string().trim().min(1),
+    probeRemote: z.boolean().optional(),
+  })
+  .strict();
+
+export const peerInviteInspectSchema = z
+  .object({
+    token: z.string().trim().min(1).max(512),
+  })
+  .strict();
+
+export const peerInviteAcceptSchema = z
+  .object({
+    inviteCode: z.string().trim().min(1).optional(),
+    node: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "node must be a valid lowercase slug")
+      .optional(),
+    url: z.string().trim().min(1).optional(),
+    token: z.string().trim().min(16).optional(),
+    mode: z.enum(["owner", "talk"]).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (!data.inviteCode && (!data.node || !data.url || !data.token)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["inviteCode"],
+        message: "inviteCode or (node, url, token) is required",
+      });
+    }
+  });
+
+export const peerGrantUpsertSchema = z
+  .object({
+    subjectKind: z.enum(["agent", "thread"]),
+    subjectId: z.string().trim().min(1).max(256),
+    capabilities: z.array(peerGrantCapabilitySchema).max(16).optional(),
+  })
+  .strict();
+
+export const peerSharedThreadSchema = z
+  .object({
+    thread: z.string().trim().min(1, "thread name is required").max(128),
+  })
+  .strict();
+
+export const peerRelayMemberCreateSchema = z
+  .object({
+    label: z.string().trim().min(1, "label is required").max(128),
+  })
+  .strict();
+
 // Inferred output types (used by handlers for typed command-intent params).
+export type PeerLinkUpsertBody = z.infer<typeof peerLinkUpsertSchema>;
+export type PeerInviteCreateBody = z.infer<typeof peerInviteCreateSchema>;
+export type PeerInviteAcceptBody = z.infer<typeof peerInviteAcceptSchema>;
+export type PeerGrantUpsertBody = z.infer<typeof peerGrantUpsertSchema>;
+export type PeerSharedThreadBody = z.infer<typeof peerSharedThreadSchema>;
+export type PeerRelayMemberCreateBody = z.infer<typeof peerRelayMemberCreateSchema>;
 export type SourceRegisterBody = z.infer<typeof sourceRegisterSchema>;
 export type SourcePushBody = z.infer<typeof sourcePushSchema>;
 export type NotifyBody = z.infer<typeof notifySchema>;
@@ -257,3 +896,164 @@ export type ChannelBody = z.infer<typeof channelSchema>;
 export type RouteForwardBody = z.infer<typeof routeForwardSchema>;
 export type MonitorBody = z.infer<typeof monitorSchema>;
 export type RouteRuleBody = z.infer<typeof routeRuleSchema>;
+export type AgentMemorySettingsBody = z.infer<typeof agentMemorySettingsSchema>;
+export type AgentMemoryAgentOverrideBody = z.infer<typeof agentMemoryAgentOverrideSchema>;
+
+// ── MCP access-control list (`/mcp/acl`) ─────────────────────────────────────
+// Allow/deny entries over the Gateway's MCP hub proxy. Grammar mirrors the hub's ids
+// (nexus-mcp-hub types.rs: provider `^[a-z][a-z0-9_]{0,31}$`, tool `^[A-Za-z0-9_-]{1,64}$`
+// without `__`, wire name `<provider>__<tool>` at most 64 chars).
+export const MCP_ACL_MAX_ENTRIES = 1000;
+export const MCP_ACL_MAX_GROUPS = 100;
+export const MCP_ACL_MAX_GROUP_MEMBERS = 500;
+export const MCP_ACL_MAX_NOTE_CHARS = 500;
+export const MCP_ACL_AGENT_ID_PATTERN = /^a_[A-Za-z0-9_.-]{1,126}$/;
+export const MCP_ACL_PRINCIPAL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+export const MCP_ACL_ROLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+export const MCP_ACL_GROUP_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+export const MCP_ACL_TOOL_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MCP_ACL_PROVIDER_ID_PATTERN = /^[a-z][a-z0-9_]{0,31}$/;
+const MCP_ACL_PROVIDER_PREFIX_PATTERN = /^[a-z][a-z0-9_]{0,31}\*$/;
+const MCP_ACL_MAX_WIRE_TOOL_NAME = 64;
+/** Built-in groups: every local agent, and every local Admin-tier Principal. */
+export const MCP_ACL_BUILTIN_GROUPS = ["@local-agents", "@operators"] as const;
+
+export type McpAclResourceKind = "all" | "provider" | "provider_prefix" | "provider_tools" | "tool";
+
+/** Classify an ACL resource string; `null` when it does not match the grammar. */
+export function mcpAclResourceKind(resource: string): McpAclResourceKind | null {
+  if (resource === "*") return "all";
+  const sep = resource.indexOf("__");
+  if (sep < 0) {
+    // Hub provider ids may not contain the `__` namespace separator in a wire name.
+    if (MCP_ACL_PROVIDER_ID_PATTERN.test(resource)) return "provider";
+    if (MCP_ACL_PROVIDER_PREFIX_PATTERN.test(resource)) return "provider_prefix";
+    return null;
+  }
+  const provider = resource.slice(0, sep);
+  const tool = resource.slice(sep + 2);
+  if (!MCP_ACL_PROVIDER_ID_PATTERN.test(provider)) return null;
+  if (tool === "*") return "provider_tools";
+  if (!MCP_ACL_TOOL_ID_PATTERN.test(tool) || tool.includes("__")) return null;
+  if (resource.length > MCP_ACL_MAX_WIRE_TOOL_NAME) return null;
+  return "tool";
+}
+
+/** `agent:<a_id>` or `principal:<id>`: the subjects a user-defined group may list. */
+function mcpAclMemberError(member: string): string | undefined {
+  if (member.startsWith("agent:")) {
+    return MCP_ACL_AGENT_ID_PATTERN.test(member.slice(6)) ? undefined : "agent id must be a stable a_* id";
+  }
+  if (member.startsWith("principal:")) {
+    return MCP_ACL_PRINCIPAL_ID_PATTERN.test(member.slice(10)) ? undefined : "invalid principal id";
+  }
+  return "group members must be agent:<agentId> or principal:<principalId>";
+}
+
+const mcpAclActionSchema = z.enum(["list", "call", "provide"]);
+
+const mcpAclEntrySchema = z
+  .object({
+    subject: z.string().min(1).max(200),
+    resource: z.string().min(1).max(200),
+    actions: z.array(mcpAclActionSchema).min(1).max(3),
+    effect: z.enum(["allow", "deny"]).optional(),
+    note: z.string().max(MCP_ACL_MAX_NOTE_CHARS).optional(),
+  })
+  .strict();
+
+export const mcpAclDocumentSchema = z
+  .object({
+    version: z.literal(1),
+    groups: z.record(z.string(), z.array(z.string().max(200)).max(MCP_ACL_MAX_GROUP_MEMBERS)).default({}),
+    entries: z.array(mcpAclEntrySchema).max(MCP_ACL_MAX_ENTRIES),
+  })
+  .strict()
+  .superRefine((doc, ctx) => {
+    const groupNames = Object.keys(doc.groups);
+    if (groupNames.length > MCP_ACL_MAX_GROUPS) {
+      ctx.addIssue({ code: "custom", path: ["groups"], message: `at most ${MCP_ACL_MAX_GROUPS} groups` });
+    }
+    for (const name of groupNames) {
+      if (name.startsWith("@")) {
+        ctx.addIssue({ code: "custom", path: ["groups", name], message: "built-in group names (@…) cannot be defined or redefined" });
+        continue;
+      }
+      if (!MCP_ACL_GROUP_NAME_PATTERN.test(name)) {
+        ctx.addIssue({ code: "custom", path: ["groups", name], message: "group name must match ^[a-z][a-z0-9_-]{0,63}$" });
+      }
+      const members = doc.groups[name]!;
+      members.forEach((member, i) => {
+        const error = mcpAclMemberError(member);
+        if (error) ctx.addIssue({ code: "custom", path: ["groups", name, i], message: error });
+      });
+      if (new Set(members).size !== members.length) {
+        ctx.addIssue({ code: "custom", path: ["groups", name], message: "duplicate group member" });
+      }
+    }
+    doc.entries.forEach((entry, i) => {
+      const subjectError = mcpAclSubjectError(entry.subject, doc.groups);
+      if (subjectError) ctx.addIssue({ code: "custom", path: ["entries", i, "subject"], message: subjectError });
+      const kind = mcpAclResourceKind(entry.resource);
+      if (!kind) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["entries", i, "resource"],
+          message: "resource must be *, <provider>, <provider-prefix>*, <provider>__* or <provider>__<tool>",
+        });
+      } else if ((kind === "tool" || kind === "provider_tools") && entry.actions.includes("provide")) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["entries", i, "actions"],
+          message: "provide applies to providers (*, <provider>, <provider-prefix>*), not to tool resources",
+        });
+      }
+      if (new Set(entry.actions).size !== entry.actions.length) {
+        ctx.addIssue({ code: "custom", path: ["entries", i, "actions"], message: "duplicate action" });
+      }
+    });
+  });
+
+function mcpAclSubjectError(subject: string, groups: Record<string, string[]>): string | undefined {
+  if (subject === "*") return "a bare * subject is not allowed; name agents, principals, roles or groups";
+  if (subject.startsWith("group:")) {
+    const name = subject.slice(6);
+    if ((MCP_ACL_BUILTIN_GROUPS as readonly string[]).includes(name)) return undefined;
+    if (name.startsWith("@")) return `unknown built-in group '${name}'`;
+    return Object.prototype.hasOwnProperty.call(groups, name) ? undefined : `group '${name}' is not defined in groups`;
+  }
+  if (subject.startsWith("role:")) {
+    return MCP_ACL_ROLE_ID_PATTERN.test(subject.slice(5)) ? undefined : "role id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$";
+  }
+  if (subject.startsWith("agent:") || subject.startsWith("principal:")) return mcpAclMemberError(subject);
+  return "subject must be agent:<agentId>, principal:<principalId>, role:<roleId> or group:<name>";
+}
+
+/** PUT /mcp/acl — compare-and-set on the stored revision. */
+export const mcpAclPutSchema = z
+  .object({
+    expectedRevision: z.number().int().min(0),
+    acl: mcpAclDocumentSchema,
+  })
+  .strict();
+
+/** POST /mcp/acl/preview — a proposed document and/or role switches; nothing is stored. */
+export const mcpAclPreviewSchema = z
+  .object({
+    acl: mcpAclDocumentSchema.optional(),
+    roles: z
+      .record(
+        z.string().regex(MCP_ACL_AGENT_ID_PATTERN, "agent id must be a stable a_* id"),
+        z.string().regex(MCP_ACL_ROLE_ID_PATTERN, "role id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").nullable(),
+      )
+      .optional(),
+  })
+  .strict()
+  .superRefine((body, ctx) => {
+    if (!body.acl && !body.roles) ctx.addIssue({ code: "custom", path: [], message: "give acl, roles or both" });
+    if (body.roles && Object.keys(body.roles).length > MCP_ACL_MAX_ENTRIES) {
+      ctx.addIssue({ code: "custom", path: ["roles"], message: `at most ${MCP_ACL_MAX_ENTRIES} role overrides` });
+    }
+  });
+
+export type McpAclDocumentBody = z.infer<typeof mcpAclDocumentSchema>;

@@ -100,6 +100,30 @@ fn revive_seed_falls_back_to_legacy_thread_and_default_paths() {
 }
 
 #[test]
+fn revive_seed_extracts_state_dir_from_shared_codex_app_server_socket() {
+    let runtime = SessionId("s_shared_codex".into());
+    let state = CodexRuntimeState {
+        runtime_id: runtime.clone(),
+        codex_thread_id: Some("thread-shared".into()),
+        codex_home: Some(PathBuf::from("/home/user/.codex")),
+        app_server_sock: Some(PathBuf::from("/tmp/nexus-state/codex-app-server/codex.sock")),
+        app_server_pid: Some(9001),
+        mcp_sidecar_pids_json: None,
+        app_server_adopted: false,
+        tmux_socket: None,
+        tmux_session: None,
+        rollout_path: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    let seed = codex_runtime_revive_seed(Path::new("/home/user"), &runtime, Some(&state), None);
+    assert_eq!(seed.thread_id.as_deref(), Some("thread-shared"));
+    assert_eq!(seed.state_dir, PathBuf::from("/tmp/nexus-state"));
+    assert_eq!(seed.rollout_root, PathBuf::from("/home/user/.codex/sessions"));
+}
+
+#[test]
 fn revive_viewer_backend_preserves_the_persisted_spawn_mode() {
     let mut state = CodexRuntimeState {
         runtime_id: SessionId("s_backend_codex".into()),

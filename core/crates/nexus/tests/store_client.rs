@@ -1,3 +1,6 @@
+// The composed command worker future exceeds the default test crate layout depth.
+#![recursion_limit = "256"]
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

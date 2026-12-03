@@ -27,29 +27,97 @@
 //! For an unrecognised server→client request (`id: Some(_)` + unknown method),
 //! the forwarder responds with `{}` to avoid leaving codex hanging.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use nexus_common::input_receipt::parse_rfc3339_timestamp;
 use nexus_contracts::events::{ChildResolution, ChildStream, WsEvent};
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::AgentUpdateKind;
+use nexus_harness_core::{DecisionCancelReason, HookRecordPort};
 use nexus_transcript::{ToolCallObservation, ToolCallPhase};
 use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
-use super::approvals::ApprovalHandler;
-use super::bridge::{thread_spawn_meta, ThreadSpawnMeta};
+use super::approvals::{declined_response, is_operator_approval, ApprovalHandler};
+use super::bridge::{
+    rollout_file_identity, rollout_with_thread_id, thread_spawn_meta, ThreadSpawnMeta,
+};
 use super::client::CodexAppServerClient;
+use super::hooks::{append_hook_record_best_effort, codex_notification_to_hook_record, now_ms};
+use super::jsonrpc::CodexRpcError;
 use super::protocol::method;
 use super::provider_limit::{turn_error_is_structured_hold, turn_error_will_retry};
+use super::questions::{CodexQuestionConfig, QuestionRelay};
 use super::translate::{tool_call_observations, translate_codex, user_message_text};
-use super::turn_completion::CodexTurnTracker;
+use super::turn_completion::{CodexTurnTracker, RolloutUserMessageRow};
+
+/// Observation-only event emitted for lineage-verified `NotificationRoute::Child(thread_id)`
+/// lifecycle changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexChildEvent {
+    Started {
+        thread_id: String,
+        who: Option<String>,
+        task: Option<String>,
+        model: Option<String>,
+        started_at_ms: Option<i64>,
+    },
+    Ended {
+        thread_id: String,
+    },
+}
+
+/// Lightweight observer for lineage-verified child threads running inside a Codex app-server
+/// forwarder.
+pub trait CodexChildObserver: Send + Sync {
+    fn observe_child(&self, session: &SessionId, event: CodexChildEvent);
+    fn clear_children(&self, session: &SessionId);
+}
+
+#[derive(Debug, Default, Clone)]
+struct PendingChildMeta {
+    who: Option<String>,
+    task: Option<String>,
+    model: Option<String>,
+    started_at_ms: Option<i64>,
+}
+
+impl PendingChildMeta {
+    fn merge_from(&mut self, incoming: Self) {
+        if self.who.is_none() {
+            self.who = incoming.who;
+        }
+        if self.task.is_none() {
+            self.task = incoming.task;
+        }
+        if self.model.is_none() {
+            self.model = incoming.model;
+        }
+        match (self.started_at_ms, incoming.started_at_ms) {
+            (None, Some(ts)) => self.started_at_ms = Some(ts),
+            (Some(existing), Some(ts)) if ts < existing => self.started_at_ms = Some(ts),
+            _ => {}
+        }
+    }
+}
+
+/// Bounded per-forwarder state that gates `CodexChildObserver` strictly on positive
+/// `ChildResolution::LineageVerified` proof from `ChildLineage::identity`.
+#[derive(Default)]
+struct VerifiedChildState {
+    pending: HashMap<String, PendingChildMeta>,
+    observed_live: HashSet<String>,
+}
 
 /// Coalescing window: flush buffered Text deltas this long after the FIRST
 /// delta in a run (fixed deadline — NOT re-armed on subsequent deltas).
 const COALESCE_WINDOW: Duration = Duration::from_millis(50);
+const RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug)]
 struct BufferedText {
@@ -389,8 +457,10 @@ async fn divert_foreign(
     events: &dyn EventSink,
     scope: &CodexThreadScope,
     lineage: &mut ChildLineage,
+    verified_children: &mut VerifiedChildState,
     generation: &str,
     seq: &mut u64,
+    child_observer: Option<&dyn CodexChildObserver>,
     method: &str,
     params: &Value,
 ) -> bool {
@@ -399,33 +469,228 @@ async fn divert_foreign(
         return false;
     }
     forward_foreign(
-        session, events, scope, lineage, generation, seq, route, method, params,
+        session,
+        events,
+        scope,
+        lineage,
+        verified_children,
+        generation,
+        seq,
+        child_observer,
+        route,
+        method,
+        params,
     )
     .await;
     true
 }
 
+/// Answer one native server request without blocking the notification reader.
+///
+/// T-473 ownership contract: an operator approval (command, file change, permissions) is put to
+/// the parent session's operator only when its `threadId` is the bound main thread. A child,
+/// foreign or unidentified thread never reaches parent authority; it is declined fail-closed.
+/// Accepted requests are answered on a task owned by the forwarder, so a pending operator
+/// decision never stalls parent or child notifications.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_server_request(
+    tasks: &mut tokio::task::JoinSet<()>,
+    session: &SessionId,
+    client: &Arc<CodexAppServerClient>,
+    approvals: &Arc<dyn ApprovalHandler>,
+    questions: Option<&QuestionRelay>,
+    turn_tracker: &CodexTurnTracker,
+    scope: &CodexThreadScope,
+    id: Value,
+    method_name: &str,
+    params: &Value,
+) {
+    while tasks.try_join_next().is_some() {}
+    if let (Some(relay), method::TOOL_REQUEST_USER_INPUT) = (questions, method_name) {
+        let on_main_thread =
+            route_notification(scope, method_name, params) == NotificationRoute::Main;
+        relay.dispatch(tasks, session, client, on_main_thread, id, params);
+        return;
+    }
+    // `Some(response)`: refused outside parent authority; `response` is the offered native
+    // negative, or `None` when Codex offered none (nothing is written).
+    let refused: Option<Option<Value>> = if is_operator_approval(method_name) {
+        let route = route_notification(scope, method_name, params);
+        (route != NotificationRoute::Main).then(|| {
+            tracing::warn!(
+                target: "nexus::codex_approvals",
+                session = %session,
+                method = method_name,
+                ?route,
+                "codex approval outside the bound main thread declined; never answered under parent authority"
+            );
+            declined_response(method_name, params)
+        })
+    } else {
+        None
+    };
+    if refused.is_none() && is_approval_method(method_name) {
+        // Admit in notification order before the answer task exists, so a later
+        // `serverRequest/resolved` always finds it (no bounded early-resolution memory).
+        approvals.admit(session, &id, method_name);
+    }
+    let session = session.clone();
+    let client = client.clone();
+    let approvals = approvals.clone();
+    let turn_tracker = turn_tracker.clone();
+    let method_name = method_name.to_string();
+    let params = params.clone();
+    tasks.spawn(async move {
+        if let Some(refused) = refused {
+            if let Some(result) = refused {
+                if let Err(e) = client.respond(id, result).await {
+                    tracing::warn!("codex forwarder: respond failed: {e}");
+                }
+            }
+            return;
+        }
+        if is_approval_method(&method_name) {
+            let Some(answer) = approvals
+                .answer_with_audit(&session, &id, &method_name, &params)
+                .await
+            else {
+                return;
+            };
+            let Some(audit) = answer.audit else {
+                if let Err(e) = client.respond(id, answer.response).await {
+                    tracing::warn!("codex forwarder: respond failed: {e}");
+                }
+                return;
+            };
+            if audit.is_resolved() {
+                audit
+                    .retire_before_write(DecisionCancelReason::Dismissed, "native:tui")
+                    .await;
+                return;
+            }
+            if turn_tracker.is_revoked() {
+                audit
+                    .retire_before_write(DecisionCancelReason::Disconnected, "system:revoked")
+                    .await;
+                return;
+            }
+            let mut write_attempted = false;
+            let write_res = client
+                .respond_with_admission(id, answer.response, |submit| {
+                    if audit.is_resolved() || turn_tracker.is_revoked() {
+                        return Err(CodexRpcError::NotAdmitted(
+                            "codex approval resolved or revoked before write",
+                        ));
+                    }
+                    write_attempted = true;
+                    submit()
+                })
+                .await;
+            match write_res {
+                Ok(()) => audit.confirm_local_write().await,
+                Err(CodexRpcError::NotAdmitted(_)) => {
+                    let (reason, answered_by) = if audit.is_resolved() {
+                        (DecisionCancelReason::Dismissed, "native:tui")
+                    } else {
+                        (DecisionCancelReason::Disconnected, "system:revoked")
+                    };
+                    audit.retire_before_write(reason, answered_by).await;
+                }
+                Err(_) if !write_attempted && (audit.is_resolved() || turn_tracker.is_revoked()) => {
+                    let (reason, answered_by) = if audit.is_resolved() {
+                        (DecisionCancelReason::Dismissed, "native:tui")
+                    } else {
+                        (DecisionCancelReason::Disconnected, "system:revoked")
+                    };
+                    audit.retire_before_write(reason, answered_by).await;
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    tracing::warn!("codex forwarder: respond failed: {reason}");
+                    audit.mark_delivery_unknown(&reason).await;
+                }
+            }
+            return;
+        }
+        // Unknown server→client request: respond with {} to avoid hanging codex.
+        tracing::debug!(
+            "codex forwarder: unrecognised server-request method={method_name} — responding {{}}"
+        );
+        if let Err(e) = client.respond(id, json!({})).await {
+            tracing::warn!("codex forwarder: respond failed: {e}");
+        }
+    });
+}
+
+/// `serverRequest/resolved`: Codex closed a pending native request.
+fn note_server_request_resolved(
+    session: &SessionId,
+    approvals: &Arc<dyn ApprovalHandler>,
+    questions: Option<&QuestionRelay>,
+    scope: &CodexThreadScope,
+    method_name: &str,
+    params: &Value,
+) {
+    if method_name != method::SERVER_REQUEST_RESOLVED {
+        return;
+    }
+    if let Some(request_id) = params.get("requestId") {
+        approvals.resolved_elsewhere(session, request_id);
+        if let Some(relay) = questions
+            .filter(|_| route_notification(scope, method_name, params) == NotificationRoute::Main)
+        {
+            relay.resolved_elsewhere(request_id, params);
+        }
+    }
+}
+
 /// Emit one foreign (child or unresolved) notification into the child lane. Never touches the
 /// parent's text buffer, tool observations or turn tracker.
+///
+/// The optional `child_observer` is invoked ONLY after `lineage.identity(...)` positively proves
+/// `ChildResolution::LineageVerified` against the bound main thread; unresolved or unrelated
+/// foreign threads on a shared app-server never publish a live subagent into the parent registry.
 #[allow(clippy::too_many_arguments)]
 async fn forward_foreign(
     session: &SessionId,
     events: &dyn EventSink,
     scope: &CodexThreadScope,
     lineage: &mut ChildLineage,
+    verified_children: &mut VerifiedChildState,
     generation: &str,
     seq: &mut u64,
+    child_observer: Option<&dyn CodexChildObserver>,
     route: NotificationRoute,
     method: &str,
     params: &Value,
 ) {
-    let Some(ev) = translate_codex(method, params) else {
+    let translated = translate_codex(method, params);
+    let resolved_child = match &route {
+        NotificationRoute::Child(thread) if child_observer.is_some() || translated.is_some() => {
+            let child = lineage.identity(scope, thread, generation);
+            if let Some(observer) = child_observer {
+                observe_child_notification(
+                    session,
+                    observer,
+                    verified_children,
+                    thread,
+                    &child,
+                    method,
+                    params,
+                );
+            }
+            Some(child)
+        }
+        _ => None,
+    };
+    let Some(ev) = translated else {
         return;
     };
     *seq += 1;
     let (child, source_ref) = match route {
         NotificationRoute::Child(thread) => {
-            let child = lineage.identity(scope, &thread, generation);
+            let child = resolved_child
+                .unwrap_or_else(|| lineage.identity(scope, &thread, generation));
             let source_ref = format!("codex:{thread}@{generation}#{seq}");
             (child, source_ref)
         }
@@ -457,12 +722,15 @@ async fn forward_foreign(
         .await;
 }
 
+static FORWARDER_GEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn forwarder_generation() -> String {
+    let seq = FORWARDER_GEN_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!("{}-{nanos}", std::process::id())
+    format!("{}-{nanos}-{seq}", std::process::id())
 }
 
 /// Spawn a task that reads `client`'s notification stream, translates every
@@ -537,10 +805,116 @@ pub fn spawn_codex_forwarder_scoped(
     tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
     scope: CodexThreadScope,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_codex_forwarder_with_questions(
+        session,
+        client,
+        events,
+        approvals,
+        turn_tracker,
+        tool_observations,
+        scope,
+        None,
+    )
+}
+
+/// [`spawn_codex_forwarder_scoped`] that also puts synchronous Codex questions
+/// (`item/tool/requestUserInput`) to the operator as `elicitation/create` forms (T-465).
+/// `questions: None` keeps the legacy question response.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_codex_forwarder_with_questions(
+    session: SessionId,
+    client: Arc<CodexAppServerClient>,
+    events: Arc<dyn EventSink>,
+    approvals: Arc<dyn ApprovalHandler>,
+    turn_tracker: CodexTurnTracker,
+    tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    scope: CodexThreadScope,
+    questions: Option<CodexQuestionConfig>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_codex_forwarder_with_child_observer(
+        session,
+        client,
+        events,
+        approvals,
+        turn_tracker,
+        tool_observations,
+        scope,
+        questions,
+        None,
+    )
+}
+
+/// [`spawn_codex_forwarder_with_questions`] with an optional [`CodexChildObserver`] for child
+/// thread lifecycle tracking.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_codex_forwarder_with_child_observer(
+    session: SessionId,
+    client: Arc<CodexAppServerClient>,
+    events: Arc<dyn EventSink>,
+    approvals: Arc<dyn ApprovalHandler>,
+    turn_tracker: CodexTurnTracker,
+    tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    scope: CodexThreadScope,
+    questions: Option<CodexQuestionConfig>,
+    child_observer: Option<Arc<dyn CodexChildObserver>>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_codex_forwarder_with_hooks(
+        session,
+        client,
+        events,
+        approvals,
+        turn_tracker,
+        tool_observations,
+        scope,
+        questions,
+        child_observer,
+        None,
+    )
+}
+
+/// [`spawn_codex_forwarder_with_child_observer`] with an optional record-first
+/// [`HookRecordPort`] (`T-209` / `T-341`) that persists body-free Codex app-server lifecycle
+/// listener records (`thread/started`, `turn/started`, `turn/completed`, `error`,
+/// `thread/compacted`) on the bound main thread and settled elicitation audit records.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_codex_forwarder_with_hooks(
+    session: SessionId,
+    client: Arc<CodexAppServerClient>,
+    events: Arc<dyn EventSink>,
+    approvals: Arc<dyn ApprovalHandler>,
+    turn_tracker: CodexTurnTracker,
+    tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    scope: CodexThreadScope,
+    questions: Option<CodexQuestionConfig>,
+    child_observer: Option<Arc<dyn CodexChildObserver>>,
+    hook_records: Option<Arc<dyn HookRecordPort>>,
+) -> tokio::task::JoinHandle<()> {
+    struct ChildObserverCleanup {
+        session: SessionId,
+        observer: Option<Arc<dyn CodexChildObserver>>,
+    }
+    impl Drop for ChildObserverCleanup {
+        fn drop(&mut self) {
+            if let Some(observer) = &self.observer {
+                observer.clear_children(&self.session);
+            }
+        }
+    }
+
+    let question_relay = questions.map(|cfg| QuestionRelay::new(cfg, hook_records.clone()));
     let origin = client.origin_tracker();
     let native_ingress = origin.is_some();
     let turn_tracker = origin.unwrap_or(turn_tracker);
+    if let (Some(thread_id), Some(root)) =
+        (scope.main_thread_id.as_deref(), scope.rollout_root.as_ref())
+    {
+        turn_tracker.set_rollout_source(thread_id, Some(root.clone()), None);
+    }
     tokio::spawn(async move {
+        let _child_cleanup = ChildObserverCleanup {
+            session: session.clone(),
+            observer: child_observer.clone(),
+        };
         let mut notes = client.notifications();
         let generation = forwarder_generation();
         let resolver: LineageResolver = scope
@@ -548,7 +922,9 @@ pub fn spawn_codex_forwarder_scoped(
             .clone()
             .unwrap_or_else(|| Arc::new(thread_spawn_meta));
         let mut lineage = ChildLineage::new(resolver);
+        let mut verified_children = VerifiedChildState::default();
         let mut foreign_seq: u64 = 0;
+        let mut hook_listener_seq: u64 = 0;
         // Accumulated Text delta — None means no text is buffered.
         let mut text_buf: Option<BufferedText> = None;
         // Fixed flush deadline — set once when the FIRST Text delta is
@@ -556,265 +932,264 @@ pub fn spawn_codex_forwarder_scoped(
         let mut flush_at: Option<Instant> = None;
         // Codex final `agentMessage` completions are snapshots, not deltas.
         // If we saw deltas for the same item id, skip the completion snapshot.
-        let mut streamed_agent_messages: HashSet<String> = HashSet::new();
+        let mut streamed_agent_messages = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
         // Codex command-output deltas repeat while a process streams. Publish the pre phase once
         // per native item id; terminal item/completed rows still publish their post phase.
-        let mut started_tool_items: HashSet<String> = HashSet::new();
+        let mut started_tool_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
+        // Fallback block ID tracker for Codex Text/Thinking deltas that arrive without a native itemId.
+        let mut fallback_block: Option<(AgentUpdateKind, String)> = None;
+        // Server requests answered off the reader task. Owned by this forwarder: when it ends or
+        // is aborted (runtime retired), every pending answer is dropped and nothing is written
+        // onto a replacement runtime.
+        let mut server_requests: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let main_thread = scope.main_thread_id.clone();
+        let rollout_wake = main_thread
+            .as_deref()
+            .map(|thread| turn_tracker.rollout_wake(thread));
+        let mut rollout_tailer = Some(RolloutTailer::new(
+            main_thread.clone(),
+            scope.rollout_root.clone(),
+        ));
 
         loop {
             if let Some(deadline) = flush_at {
-                // --- text is buffered ---
-                let remaining = deadline.saturating_duration_since(Instant::now());
-
-                if remaining.is_zero() {
-                    // Deadline already passed — flush immediately without recv.
+                if deadline <= Instant::now() {
                     flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at)
                         .await;
                     continue;
                 }
+            }
 
-                // Wait for the next notification, but only up to `remaining`.
-                match tokio::time::timeout(remaining, notes.recv()).await {
-                    Err(_elapsed) => {
-                        // Fixed deadline reached — flush buffered text.
-                        flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at)
-                            .await;
-                        // Loop: flush_at is now None, so we go to the unbuffered path.
+            if let Some(thread_id) = main_thread.as_deref() {
+                if turn_tracker.has_pending_rollout_receipt(thread_id) {
+                    poll_and_confirm_rollout(
+                        &session,
+                        events.as_ref(),
+                        &mut text_buf,
+                        &mut flush_at,
+                        &turn_tracker,
+                        thread_id,
+                        &mut rollout_tailer,
+                    )
+                    .await;
+                }
+            }
+
+            let pending_rollout = main_thread
+                .as_deref()
+                .is_some_and(|thread| turn_tracker.has_pending_rollout_receipt(thread));
+            let next_note = if pending_rollout {
+                let wake_at = match flush_at {
+                    Some(deadline) => deadline.min(Instant::now() + RECEIPT_POLL_INTERVAL),
+                    None => Instant::now() + RECEIPT_POLL_INTERVAL,
+                };
+                if let Some(wake) = rollout_wake.as_ref() {
+                    tokio::select! {
+                        note = notes.recv() => Some(note),
+                        _ = tokio::time::sleep_until(wake_at) => None,
+                        _ = wake.notified() => None,
                     }
-                    Ok(None) => {
-                        // Channel closed — flush any remaining text then exit.
-                        flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at)
-                            .await;
-                        break;
+                } else {
+                    tokio::select! {
+                        note = notes.recv() => Some(note),
+                        _ = tokio::time::sleep_until(wake_at) => None,
                     }
-                    Ok(Some(n)) => {
-                        log_wire_notification(&session, &n.method, &n.params);
-                        // --- approval / server-request branch ---
-                        if let Some(id) = n.id.clone() {
-                            let result = if is_approval_method(&n.method) {
-                                approvals.ask(&session, &n.method, &n.params).await
-                            } else {
-                                // Unknown server→client request: respond with {} to avoid hanging codex.
-                                tracing::debug!(
-                                    "codex forwarder: unrecognised server-request method={} — responding {{}}",
-                                    n.method
-                                );
-                                json!({})
-                            };
-                            if let Err(e) = client.respond(id, result).await {
-                                tracing::warn!("codex forwarder: respond failed: {e}");
-                            }
-                            continue;
-                        }
-
-                        // Positive attribution first: a foreign notification is diverted to the child lane
-                        // before any parent path runs; the buffered text stays exactly as it is.
-                        if divert_foreign(
-                            &session,
-                            events.as_ref(),
-                            &scope,
-                            &mut lineage,
-                            &generation,
-                            &mut foreign_seq,
-                            &n.method,
-                            &n.params,
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-
-                        publish_tool_observations(
-                            &session,
-                            tool_observations.as_deref(),
-                            &mut started_tool_items,
-                            &n.method,
-                            &n.params,
-                        );
-                        if !native_ingress {
-                            observe_turn_authority(&turn_tracker, &n.method, &n.params);
-                        }
-
-                        let Some(ev) = translate_codex(&n.method, &n.params) else {
-                            emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params)
-                                .await;
-                            continue;
-                        };
-
-                        emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params)
-                            .await;
-
-                        mark_delivery_receipt_if_needed(&turn_tracker, &n.params, &ev);
-
-                        if let Some(item_id) = agent_message_delta_id(&n.method, &n.params) {
-                            streamed_agent_messages.insert(item_id.to_string());
-                        }
-                        if let Some(item_id) = completed_agent_message_id(&n.method, &n.params) {
-                            if streamed_agent_messages.remove(item_id) {
-                                flush_text_buffer(
-                                    &session,
-                                    events.as_ref(),
-                                    &mut text_buf,
-                                    &mut flush_at,
-                                )
-                                .await;
-                                continue;
-                            }
-                        }
-                        if suppress_accepted_user_input_echo(
-                            &turn_tracker,
-                            &n.method,
-                            &n.params,
-                            &ev,
-                        )
-                        .await
-                        {
-                            flush_text_buffer(
-                                &session,
-                                events.as_ref(),
-                                &mut text_buf,
-                                &mut flush_at,
-                            )
-                            .await;
-                            continue;
-                        }
-
-                        if ev.kind == AgentUpdateKind::Text {
-                            // Another Text delta — append to buffer.
-                            // IMPORTANT: do NOT update flush_at (fixed deadline).
-                            let incoming = BufferedText::from_data(&ev.data);
-                            match &mut text_buf {
-                                Some(buf) if buf.item_id == incoming.item_id => {
-                                    buf.text.push_str(&incoming.text)
-                                }
-                                Some(_) => {
-                                    flush_text_buffer(
-                                        &session,
-                                        events.as_ref(),
-                                        &mut text_buf,
-                                        &mut flush_at,
-                                    )
-                                    .await;
-                                    text_buf = Some(incoming);
-                                    flush_at = Some(Instant::now() + COALESCE_WINDOW);
-                                }
-                                None => {
-                                    text_buf = Some(incoming);
-                                    flush_at = Some(Instant::now() + COALESCE_WINDOW);
-                                }
-                            }
-                        } else {
-                            // Non-Text event — flush buffered text first, then emit event.
-                            flush_text_buffer(
-                                &session,
-                                events.as_ref(),
-                                &mut text_buf,
-                                &mut flush_at,
-                            )
-                            .await;
-                            events
-                                .emit(WsEvent::AgentUpdate {
-                                    session_id: session.clone(),
-                                    kind: ev.kind,
-                                    data: ev.data,
-                                })
-                                .await;
-                            mark_turn_complete_if_needed(&turn_tracker, &n.method, &n.params);
-                        }
-                    }
+                }
+            } else if let Some(deadline) = flush_at {
+                match tokio::time::timeout_at(deadline, notes.recv()).await {
+                    Ok(note) => Some(note),
+                    Err(_elapsed) => None,
+                }
+            } else if let Some(wake) = rollout_wake.as_ref() {
+                tokio::select! {
+                    note = notes.recv() => Some(note),
+                    _ = wake.notified() => None,
                 }
             } else {
-                // --- no text buffered — block until the next notification ---
-                let Some(n) = notes.recv().await else {
-                    // Channel closed with no buffered text — just exit.
-                    break;
-                };
-                log_wire_notification(&session, &n.method, &n.params);
+                Some(notes.recv().await)
+            };
 
-                // --- approval / server-request branch ---
-                if let Some(id) = n.id.clone() {
-                    let result = if is_approval_method(&n.method) {
-                        approvals.ask(&session, &n.method, &n.params).await
-                    } else {
-                        tracing::debug!(
-                            "codex forwarder: unrecognised server-request method={} — responding {{}}",
-                            n.method
-                        );
-                        json!({})
-                    };
-                    if let Err(e) = client.respond(id, result).await {
-                        tracing::warn!("codex forwarder: respond failed: {e}");
+            let n = match next_note {
+                None => {
+                    if let Some(deadline) = flush_at {
+                        if deadline <= Instant::now() {
+                            flush_text_buffer(
+                                &session,
+                                events.as_ref(),
+                                &mut text_buf,
+                                &mut flush_at,
+                            )
+                            .await;
+                        }
                     }
                     continue;
                 }
-
-                // Positive attribution first: a foreign notification is diverted to the child lane
-                // before any parent path runs; the buffered text stays exactly as it is.
-                if divert_foreign(
-                    &session,
-                    events.as_ref(),
-                    &scope,
-                    &mut lineage,
-                    &generation,
-                    &mut foreign_seq,
-                    &n.method,
-                    &n.params,
-                )
-                .await
-                {
-                    continue;
+                Some(None) => {
+                    if let Some(thread_id) = main_thread.as_deref() {
+                        if turn_tracker.has_pending_rollout_receipt(thread_id) {
+                            poll_and_confirm_rollout(
+                                &session,
+                                events.as_ref(),
+                                &mut text_buf,
+                                &mut flush_at,
+                                &turn_tracker,
+                                thread_id,
+                                &mut rollout_tailer,
+                            )
+                            .await;
+                        }
+                    }
+                    flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at)
+                        .await;
+                    break;
                 }
+                Some(Some(n)) => n,
+            };
 
-                publish_tool_observations(
+            log_wire_notification(&session, &n.method, &n.params);
+            // --- approval / server-request branch ---
+            if let Some(id) = n.id.clone() {
+                dispatch_server_request(
+                    &mut server_requests,
                     &session,
-                    tool_observations.as_deref(),
-                    &mut started_tool_items,
+                    &client,
+                    &approvals,
+                    question_relay.as_ref(),
+                    &turn_tracker,
+                    &scope,
+                    id,
                     &n.method,
                     &n.params,
                 );
-                if !native_ingress {
-                    observe_turn_authority(&turn_tracker, &n.method, &n.params);
+                continue;
+            }
+            note_server_request_resolved(
+                &session,
+                &approvals,
+                question_relay.as_ref(),
+                &scope,
+                &n.method,
+                &n.params,
+            );
+
+            // Positive attribution first: a foreign notification is diverted to the child lane
+            // before any parent path runs; the buffered text stays exactly as it is.
+            if divert_foreign(
+                &session,
+                events.as_ref(),
+                &scope,
+                &mut lineage,
+                &mut verified_children,
+                &generation,
+                &mut foreign_seq,
+                child_observer.as_deref(),
+                &n.method,
+                &n.params,
+            )
+            .await
+            {
+                continue;
+            }
+
+            // Record-first (T-209 / T-341): persist body-free coarse lifecycle listener records
+            // strictly on the positively attributed main thread before emitting stream updates.
+            if let Some(rec_port) = hook_records.as_ref() {
+                if let Some(record) = codex_notification_to_hook_record(
+                    &n.method,
+                    &n.params,
+                    &session.0,
+                    &session.0,
+                    &generation,
+                    hook_listener_seq + 1,
+                    now_ms(),
+                ) {
+                    hook_listener_seq += 1;
+                    append_hook_record_best_effort(rec_port, record, "codex listener").await;
                 }
+            }
 
-                let Some(ev) = translate_codex(&n.method, &n.params) else {
-                    emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params).await;
-                    continue;
-                };
+            if let Some(thread_id) = main_thread.as_deref() {
+                if turn_tracker.has_pending_rollout_receipt(thread_id) {
+                    poll_and_confirm_rollout(
+                        &session,
+                        events.as_ref(),
+                        &mut text_buf,
+                        &mut flush_at,
+                        &turn_tracker,
+                        thread_id,
+                        &mut rollout_tailer,
+                    )
+                    .await;
+                }
+            }
 
+            publish_tool_observations(
+                &session,
+                tool_observations.as_deref(),
+                &mut started_tool_items,
+                &n.method,
+                &n.params,
+            );
+            if !native_ingress {
+                observe_turn_authority(&turn_tracker, &n.method, &n.params);
+            }
+
+            let Some(mut ev) = translate_codex(&n.method, &n.params) else {
                 emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params).await;
+                continue;
+            };
 
-                mark_delivery_receipt_if_needed(&turn_tracker, &n.params, &ev);
+            emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params).await;
 
-                if let Some(item_id) = agent_message_delta_id(&n.method, &n.params) {
-                    streamed_agent_messages.insert(item_id.to_string());
+            mark_delivery_receipt_if_needed(&turn_tracker, &n.params, &ev);
+
+            if let Some(item_id) = agent_message_delta_id(&n.method, &n.params) {
+                streamed_agent_messages.insert(item_id.to_string());
+            }
+            if let Some(item_id) = completed_agent_message_id(&n.method, &n.params) {
+                if streamed_agent_messages.remove(item_id) {
+                    flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at)
+                        .await;
+                    continue;
                 }
-                if let Some(item_id) = completed_agent_message_id(&n.method, &n.params) {
-                    if streamed_agent_messages.remove(item_id) {
+            }
+            if suppress_accepted_user_input_echo(&turn_tracker, &n.method, &n.params, &ev) {
+                flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at).await;
+                continue;
+            }
+
+            ensure_codex_event_id(&mut ev, &mut fallback_block);
+
+            if ev.kind == AgentUpdateKind::Text {
+                // Another Text delta — append to buffer.
+                // IMPORTANT: do NOT update flush_at (fixed deadline).
+                let incoming = BufferedText::from_data(&ev.data);
+                match &mut text_buf {
+                    Some(buf) if buf.item_id == incoming.item_id => {
+                        buf.text.push_str(&incoming.text)
+                    }
+                    Some(_) => {
                         flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at)
                             .await;
-                        continue;
+                        text_buf = Some(incoming);
+                        flush_at = Some(Instant::now() + COALESCE_WINDOW);
+                    }
+                    None => {
+                        text_buf = Some(incoming);
+                        flush_at = Some(Instant::now() + COALESCE_WINDOW);
                     }
                 }
-                if suppress_accepted_user_input_echo(&turn_tracker, &n.method, &n.params, &ev).await
-                {
-                    continue;
-                }
-
-                if ev.kind == AgentUpdateKind::Text {
-                    // First delta in a new run — buffer it and set the fixed deadline.
-                    text_buf = Some(BufferedText::from_data(&ev.data));
-                    flush_at = Some(Instant::now() + COALESCE_WINDOW);
-                } else {
-                    // Non-Text event with no buffer — emit directly.
-                    events
-                        .emit(WsEvent::AgentUpdate {
-                            session_id: session.clone(),
-                            kind: ev.kind,
-                            data: ev.data,
-                        })
-                        .await;
-                    mark_turn_complete_if_needed(&turn_tracker, &n.method, &n.params);
-                }
+            } else {
+                // Non-Text event — flush buffered text first, then emit event.
+                flush_text_buffer(&session, events.as_ref(), &mut text_buf, &mut flush_at).await;
+                events
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: session.clone(),
+                        kind: ev.kind,
+                        data: ev.data,
+                    })
+                    .await;
+                mark_turn_complete_if_needed(&turn_tracker, &n.method, &n.params);
             }
         }
 
@@ -823,10 +1198,242 @@ pub fn spawn_codex_forwarder_scoped(
     })
 }
 
+fn extract_child_start_meta(method_name: &str, params: &Value) -> Option<PendingChildMeta> {
+    match method_name {
+        method::THREAD_STARTED => {
+            let thread = &params["thread"];
+            Some(PendingChildMeta {
+                who: extract_child_who(thread, params),
+                task: extract_child_task(thread).or_else(|| extract_child_task(params)),
+                model: extract_child_model(thread).or_else(|| extract_child_model(params)),
+                started_at_ms: extract_timestamp_ms(thread.get("createdAt"))
+                    .or_else(|| extract_timestamp_ms(params.get("createdAt"))),
+            })
+        }
+        method::TURN_STARTED => {
+            let turn = &params["turn"];
+            Some(PendingChildMeta {
+                who: extract_child_who(turn, params),
+                task: extract_child_task(params).or_else(|| extract_child_task(turn)),
+                model: extract_child_model(turn).or_else(|| extract_child_model(params)),
+                started_at_ms: extract_timestamp_ms(turn.get("startedAt"))
+                    .or_else(|| extract_timestamp_ms(params.get("startedAt"))),
+            })
+        }
+        method::ITEM_STARTED => {
+            let item = &params["item"];
+            Some(PendingChildMeta {
+                who: extract_child_who(item, params),
+                task: bound_child_task(&user_message_text(item))
+                    .or_else(|| extract_child_task(item))
+                    .or_else(|| extract_child_task(params)),
+                model: extract_child_model(item).or_else(|| extract_child_model(params)),
+                started_at_ms: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn observe_child_notification(
+    session: &SessionId,
+    observer: &dyn CodexChildObserver,
+    state: &mut VerifiedChildState,
+    thread_id: &str,
+    child: &ChildStream,
+    method_name: &str,
+    params: &Value,
+) {
+    let is_end = matches!(method_name, method::TURN_COMPLETED | "thread/closed")
+        || (matches!(method_name, method::TURN_FAILED | "turn/failed")
+            && !turn_error_will_retry(params));
+
+    if child.resolution != ChildResolution::LineageVerified {
+        if is_end {
+            state.pending.remove(thread_id);
+            if state.observed_live.remove(thread_id) {
+                observer.observe_child(
+                    session,
+                    CodexChildEvent::Ended {
+                        thread_id: thread_id.to_string(),
+                    },
+                );
+            }
+            return;
+        }
+        if let Some(meta) = extract_child_start_meta(method_name, params) {
+            if state.pending.contains_key(thread_id) || state.pending.len() < MAX_LINEAGE_CACHE {
+                state
+                    .pending
+                    .entry(thread_id.to_string())
+                    .or_default()
+                    .merge_from(meta);
+            }
+        }
+        return;
+    }
+
+    if is_end {
+        state.pending.remove(thread_id);
+        if state.observed_live.remove(thread_id) {
+            observer.observe_child(
+                session,
+                CodexChildEvent::Ended {
+                    thread_id: thread_id.to_string(),
+                },
+            );
+        }
+        return;
+    }
+
+    let start_meta = extract_child_start_meta(method_name, params);
+    let is_active_delta = matches!(
+        method_name,
+        method::AGENT_MESSAGE_DELTA
+            | method::REASONING_TEXT_DELTA
+            | method::PLAN_DELTA
+            | method::COMMAND_OUTPUT_DELTA
+    );
+    let already_live = state.observed_live.contains(thread_id);
+    if start_meta.is_none() && !(is_active_delta && !already_live) {
+        return;
+    }
+
+    let pending_meta = state.pending.remove(thread_id);
+    let mut merged = pending_meta.unwrap_or_default();
+    if let Some(meta) = start_meta {
+        merged.merge_from(meta);
+    }
+    state.observed_live.insert(thread_id.to_string());
+    observer.observe_child(
+        session,
+        CodexChildEvent::Started {
+            thread_id: thread_id.to_string(),
+            who: merged.who,
+            task: merged.task,
+            model: merged.model,
+            started_at_ms: merged.started_at_ms,
+        },
+    );
+}
+
+fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_child_who(primary: &Value, fallback: &Value) -> Option<String> {
+    let nickname = non_empty_str(primary.get("agentNickname"))
+        .or_else(|| non_empty_str(fallback.get("agentNickname")));
+    let role = non_empty_str(primary.get("agentRole"))
+        .or_else(|| non_empty_str(fallback.get("agentRole")))
+        .or_else(|| non_empty_str(primary.get("role")));
+    match (nickname, role) {
+        (Some(n), Some(r)) if n != r => Some(format!("{n} ({r})")),
+        (Some(n), _) => Some(n),
+        (None, Some(r)) => Some(r),
+        (None, None) => non_empty_str(primary.get("name"))
+            .or_else(|| non_empty_str(fallback.get("name"))),
+    }
+}
+
+fn extract_child_model(value: &Value) -> Option<String> {
+    non_empty_str(value.get("model"))
+        .or_else(|| non_empty_str(value.get("modelName")))
+        .or_else(|| non_empty_str(value.pointer("/turn/model")))
+}
+
+fn extract_child_task(value: &Value) -> Option<String> {
+    for key in ["preview", "title", "prompt", "task", "description"] {
+        if let Some(text) = non_empty_str(value.get(key)).and_then(|s| bound_child_task(&s)) {
+            return Some(text);
+        }
+    }
+    if let Some(items) = value.get("input").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = non_empty_str(item.get("text")).and_then(|s| bound_child_task(&s)) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn extract_timestamp_ms(value: Option<&Value>) -> Option<i64> {
+    let raw = value?.as_i64()?;
+    if raw <= 0 {
+        return None;
+    }
+    // Codex app-server `createdAt` may be Unix seconds (~1.7e9) or milliseconds (~1.7e12).
+    if raw < 10_000_000_000 {
+        raw.checked_mul(1_000)
+    } else {
+        Some(raw)
+    }
+}
+
+fn bound_child_task(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= 160 {
+        return Some(collapsed);
+    }
+    let mut s: String = collapsed.chars().take(159).collect();
+    s.push('…');
+    Some(s)
+}
+
+const MAX_TRACKED_CODEX_STREAM_ITEMS: usize = 2_048;
+
+struct BoundedStringSet {
+    entries: HashSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedStringSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, value: String) -> bool {
+        if !self.entries.insert(value.clone()) {
+            return false;
+        }
+        self.order.push_back(value);
+        while self.entries.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        true
+    }
+
+    fn remove(&mut self, value: &str) -> bool {
+        if !self.entries.remove(value) {
+            return false;
+        }
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|item| self.entries.contains(item));
+        }
+        true
+    }
+}
+
 fn publish_tool_observations(
     session: &SessionId,
     sink: Option<&dyn CodexToolObservationSink>,
-    started_tool_items: &mut HashSet<String>,
+    started_tool_items: &mut BoundedStringSet,
     method: &str,
     params: &Value,
 ) {
@@ -834,10 +1441,17 @@ fn publish_tool_observations(
         return;
     };
     for observation in tool_call_observations(method, params) {
-        if observation.phase == ToolCallPhase::Pre {
-            if let Some(id) = observation.tool_call_id.as_deref() {
-                if !started_tool_items.insert(id.to_string()) {
-                    continue;
+        match observation.phase {
+            ToolCallPhase::Pre => {
+                if let Some(id) = observation.tool_call_id.as_deref() {
+                    if !started_tool_items.insert(id.to_string()) {
+                        continue;
+                    }
+                }
+            }
+            ToolCallPhase::Post => {
+                if let Some(id) = observation.tool_call_id.as_deref() {
+                    started_tool_items.remove(id);
                 }
             }
         }
@@ -993,7 +1607,235 @@ async fn emit_accepted_if_turn_notification(
         .await;
 }
 
-async fn suppress_accepted_user_input_echo(
+struct RolloutTailer {
+    thread_id: Option<String>,
+    rollout_root: Option<PathBuf>,
+    path: Option<PathBuf>,
+    file_id: Option<String>,
+    offset: u64,
+    partial: Vec<u8>,
+}
+
+impl RolloutTailer {
+    fn new(thread_id: Option<String>, rollout_root: Option<PathBuf>) -> Self {
+        Self {
+            thread_id,
+            rollout_root,
+            path: None,
+            file_id: None,
+            offset: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    fn poll_sync(
+        &mut self,
+        min_offset: u64,
+        min_file_id: Option<&str>,
+        known_path: Option<PathBuf>,
+    ) -> Vec<RolloutUserMessageRow> {
+        let Some(thread_id) = self.thread_id.as_deref() else {
+            return Vec::new();
+        };
+        if self.path.is_none() {
+            let discovered = known_path.or_else(|| {
+                self.rollout_root
+                    .as_deref()
+                    .and_then(|root| rollout_with_thread_id(root, thread_id))
+            });
+            let Some(path) = discovered else {
+                return Vec::new();
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return Vec::new();
+            };
+            if !meta.file_type().is_file() {
+                return Vec::new();
+            }
+            let fid = rollout_file_identity(&meta);
+            let len = meta.len();
+            self.offset = if min_file_id.is_some_and(|before| before == fid) {
+                min_offset.min(len)
+            } else {
+                0
+            };
+            self.path = Some(path);
+            self.file_id = Some(fid);
+            self.partial.clear();
+        }
+
+        let Some(path) = self.path.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            self.path = None;
+            self.file_id = None;
+            self.offset = 0;
+            self.partial.clear();
+            return Vec::new();
+        };
+        if !meta.file_type().is_file() {
+            self.path = None;
+            self.file_id = None;
+            self.offset = 0;
+            self.partial.clear();
+            return Vec::new();
+        }
+        let fid = rollout_file_identity(&meta);
+        let len = meta.len();
+        if self.file_id.as_deref() != Some(fid.as_str()) || len < self.offset {
+            self.file_id = Some(fid);
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if self.partial.is_empty()
+            && min_file_id.is_some_and(|before| Some(before) == self.file_id.as_deref())
+            && min_offset > self.offset
+        {
+            self.offset = min_offset.min(len);
+        }
+        if len == self.offset {
+            return Vec::new();
+        }
+
+        let Ok(file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        let mut file = file;
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        const MAX_ROLLOUT_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+        let mut chunk = Vec::new();
+        if file
+            .take(MAX_ROLLOUT_CHUNK_BYTES)
+            .read_to_end(&mut chunk)
+            .is_err()
+            || chunk.is_empty()
+        {
+            return Vec::new();
+        }
+        self.offset += chunk.len() as u64;
+        self.partial.extend_from_slice(&chunk);
+        let buffer_start = self.offset - self.partial.len() as u64;
+
+        let mut out = Vec::new();
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = self.partial[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end_idx = consumed + rel_nl;
+            let raw = &self.partial[consumed..line_end_idx];
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let end_offset = buffer_start + (line_end_idx as u64) + 1;
+            consumed = line_end_idx + 1;
+            if let Some(row) = rollout_user_message_row(line, end_offset, self.file_id.clone()) {
+                out.push(row);
+            }
+        }
+        if consumed > 0 {
+            self.partial.drain(..consumed);
+        }
+        out
+    }
+}
+
+fn rollout_user_message_row(
+    line: &[u8],
+    end_offset: u64,
+    file_id: Option<String>,
+) -> Option<RolloutUserMessageRow> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("event_msg") {
+        return None;
+    }
+    let payload = value.get("payload")?;
+    if payload.get("type").and_then(Value::as_str) != Some("user_message") {
+        return None;
+    }
+    let message = payload.get("message").and_then(Value::as_str)?;
+    if message.is_empty() {
+        return None;
+    }
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("id").and_then(Value::as_str))
+        .map(str::to_string);
+    let raw_timestamp = value
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("timestamp").and_then(Value::as_str))
+        .map(str::to_string);
+    let timestamp = raw_timestamp.as_deref().and_then(parse_rfc3339_timestamp);
+    Some(RolloutUserMessageRow {
+        id,
+        text: message.to_string(),
+        raw_timestamp,
+        timestamp,
+        end_offset,
+        file_id,
+    })
+}
+
+async fn poll_and_confirm_rollout(
+    session: &SessionId,
+    events: &dyn EventSink,
+    text_buf: &mut Option<BufferedText>,
+    flush_at: &mut Option<Instant>,
+    tracker: &CodexTurnTracker,
+    thread_id: &str,
+    rollout_tailer: &mut Option<RolloutTailer>,
+) {
+    let Some((min_offset, min_file_id)) = tracker.min_pending_rollout_snapshot(thread_id) else {
+        return;
+    };
+    let Some(mut tailer) = rollout_tailer.take() else {
+        return;
+    };
+    let (tracker_root, known_path) = tracker.rollout_source(thread_id);
+    if tailer.rollout_root.is_none() && tracker_root.is_some() {
+        tailer.rollout_root = tracker_root;
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let rows = tailer.poll_sync(min_offset, min_file_id.as_deref(), known_path);
+        (tailer, rows)
+    })
+    .await;
+    let Ok((tailer, rows)) = result else {
+        return;
+    };
+    *rollout_tailer = Some(tailer);
+    if rows.is_empty() {
+        return;
+    }
+    let mut confirmed = Vec::new();
+    for row in rows {
+        confirmed.extend(tracker.take_rollout_user_message_row(thread_id, &row));
+    }
+    if confirmed.is_empty() {
+        return;
+    }
+    flush_text_buffer(session, events, text_buf, flush_at).await;
+    for (turn_id, receipt_kind, submitted) in confirmed {
+        tracker
+            .emit_native_user_input_accepted_event_with_kind(
+                thread_id,
+                turn_id.as_deref().unwrap_or(""),
+                &receipt_kind,
+                &submitted,
+            )
+            .await;
+        if let Some(turn_id) = turn_id {
+            tracker.observe_accepted_user_input_echo_with_kind(
+                thread_id,
+                &turn_id,
+                &receipt_kind,
+                &submitted,
+            );
+        }
+    }
+}
+
+fn suppress_accepted_user_input_echo(
     tracker: &CodexTurnTracker,
     method: &str,
     params: &Value,
@@ -1014,23 +1856,69 @@ async fn suppress_accepted_user_input_echo(
     ) else {
         return false;
     };
-    // Projection sanitizes oversized user input to `[omitted]`, but internal delivery proof must
-    // compare the exact native text Codex accepted. Comparing the projected text would make every
-    // accepted batch above the projection ceiling wait until the delivery timeout and then false-
-    // dead-letter even though the full input is already present in Codex's rollout.
+    // Inspect the native record before projection can omit large input.
     let text = user_message_text(item);
     if text.is_empty() {
         return false;
     }
-    if tracker.take_cancelled_user_input_echo(thread_id, turn_id, &text) {
-        return true;
+    tracker.suppress_user_message_notification(thread_id, turn_id, &text)
+}
+
+fn ensure_codex_event_id(
+    ev: &mut nexus_agent::StreamEvent,
+    fallback_block: &mut Option<(AgentUpdateKind, String)>,
+) {
+    match ev.kind {
+        AgentUpdateKind::Text | AgentUpdateKind::Thinking => {
+            let has_id = ev
+                .data
+                .get("itemId")
+                .or_else(|| ev.data.get("item_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty());
+            if has_id {
+                *fallback_block = None;
+            } else {
+                let id = match fallback_block {
+                    Some((kind, id)) if *kind == ev.kind => id.clone(),
+                    _ => {
+                        let prefix = if ev.kind == AgentUpdateKind::Text {
+                            "codex_msg"
+                        } else {
+                            "codex_thought"
+                        };
+                        let id = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+                        *fallback_block = Some((ev.kind, id.clone()));
+                        id
+                    }
+                };
+                if let Value::Object(obj) = &mut ev.data {
+                    obj.insert("itemId".into(), Value::String(id));
+                }
+            }
+        }
+        AgentUpdateKind::UserInput => {
+            *fallback_block = None;
+            let has_id = ev
+                .data
+                .get("clientMessageId")
+                .or_else(|| ev.data.get("client_message_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty());
+            if !has_id {
+                if let Value::Object(obj) = &mut ev.data {
+                    obj.insert(
+                        "clientMessageId".into(),
+                        Value::String(format!("codex_user_{}", uuid::Uuid::new_v4().simple())),
+                    );
+                }
+            }
+        }
+        AgentUpdateKind::Commands | AgentUpdateKind::Compaction => {}
+        AgentUpdateKind::ToolCall | AgentUpdateKind::Plan | AgentUpdateKind::TurnEnd => {
+            *fallback_block = None;
+        }
     }
-    if !tracker.take_accepted_user_input_echo(thread_id, turn_id, &text) {
-        return false;
-    }
-    tracker
-        .emit_native_user_input_accepted_event(thread_id, turn_id, &text)
-        .await;
-    tracker.observe_accepted_user_input_echo(thread_id, turn_id, &text);
-    true
 }

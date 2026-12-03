@@ -44,6 +44,11 @@ pub struct ArchiveThreadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DeleteThreadRequest {
     pub name: String,
+    /// Optional durable thread identity fence. When supplied, deletion succeeds only if the named
+    /// thread currently has this exact `thread_id`; otherwise the write fails with `CONFLICT`
+    /// (HTTP 409) and performs zero mutations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_thread_id: Option<String>,
 }
 
 /// `nexus thread rename <name> <new-name>` — rename a thread by its stable registry row, preserving
@@ -69,6 +74,9 @@ pub struct ThreadMembersRequest {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
+    /// Stable durable thread identity (`threads.thread_id`), omitted only in legacy payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,

@@ -12,26 +12,49 @@ import {
   enqueueCommandIntent,
   type CommandIngressOptions,
 } from "@server/command/ingress";
+import { QUEUE_MODEL_SWITCH } from "@server/acp/session";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
+import {
+  canonicalAgentSessionTarget,
+  canonicalSessionRuntimeId,
+  usesLegacyModelPrompt,
+} from "@server/read/canonical";
+import { getGatewayStore } from "@server/store/client";
+import { isModelSwitchText } from "@shared/modelSwitch";
+import { dispatchApiV1 } from "./v1/$";
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { currentHuman } from "@server/identity/human";
 import { parseCookies } from "@server/http/cookies";
 import {
+  isLocalOperatorCaller,
   localOperatorCaller,
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
+import { Tier } from "@shared/types";
 import {
   handleConversationQueueGet,
   handleConversationQueuePost,
   exactSessionError,
   exactSessionResultError,
 } from "@server/command/sessionQueue";
+import type { PeerLinkManager } from "@server/peer/manager";
+import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import { isPeerAuthorizedForAgent } from "@server/peer/store";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionPrompt,
+  resolveRemoteSessionTarget,
+  type PeerHomeAuthorizedContext,
+} from "@server/peer/sessionProxy";
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
   });
 }
 
@@ -47,6 +70,68 @@ interface ConversationPromptDeps {
   env?: NodeJS.ProcessEnv;
   getWriteDb?: () => Promise<Client>;
   commandIngress?: CommandIngressOptions;
+  canonicalDb?: () => Client | Promise<Client>;
+  dispatchAcp?: (request: Request) => Promise<Response>;
+  peerLinks?: () => PeerLinkManager | undefined;
+  /** Verified home-side delegated peer caller context; NEVER local-operator. */
+  peerAuth?: PeerHomeAuthorizedContext;
+}
+
+/** Submit a typed switch with the same credentials, scope, ACL and exact binding as the picker. */
+async function submitModelSwitch(
+  request: Request, text: string, target: { name?: string; agentId?: string; expectedSessionId?: string; node?: string },
+  deps: ConversationPromptDeps,
+): Promise<Response | undefined> {
+  if (
+    target.node !== undefined ||
+    Boolean(typeof target.name === "string" && target.name && parseQualifiedRemoteAddress(target.name))
+  ) {
+    return undefined;
+  }
+  const authMode = webAuthModeFromEnv(deps.env ?? process.env);
+  const csrf = browserMutationCsrfFailure(request, { enforce: !isLocalOperatorWebAuthMode(authMode) });
+  if (csrf) return csrf;
+  const identity = await resolveGatewayCaller(request, { authMode, db: deps.getWriteDb ?? getWriteDbLazy },
+    { requireIdentity: true, rejectInvalidExplicit: true });
+  if ("rejection" in identity) return identity.rejection;
+
+  let { agentId, expectedSessionId: sessionId } = target;
+  try {
+    const db = await (deps.canonicalDb ?? getGatewayStore)();
+    if (!sessionId) {
+      // A legacy name selects a single canonical identity. Freeze that binding for authorization.
+      const binding = await canonicalAgentSessionTarget(db, { name: target.name, agentId });
+      if (!binding?.sessionId) return json({ error: "model switch requires an existing session" }, 404);
+      agentId = binding.owner.agentId;
+      sessionId = binding.sessionId;
+    }
+    if (!agentId) return json({ error: "/model requires a bound agent" }, 400);
+    if (await usesLegacyModelPrompt(db, agentId, sessionId)) return undefined;
+  } catch {
+    return json({ error: "unable to resolve a unique model switch target" }, 409);
+  }
+  const words = text.split(/\p{White_Space}+/u).filter(Boolean);
+  if (words.length !== 2 || !words[1]) return json({ error: "expected /model <modelId>" }, 400);
+  const url = new URL(request.url);
+  url.pathname = `/api/v1/sessions/${encodeURIComponent(sessionId)}/acp`;
+  url.search = new URLSearchParams({ agentId }).toString();
+  const dispatch = deps.dispatchAcp ?? dispatchApiV1;
+  const response = await dispatch(new Request(url, {
+    method: "POST", headers: request.headers, signal: request.signal,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: QUEUE_MODEL_SWITCH,
+      params: { sessionId, modelId: words[1] } }),
+  }));
+  if (!response.ok) return response;
+  const rpc = await response.json();
+  if (rpc.error) {
+    const status = rpc.error.code === -32001 ? 403 : rpc.error.code === -32003 ? 404 :
+      [-32601, -32602].includes(rpc.error.code) ? 400 : 502;
+    return json({ error: rpc.error }, status);
+  }
+  if (response.headers.get("x-nexus-session-id") !== sessionId || rpc.result?.modelSwitch?.requested?.modelId !== words[1]) {
+    return json({ error: "model switch acknowledgement unavailable; outcome is unconfirmed" }, 502);
+  }
+  return json({ ok: true, sessionId, modelSwitch: rpc.result.modelSwitch });
 }
 
 function statusForError(err: unknown): number {
@@ -64,6 +149,8 @@ export async function handleConversationPromptPost(
     name?: string;
     agentId?: string;
     expectedSessionId?: string;
+    expectedRuntimeId?: string;
+    node?: string;
     text?: string;
     clientMessageId?: string;
     delivery?: unknown;
@@ -85,6 +172,13 @@ export async function handleConversationPromptPost(
   }
   const targetName = body.name ?? body.agentId;
   if (!targetName || !body.text) return json({ error: "name and text are required" }, 400);
+  const hasRemoteHint =
+    body.node !== undefined ||
+    Boolean(typeof body.name === "string" && body.name && parseQualifiedRemoteAddress(body.name));
+  if (!deps.peerAuth && !hasRemoteHint && isModelSwitchText(body.text)) {
+    const control = await submitModelSwitch(request, body.text, body, deps);
+    if (control) return control;
+  }
   const target = {
     ...agentCommandTarget(targetName),
     ...(body.agentId ? { agentId: body.agentId } : {}),
@@ -93,24 +187,116 @@ export async function handleConversationPromptPost(
       : {}),
   };
 
-  // Same identity resolution as every other gateway surface (`/api/v1/$`,
-  // `agui.observe`): cookie first, then the local-operator caller in local web
-  // auth mode. Without the fallback a zero-login local console gets a 401
-  // ("command intent requires an explicit Principal") on every /agent send.
-  const mode = webAuthModeFromEnv(deps.env ?? process.env);
-  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-  const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
-  const cookieIdentity = token
-    ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-    : null;
-  const identity =
-    cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+  let identity: ReturnType<typeof localOperatorCaller> | null;
+  let observedRuntimeId: string | undefined;
+  if (deps.peerAuth) {
+    if (
+      deps.peerAuth.operation !== "session.prompt" ||
+      isLocalOperatorCaller(deps.peerAuth.caller) ||
+      deps.peerAuth.caller.tier === Tier.Admin ||
+      body.agentId !== deps.peerAuth.target.agentId ||
+      body.expectedSessionId !== deps.peerAuth.target.sessionId ||
+      body.expectedRuntimeId !== deps.peerAuth.target.runtimeId
+    ) {
+      return json({ error: "peer prompt authorization mismatch" }, 403);
+    }
+    const homeDb = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (!homeDb) {
+      return json({ error: "home canonical store unavailable for peer prompt verification" }, 503);
+    }
+    const stillAllowed = await isPeerAuthorizedForAgent(homeDb, {
+      peerNode: deps.peerAuth.peerNode,
+      agentId: deps.peerAuth.target.agentId,
+      capability: "session.prompt",
+      expectedGeneration: deps.peerAuth.linkGeneration,
+    }).catch(() => false);
+    if (!stillAllowed) {
+      return json({ error: "peer prompt grant is no longer active" }, 403);
+    }
+    const liveRuntimeId = await canonicalSessionRuntimeId(
+      homeDb,
+      deps.peerAuth.target.agentId,
+      deps.peerAuth.target.sessionId,
+    ).catch(() => undefined);
+    if (!liveRuntimeId || liveRuntimeId !== deps.peerAuth.target.runtimeId) {
+      return json({ error: "active home runtime changed before prompt dispatch" }, 409);
+    }
+    observedRuntimeId = liveRuntimeId;
+    identity = deps.peerAuth.caller;
+  } else {
+    // Same identity resolution as every other gateway surface (`/api/v1/$`,
+    // `agui.observe`): cookie first, then the local-operator caller in local web
+    // auth mode. Without the fallback a zero-login local console gets a 401
+    // ("command intent requires an explicit Principal") on every /agent send.
+    const mode = webAuthModeFromEnv(deps.env ?? process.env);
+    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
+    const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
+    const cookieIdentity = token
+      ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
+      : null;
+    identity =
+      cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+
+    if (!identity) {
+      return json({ error: "not logged in" }, 401);
+    }
+
+    const db = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (!db && hasRemoteHint) {
+      return json({ error: "agent directory unavailable for remote target" }, 503);
+    }
+    if (db) {
+      const remoteLookup = await resolveRemoteSessionTarget(db, {
+        node: body.node,
+        name: body.name,
+        agentId: body.agentId,
+        sessionId: body.expectedSessionId,
+      }).catch(() =>
+        hasRemoteHint
+          ? {
+              notFound: `remote agent not found${body.node !== undefined ? ` on node ${body.node}` : ""}`,
+            }
+          : null,
+      );
+      if (remoteLookup) {
+        if ("notFound" in remoteLookup) {
+          return json({ error: remoteLookup.notFound }, 404);
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: "peer link manager is unavailable" }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          identity,
+          peerManager.localNodeName,
+          "session.prompt",
+        );
+        if (!originAuth.ok) {
+          return json({ error: originAuth.message }, originAuth.status);
+        }
+        return proxyRemoteSessionPrompt(
+          peerManager,
+          remoteLookup.target,
+          originAuth.peerCaller,
+          {
+            text: body.text,
+            clientMessageId: body.clientMessageId,
+          },
+        );
+      }
+    }
+  }
 
   try {
     const queued = await enqueueCommandIntent(
       COMMAND_KINDS.harnessPrompt,
       {
         ...target,
+        ...(observedRuntimeId ? { expectedRuntimeId: observedRuntimeId } : {}),
         text: body.text,
         ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
       },
@@ -120,17 +306,23 @@ export async function handleConversationPromptPost(
     );
     const resultError = exactSessionResultError(body.expectedSessionId, queued);
     if (resultError) return json({ error: resultError }, 502);
+    const observedHeaders: Record<string, string> = {};
+    if (body.agentId) observedHeaders["x-nexus-agent-id"] = body.agentId;
+    const confirmedSessionId = queued.sessionId ?? body.expectedSessionId;
+    if (confirmedSessionId) observedHeaders["x-nexus-session-id"] = confirmedSessionId;
+    if (observedRuntimeId) observedHeaders["x-nexus-runtime-id"] = observedRuntimeId;
     return json({
       ok: true,
       receipt: {
         commandId: queued.commandId,
         ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
         ...(queued.sessionId ? { sessionId: queued.sessionId } : {}),
+        ...(observedRuntimeId ? { runtimeId: observedRuntimeId } : {}),
         state: queueState(queued.status),
         revision: queued.revision,
         seq: queued.seq,
       },
-    }, 201);
+    }, 201, observedHeaders);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return json({ error: message }, statusForError(err));

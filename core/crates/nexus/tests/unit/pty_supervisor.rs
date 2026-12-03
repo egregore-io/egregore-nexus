@@ -1,16 +1,43 @@
 use super::*;
 
+#[path = "adopted_bus_idle.rs"]
+mod adopted_bus_idle;
+
+#[path = "bus_paste_recovery.rs"]
+mod bus_paste_recovery;
+
 #[path = "claude_receipt_suffix.rs"]
 mod claude_receipt_suffix;
+
+#[path = "claude_headed_models.rs"]
+mod claude_headed_models;
 
 #[path = "claude_bus_queue.rs"]
 mod claude_bus_queue;
 
+#[path = "t539_delivery.rs"]
+mod t539_delivery;
+#[path = "t539_harnesses.rs"]
+mod t539_harnesses;
+
 #[cfg(unix)]
 #[path = "opencode_revival.rs"]
 mod opencode_revival;
+
+#[path = "antigravity_batch3.rs"]
+mod antigravity_batch3;
+
+#[path = "model_observer_revive.rs"]
+mod model_observer_revive;
+
+#[path = "native_model_choice.rs"]
+mod native_model_choice_tests;
+
+#[path = "terminal_socket_pre_enter.rs"]
+mod terminal_socket;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nexus_harness_core::native_executable::resolve_opencode_executable;
 use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
 use async_trait::async_trait;
 use nexus_contracts::batch::{BatchCounts, NexusBatch};
@@ -20,6 +47,8 @@ use nexus_harness_claude::native::{
     transcript::{parse_hook_record, ClaudeHookRecord},
 };
 use nexus_harness_core::{native_harness_program, NativeProcessPlatform};
+use nexus_pty::PtySession;
+use portable_pty::CommandBuilder;
 
 mod model_projection_artifacts {
     include!(concat!(
@@ -716,6 +745,307 @@ fn claude_response_usage_has_independent_api_message_dedupe_under_captured_sourc
     assert!(sink.closed.load(Ordering::SeqCst));
 }
 
+#[test]
+fn claude_statusline_observation_dedupes_polls_and_ignores_foreign_roots() {
+    use nexus_contracts::telemetry::{NativeTelemetryUpdate, NativeTelemetryValue};
+    use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
+    use nexus_harness_claude::native::statusline_capture::StatuslineSnapshot;
+
+    let dir = temp_test_dir("claude-statusline-owner");
+    let path = dir.join("transcript.jsonl");
+    std::fs::write(&path, b"").unwrap();
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let (sink, pair) = claude_model_capture();
+    assert!(owner.attach_model_reporting(pair, claude_model_source(&path)));
+
+    let make_snapshot =
+        |session_id: &str, observed_at: i64, used_pct: f64, quota_pct: f64| StatuslineSnapshot {
+            observed_at,
+            payload: serde_json::json!({
+                "session_id": session_id,
+                "context_window": {
+                    "context_window_size": 200000,
+                    "used_percentage": used_pct,
+                    "remaining_percentage": 100.0 - used_pct,
+                    "current_usage": {
+                        "input_tokens": 10000,
+                        "cache_creation_input_tokens": 2000,
+                        "cache_read_input_tokens": 8000
+                    }
+                },
+                "rate_limits": {
+                    "five_hour": {"used_percentage": quota_pct, "resets_at": 1800000000}
+                }
+            }),
+        };
+
+    // Foreign session snapshot is ignored without revoking or emitting.
+    let foreign = make_snapshot("foreign-root", 100, 15.0, 5.0);
+    owner.observe_statusline(Some(&foreign));
+    assert!(sink.telemetry.lock().unwrap().is_empty());
+    assert!(!sink.closed.load(Ordering::SeqCst));
+
+    // Owned root emits Context + Quota once, then identical poll ticks are deduplicated.
+    let snap1 = make_snapshot("native", 101, 20.0, 10.0);
+    owner.observe_statusline(Some(&snap1));
+    assert_eq!(sink.telemetry.lock().unwrap().len(), 2);
+    owner.observe_statusline(Some(&snap1));
+    assert_eq!(
+        sink.telemetry.lock().unwrap().len(),
+        2,
+        "identical statusline snapshot must not churn on repeated polls"
+    );
+
+    // Updated snapshot emits fresh Context + Quota.
+    let snap2 = make_snapshot("native", 102, 35.0, 12.5);
+    owner.observe_statusline(Some(&snap2));
+    let events = sink.telemetry.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        &events[2],
+        NativeTelemetryUpdate::Context {
+            value: NativeTelemetryValue::Observed(ctx),
+            ..
+        } if ctx.used_percent.as_ref().map(|p| p.value.get()) == Some(35.0)
+    ));
+    assert!(matches!(
+        &events[3],
+        NativeTelemetryUpdate::Quota {
+            value: NativeTelemetryValue::Observed(quota),
+            ..
+        } if quota.windows[0].used_percent.map(|p| p.get()) == Some(12.5)
+    ));
+    drop(events);
+    owner.close_model_reporting();
+}
+
+#[test]
+fn r4_observe_models_above_256k_rejects_interior_rewrite_before_first_sink_emission() {
+    use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
+    use nexus_harness_claude::native::model_reporting::ClaudeTranscriptRead;
+    use std::io::Write;
+
+    let dir = temp_test_dir("r4-observe-above-256k");
+    let path = dir.join("transcript.jsonl");
+    let mut original = Vec::with_capacity(650 * 1024);
+    for i in 0..160 {
+        let mut row = serde_json::json!({
+            "type": "user",
+            "sessionId": "native",
+            "uuid": format!("u{i}"),
+            "message": {"role": "user", "content": format!("row-{i}")},
+            "padding": ""
+        });
+        let n = row.to_string().len() + 1;
+        row["padding"] = serde_json::json!("p".repeat(4096 - n));
+        original.extend_from_slice(row.to_string().as_bytes());
+        original.push(b'\n');
+    }
+    std::fs::write(&path, &original).unwrap();
+
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let (sink, pair) = claude_model_capture();
+    assert!(owner.attach_model_reporting(pair, claude_model_source(&path)));
+    let floor = owner.model_byte_floor(&path).expect("model floor");
+    assert_eq!(floor, original.len() as u64);
+
+    // Mutate an interior byte at ~200 KiB on the same inode AND append an eligible assistant row.
+    let eligible = serde_json::json!({
+        "type": "assistant",
+        "isSidechain": false,
+        "sessionId": "native",
+        "uuid": "a-opus",
+        "message": {
+            "type": "message",
+            "role": "assistant",
+            "id": "api-opus-1",
+            "model": "claude-opus-4-6",
+            "content": [{"type": "text", "text": "hello"}],
+            "stop_reason": "end_turn"
+        }
+    })
+    .to_string();
+    let mut mutated = original;
+    let mutate_pos = 3 * 64 * 1024 + 8192;
+    mutated[mutate_pos] = if mutated[mutate_pos] == b'p' {
+        b'q'
+    } else {
+        b'p'
+    };
+    mutated.extend_from_slice(eligible.as_bytes());
+    mutated.push(b'\n');
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    writer.write_all(&mutated).unwrap();
+    drop(writer);
+
+    let tail = ClaudeTranscriptRead::open_tail(&path, floor, 262_144).unwrap();
+    let records = tail.response_models_after(floor);
+    assert_eq!(records.len(), 1);
+    owner.observe_models(&path, &records, Some(&tail), true);
+
+    assert!(
+        sink.updates.lock().unwrap().is_empty(),
+        "sink.observe must NOT be called before full-prefix verification passes"
+    );
+    assert!(
+        sink.closed.load(Ordering::SeqCst),
+        "sink must be revoked fail-closed on first observe_models call"
+    );
+    assert!(!owner.has_live_model_reporting());
+}
+
+#[test]
+fn r4_observe_models_post_floor_partial_record_never_checkpointed_and_rejects_rewrite() {
+    use nexus_contracts::model_report::ModelEvidenceValue;
+    use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
+    use nexus_harness_claude::native::model_reporting::ClaudeTranscriptRead;
+    use std::io::Write;
+
+    let make_prefix = || {
+        let mut original = Vec::with_capacity(650 * 1024);
+        for i in 0..160 {
+            let mut row = serde_json::json!({
+                "type": "user",
+                "sessionId": "native",
+                "uuid": format!("u{i}"),
+                "message": {"role": "user", "content": format!("row-{i}")},
+                "padding": ""
+            });
+            let n = row.to_string().len() + 1;
+            row["padding"] = serde_json::json!("p".repeat(4096 - n));
+            original.extend_from_slice(row.to_string().as_bytes());
+            original.push(b'\n');
+        }
+        original
+    };
+    let full_row = serde_json::json!({
+        "type": "assistant",
+        "isSidechain": false,
+        "sessionId": "native",
+        "uuid": "a-partial-daemon",
+        "message": {
+            "type": "message",
+            "role": "assistant",
+            "id": "api-partial-1",
+            "model": "claude-opus-4-6",
+            "content": [{"type": "text", "text": "completed"}],
+            "stop_reason": "end_turn"
+        }
+    })
+    .to_string();
+    let split = full_row.find("\"content\"").unwrap();
+
+    // Adverse case: write incomplete post-floor row -> poll 1 (must not checkpoint partial bytes)
+    // -> mutate interior byte + complete row -> poll 2 must fail closed with zero emissions.
+    {
+        let dir = temp_test_dir("r4-partial-adverse");
+        let path = dir.join("transcript.jsonl");
+        let original = make_prefix();
+        std::fs::write(&path, &original).unwrap();
+
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let (sink, pair) = claude_model_capture();
+        assert!(owner.attach_model_reporting(pair, claude_model_source(&path)));
+        let initial_floor = owner.model_byte_floor(&path).unwrap();
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&full_row.as_bytes()[..split]).unwrap();
+        drop(file);
+
+        let poll1 = ClaudeTranscriptRead::open_tail(&path, initial_floor, 262_144).unwrap();
+        let records1 = poll1.response_models_after(initial_floor);
+        assert!(records1.is_empty());
+        owner.observe_models(&path, &records1, Some(&poll1), false);
+        assert_eq!(owner.model_byte_floor(&path), Some(initial_floor));
+        assert!(sink.updates.lock().unwrap().is_empty());
+        assert!(owner.has_live_model_reporting());
+
+        // Mutate interior byte at ~328 KiB (block 5) and complete the partial row.
+        let mut mutated = original;
+        let mutate_pos = 5 * 64 * 1024 + 8192;
+        mutated[mutate_pos] = if mutated[mutate_pos] == b'p' {
+            b'q'
+        } else {
+            b'p'
+        };
+        mutated.extend_from_slice(full_row.as_bytes());
+        mutated.push(b'\n');
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(&mutated).unwrap();
+        drop(writer);
+
+        let poll2 = ClaudeTranscriptRead::open_tail(&path, initial_floor, 262_144).unwrap();
+        let records2 = poll2.response_models_after(initial_floor);
+        assert_eq!(records2.len(), 1);
+        owner.observe_models(&path, &records2, Some(&poll2), true);
+
+        assert!(
+            sink.updates.lock().unwrap().is_empty(),
+            "mutated transcript must emit ZERO model updates when partial row completes"
+        );
+        assert!(sink.closed.load(Ordering::SeqCst));
+        assert!(!owner.has_live_model_reporting());
+    }
+
+    // Positive mirror: unmutated partial row completes cleanly -> emits claude-opus-4-6 once.
+    {
+        let dir = temp_test_dir("r4-partial-positive");
+        let path = dir.join("transcript.jsonl");
+        let original = make_prefix();
+        std::fs::write(&path, &original).unwrap();
+
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let (sink, pair) = claude_model_capture();
+        assert!(owner.attach_model_reporting(pair, claude_model_source(&path)));
+        let initial_floor = owner.model_byte_floor(&path).unwrap();
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&full_row.as_bytes()[..split]).unwrap();
+        drop(file);
+
+        let poll1 = ClaudeTranscriptRead::open_tail(&path, initial_floor, 262_144).unwrap();
+        let records1 = poll1.response_models_after(initial_floor);
+        owner.observe_models(&path, &records1, Some(&poll1), false);
+        assert_eq!(owner.model_byte_floor(&path), Some(initial_floor));
+        assert!(sink.updates.lock().unwrap().is_empty());
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&full_row.as_bytes()[split..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+
+        let poll2 = ClaudeTranscriptRead::open_tail(&path, initial_floor, 262_144).unwrap();
+        let records2 = poll2.response_models_after(initial_floor);
+        assert_eq!(records2.len(), 1);
+        owner.observe_models(&path, &records2, Some(&poll2), true);
+
+        let updates = sink.updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(
+            &updates[0].value,
+            ModelEvidenceValue::Observed(obs) if obs.model_id.as_str() == "claude-opus-4-6"
+        ));
+        assert!(owner.has_live_model_reporting());
+    }
+}
+
 fn claude_model_source(
     path: &std::path::Path,
 ) -> crate::daemon::claude_native_forwarder::ClaudeModelSource {
@@ -1200,6 +1530,7 @@ fn claude_model_completion_fences_history_replay_foreign_root_and_replaced_owner
         "one source lifetime per native owner"
     );
     let model = ClaudeResponseModel {
+        transcript_start: None,
         native_session_id: "native".into(),
         native_message_id: "msg-1".into(),
         model: Ok(Some("response-exact".into())),
@@ -1281,6 +1612,7 @@ struct LivenessProbeInput {
 struct SubmissionSignalWriter {
     completion: Arc<ClaudeTurnCompletion>,
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    output: Option<tokio::sync::broadcast::Sender<Vec<u8>>>,
 }
 
 struct StructuredAcceptedInput {
@@ -1299,6 +1631,16 @@ impl HarnessInput for StructuredAcceptedInput {
                 true,
             );
             self.completion.accept_native_user_input(&submit).await;
+            self.completion
+                .accept_transcript_inputs(&[
+                    nexus_harness_claude::native::transcript::TranscriptUserInput {
+                        session_id: None,
+                        text: text.to_owned(),
+                        at_ms: None,
+                        end_offset: 1,
+                    },
+                ])
+                .await;
         }
         self.completion.signal();
         Ok(())
@@ -1320,6 +1662,15 @@ impl TurnAcceptanceObserver for CountAcceptance {
 impl nexus_pty::TerminalWriter for SubmissionSignalWriter {
     fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         self.writes.lock().unwrap().push(bytes.to_vec());
+        if let Some(output) = &self.output {
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = &bytes[6..bytes.len() - 6];
+                let text = String::from_utf8_lossy(inner);
+                let first_line = text.lines().next().unwrap_or("").trim();
+                let frame = format!("\x1b[2J\x1b[H❯ {first_line}\r\n────────────────────\r\n");
+                let _ = output.send(frame.into_bytes());
+            }
+        }
         if bytes == b"\r" {
             self.completion.signal_submission();
         }
@@ -1384,11 +1735,77 @@ fn opencode_plugin_input_is_dead_when_its_headed_runtime_exits() {
     );
 }
 
-#[test]
-fn opencode_viewer_backend_preserves_requested_mode() {
-    assert_eq!(opencode_viewer_backend_kind("pty").unwrap(), "raw");
-    assert_eq!(opencode_viewer_backend_kind("tmux").unwrap(), "tmux");
-    assert!(opencode_viewer_backend_kind("screen").is_err());
+#[tokio::test]
+async fn opencode_headed_acp_never_probes_runtime_and_delegates_retirement() {
+    use crate::daemon::opencode_plugin_bridge::{OpenCodeHeadedAcpPolicy, OpenCodePluginBridge};
+    use nexus_contracts::{acp::AcpMessage, AcpSessionTarget, AgentId};
+    struct Runtime(AtomicUsize);
+    #[async_trait]
+    impl HarnessInput for Runtime {
+        async fn send_turn(&self, _: &str) -> Result<(), String> {
+            panic!("no TUI injection")
+        }
+        fn is_alive(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+    let target = AcpSessionTarget {
+        agent_id: AgentId("a".into()),
+        runtime_id: SessionId("r".into()),
+        session_id: SessionId("r".into()),
+        conversation_id: Some("primary".into()),
+    };
+    for grant in [false, true] {
+        let bridge = OpenCodePluginBridge::start_with_acp_policy(
+            SessionId("r".into()),
+            AgentId("a".into()),
+            Arc::new(DiscardClaudeDisplay),
+            Default::default(),
+            None,
+            if grant {
+                OpenCodeHeadedAcpPolicy::ExistingNativePolicy
+            } else {
+                OpenCodeHeadedAcpPolicy::Deny
+            },
+        )
+        .await
+        .unwrap();
+        bridge.bind_child_root("ses_root");
+        let runtime = Arc::new(Runtime(AtomicUsize::new(0)));
+        let input = OpenCodeHeadedHarness::new(bridge.input(), runtime.clone());
+        let attached = input.attach_acp(&target).await;
+        assert_eq!(
+            runtime.0.load(Ordering::SeqCst),
+            0,
+            "ACP acquisition must not issue blocking runtime probes"
+        );
+        if grant {
+            let mut scope = attached.unwrap();
+            input.invalidate_observation_owner();
+            assert!(tokio::time::timeout(Duration::from_secs(1), scope.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none());
+            scope.close().await.unwrap();
+            let scope = input.attach_acp(&target).await.unwrap();
+            scope.sender().send(AcpMessage::parse(1,r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#).unwrap()).await.unwrap();
+            scope.close().await.unwrap();
+        } else {
+            assert!(matches!(
+                attached,
+                Err(nexus_contracts::AcpPortError::Unsupported)
+            ));
+        }
+        assert_eq!(runtime.0.load(Ordering::SeqCst), 0);
+        assert!(input.is_alive());
+        assert_eq!(
+            runtime.0.load(Ordering::SeqCst),
+            1,
+            "only the explicit existing Core probe should inspect the runtime"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1461,12 +1878,17 @@ async fn opencode_headed_observed_receipt_precedes_completion_without_late_echo(
                     .0,
                 204
             );
+            let accepted_body = json!({
+                "sessionID": "ses_exact",
+                "messageID": format!("msg_{ordinal}"),
+                "text": "still there?",
+            });
             for _ in 0..2 {
                 let (status, receipt) = request(
                     &bridge,
                     "POST",
                     &format!("{path}/accepted"),
-                    binding.clone(),
+                    accepted_body.clone(),
                 )
                 .await;
                 assert_eq!(status, 200);
@@ -1476,9 +1898,11 @@ async fn opencode_headed_observed_receipt_precedes_completion_without_late_echo(
                 );
             }
             assert_eq!(count.count.load(Ordering::SeqCst), ordinal);
+            // T-539: native admission settles the input; turn completion is not awaited.
+            pending.await.unwrap().unwrap();
             assert!(
-                !pending.is_finished(),
-                "native admission must precede completion"
+                bridge.input().has_observed_open_turn(),
+                "the accepted turn still runs"
             );
             assert_eq!(
                 request(&bridge, "POST", &format!("{path}/complete"), json!({}))
@@ -1486,7 +1910,6 @@ async fn opencode_headed_observed_receipt_precedes_completion_without_late_echo(
                     .0,
                 204
             );
-            pending.await.unwrap().unwrap();
             assert_eq!(
                 count.count.load(Ordering::SeqCst),
                 ordinal,
@@ -1497,13 +1920,6 @@ async fn opencode_headed_observed_receipt_precedes_completion_without_late_echo(
     })
     .await
     .expect("headed receipt fixture timed out");
-}
-
-#[test]
-fn opencode_native_viewer_does_not_use_daemon_terminal_query_replies() {
-    assert!(!raw_pty_query_responder(HeadedRuntimeKind::OpenCodePlugin));
-    assert!(raw_pty_query_responder(HeadedRuntimeKind::ClaudeNative));
-    assert!(raw_pty_query_responder(HeadedRuntimeKind::HermesGateway));
 }
 
 #[test]
@@ -1535,19 +1951,18 @@ async fn claude_raw_submit_accepts_structured_hook_evidence_while_queue_preview_
         writer: Arc::new(SubmissionSignalWriter {
             completion: completion.clone(),
             writes: writes.clone(),
+            output: Some(output.clone()),
         }),
     });
     let terminal = ScreenModelBackend::wrap(backend as Arc<dyn TerminalBackend>);
     output
         .send(
-            b"tool call running\r\n\xe2\x9d\xaf queued during a tool loop\r\n------------------------\r\n"
+            b"tool call running\r\n\xe2\x9d\xaf \r\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n"
                 .to_vec(),
         )
         .unwrap();
     let ready_deadline = Instant::now() + Duration::from_secs(1);
-    while !terminal.contents().contains("queued during a tool loop")
-        && Instant::now() < ready_deadline
-    {
+    while !terminal.contents().contains('❯') && Instant::now() < ready_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -1565,18 +1980,16 @@ async fn claude_raw_submit_accepts_structured_hook_evidence_while_queue_preview_
     .expect("structured hook acceptance should settle before the screen preview disappears")
     .expect("Claude raw PTY submission should succeed");
 
-    assert!(writes.lock().unwrap().iter().any(|bytes| bytes == b"\r"));
-    assert_eq!(
-        &writes.lock().unwrap()[..2],
-        &[vec![0x01], vec![0x0b]],
-        "editing keys must not be a single pasted control chunk"
+    let recorded = writes.lock().unwrap();
+    assert!(recorded.iter().any(|bytes| bytes == b"\r"));
+    assert!(
+        !recorded
+            .iter()
+            .any(|bytes| bytes == &[0x01] || bytes == &[0x0b]),
+        "draft-preserving submission must never send C-a/C-k clear keys"
     );
     assert!(
-        !writes
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|bytes| bytes.contains(&3)),
+        !recorded.iter().any(|bytes| bytes.contains(&3)),
         "normal submission never sends Ctrl-C"
     );
 }
@@ -1591,6 +2004,7 @@ async fn claude_raw_input_rechecks_manual_activity_before_terminal_write() {
         writer: Arc::new(SubmissionSignalWriter {
             completion: completion.clone(),
             writes: writes.clone(),
+            output: None,
         }),
     });
     let terminal = ScreenModelBackend::wrap(backend);
@@ -1628,6 +2042,1545 @@ async fn claude_raw_input_rechecks_manual_activity_before_terminal_write() {
         "newly observed manual work must reject native admission"
     );
     assert!(writes.lock().unwrap().is_empty());
+}
+
+struct EchoingComposerWriter {
+    prompt_prefix: &'static str,
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    echo_paste: bool,
+    clear_on_enter: bool,
+}
+
+impl nexus_pty::TerminalWriter for EchoingComposerWriter {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        if self.echo_paste && bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+            let inner = &bytes[6..bytes.len() - 6];
+            let text = String::from_utf8_lossy(inner);
+            let first_line = text.lines().next().unwrap_or("").trim();
+            let frame = format!(
+                "\x1b[2J\x1b[H────────────────────\r\n{} {}\r\n────────────────────\r\n",
+                self.prompt_prefix, first_line
+            );
+            let _ = self.output.send(frame.into_bytes());
+        } else if self.clear_on_enter && bytes == b"\r" {
+            let frame = format!(
+                "\x1b[2J\x1b[H────────────────────\r\n{} \r\n────────────────────\r\n",
+                self.prompt_prefix
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+        Ok(())
+    }
+}
+
+struct EchoingComposerTerminal {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writer: Arc<EchoingComposerWriter>,
+}
+
+impl TerminalBackend for EchoingComposerTerminal {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: self.writer.clone(),
+        }
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((120, 30))
+    }
+}
+
+#[tokio::test]
+async fn claude_raw_pty_holds_bus_message_while_human_draft_present_and_delivers_when_empty_and_idle(
+) {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let backend = Arc::new(EchoingComposerTerminal {
+        output: output.clone(),
+        writer: Arc::new(EchoingComposerWriter {
+            prompt_prefix: "❯",
+            output: output.clone(),
+            writes: writes.clone(),
+            echo_paste: true,
+            clear_on_enter: true,
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output
+        .send(
+            "────────────────────\r\n❯ human unfinished draft\r\n────────────────────\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    while !terminal.contents().contains("human unfinished draft") {
+        tokio::task::yield_now().await;
+    }
+    // Simulate active human typing inside the 5s HUMAN_TYPING_QUIET_WINDOW (500ms remaining).
+    terminal.record_human_input_at(Instant::now() - Duration::from_millis(4500));
+
+    let input = Arc::new(ClaudeRawPtyInput {
+        input: Arc::new(LivenessProbeInput { alive: true }),
+        terminal: terminal.clone(),
+        completion: completion.clone(),
+    });
+    let send_task = tokio::spawn({
+        let input = input.clone();
+        async move { input.send_turn("bus message after draft").await }
+    });
+
+    // While human draft sits in the composer, ZERO bytes may be written (never C-a/C-k, never paste, never Enter).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "Claude raw PTY must hold delivery without clearing or writing while human draft is present; got {:?}",
+        *writes.lock().unwrap()
+    );
+
+    // Human submits their own draft -> composer becomes empty AND a native turn opens.
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "human unfinished draft", 1)],
+        Some(1),
+        true,
+    );
+    output
+        .send(
+            "\x1b[2J\x1b[H────────────────────\r\n❯ \r\n────────────────────\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "Claude raw PTY must continue holding while human turn is still running"
+    );
+
+    // Human turn finishes (Stop -> idle) with composer empty -> bus message delivers automatically!
+    completion.observe_hooks(&[native_hook("Stop", "", 2)], Some(2), true);
+    tokio::time::timeout(Duration::from_secs(3), send_task)
+        .await
+        .expect("bus message must deliver once composer is empty and idle")
+        .unwrap()
+        .expect("Claude raw PTY delivery must succeed");
+
+    let recorded = writes.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|b| b == &[0x01] || b == &[0x0b]),
+        "must NEVER send C-a (0x01) or C-k (0x0b) clear keys"
+    );
+    let paste_idx = recorded
+        .iter()
+        .position(|b| b.starts_with(b"\x1b[200~"))
+        .expect("must emit bracketed paste");
+    let enter_idx = recorded
+        .iter()
+        .position(|b| b == b"\r")
+        .expect("must emit Enter after verifying paste");
+    assert!(
+        paste_idx < enter_idx,
+        "Enter must come strictly after paste"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_raw_pty_holds_bus_message_while_human_draft_present_and_delivers_when_empty_and_idle(
+) {
+    use nexus_harness_antigravity::native::forwarder::AntigravityHookObservationSink;
+    use nexus_harness_antigravity::native::transcript::parse_hook_record;
+
+    let completion = Arc::new(AntigravityTurnCompletion::new(Some("conv-1".into()), None));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let backend = Arc::new(EchoingComposerTerminal {
+        output: output.clone(),
+        writer: Arc::new(EchoingComposerWriter {
+            prompt_prefix: ">",
+            output: output.clone(),
+            writes: writes.clone(),
+            echo_paste: true,
+            clear_on_enter: true,
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output
+        .send(
+            "────────────────────\r\n> human unfinished agy draft\r\n────────────────────\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    while !terminal.contents().contains("human unfinished agy draft") {
+        tokio::task::yield_now().await;
+    }
+    // Simulate active human typing inside the 5s HUMAN_TYPING_QUIET_WINDOW (500ms remaining).
+    terminal.record_human_input_at(Instant::now() - Duration::from_millis(4500));
+
+    let input = Arc::new(AntigravityRawPtyInput {
+        input: Arc::new(LivenessProbeInput { alive: true }),
+        terminal: terminal.clone(),
+        completion: completion.clone(),
+    });
+    let send_task = tokio::spawn({
+        let input = input.clone();
+        async move { input.send_turn("bus message for agy").await }
+    });
+
+    // While human draft sits in the composer, ZERO bytes may be written.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "Antigravity raw PTY must hold delivery while human draft is present"
+    );
+
+    // Human submits their draft -> composer empties and PreInvocation opens a turn.
+    completion.observe_hooks(
+        &[parse_hook_record(
+            &serde_json::json!({
+                "event": "PreInvocation",
+                "payload": {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-1",
+                    "invocationNum": 0,
+                    "lastUserInput": "human unfinished agy draft"
+                }
+            }),
+            10,
+        )],
+        Some(10),
+        true,
+    );
+    output
+        .send(
+            "\x1b[2J\x1b[H────────────────────\r\n> \r\n────────────────────\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "Antigravity raw PTY must continue holding while human turn is still running"
+    );
+
+    // Human turn finishes (Stop fullyIdle=true) with composer empty -> bus message delivers!
+    completion.observe_hooks(
+        &[parse_hook_record(
+            &serde_json::json!({
+                "event": "Stop",
+                "payload": {
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-1",
+                    "fullyIdle": true,
+                    "terminationReason": "NO_TOOL_CALL"
+                }
+            }),
+            20,
+        )],
+        Some(20),
+        true,
+    );
+    tokio::time::timeout(Duration::from_secs(3), send_task)
+        .await
+        .expect("bus message must deliver once composer is empty and idle")
+        .unwrap()
+        .expect("Antigravity raw PTY delivery must succeed");
+
+    let recorded = writes.lock().unwrap().clone();
+    assert!(!recorded.iter().any(|b| b == &[0x01] || b == &[0x0b]));
+    let paste_idx = recorded
+        .iter()
+        .position(|b| b.starts_with(b"\x1b[200~"))
+        .expect("must emit bracketed paste");
+    let enter_idx = recorded
+        .iter()
+        .position(|b| b == b"\r")
+        .expect("must emit Enter after verifying paste");
+    assert!(paste_idx < enter_idx);
+}
+
+#[tokio::test]
+async fn headed_raw_pty_refuses_enter_when_paste_is_not_verified_in_composer() {
+    let completion = Arc::new(AntigravityTurnCompletion::new(Some("conv-1".into()), None));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+    let backend = Arc::new(EchoingComposerTerminal {
+        output: output.clone(),
+        writer: Arc::new(EchoingComposerWriter {
+            prompt_prefix: ">",
+            output: output.clone(),
+            writes: writes.clone(),
+            echo_paste: false, // Paste is never observed in composer!
+            clear_on_enter: false,
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output
+        .send(
+            "────────────────────\r\n> \r\n────────────────────\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    while !terminal.contents().contains('>') {
+        tokio::task::yield_now().await;
+    }
+
+    let input = AntigravityRawPtyInput {
+        input: Arc::new(LivenessProbeInput { alive: true }),
+        terminal,
+        completion,
+    };
+    let err = input
+        .send_turn("unverified paste must not press enter")
+        .await
+        .expect_err("must refuse to press Enter when paste is never observed in composer");
+    assert!(
+        err.to_ascii_lowercase().contains("enter") || err.to_ascii_lowercase().contains("composer"),
+        "expected unverified-paste error, got: {err}"
+    );
+    let recorded = writes.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|b| b.starts_with(b"\x1b[200~")),
+        "bracketed paste should have been attempted"
+    );
+    assert!(
+        !recorded.iter().any(|b| b == b"\r"),
+        "Enter MUST NOT be sent when paste was never verified in the composer"
+    );
+}
+
+struct SimulatedComposerWriter {
+    prompt_prefix: &'static str,
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    buffer: Arc<Mutex<String>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    submitted: Arc<Mutex<Vec<String>>>,
+}
+
+impl SimulatedComposerWriter {
+    fn new(
+        prompt_prefix: &'static str,
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        initial_draft: &str,
+    ) -> Self {
+        let writer = Self {
+            prompt_prefix,
+            output,
+            buffer: Arc::new(Mutex::new(initial_draft.to_string())),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            submitted: Arc::new(Mutex::new(Vec::new())),
+        };
+        writer.repaint();
+        writer
+    }
+
+    fn repaint(&self) {
+        let buf = self.buffer.lock().unwrap().clone();
+        let mut frame = String::from("\x1b[2J\x1b[H────────────────────\r\n");
+        if buf.is_empty() {
+            frame.push_str(self.prompt_prefix);
+            frame.push_str(" \r\n");
+        } else {
+            let mut lines = buf.split('\n');
+            let first = lines.next().unwrap_or("");
+            frame.push_str(self.prompt_prefix);
+            frame.push(' ');
+            frame.push_str(first);
+            frame.push_str("\r\n");
+            for line in lines {
+                frame.push_str(line);
+                frame.push_str("\r\n");
+            }
+        }
+        frame.push_str("────────────────────\r\n");
+        let _ = self.output.send(frame.into_bytes());
+    }
+
+    fn set_human_draft(&self, draft: &str) {
+        *self.buffer.lock().unwrap() = draft.to_string();
+        self.repaint();
+    }
+
+    fn current_buffer(&self) -> String {
+        self.buffer.lock().unwrap().clone()
+    }
+}
+
+impl nexus_pty::TerminalWriter for SimulatedComposerWriter {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+            let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+            let mut buf = self.buffer.lock().unwrap();
+            buf.push_str(&inner);
+            drop(buf);
+            self.repaint();
+        } else if bytes == b"\r" {
+            let mut buf = self.buffer.lock().unwrap();
+            let sent = std::mem::take(&mut *buf);
+            drop(buf);
+            self.submitted.lock().unwrap().push(sent);
+            self.repaint();
+        } else if bytes == [0x01] || bytes == [0x05] {
+            // Cursor home/end (no buffer mutation)
+        } else if bytes == [0x0b] || bytes == [0x15] {
+            // Kill current line
+            let mut buf = self.buffer.lock().unwrap();
+            if let Some(pos) = buf.rfind('\n') {
+                buf.truncate(pos + 1);
+            } else {
+                buf.clear();
+            }
+            drop(buf);
+            self.repaint();
+        } else if bytes == [0x7f] {
+            // Backspace deletes one character / newline
+            let mut buf = self.buffer.lock().unwrap();
+            buf.pop();
+            drop(buf);
+            self.repaint();
+        }
+        Ok(())
+    }
+}
+
+struct SimulatedComposerTerminal {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writer: Arc<SimulatedComposerWriter>,
+}
+
+impl TerminalBackend for SimulatedComposerTerminal {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: self.writer.clone(),
+        }
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((120, 30))
+    }
+}
+
+fn fast_t24_delivery_config() -> HeadedDeliveryConfig {
+    HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(3),
+        paste_commit_timeout: Duration::from_secs(2),
+        submit_verify_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(25),
+        submit_retry: Duration::from_millis(250),
+        typing_quiet_window: Duration::from_millis(250),
+        restore_empty_timeout: Duration::from_millis(250),
+    }
+}
+
+#[tokio::test]
+async fn t24_typing_holds_delivery_until_quiet_window_elapses_on_empty_and_nonempty_composer() {
+    let config = fast_t24_delivery_config();
+    for (strategy, prefix) in [
+        (TuiSubmitStrategy::Claude, "❯"),
+        (TuiSubmitStrategy::Antigravity, ">"),
+    ] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let writer = Arc::new(SimulatedComposerWriter::new(prefix, output.clone(), ""));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        while !terminal.contents().contains(prefix) {
+            tokio::task::yield_now().await;
+        }
+
+        // Human keystroke on an EMPTY composer must still hold delivery during the quiet window.
+        terminal.record_human_input();
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        let profile = HeadedComposerProfile {
+            strategy,
+            append_trailing_newline: strategy == TuiSubmitStrategy::Claude,
+            paste_settle: Duration::from_millis(20),
+            label: "headed raw PTY",
+        };
+        let liveness = Arc::new(LivenessProbeInput { alive: true });
+        let deliver = tokio::spawn({
+            let liveness = liveness.clone();
+            let terminal = terminal.clone();
+            let completion = completion.clone();
+            async move {
+                write_headed_raw_prompt_with_config(
+                    liveness.as_ref(),
+                    terminal.as_ref(),
+                    completion.as_ref(),
+                    profile,
+                    "bus ping while human active",
+                    false,
+                    config,
+                    None,
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            writer.writes.lock().unwrap().is_empty(),
+            "{strategy:?}: must hold delivery with zero writes during typing quiet window"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), deliver)
+            .await
+            .expect("must deliver after quiet window elapses")
+            .unwrap()
+            .expect("delivery should succeed once quiet");
+        assert_eq!(writer.submitted.lock().unwrap().len(), 1);
+        assert!(
+            writer.submitted.lock().unwrap()[0].starts_with("bus ping while human active"),
+            "bus message should be submitted after quiet window"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t24_quiet_single_and_multiline_drafts_restored_byte_for_byte_across_claude_and_antigravity(
+) {
+    let config = fast_t24_delivery_config();
+    let cases = [
+        ("single-line", "unfinished human thought"),
+        (
+            "multi-line",
+            "first draft line\nsecond draft line\nthird draft line",
+        ),
+        (
+            "bracketed-paste",
+            "pasted block line 1\npasted block line 2",
+        ),
+    ];
+
+    for (strategy, prefix) in [
+        (TuiSubmitStrategy::Claude, "❯"),
+        (TuiSubmitStrategy::Antigravity, ">"),
+    ] {
+        for (label, draft) in cases {
+            let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+            let writer = Arc::new(SimulatedComposerWriter::new(prefix, output.clone(), ""));
+            let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+                output: output.clone(),
+                writer: writer.clone(),
+            }));
+            if label == "bracketed-paste" {
+                // Simulate human entering the draft via bracketed paste > quiet_window ago.
+                nexus_pty::TerminalWriter::write_bytes(
+                    writer.as_ref(),
+                    &nexus_pty::bracketed_paste(draft),
+                )
+                .unwrap();
+                writer.writes.lock().unwrap().clear();
+            } else {
+                writer.set_human_draft(draft);
+            }
+            let first_line = draft.lines().next().unwrap();
+            while !terminal.contents().contains(first_line) {
+                tokio::task::yield_now().await;
+            }
+            // Mark human input older than the quiet window so Case (2) fires cleanly.
+            terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+            let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+            let profile = HeadedComposerProfile {
+                strategy,
+                append_trailing_newline: strategy == TuiSubmitStrategy::Claude,
+                paste_settle: Duration::from_millis(20),
+                label: "headed raw PTY",
+            };
+            let liveness = LivenessProbeInput { alive: true };
+            let bus_msg = format!("bus delivery for {label}");
+            write_headed_raw_prompt_with_config(
+                &liveness,
+                terminal.as_ref(),
+                completion.as_ref(),
+                profile,
+                &bus_msg,
+                false,
+                config,
+                None,
+            )
+            .await
+            .expect("quiet draft-restore delivery must succeed");
+
+            // Bus message submitted ONCE; human draft NEVER submitted!
+            let submitted = writer.submitted.lock().unwrap().clone();
+            assert_eq!(
+                submitted.len(),
+                1,
+                "{strategy:?}/{label}: only the bus message may be submitted, got {submitted:?}"
+            );
+            assert_eq!(submitted[0].trim_end_matches('\n'), bus_msg);
+
+            // Exact saved draft restored byte-for-byte in the composer!
+            assert_eq!(
+                writer.current_buffer(),
+                draft,
+                "{strategy:?}/{label}: human draft must be restored byte-for-byte"
+            );
+
+            // Restored draft MUST arrive via bracketed paste with ZERO trailing Enter after it!
+            let writes = writer.writes.lock().unwrap().clone();
+            let last_write = writes.last().expect("restore write must exist");
+            assert_eq!(
+                last_write,
+                &nexus_pty::bracketed_paste(draft),
+                "{strategy:?}/{label}: final write must be bracketed paste restoring the exact draft (never Enter)"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t24_uncertain_or_collapsed_paste_composer_holds_and_surfaces_waiting_notice() {
+    let config = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_millis(250),
+        paste_commit_timeout: Duration::from_millis(250),
+        submit_verify_timeout: Duration::from_millis(250),
+        poll_interval: Duration::from_millis(25),
+        submit_retry: Duration::from_millis(100),
+        typing_quiet_window: Duration::from_millis(50),
+        restore_empty_timeout: Duration::from_millis(200),
+    };
+    let scenarios = [
+        (
+            TuiSubmitStrategy::Claude,
+            "────────────────────\r\n❯ [Pasted text #1 +12 lines]\r\n────────────────────\r\n",
+            "[Pasted text #1",
+        ),
+        (
+            TuiSubmitStrategy::Antigravity,
+            "────────────────────\r\n> scrolled line 1\r\nscrolled line 2\r\nscrolled line 3\r\n",
+            "scrolled line 3",
+        ),
+    ];
+
+    for (strategy, screen_bytes, marker) in scenarios {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let backend = Arc::new(EchoingComposerTerminal {
+            output: output.clone(),
+            writer: Arc::new(EchoingComposerWriter {
+                prompt_prefix: if strategy == TuiSubmitStrategy::Claude {
+                    "❯"
+                } else {
+                    ">"
+                },
+                output: output.clone(),
+                writes: writes.clone(),
+                echo_paste: true,
+                clear_on_enter: true,
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output.send(screen_bytes.as_bytes().to_vec()).unwrap();
+        while !terminal.contents().contains(marker) {
+            tokio::task::yield_now().await;
+        }
+        terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        let profile = HeadedComposerProfile {
+            strategy,
+            append_trailing_newline: strategy == TuiSubmitStrategy::Claude,
+            paste_settle: Duration::from_millis(20),
+            label: "headed raw PTY",
+        };
+        let liveness = LivenessProbeInput { alive: true };
+        let err = write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "must wait while uncertain",
+            false,
+            config,
+            None,
+        )
+        .await
+        .expect_err("uncertain composer MUST refuse to deliver");
+
+        assert!(
+            err.to_ascii_lowercase().contains("waiting"),
+            "{strategy:?}: error must surface waiting bus message, got: {err}"
+        );
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{strategy:?}: ZERO bytes may be written when composer draft is uncertain"
+        );
+        let notice = terminal
+            .waiting_delivery_notice()
+            .expect("terminal must surface waiting delivery notice");
+        assert!(
+            notice.to_ascii_lowercase().contains("waiting"),
+            "waiting notice must indicate a bus message is waiting: {notice}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t24_keystroke_between_draft_read_and_paste_aborts_cleanly_and_retries_after_quiet_window()
+{
+    let config = fast_t24_delivery_config();
+    for (strategy, prefix) in [
+        (TuiSubmitStrategy::Claude, "❯"),
+        (TuiSubmitStrategy::Antigravity, ">"),
+    ] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let writer = Arc::new(SimulatedComposerWriter::new(
+            prefix,
+            output.clone(),
+            "initial draft",
+        ));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        while !terminal.contents().contains("initial draft") {
+            tokio::task::yield_now().await;
+        }
+        terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+        let raced_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes_at_race = Arc::new(Mutex::new(None::<usize>));
+        let hook = {
+            let raced_once = raced_once.clone();
+            let writes_at_race = writes_at_race.clone();
+            let writer = writer.clone();
+            let terminal = terminal.clone();
+            move || {
+                if !raced_once.swap(true, Ordering::SeqCst) {
+                    // Record how many bytes were written before our race keystroke (MUST be 0!).
+                    *writes_at_race.lock().unwrap() = Some(writer.writes.lock().unwrap().len());
+                    // Human types another keystroke right between draft read and clear/paste!
+                    terminal.record_human_input();
+                    writer.set_human_draft("initial draft + late edit");
+                }
+            }
+        };
+
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        let profile = HeadedComposerProfile {
+            strategy,
+            append_trailing_newline: strategy == TuiSubmitStrategy::Claude,
+            paste_settle: Duration::from_millis(20),
+            label: "headed raw PTY",
+        };
+        let liveness = LivenessProbeInput { alive: true };
+        write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "bus message after race retry",
+            false,
+            config,
+            Some(&hook),
+        )
+        .await
+        .expect("delivery should abort on late keystroke and succeed after retry quiet window");
+
+        assert!(
+            raced_once.load(Ordering::SeqCst),
+            "race hook must have fired"
+        );
+        assert_eq!(
+            *writes_at_race.lock().unwrap(),
+            Some(0),
+            "{strategy:?}: zero bytes may be written before the pre-paste race guard checks"
+        );
+        let submitted = writer.submitted.lock().unwrap().clone();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(
+            submitted[0].trim_end_matches('\n'),
+            "bus message after race retry"
+        );
+        assert_eq!(
+            writer.current_buffer(),
+            "initial draft + late edit",
+            "{strategy:?}: retry must restore the UPDATED draft including the late keystroke"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t24_terminal_socket_input_records_human_keystroke_on_daemon_pty() {
+    use crate::daemon::terminal_socket::{
+        read_terminal_frame, write_terminal_frame, TerminalFrame, TerminalSocketRegistry,
+    };
+
+    let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+    let writer = Arc::new(SimulatedComposerWriter::new(">", output.clone(), ""));
+    let model = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+        output,
+        writer: writer.clone(),
+    }));
+    assert_eq!(model.human_input_snapshot().seq, 0);
+
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId(format!("s_t24_socket_{}", uuid::Uuid::new_v4()));
+    let endpoint = registry.bind(session.clone(), model.clone()).unwrap();
+
+    let mut client = tokio::net::UnixStream::connect(&endpoint.path)
+        .await
+        .unwrap();
+    write_terminal_frame(&mut client, TerminalFrame::Auth(endpoint.token.clone()))
+        .await
+        .unwrap();
+    let hello = read_terminal_frame(&mut client).await.unwrap();
+    assert!(matches!(hello, TerminalFrame::Hello { .. }));
+
+    // Attached human keystroke over the local terminal socket MUST update the daemon PTY tracker.
+    write_terminal_frame(&mut client, TerminalFrame::Input(b"x".to_vec()))
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while model.human_input_snapshot().seq == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let snap = model.human_input_snapshot();
+    assert!(
+        snap.seq >= 1 && snap.last_input_at.is_some(),
+        "TerminalFrame::Input must record human keystroke timestamp on ScreenModelBackend"
+    );
+    registry.unbind(&session);
+}
+
+#[tokio::test]
+async fn t24_gap1_raw_pty_typing_and_uncertain_hold_return_pre_entry_deferred_while_post_submit_stays_terminal(
+) {
+    let short_cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_millis(120),
+        paste_commit_timeout: Duration::from_millis(120),
+        submit_verify_timeout: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(60),
+        typing_quiet_window: Duration::from_secs(5),
+        restore_empty_timeout: Duration::from_millis(150),
+    };
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let liveness = LivenessProbeInput { alive: true };
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(10),
+        label: "headed raw PTY",
+    };
+
+    // 1. Typing hold timeout -> pre-entry deferred (never terminal error).
+    {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let writer = Arc::new(SimulatedComposerWriter::new(">", output.clone(), ""));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output,
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        while !terminal.contents().contains('>') {
+            tokio::task::yield_now().await;
+        }
+        terminal.record_human_input();
+        let err = write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "hold while typing",
+            false,
+            short_cfg,
+            None,
+        )
+        .await
+        .expect_err("typing hold must defer");
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "typing hold must return pre-entry deferred marker, got: {err}"
+        );
+        assert!(
+            terminal
+                .waiting_delivery_notice()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("waiting")),
+            "typing hold must surface a waiting notice"
+        );
+    }
+
+    // 2. Uncertain composer timeout -> pre-entry deferred (never terminal error).
+    {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let writer = Arc::new(SimulatedComposerWriter::new(
+            ">",
+            output.clone(),
+            "[Pasted text #1 +20 lines]",
+        ));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output,
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        while !terminal.contents().contains("[Pasted text") {
+            tokio::task::yield_now().await;
+        }
+        let err = write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "hold while uncertain",
+            false,
+            short_cfg,
+            None,
+        )
+        .await
+        .expect_err("uncertain composer must defer");
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "uncertain composer must return pre-entry deferred marker, got: {err}"
+        );
+    }
+
+    // 3. Post-submit failure (Enter was transmitted, harness never cleared draft) -> MUST NOT be deferred!
+    {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let backend = Arc::new(EchoingComposerTerminal {
+            output: output.clone(),
+            writer: Arc::new(EchoingComposerWriter {
+                prompt_prefix: ">",
+                output: output.clone(),
+                writes: writes.clone(),
+                echo_paste: true,
+                clear_on_enter: false, // Enter sent, but harness never clears the pasted turn!
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output
+            .send(
+                "────────────────────\r\n> \r\n────────────────────\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+        while !terminal.contents().contains('>') {
+            tokio::task::yield_now().await;
+        }
+        let err = write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "post submit stuck",
+            false,
+            short_cfg,
+            None,
+        )
+        .await
+        .expect_err("unaccepted post-submit must fail");
+        assert!(
+            writes.lock().unwrap().iter().any(|b| b == b"\r"),
+            "Enter must have been sent before post-submit failure"
+        );
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_none(),
+            "post-submit failure MUST NEVER be classified as pre-entry deferred: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t24_gap2_post_clear_paste_or_submit_failure_restores_saved_draft_byte_for_byte() {
+    struct FailingDeliveryWriter {
+        prompt_prefix: &'static str,
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        buffer: Arc<Mutex<String>>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail_bus_paste_echo: bool,
+        ignore_enter: bool,
+        bus_text_marker: &'static str,
+    }
+
+    impl FailingDeliveryWriter {
+        fn repaint(&self) {
+            let buf = self.buffer.lock().unwrap().clone();
+            let mut frame = String::from("\x1b[2J\x1b[H────────────────────\r\n");
+            if buf.is_empty() {
+                frame.push_str(self.prompt_prefix);
+                frame.push_str(" \r\n");
+            } else {
+                let mut lines = buf.split('\n');
+                frame.push_str(self.prompt_prefix);
+                frame.push(' ');
+                frame.push_str(lines.next().unwrap_or(""));
+                frame.push_str("\r\n");
+                for line in lines {
+                    frame.push_str(line);
+                    frame.push_str("\r\n");
+                }
+            }
+            frame.push_str("────────────────────\r\n");
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+
+    impl nexus_pty::TerminalWriter for FailingDeliveryWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                if self.fail_bus_paste_echo && inner.contains(self.bus_text_marker) {
+                    // Drop the bus paste (paste never lands in composer), while still echoing restore pastes!
+                    return Ok(());
+                }
+                self.buffer.lock().unwrap().push_str(&inner);
+                self.repaint();
+            } else if bytes == b"\r" {
+                if !self.ignore_enter {
+                    self.buffer.lock().unwrap().clear();
+                    self.repaint();
+                }
+            } else if bytes == [0x0b] || bytes == [0x15] {
+                let mut buf = self.buffer.lock().unwrap();
+                if let Some(pos) = buf.rfind('\n') {
+                    buf.truncate(pos + 1);
+                } else {
+                    buf.clear();
+                }
+                drop(buf);
+                self.repaint();
+            } else if bytes == [0x7f] {
+                self.buffer.lock().unwrap().pop();
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+
+    struct FailingDeliveryTerminal {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        writer: Arc<FailingDeliveryWriter>,
+    }
+
+    impl TerminalBackend for FailingDeliveryTerminal {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.output.subscribe(),
+                writer: self.writer.clone(),
+            }
+        }
+        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn current_size(&self) -> Option<(u16, u16)> {
+            Some((120, 30))
+        }
+    }
+
+    let cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(2),
+        paste_commit_timeout: Duration::from_millis(180),
+        submit_verify_timeout: Duration::from_millis(180),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(80),
+        typing_quiet_window: Duration::from_millis(50),
+        restore_empty_timeout: Duration::from_millis(200),
+    };
+    let saved = "precious line 1\nprecious line 2";
+
+    for (strategy, prefix) in [
+        (TuiSubmitStrategy::Claude, "❯"),
+        (TuiSubmitStrategy::Antigravity, ">"),
+    ] {
+        for (mode, fail_paste, ignore_enter) in [
+            ("paste-unverified", true, false),
+            ("submit-unaccepted", false, true),
+        ] {
+            let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+            let writer = Arc::new(FailingDeliveryWriter {
+                prompt_prefix: prefix,
+                output: output.clone(),
+                buffer: Arc::new(Mutex::new(saved.to_string())),
+                writes: Arc::new(Mutex::new(Vec::new())),
+                fail_bus_paste_echo: fail_paste,
+                ignore_enter,
+                bus_text_marker: "bus turn fails",
+            });
+            let terminal = ScreenModelBackend::wrap(Arc::new(FailingDeliveryTerminal {
+                output,
+                writer: writer.clone(),
+            }));
+            writer.repaint();
+            while !terminal.contents().contains("precious line 2") {
+                tokio::task::yield_now().await;
+            }
+            terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+            let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+            let profile = HeadedComposerProfile {
+                strategy,
+                append_trailing_newline: strategy == TuiSubmitStrategy::Claude,
+                paste_settle: Duration::from_millis(10),
+                label: "headed raw PTY",
+            };
+            let liveness = LivenessProbeInput { alive: true };
+            let err = write_headed_raw_prompt_with_config(
+                &liveness,
+                terminal.as_ref(),
+                completion.as_ref(),
+                profile,
+                "bus turn fails",
+                false,
+                cfg,
+                None,
+            )
+            .await
+            .expect_err("failing delivery must return Err");
+
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&err).is_none(),
+                "{strategy:?}/{mode}: failure must stay non-deferred: {err}"
+            );
+            assert_eq!(
+                writer.buffer.lock().unwrap().as_str(),
+                saved,
+                "{strategy:?}/{mode}: saved human draft MUST be restored byte-for-byte after post-clear error"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t24_gap3_human_keystroke_during_delivery_preserves_draft_for_explicit_recovery() {
+    let cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(2),
+        paste_commit_timeout: Duration::from_secs(2),
+        submit_verify_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(200),
+        typing_quiet_window: Duration::from_millis(120),
+        restore_empty_timeout: Duration::from_millis(250),
+    };
+
+    // A cursor key and a deliberate clear can both leave an empty composer.
+    {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let writer = Arc::new(SimulatedComposerWriter::new(
+            ">",
+            output.clone(),
+            "saved before non-printing key",
+        ));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        while !terminal
+            .contents()
+            .contains("saved before non-printing key")
+        {
+            tokio::task::yield_now().await;
+        }
+        terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+        // Watch for Enter (\r) of the bus message, then immediately simulate a human non-printing keystroke (Escape/arrow).
+        let watch = tokio::spawn({
+            let writes = writer.writes.clone();
+            let terminal = terminal.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if writes.lock().unwrap().iter().any(|b| b == b"\r") {
+                        terminal.record_human_input();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        let profile = HeadedComposerProfile {
+            strategy: TuiSubmitStrategy::Antigravity,
+            append_trailing_newline: false,
+            paste_settle: Duration::from_millis(15),
+            label: "headed raw PTY",
+        };
+        let liveness = LivenessProbeInput { alive: true };
+        write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "bus message subcase A",
+            false,
+            cfg,
+            None,
+        )
+        .await
+        .expect("delivery should succeed");
+        watch.await.unwrap();
+
+        assert_eq!(
+            writer.current_buffer(),
+            "",
+            "a newer input generation owns the empty composer"
+        );
+        assert_eq!(terminal.saved_drafts(), ["saved before non-printing key"]);
+    }
+
+    // Subcase B: human types brand-new text during delivery -> NEVER overwrite new text AND surface runtime notice!
+    {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let writer = Arc::new(SimulatedComposerWriter::new(
+            "❯",
+            output.clone(),
+            "old saved draft",
+        ));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        while !terminal.contents().contains("old saved draft") {
+            tokio::task::yield_now().await;
+        }
+        terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+        // As soon as Enter (\r) clears the bus message, simulate human typing brand-new text!
+        let watch = tokio::spawn({
+            let writes = writer.writes.clone();
+            let writer = writer.clone();
+            let terminal = terminal.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if writes.lock().unwrap().iter().any(|b| b == b"\r") {
+                        terminal.record_human_input();
+                        writer.set_human_draft("brand new human prompt");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        let profile = HeadedComposerProfile {
+            strategy: TuiSubmitStrategy::Claude,
+            append_trailing_newline: true,
+            paste_settle: Duration::from_millis(15),
+            label: "headed raw PTY",
+        };
+        let liveness = LivenessProbeInput { alive: true };
+        write_headed_raw_prompt_with_config(
+            &liveness,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "bus message subcase B",
+            false,
+            cfg,
+            None,
+        )
+        .await
+        .expect("delivery should succeed");
+        watch.await.unwrap();
+
+        assert_eq!(
+            writer.current_buffer(),
+            "brand new human prompt",
+            "newly typed human text MUST NEVER be overwritten by old draft restore"
+        );
+        let notice = terminal.waiting_delivery_notice().expect(
+            "must explicitly surface a runtime notice when restore is skipped due to new typing",
+        );
+        assert!(
+            notice.to_ascii_lowercase().contains("draft"),
+            "notice must mention the un-restored draft: {notice}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t24_gap4_restore_never_pastes_onto_nonempty_composer_and_surfaces_notice() {
+    let cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(2),
+        paste_commit_timeout: Duration::from_secs(2),
+        submit_verify_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(200),
+        typing_quiet_window: Duration::from_millis(50),
+        restore_empty_timeout: Duration::from_millis(180),
+    };
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+
+    // Custom writer: accepts paste & signals hook submission on Enter, but LEAVES non-empty text in composer!
+    struct NonClearingAfterSubmitWriter {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        completion: Arc<ClaudeTurnCompletion>,
+        buffer: Arc<Mutex<String>>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl NonClearingAfterSubmitWriter {
+        fn repaint(&self) {
+            let buf = self.buffer.lock().unwrap().clone();
+            let frame =
+                format!("\x1b[2J\x1b[H────────────────────\r\n❯ {buf}\r\n────────────────────\r\n");
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+    impl nexus_pty::TerminalWriter for NonClearingAfterSubmitWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                self.buffer
+                    .lock()
+                    .unwrap()
+                    .push_str(inner.trim_end_matches('\n'));
+                self.repaint();
+            } else if bytes == b"\r" {
+                // Signal structured hook submission WITHOUT clearing the composer!
+                self.completion.signal_submission();
+            } else if bytes == [0x0b] || bytes == [0x15] {
+                self.buffer.lock().unwrap().clear();
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+    struct NonClearingTerminal {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        writer: Arc<NonClearingAfterSubmitWriter>,
+    }
+    impl TerminalBackend for NonClearingTerminal {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.output.subscribe(),
+                writer: self.writer.clone(),
+            }
+        }
+        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn current_size(&self) -> Option<(u16, u16)> {
+            Some((120, 30))
+        }
+    }
+
+    let writer = Arc::new(NonClearingAfterSubmitWriter {
+        output: output.clone(),
+        completion: completion.clone(),
+        buffer: Arc::new(Mutex::new("saved human draft".to_string())),
+        writes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let terminal = ScreenModelBackend::wrap(Arc::new(NonClearingTerminal {
+        output,
+        writer: writer.clone(),
+    }));
+    writer.repaint();
+    while !terminal.contents().contains("saved human draft") {
+        tokio::task::yield_now().await;
+    }
+    terminal.record_human_input_at(Instant::now() - Duration::from_secs(10));
+
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Claude,
+        append_trailing_newline: true,
+        paste_settle: Duration::from_millis(10),
+        label: "headed raw PTY",
+    };
+    let liveness = LivenessProbeInput { alive: true };
+    write_headed_raw_prompt_with_config(
+        &liveness,
+        terminal.as_ref(),
+        completion.as_ref(),
+        profile,
+        "bus message stays visible",
+        false,
+        cfg,
+        None,
+    )
+    .await
+    .expect("structured submission should succeed");
+
+    // Composer NEVER cleared -> saved draft MUST NOT be pasted onto the non-empty composer!
+    assert_eq!(
+        writer.buffer.lock().unwrap().as_str(),
+        "bus message stays visible",
+        "saved draft MUST NOT be pasted onto a non-empty composer"
+    );
+    let paste_count = writer
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.starts_with(b"\x1b[200~"))
+        .count();
+    assert_eq!(
+        paste_count, 1,
+        "only the bus message paste may occur; restore paste MUST be refused when composer is non-empty"
+    );
+    let notice = terminal
+        .waiting_delivery_notice()
+        .expect("must surface explicit runtime notice when composer never cleared for restore");
+    assert!(
+        notice.to_ascii_lowercase().contains("draft"),
+        "notice must explain draft could not be restored: {notice}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t24_gap5_live_terminal_socket_emits_waiting_notice_on_hold_and_clears_on_delivery() {
+    use crate::daemon::terminal_socket::{
+        read_terminal_frame, write_terminal_frame, TerminalFrame, TerminalSocketRegistry,
+    };
+
+    let cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(3),
+        paste_commit_timeout: Duration::from_secs(2),
+        submit_verify_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(200),
+        typing_quiet_window: Duration::from_millis(200),
+        restore_empty_timeout: Duration::from_millis(200),
+    };
+    let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+    let writer = Arc::new(SimulatedComposerWriter::new(
+        ">",
+        output.clone(),
+        "[Pasted text #1 +15 lines]",
+    ));
+    let model = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+        output,
+        writer: writer.clone(),
+    }));
+    writer.repaint();
+    while !model.contents().contains("[Pasted text") {
+        tokio::task::yield_now().await;
+    }
+
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId(format!("s_t24_notice_{}", uuid::Uuid::new_v4()));
+    let endpoint = registry.bind(session.clone(), model.clone()).unwrap();
+
+    let mut client = tokio::net::UnixStream::connect(&endpoint.path)
+        .await
+        .unwrap();
+    write_terminal_frame(&mut client, TerminalFrame::Auth(endpoint.token.clone()))
+        .await
+        .unwrap();
+    let hello = read_terminal_frame(&mut client).await.unwrap();
+    assert!(matches!(hello, TerminalFrame::Hello { .. }));
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(15),
+        label: "headed raw PTY",
+    };
+    let liveness = Arc::new(LivenessProbeInput { alive: true });
+    let delivery = tokio::spawn({
+        let liveness = liveness.clone();
+        let model = model.clone();
+        let completion = completion.clone();
+        async move {
+            write_headed_raw_prompt_with_config(
+                liveness.as_ref(),
+                model.as_ref(),
+                completion.as_ref(),
+                profile,
+                "live notice bus message",
+                false,
+                cfg,
+                None,
+            )
+            .await
+        }
+    });
+
+    // Attached terminal client MUST receive a live OSC waiting notice frame (and registry exposes it)!
+    let mut saw_waiting_osc = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), read_terminal_frame(&mut client))
+            .await
+        {
+            Ok(Ok(TerminalFrame::Output(bytes))) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if text.contains("\x1b]0;Nexus:") && text.to_ascii_lowercase().contains("waiting") {
+                    saw_waiting_osc = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_waiting_osc,
+        "attached terminal client must receive a live OSC waiting notice while delivery is held"
+    );
+    assert!(
+        registry
+            .waiting_delivery_notice(&session)
+            .is_some_and(|n| n.to_ascii_lowercase().contains("waiting")),
+        "TerminalSocketRegistry must expose the live waiting notice for runtime inspection"
+    );
+    assert!(
+        writer.writes.lock().unwrap().is_empty(),
+        "emitting live notice to attached viewer must NEVER write bytes to the agent PTY stdin"
+    );
+
+    // Clear the uncertain composer -> bus message delivers AND attached client receives OSC clear frame!
+    writer.set_human_draft("");
+    tokio::time::timeout(Duration::from_secs(3), delivery)
+        .await
+        .expect("bus delivery must finish once composer clears")
+        .unwrap()
+        .expect("delivery must succeed");
+
+    let mut saw_clear_osc = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), read_terminal_frame(&mut client))
+            .await
+        {
+            Ok(Ok(TerminalFrame::Output(bytes))) => {
+                if String::from_utf8_lossy(&bytes).contains("\x1b]0;Nexus\x07") {
+                    saw_clear_osc = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_clear_osc,
+        "attached terminal client must receive the OSC clear frame once the waiting bus message delivers"
+    );
+    assert_eq!(registry.waiting_delivery_notice(&session), None);
+    registry.unbind(&session);
 }
 
 #[tokio::test]
@@ -1694,6 +3647,16 @@ impl HarnessInput for QueuedOperatorInput {
         self.completion
             .observe_hooks(&[submit.clone()], Some(2), true);
         assert!(self.completion.accept_native_user_input(&submit).await);
+        self.completion
+            .accept_transcript_inputs(&[
+                nexus_harness_claude::native::transcript::TranscriptUserInput {
+                    session_id: None,
+                    text: text.to_owned(),
+                    at_ms: None,
+                    end_offset: 2,
+                },
+            ])
+            .await;
         Ok(())
     }
 
@@ -1732,6 +3695,19 @@ async fn check_claude_operator_input(redirect: bool) {
         }),
     );
     assert!(transport.accepts_prompt_while_busy(&session));
+    assert_eq!(
+        transport.busy_input_behavior(&session),
+        nexus_contracts::BusyInputBehavior::NativeComposerQueue
+    );
+    assert_eq!(
+        transport.steer_capability(&session),
+        nexus_contracts::SteerCapability::None
+    );
+    assert_eq!(
+        transport.observe_turn(&session).steer_capability,
+        nexus_contracts::SteerCapability::InterruptAndSend,
+        "explicit operator steer stays separate from ordinary dispatch"
+    );
     assert!(!transport.accepts_prompt_while_busy(&SessionId("foreign".into())));
     let event = nexus_contracts::WsEvent::AgentUpdate {
         session_id: session.clone(),
@@ -1828,6 +3804,16 @@ async fn claude_operator_overlap_preserves_exact_bus_terminal_authority() {
         let old = native_hook("UserPromptSubmit", "bus", 1);
         completion.observe_hooks(&[old.clone()], Some(1), true);
         assert!(completion.accept_native_user_input(&old).await);
+        completion
+            .accept_transcript_inputs(&[
+                nexus_harness_claude::native::transcript::TranscriptUserInput {
+                    session_id: None,
+                    text: "bus".into(),
+                    at_ms: None,
+                    end_offset: 1,
+                },
+            ])
+            .await;
         let operator =
             completion.register_accepted_input("operator", Arc::new(CountAcceptance::default()));
         let id = if same_native_turn { "A" } else { "B" };
@@ -1837,6 +3823,16 @@ async fn claude_operator_overlap_preserves_exact_bus_terminal_authority() {
         );
         completion.observe_hooks(&[new.clone()], Some(2), true);
         assert!(completion.accept_native_user_input(&new).await);
+        completion
+            .accept_transcript_inputs(&[
+                nexus_harness_claude::native::transcript::TranscriptUserInput {
+                    session_id: None,
+                    text: "operator".into(),
+                    at_ms: None,
+                    end_offset: 2,
+                },
+            ])
+            .await;
         operator
             .wait_accepted(Duration::from_millis(10))
             .await
@@ -1901,6 +3897,16 @@ async fn claude_operator_cancel_after_write_releases_receipt_and_next_input_lane
         !completion.accept_native_user_input(&late).await,
         "cancelled caller cannot acquire a late accepted event"
     );
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: None,
+                text: "abandoned".into(),
+                at_ms: None,
+                end_offset: 10,
+            },
+        ])
+        .await;
     assert_eq!(abandoned_observer.count.load(Ordering::SeqCst), 0);
     let next_observer = Arc::new(CountAcceptance::default());
     let next_input = input.clone();
@@ -1919,6 +3925,16 @@ async fn claude_operator_cancel_after_write_releases_receipt_and_next_input_lane
     let receipt = native_hook("UserPromptSubmit", "next", 2);
     completion.observe_hooks(&[receipt.clone()], Some(2), true);
     assert!(completion.accept_native_user_input(&receipt).await);
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: None,
+                text: "next".into(),
+                at_ms: None,
+                end_offset: 20,
+            },
+        ])
+        .await;
     tokio::time::timeout(Duration::from_secs(1), next)
         .await
         .unwrap()
@@ -2018,7 +4034,19 @@ async fn claude_same_pass_terminal_waits_for_its_blocked_accepted_callback() {
     );
     let accept = {
         let completion = completion.clone();
-        tokio::spawn(async move { completion.accept_native_user_input(&submit).await })
+        tokio::spawn(async move {
+            completion.accept_native_user_input(&submit).await;
+            completion
+                .accept_transcript_inputs(&[
+                    nexus_harness_claude::native::transcript::TranscriptUserInput {
+                        session_id: None,
+                        text: "text".into(),
+                        at_ms: None,
+                        end_offset: 10,
+                    },
+                ])
+                .await;
+        })
     };
     observer.entered.acquire().await.unwrap().forget();
     writer.release.add_permits(1);
@@ -2034,32 +4062,6 @@ async fn claude_same_pass_terminal_waits_for_its_blocked_accepted_callback() {
     if !prematurely_finished {
         call.await.unwrap().unwrap();
     }
-}
-
-#[test]
-fn claude_cold_resume_waits_for_a_new_session_start_record() {
-    let supervisor = PtySupervisor::new();
-    let session = SessionId("s_claude_cold_ready".into());
-    let dir = tempfile::tempdir().unwrap();
-    let hook_log = dir.path().join("hooks.jsonl");
-    std::fs::write(&hook_log, "{\"event\":\"SessionStart\",\"payload\":{}}\n").unwrap();
-    let offset = std::fs::metadata(&hook_log).unwrap().len();
-    supervisor
-        .claude_startup_markers
-        .lock()
-        .unwrap()
-        .insert(session.clone(), (hook_log.clone(), offset));
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(hook_log)
-            .unwrap();
-        writeln!(file, "{{\"event\":\"SessionStart\",\"payload\":{{}}}}").unwrap();
-    });
-
-    supervisor.wait_for_claude_startup(&session).unwrap();
 }
 
 #[test]
@@ -2148,7 +4150,14 @@ async fn manual_claude_submit_blocks_transport_until_matching_stop_not_tool_outp
     assert_eq!(transport.active_turn_sessions(), vec![session.clone()]);
     let open = transport.observe_turn(&session);
     assert_eq!(open.state, nexus_contracts::TurnState::NativeOpen);
-    assert_eq!(open.steer_capability, transport.steer_capability(&session));
+    assert_eq!(
+        open.steer_capability,
+        nexus_contracts::SteerCapability::InterruptAndSend
+    );
+    assert_eq!(
+        transport.steer_capability(&session),
+        nexus_contracts::SteerCapability::None
+    );
     assert_ne!(initial.stamp, open.stamp);
     completion.observe_hooks(&[native_hook("PostToolUse", "manual", 2)], Some(2), true);
     assert_eq!(transport.active_turn_sessions(), vec![session.clone()]);
@@ -2173,14 +4182,22 @@ async fn manual_claude_submit_blocks_transport_until_matching_stop_not_tool_outp
 
 #[tokio::test]
 async fn claude_receipt_requires_exact_offset_native_session_and_live_owner() {
+    use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
+    use nexus_harness_claude::native::transcript::TranscriptUserInput;
     let dir = temp_test_dir("receipt-provenance");
     let log = dir.join("hooks.jsonl");
+    let transcript = dir.join("transcript.jsonl");
     let completion = Arc::new(ClaudeTurnCompletion::new(
         Some("native".into()),
         Some(log.clone()),
     ));
     // The historical identical text is on disk before registration, but not yet ingested.
     std::fs::write(&log, vec![b' '; 100]).unwrap();
+    std::fs::write(&transcript, vec![b' '; 100]).unwrap();
+    let t_fid = nexus_harness_claude::native::forwarder::file_identity(
+        &std::fs::symlink_metadata(&transcript).unwrap(),
+    );
+    completion.observe_transcript_source(&transcript, Some(&t_fid), 100);
     let observer = Arc::new(CountAcceptance::default());
     let accepted = completion.register_accepted_input("same", observer.clone());
     let old = native_hook("UserPromptSubmit", "same", 50);
@@ -2199,6 +4216,27 @@ async fn claude_receipt_requires_exact_offset_native_session_and_live_owner() {
     assert!(!completion.accept_native_user_input(&foreign).await);
     assert!(!accepted.was_accepted());
     assert!(completion.accept_native_user_input(&current).await);
+    assert!(!accepted.was_accepted(), "hook alone must not confirm");
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: None,
+            text: "same".into(),
+            at_ms: None,
+            end_offset: 50,
+        }])
+        .await;
+    assert!(
+        !accepted.was_accepted(),
+        "pre-paste transcript offset must not confirm"
+    );
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: None,
+            text: "same".into(),
+            at_ms: None,
+            end_offset: 120,
+        }])
+        .await;
     assert!(accepted.was_accepted());
     assert_eq!(observer.count.load(Ordering::SeqCst), 1);
     let retired = completion.register_accepted_input("late", observer.clone());
@@ -2206,6 +4244,14 @@ async fn claude_receipt_requires_exact_offset_native_session_and_live_owner() {
     let late = native_hook("UserPromptSubmit", "late", 130);
     completion.observe_hooks(&[late.clone()], Some(130), true);
     assert!(!completion.accept_native_user_input(&late).await);
+    completion
+        .accept_transcript_inputs(&[TranscriptUserInput {
+            session_id: None,
+            text: "late".into(),
+            at_ms: None,
+            end_offset: 130,
+        }])
+        .await;
     assert!(!retired.was_accepted());
 }
 
@@ -2320,6 +4366,16 @@ async fn claude_initial_registration_learns_identity_only_from_new_valid_session
         true,
     );
     assert!(completion.accept_native_user_input(&submit).await);
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: None,
+                text: "initial".into(),
+                at_ms: None,
+                end_offset: 10,
+            },
+        ])
+        .await;
     registration.wait(Duration::from_millis(25)).await.unwrap();
     assert_eq!(observer.count.load(Ordering::SeqCst), 1);
 }
@@ -2349,6 +4405,16 @@ async fn claude_initial_registration_accepts_fresh_start_written_before_registra
         completion.accept_native_user_input(&submit).await,
         "the binding floor, not the prompt-write floor, validates SessionStart lineage"
     );
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: None,
+                text: "initial".into(),
+                at_ms: None,
+                end_offset: 10,
+            },
+        ])
+        .await;
     registration.wait(Duration::from_millis(25)).await.unwrap();
 }
 
@@ -2409,6 +4475,16 @@ async fn claude_old_waiter_retains_terminal_when_next_manual_turn_opens() {
     );
     assert!(completion.has_open_turn());
     completion.accept_native_user_input(&submit).await;
+    completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: None,
+                text: "A".into(),
+                at_ms: None,
+                end_offset: 10,
+            },
+        ])
+        .await;
     accepted.wait(Duration::from_millis(25)).await.unwrap();
     assert!(
         completion.has_open_turn(),
@@ -2607,6 +4683,7 @@ impl ShutdownModelFixture {
             admin,
             "default".into(),
             reporting.clone(),
+            None,
         );
         Self {
             _dir: dir,
@@ -2893,6 +4970,8 @@ async fn managed_attachment_fixture() -> (
         native_forwarders: Default::default(),
         raw_stream_writers: Default::default(),
         presence,
+        heartbeat_keeper_shutdown: tokio_util::sync::CancellationToken::new(),
+        heartbeat_keeper: Default::default(),
     };
     (dir, wiring, reporting)
 }
@@ -4562,7 +6641,7 @@ async fn managed_attachment_actual_adoption_captures_owner_before_presence_wait(
 #[derive(Default)]
 struct ClaudeFixtureProcesses {
     raw: Option<Arc<PtySession>>,
-    tmux: Option<Arc<TmuxHarness>>,
+    mux: Option<Arc<MuxHarness>>,
 }
 
 #[cfg(unix)]
@@ -4571,8 +6650,8 @@ impl Drop for ClaudeFixtureProcesses {
         if let Some(raw) = &self.raw {
             let _ = raw.kill();
         }
-        if let Some(tmux) = &self.tmux {
-            let _ = tmux.kill();
+        if let Some(mux) = &self.mux {
+            let _ = mux.kill();
         }
     }
 }
@@ -4603,6 +6682,8 @@ async fn claude_new_forwarder_claim_survives_late_old_track_and_cleanup() {
         native_forwarders: Default::default(),
         raw_stream_writers: Default::default(),
         presence: state.presence.clone(),
+        heartbeat_keeper_shutdown: tokio_util::sync::CancellationToken::new(),
+        heartbeat_keeper: Default::default(),
     };
     let session = SessionId(format!("fixture-{}", uuid::Uuid::new_v4()));
     let args = ["--resume".into(), "native".into()];
@@ -4687,15 +6768,10 @@ async fn claude_new_forwarder_claim_survives_late_old_track_and_cleanup() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_raw_and_tmux_claude_wrappers_require_fresh_native_receipt_and_matching_terminal() {
+async fn real_raw_and_mux_claude_wrappers_require_fresh_native_receipt_and_matching_terminal() {
     use nexus_harness_claude::native::forwarder::forward_once_with_observations;
     use std::io::Write;
-    for (backend, prompt_ids) in [
-        ("raw", true),
-        ("tmux", true),
-        ("raw", false),
-        ("tmux", false),
-    ] {
+    for (backend, prompt_ids) in [("raw", true), ("mux", true), ("raw", false), ("mux", false)] {
         let dir = temp_test_dir(backend);
         let session = SessionId(format!("fixture-{}", uuid::Uuid::new_v4()));
         let paths = ClaudeNativeBridgePaths::new(&dir, &session);
@@ -4706,8 +6782,17 @@ async fn real_raw_and_tmux_claude_wrappers_require_fresh_native_receipt_and_matc
             Some("native".into()),
             Some(paths.hook_log_path.clone()),
         ));
-        // Disposable shell paints a readiness glyph. It is not Claude or provider proof.
-        let script = r"while :; do printf '\033[2J\033[H❯\n'; sleep 0.05; done";
+        // Disposable shell simulates an echoing composer (empty -> shows pasted draft -> clears on
+        // Enter). It is not Claude or provider proof.
+        let script = concat!(
+            "stty -echo; ",
+            "printf '\\033[2J\\033[H❯ \\n────────────────────\\n'; ",
+            "IFS= read -r _; ",
+            "printf '\\033[2J\\033[H❯ same\\n────────────────────\\n'; ",
+            "IFS= read -r _; ",
+            "printf '\\033[2J\\033[H❯ \\n────────────────────\\n'; ",
+            "sleep 30",
+        );
         let mut processes = ClaudeFixtureProcesses::default();
         let native: Arc<dyn HarnessInput> = if backend == "raw" {
             let mut command = CommandBuilder::new("sh");
@@ -4732,19 +6817,28 @@ async fn real_raw_and_tmux_claude_wrappers_require_fresh_native_receipt_and_matc
                 completion: completion.clone(),
             })
         } else {
-            let harness = Arc::new(
-                TmuxHarness::launch(
-                    &session.0,
-                    "sh",
-                    &["-c".into(), script.into()],
-                    dir.to_str().unwrap(),
-                    80,
-                    24,
-                )
-                .unwrap(),
+            let mux_home = dir.join("mux-home");
+            std::fs::create_dir_all(&mux_home).unwrap();
+            let socket_path = nexus_mux::mux_socket_path(&mux_home, &session.0);
+            let mut cfg = nexus_mux::MuxHostConfig::new(
+                &session.0,
+                &mux_home,
+                socket_path,
+                uuid::Uuid::new_v4().to_string(),
+                "sh",
             );
-            processes.tmux = Some(harness.clone());
-            harness
+            cfg.args = vec!["-c".into(), script.into()];
+            cfg.cwd = Some(dir.clone());
+            cfg.cols = 80;
+            cfg.rows = 24;
+            let mux = Arc::new(MuxHarness::spawn_in_process(cfg).await.unwrap());
+            let terminal = ScreenModelBackend::wrap(mux.clone());
+            processes.mux = Some(mux.clone());
+            Arc::new(ClaudeRawPtyInput {
+                input: mux,
+                terminal,
+                completion: completion.clone(),
+            })
         };
         let writer = Arc::new(WrittenHarness {
             input: native,
@@ -4817,6 +6911,19 @@ async fn real_raw_and_tmux_claude_wrappers_require_fresh_native_receipt_and_matc
             stop.as_object_mut().unwrap().remove("prompt_id");
         }
         writeln!(hooks, "{submit}\n{stop}").unwrap();
+        let transcript_row = serde_json::json!({
+            "type": "user",
+            "sessionId": "native",
+            "timestamp": nexus_common::time::format_rfc3339_ns(
+                nexus_common::time::now_ns() + 50_000_000,
+            ),
+            "message": { "role": "user", "content": "same" }
+        });
+        std::fs::write(
+            paths.bridge_dir.join("transcript.jsonl"),
+            format!("{transcript_row}\n"),
+        )
+        .unwrap();
         forward_once_with_observations(
             store,
             session.clone(),
@@ -5025,6 +7132,71 @@ fn opencode_binary_preflight_resolves_path_and_override() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn headed_harness_program_resolution_honors_overrides_accepts_absolute_and_uses_launch_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("agent-cwd");
+    let rel_bin = cwd.join("local-bin");
+    std::fs::create_dir_all(&rel_bin).unwrap();
+
+    let custom_claude = tmp.path().join("custom-claude");
+    let custom_hermes = tmp.path().join("custom-hermes");
+    let rel_agy = rel_bin.join("agy");
+    for bin in [&custom_claude, &custom_hermes, &rel_agy] {
+        std::fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let claude_canon =
+        std::fs::canonicalize(&custom_claude).unwrap_or_else(|_| custom_claude.clone());
+    let hermes_canon =
+        std::fs::canonicalize(&custom_hermes).unwrap_or_else(|_| custom_hermes.clone());
+    let agy_canon = std::fs::canonicalize(&rel_agy).unwrap_or_else(|_| rel_agy.clone());
+
+    let _env = crate::cli::ambient::TestEnvGuard::new(&[
+        ("NEXUS_CLAUDE_BIN", custom_claude.to_str()),
+        ("CLAUDE_CODE_EXECUTABLE", None),
+        ("NEXUS_HERMES_BIN", custom_hermes.to_str()),
+        ("NEXUS_AGY_BIN", None),
+        ("NEXUS_ANTIGRAVITY_BIN", None),
+        ("PATH", Some("local-bin")),
+    ]);
+
+    assert_eq!(
+        resolve_headed_harness_program("claude", "claude", "claude", &cwd).unwrap(),
+        claude_canon.to_string_lossy()
+    );
+    assert_eq!(
+        resolve_headed_harness_program("hermes", "hermes", "hermes", &cwd).unwrap(),
+        hermes_canon.to_string_lossy()
+    );
+    assert_eq!(
+        resolve_headed_harness_program("agy", "agy", "agy", &cwd).unwrap(),
+        agy_canon.to_string_lossy()
+    );
+    // A resolved absolute executable path returned by a harness is allowed (never blocked by
+    // static-string equality against harness.program()).
+    assert_eq!(
+        resolve_headed_harness_program("agy", "agy", rel_agy.to_str().unwrap(), &cwd).unwrap(),
+        agy_canon.to_string_lossy()
+    );
+    // Relative explicit override fails closed.
+    drop(_env);
+    let _bad = crate::cli::ambient::TestEnvGuard::new(&[
+        ("NEXUS_HERMES_BIN", Some("./custom-hermes")),
+        ("PATH", Some("local-bin")),
+    ]);
+    let err = resolve_headed_harness_program("hermes", "hermes", "hermes", &cwd)
+        .expect_err("relative NEXUS_HERMES_BIN must fail closed");
+    assert!(
+        err.to_string().contains("must be an absolute executable path"),
+        "{err}"
+    );
+}
+
 #[test]
 fn opencode_launch_env_reaches_generated_shim_without_ambient_cli() {
     // Other harness fixtures temporarily replace PATH. Hold the shared guard while
@@ -5101,30 +7273,6 @@ await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64
             "raw: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        #[cfg(unix)]
-        {
-            let shell = nexus_pty::tmux_launch_shell_command(
-                "node",
-                &args,
-                tmp.path().to_str().unwrap(),
-                &env,
-            );
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", &shell])
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("NEXUS_CLI", "ambient-wrong")
-                .env("NEXUS_CLIENT_KEY", "wrong-key")
-                .env("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL", "1")
-                .env("NEXUS_SKIP_AGENT_HOOK_INSTALL", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "tmux shell: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
     }
 }
 
@@ -5246,18 +7394,7 @@ fn nexus_runtime_env_preserves_only_daemon_ipc_coordinates() {
 }
 
 #[test]
-fn command_builder_scrubs_inherited_nexus_identity_env() {
-    let _env = crate::cli::ambient::TestEnvGuard::new(&[
-        ("NEXUS_NAME", Some("remy")),
-        ("NEXUS_CLIENT_KEY", Some("wrong-key")),
-        ("NEXUS_AGENT_ID", Some("a_wrong")),
-        ("NEXUS_SESSION_ID", Some("s_wrong")),
-        ("NEXUS_TIER", Some("admin")),
-        ("CLAUDE_CODE_SESSION_ID", Some("claude-wrong")),
-    ]);
-    let mut cmd = CommandBuilder::new("codex");
-    scrub_inherited_nexus_identity_env(&mut cmd);
-
+fn inherited_nexus_identity_env_keys_include_all_identity_vars() {
     for key in [
         "NEXUS_NAME",
         "NEXUS_CLIENT_KEY",
@@ -5266,7 +7403,10 @@ fn command_builder_scrubs_inherited_nexus_identity_env() {
         "NEXUS_TIER",
         "CLAUDE_CODE_SESSION_ID",
     ] {
-        assert!(cmd.get_env(key).is_none(), "{key} leaked into raw pty env");
+        assert!(
+            INHERITED_NEXUS_IDENTITY_ENV_KEYS.contains(&key),
+            "{key} must be scrubbed from mux-host child env"
+        );
     }
 }
 
@@ -5302,7 +7442,7 @@ async fn codex_bridge_options_carry_runtime_store() {
     store.migrate().await.unwrap();
     let supervisor = PtySupervisor::with_runtime_store(store.clone());
 
-    let opts = supervisor.codex_bridge_options("ada", None, Vec::new(), None, false);
+    let opts = supervisor.codex_bridge_options("a_ada", "ada", None, Vec::new(), None, false);
 
     assert!(opts
         .runtime_store
@@ -5315,6 +7455,113 @@ async fn codex_bridge_options_carry_runtime_store() {
 }
 
 #[tokio::test]
+async fn codex_bridge_options_fail_closed_without_a_decision_broker() {
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let supervisor = PtySupervisor::with_runtime_store(store);
+
+    let opts = supervisor.codex_bridge_options("a_ada", "ada", None, Vec::new(), None, false);
+
+    assert!(
+        opts.approvals.is_none(),
+        "no broker attached: Codex approvals decline fail-closed"
+    );
+    assert!(
+        opts.questions.is_none(),
+        "no broker attached: Codex questions stay disabled"
+    );
+    assert!(
+        opts.hook_records.is_none(),
+        "no broker attached: Codex hook record port stays absent"
+    );
+}
+
+#[tokio::test]
+async fn codex_bridge_options_carry_the_agent_scoped_decision_port() {
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let supervisor = PtySupervisor::with_runtime_store(store);
+    let dir = tempfile::tempdir().unwrap();
+    let broker = crate::daemon::hook_decisions::HookDecisionBroker::open(dir.path()).unwrap();
+    supervisor.attach_hook_decisions(broker.clone());
+
+    let opts = supervisor.codex_bridge_options("a_ada", "ada", None, Vec::new(), None, false);
+    let port = opts
+        .approvals
+        .clone()
+        .expect("attached broker reaches the Codex bridge");
+    let hook_record_port = opts
+        .hook_records
+        .clone()
+        .expect("attached broker reaches the Codex bridge as HookRecordPort");
+    let question_port = opts
+        .questions
+        .clone()
+        .expect("attached broker reaches the Codex bridge as QuestionPort");
+    assert_eq!(question_port.agent_id, "a_ada");
+
+    // Verify the wired HookRecordPort persists directly into the daemon broker's durable journal
+    // under the canonical Nexus session_id while preserving Codex threadId provenance.
+    let sample_record = nexus_harness_codex::codex_notification_to_hook_record(
+        "turn/completed",
+        &serde_json::json!({
+            "threadId": "th_codex_provenance",
+            "turn": { "id": "turn-1", "status": "completed" }
+        }),
+        "s_ada",
+        "s_ada",
+        "gen-test-1",
+        1,
+        1_700_000_000_000,
+    )
+    .expect("turn/completed produces a Codex hook record");
+    hook_record_port
+        .append_record(sample_record)
+        .await
+        .expect("broker HookRecordPort persists Codex record");
+    let persisted = broker.read_hook_records().expect("read broker hook records");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].harness, "codex");
+    assert_eq!(persisted[0].session_id, "s_ada");
+    assert_eq!(persisted[0].event, "turn/completed");
+    assert_eq!(persisted[0].payload["threadId"], "th_codex_provenance");
+
+    let request = nexus_harness_core::PermissionRequestRecord {
+        request_id: "req_t473_unit".into(),
+        session_id: "s_ada".into(),
+        runtime_id: "s_ada".into(),
+        harness: "codex".into(),
+        mode: nexus_harness_core::HarnessMode::AppServer,
+        tool_call_id: "item-1".into(),
+        tool_title: Some("Run command: ls".into()),
+        options: vec![nexus_harness_core::PermissionOptionSpec {
+            option_id: "allow_once".into(),
+            name: "Allow once".into(),
+            kind: nexus_harness_core::PermissionOptionKindSpec::AllowOnce,
+        }],
+        deadline_ms: Some(50),
+        raw_input: None,
+    };
+    let waiter = tokio::spawn(async move { port.request_permission(request).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let item = loop {
+        if let Some(item) = broker.open_pending_for_session("s_ada").into_iter().next() {
+            break item;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "offer never opened");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(
+        item.agent_id, "a_ada",
+        "offer is attributed to the launching agent"
+    );
+    assert!(
+        waiter.await.unwrap().is_err(),
+        "unanswered offer fails closed at its deadline"
+    );
+}
+
+#[tokio::test]
 async fn codex_bridge_options_carry_gateway_tool_observation_sink() {
     let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -5322,7 +7569,7 @@ async fn codex_bridge_options_carry_gateway_tool_observation_sink() {
     let mut rx = publisher.subscribe();
     let supervisor = PtySupervisor::with_runtime_store_and_gateway_stream(store, Some(publisher));
 
-    let opts = supervisor.codex_bridge_options("ada", None, Vec::new(), None, false);
+    let opts = supervisor.codex_bridge_options("a_ada", "ada", None, Vec::new(), None, false);
     let sink = opts
         .tool_observations
         .as_ref()
@@ -5357,7 +7604,7 @@ async fn codex_bridge_options_carry_gateway_tool_observation_sink() {
 }
 
 #[tokio::test]
-async fn persist_codex_tmux_state_updates_runtime_state() {
+async fn clear_codex_tmux_state_clears_legacy_runtime_state() {
     let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let supervisor = PtySupervisor::with_runtime_store(store.clone());
@@ -5374,19 +7621,19 @@ async fn persist_codex_tmux_state_updates_runtime_state() {
     })
     .await
     .unwrap();
-
-    supervisor
-        .persist_codex_tmux_state(&session, Some("/tmp/tmux.sock"), "nexus-s_codex_tmux")
+    repo.set_tmux(&session, Some("/tmp/tmux.sock"), "nexus-s_codex_tmux")
         .await
         .unwrap();
+
+    supervisor.clear_codex_tmux_state(&session).await.unwrap();
 
     let state = repo
         .find_by_runtime_id(&session)
         .await
         .unwrap()
         .expect("runtime state");
-    assert_eq!(state.tmux_socket.as_deref(), Some("/tmp/tmux.sock"));
-    assert_eq!(state.tmux_session.as_deref(), Some("nexus-s_codex_tmux"));
+    assert!(state.tmux_socket.is_none());
+    assert!(state.tmux_session.is_none());
 }
 
 #[tokio::test]
@@ -5487,7 +7734,7 @@ async fn launch_stores_raw_runtime_behind_pty_backend_handle() {
         .await
         .unwrap();
 
-    assert_eq!(supervisor.pty_backend_kind(&session), Some("raw"));
+    assert_eq!(supervisor.pty_backend_kind(&session), Some("mux"));
     assert!(
         supervisor.pty_output(&session).is_some(),
         "raw PTY backend handle should remain available through the backend map"
@@ -5786,7 +8033,7 @@ async fn kill_removes_terminal_socket_endpoint() {
     assert!(endpoint.path.exists());
     #[cfg(windows)]
     assert!(endpoint.path.to_string_lossy().starts_with(r"\\.\pipe\"));
-    assert_eq!(supervisor.pty_backend_kind(&session), Some("raw"));
+    assert_eq!(supervisor.pty_backend_kind(&session), Some("mux"));
 
     assert!(supervisor.kill(&session));
 
@@ -5804,42 +8051,48 @@ fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
 
-/// A program that prints one line to its terminal and exits non-zero — a stand-in for the
-/// OpenCode serve shim crashing during boot.
-fn crashing_pty_command(message: &str) -> CommandBuilder {
-    #[cfg(windows)]
-    {
-        let mut cmd = CommandBuilder::new("cmd.exe");
-        cmd.args(["/D", "/C", &format!("echo {message}& exit 1")]);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = CommandBuilder::new("sh");
-        cmd.args(["-c", &format!("echo '{message}'; exit 1")]);
-        cmd
-    }
-}
-
 #[tokio::test]
 async fn raw_opencode_ready_wait_reports_last_screen_output_when_shim_exits() {
-    let size = PtySize {
-        rows: 24,
-        cols: 80,
-        pixel_width: 0,
-        pixel_height: 0,
+    let dir = temp_test_dir("opencode-crash");
+    let mux_home = dir.join("mux-home");
+    std::fs::create_dir_all(&mux_home).unwrap();
+    let session_id = format!("s_opencode_crash_{}", std::process::id());
+    let socket_path = nexus_mux::mux_socket_path(&mux_home, &session_id);
+    let (prog, args) = if cfg!(windows) {
+        (
+            "cmd.exe",
+            vec![
+                "/D".to_string(),
+                "/C".to_string(),
+                "echo serve boom: ENOENT& exit 1".to_string(),
+            ],
+        )
+    } else {
+        (
+            "sh",
+            vec![
+                "-c".to_string(),
+                "echo 'serve boom: ENOENT'; exit 1".to_string(),
+            ],
+        )
     };
-    let pty =
-        Arc::new(PtySession::spawn(crashing_pty_command("serve boom: ENOENT"), size).unwrap());
-    let screen = ScreenModelBackend::wrap(pty.clone());
-    let ready_path = std::env::temp_dir().join(format!(
-        "nexus-opencode-ready-never-{}.json",
-        std::process::id()
-    ));
+    let mut cfg = nexus_mux::MuxHostConfig::new(
+        &session_id,
+        &mux_home,
+        socket_path,
+        uuid::Uuid::new_v4().to_string(),
+        prog,
+    );
+    cfg.args = args;
+    cfg.cols = 80;
+    cfg.rows = 24;
+    let mux = Arc::new(MuxHarness::spawn_in_process(cfg).await.unwrap());
+    let screen = ScreenModelBackend::wrap(mux.clone());
+    let ready_path = dir.join("ready.json");
     let _ = std::fs::remove_file(&ready_path);
 
     let err = wait_for_opencode_plugin_ready_raw(
-        pty.as_ref(),
+        mux.as_ref(),
         screen.as_ref(),
         &ready_path,
         Duration::from_secs(10),
@@ -5849,7 +8102,7 @@ async fn raw_opencode_ready_wait_reports_last_screen_output_when_shim_exits() {
 
     assert!(
         err.starts_with(
-            "raw PTY exited before OpenCode plugin reported ready; last screen output: "
+            "mux PTY exited before OpenCode plugin reported ready; last screen output: "
         ),
         "{err}"
     );
@@ -5857,6 +8110,8 @@ async fn raw_opencode_ready_wait_reports_last_screen_output_when_shim_exits() {
         err.contains("serve boom: ENOENT"),
         "the operator-facing error must carry what the shim printed: {err}"
     );
+    let _ = mux.kill();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -5949,6 +8204,406 @@ struct RootModelFixture {
     _dir: tempfile::TempDir,
 }
 
+// This control observes existing pre-prepare libsql traces, before a connection is held.
+// Its holds are test-local: no boot readiness export or production scheduling seam is needed.
+struct FreshLaunchBootControl {
+    start: std::time::Instant,
+    sequence: AtomicUsize,
+    boot_seen: std::sync::atomic::AtomicBool,
+    owner_seen: std::sync::atomic::AtomicBool,
+    pass_seen: std::sync::atomic::AtomicBool,
+    reached: std::sync::mpsc::Sender<&'static str>,
+    release: (Mutex<(bool, bool)>, std::sync::Condvar),
+}
+
+impl FreshLaunchBootControl {
+    fn note(&self, stage: &'static str) {
+        eprintln!(
+            "FRESH-LAUNCH-BOOT seq={} elapsed_us={} stage={stage}",
+            self.sequence.fetch_add(1, Ordering::AcqRel),
+            self.start.elapsed().as_micros()
+        );
+    }
+
+    fn hold(&self, boot: bool) {
+        let seen = if boot {
+            &self.boot_seen
+        } else {
+            &self.owner_seen
+        };
+        if seen.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let stage = if boot {
+            "boot-initial-presence-held"
+        } else {
+            "owner-post-claim-projection-held"
+        };
+        self.note(stage);
+        let _ = self.reached.send(stage);
+        let release = self.release.0.lock().unwrap();
+        let (release, deadline) = self
+            .release
+            .1
+            .wait_timeout_while(release, Duration::from_secs(20), |release| {
+                !(if boot { release.0 } else { release.1 })
+            })
+            .unwrap();
+        assert!(
+            !deadline.timed_out() || if boot { release.0 } else { release.1 },
+            "SETUP: bounded trace hold expired at {stage}"
+        );
+        self.note(if boot {
+            "boot-initial-presence-released"
+        } else {
+            "owner-projection-released"
+        });
+    }
+
+    fn release(&self, boot: bool) {
+        let mut release = self.release.0.lock().unwrap();
+        if boot {
+            release.0 = true;
+        } else {
+            release.1 = true;
+        }
+        self.release.1.notify_all();
+    }
+}
+
+struct FreshLaunchBootRelease(Arc<FreshLaunchBootControl>);
+impl Drop for FreshLaunchBootRelease {
+    fn drop(&mut self) {
+        self.0.release(true);
+        self.0.release(false);
+    }
+}
+
+#[derive(Default)]
+struct FreshLaunchSqlMessage(Option<String>);
+impl tracing::field::Visit for FreshLaunchSqlMessage {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = Some(value.into());
+        }
+    }
+}
+
+struct FreshLaunchBootSubscriber(Arc<FreshLaunchBootControl>);
+impl tracing::Subscriber for FreshLaunchBootSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("libsql") && *metadata.level() == tracing::Level::TRACE
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut fields = FreshLaunchSqlMessage::default();
+        event.record(&mut fields);
+        let Some(message) = fields.0 else {
+            return;
+        };
+        // Match static placeholder SQL only; never print SQL, bound values, or backtraces.
+        if !message.starts_with("preparing `") {
+            return;
+        }
+        let boot = message.contains("FROM routing_threads WHERE archived_at IS NULL")
+            && !self.0.boot_seen.load(Ordering::Acquire);
+        let owner = message.contains("FROM agent_runtimes WHERE runtime_id = ?1")
+            && !self.0.owner_seen.load(Ordering::Acquire);
+        let pass = message.contains("AND ?1 - COALESCE(last_heartbeat, created_at) > ?2")
+            && !self.0.pass_seen.load(Ordering::Acquire);
+        if !boot && !owner && !pass {
+            return;
+        }
+        let stack = std::backtrace::Backtrace::force_capture().to_string();
+        if boot
+            && stack.contains("restore_minimal_thread_routing_once")
+            && stack.contains("spawn_boot_respawn")
+        {
+            self.0.hold(true);
+        } else if owner
+            && stack.contains("model_reporting::Inner::run_owner")
+            && stack.contains("project_runtime_binding")
+        {
+            self.0.hold(false);
+        } else if pass
+            && stack.contains("stale_online_rows")
+            && stack.contains("spawn_boot_respawn")
+            && !self.0.pass_seen.swap(true, Ordering::AcqRel)
+        {
+            // Nonblocking, branch-free evidence that the actual boot presume-dead attempt
+            // returned. Unlike polling for retirement, this also completes on the fixed path.
+            self.0
+                .note("boot-presume-dead-pass-completed-at-stale-read");
+            let _ = self
+                .0
+                .reached
+                .send("boot-presume-dead-pass-completed-at-stale-read");
+        }
+    }
+}
+
+async fn fresh_launch_boot_stage(
+    received: &std::sync::mpsc::Receiver<&'static str>,
+    expected: &'static str,
+) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match received.try_recv() {
+                Ok(stage) => {
+                    assert_eq!(stage, expected, "SETUP: unexpected ordered stage");
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                Err(error) => panic!("SETUP: stage {expected} channel closed: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("SETUP: stage {expected} timed out"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boot_presume_dead_preserves_fresh_launch_captured_observer() {
+    use futures::FutureExt;
+    use nexus_agent::adapter::{AcpModelMetadataDialect, AdapterModelReportingProfile};
+    use nexus_contracts::{ModelEvidenceCapability, ModelObservationSource, ModelReportBackend};
+    use nexus_store::repos::{AgentRuntimes, Sessions};
+    use std::panic::AssertUnwindSafe;
+    const CHILD: &str = "NEXUS_FRESH_LAUNCH_BOOT_CHILD";
+    const TEST: &str =
+        "daemon::pty_supervisor::tests::boot_presume_dead_preserves_fresh_launch_captured_observer";
+    if std::env::var_os(CHILD).is_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(scratch.path().join("nexus")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HOME", scratch.path())
+            .env("NEXUS_HOME", scratch.path().join("nexus"))
+            .env("TMPDIR", "/tmp")
+            .env("PATH", "/usr/bin:/bin")
+            .env(CHILD, "1")
+            .args(["--exact", TEST, "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("SETUP: isolated test child");
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(35) {
+            tokio::task::yield_now().await;
+        }
+        let timed_out = child.try_wait().unwrap().is_none();
+        if timed_out {
+            child.kill().unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        eprintln!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!timed_out, "SETUP: isolated child watchdog expired");
+        assert!(
+            output.status.success(),
+            "desired-success regression child: {}",
+            output.status
+        );
+        return;
+    }
+
+    let (sender, received) = std::sync::mpsc::channel();
+    let control = Arc::new(FreshLaunchBootControl {
+        start: std::time::Instant::now(),
+        sequence: AtomicUsize::new(1),
+        boot_seen: std::sync::atomic::AtomicBool::new(false),
+        owner_seen: std::sync::atomic::AtomicBool::new(false),
+        pass_seen: std::sync::atomic::AtomicBool::new(false),
+        reached: sender,
+        release: (Mutex::new((false, false)), std::sync::Condvar::new()),
+    });
+    let release = FreshLaunchBootRelease(control.clone());
+    tracing::subscriber::set_global_default(FreshLaunchBootSubscriber(control.clone())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let native = Arc::new(RootModelAdapter {
+        carrier: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+        park: std::sync::atomic::AtomicBool::new(false),
+        missing_root: std::sync::atomic::AtomicBool::new(false),
+    });
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = nexus_agent::AdapterRegistry::new();
+    let n = native.clone();
+    let calls = factory_calls.clone();
+    registry.register_observed(
+        &hid("other"),
+        Arc::new(move |ctx| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            *n.carrier.lock().unwrap() = ctx.model_reporting;
+            n.clone()
+        }),
+        AdapterModelReportingProfile::new(
+            ModelReportBackend::new("root-fixture").unwrap(),
+            ModelEvidenceCapability::Supported,
+            ModelEvidenceCapability::Unsupported,
+            ModelEvidenceCapability::Unsupported,
+            AcpModelMetadataDialect::ConfigOptions {
+                source: ModelObservationSource::new("root-fixture-config").unwrap(),
+            },
+        )
+        .unwrap(),
+    );
+    let state = crate::daemon::AppState::wire_with_registry(
+        Arc::new(daemon.compatibility_store()),
+        &nexus_common::Config::default(),
+        registry,
+    );
+    let mut launch = None;
+    let proof = AssertUnwindSafe(async {
+        tokio::time::timeout(Duration::from_secs(8), state.wait_for_runtime_identity_ready())
+            .await.expect("SETUP: ingress readiness deadline").expect("SETUP: ingress readiness");
+        control.note("existing-runtime-identity-ingress-ready");
+        fresh_launch_boot_stage(&received, "boot-initial-presence-held").await;
+        let req = serde_json::from_value(serde_json::json!({
+            "kind":"other", "name":"fresh-boot-root", "headless":true,
+            "cwd":dir.path().to_str().unwrap(), "project":"default"
+        })).unwrap();
+        let launched = state.clone();
+        launch = Some(tokio::spawn(async move { launched.launch_agent(req, "default", None).await }));
+        fresh_launch_boot_stage(&received, "owner-post-claim-projection-held").await;
+        let mut rows = state.store.identity_conn().query(
+            "SELECT runtime_id FROM agent_runtimes", (),
+        ).await.unwrap();
+        let runtime: String = rows.next().await.unwrap().expect("SETUP: fresh claimed runtime").get(0).unwrap();
+        assert!(rows.next().await.unwrap().is_none(), "SETUP: one original runtime");
+        drop(rows);
+        let before = AgentRuntimes::new(&state.store).find_by_runtime_id(&runtime).await.unwrap().unwrap();
+        let token = before.model_observer_token.as_ref().expect("SETUP: committed observer");
+        assert!(!token.is_empty(), "SETUP: nonempty observer");
+        assert!(before.active && before.stopped_at.is_none(), "SETUP: active unstopped claim");
+        let session = SessionId(runtime.clone());
+        assert!(!state.presence.registry().is_present(&session), "SETUP: transport absent before native construction");
+        assert_eq!(factory_calls.load(Ordering::Acquire), 0, "SETUP: factory not reached");
+        use sha2::{Digest, Sha256};
+        let fingerprint = format!("{:x}", Sha256::digest(token.as_bytes()));
+        control.note("fresh-runtime-committed-before-native-construction");
+        eprintln!("FRESH-LAUNCH-BOOT runtime_id={runtime} agent_id={} observer_sha256={fingerprint} active=true stopped=false transport_present=false factory_calls=0", before.agent_id);
+        control.release(true);
+        fresh_launch_boot_stage(&received, "boot-presume-dead-pass-completed-at-stale-read").await;
+        let after_pass = AgentRuntimes::new(&state.store).find_by_runtime_id(&runtime).await.unwrap().unwrap();
+        let presence = Sessions::new(&state.store).find_by_session_id(&session).await.unwrap().unwrap().presence;
+        assert!(!state.presence.registry().is_present(&session), "SETUP: owner still held before native open");
+        assert_eq!(factory_calls.load(Ordering::Acquire), 0, "SETUP: factory still not reached");
+        control.note("same-runtime-after-actual-boot-pass-before-owner-release");
+        eprintln!("FRESH-LAUNCH-BOOT runtime_id={runtime} agent_id={} prior_observer_sha256={fingerprint} observer_present={} observer_unchanged={} active={} stopped={} presence={} transport_present=false factory_calls=0", after_pass.agent_id, after_pass.model_observer_token.is_some(), after_pass.model_observer_token == before.model_observer_token, after_pass.active, after_pass.stopped_at.is_some(), presence.as_deref().unwrap_or("none"));
+        (before, after_pass, presence)
+    }).catch_unwind().await;
+    // Release BOTH controls on success, setup assertion failure, or unwind, before cleanup.
+    drop(release);
+    let mut launch_task_failed = false;
+    let original = if let Some(mut task) = launch {
+        match tokio::time::timeout(Duration::from_secs(8), &mut task).await {
+            Ok(Ok(result)) => Some(result),
+            Ok(Err(_)) => {
+                launch_task_failed = true;
+                None
+            }
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                launch_task_failed = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(Err(error)) = &original {
+        control.note("original-launch-returned-error");
+        eprintln!("FRESH-LAUNCH-BOOT original_launch_error={}", error.message);
+    }
+    let final_row = if let Ok((before, _, _)) = &proof {
+        AgentRuntimes::new(&state.store)
+            .find_by_runtime_id(&before.runtime_id)
+            .await
+            .unwrap()
+    } else {
+        None
+    };
+    let final_factory_calls = factory_calls.load(Ordering::Acquire);
+    let final_native_calls = native.calls.load(Ordering::Acquire);
+    let teardown = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.teardown_owned_transports_for_shutdown(),
+    )
+    .await;
+    let drain = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.drain_model_reporting_for_shutdown(Duration::from_secs(2)),
+    )
+    .await;
+    eprintln!(
+        "FRESH-LAUNCH-BOOT cleanup_teardown_completed={} cleanup_model_drain_settled={}",
+        teardown.is_ok(),
+        matches!(&drain, Ok(Ok(())))
+    );
+    let (before, after_pass, presence) = match proof {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error),
+    };
+    assert!(!launch_task_failed, "SETUP: original launch task panicked or exceeded completion deadline; controls released and cleanup attempted");
+    let launched = original
+        .expect("SETUP: original launch was started")
+        .unwrap_or_else(|error| {
+            panic!(
+                "fresh launch must survive actual boot presume-dead with its captured observer: {}",
+                error.message
+            )
+        });
+    assert_eq!(
+        launched.session_id.0, before.runtime_id,
+        "same original launch, never retry"
+    );
+    assert!(
+        after_pass.active && after_pass.stopped_at.is_none(),
+        "boot must preserve the fresh runtime"
+    );
+    assert!(
+        after_pass.model_observer_token == before.model_observer_token,
+        "boot must preserve the captured observer"
+    );
+    assert_ne!(presence.as_deref(), Some("offline"));
+    let final_row = final_row.expect("same original row after launch");
+    assert!(final_row.active && final_row.stopped_at.is_none());
+    assert!(
+        final_row.model_observer_token == before.model_observer_token,
+        "same captured observer after launch"
+    );
+    assert_eq!(final_factory_calls, 1);
+    assert_eq!(final_native_calls, 1);
+    teardown.expect("owned transport teardown must finish, not be abandoned");
+    drain
+        .expect("model drain deadline")
+        .expect("model drain must settle");
+}
+
 impl RootModelFixture {
     async fn new(observed: bool) -> Self {
         use nexus_agent::adapter::{AcpModelMetadataDialect, AdapterModelReportingProfile};
@@ -6037,6 +8692,222 @@ impl RootModelFixture {
     }
 }
 
+// Pre-wire seeds exercise the real boot path, including restored directory rows whose birth
+// timestamp is new even though their owned runtime/capsule predates ingress.
+#[tokio::test(flavor = "current_thread")]
+async fn boot_presume_dead_retires_recent_preboot_and_newly_reconstructed_directory_rows() {
+    use futures::FutureExt;
+    use nexus_contracts::model_report::{
+        ModelEvidenceCapability, ModelEvidenceSlot, ModelReportBackend, RuntimeModelReport,
+    };
+    use nexus_store::repos::{
+        identity_sessions::NewIdentitySession, AgentRuntimes, Agents, IdentitySessions, NewAgent,
+        NewAgentRuntime, NewSession, Sessions,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let recent = nexus_common::now();
+    for id in ["preboot", "reconstructed"] {
+        let agent = format!("a_{id}");
+        let runtime = format!("s_{id}");
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: agent.clone(),
+                project: "default".into(),
+                name: Some(id.into()),
+                default_harness: Some("other".into()),
+                role: None,
+                tier: None,
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: runtime.clone(),
+                agent_id: agent.clone(),
+                harness: "other".into(),
+                cwd: None,
+                transport: None,
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        IdentitySessions::new(&store)
+            .upsert(NewIdentitySession {
+                runtime_id: runtime.clone(),
+                agent_id: agent.clone(),
+                project: "default".into(),
+                harness: "other".into(),
+                mode: "headless".into(),
+                backend: None,
+                cwd: None,
+                native_resume_key: Some(format!("native-{id}")),
+                client_key: Some(format!("key-{id}")),
+            })
+            .await
+            .unwrap();
+        let unknown = ModelEvidenceSlot::Unknown {
+            capability: ModelEvidenceCapability::Supported,
+            reason: None,
+        };
+        assert!(AgentRuntimes::new(&store)
+            .claim_model_observer(
+                &runtime,
+                &agent,
+                None,
+                "preboot-observer",
+                &RuntimeModelReport {
+                    backend: ModelReportBackend::new("preboot-fixture").unwrap(),
+                    observer_active: false,
+                    report_revision: 1,
+                    configured: unknown.clone(),
+                    turn_selected: unknown.clone(),
+                    response_reported: unknown,
+                    telemetry: None,
+                },
+            )
+            .await
+            .unwrap());
+        if id == "preboot" {
+            Sessions::new(&store)
+                .create(NewSession {
+                    session_id: SessionId(runtime.clone()),
+                    name: Some(id.into()),
+                    agent: Some("other".into()),
+                    kind: "agent".into(),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: None,
+                    client_key: Some(format!("key-{id}")),
+                    cwd: None,
+                    project: "default".into(),
+                    transport: None,
+                })
+                .await
+                .unwrap();
+            Sessions::new(&store)
+                .set_agent_id(&SessionId(runtime.clone()), &agent)
+                .await
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET created_at=1,last_heartbeat=?1",
+                    [recent],
+                )
+                .await
+                .unwrap();
+        }
+    }
+    store
+        .identity_conn()
+        .execute(
+            "UPDATE agent_runtimes SET started_at=1,last_heartbeat=?1",
+            [recent],
+        )
+        .await
+        .unwrap();
+    for runtime in ["s_preboot", "s_reconstructed"] {
+        let row = AgentRuntimes::new(&store)
+            .find_by_runtime_id(runtime)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.active && row.stopped_at.is_none() && row.model_observer_token.is_some());
+    }
+    assert!(Sessions::new(&store)
+        .find_by_session_id(&"s_reconstructed".into())
+        .await
+        .unwrap()
+        .is_none());
+    let state = crate::daemon::AppState::wire_with_registry(
+        store.clone(),
+        &nexus_common::Config::default(),
+        nexus_agent::AdapterRegistry::new(),
+    );
+    let mut events = state.ws.subscribe();
+    let proof = std::panic::AssertUnwindSafe(async {
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let mut retired = std::collections::HashSet::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while retired.len() < 2 {
+                let notification = events.recv().await.unwrap();
+                let event: nexus_contracts::WsEvent =
+                    serde_json::from_value(notification.params.unwrap()).unwrap();
+                if let nexus_contracts::WsEvent::AgentStatus {
+                    session_id,
+                    presence: nexus_contracts::Presence::Offline,
+                    ..
+                } = event
+                {
+                    assert!(["s_preboot", "s_reconstructed"].contains(&session_id.0.as_str()));
+                    assert!(retired.insert(session_id));
+                }
+            }
+        })
+        .await
+        .expect("actual boot must publish both offline facts despite recent heartbeat/birth");
+        for runtime in ["s_preboot", "s_reconstructed"] {
+            let row = AgentRuntimes::new(&store)
+                .find_by_runtime_id(runtime)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.runtime_id, runtime);
+            assert!(!row.active && row.stopped_at.is_some());
+            assert_eq!(row.presence.as_deref(), Some("offline"));
+            assert!(row.model_observer_token.is_none());
+            assert_eq!(
+                row.last_heartbeat,
+                Some(recent),
+                "not a stale-TTL retirement"
+            );
+            let session = Sessions::new(&store)
+                .find_by_session_id(&runtime.into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session.presence.as_deref(), Some("offline"));
+            if runtime == "s_preboot" {
+                assert_eq!(session.created_at, 1);
+                assert_eq!(session.last_heartbeat, Some(recent));
+                assert!(session.transport.is_none());
+            } else {
+                assert!(
+                    session.created_at >= recent,
+                    "restored session birth is this boot, not runtime age"
+                );
+                assert!(session.last_heartbeat.is_none());
+            }
+            assert!(!state.presence.registry().is_present(&runtime.into()));
+        }
+    })
+    .catch_unwind()
+    .await;
+    let teardown = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.teardown_owned_transports_for_shutdown(),
+    )
+    .await;
+    let drain = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.drain_model_reporting_for_shutdown(Duration::from_secs(2)),
+    )
+    .await;
+    if let Err(error) = proof {
+        std::panic::resume_unwind(error);
+    }
+    teardown.expect("owned teardown completed");
+    drain
+        .expect("model drain deadline")
+        .expect("model drain completed");
+}
+
 #[tokio::test]
 async fn root_model_stages_before_native_then_activates_exact_success_and_hot_reuses() {
     let f = RootModelFixture::new(true).await;
@@ -6054,12 +8925,59 @@ async fn root_model_stages_before_native_then_activates_exact_success_and_hot_re
         report.configured,
         nexus_contracts::ModelEvidenceSlot::Unknown { .. }
     ));
-    // This caller reaches the existing per-runtime revive mutex before any DB/constructor work.
-    let mut contender = Box::pin(f.state.ensure_live_row(f.row().await));
-    assert!(futures::poll!(contender.as_mut()).is_pending());
+    // Under two-stage revive, `task` drops `LifecycleLease` before `open_session()` while
+    // retaining the per-runtime spawn slot. A single-polled local `Box::pin` contender would
+    // acquire `LifecycleLease` inside `hold_automatic_supervision` and park unpolled across a
+    // DB await, deadlocking `task`'s post-open `acquire_revive_gate`. Spawn the contender as a
+    // real concurrent task so it finishes pre-spawn checks, drops `LifecycleLease`, and parks
+    // deterministically behind `task` on the per-runtime spawn gate.
+    let contender_row = f.row().await;
+    let contender_agent_id = contender_row.agent_id.clone();
+    let contender_state = f.state.clone();
+    let contender =
+        tokio::spawn(async move { contender_state.ensure_live_row(contender_row).await });
+    let waited = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if f.state
+                .runtime_revive_gate
+                .spawn_slot_holders(contender_agent_id.as_deref(), &f.session)
+                >= 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if waited.is_err() {
+        f.native.release.add_permits(1);
+        panic!("contender did not reach per-runtime revive spawn gate within 2s");
+    }
+    assert!(
+        !contender.is_finished(),
+        "contender must remain queued behind the in-flight native open"
+    );
+    assert_eq!(
+        f.native.calls.load(Ordering::SeqCst),
+        1,
+        "queued contender must not trigger a second native open"
+    );
+    assert_eq!(
+        f.runtime().await.model_observer_token,
+        staged.model_observer_token,
+        "queued contender must not disturb the staged observer claim"
+    );
     f.native.release.add_permits(1);
-    task.await.unwrap().unwrap();
-    contender.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("in-flight open completed after native gate release")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), contender)
+        .await
+        .expect("queued contender completed after in-flight open published")
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if f.runtime().await.model_report.is_some_and(|r| {
@@ -6246,4 +9164,5020 @@ async fn root_model_captured_foreign_session_binding_rejects_before_context_or_c
     assert_eq!(before.model_report_revision, after.model_report_revision);
     assert_eq!(before.model_observer_token, after.model_observer_token);
     f.drain().await;
+}
+
+#[tokio::test]
+async fn fault1_prompt_timeout_defers_while_alive_and_fails_when_dead() {
+    let short_cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_millis(120),
+        paste_commit_timeout: Duration::from_millis(120),
+        submit_verify_timeout: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(50),
+        typing_quiet_window: Duration::from_millis(20),
+        restore_empty_timeout: Duration::from_millis(120),
+    };
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(10),
+        label: "headed raw PTY",
+    };
+
+    // 1. Live PTY whose prompt has not rendered yet -> MUST defer pre-entry (zero bytes written)
+    //    and surface a waiting notice instead of returning a terminal contract error.
+    {
+        let alive = LivenessProbeInput { alive: true };
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let terminal = ScreenModelBackend::wrap(Arc::new(EchoingComposerTerminal {
+            output: output.clone(),
+            writer: Arc::new(EchoingComposerWriter {
+                prompt_prefix: ">",
+                output: output.clone(),
+                writes: writes.clone(),
+                echo_paste: true,
+                clear_on_enter: true,
+            }),
+        }));
+        output
+            .send(b"Antigravity starting up...\r\nLoading workspace...\r\n".to_vec())
+            .unwrap();
+        while !terminal.contents().contains("Loading workspace") {
+            tokio::task::yield_now().await;
+        }
+        let err = write_headed_raw_prompt_with_config(
+            &alive,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "hold while starting",
+            false,
+            short_cfg,
+            None,
+        )
+        .await
+        .expect_err("missing prompt while alive must defer");
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "live PTY prompt timeout must return pre-entry deferred error, got: {err}"
+        );
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "pre-entry deferral must write zero bytes to PTY"
+        );
+        assert!(
+            terminal
+                .waiting_delivery_notice()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("waiting")),
+            "live PTY prompt timeout must set waiting_delivery_notice"
+        );
+    }
+
+    // 2. Dead PTY (`is_alive() == false`) -> MUST fail terminally (NOT deferred).
+    {
+        let dead = LivenessProbeInput { alive: false };
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let terminal = ScreenModelBackend::wrap(Arc::new(EchoingComposerTerminal {
+            output: output.clone(),
+            writer: Arc::new(EchoingComposerWriter {
+                prompt_prefix: ">",
+                output,
+                writes,
+                echo_paste: true,
+                clear_on_enter: true,
+            }),
+        }));
+        let err = write_headed_raw_prompt_with_config(
+            &dead,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "dead runtime must fail",
+            false,
+            short_cfg,
+            None,
+        )
+        .await
+        .expect_err("dead PTY must fail");
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_none(),
+            "dead PTY must NEVER return pre-entry deferred error: {err}"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("exited"),
+            "dead PTY error should report exit, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fault1_signin_screen_fast_exits_with_operator_action_deferred_and_zero_pty_bytes() {
+    let long_cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(5),
+        paste_commit_timeout: Duration::from_millis(200),
+        submit_verify_timeout: Duration::from_millis(200),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(80),
+        typing_quiet_window: Duration::from_millis(20),
+        restore_empty_timeout: Duration::from_millis(200),
+    };
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let alive = LivenessProbeInput { alive: true };
+
+    for (strategy, prefix, screen) in [
+        (
+            TuiSubmitStrategy::Antigravity,
+            ">",
+            "Antigravity CLI\r\nPlease sign in to continue\r\nhttps://accounts.google.com/o/oauth2/auth\r\n",
+        ),
+        (
+            TuiSubmitStrategy::Claude,
+            "❯",
+            "Welcome to Claude Code\r\nSelect login method:\r\n1. Claude account\r\nhttps://claude.ai/oauth/authorize\r\n",
+        ),
+    ] {
+        let profile = HeadedComposerProfile {
+            strategy,
+            append_trailing_newline: strategy == TuiSubmitStrategy::Claude,
+            paste_settle: Duration::from_millis(10),
+            label: "headed raw PTY",
+        };
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+        let terminal = ScreenModelBackend::wrap(Arc::new(EchoingComposerTerminal {
+            output: output.clone(),
+            writer: Arc::new(EchoingComposerWriter {
+                prompt_prefix: prefix,
+                output: output.clone(),
+                writes: writes.clone(),
+                echo_paste: true,
+                clear_on_enter: true,
+            }),
+        }));
+        output.send(screen.as_bytes().to_vec()).unwrap();
+        while !terminal.contents().contains("http") {
+            tokio::task::yield_now().await;
+        }
+
+        let started = Instant::now();
+        let err = write_headed_raw_prompt_with_config(
+            &alive,
+            terminal.as_ref(),
+            completion.as_ref(),
+            profile,
+            "deliver after signin",
+            false,
+            long_cfg,
+            None,
+        )
+        .await
+        .expect_err("sign-in screen must defer with operator action");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{strategy:?}: sign-in screen must fast-exit instead of burning timeout (elapsed={elapsed:?})"
+        );
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{strategy:?}: sign-in hold must write ZERO bytes to PTY"
+        );
+        assert_eq!(
+            terminal.waiting_delivery_notice().as_deref(),
+            Some("operator action required: waiting for setup")
+        );
+        let reason = nexus_pty::parse_headed_operator_action_deferred(&err)
+            .unwrap_or_else(|| panic!("{strategy:?}: expected operator-action deferred error, got: {err}"));
+        assert!(
+            reason.contains("operator action required"),
+            "{strategy:?}: got reason={reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agy_empty_live_composer_with_dim_prompt_delivers_with_zero_clear_keys() {
+    let cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(2),
+        paste_commit_timeout: Duration::from_secs(2),
+        submit_verify_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(20),
+        submit_retry: Duration::from_millis(200),
+        typing_quiet_window: Duration::from_millis(20),
+        restore_empty_timeout: Duration::from_millis(200),
+    };
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let alive = LivenessProbeInput { alive: true };
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(10),
+        label: "headed raw PTY",
+    };
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let terminal = ScreenModelBackend::wrap(Arc::new(EchoingComposerTerminal {
+        output: output.clone(),
+        writer: Arc::new(EchoingComposerWriter {
+            prompt_prefix: ">",
+            output: output.clone(),
+            writes: writes.clone(),
+            echo_paste: true,
+            clear_on_enter: true,
+        }),
+    }));
+
+    let quill_screen = concat!(
+        "\x1b[2J\x1b[H",
+        "─────────────────────────────────────────\r\n",
+        "> i dont' think the messages for yhou is getting sentg\r\n",
+        "─────────────────────────────────────────\r\n",
+        "Sign-in update needed ... Run /logout to sign in again.\r\n",
+        "\x1b[2m───────────────────────────────────────────────────────────────────────────────\x1b[0m\r\n",
+        "\x1b[2m> \x1b[0m\r\n",
+    );
+    output.send(quill_screen.as_bytes().to_vec()).unwrap();
+    while !terminal.contents().contains("Sign-in update needed") {
+        tokio::task::yield_now().await;
+    }
+
+    write_headed_raw_prompt_with_config(
+        &alive,
+        terminal.as_ref(),
+        completion.as_ref(),
+        profile,
+        "hello quill",
+        false,
+        cfg,
+        None,
+    )
+    .await
+    .expect("empty dimmed Antigravity composer must deliver without failing clear");
+
+    let recorded = writes.lock().unwrap();
+    assert!(
+        !recorded
+            .iter()
+            .any(|b| matches!(b.as_slice(), [0x01] | [0x0b] | [0x15] | [0x7f])),
+        "empty composer must send ZERO clear keys, got writes: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|b| { String::from_utf8_lossy(b).contains("hello quill") }),
+        "bus message must be pasted into the composer"
+    );
+    assert!(
+        recorded.iter().any(|b| b == b"\r"),
+        "Enter must be sent to submit the bus message"
+    );
+}
+
+#[tokio::test]
+async fn t242_unclearable_draft_retains_agy_message_and_protects_partial_input() {
+    struct PartialClearWriter {
+        inner: Arc<SimulatedComposerWriter>,
+        leave_suffix: bool,
+    }
+    impl nexus_pty::TerminalWriter for PartialClearWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            if matches!(bytes, [0x01] | [0x0b] | [0x15] | [0x7f]) {
+                self.inner.writes.lock().unwrap().push(bytes.to_vec());
+                if self.leave_suffix && bytes == [0x0b] {
+                    self.inner.set_human_draft("surviving suffix");
+                }
+                Ok(())
+            } else {
+                nexus_pty::TerminalWriter::write_bytes(self.inner.as_ref(), bytes)
+            }
+        }
+    }
+    struct PartialClearTerminal {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        writer: Arc<PartialClearWriter>,
+    }
+    impl TerminalBackend for PartialClearTerminal {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.output.subscribe(),
+                writer: self.writer.clone(),
+            }
+        }
+        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn current_size(&self) -> Option<(u16, u16)> {
+            Some((100, 24))
+        }
+    }
+
+    let cfg = HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_secs(1),
+        paste_commit_timeout: Duration::from_secs(1),
+        submit_verify_timeout: Duration::from_secs(1),
+        poll_interval: Duration::from_millis(10),
+        submit_retry: Duration::from_millis(100),
+        typing_quiet_window: Duration::from_millis(10),
+        restore_empty_timeout: Duration::from_millis(60),
+    };
+    let completion = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let alive = LivenessProbeInput { alive: true };
+
+    for (strategy, prefix) in [
+        (TuiSubmitStrategy::Antigravity, ">"),
+        (TuiSubmitStrategy::Claude, "❯"),
+    ] {
+        for native_queue in [false, true] {
+            for leave_suffix in [false, true] {
+                let original = "original beginning and surviving suffix";
+                let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+                let inner = Arc::new(SimulatedComposerWriter::new(
+                    prefix,
+                    output.clone(),
+                    original,
+                ));
+                let writer = Arc::new(PartialClearWriter {
+                    inner: inner.clone(),
+                    leave_suffix,
+                });
+                let terminal =
+                    ScreenModelBackend::wrap(Arc::new(PartialClearTerminal { output, writer }));
+                inner.repaint();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !terminal.non_dim_contents().contains(original) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+
+                let profile = HeadedComposerProfile {
+                    strategy,
+                    append_trailing_newline: false,
+                    paste_settle: Duration::from_millis(5),
+                    label: "headed raw PTY",
+                };
+                let err = write_headed_raw_prompt_with_config(
+                    &alive,
+                    terminal.as_ref(),
+                    &completion,
+                    profile,
+                    "never paste onto partial draft",
+                    native_queue,
+                    cfg,
+                    None,
+                )
+                .await
+                .expect_err("failed clear must abort before paste");
+
+                if strategy == TuiSubmitStrategy::Antigravity {
+                    if leave_suffix {
+                        assert!(
+                            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                            "partially changed draft must hold the unpasted message: {err}"
+                        );
+                        let before_retry = inner.writes.lock().unwrap().len();
+                        let retry = write_headed_raw_prompt_with_config(
+                            &alive,
+                            terminal.as_ref(),
+                            &completion,
+                            profile,
+                            "never paste onto partial draft",
+                            native_queue,
+                            cfg,
+                            None,
+                        )
+                        .await
+                        .expect_err("operator still has a partial draft");
+                        assert!(nexus_pty::parse_headed_operator_action_deferred(&retry).is_some());
+                        assert_eq!(inner.writes.lock().unwrap().len(), before_retry);
+                    } else {
+                        assert!(
+                            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                            "intact draft must leave the unpasted message pending for retry: {err}"
+                        );
+                    }
+                } else {
+                    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_none());
+                }
+                assert!(
+                    !inner
+                        .writes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|b| String::from_utf8_lossy(b)
+                            .contains("never paste onto partial draft")),
+                    "bus payload must NEVER be pasted when clearing failed"
+                );
+                assert!(
+                    inner.submitted.lock().unwrap().is_empty(),
+                    "bus payload must NEVER be submitted when clearing failed"
+                );
+                assert!(
+                    terminal.waiting_delivery_notice().is_some(),
+                    "failed clear recovery must surface an operator notice"
+                );
+
+                if strategy == TuiSubmitStrategy::Antigravity {
+                    // If a human clears the suffix, respect that edit. Otherwise simulate
+                    // a late clear repaint and restore the original after delivering once.
+                    if leave_suffix {
+                        terminal.record_human_input();
+                    }
+                    inner.set_human_draft("");
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while terminal.contents().contains(if leave_suffix {
+                            "surviving suffix"
+                        } else {
+                            original
+                        }) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    write_headed_raw_prompt_with_config(
+                        &alive,
+                        terminal.as_ref(),
+                        &completion,
+                        profile,
+                        "deliver after recovery",
+                        native_queue,
+                        cfg,
+                        None,
+                    )
+                    .await
+                    .expect("held message delivers once the composer is ready");
+                    assert_eq!(
+                        &*inner.submitted.lock().unwrap(),
+                        &["deliver after recovery"]
+                    );
+                    assert_eq!(
+                        inner.current_buffer(),
+                        if leave_suffix { "" } else { original }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn t242_mid_clear_ownership_change_stops_keys_before_bus_paste() {
+    for retire in [false, true] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let writer = Arc::new(SimulatedComposerWriter::new(
+            ">",
+            output.clone(),
+            "old draft",
+        ));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output,
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        let completion = ClaudeTurnCompletion::new(Some("owner-test".into()), None);
+        let profile = HeadedComposerProfile {
+            strategy: TuiSubmitStrategy::Antigravity,
+            append_trailing_newline: false,
+            paste_settle: Duration::from_millis(50),
+            label: "test PTY",
+        };
+        let interrupt = async {
+            while !writer
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|bytes| bytes == &[1])
+            {
+                tokio::task::yield_now().await;
+            }
+            if retire {
+                completion.invalidate();
+            } else {
+                terminal.record_human_input();
+                writer.set_human_draft("new human edit");
+            }
+        };
+        let attempt = write_headed_raw_prompt_with_config(
+            &LivenessProbeInput { alive: true },
+            &terminal,
+            &completion,
+            profile,
+            "held message",
+            true,
+            fast_t24_delivery_config(),
+            None,
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(attempt, interrupt)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            writer.writes.lock().unwrap().as_slice(),
+            &[vec![1]],
+            "retired={retire}"
+        );
+        assert!(result
+            .unwrap_err()
+            .starts_with(nexus_pty::HEADED_PRE_ENTRY_DEFERRED_PREFIX));
+        assert_eq!(
+            writer.current_buffer(),
+            if retire {
+                "old draft"
+            } else {
+                "new human edit"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn t242_changed_input_never_reinserts_an_ambiguous_empty_draft() {
+    for human_cleared in [false, true] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let writer = Arc::new(SimulatedComposerWriter::new(
+            ">",
+            output.clone(),
+            "original",
+        ));
+        let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+            output,
+            writer: writer.clone(),
+        }));
+        let profile = HeadedComposerProfile {
+            strategy: TuiSubmitStrategy::Antigravity,
+            append_trailing_newline: false,
+            paste_settle: Duration::from_millis(5),
+            label: "test PTY",
+        };
+        let state = ClaudeTurnCompletion::new(Some("test".into()), None);
+        terminal.retain_interrupted_draft("original", 0);
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !terminal.contents().contains("original") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let restore = restore_saved_draft_safely(
+            &terminal,
+            &state,
+            profile,
+            "original",
+            0,
+            0,
+            fast_t24_delivery_config(),
+        );
+        let edit = async {
+            if human_cleared {
+                writer.set_human_draft("edited");
+                terminal.record_human_input();
+                writer.set_human_draft("");
+            } else {
+                terminal.record_human_input(); // Cursor key before the daemon's clear repaints.
+                writer.set_human_draft("");
+            }
+        };
+        // Poll restore on the nonempty field first. Input arrives during its repaint wait.
+        tokio::join!(biased; restore, edit);
+        assert!(
+            writer.writes.lock().unwrap().is_empty(),
+            "human clear={human_cleared}"
+        );
+        assert_eq!(terminal.recover_interrupted_draft(None, 1).unwrap(), None);
+        assert_eq!(terminal.saved_drafts(), ["original"]);
+        assert!(writer.current_buffer().is_empty());
+
+        // A retry can arrive without an immediate restore attempt ever running.
+        terminal.retain_interrupted_draft("late original", 1);
+        terminal.record_human_input();
+        assert_eq!(terminal.recover_interrupted_draft(None, 2).unwrap(), None);
+        assert_eq!(terminal.saved_drafts(), ["original", "late original"]);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t242_operator_reads_retained_drafts_without_writing_to_the_pty() {
+    use crate::daemon::terminal_socket::{
+        read_terminal_frame, write_terminal_frame, TerminalFrame, TerminalSocketRegistry,
+    };
+    let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+    let writer = Arc::new(SimulatedComposerWriter::new(
+        ">",
+        output.clone(),
+        "new text",
+    ));
+    let model = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+        output,
+        writer: writer.clone(),
+    }));
+    let session = SessionId(format!("s_saved_drafts_{}", uuid::Uuid::new_v4()));
+    let registry = TerminalSocketRegistry::default();
+    let endpoint = registry.bind(session.clone(), model.clone()).unwrap();
+    let original = "first line\nsecond line";
+    model.save_draft_for_operator(original);
+    for token in ["bad", endpoint.token.as_str()] {
+        let mut client = tokio::net::UnixStream::connect(&endpoint.path)
+            .await
+            .unwrap();
+        write_terminal_frame(&mut client, TerminalFrame::ReadSavedDrafts(token.into()))
+            .await
+            .unwrap();
+        let first = read_terminal_frame(&mut client).await.unwrap();
+        if token == "bad" {
+            assert!(matches!(first, TerminalFrame::Error(_)));
+        } else {
+            assert_eq!(
+                first,
+                TerminalFrame::Hello {
+                    session_id: session.0.clone()
+                }
+            );
+            let TerminalFrame::Output(bytes) = read_terminal_frame(&mut client).await.unwrap()
+            else {
+                panic!("expected drafts")
+            };
+            assert_eq!(
+                serde_json::from_slice::<Vec<String>>(&bytes).unwrap(),
+                [original]
+            );
+        }
+    }
+    assert!(writer.writes.lock().unwrap().is_empty());
+    assert_eq!(model.human_input_snapshot().seq, 0);
+    registry.unbind(&session);
+}
+
+#[tokio::test]
+async fn t242_human_key_after_possible_paste_stops_enter_without_making_message_retryable() {
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let writer = Arc::new(SimulatedComposerWriter::new(">", output.clone(), ""));
+    let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+        output,
+        writer: writer.clone(),
+    }));
+    writer.repaint();
+    let state = ClaudeTurnCompletion::new(Some("owner-test".into()), None);
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(40),
+        label: "test PTY",
+    };
+    let attempt = write_headed_raw_prompt_with_config(
+        &LivenessProbeInput { alive: true },
+        &terminal,
+        &state,
+        profile,
+        "bus payload",
+        true,
+        fast_t24_delivery_config(),
+        None,
+    );
+    let observe = async {
+        while writer.writes.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        terminal.record_human_input();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(attempt, observe)
+    })
+    .await
+    .unwrap();
+    let err = result.unwrap_err();
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_none());
+    assert!(nexus_pty::parse_headed_operator_action_deferred(&err).is_none());
+    assert_eq!(
+        *writer.writes.lock().unwrap(),
+        [bracketed_paste("bus payload")]
+    );
+    assert!(writer.submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn t242_recheck_owner_after_clear_before_first_payload_byte() {
+    struct RetireAtSubmissionSnapshot(std::sync::atomic::AtomicBool, Mutex<()>);
+    impl HeadedTurnState for RetireAtSubmissionSnapshot {
+        fn raw_write_lane(&self) -> &Mutex<()> {
+            &self.1
+        }
+        fn is_current(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn has_open_turn(&self) -> bool {
+            false
+        }
+        fn submission_snapshot(&self) -> u64 {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            0
+        }
+    }
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let writer = Arc::new(SimulatedComposerWriter::new(
+        ">",
+        output.clone(),
+        "my draft",
+    ));
+    let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal {
+        output,
+        writer: writer.clone(),
+    }));
+    writer.repaint();
+    let profile = HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(5),
+        label: "test PTY",
+    };
+    let err = write_headed_raw_prompt_with_config(
+        &LivenessProbeInput { alive: true },
+        &terminal,
+        &RetireAtSubmissionSnapshot(true.into(), Mutex::new(())),
+        profile,
+        "held bus payload",
+        true,
+        fast_t24_delivery_config(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+    assert_eq!(*writer.writes.lock().unwrap(), [vec![1], vec![11]]);
+    assert_eq!(terminal.saved_drafts(), ["my draft"]);
+}
+
+#[tokio::test]
+async fn t242_retirement_waits_for_an_admitted_raw_write() {
+    let (output, _) = tokio::sync::broadcast::channel(8);
+    let writer = Arc::new(SimulatedComposerWriter::new(">", output.clone(), ""));
+    let terminal = ScreenModelBackend::wrap(Arc::new(SimulatedComposerTerminal { output, writer }));
+    let owner = AntigravityTurnCompletion::default();
+    let (started, start) = std::sync::mpsc::channel();
+    let (retired, retirement) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let retire_owner = &owner;
+        scope.spawn(move || {
+            start.recv().unwrap();
+            retire_owner.invalidate();
+            retired.send(()).unwrap();
+        });
+        let wrote_while_current = with_raw_composer_owner(&terminal, &owner, 0, || {
+            started.send(()).unwrap();
+            // Give retirement an opportunity while the terminal writer is still busy.
+            let _ = retirement.recv_timeout(Duration::from_millis(100));
+            owner.is_current()
+        });
+        assert_eq!(wrote_while_current, Some(true));
+    });
+    assert_eq!(with_raw_composer_owner(&terminal, &owner, 0, || ()), None);
+}
+
+#[tokio::test]
+async fn t242_retired_agy_input_lane_defers_untouched_messages() {
+    let owner = Arc::new(AntigravityTurnCompletion::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let harness = AntigravityNativeHarness {
+        model_choice: Default::default(),
+        completion: owner.clone(),
+        input: Arc::new(ClaudeSourceInput(calls.clone())),
+        terminal: None,
+    };
+    let lane = owner.lock_input().await;
+    let observer = Arc::new(CountAcceptance::default());
+    let mut send = Box::pin(harness.send_turn("queued"));
+    let mut observed = Box::pin(harness.send_turn_observed("queued", observer.clone()));
+    let mut submit = Box::pin(harness.submit_prompt_observed("queued", observer, false));
+    assert!(futures::poll!(&mut send).is_pending());
+    assert!(futures::poll!(&mut observed).is_pending());
+    assert!(futures::poll!(&mut submit).is_pending());
+    owner.invalidate();
+    drop(lane);
+    for result in [send.await, observed.await, submit.await] {
+        assert!(nexus_pty::parse_headed_pre_entry_deferred(&result.unwrap_err()).is_some());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn t464_claude_owned_bus_paste_has_no_recovery_enter_before_thirty_seconds() {
+    bus_paste_recovery::t464_no_early_enter(TuiSubmitStrategy::Claude).await;
+}
+
+#[tokio::test]
+async fn t464_agy_owned_bus_paste_has_no_recovery_enter_before_thirty_seconds() {
+    bus_paste_recovery::t464_no_early_enter(TuiSubmitStrategy::Antigravity).await;
+}
+
+#[tokio::test]
+async fn t65_b1c_background_task_revalidates_active_turn_and_binding_at_final_write_fence() {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(16);
+    let backend = Arc::new(SubmissionSignalTerminal {
+        output,
+        writer: Arc::new(SubmissionSignalWriter {
+            completion: completion.clone(),
+            writes: writes.clone(),
+            output: None,
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    let raw = Arc::new(ClaudeRawPtyInput {
+        input: Arc::new(LivenessProbeInput { alive: true }),
+        terminal: terminal.clone(),
+        completion: completion.clone(),
+    });
+    let harness = ClaudeNativeHarness {
+        input: raw,
+        completion: completion.clone(),
+    };
+
+    // 1. Quiet-window barrier: active turn starts, Stop arrives while waiting daemon keys quiet ->
+    //    must return Ok(false) (not_sent) and write zero 0x02 bytes.
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "turn-quiet", 1)],
+        Some(1),
+        true,
+    );
+    assert!(completion.has_open_turn());
+    terminal.quiet_daemon_keys_for(Duration::from_millis(90));
+    let mut call = Box::pin(harness.background_active_task());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut call)
+            .await
+            .is_err(),
+        "background_active_task should still be waiting out the daemon-key quiet window"
+    );
+    completion.observe_hooks(&[native_hook("Stop", "turn-quiet", 2)], Some(2), true);
+    assert!(!completion.has_open_turn());
+    let outcome = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!outcome, "Stop during quiet wait must report not_sent");
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "no 0x02 byte may be written after turn ended during quiet wait"
+    );
+
+    // 2. Final raw-write-lane barrier: Stop arrives after quiet wait while waiting on raw_write_lane.
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "turn-lane", 3)],
+        Some(3),
+        true,
+    );
+    assert!(completion.has_open_turn());
+    {
+        let _held = completion.raw_write_lane().lock().unwrap();
+        completion.observe_hooks(&[native_hook("Stop", "turn-lane", 4)], Some(4), true);
+    }
+    assert_eq!(
+        fenced_background_task_key(&terminal, completion.as_ref())
+            .await
+            .unwrap(),
+        false
+    );
+    assert!(writes.lock().unwrap().is_empty());
+
+    // 3. Active & current positive control: writes exact single Ctrl+B (0x02) and returns Ok(true).
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "turn-active", 5)],
+        Some(5),
+        true,
+    );
+    assert!(completion.has_open_turn());
+    let sent = tokio::time::timeout(Duration::from_secs(2), harness.background_active_task())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent);
+    assert_eq!(writes.lock().unwrap().as_slice(), &[vec![0x02]]);
+
+    // 4. Replaced-binding negative control during quiet wait: fails with replaced error and no write.
+    terminal.quiet_daemon_keys_for(Duration::from_millis(90));
+    let mut replaced_call = Box::pin(harness.background_active_task());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut replaced_call)
+            .await
+            .is_err(),
+        "background_active_task should be held in quiet wait before invalidation"
+    );
+    completion.invalidate();
+    let err = tokio::time::timeout(Duration::from_secs(2), replaced_call)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("replaced"), "unexpected error: {err}");
+    assert_eq!(
+        writes.lock().unwrap().len(),
+        1,
+        "replaced binding must never write another 0x02 byte"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t65_b1c_background_task_mux_host_fences_unseen_viewer_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("input");
+    let session = "s_background_fence";
+    let socket = nexus_mux::mux_socket_path(dir.path(), session);
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut config = nexus_mux::MuxHostConfig::new(session, dir.path(), &socket, &token, "sh");
+    config.args = vec![
+        "-c".into(),
+        "stty -echo -icanon min 1 time 0 && printf READY && exec cat > \"$1\"".into(),
+        "capture".into(),
+        capture.to_str().unwrap().into(),
+    ];
+    let (pause, pause_rx) = tokio::sync::watch::channel(false);
+    let mux = Arc::new(
+        MuxHarness::spawn_in_process_with_pump_pause_for_test(
+            config,
+            nexus_mux::host::MuxHostTestHooks {
+                subscriber_queue_cap: Some(64),
+                pause_daemon_writer: None,
+                daemon_queue_full_notify: None,
+            },
+            Some(pause_rx),
+        )
+        .await
+        .unwrap(),
+    );
+    let _process = ClaudeFixtureProcesses {
+        raw: None,
+        mux: Some(mux.clone()),
+    };
+    let terminal = ScreenModelBackend::wrap(mux.clone());
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "turn-active", 1)],
+        Some(1),
+        true,
+    );
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(ClaudeRawPtyInput {
+            input: mux,
+            terminal: terminal.clone(),
+            completion: completion.clone(),
+        }),
+        completion,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !terminal.input_screen_available() || !terminal.contents().contains("READY") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(harness.background_active_task().await.unwrap());
+        pause.send_replace(true);
+        let (driver, _, _, _events) =
+            nexus_mux::MuxClient::connect(&socket, &token, nexus_mux::ClientRole::Driver)
+                .await
+                .unwrap();
+        driver.send_input(b"first".to_vec()).await.unwrap();
+        while std::fs::read(&capture).unwrap_or_default() != b"\x02first" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(terminal.human_input_snapshot().mux_viewer_seq, 0);
+        assert!(terminal.input_screen_available());
+
+        let err = harness.background_active_task().await.unwrap_err();
+        assert_eq!(
+            err,
+            nexus_pty::PtyError::HumanInputInterrupted {
+                expected: 0,
+                actual: 1,
+            }
+            .to_string()
+        );
+        driver.send_input(b"last".to_vec()).await.unwrap();
+        loop {
+            let bytes = std::fs::read(&capture).unwrap_or_default();
+            if bytes.ends_with(b"last") {
+                assert_eq!(
+                    bytes, b"\x02firstlast",
+                    "no stale Ctrl+B must reach the PTY"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mux fixture must observe the positive and stale-input controls");
+}
+
+struct NoopTerminal {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writer: Arc<dyn nexus_pty::TerminalWriter>,
+}
+impl TerminalBackend for NoopTerminal {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: self.writer.clone(),
+        }
+    }
+    fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+        Ok(())
+    }
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((120, 30))
+    }
+}
+
+#[tokio::test]
+async fn t632_shared_driver_retains_drafts_after_attempted_noop_partial_or_failed_writes() {
+    struct NoopClearWriter {
+        inner: Arc<SimulatedComposerWriter>,
+        partial: bool,
+        fail_first: bool,
+    }
+    impl nexus_pty::TerminalWriter for NoopClearWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.inner.writes.lock().unwrap().push(bytes.to_vec());
+            if self.fail_first {
+                return Err("write outcome unconfirmed".into());
+            }
+            if self.partial && bytes == [0x0b] {
+                self.inner.set_human_draft("surviving suffix");
+            }
+            Ok(())
+        }
+    }
+    for (strategy, prefix) in [
+        (TuiSubmitStrategy::Antigravity, ">"),
+        (TuiSubmitStrategy::Claude, "❯"),
+    ] {
+        for (partial, fail_first) in [(false, false), (true, false), (false, true)] {
+            let original = "original beginning and surviving suffix";
+            let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+            let inner = Arc::new(SimulatedComposerWriter::new(
+                prefix,
+                output.clone(),
+                original,
+            ));
+            let writer = Arc::new(NoopClearWriter {
+                inner: inner.clone(),
+                partial,
+                fail_first,
+            });
+            let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+                output: output.clone(),
+                writer,
+            }));
+            output.send(format!("\x1b[2J\x1b[H────────────────────\r\n{prefix} {original}\r\n────────────────────\r\n\x1b[2;3H").into_bytes()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !terminal.non_dim_contents().contains(original) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let alive = LivenessProbeInput { alive: true };
+            let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+            let result = headed_delivery::deliver_headed_prompt(
+                &headed_delivery::DeliveryTarget {
+                    input: &alive,
+                    terminal: terminal.as_ref(),
+                    owner: &owner,
+                    strategy,
+                    append_trailing_newline: false,
+                    label: "shared fixture",
+                    yields_to_operator: false,
+                },
+                "must remain unwritten",
+                &headed_delivery::DeliveryEvidence {
+                    accepted: &|| false,
+                    native_queue: false,
+                    receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+                },
+                headed_delivery::DeliveryTiming {
+                    prompt_ready: Duration::from_secs(1),
+                    poll: Duration::from_millis(10),
+                    paste_settle: Duration::from_millis(5),
+                    restore_empty: Duration::from_millis(60),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&result).is_some(),
+                "{result}"
+            );
+            if partial {
+                assert_eq!(terminal.saved_drafts(), [original]);
+                assert_eq!(inner.current_buffer(), "surviving suffix");
+            } else {
+                assert_eq!(terminal.saved_drafts(), [original],
+                    "accepted clear keys may have displaced the draft before an empty repaint arrives");
+                assert_eq!(inner.current_buffer(), original);
+            }
+            let writes = inner.writes.lock().unwrap();
+            if fail_first {
+                assert_eq!(
+                    writes.len(),
+                    1,
+                    "exercise an entered callback returning Err before any successful write"
+                );
+            }
+            assert!(
+                !writes.is_empty(),
+                "must exercise clear attempts, not fail before the clear"
+            );
+            assert!(
+                !writes
+                    .iter()
+                    .any(|bytes| bytes.starts_with(b"\x1b[200~") || bytes == b"\r"),
+                "failed clear never pastes or submits"
+            );
+        }
+    }
+}
+
+// A successful clear write can mutate the native editor before its output has
+// reached the VT mirror. An unchanged mirror is therefore not proof that the
+// captured human draft is still in the native buffer.
+async fn t632_delayed_empty_repaint_preserves_original(
+    strategy: TuiSubmitStrategy,
+    prefix: &'static str,
+) {
+    struct DelayedEmptyWriter {
+        inner: Arc<SimulatedComposerWriter>,
+        clear_rounds: AtomicUsize,
+        final_clear: tokio::sync::Notify,
+    }
+    impl nexus_pty::TerminalWriter for DelayedEmptyWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            if matches!(bytes, [0x01] | [0x0b] | [0x15] | [0x7f]) {
+                self.inner.writes.lock().unwrap().push(bytes.to_vec());
+                if bytes != [0x01] {
+                    // Native editor accepted the destructive keys. Deliberately
+                    // withhold repaint so the mirror still shows the original.
+                    self.inner.buffer.lock().unwrap().clear();
+                }
+                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) + 1 == 6 {
+                    self.final_clear.notify_one();
+                }
+                Ok(())
+            } else {
+                nexus_pty::TerminalWriter::write_bytes(self.inner.as_ref(), bytes)
+            }
+        }
+    }
+
+    let original = "original human draft awaiting the delayed empty repaint";
+    let pending = "pending bus payload must remain unwritten";
+    let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+    let inner = Arc::new(SimulatedComposerWriter::new(
+        prefix,
+        output.clone(),
+        original,
+    ));
+    let writer = Arc::new(DelayedEmptyWriter {
+        inner: inner.clone(),
+        clear_rounds: AtomicUsize::new(0),
+        final_clear: tokio::sync::Notify::new(),
+    });
+    let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+        output: output.clone(),
+        writer: writer.clone(),
+    }));
+    output.send(format!("\x1b[2J\x1b[H────────────────────\r\n{prefix} {original}\r\n────────────────────\r\n\x1b[2;3H").into_bytes()).unwrap();
+    while !terminal.non_dim_contents().contains(original) {
+        tokio::task::yield_now().await;
+    }
+
+    let alive = LivenessProbeInput { alive: true };
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let target = headed_delivery::DeliveryTarget {
+        input: &alive,
+        terminal: terminal.as_ref(),
+        owner: &owner,
+        strategy,
+        append_trailing_newline: false,
+        label: "delayed-empty shared fixture",
+        yields_to_operator: false,
+    };
+    let evidence = headed_delivery::DeliveryEvidence {
+        accepted: &|| false,
+        native_queue: false,
+        receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+    };
+    let timing = headed_delivery::DeliveryTiming {
+        prompt_ready: Duration::from_secs(1),
+        poll: Duration::from_millis(10),
+        paste_settle: Duration::from_millis(5),
+        restore_empty: Duration::from_millis(60),
+        ..Default::default()
+    };
+    let delayed_repaint = async {
+        writer.final_clear.notified().await;
+        assert_eq!(writer.clear_rounds.load(Ordering::SeqCst), 6);
+        assert!(
+            inner.current_buffer().is_empty(),
+            "native clear must have taken effect"
+        );
+        assert!(
+            terminal.non_dim_contents().contains(original),
+            "mirror must stay stale through all clear attempts"
+        );
+        // The sixth/final clear cycle has one 10ms poll left. Repaint at
+        // +15ms: after bounded clear failure, inside the 60ms recovery window.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(terminal.non_dim_contents().contains(original));
+        inner.repaint();
+        // Hold Tokio time steady until the dedicated VT reader applies the
+        // frame; recovery can then observe Empty on its next scheduled poll.
+        while terminal.non_dim_contents().contains(original) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let (result, ()) = tokio::join!(
+        headed_delivery::deliver_headed_prompt(&target, pending, &evidence, timing),
+        delayed_repaint,
+    );
+    let error = result.unwrap_err();
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&error).is_some(),
+        "{error}"
+    );
+    assert!(
+        inner.current_buffer() == original
+            || terminal.saved_drafts().iter().any(|draft| draft == original),
+        "accepted destructive clears with a stale mirror must restore or retain the original human draft; native={:?}, saved={:?}",
+        inner.current_buffer(), terminal.saved_drafts(),
+    );
+    assert!(inner.submitted.lock().unwrap().is_empty());
+    let writes = inner.writes.lock().unwrap();
+    assert!(writes.iter().any(|bytes| bytes == &[0x0b]));
+    assert!(
+        !writes.iter().any(|bytes| bytes == b"\r"),
+        "never send Enter"
+    );
+    assert!(
+        !writes
+            .iter()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains(pending)),
+        "never write the pending payload after failed clear",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn t632_claude_shared_driver_preserves_draft_after_delayed_empty_repaint() {
+    t632_delayed_empty_repaint_preserves_original(TuiSubmitStrategy::Claude, "❯").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn t632_agy_shared_driver_preserves_draft_after_delayed_empty_repaint() {
+    t632_delayed_empty_repaint_preserves_original(TuiSubmitStrategy::Antigravity, ">").await;
+}
+
+async fn t632_unattempted_clear_keeps_original_without_a_saved_ghost(
+    strategy: TuiSubmitStrategy,
+    prefix: &'static str,
+) {
+    struct RetireAtClearFence {
+        raw_write_lane: Mutex<()>,
+        owner_checks: AtomicUsize,
+    }
+    impl HeadedTurnState for RetireAtClearFence {
+        fn raw_write_lane(&self) -> &Mutex<()> {
+            &self.raw_write_lane
+        }
+        fn is_current(&self) -> bool {
+            // The observation in writable_composer succeeds. The final
+            // ownership check under the raw-write and key fences fails.
+            self.owner_checks.fetch_add(1, Ordering::SeqCst) == 0
+        }
+        fn has_open_turn(&self) -> bool {
+            false
+        }
+        fn submission_snapshot(&self) -> u64 {
+            0
+        }
+    }
+
+    let original = "original readable draft whose clear was never attempted";
+    let pending = "pending bus payload must remain unwritten";
+    let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+    let writer = Arc::new(SimulatedComposerWriter::new(
+        prefix,
+        output.clone(),
+        original,
+    ));
+    let owner = RetireAtClearFence {
+        raw_write_lane: Mutex::new(()),
+        owner_checks: AtomicUsize::new(0),
+    };
+    let backend = Arc::new(NoopTerminal {
+        output: output.clone(),
+        writer: writer.clone(),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output.send(format!("\x1b[2J\x1b[H────────────────────\r\n{prefix} {original}\r\n────────────────────\r\n\x1b[2;3H").into_bytes()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !terminal.non_dim_contents().contains(original) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial draft rendered");
+    assert!(writer.writes.lock().unwrap().is_empty());
+
+    let error = headed_delivery::deliver_headed_prompt(
+        &headed_delivery::DeliveryTarget {
+            input: &LivenessProbeInput { alive: true },
+            terminal: terminal.as_ref(),
+            owner: &owner,
+            strategy,
+            append_trailing_newline: false,
+            label: "unattempted-clear shared fixture",
+            yields_to_operator: false,
+        },
+        pending,
+        &headed_delivery::DeliveryEvidence {
+            accepted: &|| false,
+            native_queue: false,
+            receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+        },
+        headed_delivery::DeliveryTiming {
+            prompt_ready: Duration::from_secs(1),
+            poll: Duration::from_millis(10),
+            paste_settle: Duration::from_millis(5),
+            restore_empty: Duration::from_millis(60),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&error).is_some(),
+        "{error}"
+    );
+    assert!(
+        error.contains("could not clear the composer draft"),
+        "must reach clear ownership fence: {error}"
+    );
+    assert_eq!(owner.owner_checks.load(Ordering::SeqCst), 2);
+    assert_eq!(writer.current_buffer(), original);
+    assert!(terminal.non_dim_contents().contains(original));
+    assert!(
+        terminal.saved_drafts().is_empty(),
+        "an unattempted clear must not create a saved ghost"
+    );
+    assert!(
+        writer.writes.lock().unwrap().is_empty(),
+        "no clear, draft paste, pending payload or Enter callback may run"
+    );
+    assert!(writer.submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn t632_claude_unattempted_clear_keeps_original_without_a_saved_ghost() {
+    t632_unattempted_clear_keeps_original_without_a_saved_ghost(TuiSubmitStrategy::Claude, "❯")
+        .await;
+}
+
+#[tokio::test]
+async fn t632_agy_unattempted_clear_keeps_original_without_a_saved_ghost() {
+    t632_unattempted_clear_keeps_original_without_a_saved_ghost(
+        TuiSubmitStrategy::Antigravity,
+        ">",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn t649_agy_footer_variants_submit_once_without_clear_loop() {
+    use std::sync::atomic::AtomicBool;
+
+    struct AgyVariantWriter {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        extra_tray_and_footer: String,
+        buffer: Mutex<String>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        submitted: Mutex<Vec<String>>,
+        accepted: Arc<AtomicBool>,
+    }
+
+    impl AgyVariantWriter {
+        fn repaint(&self) {
+            let hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+            let muted = "\x1b[0;38;2;154;160;166m";
+            let caret = "\x1b[0;38;2;138;180;248m>";
+            let border = "\x1b[0;38;2;60;64;67m";
+            let rule = format!("{border}{}\x1b[m", "─".repeat(120));
+            let buf = self.buffer.lock().unwrap().clone();
+            let composer_body = if buf.is_empty() {
+                format!("{caret}\x1b[m {muted}{hint}\x1b[m")
+            } else {
+                format!("{caret}\x1b[m {buf}")
+            };
+            let frame = format!(
+                "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
+                self.extra_tray_and_footer
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+
+    impl nexus_pty::TerminalWriter for AgyVariantWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                self.buffer.lock().unwrap().push_str(&inner);
+                self.repaint();
+            } else if bytes == b"\r" {
+                let sent = std::mem::take(&mut *self.buffer.lock().unwrap());
+                self.submitted.lock().unwrap().push(sent);
+                self.accepted.store(true, Ordering::SeqCst);
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+
+    let muted = "\x1b[0;38;2;154;160;166m";
+    let border = "\x1b[0;38;2;60;64;67m";
+    let rule = format!("{border}{}\x1b[m", "─".repeat(120));
+    let running_tray_footer = format!(
+        "  ● [15:38:27] flock -x /tmp/work.lock cargo test ... running\r\n{rule}\r\n{muted}? for shortcuts   auto · Gemini 4 Neon · high   1 task(s) · /tasks\x1b[m"
+    );
+    let esc_to_cancel_footer =
+        format!("{muted}esc to cancel   auto · Gemini 4 Neon · high\x1b[m");
+    let running_tray_esc_footer = format!(
+        "  ● [15:38:27] flock -x /tmp/work.lock cargo test ... running\r\n{rule}\r\n{muted}esc to cancel   auto · Gemini 4 Neon · high   1 task(s)\x1b[m"
+    );
+
+    for (variant, extra_tray_and_footer) in [
+        ("running-task-tray-with-shortcuts", running_tray_footer),
+        ("esc-to-cancel-footer", esc_to_cancel_footer),
+        ("running-task-tray-with-esc-to-cancel", running_tray_esc_footer),
+    ] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(AgyVariantWriter {
+            output: output.clone(),
+            extra_tray_and_footer,
+            buffer: Mutex::new(String::new()),
+            writes: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+            accepted: accepted.clone(),
+        });
+        let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !terminal.contents().contains("Auto mode:") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial agy variant frame rendered");
+
+        let alive = LivenessProbeInput { alive: true };
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let payload = "deliver once across agy footer variants";
+        let accepted_probe = accepted.clone();
+        let result = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy: TuiSubmitStrategy::Antigravity,
+                append_trailing_newline: false,
+                label: "t649 agy footer variant fixture",
+                yields_to_operator: false,
+            },
+            payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                restore_empty: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(headed_delivery::Delivered::Accepted)),
+            "variant={variant} must deliver on first call: {result:?}"
+        );
+        assert_eq!(
+            writer.submitted.lock().unwrap().as_slice(),
+            [payload],
+            "variant={variant} must submit exactly once"
+        );
+        let writes = writer.writes.lock().unwrap();
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|bytes| bytes.as_slice() == nexus_pty::bracketed_paste(payload).as_slice())
+                .count(),
+            1,
+            "variant={variant} must write bracketed paste once: {writes:?}"
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|bytes| bytes.as_slice() == b"\r")
+                .count(),
+            1,
+            "variant={variant} must press Enter once: {writes:?}"
+        );
+        assert!(
+            !writes
+                .iter()
+                .any(|bytes| matches!(bytes.as_slice(), [0x01] | [0x0b] | [0x15] | [0x7f])),
+            "variant={variant} must send ZERO composer-clear keys: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t665_agy_unmasked_mode_hint_never_captured_or_restored_after_delivery() {
+    use std::sync::atomic::AtomicBool;
+
+    struct AgyHintWriter {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        hint_markup: String,
+        footer: String,
+        buffer: Mutex<String>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        submitted: Mutex<Vec<String>>,
+        accepted: Arc<AtomicBool>,
+    }
+
+    impl AgyHintWriter {
+        fn repaint(&self) {
+            let caret = "\x1b[0;38;2;138;180;248m>";
+            let border = "\x1b[0;38;2;60;64;67m";
+            let rule = format!("{border}{}\x1b[m", "─".repeat(80));
+            let buf = self.buffer.lock().unwrap().clone();
+            let composer_body = if buf.is_empty() {
+                format!("{caret}\x1b[m {}", self.hint_markup)
+            } else {
+                format!("{caret}\x1b[m {buf}")
+            };
+            let frame = format!(
+                "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
+                self.footer
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+
+    impl nexus_pty::TerminalWriter for AgyHintWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                self.buffer.lock().unwrap().push_str(&inner);
+                self.repaint();
+            } else if bytes == b"\r" {
+                let sent = std::mem::take(&mut *self.buffer.lock().unwrap());
+                self.submitted.lock().unwrap().push(sent);
+                self.accepted.store(true, Ordering::SeqCst);
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+
+    let hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    let muted = "\x1b[0;38;2;154;160;166m";
+
+    for (variant, hint_markup, footer) in [
+        (
+            "subagent-footer-unmasked",
+            format!("{muted}{hint}\x1b[m"),
+            "subagent 5m22s".to_string(),
+        ),
+        (
+            "default-fg-mode-hint",
+            hint.to_string(),
+            format!("{muted}? for shortcuts   auto · Gemini 4 Neon\x1b[m"),
+        ),
+        (
+            "reverse-video-cursor-on-hint",
+            format!("\x1b[7mA\x1b[27m{muted}uto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[m"),
+            "  subagent 1m10s".to_string(),
+        ),
+    ] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(AgyHintWriter {
+            output: output.clone(),
+            hint_markup,
+            footer,
+            buffer: Mutex::new(String::new()),
+            writes: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+            accepted: accepted.clone(),
+        });
+        let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !terminal.contents().contains("Auto mode:") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial agy hint frame rendered");
+
+        let alive = LivenessProbeInput { alive: true };
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let payload = "t665 bus delivery must not restore agy mode hint";
+        let accepted_probe = accepted.clone();
+        let result = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy: TuiSubmitStrategy::Antigravity,
+                append_trailing_newline: false,
+                label: "t665 agy never-draft hint fixture",
+                yields_to_operator: false,
+            },
+            payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                restore_empty: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(headed_delivery::Delivered::Accepted)),
+            "variant={variant} must deliver cleanly: {result:?}"
+        );
+        assert_eq!(
+            writer.submitted.lock().unwrap().as_slice(),
+            [payload],
+            "variant={variant} must submit only the bus payload"
+        );
+        assert!(
+            writer.buffer.lock().unwrap().is_empty(),
+            "variant={variant} must leave composer empty instead of pasting mode hint back: {:?}",
+            writer.buffer.lock().unwrap()
+        );
+        assert!(
+            terminal.saved_drafts().is_empty(),
+            "variant={variant} must never save the mode hint as an operator draft"
+        );
+        let writes = writer.writes.lock().unwrap();
+        assert!(
+            !writes
+                .iter()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains("Auto mode:")),
+            "variant={variant} must never paste mode hint text back into the composer: {writes:?}"
+        );
+        assert!(
+            !writes
+                .iter()
+                .any(|bytes| matches!(bytes.as_slice(), [0x01] | [0x0b] | [0x15] | [0x7f])),
+            "variant={variant} must send ZERO composer-clear keys: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t665_r2_owned_literal_hint_and_footer_payloads_submit_once() {
+    use std::sync::atomic::AtomicBool;
+
+    struct T665OwnedPayloadWriter {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        strategy: TuiSubmitStrategy,
+        empty_placeholder: String,
+        footer: String,
+        ignore_enter: bool,
+        buffer: Mutex<String>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        submitted: Mutex<Vec<String>>,
+        accepted: Arc<AtomicBool>,
+    }
+
+    impl T665OwnedPayloadWriter {
+        fn repaint(&self) {
+            let rule = "─".repeat(80);
+            let glyph = match self.strategy {
+                TuiSubmitStrategy::Antigravity => "\x1b[0;38;2;138;180;248m>\x1b[m",
+                TuiSubmitStrategy::Claude => "❯",
+            };
+            let buf = self.buffer.lock().unwrap().clone();
+            let composer_body = if buf.is_empty() {
+                if self.empty_placeholder.is_empty() {
+                    format!("{glyph} ")
+                } else {
+                    format!("{glyph} {}", self.empty_placeholder)
+                }
+            } else {
+                let mut lines = buf.split('\n');
+                let first = lines.next().unwrap_or("");
+                let mut body = format!("{glyph} {first}");
+                for cont in lines {
+                    body.push_str("\r\n");
+                    body.push_str(cont);
+                }
+                body
+            };
+            let frame = format!(
+                "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
+                self.footer
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+
+    impl nexus_pty::TerminalWriter for T665OwnedPayloadWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6])
+                    .trim_end_matches(['\n', '\r'])
+                    .replace('\r', "\n");
+                self.buffer.lock().unwrap().push_str(&inner);
+                self.repaint();
+            } else if bytes == b"\r" && !self.ignore_enter {
+                let sent = std::mem::take(&mut *self.buffer.lock().unwrap());
+                self.submitted.lock().unwrap().push(sent);
+                self.accepted.store(true, Ordering::SeqCst);
+                self.repaint();
+            } else if matches!(bytes, [0x0b] | [0x15]) {
+                self.buffer.lock().unwrap().clear();
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+
+    let muted = "\x1b[0;38;2;154;160;166m";
+    let agy_placeholder =
+        format!("{muted}Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[m");
+
+    // 1. Owned authored payloads that literally equal a known mode hint, footer chrome, or
+    //    R1 prefix-plus-prose MUST submit cleanly with exactly one paste and one Enter.
+    let cases = [
+        (
+            "agy-plan-mode-hint-literal",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "Plan mode: research & plan only (shift+tab to cycle)",
+        ),
+        (
+            "agy-same-auto-mode-hint-literal",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        ),
+        (
+            "agy-esc-to-cancel-literal",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "esc to cancel",
+        ),
+        (
+            "agy-shortcuts-literal",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "? for shortcuts",
+        ),
+        (
+            "agy-r1-prefix-prose",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "? for shortcuts: document the handler",
+        ),
+        (
+            "claude-esc-to-interrupt-literal",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "esc to interrupt",
+        ),
+        (
+            "claude-shortcuts-literal",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "? for shortcuts",
+        ),
+        (
+            "claude-permission-footer-literal",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ),
+        (
+            "claude-r1-prefix-prose",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "esc to interrupt: explain SIGINT handling",
+        ),
+    ];
+
+    for (label, strategy, append_trailing_newline, empty_placeholder, footer, payload) in cases {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(T665OwnedPayloadWriter {
+            output: output.clone(),
+            strategy,
+            empty_placeholder,
+            footer: footer.to_string(),
+            ignore_enter: false,
+            buffer: Mutex::new(String::new()),
+            writes: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+            accepted: accepted.clone(),
+        });
+        let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !strategy.prompt_rendered(&terminal.contents()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial composer frame rendered");
+
+        let alive = LivenessProbeInput { alive: true };
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let accepted_probe = accepted.clone();
+        let result = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy,
+                append_trailing_newline,
+                label,
+                yields_to_operator: false,
+            },
+            payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                paste_visible: Duration::from_millis(250),
+                restore_empty: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(headed_delivery::Delivered::Accepted)),
+            "case={label} must submit cleanly without false pre-entry retry: {result:?}"
+        );
+        assert_eq!(
+            writer.submitted.lock().unwrap().as_slice(),
+            [payload],
+            "case={label} must submit exact payload once"
+        );
+        assert!(
+            writer.buffer.lock().unwrap().is_empty(),
+            "case={label} must leave no unsubmitted duplicate in composer: {:?}",
+            writer.buffer.lock().unwrap()
+        );
+        assert!(
+            terminal.saved_drafts().is_empty(),
+            "case={label} must not save any draft"
+        );
+        let writes = writer.writes.lock().unwrap();
+        let expected_paste = if append_trailing_newline {
+            nexus_pty::bracketed_paste(&format!("{payload}\n"))
+        } else {
+            nexus_pty::bracketed_paste(payload)
+        };
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|bytes| bytes.as_slice() == expected_paste.as_slice())
+                .count(),
+            1,
+            "case={label} must write bracketed paste exactly once: {writes:?}"
+        );
+        assert_eq!(
+            writes.iter().filter(|bytes| bytes.as_slice() == b"\r").count(),
+            1,
+            "case={label} must press Enter exactly once: {writes:?}"
+        );
+    }
+
+    // 2. When Enter is ignored on an owned literal hint/footer payload, `remove_own_paste`
+    //    must actually clear it from the composer instead of mistaking it for Empty.
+    for (label, strategy, append_trailing_newline, empty_placeholder, footer, payload) in [
+        (
+            "agy-remove-unsubmitted-hint-literal",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder,
+            "subagent 5m22s",
+            "Plan mode: research & plan only (shift+tab to cycle)",
+        ),
+        (
+            "claude-remove-unsubmitted-footer-literal",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "esc to interrupt",
+        ),
+    ] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(T665OwnedPayloadWriter {
+            output: output.clone(),
+            strategy,
+            empty_placeholder,
+            footer: footer.to_string(),
+            ignore_enter: true,
+            buffer: Mutex::new(String::new()),
+            writes: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+            accepted: accepted.clone(),
+        });
+        let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !strategy.prompt_rendered(&terminal.contents()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial composer frame rendered");
+
+        let alive = LivenessProbeInput { alive: true };
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let accepted_probe = accepted.clone();
+        let err = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy,
+                append_trailing_newline,
+                label,
+                yields_to_operator: false,
+            },
+            payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                paste_visible: Duration::from_millis(250),
+                enter_retry: Duration::from_millis(15),
+                max_enter_retries: 1,
+                restore_empty: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("ignored Enters must defer after removing own paste");
+
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "case={label} must settle as pre-entry deferred after clean removal: {err}"
+        );
+        assert!(
+            writer.buffer.lock().unwrap().is_empty(),
+            "case={label} must remove the unsubmitted literal hint/footer paste from composer: {:?}",
+            writer.buffer.lock().unwrap()
+        );
+        assert!(
+            writer.submitted.lock().unwrap().is_empty(),
+            "case={label} must not have submitted anything"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t665_r1_prefix_and_multiline_operator_drafts_preserved_and_restored() {
+    use std::sync::atomic::AtomicBool;
+
+    struct T665DraftWriter {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        strategy: TuiSubmitStrategy,
+        empty_placeholder: String,
+        footer: String,
+        buffer: Mutex<String>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        submitted: Mutex<Vec<String>>,
+        accepted: Arc<AtomicBool>,
+    }
+
+    impl T665DraftWriter {
+        fn repaint(&self) {
+            let rule = "─".repeat(80);
+            let glyph = match self.strategy {
+                TuiSubmitStrategy::Antigravity => "\x1b[0;38;2;138;180;248m>\x1b[m",
+                TuiSubmitStrategy::Claude => "❯",
+            };
+            let buf = self.buffer.lock().unwrap().clone();
+            let composer_body = if buf.is_empty() {
+                if self.empty_placeholder.is_empty() {
+                    format!("{glyph} ")
+                } else {
+                    format!("{glyph} {}", self.empty_placeholder)
+                }
+            } else {
+                let mut lines = buf.split('\n');
+                let first = lines.next().unwrap_or("");
+                let mut body = format!("{glyph} {first}");
+                for cont in lines {
+                    body.push_str("\r\n");
+                    body.push_str(cont);
+                }
+                body
+            };
+            let frame = format!(
+                "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
+                self.footer
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+
+    impl nexus_pty::TerminalWriter for T665DraftWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6])
+                    .trim_end_matches(['\n', '\r'])
+                    .replace('\r', "\n");
+                self.buffer.lock().unwrap().push_str(&inner);
+                self.repaint();
+            } else if bytes == b"\r" {
+                let sent = std::mem::take(&mut *self.buffer.lock().unwrap());
+                self.submitted.lock().unwrap().push(sent);
+                self.accepted.store(true, Ordering::SeqCst);
+                self.repaint();
+            } else if matches!(bytes, [0x0b] | [0x15]) {
+                self.buffer.lock().unwrap().clear();
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+
+    let muted = "\x1b[0;38;2;154;160;166m";
+    let agy_placeholder =
+        format!("{muted}Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[m");
+    let bus_payload = "t665 bus delivery must preserve prefix and multiline operator drafts";
+
+    for (strategy, append_trailing_newline, empty_placeholder, footer) in [
+        (
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder,
+            format!("{muted}? for shortcuts   auto · Gemini 4 Neon\x1b[m"),
+        ),
+        (
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ),
+    ] {
+        for (draft_label, operator_draft, sentinel) in [
+            (
+                "multiline-esc-to-cancel-prefix",
+                "esc to cancel\nplease preserve this actual draft",
+                "please preserve this actual draft",
+            ),
+            (
+                "single-line-shortcuts-prefix",
+                "? for shortcuts: document the handler",
+                "document the handler",
+            ),
+        ] {
+            let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+            let accepted = Arc::new(AtomicBool::new(false));
+            let writer = Arc::new(T665DraftWriter {
+                output: output.clone(),
+                strategy,
+                empty_placeholder: empty_placeholder.clone(),
+                footer: footer.clone(),
+                buffer: Mutex::new(operator_draft.to_string()),
+                writes: Mutex::new(Vec::new()),
+                submitted: Mutex::new(Vec::new()),
+                accepted: accepted.clone(),
+            });
+            let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+                output: output.clone(),
+                writer: writer.clone(),
+            }));
+            writer.repaint();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !terminal.contents().contains(sentinel) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("initial operator draft frame rendered");
+
+            let alive = LivenessProbeInput { alive: true };
+            let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+            let accepted_probe = accepted.clone();
+            let result = headed_delivery::deliver_headed_prompt(
+                &headed_delivery::DeliveryTarget {
+                    input: &alive,
+                    terminal: terminal.as_ref(),
+                    owner: &owner,
+                    strategy,
+                    append_trailing_newline,
+                    label: draft_label,
+                    yields_to_operator: false,
+                },
+                bus_payload,
+                &headed_delivery::DeliveryEvidence {
+                    accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                    native_queue: false,
+                    receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+                },
+                headed_delivery::DeliveryTiming {
+                    prompt_ready: Duration::from_secs(1),
+                    poll: Duration::from_millis(10),
+                    paste_settle: Duration::from_millis(5),
+                    restore_empty: Duration::from_millis(120),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(result, Ok(headed_delivery::Delivered::Accepted)),
+                "strategy={strategy:?} draft={draft_label} must deliver cleanly: {result:?}"
+            );
+            assert_eq!(
+                writer.submitted.lock().unwrap().as_slice(),
+                [bus_payload],
+                "strategy={strategy:?} draft={draft_label} must submit ONLY the bus payload and never co-submit operator draft"
+            );
+            assert_eq!(
+                writer.buffer.lock().unwrap().as_str(),
+                operator_draft,
+                "strategy={strategy:?} draft={draft_label} must restore operator draft intact"
+            );
+            assert!(
+                terminal.saved_drafts().is_empty(),
+                "strategy={strategy:?} draft={draft_label} restored draft should not fall back to saved_drafts"
+            );
+            let writes = writer.writes.lock().unwrap();
+            assert_eq!(
+                writes.iter().filter(|bytes| bytes.as_slice() == b"\r").count(),
+                1,
+                "strategy={strategy:?} draft={draft_label} must press Enter exactly once"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t665_fu2_line_oriented_multiline_cleanup_preserves_residual_ownership_until_empty() {
+    use std::sync::atomic::AtomicBool;
+
+    struct LineOrientedComposerWriter {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        strategy: TuiSubmitStrategy,
+        empty_placeholder: String,
+        footer: String,
+        ignore_enter: Arc<AtomicBool>,
+        state: Mutex<(String, usize)>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        submitted: Mutex<Vec<String>>,
+        accepted: Arc<AtomicBool>,
+    }
+
+    impl LineOrientedComposerWriter {
+        fn repaint(&self) {
+            let rule = "─".repeat(80);
+            let glyph = match self.strategy {
+                TuiSubmitStrategy::Antigravity => "\x1b[0;38;2;138;180;248m>\x1b[m",
+                TuiSubmitStrategy::Claude => "❯",
+            };
+            let buf = self.state.lock().unwrap().0.clone();
+            let composer_body = if buf.is_empty() {
+                if self.empty_placeholder.is_empty() {
+                    format!("{glyph} ")
+                } else {
+                    format!("{glyph} {}", self.empty_placeholder)
+                }
+            } else {
+                let mut lines = buf.split('\n');
+                let first = lines.next().unwrap_or("");
+                let mut body = format!("{glyph} {first}");
+                for cont in lines {
+                    body.push_str("\r\n");
+                    body.push_str(cont);
+                }
+                body
+            };
+            let frame = format!(
+                "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
+                self.footer
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+
+    impl nexus_pty::TerminalWriter for LineOrientedComposerWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6])
+                    .trim_end_matches(['\n', '\r'])
+                    .replace('\r', "\n");
+                let mut guard = self.state.lock().unwrap();
+                let (buf, cursor) = &mut *guard;
+                let pos = (*cursor).min(buf.len());
+                buf.insert_str(pos, &inner);
+                *cursor = pos + inner.len();
+                drop(guard);
+                self.repaint();
+            } else if bytes == b"\r" && !self.ignore_enter.load(Ordering::SeqCst) {
+                let mut guard = self.state.lock().unwrap();
+                let sent = std::mem::take(&mut guard.0);
+                guard.1 = 0;
+                drop(guard);
+                self.submitted.lock().unwrap().push(sent);
+                self.accepted.store(true, Ordering::SeqCst);
+                self.repaint();
+            } else if bytes == b"\x01" {
+                let mut guard = self.state.lock().unwrap();
+                let (buf, cursor) = &mut *guard;
+                let pos = (*cursor).min(buf.len());
+                *cursor = buf[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+            } else if bytes == b"\x0b" {
+                let mut guard = self.state.lock().unwrap();
+                let (buf, cursor) = &mut *guard;
+                let pos = (*cursor).min(buf.len());
+                let line_end = buf[pos..].find('\n').map_or(buf.len(), |rel| pos + rel);
+                buf.drain(pos..line_end);
+                *cursor = pos.min(buf.len());
+                drop(guard);
+                self.repaint();
+            } else if bytes == b"\x15" {
+                let mut guard = self.state.lock().unwrap();
+                let (buf, cursor) = &mut *guard;
+                let pos = (*cursor).min(buf.len());
+                let line_start = buf[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+                buf.drain(line_start..pos);
+                *cursor = line_start;
+                drop(guard);
+                self.repaint();
+            } else if bytes == b"\x7f" {
+                let mut guard = self.state.lock().unwrap();
+                let (buf, cursor) = &mut *guard;
+                let pos = (*cursor).min(buf.len());
+                if pos > 0 {
+                    if let Some((prev, _)) = buf[..pos].char_indices().next_back() {
+                        buf.drain(prev..pos);
+                        *cursor = prev;
+                    }
+                }
+                drop(guard);
+                self.repaint();
+            }
+            Ok(())
+        }
+    }
+
+    let muted = "\x1b[0;38;2;154;160;166m";
+    let agy_placeholder =
+        format!("{muted}Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[m");
+
+    // 1. Line-oriented cleanup of multiline payloads whose first line looks like footer/mode
+    //    chrome must not stop once only the second line is removed; zero owned residual may remain
+    //    before the retry delivery runs.
+    for (label, strategy, append_trailing_newline, empty_placeholder, footer, payload) in [
+        (
+            "agy-line-oriented-esc-to-cancel-multiline",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "esc to cancel\nplease preserve",
+        ),
+        (
+            "agy-line-oriented-mode-hint-multiline",
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder.clone(),
+            "subagent 5m22s",
+            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\nplease preserve",
+        ),
+        (
+            "claude-line-oriented-esc-to-cancel-multiline",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "esc to cancel\nplease preserve",
+        ),
+        (
+            "claude-line-oriented-esc-to-interrupt-multiline",
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "esc to interrupt\nplease preserve",
+        ),
+    ] {
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let ignore_enter = Arc::new(AtomicBool::new(true));
+        let writer = Arc::new(LineOrientedComposerWriter {
+            output: output.clone(),
+            strategy,
+            empty_placeholder,
+            footer: footer.to_string(),
+            ignore_enter: ignore_enter.clone(),
+            state: Mutex::new((String::new(), 0)),
+            writes: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+            accepted: accepted.clone(),
+        });
+        let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !strategy.prompt_rendered(&terminal.contents()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial composer frame rendered");
+
+        let alive = LivenessProbeInput { alive: true };
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let accepted_probe = accepted.clone();
+        let err = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy,
+                append_trailing_newline,
+                label,
+                yields_to_operator: false,
+            },
+            payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                paste_visible: Duration::from_millis(250),
+                enter_retry: Duration::from_millis(15),
+                max_enter_retries: 1,
+                restore_empty: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("ignored Enters must defer after clearing all lines");
+
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "case={label} must settle as pre-entry deferred: {err}"
+        );
+        assert!(
+            writer.state.lock().unwrap().0.is_empty(),
+            "case={label} must leave zero owned residual in composer: {:?}",
+            writer.state.lock().unwrap().0
+        );
+        assert!(
+            writer.submitted.lock().unwrap().is_empty(),
+            "case={label} must not submit on ignored Enters"
+        );
+        assert!(
+            writer
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|bytes| bytes.as_slice() == b"\x0b")
+                .count()
+                >= 2,
+            "case={label} must issue multiple line-oriented kills to clear both lines"
+        );
+
+        ignore_enter.store(false, Ordering::SeqCst);
+        let retry_payload = "clean retry after multiline cleanup";
+        let accepted_probe_retry = accepted.clone();
+        let retry_result = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy,
+                append_trailing_newline,
+                label,
+                yields_to_operator: false,
+            },
+            retry_payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe_retry.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                paste_visible: Duration::from_millis(250),
+                restore_empty: Duration::from_millis(60),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(retry_result, Ok(headed_delivery::Delivered::Accepted)),
+            "case={label} retry after clean multiline clear must succeed: {retry_result:?}"
+        );
+        assert_eq!(
+            writer.submitted.lock().unwrap().as_slice(),
+            [retry_payload],
+            "case={label} retry must submit ONLY retry payload with zero leaked residual"
+        );
+        assert!(
+            writer.state.lock().unwrap().0.is_empty(),
+            "case={label} composer must be empty after retry acceptance"
+        );
+    }
+
+    // 2. Displaced multiline operator draft starting with `esc to cancel` must also be fully
+    //    cleared under line-oriented Ctrl+A/Ctrl+K before pasting the bus payload and restored
+    //    intact afterwards.
+    for (strategy, append_trailing_newline, empty_placeholder, footer) in [
+        (
+            TuiSubmitStrategy::Antigravity,
+            false,
+            agy_placeholder,
+            format!("{muted}? for shortcuts   auto · Gemini 4 Neon\x1b[m"),
+        ),
+        (
+            TuiSubmitStrategy::Claude,
+            true,
+            String::new(),
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(),
+        ),
+    ] {
+        let operator_draft = "esc to cancel\nplease preserve";
+        let bus_payload = "bus payload after line-oriented draft clear";
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(LineOrientedComposerWriter {
+            output: output.clone(),
+            strategy,
+            empty_placeholder,
+            footer,
+            ignore_enter: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new((operator_draft.to_string(), operator_draft.len())),
+            writes: Mutex::new(Vec::new()),
+            submitted: Mutex::new(Vec::new()),
+            accepted: accepted.clone(),
+        });
+        let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
+            output: output.clone(),
+            writer: writer.clone(),
+        }));
+        writer.repaint();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !terminal.contents().contains("please preserve") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial multiline operator draft rendered");
+
+        let alive = LivenessProbeInput { alive: true };
+        let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+        let accepted_probe = accepted.clone();
+        let result = headed_delivery::deliver_headed_prompt(
+            &headed_delivery::DeliveryTarget {
+                input: &alive,
+                terminal: terminal.as_ref(),
+                owner: &owner,
+                strategy,
+                append_trailing_newline,
+                label: "t665-fu2-line-oriented-draft-clear",
+                yields_to_operator: false,
+            },
+            bus_payload,
+            &headed_delivery::DeliveryEvidence {
+                accepted: &|| accepted_probe.load(Ordering::SeqCst),
+                native_queue: false,
+                receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+            },
+            headed_delivery::DeliveryTiming {
+                prompt_ready: Duration::from_secs(1),
+                poll: Duration::from_millis(10),
+                paste_settle: Duration::from_millis(5),
+                restore_empty: Duration::from_millis(120),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(headed_delivery::Delivered::Accepted)),
+            "strategy={strategy:?} must deliver cleanly after clearing multiline draft: {result:?}"
+        );
+        assert_eq!(
+            writer.submitted.lock().unwrap().as_slice(),
+            [bus_payload],
+            "strategy={strategy:?} must submit ONLY bus payload without residual draft lines"
+        );
+        assert_eq!(
+            writer.state.lock().unwrap().0.as_str(),
+            operator_draft,
+            "strategy={strategy:?} must restore multiline operator draft intact"
+        );
+        assert!(
+            terminal.saved_drafts().is_empty(),
+            "strategy={strategy:?} restored draft should not fall back to saved_drafts"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn option_a_v1_adopted_host_delivers_headed_prompt_with_local_fence_and_refuses_t65_ctrl_b()
+{
+    use nexus_mux::transport::MuxListener;
+    use nexus_mux::{
+        mux_socket_path, read_client_frame, write_host_frame_v1, write_manifest, ClientFrame,
+        HostFrame, MuxManifest, LEGACY_PROTOCOL_VERSION_V1,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sid = "s_opt_a_v1_supervisor";
+    let token = "tok-opt-a-v1-sup";
+    let socket_path = mux_socket_path(dir.path(), sid);
+    let manifest = MuxManifest {
+        session_id: sid.to_owned(),
+        pid: std::process::id(),
+        child_pid: Some(4801),
+        scope_unit: None,
+        socket_path: socket_path.clone(),
+        token: token.to_owned(),
+        protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+        cols: 120,
+        rows: 30,
+        created_at_ms: 1,
+    };
+    write_manifest(dir.path(), &manifest).unwrap();
+
+    let render_agy_frame = |buf: &str| -> Vec<u8> {
+        let muted = "\x1b[0;38;2;154;160;166m";
+        let caret = "\x1b[0;38;2;138;180;248m>";
+        let border = "\x1b[0;38;2;60;64;67m";
+        let rule = format!("{border}{}\x1b[m", "─".repeat(120));
+        let composer_body = if buf.is_empty() {
+            format!(
+                "{caret}\x1b[m {muted}Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[m"
+            )
+        } else {
+            format!("{caret}\x1b[m {buf}")
+        };
+        format!(
+            "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{muted}? for shortcuts   auto · Gemini 4 Neon · high\x1b[m\x1b[3;3H"
+        )
+        .into_bytes()
+    };
+
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let submitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut listener = MuxListener::bind(&socket_path).unwrap();
+
+    let initial_frame = render_agy_frame("");
+    let server_writes = writes.clone();
+    let server_submitted = submitted.clone();
+    let server_accepted = accepted.clone();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let (mut r, mut w) = tokio::io::split(stream);
+        let _ = read_client_frame(&mut r).await.unwrap();
+        write_host_frame_v1(
+            &mut w,
+            &HostFrame::Hello {
+                session_id: sid.into(),
+                protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                cols: 120,
+                rows: 30,
+                child_pid: Some(4801),
+                child_alive: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut seq = 1u64;
+        write_host_frame_v1(
+            &mut w,
+            &HostFrame::Snapshot {
+                seq,
+                viewer_input_seq: 0,
+                viewer_key_seq: 0,
+                cols: 120,
+                rows: 30,
+                bytes: initial_frame,
+            },
+        )
+        .await
+        .unwrap();
+        let mut buf = String::new();
+        loop {
+            tokio::select! {
+                frame = read_client_frame(&mut r) => {
+                    match frame {
+                        Ok(ClientFrame::Input(bytes)) => {
+                            server_writes.lock().unwrap().push(bytes.clone());
+                            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                                buf.push_str(&inner);
+                                seq += 1;
+                                let _ = write_host_frame_v1(
+                                    &mut w,
+                                    &HostFrame::Output {
+                                        seq,
+                                        bytes: render_agy_frame(&buf),
+                                    },
+                                )
+                                .await;
+                            } else if bytes == b"\r" {
+                                let sent = std::mem::take(&mut buf);
+                                server_submitted.lock().unwrap().push(sent);
+                                server_accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+                                seq += 1;
+                                let _ = write_host_frame_v1(
+                                    &mut w,
+                                    &HostFrame::Output {
+                                        seq,
+                                        bytes: render_agy_frame(""),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                _ = &mut done_rx => break,
+            }
+        }
+    });
+
+    let mux = Arc::new(MuxHarness::adopt(dir.path(), sid).await.unwrap());
+    assert!(!mux.supports_fenced_input());
+    let terminal = ScreenModelBackend::wrap(mux.clone());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(terminal.input_screen_available() && terminal.contents().contains("? for shortcuts"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("adopted v1 terminal must become coherent");
+
+    let alive = LivenessProbeInput { alive: true };
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let payload = "hello over adopted v1";
+    let accepted_probe = accepted.clone();
+    let result = headed_delivery::deliver_headed_prompt(
+        &headed_delivery::DeliveryTarget {
+            input: &alive,
+            terminal: terminal.as_ref(),
+            owner: &owner,
+            strategy: TuiSubmitStrategy::Antigravity,
+            append_trailing_newline: false,
+            label: "option a v1 fixture",
+            yields_to_operator: false,
+        },
+        payload,
+        &headed_delivery::DeliveryEvidence {
+            accepted: &|| accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+            native_queue: false,
+            receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+        },
+        headed_delivery::DeliveryTiming {
+            prompt_ready: Duration::from_secs(1),
+            poll: Duration::from_millis(10),
+            paste_settle: Duration::from_millis(5),
+            restore_empty: Duration::from_millis(60),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(headed_delivery::Delivered::Accepted)),
+        "deliver_headed_prompt must succeed once on adopted v1 host: {result:?}"
+    );
+    assert_eq!(submitted.lock().unwrap().as_slice(), [payload]);
+
+    // Local daemon-side human typing quiet fence blocks delivery on v1 without writing to host.
+    accepted.store(false, std::sync::atomic::Ordering::SeqCst);
+    let writes_before_quiet = writes.lock().unwrap().len();
+    terminal.record_key_input();
+    let quiet_err = headed_delivery::deliver_headed_prompt(
+        &headed_delivery::DeliveryTarget {
+            input: &alive,
+            terminal: terminal.as_ref(),
+            owner: &owner,
+            strategy: TuiSubmitStrategy::Antigravity,
+            append_trailing_newline: false,
+            label: "option a v1 quiet fixture",
+            yields_to_operator: false,
+        },
+        "must wait behind human typing",
+        &headed_delivery::DeliveryEvidence {
+            accepted: &|| accepted.load(std::sync::atomic::Ordering::SeqCst),
+            native_queue: false,
+            receipt_kind: nexus_common::input_receipt::InputReceiptKind::ExactPrompt,
+        },
+        headed_delivery::DeliveryTiming {
+            prompt_ready: Duration::from_millis(80),
+            poll: Duration::from_millis(10),
+            paste_settle: Duration::from_millis(5),
+            restore_empty: Duration::from_millis(20),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        quiet_err.contains("human typing remained active"),
+        "expected typing-quiet deferral on v1, got {quiet_err:?}"
+    );
+    assert_eq!(
+        writes.lock().unwrap().len(),
+        writes_before_quiet,
+        "typing-quiet deferral must send ZERO bytes to v1 host"
+    );
+
+    // Strictly v2-only control (T-65 Ctrl+B) MUST still fail closed on v1!
+    owner.observe_hooks(
+        &[native_hook("UserPromptSubmit", "turn-v1-t65", 1)],
+        Some(1),
+        true,
+    );
+    assert!(owner.has_open_turn());
+    let t65_err = fenced_background_task_key(&terminal, &owner)
+        .await
+        .unwrap_err();
+    assert!(
+        t65_err.contains("legacy mux protocol v1"),
+        "T-65 Ctrl+B must fail closed on v1 host, got {t65_err:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let recorded = writes.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|bytes| bytes.as_slice() == [0x02]),
+            "strict v2 T-65 Ctrl+B must write ZERO 0x02 bytes to v1 host: {recorded:?}"
+        );
+    }
+
+    // Daemon-mediated Stop/interrupt (Escape) MUST succeed on adopted v1 hosts under the
+    // daemon-side ownership fence, and refuse once the binding owner is invalidated.
+    let esc_count_before = writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|bytes| bytes.as_slice() == [0x1b])
+        .count();
+    fenced_interrupt_key_async(&terminal, &owner)
+        .await
+        .expect("daemon-mediated Escape interrupt must succeed on adopted v1 host");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|bytes| bytes.as_slice() == [0x1b])
+            .count()
+            <= esc_count_before
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("v1 host must receive Escape (0x1b) from daemon-mediated interrupt");
+    let esc_count_after = writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|bytes| bytes.as_slice() == [0x1b])
+        .count();
+    assert_eq!(
+        esc_count_after,
+        esc_count_before + 1,
+        "v1 interrupt must write exactly one 0x1b key"
+    );
+
+    // Ownership fence: once binding is invalidated/replaced, v1 interrupt MUST fail closed with zero writes.
+    owner.invalidate();
+    let replaced_err = fenced_interrupt_key_async(&terminal, &owner)
+        .await
+        .unwrap_err();
+    assert!(
+        replaced_err.contains("native binding was replaced"),
+        "invalidated binding must refuse v1 interrupt, got {replaced_err:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let esc_count_invalidated = writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|bytes| bytes.as_slice() == [0x1b])
+        .count();
+    assert_eq!(
+        esc_count_invalidated, esc_count_after,
+        "invalidated binding must write ZERO additional 0x1b bytes to v1 host"
+    );
+
+    let _ = done_tx.send(());
+    mux.detach();
+    let _ = server.await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn option_a_v1_adopted_host_native_model_choice_respects_local_key_fence() {
+    use nexus_harness_antigravity::native::forwarder::AntigravityHookObservationSink;
+    use nexus_harness_antigravity::native::model_selection::ModelCatalog;
+    use nexus_harness_antigravity::native::transcript::parse_hook_record;
+    use nexus_mux::transport::MuxListener;
+    use nexus_mux::{
+        mux_socket_path, read_client_frame, write_host_frame_v1, write_manifest, ClientFrame,
+        HostFrame, MuxManifest, LEGACY_PROTOCOL_VERSION_V1,
+    };
+
+    const MODEL_ROOT: &str = "conv-v1-model-switch";
+    const RULE: &str = "────────────────────────────────────────";
+    const INITIAL_FOOTER: &str = "workspace · auto · Claude Sonnet 4 · medium";
+    const TARGET_FOOTER: &str = "workspace · auto · Gemini 3.0 Pro · high";
+
+    let catalog = ModelCatalog::parse("gemini-3.0-pro-high\tGemini 3.0 Pro (High)\n")
+        .expect("parse model catalog");
+    let choice = catalog
+        .select("gemini-3.0-pro", Some("high"))
+        .expect("select gemini-3.0-pro high");
+    let command = choice.command();
+
+    let render_empty = || {
+        format!(
+            "\x1b[2J\x1b[H● earlier reply\r\n\r\n{RULE}\r\n> \r\n{RULE}\r\n{INITIAL_FOOTER}\x1b[4;3H"
+        )
+        .into_bytes()
+    };
+    let render_command_focused = |cmd: &str| {
+        let prompt_line = format!("> {cmd}");
+        let cursor_col = prompt_line.len() + 1;
+        format!(
+            "\x1b[2J\x1b[H● earlier reply\r\n\r\n{RULE}\r\n{prompt_line}\r\n{RULE}\r\n> Gemini 3.0 Pro (High)  gemini-3.0-pro-high\r\n↑/↓ Navigate · enter Select · tab Complete\r\n{INITIAL_FOOTER}\x1b[4;{cursor_col}H"
+        )
+        .into_bytes()
+    };
+    let render_confirmed = || {
+        format!(
+            "\x1b[2J\x1b[H● earlier reply\r\n  ⎿  Model set to Gemini 3.0 Pro (High)\r\n\r\n{RULE}\r\n> \r\n{RULE}\r\n{TARGET_FOOTER}\x1b[5;3H"
+        )
+        .into_bytes()
+    };
+
+    for interrupt_after_stage in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = if interrupt_after_stage {
+            "s_opt_a_v1_model_interrupt"
+        } else {
+            "s_opt_a_v1_model_ok"
+        };
+        let token = "tok-opt-a-v1-model";
+        let socket_path = mux_socket_path(dir.path(), sid);
+        let manifest = MuxManifest {
+            session_id: sid.to_owned(),
+            pid: std::process::id(),
+            child_pid: Some(4802),
+            scope_unit: None,
+            socket_path: socket_path.clone(),
+            token: token.to_owned(),
+            protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+            cols: 120,
+            rows: 38,
+            created_at_ms: 1,
+        };
+        write_manifest(dir.path(), &manifest).unwrap();
+
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let key_interrupt_target: Arc<Mutex<Option<Arc<ScreenModelBackend>>>> =
+            Arc::new(Mutex::new(None));
+        let mut listener = MuxListener::bind(&socket_path).unwrap();
+
+        let initial_bytes = render_empty();
+        let focused_bytes = render_command_focused(&command);
+        let confirmed_bytes = render_confirmed();
+        let cmd_bytes = command.as_bytes().to_vec();
+        let server_writes = writes.clone();
+        let server_interrupt_target = key_interrupt_target.clone();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (mut r, mut w) = tokio::io::split(stream);
+            let _ = read_client_frame(&mut r).await.unwrap();
+            write_host_frame_v1(
+                &mut w,
+                &HostFrame::Hello {
+                    session_id: sid.into(),
+                    protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                    cols: 120,
+                    rows: 38,
+                    child_pid: Some(4802),
+                    child_alive: true,
+                },
+            )
+            .await
+            .unwrap();
+            let mut seq = 1u64;
+            write_host_frame_v1(
+                &mut w,
+                &HostFrame::Snapshot {
+                    seq,
+                    viewer_input_seq: 0,
+                    viewer_key_seq: 0,
+                    cols: 120,
+                    rows: 38,
+                    bytes: initial_bytes,
+                },
+            )
+            .await
+            .unwrap();
+            loop {
+                tokio::select! {
+                    frame = read_client_frame(&mut r) => {
+                        match frame {
+                            Ok(ClientFrame::Input(bytes)) => {
+                                server_writes.lock().unwrap().push(bytes.clone());
+                                if bytes == cmd_bytes {
+                                    if let Some(target) =
+                                        server_interrupt_target.lock().unwrap().as_ref()
+                                    {
+                                        // Record human keystroke strictly before painting CommandFocused.
+                                        target.record_key_input();
+                                    }
+                                    seq += 1;
+                                    let _ = write_host_frame_v1(
+                                        &mut w,
+                                        &HostFrame::Output {
+                                            seq,
+                                            bytes: focused_bytes.clone(),
+                                        },
+                                    )
+                                    .await;
+                                } else if bytes == b"\r" {
+                                    seq += 1;
+                                    let _ = write_host_frame_v1(
+                                        &mut w,
+                                        &HostFrame::Output {
+                                            seq,
+                                            bytes: confirmed_bytes.clone(),
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    _ = &mut done_rx => break,
+                }
+            }
+        });
+
+        let mux = Arc::new(MuxHarness::adopt(dir.path(), sid).await.unwrap());
+        let screen = ScreenModelBackend::wrap_with_witness(
+            mux.clone(),
+            RepaintWitness::FullWidthComposer(TuiSubmitStrategy::Antigravity),
+        );
+        if interrupt_after_stage {
+            *key_interrupt_target.lock().unwrap() = Some(screen.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(screen.input_screen_available() && screen.contents().contains(INITIAL_FOOTER)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("v1 model switch composer screen must become coherent");
+
+        let owner = Arc::new(AntigravityTurnCompletion::new(
+            Some(MODEL_ROOT.into()),
+            None,
+        ));
+        owner.observe_hooks(
+            &[parse_hook_record(
+                &serde_json::json!({
+                    "event": "SessionStart",
+                    "payload": {"hookEventName": "SessionStart", "conversationId": MODEL_ROOT}
+                }),
+                10,
+            )],
+            None,
+            true,
+        );
+        owner.set_question_probe(Arc::new(|| false));
+        let queue_screen = screen.clone();
+        owner.set_queue_rows_probe(Arc::new(move || {
+            let pane = queue_screen.contents_for_input()?;
+            Some(
+                nexus_harness_antigravity::native::input_queue::native_queue_entries(&pane)
+                    .into_iter()
+                    .map(|entry| entry.preview)
+                    .collect(),
+            )
+        }));
+
+        let state = super::native_model_choice::NativeModelChoice::default();
+        let authorized: Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync> =
+            Arc::new(|| Ok(()));
+        let result = super::native_model_choice::switch_model(
+            &state,
+            &owner,
+            &screen,
+            MODEL_ROOT,
+            &choice,
+            &authorized,
+        )
+        .await;
+
+        if interrupt_after_stage {
+            assert_eq!(
+                result,
+                Err("native_composer_changed"),
+                "human key input after staging must abort submit under local key fence on v1"
+            );
+            assert_eq!(
+                writes.lock().unwrap().as_slice(),
+                &[command.as_bytes().to_vec()],
+                "aborted v1 model switch must NEVER send Enter"
+            );
+        } else {
+            assert_eq!(
+                result,
+                Ok(()),
+                "native_model_choice must succeed on coherent quiet adopted v1 host"
+            );
+            assert_eq!(
+                writes.lock().unwrap().as_slice(),
+                &[command.as_bytes().to_vec(), b"\r".to_vec()]
+            );
+        }
+
+        let _ = done_tx.send(());
+        mux.detach();
+        let _ = server.await;
+    }
+}
+
+/// Wait until a wrapped fake `ScreenModelBackend` has parsed `needle` into its visible screen.
+async fn wait_for_t245_screen(terminal: &ScreenModelBackend, needle: &str) {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while !(terminal.input_screen_available() && terminal.contents().contains(needle)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for screen containing {needle:?}; saw:\n{}",
+            terminal.contents()
+        )
+    });
+}
+
+/// Fake headed TUI backend for T-245 subagent-view guard tests.
+/// Starts in a configurable screen (subagent view or main conversation), optionally switches to
+/// main on `Esc` (`0x1b`), and echoes pasted turns + clears on Enter when in main view.
+struct SubagentViewFakeWriter {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    in_subagent_view: Arc<std::sync::atomic::AtomicBool>,
+    exit_on_esc: bool,
+    main_screen: &'static str,
+    prompt_prefix: &'static str,
+}
+
+impl nexus_pty::TerminalWriter for SubagentViewFakeWriter {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        if bytes == b"\x1b" {
+            if self.exit_on_esc
+                && self
+                    .in_subagent_view
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = self.output.send(self.main_screen.as_bytes().to_vec());
+            }
+            return Ok(());
+        }
+        if !self
+            .in_subagent_view
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                let rendered = format!(
+                    "\x1b[2J\x1b[H──────────────────────────────\r\n{} {}\r\n──────────────────────────────\r\n",
+                    self.prompt_prefix, inner
+                );
+                let _ = self.output.send(rendered.into_bytes());
+            } else if bytes == b"\r" {
+                let _ = self.output.send(self.main_screen.as_bytes().to_vec());
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SubagentViewFakeTerminal {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writer: Arc<SubagentViewFakeWriter>,
+}
+
+impl TerminalBackend for SubagentViewFakeTerminal {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: self.writer.clone(),
+        }
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((120, 30))
+    }
+}
+
+fn claude_t245_profile() -> HeadedComposerProfile {
+    HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Claude,
+        append_trailing_newline: true,
+        paste_settle: Duration::from_millis(15),
+        label: "Claude raw PTY",
+    }
+}
+
+fn agy_t245_profile() -> HeadedComposerProfile {
+    HeadedComposerProfile {
+        strategy: TuiSubmitStrategy::Antigravity,
+        append_trailing_newline: false,
+        paste_settle: Duration::from_millis(15),
+        label: "Antigravity raw PTY",
+    }
+}
+
+fn fast_t245_delivery_config() -> HeadedDeliveryConfig {
+    HeadedDeliveryConfig {
+        prompt_ready_timeout: Duration::from_millis(300),
+        paste_commit_timeout: Duration::from_millis(300),
+        submit_verify_timeout: Duration::from_millis(300),
+        poll_interval: Duration::from_millis(15),
+        submit_retry: Duration::from_millis(120),
+        typing_quiet_window: Duration::from_millis(80),
+        restore_empty_timeout: Duration::from_millis(200),
+    }
+}
+
+#[tokio::test]
+async fn t245_claude_subagent_view_holds_without_navigation() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let main_screen = "\x1b[2J\x1b[HMain conversation\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n● main\r\n◯ worker · completed\r\n";
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: in_subagent.clone(),
+            exit_on_esc: true,
+            main_screen,
+            prompt_prefix: "❯",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    // Initial screen: Claude Code viewing a completed subagent transcript (dimmed placeholder + `◯ main`)
+    output
+        .send(
+            b"\x1b[2J\x1b[HSubagent transcript\r\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\xe2\x9d\xaf \x1b[2mMessage @worker\xe2\x80\xa6\x1b[0m\r\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\n\xe2\x97\xaf main\r\n\xe2\x97\x8f worker \xc2\xb7 completed\r\n"
+                .to_vec(),
+        )
+        .unwrap();
+    wait_for_t245_screen(&terminal, "worker · completed").await;
+
+    let completion = ClaudeTurnCompletion::new(Some("claude-t245".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    let err = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        claude_t245_profile(),
+        "hello main claude",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect_err("ordinary mail must never navigate a completed subagent view");
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "no Escape, paste or Enter is allowed"
+    );
+    assert!(in_subagent.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn t245_agy_subagent_view_holds_without_navigation() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let main_screen = "\x1b[2J\x1b[HMain conversation\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n";
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: in_subagent.clone(),
+            exit_on_esc: true,
+            main_screen,
+            prompt_prefix: ">",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    // Initial screen: Antigravity CLI `SubagentDetailModel`
+    output
+        .send(
+            "\x1b[2J\x1b[Hmain › Codebase Researcher\r\nworked 8s · 3 steps · ID: sub-42\r\n──────────────────────────────\r\nReading files...\r\n  (1–4 of 4 lines)\r\n↑/↓ navigate · esc back\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    wait_for_t245_screen(&terminal, "esc back").await;
+
+    let completion = AntigravityTurnCompletion::new(Some("agy-t245".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    let err = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        agy_t245_profile(),
+        "hello main agy",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect_err("ordinary mail must never navigate a completed subagent view");
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "no Escape, paste or Enter is allowed"
+    );
+    assert!(in_subagent.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn t245_stuck_subagent_view_holds_closed_with_zero_bus_bytes_written() {
+    check_stuck_details_view("Still stuck\r\n  (1–2 of 2 lines)\r\n", false).await;
+    check_stuck_details_view(
+        "Still stuck\r\n  (1–2 of 2 lines)\r\n↑/↓ navigate · esc back\r\n",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn t245_composer_example_in_details_never_receives_bus_bytes() {
+    let example = "Transcript example:\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n(1–7 of 7 lines)\r\n";
+    check_stuck_details_view(&format!("{example}↑/↓ navigate · esc back\r\n"), true).await;
+    check_stuck_details_view(example, false).await;
+}
+
+async fn check_stuck_details_view(body: &str, _can_navigate: bool) {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: in_subagent,
+            exit_on_esc: false, // Esc does NOT leave subagent view
+            main_screen: "",
+            prompt_prefix: ">",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    let screen = format!(
+        "\x1b[2J\x1b[Hmain › Stuck Worker\r\nworked 3s · 1 steps · ID: sub-stuck\r\n──────────────────────────────\r\n{body}"
+    );
+    let last_line = body
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("sub-stuck");
+    output.send(screen.into_bytes()).unwrap();
+    wait_for_t245_screen(&terminal, last_line).await;
+
+    let completion = AntigravityTurnCompletion::new(Some("agy-stuck".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    let err = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        agy_t245_profile(),
+        "MUST_NOT_BE_TYPED",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect_err("stuck subagent view must fail closed / hold");
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+        "stuck subagent view must return a pre-entry deferred hold error, got: {err}"
+    );
+    assert!(
+        err.contains("subagent transcript view"),
+        "unexpected hold: {err}"
+    );
+    let recorded = writes.lock().unwrap();
+    assert!(
+        recorded.is_empty(),
+        "ordinary mail never navigates transcript views"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|b| String::from_utf8_lossy(b).contains("MUST_NOT_BE_TYPED")),
+        "ZERO bytes of the bus message may be written when return to main is unconfirmed"
+    );
+}
+
+#[tokio::test]
+async fn t245_claude_running_subagent_esc_to_stop_holds_without_sending_esc() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: in_subagent,
+            exit_on_esc: true,
+            main_screen: "",
+            prompt_prefix: "❯",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output
+        .send(
+            "\x1b[2J\x1b[HRunning subagent...\r\n────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n────────────────────\r\nesc to stop · ↓ to manage\r\n◯ main\r\n● worker · running\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    wait_for_t245_screen(&terminal, "worker · running").await;
+
+    let completion = ClaudeTurnCompletion::new(Some("claude-running".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    let err = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        claude_t245_profile(),
+        "MUST_NOT_STOP_SUBAGENT",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect_err("running Claude subagent view with esc to stop must hold without sending Esc");
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+        "must return pre-entry deferred hold error, got: {err}"
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "ZERO bytes (not even Esc) may be written when Esc would stop a running subagent"
+    );
+}
+
+#[tokio::test]
+async fn t245_subagent_view_with_human_typing_or_draft_holds_without_sending_esc_or_losing_draft() {
+    // Case A: Non-empty draft inside Claude subagent view -> MUST NOT send Esc and MUST hold.
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: in_subagent,
+            exit_on_esc: true,
+            main_screen: "",
+            prompt_prefix: "❯",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output
+        .send(
+            "\x1b[2J\x1b[HSubagent transcript\r\n────────────────────\r\n❯ human draft to subagent\r\n────────────────────\r\n◯ main\r\n● worker · completed\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    wait_for_t245_screen(&terminal, "worker · completed").await;
+
+    let completion = ClaudeTurnCompletion::new(Some("claude-draft".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    let err = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        claude_t245_profile(),
+        "DO_NOT_SWITCH_ON_DRAFT",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect_err("subagent view with active draft must hold without switching");
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+        "must return pre-entry deferred hold error, got: {err}"
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "ZERO bytes (no Esc, no clear, no paste) may be written when subagent view has a draft"
+    );
+    assert!(
+        terminal.contents().contains("human draft to subagent"),
+        "human draft in subagent view must remain intact"
+    );
+
+    // Case B: Recent human typing in Antigravity subagent view -> MUST NOT send Esc while typing!
+    let writes_b = Arc::new(Mutex::new(Vec::new()));
+    let (output_b, _keepalive_b) = tokio::sync::broadcast::channel(32);
+    let backend_b = Arc::new(SubagentViewFakeTerminal {
+        output: output_b.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output_b.clone(),
+            writes: writes_b.clone(),
+            in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            exit_on_esc: true,
+            main_screen: "",
+            prompt_prefix: ">",
+        }),
+    });
+    let terminal_b = ScreenModelBackend::wrap(backend_b);
+    output_b
+        .send(
+            "\x1b[2J\x1b[Hmain › Researcher\r\nworked 2s · 1 steps · ID: sub-typing\r\n────────────────────\r\nReading...\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    wait_for_t245_screen(&terminal_b, "Reading...").await;
+    terminal_b.record_human_input();
+
+    let mut typing_cfg = fast_t245_delivery_config();
+    typing_cfg.typing_quiet_window = Duration::from_secs(5);
+    typing_cfg.prompt_ready_timeout = Duration::from_millis(120);
+    let completion_b = AntigravityTurnCompletion::new(Some("agy-typing".into()), None);
+    let err_b = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal_b,
+        &completion_b,
+        agy_t245_profile(),
+        "DO_NOT_SWITCH_WHILE_TYPING",
+        true,
+        typing_cfg,
+        None,
+    )
+    .await
+    .expect_err("subagent view with active human typing must hold without sending Esc");
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err_b).is_some(),
+        "must return pre-entry deferred hold error, got: {err_b}"
+    );
+    assert!(
+        writes_b.lock().unwrap().is_empty(),
+        "ZERO bytes (no Esc) may be written while human is actively typing"
+    );
+}
+
+#[tokio::test]
+async fn t245_main_conversation_with_quoted_subagent_text_delivers_normally_with_zero_extra_keys() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let main_screen = "\x1b[2J\x1b[HQuoted: Message @worker… and ◯ main and esc to return to team lead\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n● main\r\n◯ worker · completed\r\n";
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: in_subagent,
+            exit_on_esc: true,
+            main_screen,
+            prompt_prefix: "❯",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output.send(main_screen.as_bytes().to_vec()).unwrap();
+    wait_for_t245_screen(&terminal, "worker · completed").await;
+
+    let completion = ClaudeTurnCompletion::new(Some("claude-quoted".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        claude_t245_profile(),
+        "normal delivery on main",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect("main conversation with quoted subagent text must deliver normally");
+
+    let recorded = writes.lock().unwrap();
+    assert!(
+        !recorded.iter().any(|b| b.as_slice() == b"\x1b"),
+        "ZERO Esc keys may be sent on a normal main conversation, got: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|b| String::from_utf8_lossy(b).contains("normal delivery on main")),
+        "normal bus turn must be delivered cleanly"
+    );
+}
+
+#[tokio::test]
+async fn t245_agy_main_with_literal_breadcrumb_example_never_sends_esc_idle_or_busy() {
+    // R1: Main conversation response containing literal `main › <name>` + metadata right at the
+    // top of the viewport while the bordered main `>` composer is rendered.
+    let main_with_literal_example = "\x1b[2J\x1b[Hmain › Codebase Researcher\r\nworked 8s · 3 steps · ID: sub-42\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n? for shortcuts     auto · model\r\n";
+
+    // Case A: Idle ordinary (`native_queue = false`) and idle native-queue (`native_queue = true`)
+    for native_queue in [false, true] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let backend = Arc::new(SubagentViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(SubagentViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                exit_on_esc: false,
+                main_screen: main_with_literal_example,
+                prompt_prefix: ">",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output
+            .send(main_with_literal_example.as_bytes().to_vec())
+            .unwrap();
+        wait_for_t245_screen(&terminal, "? for shortcuts").await;
+
+        let completion = AntigravityTurnCompletion::new(Some("agy-r1-idle".into()), None);
+        let probe = LivenessProbeInput { alive: true };
+        write_headed_raw_prompt_with_config(
+            &probe,
+            &terminal,
+            &completion,
+            agy_t245_profile(),
+            "hello idle main agy",
+            native_queue,
+            fast_t245_delivery_config(),
+            None,
+        )
+        .await
+        .expect("R1: idle agy main with literal breadcrumb example must deliver without Esc");
+
+        let recorded = writes.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|b| b.as_slice() == b"\x1b"),
+            "R1 (native_queue={native_queue}): ZERO Esc keys may be sent on main view, got: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|b| String::from_utf8_lossy(b).contains("hello idle main agy")),
+            "R1 (native_queue={native_queue}): message must be delivered"
+        );
+    }
+
+    // Case B: Busy ordinary (`native_queue = false`, `has_open_turn() == true`) must hit
+    // open-turn guard BEFORE any subagent-view Esc switch — even on a real subagent panel screen!
+    for (label, screen, needle) in [
+        (
+            "literal_example_on_main",
+            main_with_literal_example,
+            "? for shortcuts",
+        ),
+        (
+            "real_subagent_panel_while_busy",
+            "\x1b[2J\x1b[Hmain › Codebase Researcher\r\nworked 8s · 3 steps · ID: sub-42\r\n──────────────────────────────\r\nReading files...\r\n  (1–4 of 4 lines)\r\n↑/↓ navigate · esc back\r\n",
+            "esc back",
+        ),
+    ] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let backend = Arc::new(SubagentViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(SubagentViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                exit_on_esc: true,
+                main_screen: "",
+                prompt_prefix: ">",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output.send(screen.as_bytes().to_vec()).unwrap();
+        wait_for_t245_screen(&terminal, needle).await;
+
+        struct FixedBusyTurnState {
+            raw_write_lane: Mutex<()>,
+        }
+        impl HeadedTurnState for FixedBusyTurnState {
+            fn raw_write_lane(&self) -> &Mutex<()> {
+                &self.raw_write_lane
+            }
+            fn is_current(&self) -> bool {
+                true
+            }
+            fn has_open_turn(&self) -> bool {
+                true
+            }
+            fn submission_snapshot(&self) -> u64 {
+                0
+            }
+        }
+        let completion = FixedBusyTurnState {
+            raw_write_lane: Mutex::new(()),
+        };
+        assert!(completion.has_open_turn());
+        let probe = LivenessProbeInput { alive: true };
+        let err = write_headed_raw_prompt_with_config(
+            &probe,
+            &terminal,
+            &completion,
+            agy_t245_profile(),
+            "MUST_NOT_SEND_ESC_WHILE_BUSY",
+            false,
+            fast_t245_delivery_config(),
+            None,
+        )
+        .await
+        .expect_err("R1: busy ordinary delivery must fail with open-turn guard");
+
+        assert!(
+            err.contains("native turn is already open"),
+            "R1 ({label}): expected open-turn guard error, got: {err}"
+        );
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "R1 ({label}): ZERO bytes (not even Esc) may be written during busy ordinary delivery, got: {:?}",
+            writes.lock().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn t245_claude_long_footer_esc_to_stop_beyond_eight_lines_holds_without_esc() {
+    // R2: Long footer (> 8 non-empty lines below composer) with `esc to stop · ↓ to manage`
+    // at line 9 must still veto Escape and hold with ZERO bytes written.
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let backend = Arc::new(SubagentViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(SubagentViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            exit_on_esc: true,
+            main_screen: "",
+            prompt_prefix: "❯",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output
+        .send(
+            "\x1b[2J\x1b[HRunning subagent...\r\n────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n────────────────────\r\n◯ main\r\n● worker · running\r\nhelper row 1\r\nhelper row 2\r\nhelper row 3\r\nhelper row 4\r\nhelper row 5\r\nhelper row 6\r\nesc to stop · ↓ to manage\r\n"
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+    wait_for_t245_screen(&terminal, "esc to stop").await;
+
+    let completion = ClaudeTurnCompletion::new(Some("claude-r2-long-footer".into()), None);
+    let probe = LivenessProbeInput { alive: true };
+    let err = write_headed_raw_prompt_with_config(
+        &probe,
+        &terminal,
+        &completion,
+        claude_t245_profile(),
+        "MUST_NOT_STOP_ON_LONG_FOOTER",
+        true,
+        fast_t245_delivery_config(),
+        None,
+    )
+    .await
+    .expect_err("R2: long footer with esc to stop on line 9 must hold without sending Esc");
+
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+        "R2: must return pre-entry deferred hold error, got: {err}"
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "R2: ZERO bytes (not even Esc) may be written when esc to stop is visible on footer row 9+, got: {:?}",
+        writes.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn t245_ambiguous_details_repaint_writes_no_keys() {
+    check_stuck_details_view(
+        "Transcript example:\r\n────────────────────\r\n> \r\n────────────────────\r\n",
+        false,
+    )
+    .await;
+    check_stuck_details_view("Output\r\nesc to stop\r\n", false).await;
+}
+
+/// Fake headed TUI writer for active `headed_delivery` (`ClaudeRawPtyInput` /
+/// `AntigravityRawPtyInput`) T-245 production-path tests.
+struct HeadedViewFakeWriter {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    in_subagent_view: Arc<std::sync::atomic::AtomicBool>,
+    accepted: Arc<std::sync::atomic::AtomicBool>,
+    exit_on_esc: bool,
+    main_screen: &'static str,
+    prompt_prefix: &'static str,
+    footer_line: &'static str,
+}
+
+impl nexus_pty::TerminalWriter for HeadedViewFakeWriter {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        if bytes == b"\x1b" {
+            if self.exit_on_esc
+                && self
+                    .in_subagent_view
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = self.output.send(self.main_screen.as_bytes().to_vec());
+            }
+            return Ok(());
+        }
+        if !self
+            .in_subagent_view
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
+                let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
+                let trimmed = inner.trim_end_matches('\n');
+                let rendered = format!(
+                    "\x1b[2J\x1b[H──────────────────────────────\r\n{} {}\r\n──────────────────────────────\r\n{}\r\n\x1b[2;3H",
+                    self.prompt_prefix, trimmed, self.footer_line
+                );
+                let _ = self.output.send(rendered.into_bytes());
+            } else if bytes == b"\r" {
+                self.accepted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.output.send(self.main_screen.as_bytes().to_vec());
+            }
+        }
+        Ok(())
+    }
+}
+
+struct HeadedViewFakeTerminal {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    writer: Arc<HeadedViewFakeWriter>,
+}
+
+impl TerminalBackend for HeadedViewFakeTerminal {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: self.writer.clone(),
+        }
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((120, 30))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum T245DeliveryLane {
+    Bus,
+    Operator,
+}
+
+async fn submit_via_raw_input(
+    raw: &dyn HarnessInput,
+    lane: T245DeliveryLane,
+    text: &str,
+    accepted: &(dyn Fn() -> bool + Send + Sync),
+    prewrite_budget: Duration,
+) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+    headed_delivery::with_delivery_scope(
+        headed_delivery::DeliveryScope {
+            prewrite_deadline: Some(Instant::now() + prewrite_budget),
+            held: None,
+        },
+        async move {
+            match lane {
+                T245DeliveryLane::Bus => raw.submit_bus_prompt_with_receipt(text, accepted).await,
+                T245DeliveryLane::Operator => raw.submit_prompt_with_receipt(text, accepted).await,
+            }
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn t245_headed_delivery_claude_raw_input_bus_and_operator_hold_subagent_view_without_navigation(
+) {
+    let subagent_screen = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
+    let main_screen = "\x1b[2J\x1b[HMain conversation\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n● main\r\n◯ worker · completed\r\n\x1b[3;3H";
+
+    for (lane, label, payload) in [
+        (
+            T245DeliveryLane::Bus,
+            "bus",
+            "DO_NOT_TYPE_IN_CLAUDE_SUBAGENT",
+        ),
+        (
+            T245DeliveryLane::Operator,
+            "operator",
+            "DO_NOT_TYPE_IN_CLAUDE_SUBAGENT_OPERATOR",
+        ),
+    ] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Arc::new(HeadedViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(HeadedViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: in_subagent.clone(),
+                accepted: accepted.clone(),
+                exit_on_esc: true,
+                main_screen,
+                prompt_prefix: "❯",
+                footer_line: "● main",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output.send(subagent_screen.as_bytes().to_vec()).unwrap();
+        wait_for_t245_screen(&terminal, "worker · completed").await;
+
+        let raw = ClaudeRawPtyInput {
+            input: Arc::new(LivenessProbeInput { alive: true }),
+            terminal: terminal.clone(),
+            completion: Arc::new(ClaudeTurnCompletion::new(
+                Some(format!("claude-t245-hd-{label}")),
+                None,
+            )),
+        };
+        let accepted_probe = accepted.clone();
+        let err = submit_via_raw_input(
+            &raw,
+            lane,
+            payload,
+            &move || accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("ClaudeRawPtyInput must leave the subagent reader untouched");
+        assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+        assert!(in_subagent.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!accepted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{label}: no Escape, paste or Enter"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t245_headed_delivery_agy_raw_input_bus_and_operator_hold_subagent_view_without_navigation()
+{
+    let details_screen = "\x1b[2J\x1b[Hmain › Codebase Researcher\r\nworked 8s · 3 steps · ID: sub-42\r\n──────────────────────────────\r\nReading files...\r\n  (1–4 of 4 lines)\r\n↑/↓ navigate · esc back\r\n";
+    let main_screen = "\x1b[2J\x1b[HMain conversation\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n? for shortcuts\r\n\x1b[3;3H";
+
+    for (lane, label, payload) in [
+        (T245DeliveryLane::Bus, "bus", "DO_NOT_TYPE_IN_AGY_SUBAGENT"),
+        (
+            T245DeliveryLane::Operator,
+            "operator",
+            "DO_NOT_TYPE_IN_AGY_SUBAGENT_OPERATOR",
+        ),
+    ] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let in_subagent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Arc::new(HeadedViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(HeadedViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: in_subagent.clone(),
+                accepted: accepted.clone(),
+                exit_on_esc: true,
+                main_screen,
+                prompt_prefix: ">",
+                footer_line: "? for shortcuts",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output.send(details_screen.as_bytes().to_vec()).unwrap();
+        wait_for_t245_screen(&terminal, "esc back").await;
+
+        let raw = AntigravityRawPtyInput {
+            input: Arc::new(LivenessProbeInput { alive: true }),
+            terminal: terminal.clone(),
+            completion: Arc::new(AntigravityTurnCompletion::new(
+                Some(format!("agy-t245-hd-{label}")),
+                None,
+            )),
+        };
+        let accepted_probe = accepted.clone();
+        let err = submit_via_raw_input(
+            &raw,
+            lane,
+            payload,
+            &move || accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("AntigravityRawPtyInput must leave the subagent reader untouched");
+        assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+        assert!(in_subagent.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!accepted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "{label}: no Escape, paste or Enter"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t245_headed_delivery_persistent_non_input_view_fails_closed_without_paste_or_enter() {
+    let claude_subagent = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
+    let agy_details = "\x1b[2J\x1b[Hmain › Stuck Worker\r\nworked 3s · 1 steps · ID: sub-stuck\r\n──────────────────────────────\r\nStill stuck\r\n  (1–2 of 2 lines)\r\n↑/↓ navigate · esc back\r\n";
+
+    for lane in [T245DeliveryLane::Bus, T245DeliveryLane::Operator] {
+        // Claude persistent subagent view
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    exit_on_esc: false,
+                    main_screen: "",
+                    prompt_prefix: "❯",
+                    footer_line: "● main",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(claude_subagent.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "worker · completed").await;
+
+            let raw = ClaudeRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(ClaudeTurnCompletion::new(
+                    Some("claude-t245-stuck".into()),
+                    None,
+                )),
+            };
+            let err = submit_via_raw_input(
+                &raw,
+                lane,
+                "MUST_NOT_PASTE_CLAUDE",
+                &|| false,
+                Duration::from_millis(220),
+            )
+            .await
+            .expect_err("persistent Claude subagent view must fail closed");
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                "must return retryable pre-entry deferred error, got: {err}"
+            );
+            assert!(
+                err.contains("subagent transcript view"),
+                "expected non-input-view reason, got: {err}"
+            );
+            let recorded = writes.lock().unwrap();
+            assert!(
+                recorded.is_empty(),
+                "no navigation or payload bytes: {recorded:?}"
+            );
+        }
+
+        // Antigravity persistent details view
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    exit_on_esc: false,
+                    main_screen: "",
+                    prompt_prefix: ">",
+                    footer_line: "? for shortcuts",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(agy_details.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "esc back").await;
+
+            let raw = AntigravityRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(AntigravityTurnCompletion::new(
+                    Some("agy-t245-stuck".into()),
+                    None,
+                )),
+            };
+            let err = submit_via_raw_input(
+                &raw,
+                lane,
+                "MUST_NOT_PASTE_AGY",
+                &|| false,
+                Duration::from_millis(220),
+            )
+            .await
+            .expect_err("persistent AGY details view must fail closed");
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                "must return retryable pre-entry deferred error, got: {err}"
+            );
+            assert!(
+                err.contains("subagent transcript view"),
+                "expected non-input-view reason, got: {err}"
+            );
+            let recorded = writes.lock().unwrap();
+            assert!(
+                recorded.is_empty(),
+                "no navigation or payload bytes: {recorded:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t245_headed_delivery_running_ambiguous_and_unknown_views_emit_zero_keys() {
+    let claude_running = "\x1b[2J\x1b[HRunning subagent...\r\n────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n────────────────────\r\nesc to stop · ↓ to manage\r\n◯ main\r\n● worker · running\r\n";
+    let agy_ambiguous = "\x1b[2J\x1b[Hmain › Worker\r\nworked 3s · 1 steps · ID: sub-ambig\r\n────────────────────\r\nTranscript example:\r\n────────────────────\r\n> \r\n────────────────────\r\n\x1b[6;3H";
+    let unknown_overlay =
+        "\x1b[2J\x1b[HKeyboard Shortcuts Overlay\r\nCtrl+C  Cancel\r\nCtrl+L  Redraw\r\n";
+
+    for lane in [T245DeliveryLane::Bus, T245DeliveryLane::Operator] {
+        // 1. Running Claude subagent (`esc to stop`) -> immediate pre-entry defer, 0 bytes
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    exit_on_esc: true,
+                    main_screen: "",
+                    prompt_prefix: "❯",
+                    footer_line: "● main",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(claude_running.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "worker · running").await;
+
+            let raw = ClaudeRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(ClaudeTurnCompletion::new(
+                    Some("claude-t245-running".into()),
+                    None,
+                )),
+            };
+            let err = submit_via_raw_input(
+                &raw,
+                lane,
+                "MUST_NOT_WRITE",
+                &|| false,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("running Claude subagent must fail closed without sending Esc");
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                "expected pre-entry deferred error, got: {err}"
+            );
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "ZERO bytes may be written to running subagent view, got: {:?}",
+                writes.lock().unwrap()
+            );
+        }
+
+        // 2. Ambiguous AGY details repaint (quoted bordered composer, no nav/main footer) -> 0 bytes
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    exit_on_esc: true,
+                    main_screen: "",
+                    prompt_prefix: ">",
+                    footer_line: "? for shortcuts",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(agy_ambiguous.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "Transcript example:").await;
+
+            let raw = AntigravityRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(AntigravityTurnCompletion::new(
+                    Some("agy-t245-ambig".into()),
+                    None,
+                )),
+            };
+            let err = submit_via_raw_input(
+                &raw,
+                lane,
+                "MUST_NOT_WRITE",
+                &|| false,
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("ambiguous AGY details view must fail closed without sending Esc");
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                "expected pre-entry deferred error, got: {err}"
+            );
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "ZERO bytes may be written to ambiguous details view, got: {:?}",
+                writes.lock().unwrap()
+            );
+        }
+
+        // 3. Unknown non-input overlay (no composer, no subagent chrome) -> 0 bytes
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    exit_on_esc: true,
+                    main_screen: "",
+                    prompt_prefix: ">",
+                    footer_line: "? for shortcuts",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(unknown_overlay.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "Keyboard Shortcuts Overlay").await;
+
+            let raw = AntigravityRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(AntigravityTurnCompletion::new(
+                    Some("agy-t245-unknown".into()),
+                    None,
+                )),
+            };
+            let err = submit_via_raw_input(
+                &raw,
+                lane,
+                "MUST_NOT_WRITE",
+                &|| false,
+                Duration::from_millis(120),
+            )
+            .await
+            .expect_err("unknown non-input overlay must fail closed");
+            assert!(
+                nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+                "expected pre-entry deferred error, got: {err}"
+            );
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "ZERO bytes (no Esc, no paste) may be written to unknown overlay, got: {:?}",
+                writes.lock().unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t245_headed_delivery_subagent_view_with_existing_draft_leaves_draft_untouched() {
+    let subagent_with_draft = "\x1b[2J\x1b[HSubagent transcript\r\n────────────────────\r\n❯ human draft to subagent\r\n────────────────────\r\n◯ main\r\n● worker · completed\r\n";
+
+    for lane in [T245DeliveryLane::Bus, T245DeliveryLane::Operator] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let backend = Arc::new(HeadedViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(HeadedViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                exit_on_esc: true,
+                main_screen: "",
+                prompt_prefix: "❯",
+                footer_line: "● main",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output
+            .send(subagent_with_draft.as_bytes().to_vec())
+            .unwrap();
+        wait_for_t245_screen(&terminal, "human draft to subagent").await;
+
+        let raw = ClaudeRawPtyInput {
+            input: Arc::new(LivenessProbeInput { alive: true }),
+            terminal: terminal.clone(),
+            completion: Arc::new(ClaudeTurnCompletion::new(
+                Some("claude-t245-draft".into()),
+                None,
+            )),
+        };
+        let err = submit_via_raw_input(
+            &raw,
+            lane,
+            "DO_NOT_OVERWRITE_DRAFT",
+            &|| false,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("subagent view with active draft must hold without switching or clearing");
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "expected pre-entry deferred error, got: {err}"
+        );
+        assert!(
+            err.contains("active draft"),
+            "error must report active draft protection, got: {err}"
+        );
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "ZERO bytes (no Esc, no clear, no paste) may be written when draft exists, got: {:?}",
+            writes.lock().unwrap()
+        );
+        assert!(
+            terminal.contents().contains("human draft to subagent"),
+            "existing draft in subagent view must remain untouched"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t245_headed_delivery_main_view_delivers_with_zero_extra_escape() {
+    let claude_main_quoted = "\x1b[2J\x1b[HQuoted: Message @worker… and ◯ main and esc to return to team lead\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n● main\r\n◯ worker · completed\r\n\x1b[3;3H";
+    let agy_main_literal = "\x1b[2J\x1b[Hmain › Codebase Researcher\r\nworked 8s · 3 steps · ID: sub-42\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n? for shortcuts     auto · model\r\n\x1b[4;3H";
+
+    for lane in [T245DeliveryLane::Bus, T245DeliveryLane::Operator] {
+        // Claude main view
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    accepted: accepted.clone(),
+                    exit_on_esc: false,
+                    main_screen: claude_main_quoted,
+                    prompt_prefix: "❯",
+                    footer_line: "● main",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(claude_main_quoted.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "worker · completed").await;
+
+            let raw = ClaudeRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(ClaudeTurnCompletion::new(
+                    Some("claude-t245-main".into()),
+                    None,
+                )),
+            };
+            let accepted_probe = accepted.clone();
+            let admission = submit_via_raw_input(
+                &raw,
+                lane,
+                "normal claude main delivery",
+                &move || accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("Claude main view must deliver normally");
+            assert_eq!(
+                admission,
+                nexus_contracts::OperatorPromptAdmission::Submitted
+            );
+            let recorded = writes.lock().unwrap();
+            assert!(
+                !recorded.iter().any(|b| b.as_slice() == b"\x1b"),
+                "ZERO Esc keys may be sent on Claude main view, got: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|b| String::from_utf8_lossy(b).contains("normal claude main delivery")),
+                "Claude main delivery must paste payload"
+            );
+        }
+
+        // Antigravity main view with literal breadcrumb example
+        {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+            let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let backend = Arc::new(HeadedViewFakeTerminal {
+                output: output.clone(),
+                writer: Arc::new(HeadedViewFakeWriter {
+                    output: output.clone(),
+                    writes: writes.clone(),
+                    in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    accepted: accepted.clone(),
+                    exit_on_esc: false,
+                    main_screen: agy_main_literal,
+                    prompt_prefix: ">",
+                    footer_line: "? for shortcuts     auto · model",
+                }),
+            });
+            let terminal = ScreenModelBackend::wrap(backend);
+            output.send(agy_main_literal.as_bytes().to_vec()).unwrap();
+            wait_for_t245_screen(&terminal, "? for shortcuts").await;
+
+            let raw = AntigravityRawPtyInput {
+                input: Arc::new(LivenessProbeInput { alive: true }),
+                terminal: terminal.clone(),
+                completion: Arc::new(AntigravityTurnCompletion::new(
+                    Some("agy-t245-main".into()),
+                    None,
+                )),
+            };
+            let accepted_probe = accepted.clone();
+            let admission = submit_via_raw_input(
+                &raw,
+                lane,
+                "normal agy main delivery",
+                &move || accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("AGY main view with literal breadcrumb must deliver normally");
+            assert_eq!(
+                admission,
+                nexus_contracts::OperatorPromptAdmission::Submitted
+            );
+            let recorded = writes.lock().unwrap();
+            assert!(
+                !recorded.iter().any(|b| b.as_slice() == b"\x1b"),
+                "ZERO Esc keys may be sent on AGY main view, got: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|b| String::from_utf8_lossy(b).contains("normal agy main delivery")),
+                "AGY main delivery must paste payload"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t245_headed_delivery_subagent_view_never_reaches_mux_fenced_or_ordinary_write() {
+    use nexus_mux::transport::MuxListener;
+    use nexus_mux::{
+        mux_socket_path, read_client_frame, write_host_frame, write_manifest, ClientFrame,
+        HostFrame, MuxManifest, PROTOCOL_VERSION,
+    };
+
+    let subagent_screen = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
+
+    for (lane, suffix) in [
+        (T245DeliveryLane::Bus, "bus"),
+        (T245DeliveryLane::Operator, "op"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = format!("s_t245_v2_reject_{suffix}");
+        let token = "tok-t245-v2-reject";
+        let socket_path = mux_socket_path(dir.path(), &sid);
+        let manifest = MuxManifest {
+            session_id: sid.clone(),
+            pid: std::process::id(),
+            child_pid: Some(4803),
+            scope_unit: None,
+            socket_path: socket_path.clone(),
+            token: token.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            cols: 120,
+            rows: 30,
+            created_at_ms: 1,
+        };
+        write_manifest(dir.path(), &manifest).unwrap();
+
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let fenced_writes = Arc::new(Mutex::new(Vec::<(u64, Vec<u8>)>::new()));
+        let ordinary_writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let mut listener = MuxListener::bind(&socket_path).unwrap();
+
+        let server_fenced = fenced_writes.clone();
+        let server_ordinary = ordinary_writes.clone();
+        let server_sid = sid.clone();
+        let initial_bytes = subagent_screen.as_bytes().to_vec();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let (mut r, mut w) = tokio::io::split(stream);
+            let _ = read_client_frame(&mut r).await.unwrap();
+            write_host_frame(
+                &mut w,
+                &HostFrame::Hello {
+                    session_id: server_sid,
+                    protocol_version: PROTOCOL_VERSION,
+                    cols: 120,
+                    rows: 30,
+                    child_pid: Some(4803),
+                    child_alive: true,
+                },
+            )
+            .await
+            .unwrap();
+            write_host_frame(
+                &mut w,
+                &HostFrame::Snapshot {
+                    seq: 1,
+                    viewer_input_seq: 0,
+                    viewer_key_seq: 0,
+                    cols: 120,
+                    rows: 30,
+                    bytes: initial_bytes,
+                },
+            )
+            .await
+            .unwrap();
+            loop {
+                tokio::select! {
+                    frame = read_client_frame(&mut r) => {
+                        match frame {
+                            Ok(ClientFrame::FencedInput {
+                                request_id,
+                                expected_viewer_seq,
+                                data,
+                            }) => {
+                                server_fenced
+                                    .lock()
+                                    .unwrap()
+                                    .push((expected_viewer_seq, data));
+                                let _ = write_host_frame(
+                                    &mut w,
+                                    &HostFrame::FencedInputResult {
+                                        request_id,
+                                        applied: false,
+                                        viewer_input_seq: 1,
+                                        viewer_key_seq: 1,
+                                    },
+                                )
+                                .await;
+                            }
+                            Ok(ClientFrame::Input(bytes)) => {
+                                server_ordinary.lock().unwrap().push(bytes);
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    _ = &mut done_rx => break,
+                }
+            }
+        });
+
+        let mux = Arc::new(MuxHarness::adopt(dir.path(), &sid).await.unwrap());
+        let terminal = ScreenModelBackend::wrap(mux.clone());
+        wait_for_t245_screen(&terminal, "worker · completed").await;
+
+        let raw = ClaudeRawPtyInput {
+            input: mux.clone(),
+            terminal: terminal.clone(),
+            completion: Arc::new(ClaudeTurnCompletion::new(
+                Some(format!("claude-t245-v2-{suffix}")),
+                None,
+            )),
+        };
+        let err = submit_via_raw_input(
+            &raw,
+            lane,
+            "MUST_NOT_FALL_THROUGH",
+            &|| false,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("subagent view must hold before any mux write");
+
+        assert!(
+            nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+            "v2 host rejection ({suffix}) must return pre-entry deferred error, got: {err}"
+        );
+        assert!(
+            fenced_writes.lock().unwrap().is_empty(),
+            "subagent view ({suffix}) must not send even a fenced Escape"
+        );
+        assert!(
+            ordinary_writes.lock().unwrap().is_empty(),
+            "v2 host rejection ({suffix}) must NEVER fall through to ordinary ClientFrame::Input, got: {:?}",
+            ordinary_writes.lock().unwrap()
+        );
+
+        let _ = done_tx.send(());
+        mux.detach();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t245_headed_delivery_native_repaint_keeps_non_input_view_untouched() {
+    let completed_subagent = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
+    let running_subagent = "\x1b[2J\x1b[HRunning subagent...\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\nesc to stop · ↓ to manage\r\n◯ main\r\n● worker · running\r\n";
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let backend = Arc::new(HeadedViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(HeadedViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            exit_on_esc: true,
+            main_screen: "",
+            prompt_prefix: "❯",
+            footer_line: "● main",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output.send(completed_subagent.as_bytes().to_vec()).unwrap();
+    wait_for_t245_screen(&terminal, "worker · completed").await;
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(
+        Some("claude-t245-repaint".into()),
+        None,
+    ));
+    let raw = Arc::new(ClaudeRawPtyInput {
+        input: Arc::new(LivenessProbeInput { alive: true }),
+        terminal: terminal.clone(),
+        completion: completion.clone(),
+    });
+
+    // View classification is read-only: even a held raw-write lane must not delay the
+    // completed-view refusal. Bound the holder independently so a failing test cannot leak it.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let completion_for_lock = completion.clone();
+    let lock_holder = std::thread::spawn(move || {
+        let _lane_guard = completion_for_lock.raw_write_lane.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+    });
+    locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let raw_for_task = raw.clone();
+    let mut delivery = tokio::spawn(async move {
+        submit_via_raw_input(
+            raw_for_task.as_ref(),
+            T245DeliveryLane::Bus,
+            "MUST_NOT_NAVIGATE_COMPLETED_VIEW",
+            &|| false,
+            Duration::from_secs(2),
+        )
+        .await
+    });
+    let completed_result = tokio::time::timeout(Duration::from_millis(500), &mut delivery).await;
+    if completed_result.is_err() {
+        delivery.abort();
+    }
+    // Always release and join before asserting the result, including its timeout failure path.
+    let _ = release_tx.send(());
+    lock_holder.join().unwrap();
+    if completed_result.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), delivery).await;
+        panic!("non-input-view refusal must not wait for the raw-write lane");
+    }
+    let err = completed_result
+        .unwrap()
+        .unwrap()
+        .expect_err("completed transcript must defer without navigation");
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+    assert!(writes.lock().unwrap().is_empty());
+
+    output.send(running_subagent.as_bytes().to_vec()).unwrap();
+    wait_for_t245_screen(&terminal, "esc to stop").await;
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        submit_via_raw_input(
+            raw.as_ref(),
+            T245DeliveryLane::Bus,
+            "MUST_NOT_NAVIGATE_RUNNING_VIEW",
+            &|| false,
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("running transcript refusal is bounded")
+    .expect_err("native repaint to running subagent still forbids navigation");
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&err).is_some());
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "completed and running views both emit zero keys: {:?}",
+        writes.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn busy_headed_claude_subagent_view_holds_without_sending_escape() {
+    use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
+
+    let completed_subagent = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+    let backend = Arc::new(HeadedViewFakeTerminal {
+        output: output.clone(),
+        writer: Arc::new(HeadedViewFakeWriter {
+            output: output.clone(),
+            writes: writes.clone(),
+            in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            exit_on_esc: true,
+            main_screen: "",
+            prompt_prefix: "❯",
+            footer_line: "● main",
+        }),
+    });
+    let terminal = ScreenModelBackend::wrap(backend);
+    output.send(completed_subagent.as_bytes().to_vec()).unwrap();
+    wait_for_t245_screen(&terminal, "worker · completed").await;
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "active turn", 1)],
+        Some(1),
+        true,
+    );
+    assert!(completion.has_open_turn());
+
+    let raw = Arc::new(ClaudeRawPtyInput {
+        input: Arc::new(LivenessProbeInput { alive: true }),
+        terminal: terminal.clone(),
+        completion: completion.clone(),
+    });
+
+    let err = submit_via_raw_input(
+        raw.as_ref(),
+        T245DeliveryLane::Bus,
+        "MUST_NOT_SEND_ESC_WHILE_TURN_OPEN",
+        &|| false,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err(
+        "bus delivery while a headed Claude turn is open must hold instead of sending Escape",
+    );
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err).is_some(),
+        "expected pre-entry deferred error, got: {err}"
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "ZERO bytes (never Escape) may be written to a busy headed Claude in a subagent view, got: {:?}",
+        writes.lock().unwrap()
+    );
+}
+
+/// Synthetic transport regression only; provider observation is qualified separately.
+#[tokio::test]
+async fn t543_busy_headed_claude_main_composer_types_without_escape_or_turn_stop() {
+    for lane in [T245DeliveryLane::Bus, T245DeliveryLane::Operator] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let main_screen = "\x1b[2J\x1b[HWorking on main turn\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n  ⏵⏵ bypass permissions on · esc to interrupt · ↓ to manage\r\n\x1b[3;3H";
+        let backend = Arc::new(HeadedViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(HeadedViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                accepted: accepted.clone(),
+                // An accidental Escape is recorded and cannot produce a successful test.
+                exit_on_esc: false,
+                main_screen,
+                prompt_prefix: "❯",
+                footer_line: "  ⏵⏵ bypass permissions on · esc to interrupt · ↓ to manage",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output.send(main_screen.as_bytes().to_vec()).unwrap();
+        wait_for_t245_screen(&terminal, "esc to interrupt").await;
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        completion.observe_hooks(
+            &[native_hook("UserPromptSubmit", "active main turn", 1)],
+            Some(1),
+            true,
+        );
+        assert!(completion.has_open_turn());
+        let raw = ClaudeRawPtyInput {
+            input: Arc::new(LivenessProbeInput { alive: true }),
+            terminal,
+            completion: completion.clone(),
+        };
+        let accepted_probe = accepted.clone();
+        let admission = tokio::time::timeout(
+            Duration::from_secs(2),
+            submit_via_raw_input(
+                &raw,
+                lane,
+                "T543_CLAUDE_QUEUED_WITHOUT_INTERRUPTION",
+                &move || accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+                Duration::from_millis(700),
+            ),
+        )
+        .await
+        .expect("main turn need not finish before the native input write")
+        .expect("busy Claude main composer accepts queued input");
+        assert_eq!(
+            admission,
+            nexus_contracts::OperatorPromptAdmission::Submitted
+        );
+        assert!(
+            completion.has_open_turn(),
+            "delivery must not close or cancel the main turn"
+        );
+        let recorded = writes.lock().unwrap();
+        assert!(recorded.iter().any(|bytes| {
+            String::from_utf8_lossy(bytes).contains("T543_CLAUDE_QUEUED_WITHOUT_INTERRUPTION")
+        }));
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|bytes| bytes.as_slice() == b"\r")
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|bytes| bytes.starts_with(b"\x1b[200~"))
+                .count(),
+            1
+        );
+        assert!(!recorded.iter().any(|bytes| bytes.as_slice() == b"\x1b"));
+        assert!(!recorded.iter().any(|bytes| bytes.as_slice() == b"\x03"));
+    }
+}
+
+/// AGY has its own native hook and composer; no Claude turn-state inference is used.
+#[tokio::test]
+async fn t543_busy_headed_agy_main_composer_types_without_escape_or_turn_stop() {
+    use nexus_harness_antigravity::native::forwarder::AntigravityHookObservationSink;
+    use nexus_harness_antigravity::native::transcript::parse_hook_record as agy_hook;
+
+    for lane in [T245DeliveryLane::Bus, T245DeliveryLane::Operator] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (output, _keepalive) = tokio::sync::broadcast::channel(32);
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let main_screen = "\x1b[2J\x1b[HWorking on main turn\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n? for shortcuts · auto · esc to interrupt\r\n\x1b[3;3H";
+        let backend = Arc::new(HeadedViewFakeTerminal {
+            output: output.clone(),
+            writer: Arc::new(HeadedViewFakeWriter {
+                output: output.clone(),
+                writes: writes.clone(),
+                in_subagent_view: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                accepted: accepted.clone(),
+                exit_on_esc: false,
+                main_screen,
+                prompt_prefix: ">",
+                footer_line: "? for shortcuts · auto · esc to interrupt",
+            }),
+        });
+        let terminal = ScreenModelBackend::wrap(backend);
+        output.send(main_screen.as_bytes().to_vec()).unwrap();
+        wait_for_t245_screen(&terminal, "esc to interrupt").await;
+        let completion = Arc::new(AntigravityTurnCompletion::new(
+            Some("conv-t543".into()),
+            None,
+        ));
+        let start = agy_hook(
+            &serde_json::json!({
+                "event": "PreInvocation",
+                "payload": {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-t543",
+                    "invocationNum": 0,
+                    "lastUserInput": "active main turn"
+                }
+            }),
+            1,
+        );
+        completion.observe_hooks(&[start], Some(1), true);
+        assert!(completion.has_open_turn());
+        let raw = AntigravityRawPtyInput {
+            input: Arc::new(LivenessProbeInput { alive: true }),
+            terminal,
+            completion: completion.clone(),
+        };
+        let accepted_probe = accepted.clone();
+        let admission = tokio::time::timeout(
+            Duration::from_secs(2),
+            submit_via_raw_input(
+                &raw,
+                lane,
+                "T543_AGY_QUEUED_WITHOUT_INTERRUPTION",
+                &move || accepted_probe.load(std::sync::atomic::Ordering::SeqCst),
+                Duration::from_millis(700),
+            ),
+        )
+        .await
+        .expect("main turn need not finish before the native input write")
+        .expect("busy AGY main composer accepts queued input");
+        assert_eq!(
+            admission,
+            nexus_contracts::OperatorPromptAdmission::Submitted
+        );
+        assert!(
+            completion.has_open_turn(),
+            "delivery must not close or cancel the main turn"
+        );
+        let recorded = writes.lock().unwrap();
+        assert!(recorded.iter().any(|bytes| {
+            String::from_utf8_lossy(bytes).contains("T543_AGY_QUEUED_WITHOUT_INTERRUPTION")
+        }));
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|bytes| bytes.as_slice() == b"\r")
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|bytes| bytes.starts_with(b"\x1b[200~"))
+                .count(),
+            1
+        );
+        assert!(!recorded.iter().any(|bytes| bytes.as_slice() == b"\x1b"));
+        assert!(!recorded.iter().any(|bytes| bytes.as_slice() == b"\x03"));
+    }
 }

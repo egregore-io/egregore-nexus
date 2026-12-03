@@ -1,0 +1,335 @@
+{
+  "fixtureVersion": 1,
+  "protocolVersion": 1,
+  "purpose": "Complete stable-v1 data inventory, not advertised Nexus/native capabilities",
+  "stable": {
+    "schemaRelease": "schema-v1.25.0",
+    "capabilityDefinitions": {
+      "AgentCapabilities": [
+        "loadSession",
+        "promptCapabilities",
+        "mcpCapabilities",
+        "sessionCapabilities",
+        "auth",
+        "_meta"
+      ],
+      "PromptCapabilities": [
+        "image",
+        "audio",
+        "embeddedContext",
+        "_meta"
+      ],
+      "McpCapabilities": [
+        "http",
+        "sse",
+        "_meta"
+      ],
+      "SessionCapabilities": [
+        "list",
+        "delete",
+        "additionalDirectories",
+        "resume",
+        "close",
+        "_meta"
+      ],
+      "SessionListCapabilities": [
+        "_meta"
+      ],
+      "SessionDeleteCapabilities": [
+        "_meta"
+      ],
+      "SessionAdditionalDirectoriesCapabilities": [
+        "_meta"
+      ],
+      "SessionResumeCapabilities": [
+        "_meta"
+      ],
+      "SessionCloseCapabilities": [
+        "_meta"
+      ],
+      "AgentAuthCapabilities": [
+        "logout",
+        "_meta"
+      ],
+      "LogoutCapabilities": [
+        "_meta"
+      ],
+      "ClientCapabilities": [
+        "fs",
+        "terminal",
+        "session",
+        "auth",
+        "elicitation",
+        "_meta"
+      ],
+      "FileSystemCapabilities": [
+        "readTextFile",
+        "writeTextFile",
+        "_meta"
+      ],
+      "ClientSessionCapabilities": [
+        "compaction",
+        "configOptions",
+        "notices",
+        "_meta"
+      ],
+      "CompactionCapabilities": [],
+      "SessionConfigOptionsCapabilities": [
+        "boolean",
+        "_meta"
+      ],
+      "BooleanConfigOptionCapabilities": [
+        "_meta"
+      ],
+      "NoticeCapabilities": [],
+      "AuthCapabilities": [
+        "terminal",
+        "_meta"
+      ],
+      "ElicitationCapabilities": [
+        "form",
+        "url",
+        "_meta"
+      ],
+      "ElicitationFormCapabilities": [
+        "_meta"
+      ],
+      "ElicitationUrlCapabilities": [
+        "_meta"
+      ]
+    },
+    "methods": {
+      "WriteTextFileRequest": {
+        "method": "fs/write_text_file",
+        "side": "client"
+      },
+      "ReadTextFileRequest": {
+        "method": "fs/read_text_file",
+        "side": "client"
+      },
+      "RequestPermissionRequest": {
+        "method": "session/request_permission",
+        "side": "client"
+      },
+      "CreateTerminalRequest": {
+        "method": "terminal/create",
+        "side": "client"
+      },
+      "TerminalOutputRequest": {
+        "method": "terminal/output",
+        "side": "client"
+      },
+      "ReleaseTerminalRequest": {
+        "method": "terminal/release",
+        "side": "client"
+      },
+      "WaitForTerminalExitRequest": {
+        "method": "terminal/wait_for_exit",
+        "side": "client"
+      },
+      "KillTerminalRequest": {
+        "method": "terminal/kill",
+        "side": "client"
+      },
+      "CreateElicitationRequest": {
+        "method": "elicitation/create",
+        "side": "client"
+      },
+      "InitializeResponse": {
+        "method": "initialize",
+        "side": "agent"
+      },
+      "AuthenticateResponse": {
+        "method": "authenticate",
+        "side": "agent"
+      },
+      "LogoutResponse": {
+        "method": "logout",
+        "side": "agent"
+      },
+      "NewSessionResponse": {
+        "method": "session/new",
+        "side": "agent"
+      },
+      "LoadSessionResponse": {
+        "method": "session/load",
+        "side": "agent"
+      },
+      "ListSessionsResponse": {
+        "method": "session/list",
+        "side": "agent"
+      },
+      "DeleteSessionResponse": {
+        "method": "session/delete",
+        "side": "agent"
+      },
+      "ResumeSessionResponse": {
+        "method": "session/resume",
+        "side": "agent"
+      },
+      "CloseSessionResponse": {
+        "method": "session/close",
+        "side": "agent"
+      },
+      "SetSessionModeResponse": {
+        "method": "session/set_mode",
+        "side": "agent"
+      },
+      "SetSessionConfigOptionResponse": {
+        "method": "session/set_config_option",
+        "side": "agent"
+      },
+      "PromptResponse": {
+        "method": "session/prompt",
+        "side": "agent"
+      },
+      "SessionNotification": {
+        "method": "session/update",
+        "side": "client"
+      },
+      "CompleteElicitationNotification": {
+        "method": "elicitation/complete",
+        "side": "client"
+      },
+      "InitializeRequest": {
+        "method": "initialize",
+        "side": "agent"
+      },
+      "AuthenticateRequest": {
+        "method": "authenticate",
+        "side": "agent"
+      },
+      "LogoutRequest": {
+        "method": "logout",
+        "side": "agent"
+      },
+      "NewSessionRequest": {
+        "method": "session/new",
+        "side": "agent"
+      },
+      "LoadSessionRequest": {
+        "method": "session/load",
+        "side": "agent"
+      },
+      "ListSessionsRequest": {
+        "method": "session/list",
+        "side": "agent"
+      },
+      "DeleteSessionRequest": {
+        "method": "session/delete",
+        "side": "agent"
+      },
+      "ResumeSessionRequest": {
+        "method": "session/resume",
+        "side": "agent"
+      },
+      "CloseSessionRequest": {
+        "method": "session/close",
+        "side": "agent"
+      },
+      "SetSessionModeRequest": {
+        "method": "session/set_mode",
+        "side": "agent"
+      },
+      "SetSessionConfigOptionRequest": {
+        "method": "session/set_config_option",
+        "side": "agent"
+      },
+      "PromptRequest": {
+        "method": "session/prompt",
+        "side": "agent"
+      },
+      "WriteTextFileResponse": {
+        "method": "fs/write_text_file",
+        "side": "client"
+      },
+      "ReadTextFileResponse": {
+        "method": "fs/read_text_file",
+        "side": "client"
+      },
+      "RequestPermissionResponse": {
+        "method": "session/request_permission",
+        "side": "client"
+      },
+      "CreateTerminalResponse": {
+        "method": "terminal/create",
+        "side": "client"
+      },
+      "TerminalOutputResponse": {
+        "method": "terminal/output",
+        "side": "client"
+      },
+      "ReleaseTerminalResponse": {
+        "method": "terminal/release",
+        "side": "client"
+      },
+      "WaitForTerminalExitResponse": {
+        "method": "terminal/wait_for_exit",
+        "side": "client"
+      },
+      "KillTerminalResponse": {
+        "method": "terminal/kill",
+        "side": "client"
+      },
+      "CreateElicitationResponse": {
+        "method": "elicitation/create",
+        "side": "client"
+      },
+      "CancelNotification": {
+        "method": "session/cancel",
+        "side": "agent"
+      },
+      "CancelRequestNotification": {
+        "method": "$/cancel_request",
+        "side": "protocol"
+      }
+    },
+    "updates": [
+      "user_message_chunk",
+      "agent_message_chunk",
+      "agent_thought_chunk",
+      "tool_call",
+      "tool_call_update",
+      "plan",
+      "available_commands_update",
+      "current_mode_update",
+      "config_option_update",
+      "session_info_update",
+      "usage_update",
+      "notice",
+      "compaction_update",
+      "compaction_summary_chunk"
+    ]
+  },
+  "native": {
+    "sdk": {
+      "version": "0.15.0",
+      "crateChecksum": "794aea8f191be00ab10233745d49b49f53be6a3f4d7fe540f681aebc535c5415"
+    },
+    "schema": {
+      "version": "0.14.0",
+      "crateChecksum": "b4e7eb6f1e554741f621ae4abb046d4fbb3cb88541bc599693ae7f9aa30b72eb"
+    },
+    "enabledUnstableFeatures": [
+      "unstable_end_turn_token_usage"
+    ],
+    "initializeClientCapabilities": {
+      "fs": {
+        "readTextFile": false,
+        "writeTextFile": false
+      },
+      "terminal": false
+    },
+    "witness": "core/crates/nexus-agent/src/adapter/engine.rs InitializeRequest::new(ProtocolVersion::LATEST), no client capability override",
+    "changedByThisSlice": false
+  },
+  "excluded": {
+    "protocolV2": true,
+    "unstableSchema": true,
+    "nexusExtensions": [
+      "session config facade",
+      "Nexus internal RPC registry"
+    ],
+    "providerCapabilityWitnesses": false
+  }
+}

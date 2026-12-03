@@ -61,3 +61,147 @@ fn claude_headed_pty_args_carry_verified_runtime_identity() {
         .any(|pair| pair == ["--client-key", "nexus_ck_hugo"]));
     assert!(args.windows(2).any(|pair| pair == ["--agent", "claude"]));
 }
+
+fn sample_hub() -> nexus_common::McpHubLaunchConfig {
+    nexus_common::McpHubLaunchConfig {
+        hub_url: "http://127.0.0.1:43123/mcp".to_string(),
+        token: "tok_unit_test".to_string(),
+        suppressed_servers: vec![
+            "nexus-bus".to_string(),
+            "playwright".to_string(),
+            "custom.dotted-server".to_string(),
+        ],
+    }
+}
+
+#[test]
+fn preserves_valid_operator_deny_objects_and_deduplicates_server_names() {
+    let session_meta = serde_json::json!({
+        "claudeCode": {
+            "options": {
+                "settings": {
+                    "deniedMcpServers": [
+                        { "serverName": "corp-db" },
+                        { "serverName": "playwright" },
+                        { "serverCommand": ["npx", "foo"] },
+                        { "serverUrl": "https://example.com/mcp" }
+                    ],
+                    "disabledMcpjsonServers": ["user-proj-disabled"]
+                }
+            }
+        }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let adapter = nexus_harness_claude::ClaudeAdapter::new(nexus_agent::LaunchCtx {
+        mcp_hub: Some(sample_hub()),
+        session_meta: Some(session_meta),
+        ..Default::default()
+    });
+    let settings = &adapter
+        .session_meta()
+        .expect("session_meta should be populated")["claudeCode"]["options"]["settings"];
+
+    assert_eq!(
+        settings["deniedMcpServers"],
+        serde_json::json!([
+            { "serverName": "corp-db" },
+            { "serverName": "playwright" },
+            { "serverCommand": ["npx", "foo"] },
+            { "serverUrl": "https://example.com/mcp" },
+            { "serverName": "custom.dotted-server" }
+        ])
+    );
+    assert_eq!(
+        settings["disabledMcpjsonServers"],
+        serde_json::json!([
+            "user-proj-disabled",
+            "nexus-bus",
+            "custom.dotted-server",
+            "playwright"
+        ])
+    );
+    assert_eq!(
+        settings["enabledPlugins"],
+        serde_json::json!({ "playwright@claude-plugins-official": false })
+    );
+}
+
+#[test]
+fn accepts_empty_and_whitespace_server_command_arguments_like_claude() {
+    for entry in [
+        serde_json::json!({ "serverCommand": ["npx", ""] }),
+        serde_json::json!({ "serverCommand": ["npx", "  ", "foo"] }),
+    ] {
+        let session_meta = serde_json::json!({
+            "claudeCode": { "options": { "settings": { "deniedMcpServers": [entry.clone()] } } }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let adapter = nexus_harness_claude::ClaudeAdapter::new(nexus_agent::LaunchCtx {
+            mcp_hub: Some(sample_hub()),
+            session_meta: Some(session_meta),
+            ..Default::default()
+        });
+        let settings = &adapter
+            .session_meta()
+            .expect("session_meta should be populated")["claudeCode"]["options"]["settings"];
+        let denied = settings["deniedMcpServers"].as_array().expect("deniedMcpServers array");
+        assert!(
+            denied.contains(&entry),
+            "serverCommand with empty/whitespace string arguments must be kept like Claude does: {entry}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_denied_mcp_server_entries_fail_closed() {
+    use nexus_agent::Adapter;
+
+    let hub = sample_hub();
+    let invalid_cases = [
+        serde_json::json!(["playwright"]),
+        serde_json::json!([{ "serverName": "a", "serverUrl": "https://example.com" }]),
+        serde_json::json!([{ "serverName": "" }]),
+        serde_json::json!([{ "serverName": "   " }]),
+        serde_json::json!([{ "serverCommand": [] }]),
+        serde_json::json!([{ "serverCommand": ["npx", 1] }]),
+        serde_json::json!([{ "serverUrl": "" }]),
+        serde_json::json!([{}]),
+        serde_json::json!([{ "unexpected": "x" }]),
+        serde_json::json!("not-an-array"),
+    ];
+
+    for invalid in invalid_cases {
+        let session_meta = serde_json::json!({
+            "claudeCode": {
+                "options": {
+                    "settings": {
+                        "deniedMcpServers": invalid
+                    }
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let adapter = nexus_harness_claude::ClaudeAdapter::new(nexus_agent::LaunchCtx {
+            mcp_hub: Some(hub.clone()),
+            session_meta: Some(session_meta),
+            ..Default::default()
+        });
+        let err = adapter
+            .open_session()
+            .await
+            .expect_err("malformed deniedMcpServers entry must fail closed")
+            .to_string();
+        assert!(
+            err.contains("deniedMcpServers"),
+            "unexpected error message: {err}"
+        );
+        assert!(adapter.runtime_process_ids().is_none());
+    }
+}

@@ -1,8 +1,107 @@
 //! Agent eviction, removal, process teardown, and native-owner resolution.
 
+use crate::daemon::runtime_revive_gate::{LifecycleKey, LifecycleLease};
+
 use super::*;
 
+/// Local ownership result, distinct from proof that an external process physically exited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HarnessTeardownOutcome {
+    Confirmed,
+    NotTracked,
+    Unconfirmed,
+}
+
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn issue_mcp_hub_launch_config(
+        &self,
+        agent_id: &str,
+        session_id: &SessionId,
+        incarnation_id: &str,
+        name: &str,
+        project: &str,
+        role: Option<String>,
+        harness: &str,
+        client_key: Option<&str>,
+    ) -> Result<Option<nexus_common::McpHubLaunchConfig>, ContractError> {
+        let params = crate::daemon::mcp_hub_client::HubTokenIssueParams {
+            agent_id: agent_id.to_string(),
+            session_id: session_id.0.clone(),
+            incarnation_id: incarnation_id.to_string(),
+            name: name.to_string(),
+            project: project.to_string(),
+            role,
+            harness: Some(harness.to_string()),
+            client_key: client_key.map(str::to_string),
+        };
+        crate::daemon::mcp_hub_client::issue_launch_token(
+            std::path::Path::new(&self.nexus_home),
+            &params,
+        )
+        .await
+        .map_err(|e| e.to_contract_error())
+    }
+
+    pub(super) fn guard_issued_mcp_hub_token(
+        &self,
+        hub: Option<&nexus_common::McpHubLaunchConfig>,
+    ) -> crate::daemon::mcp_hub_client::IssuedHubTokenGuard {
+        crate::daemon::mcp_hub_client::IssuedHubTokenGuard::arm(&self.nexus_home, hub)
+    }
+
+    pub(super) async fn revoke_mcp_hub_token(&self, token: Option<&str>) {
+        let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+            return;
+        };
+        let params = crate::daemon::mcp_hub_client::HubTokenRevokeParams {
+            token: Some(token.to_string()),
+            ..Default::default()
+        };
+        crate::daemon::mcp_hub_client::revoke_tokens_best_effort(
+            std::path::Path::new(&self.nexus_home),
+            &params,
+        )
+        .await;
+    }
+
+    pub(super) async fn revoke_mcp_hub_tokens_for_session(&self, session_id: &SessionId) {
+        let params = crate::daemon::mcp_hub_client::HubTokenRevokeParams {
+            session_id: Some(session_id.0.clone()),
+            ..Default::default()
+        };
+        crate::daemon::mcp_hub_client::revoke_tokens_best_effort(
+            std::path::Path::new(&self.nexus_home),
+            &params,
+        )
+        .await;
+    }
+
+    pub(crate) async fn acquire_delete_lease(
+        &self,
+        agent_id: Option<&AgentId>,
+        preview: Option<&SessionRow>,
+    ) -> Result<Option<LifecycleLease>, ContractError> {
+        let aid = match (agent_id, preview) {
+            (Some(id), _) => Some(id.0.clone()),
+            (None, Some(row)) => self.agent_id_for_selected_session(row).await?,
+            (None, None) => None,
+        };
+        Ok(match (aid, preview) {
+            (Some(a), _) => Some(
+                self.runtime_revive_gate
+                    .acquire_key(&LifecycleKey::Agent(AgentId(a)))
+                    .await,
+            ),
+            (None, Some(r)) => Some(
+                self.runtime_revive_gate
+                    .acquire_for_runtime(None, &r.session_id)
+                    .await,
+            ),
+            (None, None) => None,
+        })
+    }
+
     /// UNIFIED TEARDOWN — best-effort; logs on failure. Dispatch based on `transport`:
     ///
     /// - `"acp"` → close the ACP child via `agent_concrete.detach_session`.
@@ -27,22 +126,97 @@ impl AppState {
         }
     }
 
-    /// Best-effort teardown for a resolved session row. This is the session-exact backend for
-    /// `admin.remove --kill`; it avoids the older generic `agent.remove(name)` route, which could
-    /// re-resolve a name after the app had already selected the row to remove.
-    pub(crate) async fn teardown_harness_row(&self, row: &SessionRow) {
-        match teardown_route(row.transport.as_deref()) {
+    /// Preserve uncertainty for a managed live/unknown native owner whose stop failed. An
+    /// already-unbound or definitively dead owner may still have its stale metadata removed;
+    /// `NotTracked` makes no claim about an external process's physical exit.
+    pub(crate) async fn teardown_harness_row(&self, row: &SessionRow) -> HarnessTeardownOutcome {
+        use HarnessTeardownOutcome::{Confirmed, NotTracked, Unconfirmed};
+        let outcome = match teardown_route(row.transport.as_deref()) {
             TeardownRoute::Acp => {
                 if let Some(a) = &self.agent_concrete {
-                    let _ = a.detach_session(&row.session_id, true).await;
+                    if a.detach_session(&row.session_id, true).await {
+                        Confirmed
+                    } else {
+                        // ACP's only false path is an absent registered session.
+                        NotTracked
+                    }
                 } else {
-                    // No ACP service to close the child — a leaked headless harness with no log is the
-                    // exact silent-reaper footgun we avoid elsewhere; make the gap observable.
-                    tracing::warn!(name = %row.display_name(), session = %row.session_id, "teardown_harness: agent_concrete absent for acp row — ACP child may leak");
+                    NotTracked
                 }
             }
             TeardownRoute::Pty => {
-                self.kill_harness_row(row).await;
+                if let Some(pty) = &self.pty {
+                    let tracked_before = pty.has_tracked_backend(&row.session_id);
+                    let alive_before = pty.bound_harness_alive(&row.session_id);
+                    if self.kill_harness_row(row).await {
+                        Confirmed
+                    } else {
+                        let tracked_after = pty.has_tracked_backend(&row.session_id);
+                        let alive_after = pty.bound_harness_alive(&row.session_id);
+                        if (!tracked_before
+                            && !tracked_after
+                            && alive_before.is_none()
+                            && alive_after.is_none())
+                            || (alive_before == Some(false)
+                                && ((!tracked_after && alive_after.is_none())
+                                    || alive_after == Some(false)))
+                        {
+                            NotTracked
+                        } else {
+                            // Losing a previously live/unknown binding after a failed stop does
+                            // not prove that its native process exited.
+                            Unconfirmed
+                        }
+                    }
+                } else {
+                    NotTracked
+                }
+            }
+        };
+        if outcome != Unconfirmed {
+            self.revoke_mcp_hub_tokens_for_session(&row.session_id).await;
+            self.subagents.clear_runtime(&row.session_id.0);
+            if let Some(gw) = self.ws.gateway_stream_publisher() {
+                gw.remove_session(&row.session_id);
+            }
+        }
+        outcome
+    }
+
+    /// Non-destructive daemon-shutdown detach for one session row: detaches tmux backends without
+    /// killing live tmux sessions (so boot adoption reattaches them), while still closing ACP and
+    /// bridge transports that cannot survive daemon exit.
+    ///
+    /// Revokes MCP Hub tokens for transports closed during shutdown. Adoptable Codex and
+    /// mux-host sessions retain their tokens across the daemon restart.
+    pub(crate) async fn detach_harness_row_for_shutdown(&self, row: &SessionRow) {
+        match teardown_route(row.transport.as_deref()) {
+            TeardownRoute::Acp => {
+                self.revoke_mcp_hub_tokens_for_session(&row.session_id)
+                    .await;
+                if let Some(a) = &self.agent_concrete {
+                    let _ = a.detach_session(&row.session_id, true).await;
+                } else {
+                    tracing::warn!(name = %row.display_name(), session = %row.session_id, "detach_harness_row_for_shutdown: agent_concrete absent for acp row — ACP child may leak");
+                }
+            }
+            TeardownRoute::Pty => {
+                let force_kill_viewer = match row.transport.as_deref() {
+                    Some("opencode-plugin") => true,
+                    Some("codex-appserver") => !self
+                        .pty
+                        .as_ref()
+                        .is_some_and(|pty| pty.detach_codex_for_shutdown(&row.session_id)),
+                    _ => false,
+                };
+                if force_kill_viewer {
+                    self.revoke_mcp_hub_tokens_for_session(&row.session_id)
+                        .await;
+                }
+                if let Some(pty) = &self.pty {
+                    pty.detach_for_shutdown(&row.session_id, force_kill_viewer)
+                        .await;
+                }
             }
         }
     }
@@ -54,6 +228,10 @@ impl AppState {
     /// runtime row. Rows without a transport are legacy or externally registered and are left alone
     /// here; targeted admin remove/delete still handles those paths explicitly.
     pub async fn teardown_owned_transports_for_shutdown(&self) -> usize {
+        // Ensure background dead-harness and stale-presence writers are fenced and joined even
+        // when callers invoke transport teardown directly without begin_command_worker_shutdown.
+        self.freeze_background_presence_writers_for_shutdown().await;
+
         // Quiesce and JOIN delivery loops before closing adapters. Closing an ACP/app-server
         // channel first wakes the still-running loop with a synthetic contract error and turns a
         // planned restart into a false DLQ row. The boot recovery boundary owns any attempt left
@@ -66,6 +244,32 @@ impl AppState {
             );
         }
 
+        // Cancel any active startup-revive attempts and join retained owed-notice wakes before
+        // freezing the shutdown snapshot so unfinished candidates stay clean.
+        self.shutdown_startup_revive_coordinator().await;
+
+        // Snapshot live daemon-owned runtimes strictly BEFORE mark_transport_offline /
+        // AgentRuntimes::stop clears active=1. If durable capture fails, still clean up OS child
+        // processes, but preserve `active=1` as the recovery witness for the next boot.
+        let snapshot_persisted = match self.capture_startup_revive_for_shutdown().await {
+            Ok(captured) => {
+                tracing::info!(
+                    target: "nexus::revive",
+                    captured,
+                    "daemon shutdown captured startup-revive snapshot before teardown"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    error = %error,
+                    "daemon shutdown failed to capture startup-revive snapshot; preserving active=1 witness"
+                );
+                false
+            }
+        };
+
         let rows = match Sessions::new(&self.store).list_all().await {
             Ok(rows) => rows,
             Err(error) => {
@@ -77,22 +281,31 @@ impl AppState {
             }
         };
 
+        let agent_rows: Vec<SessionRow> = rows
+            .into_iter()
+            .filter(|row| row.is_agent() && row.transport.is_some())
+            .collect();
+        futures::future::join_all(
+            agent_rows
+                .iter()
+                .map(|row| self.detach_harness_row_for_shutdown(row)),
+        )
+        .await;
+
         let mut torn_down = 0;
-        for row in rows {
-            if !row.is_agent() || row.transport.is_none() {
-                continue;
-            }
-            self.teardown_harness_row(&row).await;
+        for row in agent_rows {
             if let Some(w) = &self.loop_wiring {
                 w.teardown_session_transports(&row.session_id);
             }
-            if let Err(error) = self.presence.mark_transport_offline(&row.session_id).await {
-                tracing::warn!(
-                    session = %row.session_id,
-                    name = %row.display_name(),
-                    error = %error,
-                    "daemon shutdown transport sweep could not mark session offline"
-                );
+            if snapshot_persisted {
+                if let Err(error) = self.presence.mark_transport_offline(&row.session_id).await {
+                    tracing::warn!(
+                        session = %row.session_id,
+                        name = %row.display_name(),
+                        error = %error,
+                        "daemon shutdown transport sweep could not mark session offline"
+                    );
+                }
             }
             if let Err(error) = self.archive_native_session_for_stop(&row.session_id).await {
                 tracing::warn!(
@@ -102,18 +315,23 @@ impl AppState {
                     "daemon shutdown transport sweep could not archive native state"
                 );
             }
-            if let Err(error) = AgentRuntimes::new(&self.store)
-                .stop(&row.session_id.0)
-                .await
-            {
-                tracing::warn!(
-                    session = %row.session_id,
-                    name = %row.display_name(),
-                    error = %error,
-                    "daemon shutdown transport sweep could not stop runtime row"
-                );
+            if snapshot_persisted {
+                if let Err(error) = AgentRuntimes::new(&self.store)
+                    .stop(&row.session_id.0)
+                    .await
+                {
+                    tracing::warn!(
+                        session = %row.session_id,
+                        name = %row.display_name(),
+                        error = %error,
+                        "daemon shutdown transport sweep could not stop runtime row"
+                    );
+                }
             }
             torn_down += 1;
+        }
+        if let Some(pty) = &self.pty {
+            torn_down += pty.kill_remaining_codex_for_shutdown().await;
         }
         torn_down
     }
@@ -304,11 +522,32 @@ impl AppState {
         }
         self.stamp_selected_session_agent_id(&mut row, agent_id)
             .await?;
+        let purge_agent_id = self.agent_id_for_selected_session(&row).await?;
+        let lease = self
+            .runtime_revive_gate
+            .acquire_for_runtime(purge_agent_id.as_deref(), &row.session_id)
+            .await;
+        self.record_operator_stop_under_lease(
+            Some(&lease),
+            &row.session_id.0,
+            purge_agent_id.as_deref(),
+        )
+        .await?;
 
         if kill {
-            self.teardown_harness_row(&row).await;
-        } else if let Some(agent) = &self.agent_concrete {
-            agent.detach_session(&row.session_id, false).await;
+            if self.teardown_harness_row(&row).await == HarnessTeardownOutcome::Unconfirmed {
+                return Err(ContractError {
+                    code: nexus_contracts::codes::CONFLICT,
+                    message: "native teardown was not confirmed; agent removal was not applied"
+                        .into(),
+                });
+            }
+        } else {
+            self.revoke_mcp_hub_tokens_for_session(&row.session_id)
+                .await;
+            if let Some(agent) = &self.agent_concrete {
+                agent.detach_session(&row.session_id, false).await;
+            }
         }
         if let Some(w) = &self.loop_wiring {
             w.teardown_session_transports(&row.session_id);
@@ -317,7 +556,6 @@ impl AppState {
             .mark_transport_offline(&row.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
-        let purge_agent_id = self.agent_id_for_selected_session(&row).await?;
         AgentAccessGrants::new(&self.store)
             .purge_actor(&row.project, row.name.as_deref(), purge_agent_id.as_deref())
             .await
@@ -356,8 +594,20 @@ impl AppState {
         agent_id: Option<&AgentId>,
         name: &str,
     ) -> Result<nexus_contracts::RemoveResponse, nexus_contracts::ContractError> {
-        let transition = Arc::new(self.store.lock_presence_transition().await);
         let project = &caller.project;
+        let preview = self
+            .resolve_session_for_agent_request(project, agent_id, name)
+            .await?;
+        if matches!(preview.as_ref(), Some(r) if protected_remove_target(r))
+            && !self.caller_is_human_admin(caller).await?
+        {
+            return Err(NexusError::Unauthorized.to_contract_error());
+        }
+        // Strict global lock order: LifecycleGate BEFORE lock_presence_transition().
+        let lease = self
+            .acquire_delete_lease(agent_id, preview.as_ref())
+            .await?;
+        let transition = Arc::new(self.store.lock_presence_transition().await);
         let row = self
             .resolve_session_for_agent_request(project, agent_id, name)
             .await?;
@@ -368,14 +618,26 @@ impl AppState {
             return Err(NexusError::Unauthorized.to_contract_error());
         }
 
-        // Kill the live harness FIRST (best-effort) so nothing keeps running after delete.
-        // Route by the row's transport: pty → tmux kill; acp → close ACP child.
+        // Refuse a failed managed-native stop. Already-untracked/offline metadata remains
+        // deletable, without treating that absence as proof of an external process's exit.
         if let Some(mut r) = row {
             self.stamp_selected_session_agent_id(&mut r, agent_id)
                 .await?;
             self.validate_purge_selection(&r).await?;
             let target_agent_id = self.agent_id_for_selected_session(&r).await?;
-            self.teardown_harness_row(&r).await;
+            self.record_operator_stop_under_lease(
+                lease.as_ref(),
+                &r.session_id.0,
+                target_agent_id.as_deref(),
+            )
+            .await?;
+            if self.teardown_harness_row(&r).await == HarnessTeardownOutcome::Unconfirmed {
+                return Err(ContractError {
+                    code: nexus_contracts::codes::CONFLICT,
+                    message: "native teardown was not confirmed; agent deletion was not applied"
+                        .into(),
+                });
+            }
             self.release_native_session_bindings(&r.session_id).await?;
             // The only expected Session change from release is the native key being cleared.
             // Compare the retained selection; do not adopt a replacement returned by a reread.
@@ -398,7 +660,7 @@ impl AppState {
             }
             let outcome = self
                 .presence
-                .purge_selected(r.clone(), target_agent_id, transition)
+                .purge_selected(r.clone(), target_agent_id.clone(), transition)
                 .await
                 .map_err(|error| error.into_nexus_error().to_contract_error())?;
             if matches!(
@@ -412,14 +674,17 @@ impl AppState {
                 )
                 .to_contract_error());
             }
+            // The managed purge task projects its committed receipt before transport cleanup.
+            // The standalone legacy route has no exact receipt: never project a name prelookup.
             return Ok(nexus_contracts::RemoveResponse {
                 name: r.name,
                 status: "deleted".into(),
             });
         }
+        // Nothing matched: report it like `admin.remove` does instead of claiming a purge.
         Ok(nexus_contracts::RemoveResponse {
             name: Some(name.to_string()),
-            status: "deleted".into(),
+            status: "not_found".into(),
         })
     }
 
@@ -468,7 +733,7 @@ impl AppState {
         let Some(pty) = &self.pty else {
             return false;
         };
-        pty.kill(&row.session_id)
+        pty.kill_and_wait(&row.session_id).await
     }
 
     #[doc(hidden)]
@@ -592,13 +857,17 @@ impl AppState {
             .await
             .map_err(|e| e.to_contract_error())?;
         let native_bindings = NativeThreadBindings::new(&self.store);
-        for harness in ["claude", "codex", "opencode", "hermes"] {
+        for harness in ["claude", "codex", "opencode", "hermes", "agy"] {
             native_bindings
                 .mark_released_for_runtime(harness, &session_id.0)
                 .await
                 .map_err(|e| e.to_contract_error())?;
         }
         nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+            .delete(session_id)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
             .delete(session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
@@ -651,6 +920,17 @@ impl AppState {
                 error = %error,
                 event,
                 "failed to final-flush Codex rollout during native lifecycle transition"
+            );
+        }
+        if let Err(error) =
+            archive_antigravity_once(self.store.clone(), session_id, Some(event.to_string())).await
+        {
+            tracing::warn!(
+                target: "nexus::transcript_archive",
+                session = %session_id,
+                error = %error,
+                event,
+                "failed to final-flush Antigravity transcript during native lifecycle transition"
             );
         }
     }

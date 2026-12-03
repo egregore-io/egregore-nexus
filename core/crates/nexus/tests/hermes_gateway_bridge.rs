@@ -60,12 +60,7 @@ impl nexus_contracts::model_report::ModelObservationSink for NativeCapture {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     fn observe_telemetry(&self, update: nexus_contracts::telemetry::NativeTelemetryUpdate) -> bool {
-        let nexus_contracts::telemetry::NativeTelemetryUpdate::Usage {
-            native_session_id, ..
-        } = &update
-        else {
-            return false;
-        };
+        let native_session_id = update.native_session_id();
         if self.closed.load(std::sync::atomic::Ordering::SeqCst)
             || self.root.lock().unwrap().as_deref() != Some(native_session_id)
         {
@@ -379,16 +374,41 @@ async fn hermes_gateway_bridge_settles_when_processing_starts_before_provider_co
     .unwrap();
 
     let send_bridge = bridge.clone();
-    let send =
-        tokio::spawn(async move { send_bridge.send_rendered_turn("provider may stall").await });
+    let send = tokio::spawn(async move {
+        send_bridge
+            .send_bus_rendered_turn("<nexus id=\"m_first\">provider may stall</nexus>")
+            .await
+    });
     let mut reader = BufReader::new(plugin.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let id = extract_json_string(&line, "id").expect("incoming id");
 
+    for text in [
+        "<nexus id=\"m_foreign\">provider may stall</nexus>",
+        "provider may stall",
+    ] {
+        writeln!(
+            plugin,
+            "{}",
+            serde_json::json!({
+                "t":"processing_started", "id":id, "token":"tok_processing_started", "text":text,
+            })
+        )
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !send.is_finished(),
+        "a foreign id or matching body is insufficient"
+    );
     writeln!(
         plugin,
-        r#"{{"t":"processing_started","id":"{id}","token":"tok_processing_started"}}"#
+        "{}",
+        serde_json::json!({
+            "t":"processing_started", "id":id, "token":"tok_processing_started",
+            "text":"native text <nexus id=\"m_first\">edited</nexus> <nexus id=\"m_second\">other</nexus> human note",
+        })
     )
     .unwrap();
 
@@ -437,14 +457,29 @@ async fn hermes_gateway_bridge_serializes_turns_until_terminal_after_context_acc
         .expect("first send task should not panic")
         .expect("first processing-start receipt should settle transport");
 
-    let second_bridge = bridge.clone();
-    let second = tokio::spawn(async move { second_bridge.send_rendered_turn("second").await });
+    // T-539: Hermes has no native queue and a new message would interrupt the running turn.
+    // Bus input defers unwritten (never interrupts, never fails) while the turn runs; the
+    // input lane itself was released at the processing_started receipt.
+    assert!(bridge.turn_running());
+    let error = bridge.send_rendered_turn("second").await.unwrap_err();
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&error).is_some(),
+        "busy Hermes bus input must defer, not fail: {error}"
+    );
     let mut premature = String::new();
     let premature_read = reader.read_line(&mut premature);
     assert!(
         premature_read.is_err(),
         "second turn reached busy Hermes before the first delivery settled: {premature}"
     );
+
+    // A Lens prompt waits for the running turn (bounded) instead of interrupting it.
+    let operator_bridge = bridge.clone();
+    let operator = tokio::spawn(nexus::daemon::input_priority::as_operator_prompt(
+        async move { operator_bridge.send_rendered_turn("second").await },
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!operator.is_finished());
 
     writeln!(
         plugin,
@@ -465,7 +500,7 @@ async fn hermes_gateway_bridge_serializes_turns_until_terminal_after_context_acc
     )
     .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), second)
+    tokio::time::timeout(Duration::from_secs(2), operator)
         .await
         .expect("second processing-start receipt timeout")
         .expect("second send task should not panic")
@@ -475,6 +510,13 @@ async fn hermes_gateway_bridge_serializes_turns_until_terminal_after_context_acc
         r#"{{"t":"delivered","id":"{second_id}","token":"tok_serial"}}"#
     )
     .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bridge.turn_running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the completion callback ends the running turn");
 }
 
 #[tokio::test]
@@ -614,7 +656,7 @@ fn hermes_gateway_profile_is_isolated_and_loads_nexus_platform() {
     );
     assert!(
         adapter.contains("async def on_processing_start")
-            && adapter.contains("self._client.processing_started(event.message_id)"),
+            && adapter.contains("self._client.processing_started(event.message_id, event.text)"),
         "the bridge delivery receipt must come from Hermes' background-processing boundary"
     );
     assert!(
@@ -649,7 +691,8 @@ fn hermes_gateway_keeps_connect_and_turn_completion_deadlines_separate() {
 
     assert!(source.contains("const ADAPTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);"));
     assert!(source.contains("const TURN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(600);"));
-    assert!(source.contains("Instant::now() + TURN_COMPLETION_TIMEOUT"));
+    assert!(source.contains("Instant::now() + INPUT_RECEIPT_TIMEOUT"));
+    assert!(source.contains("tokio::time::sleep(TURN_COMPLETION_TIMEOUT)"));
 }
 
 fn extract_json_string(line: &str, field: &str) -> Option<String> {
@@ -943,4 +986,456 @@ phase('handle-complete')
         model_frame("new-root", 1, "new-model")
     ));
     assert_eq!(new.updates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headed_hermes_telemetry_frame_admits_context_and_quota_for_bound_root_only() {
+    use nexus_contracts::telemetry::{
+        NativeTelemetryUpdate, NativeTelemetryValue, TelemetryProvenance,
+    };
+    use nexus_contracts::ModelEvidenceCapability;
+
+    let profile = nexus_agent::adapter::hermes::native::model_profile();
+    let telemetry_profile = profile.telemetry().expect("hermes telemetry profile");
+    assert_eq!(
+        telemetry_profile.context().capability(),
+        ModelEvidenceCapability::Supported
+    );
+    assert_eq!(
+        telemetry_profile.context().source().map(|s| s.as_str()),
+        Some("hermes.gateway.session.context")
+    );
+    assert_eq!(
+        telemetry_profile.quota().capability(),
+        ModelEvidenceCapability::Supported
+    );
+    assert_eq!(
+        telemetry_profile.quota().source().map(|s| s.as_str()),
+        Some("hermes.gateway.account.rate_limits")
+    );
+
+    let dir = tempdir().unwrap();
+    let (sink, reporting) = native_capture();
+    let bridge = HermesGatewayBridge::start_observed(
+        SessionId("s_hermes_telemetry".into()),
+        dir.path().join("bridge.sock"),
+        "model-token".into(),
+        Arc::new(CaptureSink::default()),
+        Bell::new(),
+        reporting,
+    )
+    .unwrap();
+
+    // Subscribe as the adapter owner.
+    let mut adapter = connect_bridge(&bridge);
+    writeln!(
+        adapter,
+        "{}",
+        serde_json::json!({"t": "subscribe", "token": "model-token"})
+    )
+    .unwrap();
+    adapter.flush().unwrap();
+
+    // Telemetry before `model_source` binds the root must be ignored and must never bind a root.
+    writeln!(
+        adapter,
+        "{}",
+        serde_json::json!({
+            "t": "telemetry",
+            "token": "model-token",
+            "sessionId": "root",
+            "context": {"used_tokens": 1000, "effective_capacity_tokens": 200000},
+            "quota": null
+        })
+    )
+    .unwrap();
+    adapter.flush().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(sink.root.lock().unwrap().is_none());
+    assert!(sink.telemetry.lock().unwrap().is_empty());
+
+    // Bind the root via `model_source` `agent:start`.
+    assert!(send_model(&bridge, model_frame("root", 1, "nous/hermes-4")));
+    let baseline = sink.telemetry.lock().unwrap().len();
+
+    // Unsubscribed connection attempting to push telemetry is ignored.
+    let mut unsubscribed = connect_bridge(&bridge);
+    writeln!(
+        unsubscribed,
+        "{}",
+        serde_json::json!({
+            "t": "telemetry",
+            "token": "model-token",
+            "sessionId": "root",
+            "context": {"used_tokens": 999, "effective_capacity_tokens": 200000},
+            "quota": null
+        })
+    )
+    .unwrap();
+    unsubscribed.flush().unwrap();
+
+    // Subscribed adapter pushing a foreign sessionId is ignored.
+    writeln!(
+        adapter,
+        "{}",
+        serde_json::json!({
+            "t": "telemetry",
+            "token": "model-token",
+            "sessionId": "foreign-child",
+            "context": {"used_tokens": 999, "effective_capacity_tokens": 200000},
+            "quota": null
+        })
+    )
+    .unwrap();
+    adapter.flush().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sink.telemetry.lock().unwrap().len(), baseline);
+
+    // Valid telemetry for bound root admits both Context and Quota observations.
+    writeln!(
+        adapter,
+        "{}",
+        serde_json::json!({
+            "t": "telemetry",
+            "token": "model-token",
+            "sessionId": "root",
+            "context": {
+                "used_tokens": 25000,
+                "effective_capacity_tokens": 200000,
+                "output_reserve_tokens": 8192
+            },
+            "quota": {
+                "provider": "nous",
+                "captured_at_ms": 1732968000000_i64,
+                "windows": [
+                    {
+                        "window_id": "requests_1m",
+                        "units": "requests",
+                        "limit": 60,
+                        "remaining": 45,
+                        "window_seconds": 60,
+                        "resets_at_ms": 1732968030000_i64
+                    },
+                    {
+                        "window_id": "tokens_1h",
+                        "units": "tokens",
+                        "limit": 1000000,
+                        "remaining": 750000,
+                        "window_seconds": 3600,
+                        "resets_at_ms": 1732971000000_i64
+                    }
+                ]
+            }
+        })
+    )
+    .unwrap();
+    adapter.flush().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while sink.telemetry.lock().unwrap().len() < baseline + 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Hermes context + quota telemetry"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let updates = sink.telemetry.lock().unwrap();
+        let ctx_update = &updates[baseline];
+        let NativeTelemetryUpdate::Context {
+            native_session_id,
+            value: NativeTelemetryValue::Observed(ctx),
+        } = ctx_update
+        else {
+            panic!("expected observed context, got {ctx_update:?}");
+        };
+        assert_eq!(native_session_id, "root");
+        assert_eq!(ctx.used_tokens.as_ref().unwrap().value.get(), 25_000);
+        assert_eq!(
+            ctx.used_tokens.as_ref().unwrap().provenance,
+            TelemetryProvenance::Native
+        );
+        assert_eq!(
+            ctx.effective_capacity_tokens.as_ref().unwrap().value.get(),
+            200_000
+        );
+        assert_eq!(ctx.remaining_tokens.as_ref().unwrap().value.get(), 175_000);
+        assert_eq!(ctx.used_percent.as_ref().unwrap().value.get(), 12.5);
+        assert_eq!(ctx.remaining_percent.as_ref().unwrap().value.get(), 87.5);
+        assert_eq!(
+            ctx.output_reserve_tokens.as_ref().unwrap().value.get(),
+            8_192
+        );
+
+        let quota_update = &updates[baseline + 1];
+        let NativeTelemetryUpdate::Quota {
+            native_session_id,
+            value: NativeTelemetryValue::Observed(quota),
+        } = quota_update
+        else {
+            panic!("expected observed quota, got {quota_update:?}");
+        };
+        assert_eq!(native_session_id, "root");
+        assert_eq!(quota.provider_id.as_str(), "nous");
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].window_id.as_str(), "requests_1m");
+        assert_eq!(quota.windows[0].used.unwrap().get(), 15.0);
+        assert_eq!(quota.windows[0].remaining.unwrap().get(), 45.0);
+        assert_eq!(quota.windows[0].limit.unwrap().get(), 60.0);
+        assert_eq!(quota.windows[0].used_percent.unwrap().get(), 25.0);
+        assert_eq!(quota.windows[0].remaining_percent.unwrap().get(), 75.0);
+        assert_eq!(quota.windows[1].window_id.as_str(), "tokens_1h");
+        assert_eq!(quota.windows[1].used_percent.unwrap().get(), 25.0);
+    }
+
+    // Provider without rate-limit headers sends `quota: null` -> honest Unknown;
+    // malformed zero capacity -> Invalid.
+    writeln!(
+        adapter,
+        "{}",
+        serde_json::json!({
+            "t": "telemetry",
+            "token": "model-token",
+            "sessionId": "root",
+            "context": {"used_tokens": 100, "effective_capacity_tokens": 0},
+            "quota": null
+        })
+    )
+    .unwrap();
+    adapter.flush().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while sink.telemetry.lock().unwrap().len() < baseline + 4 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for invalid context + unknown quota"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let updates = sink.telemetry.lock().unwrap();
+        assert!(matches!(
+            updates[baseline + 2],
+            NativeTelemetryUpdate::Context {
+                value: NativeTelemetryValue::Invalid,
+                ..
+            }
+        ));
+        assert!(matches!(
+            updates[baseline + 3],
+            NativeTelemetryUpdate::Quota {
+                value: NativeTelemetryValue::Unknown,
+                ..
+            }
+        ));
+    }
+
+    // Verify generated Python `NexusAdapter._sample_telemetry` handles tuple `_agent_cache`
+    // entries and emits valid JSON accepted by the Rust decoders.
+    let profile_dir = dir.path().join("hermes-profile");
+    let generated = HermesGatewayProfile {
+        home: profile_dir.clone(),
+        source_home: dir.path().join("source"),
+        bridge_socket: dir.path().join("bridge.sock"),
+        bridge_token: "model-token".into(),
+        nexus_name: "root-agent".into(),
+        session_id: SessionId("s_hermes_telemetry".into()),
+    };
+    write_hermes_gateway_profile(&generated).unwrap();
+    let plugins_dir = profile_dir.join("plugins");
+    let py_check = r#"
+import importlib, json, sys, threading, types
+
+# Stub minimal Hermes gateway base modules so plugins/nexus/adapter.py loads standalone.
+for mod_name in ("gateway", "gateway.config", "gateway.platforms", "gateway.platforms.base"):
+    sys.modules[mod_name] = types.ModuleType(mod_name)
+sys.modules["gateway.config"].Platform = types.SimpleNamespace(LOCAL="local")
+sys.modules["gateway.config"].PlatformConfig = object
+class _Base: pass
+sys.modules["gateway.platforms.base"].BasePlatformAdapter = _Base
+sys.modules["gateway.platforms.base"].MessageEvent = object
+sys.modules["gateway.platforms.base"].MessageType = types.SimpleNamespace(TEXT="text")
+sys.modules["gateway.platforms.base"].SendResult = object
+
+sys.path.insert(0, sys.argv[1])
+mod = importlib.import_module("nexus.adapter")
+
+adapter = object.__new__(mod.NexusAdapter)
+rl = types.SimpleNamespace(
+    has_data=True,
+    provider="openrouter",
+    captured_at=1732968000.0,
+    requests_min=types.SimpleNamespace(limit=100, remaining=80, reset_seconds=30.0, captured_at=1732968000.0),
+    requests_hour=types.SimpleNamespace(limit=0, remaining=0, reset_seconds=0.0, captured_at=0.0),
+    tokens_min=types.SimpleNamespace(limit=50000, remaining=40000, reset_seconds=45.0, captured_at=1732968000.0),
+    tokens_hour=None,
+)
+agent = types.SimpleNamespace(
+    provider="openrouter",
+    context_compressor=types.SimpleNamespace(last_prompt_tokens=12345, context_length=128000, max_tokens=4096),
+    get_rate_limit_state=lambda: rl,
+)
+runner = types.SimpleNamespace(
+    _agent_cache_lock=threading.Lock(),
+    _agent_cache={"k": (agent, 123)},
+)
+row = types.SimpleNamespace(session_id="root", last_prompt_tokens=999)
+ctx, quota = adapter._sample_telemetry(runner, "k", row)
+print(json.dumps({"context": ctx, "quota": quota}))
+"#;
+    let python = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    };
+    let output = std::process::Command::new(python)
+        .arg("-c")
+        .arg(py_check)
+        .arg(&plugins_dir)
+        .output()
+        .expect("run python3 _sample_telemetry check");
+    assert!(
+        output.status.success(),
+        "python3 check failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sampled: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse sampled json");
+    let decoded_ctx = nexus_agent::adapter::hermes::native::session_context(
+        &sampled["context"],
+        "root",
+        1732968005000,
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded_ctx,
+        NativeTelemetryUpdate::Context {
+            value: NativeTelemetryValue::Observed(ref obs),
+            ..
+        } if obs.used_tokens.as_ref().unwrap().value.get() == 12_345
+            && obs.effective_capacity_tokens.as_ref().unwrap().value.get() == 128_000
+            && obs.output_reserve_tokens.as_ref().unwrap().value.get() == 4_096
+    ));
+    let decoded_quota = nexus_agent::adapter::hermes::native::session_quota(
+        &sampled["quota"],
+        "root",
+        1732968005000,
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded_quota,
+        NativeTelemetryUpdate::Quota {
+            value: NativeTelemetryValue::Observed(ref obs),
+            ..
+        } if obs.provider_id.as_str() == "openrouter" && obs.windows.len() == 2
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hermes_exact_prompt_rejects_edited_quoted_nexus_and_preserves_whitespace() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("bridge.sock");
+    let bridge = HermesGatewayBridge::start(
+        SessionId("s_hermes_r2_r3".into()),
+        socket,
+        "tok_r2_r3".into(),
+        Arc::new(CaptureSink::default()),
+        Bell::new(),
+    )
+    .unwrap();
+
+    let mut plugin = connect_bridge(&bridge);
+    plugin
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    writeln!(plugin, r#"{{"t":"subscribe","token":"tok_r2_r3"}}"#).unwrap();
+    let mut reader = BufReader::new(plugin.try_clone().unwrap());
+
+    // R2: non-Bus send_rendered_turn quoting <nexus id="..."> rejects edited body.
+    let quoted = "<nexus id=\"m_example\">ORIGINAL</nexus>";
+    let send_bridge = bridge.clone();
+    let send = tokio::spawn(async move { send_bridge.send_rendered_turn(quoted).await });
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let id = extract_json_string(&line, "id").expect("incoming id");
+    writeln!(
+        plugin,
+        "{}",
+        serde_json::json!({
+            "t": "processing_started",
+            "id": id,
+            "token": "tok_r2_r3",
+            "text": "<nexus id=\"m_example\">CHANGED</nexus>",
+        })
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!send.is_finished(), "edited quoted envelope must not match");
+    writeln!(
+        plugin,
+        "{}",
+        serde_json::json!({
+            "t": "processing_started",
+            "id": id,
+            "token": "tok_r2_r3",
+            "text": quoted,
+        })
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    writeln!(
+        plugin,
+        r#"{{"t":"delivered","id":"{id}","token":"tok_r2_r3"}}"#
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bridge.turn_running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first turn should clear turn_running after delivered");
+
+    // R3: whitespace is preserved on exact prompt matching.
+    let send_bridge = bridge.clone();
+    let send = tokio::spawn(async move { send_bridge.send_rendered_turn("  keep spaces  ").await });
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let id = extract_json_string(&line, "id").expect("incoming id 2");
+    writeln!(
+        plugin,
+        "{}",
+        serde_json::json!({
+            "t": "processing_started",
+            "id": id,
+            "token": "tok_r2_r3",
+            "text": "keep spaces",
+        })
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !send.is_finished(),
+        "trimmed text must not match padded prompt"
+    );
+    writeln!(
+        plugin,
+        "{}",
+        serde_json::json!({
+            "t": "processing_started",
+            "id": id,
+            "token": "tok_r2_r3",
+            "text": "  keep spaces  ",
+        })
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

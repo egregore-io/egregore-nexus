@@ -8,7 +8,8 @@ export interface CanonicalLongPollPage<Row = unknown> {
 }
 
 export interface CanonicalLongPollOptions<Row> {
-  key: string;
+  key?: string;
+  keys?: readonly string[];
   after?: string;
   waitMs: number;
   bus: GatewayChangeBus;
@@ -29,11 +30,17 @@ export async function longPollCanonicalPage<Row>(
   const initial = await options.read();
   if (initial.rows.length > 0 || !options.after || options.waitMs <= 0) return initial;
 
-  const revision = options.bus.revision(options.key);
+  const uniqueKeys = [...new Set([...(options.key ? [options.key] : []), ...(options.keys ?? [])])];
+  if (uniqueKeys.length === 0) return initial;
+
+  const revisions = new Map<string, number>();
+  for (const key of uniqueKeys) {
+    revisions.set(key, options.bus.revision(key));
+  }
   const raceClosingRead = await options.read();
   if (raceClosingRead.rows.length > 0 || options.signal?.aborted) return raceClosingRead;
 
-  await options.bus.waitForChange(options.key, revision, {
+  await options.bus.waitForAnyChange(uniqueKeys, revisions, {
     timeoutMs: Math.max(0, Math.min(30_000, Math.trunc(options.waitMs))),
     signal: options.signal,
   });

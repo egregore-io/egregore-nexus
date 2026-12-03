@@ -19,13 +19,34 @@ use nexus_contracts::{AgentUpdateKind, Kind, Scope};
 use nexus_dispatch::{
     AgentRegistry, AgentState, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps,
 };
-use nexus_harness_codex::app_server::spawn_codex_forwarder;
+use nexus_harness_codex::app_server::{spawn_codex_forwarder_scoped, CodexThreadScope};
 use nexus_harness_codex::{
     AutoApprove, CodexAppServer, CodexAppServerClient, CodexAppServerTransport, CodexTurnTracker,
     SupervisorOpts,
 };
 use nexus_store::repos::Messages;
 use nexus_store::Store;
+
+fn spawn_test_forwarder(
+    dir: &std::path::Path,
+    thread_id: &str,
+    session: SessionId,
+    client: Arc<CodexAppServerClient>,
+    events: Arc<dyn EventSink>,
+    turn_tracker: CodexTurnTracker,
+) -> tokio::task::JoinHandle<()> {
+    let sessions = dir.join("codex-home").join("sessions");
+    turn_tracker.set_rollout_source(thread_id, Some(sessions.clone()), None);
+    spawn_codex_forwarder_scoped(
+        session,
+        client,
+        events,
+        Arc::new(AutoApprove),
+        turn_tracker,
+        None,
+        CodexThreadScope::bound(thread_id.to_string(), Some(sessions)),
+    )
+}
 
 const FAKE_BIN: &str = env!("CARGO_BIN_EXE_fake_codex_app_server");
 
@@ -127,8 +148,71 @@ async fn cancelled_native_receipt_waits_unregister_before_late_receipts() {
     }
 }
 
+/// The `turn/start` response binds a queued prompt marker to its native turn id while the
+/// forwarder can be matching that prompt's native `userMessage` echo on another runtime worker.
+/// The marker exists before either side starts, so the forwarder's single lookup must always
+/// claim it. A lookup that finds it in neither the pending nor the bound queue leaves the prompt
+/// without a context receipt, and the turn's terminal then reports the input as unavailable.
+#[test]
+fn queued_echo_marker_stays_claimable_while_turn_start_response_binds_it() {
+    const ITERATIONS: usize = 20_000;
+    const THREAD: &str = "thread-bind-race";
+    const TURN: &str = "turn-bind-race";
+    const TEXT: &str = "boot prompt";
+    let mut missed = 0_usize;
+    for _ in 0..ITERATIONS {
+        let tracker = CodexTurnTracker::default();
+        let queued = tracker.queue_accepted_user_input_echo(THREAD, TEXT.into());
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let response = {
+            let (tracker, start) = (tracker.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                tracker.record_accepted_user_input_echo_for_queued(&queued, TURN)
+            })
+        };
+        start.wait();
+        let claimed = tracker.take_accepted_user_input_echo(THREAD, TURN, TEXT);
+        let bound = response.join().expect("turn/start response thread");
+        let leftover = tracker.take_accepted_user_input_echo(THREAD, TURN, TEXT);
+        assert!(
+            !(claimed && leftover),
+            "one queued marker must be claimed at most once"
+        );
+        assert!(
+            claimed || bound,
+            "a queued marker cannot vanish from both queues"
+        );
+        if !claimed {
+            missed += 1;
+        }
+    }
+    assert_eq!(
+        missed, 0,
+        "native echo lookup missed a queued marker in {missed} of {ITERATIONS} iterations while \
+         the turn/start response bound it"
+    );
+}
+
+fn bus_native_input_notification() -> serde_json::Value {
+    serde_json::json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "THREAD_ID",
+            "turnId": "t1",
+            "item": {
+                "type": "userMessage", "id": "native_bus",
+                "content": [{
+                    "type": "text",
+                    "text": "<nexus id=\"m_codex_wait\">edited bus input</nexus> and my note"
+                }]
+            }
+        }
+    })
+}
+
 #[tokio::test]
-async fn inject_turn_waits_for_forwarded_turn_completion() {
+async fn inject_turn_waits_for_forwarded_native_input_id() {
     let dir = tempdir("inject-waits");
     let srv = CodexAppServer::start(SupervisorOpts {
         codex_exe: FAKE_BIN.to_string(),
@@ -136,10 +220,15 @@ async fn inject_turn_waits_for_forwarded_turn_completion() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS".into(), "1".into()),
             ("FAKE_CODEX_NOTIFICATION_DELAY_MS".into(), "1000".into()),
+            (
+                "FAKE_CODEX_SCRIPT".into(),
+                serde_json::json!([bus_native_input_notification()]).to_string(),
+            ),
         ],
     })
     .await
@@ -158,11 +247,12 @@ async fn inject_turn_waits_for_forwarded_turn_completion() {
     let session = SessionId("s_codex_wait".into());
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client.clone(),
         Arc::new(NullSink),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -170,11 +260,11 @@ async fn inject_turn_waits_for_forwarded_turn_completion() {
     transport
         .inject_turn(&session, &batch())
         .await
-        .expect("inject_turn should wait for forwarded turn completion and succeed");
+        .expect("inject_turn should wait for the native input id");
 
     assert!(
         started.elapsed() >= Duration::from_millis(900),
-        "bus inject returned before the delayed turn/completed notification"
+        "bus inject returned before the delayed userMessage record"
     );
 
     forwarder.abort();
@@ -184,24 +274,31 @@ async fn inject_turn_waits_for_forwarded_turn_completion() {
 }
 
 #[tokio::test]
-async fn inject_turn_settles_after_model_progress_while_the_turn_remains_active() {
+async fn inject_turn_progress_or_completion_without_the_input_id_is_unknown() {
     let dir = tempdir("inject-progress-receipt");
-    let script = serde_json::to_string(&serde_json::json!([{
-        "method": "item/agentMessage/delta",
-        "params": {
-            "threadId": "THREAD_ID",
-            "turnId": "t1",
-            "itemId": "am1",
-            "delta": "the model saw the injected batch"
-        }
-    }]))
-    .expect("script serializes");
+    let script = serde_json::json!([
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID", "turnId": "t1",
+                "item": {"type": "userMessage", "id": "foreign", "content": [{
+                    "type": "text", "text": "<nexus id=\"m_foreign\">hold the realtime loop busy until turn completion</nexus>"
+                }]}
+            }
+        },
+        {
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "THREAD_ID", "turnId": "t1", "itemId": "am1", "delta": "working"}
+        },
+        {"method": "turn/completed", "params": {"threadId": "THREAD_ID", "turnId": "t1"}}
+    ]).to_string();
     let srv = CodexAppServer::start(SupervisorOpts {
         codex_exe: FAKE_BIN.to_string(),
         session_dir: dir.clone(),
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -221,26 +318,23 @@ async fn inject_turn_settles_after_model_progress_while_the_turn_remains_active(
     let session = SessionId("s_codex_progress_receipt".into());
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         Arc::new(NullSink),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
-    tokio::time::timeout(
+    let error = tokio::time::timeout(
         Duration::from_secs(2),
         transport.inject_turn(&session, &batch()),
     )
     .await
-    .expect("model progress must settle delivery without waiting for the turn to end")
-    .expect("model progress is successful delivery evidence");
-    assert_eq!(
-        transport.active_turn_sessions(),
-        vec![session.clone()],
-        "delivery settlement must not clear the native turn needed for later steering"
-    );
+    .expect("settles at the terminal boundary")
+    .unwrap_err();
+    assert_eq!(error.code, nexus_contracts::codes::DELIVERY_UNCERTAIN);
 
     forwarder.abort();
     srv.shutdown().await;
@@ -256,8 +350,13 @@ async fn observed_inject_emits_user_input_before_codex_stream_that_precedes_resp
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
-        env: vec![],
+        env: vec![("FAKE_CODEX_SCRIPT".into(), serde_json::json!([
+            bus_native_input_notification(),
+            {"method": "item/agentMessage/delta", "params": {"threadId": "THREAD_ID", "turnId": "t1", "itemId": "am1", "delta": "reply"}},
+            {"method": "turn/completed", "params": {"threadId": "THREAD_ID", "turnId": "t1"}},
+        ]).to_string())],
     })
     .await
     .expect("fake app-server should start");
@@ -276,11 +375,12 @@ async fn observed_inject_emits_user_input_before_codex_stream_that_precedes_resp
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -298,6 +398,11 @@ async fn observed_inject_emits_user_input_before_codex_stream_that_precedes_resp
         .await
         .expect("observed inject should succeed");
 
+    transport
+        .turn_tracker()
+        .wait_for_completion("fake-thread", "t1", Duration::from_secs(2))
+        .await
+        .unwrap();
     let kinds: Vec<AgentUpdateKind> = sink
         .0
         .lock()
@@ -339,7 +444,7 @@ async fn observed_inject_suppresses_matching_codex_user_message_echo() {
                     "type": "userMessage",
                     "id": "um1",
                     "content": [
-                        {"type": "text", "text": "accepted bus input"}
+                        {"type": "text", "text": "<nexus id=\"m_codex_wait\">edited accepted bus input</nexus> human note"}
                     ]
                 }
             }
@@ -368,6 +473,7 @@ async fn observed_inject_suppresses_matching_codex_user_message_echo() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -388,11 +494,12 @@ async fn observed_inject_suppresses_matching_codex_user_message_echo() {
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -476,6 +583,7 @@ async fn observed_inject_final_usage_limit_returns_provider_limit() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -496,11 +604,12 @@ async fn observed_inject_final_usage_limit_returns_provider_limit() {
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -557,6 +666,7 @@ async fn accepted_then_final_usage_limit_settles_store_error_without_delivery() 
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -577,11 +687,12 @@ async fn accepted_then_final_usage_limit_settles_store_error_without_delivery() 
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let events = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         events.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -699,8 +810,8 @@ async fn accepted_then_final_usage_limit_settles_store_error_without_delivery() 
                 }
             ))
             .count(),
-        1,
-        "app-server acceptance remains visible exactly once"
+        0,
+        "terminal failure without a native userMessage record must not emit UserInput"
     );
     assert!(
         recorded
@@ -733,6 +844,7 @@ async fn observed_inject_retrying_usage_limit_waits_for_later_terminal_completio
                 }
             }
         },
+        bus_native_input_notification(),
         {
             "method": "item/agentMessage/delta",
             "params": {
@@ -757,6 +869,7 @@ async fn observed_inject_retrying_usage_limit_waits_for_later_terminal_completio
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -777,11 +890,12 @@ async fn observed_inject_retrying_usage_limit_waits_for_later_terminal_completio
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -795,6 +909,11 @@ async fn observed_inject_retrying_usage_limit_waits_for_later_terminal_completio
         .await
         .expect("willRetry:true must not open provider-limit hold");
 
+    transport
+        .turn_tracker()
+        .wait_for_completion("fake-thread", "t1", Duration::from_secs(2))
+        .await
+        .unwrap();
     let turn_end_count = sink
         .0
         .lock()
@@ -862,6 +981,7 @@ async fn observed_prompt_emits_initial_prompt_before_codex_stream_and_suppresses
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -882,11 +1002,12 @@ async fn observed_prompt_emits_initial_prompt_before_codex_stream_and_suppresses
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -991,6 +1112,7 @@ async fn observed_prompt_requires_native_user_message_receipt_before_success() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_SCRIPT".into(), script),
@@ -1015,11 +1137,12 @@ async fn observed_prompt_requires_native_user_message_receipt_before_success() {
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -1103,6 +1226,7 @@ async fn assert_prompt_acceptance_completion_gate(emit_completion: bool) {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS".into(), "1".into()),
@@ -1138,11 +1262,12 @@ async fn assert_prompt_acceptance_completion_gate(emit_completion: bool) {
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -1293,6 +1418,7 @@ async fn direct_prompt_suppresses_matching_codex_user_message_echo() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -1313,11 +1439,12 @@ async fn direct_prompt_suppresses_matching_codex_user_message_echo() {
     let transport = CodexAppServerTransport::new();
     transport.bind(session.clone(), client.clone(), thread);
     let sink = Arc::new(RecSink::default());
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker(),
     );
 
@@ -1354,6 +1481,142 @@ async fn direct_prompt_suppresses_matching_codex_user_message_echo() {
         user_inputs,
         vec!["direct operator prompt"],
         "dispatch user_input and matching Codex userMessage echo must collapse to one visible input"
+    );
+
+    forwarder.abort();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn t549_one_user_message_credits_both_ids_once() {
+    let tracker = CodexTurnTracker::default();
+    let first = "<nexus id=\"m_first\">first prompt</nexus>".to_string();
+    let second = "<nexus id=\"m_second\">second prompt</nexus>".to_string();
+    let queued = tracker.queue_bus_accepted_user_input_echo("thread", first.clone());
+    tracker.record_accepted_user_input_echo_for_queued(&queued, "turn");
+    tracker.queue_bus_accepted_user_input_echo("thread", second.clone());
+    assert!(tracker
+        .take_accepted_user_input_echoes(
+            "thread",
+            "turn",
+            "<nexus id=\"m_foreign\">first prompt</nexus>"
+        )
+        .is_empty());
+
+    let merged =
+        "edited\n<nexus id=\"m_first\">first</nexus> a human note\n<nexus id=\"m_second\">second</nexus> trailing";
+    let ids = tracker.take_accepted_user_input_echoes("thread", "turn", merged);
+    assert_eq!(ids, vec![first.clone(), second.clone()]);
+    for input in &ids {
+        let kind = nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(input);
+        tracker.observe_accepted_user_input_echo_with_kind("thread", "turn", &kind, input);
+    }
+    for input in [&first, &second] {
+        let kind = nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(input);
+        tracker
+            .wait_for_accepted_user_input_echo_with_kind(
+                "thread",
+                "turn",
+                &kind,
+                input,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(tracker
+        .take_accepted_user_input_echoes("thread", "turn", merged)
+        .is_empty());
+}
+
+#[tokio::test]
+async fn t549_codex_untagged_lens_prompt_confirms_only_from_post_submission_rollout() {
+    let dir = tempdir("t549-rollout-only");
+    let script = serde_json::to_string(&serde_json::json!([
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "item": {
+                    "type": "userMessage",
+                    "id": "um1",
+                    "content": [{"type": "text", "text": "ping"}]
+                }
+            }
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1"
+            }
+        }
+    ]))
+    .unwrap();
+    let srv = CodexAppServer::start(SupervisorOpts {
+        codex_exe: FAKE_BIN.to_string(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("codex-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
+        env: vec![
+            ("FAKE_CODEX_SCRIPT".into(), script),
+            ("FAKE_CODEX_NO_ROLLOUT".into(), "1".into()),
+        ],
+    })
+    .await
+    .unwrap();
+
+    let client = Arc::new(
+        CodexAppServerClient::connect(srv.socket(), "nexus")
+            .await
+            .unwrap(),
+    );
+    let thread = client.thread_start().await.unwrap();
+    let session = SessionId("s_codex_no_rollout".into());
+    let transport = CodexAppServerTransport::new();
+    transport.bind(session.clone(), client.clone(), thread);
+    let sink = Arc::new(RecSink::default());
+    let forwarder = spawn_test_forwarder(
+        &dir,
+        "fake-thread",
+        session.clone(),
+        client,
+        sink.clone(),
+        transport.turn_tracker(),
+    );
+
+    let result = transport
+        .prompt_observed(
+            &session,
+            "ping".to_string(),
+            sink.clone(),
+            WsEvent::AgentUpdate {
+                session_id: session.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: serde_json::json!({"text": "ping", "source": "lens"}),
+            },
+        )
+        .await;
+    let err =
+        result.expect_err("item/completed userMessage without rollout entry must not confirm");
+    assert!(
+        err.message.contains("headed_delivery_uncertain:"),
+        "expected uncertain delivery without rollout confirmation, got {err:?}"
+    );
+    assert!(
+        sink.0.lock().await.iter().all(|ev| !matches!(
+            ev,
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::UserInput,
+                ..
+            }
+        )),
+        "app-server userMessage notification alone must not confirm or paint UserInput"
     );
 
     forwarder.abort();

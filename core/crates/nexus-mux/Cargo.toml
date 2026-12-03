@@ -1,0 +1,32 @@
+[package]
+name = "nexus-mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+publish = ["crates-io"]
+description = "Minimal cross-platform per-agent PTY multiplexer built on portable-pty and alacritty_terminal."
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+nexus-common = { workspace = true }
+portable-pty = "0.9.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1.48", features = ["rt", "sync", "macros", "io-util", "net", "time", "signal"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "time"] }

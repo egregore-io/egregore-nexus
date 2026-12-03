@@ -34,8 +34,26 @@ pub fn model_profile() -> super::super::NativeModelReportingProfile {
             ),
         )
         .unwrap(),
-        super::super::AdapterTelemetryCapability::new(Capability::Unsupported, None).unwrap(),
-        super::super::AdapterTelemetryCapability::new(Capability::Unsupported, None).unwrap(),
+        super::super::AdapterTelemetryCapability::new(
+            Capability::Supported,
+            Some(
+                nexus_contracts::ModelObservationSource::new(
+                    nexus_harness_telemetry::GATEWAY_SESSION_CONTEXT_SOURCE,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap(),
+        super::super::AdapterTelemetryCapability::new(
+            Capability::Supported,
+            Some(
+                nexus_contracts::ModelObservationSource::new(
+                    nexus_harness_telemetry::GATEWAY_ACCOUNT_QUOTA_SOURCE,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap(),
     ))
 }
 
@@ -47,6 +65,24 @@ pub fn session_usage(
 ) -> Option<nexus_contracts::telemetry::NativeTelemetryUpdate> {
     configured_model(row, root, observed_at)?;
     nexus_harness_telemetry::decode_session_row_usage(row, root, observed_at)
+}
+
+/// Decode live gateway context-window occupancy for the already-bound native root.
+pub fn session_context(
+    payload: &Value,
+    root: &str,
+    observed_at: i64,
+) -> Option<nexus_contracts::telemetry::NativeTelemetryUpdate> {
+    nexus_harness_telemetry::decode_session_context(payload, root, observed_at)
+}
+
+/// Decode provider rate-limit headers for the already-bound native root.
+pub fn session_quota(
+    payload: &Value,
+    root: &str,
+    observed_at: i64,
+) -> Option<nexus_contracts::telemetry::NativeTelemetryUpdate> {
+    nexus_harness_telemetry::decode_session_quota(payload, root, observed_at)
 }
 
 /// Read only an exact root's configured model from its native persisted row.
@@ -213,7 +249,7 @@ fn decode_message_row(row: &HermesMessageRow, state: &mut HermesForwardState) ->
     }
 
     match row.role.as_str() {
-        "user" => text_event(AgentUpdateKind::UserInput, row.content.as_deref()),
+        "user" => user_input_event(row),
         "assistant" => translate_assistant_row(row),
         "tool" => translate_tool_result_row(row),
         _ => Vec::new(),
@@ -228,7 +264,10 @@ fn translate_assistant_row(row: &HermesMessageRow) -> Vec<StreamEvent> {
     if let Some(content) = row.content.as_deref().filter(|text| !text.is_empty()) {
         events.push(StreamEvent {
             kind: AgentUpdateKind::Text,
-            data: json!({ "text": content }),
+            data: json!({
+                "text": content,
+                "itemId": format!("hermes:{}:{}", row.session_id, row.id),
+            }),
         });
     }
     if let Some(reason) = row.finish_reason.as_deref() {
@@ -356,13 +395,16 @@ fn tool_result_observation(row: &HermesMessageRow) -> ToolCallObservation {
     }
 }
 
-fn text_event(kind: AgentUpdateKind, text: Option<&str>) -> Vec<StreamEvent> {
-    let Some(text) = text.filter(|text| !text.is_empty()) else {
+fn user_input_event(row: &HermesMessageRow) -> Vec<StreamEvent> {
+    let Some(text) = row.content.as_deref().filter(|text| !text.is_empty()) else {
         return Vec::new();
     };
     vec![StreamEvent {
-        kind,
-        data: json!({ "text": text }),
+        kind: AgentUpdateKind::UserInput,
+        data: json!({
+            "text": text,
+            "clientMessageId": format!("hermes_user:{}:{}", row.session_id, row.id),
+        }),
     }]
 }
 

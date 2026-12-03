@@ -16,12 +16,16 @@ import type { WsEvent } from "@shared/types";
 import {
   acpToAguiEvents,
   closeRun,
+  materializedTurnProvenance,
   newBracket,
   type AgentUpdateEvent,
   type AguiBracket,
 } from "@server/agui/mapAgentUpdate";
 import {
   buildSseStream,
+  extractStreamEventId,
+  extractTurnEndError,
+  rememberBoundedKey,
   runStarted,
   runFinished,
   runError,
@@ -47,14 +51,15 @@ const isRenderableUpdate = (ev: WsEvent): ev is AgentUpdateEvent =>
  * Derive the SAME turn id the daemon materializer will assign this turn
  * (`turn_<sessionId>_<firstStreamEventId>`), so the live run and its later
  * history replay share one runId and replay is idempotent for id-keyed
- * consumers. Falls back to an ephemeral id when the relay didn't stamp a
- * stream event id (e.g. the materialized-turn fallback relay).
+ * consumers. Prefers real materialized turn provenance when carried by the
+ * materialized relay (e.g. when a leading `commands` update preceded the first
+ * visible message block), falling back to the event's `streamEventId`.
  */
 const deriveTurnRunId = (ev: AgentUpdateEvent): string | null => {
-  const data = ev.data as Record<string, unknown> | undefined;
-  const raw = data?.streamEventId ?? data?.stream_event_id;
-  const id = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(id) || !ev.sessionId) return null;
+  const provenance = materializedTurnProvenance(ev);
+  if (provenance?.turnId) return provenance.turnId;
+  const id = provenance?.firstStreamEventId ?? extractStreamEventId(ev.data);
+  if (id === undefined || !ev.sessionId) return null;
   return `turn_${ev.sessionId}_${id}`;
 };
 
@@ -102,6 +107,7 @@ export function observeAgentSession(
   let bracket: AguiBracket = newBracket();
   let runOpen = false;
   let runId = "";
+  const seenTerminalStreamIds = new Set<number>();
 
   return buildSseStream({
     encoder,
@@ -119,18 +125,79 @@ export function observeAgentSession(
       // run (it only closes one), else an end with no prior content emits an empty RUN_STARTED.
       if (isRenderableUpdate(ev)) {
         if (!runOpen) {
+          const provenance = materializedTurnProvenance(ev);
+          const startStreamId = provenance?.firstStreamEventId ?? extractStreamEventId(ev.data);
           runOpen = true;
           runId = deriveTurnRunId(ev) ?? nextRunId();
           bracket = newBracket();
-          emit([runStarted(threadId, runId)]);
+          emit([
+            runStarted(
+              threadId,
+              runId,
+              startStreamId !== undefined ? { streamEventId: startStreamId } : undefined,
+            ),
+          ]);
         }
         const out = acpToAguiEvents(ev, bracket);
         bracket = out.bracket;
         emit(out.events);
       }
-      if (isTurnEnd(ev) && runOpen) {
-        emit([...closeRun(bracket), runFinished(threadId, runId)]);
-        runOpen = false; // the next turn opens a fresh run.
+      if (isTurnEnd(ev)) {
+        const turnErr = isAgentUpdate(ev) ? extractTurnEndError(ev.data) : null;
+        const endStreamId =
+          turnErr?.streamEventId ?? (isAgentUpdate(ev) ? extractStreamEventId(ev.data) : undefined);
+        if (endStreamId !== undefined && seenTerminalStreamIds.has(endStreamId)) {
+          return false;
+        }
+        if (turnErr) {
+          if (endStreamId !== undefined) rememberBoundedKey(seenTerminalStreamIds, endStreamId);
+          if (!runOpen) {
+            const provenance = isAgentUpdate(ev) ? materializedTurnProvenance(ev) : undefined;
+            const startStreamId = provenance?.firstStreamEventId ?? endStreamId;
+            // Zero-output error turn: assign runId BEFORE emitting RUN_STARTED and RUN_ERROR.
+            runId = (isAgentUpdate(ev) ? deriveTurnRunId(ev) : null) ?? nextRunId();
+            bracket = newBracket();
+            emit([
+              runStarted(
+                threadId,
+                runId,
+                startStreamId !== undefined ? { streamEventId: startStreamId } : undefined,
+              ),
+              runError(turnErr.message, {
+                threadId,
+                runId,
+                ...(turnErr.streamEventId !== undefined
+                  ? { streamEventId: turnErr.streamEventId }
+                  : {}),
+                ...(turnErr.code !== undefined ? { code: turnErr.code } : {}),
+              }),
+            ]);
+          } else {
+            emit([
+              ...closeRun(bracket),
+              runError(turnErr.message, {
+                threadId,
+                runId,
+                ...(turnErr.streamEventId !== undefined
+                  ? { streamEventId: turnErr.streamEventId }
+                  : {}),
+                ...(turnErr.code !== undefined ? { code: turnErr.code } : {}),
+              }),
+            ]);
+            runOpen = false;
+          }
+        } else if (runOpen) {
+          if (endStreamId !== undefined) rememberBoundedKey(seenTerminalStreamIds, endStreamId);
+          emit([
+            ...closeRun(bracket),
+            runFinished(
+              threadId,
+              runId,
+              endStreamId !== undefined ? { streamEventId: endStreamId } : undefined,
+            ),
+          ]);
+          runOpen = false; // the next turn opens a fresh run.
+        }
       }
       return false; // observe follows the target forever; never END here.
     },

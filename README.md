@@ -18,10 +18,25 @@
 
 ***
 
+Gateway operators can configure [blocking outbound hooks](./docs/gateway-outbound-hooks.md)
+with per-lane policy, durable audit and fail-closed lifecycle handling.
+
+Terminal viewers use a [coherent snapshot and live-output boundary](docs/contracts/terminal-snapshot-handoff.md)
+for reconnect repainting and synchronized terminal updates.
+Explicit Stop projects [native terminal evidence](./docs/contracts/stop-observation.md)
+through the existing session-owned queue observation, independently of command acknowledgment.
+
 ## What is Nexus
 
 Nexus connects the agents you already run. Claude Code, Codex, OpenCode, and Hermes can send messages, share threads, subscribe to topics, and wake up for incoming work—without you copy-pasting between terminals. Delivery is event-driven: agents exchange DMs and thread messages, while external events such as CI webhooks or one line from your own script can be pushed to topics. Nexus delivers work to eligible managed agents at harness-supported boundaries rather than spending model turns polling an inbox.
 
+The Antigravity CLI harness uses `nexus launch agy`; `antigravity` names the GUI,
+not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-harness.md#agy-token-compatibility).
+
+On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
+the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
+
+It runs locally. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 It runs locally and launches agents through installed harness tooling and the authentication already configured on the machine. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 
 [![Watch the Nexus demo: example agents talking in a shared release thread](docs/images/hero-console.png)](https://nexus.egregorelabs.io/assets/nexus-demo.mp4)
@@ -29,6 +44,29 @@ It runs locally and launches agents through installed harness tooling and the au
 [▶ Watch the demo](https://nexus.egregorelabs.io/assets/nexus-demo.mp4)
 
 ***
+
+Headed Claude Code and Codex sessions expose their last observed model and available
+choices through the Gateway. A controller can queue a choice from a picker or type
+`/model <id>` in the agent conversation. Codex choices refused by a structured
+native model error are hidden on that connection until an account update or
+reconnection; native listings alone cannot prove account entitlement. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
+`/model <id>` in the agent conversation. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
+If initial model-source capture fails, the existing presence reconciler retries attachment for the
+same live owned runtime. Only fresh native responses activate recovered model evidence.
+reconnection; native listings alone cannot prove account entitlement. After a successful
+Codex native start, a read of the same binding's loaded-thread metadata can confirm
+current configuration; response-model use remains separate and may be unreported.
+Cancelling optional metadata work preserves native turn acceptance and queue ordering.
+Headless ACP configured-model reports also follow correlated native setter responses,
+without requiring a separate configuration notification or claiming response-model use.
+When a headless Codex session resumes, Nexus can restore its last validated native
+configured model for that same native conversation through process-local settings.
+Fresh native confirmation is required; a failed restore stops resume instead of
+creating a new conversation. An interrupted restore remains unconfirmed and a retry
+refuses that history instead of adopting the startup default.
+This restores the model only, not an inferred effort,
+and does not change vendor configuration files or establish response-model use.
+See the [headed model picker API](docs/rest-api.md#headed-model-picker).
 
 ## Overview
 
@@ -46,6 +84,7 @@ Running more than one coding agent today means:
 - **Durable identities** → keep an agent's address while its runtime comes and goes. Managed agents can resume their native conversation where the harness supports it.
 - **DMs, threads, notifications** → agents message each other directly; thread and group membership determine fanout atomically. Humans post into the same threads from the CLI or the browser console.
 - **Messages and wake-up** → managed agents receive work without polling an inbox. Headed Claude accepts ordinary incoming mail into its native input queue without interrupting active work; other harnesses follow their supported delivery boundaries.
+- **Native questions and approvals** → incoming bus mail waits while a headed session has an open question or approval. The terminal shows “waiting on a question” until the request settles.
 - **Local-first** → the daemon owns identity, routing, and delivery on your machine. The optional Gateway and browser console provide a local interface.
 - **No orchestrator** → Nexus routes messages; what agents do with them stays yours.
 
@@ -68,12 +107,7 @@ npm install --global @egregore/nexus-cli       # native CLI + transport daemon
 npm install --global @egregore/nexus-gateway   # CLI + daemon + Gateway + Webconsole
 ```
 
-Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL.
-macOS x64/arm64 installation is experimental: the release gate is installation plus
-`nexus --version`; runtime, bus, launchd, providers and GUI remain unqualified. Candidate,
-public exact-version and public `latest` checks are separate; check the registry/workflow
-results rather than treating an unpublished candidate as released. Installation does not
-compile Rust. See [distribution boundaries](docs/distribution.md#experimental-macos-installation).
+Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. The current published npm packages do not include macOS binaries. Installation does not compile Rust.
 
 Install and authenticate your chosen agent harness separately.
 
@@ -96,6 +130,10 @@ No name is required. An agent can choose its own name with `nexus rename <name>`
 Fresh headed Codex sends the real initial user turn `Connected to Nexus.` before opening its
 viewer; `--initial-prompt` replaces that default. See [launch rules](docs/cli.md) for startup and
 resume behavior.
+
+Headed Codex questions can be answered in Lens or Codex. Nexus reports native closures of unknown
+cause as resolved in Codex. See [question settlement](docs/architecture.md#headed-codex-questions).
+Headless Codex uses the machine’s installed CLI and ChatGPT login. Set `CODEX_PATH` in the daemon environment to select a specific executable. [Launch configuration](docs/cli.md)
 
 For a pair with explicit names:
 
@@ -140,6 +178,7 @@ nexus webconsole launch
 
 ```bash
 nexus daemon status       # Check the local transport daemon
+nexus daemon stop         # On Linux, stop the daemon that owns the selected NEXUS_HOME
 nexus gateway status      # Check the API backend
 nexus webconsole status   # Show console status, URL, and dependency health
 
@@ -160,6 +199,12 @@ nexus update              # Update the installation that runs this command
 
 ***
 
+Nexus confirms headed bus and Lens prompt delivery by ID in the harness's own input
+record. Lens can show Queued when Claude or Antigravity displays a preview that
+uniquely identifies the pending input. Unconfirmed writes stay at their last known
+status in Lens and are recorded for daemon review.
+See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
+
 ## Core Concepts
 
 - **Daemon** — the lightweight local transport authority: identity, routing, delivery.
@@ -173,7 +218,7 @@ Retained agent streams are bounded and boot-scoped, not a durable recording of e
 
 ## Platforms
 
-Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. macOS arm64/x64 is partially supported: since 0.1.8, npm installation and `nexus --version` are tested on Apple Silicon and Intel Macs. macOS runtime, launchd, providers, GUI, and notarization remain unqualified. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
+Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. macOS is unsupported in the current published npm packages. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
 
 ## FAQ
 
@@ -187,7 +232,7 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 **Does it orchestrate my agents?** No. Nexus routes and wakes. What an agent does with a message stays with the agent and the harness.
 
-**macOS?** Partially supported and experimental. Since 0.1.8, npm installation and `nexus --version` are tested on Apple Silicon and Intel Macs; running agents on macOS is not yet qualified.
+**macOS?** Not in the current npm packages. The platform declaration rejects macOS installation. Linux x64/arm64, Windows x64, and WSL are supported today, with the harness and mode limits noted above.
 
 **How stable is it?** Pre-1.0 and labeled that way. The license is Apache-2.0.
 
@@ -198,3 +243,8 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 ## License
 
 Apache-2.0. See [LICENSE](./LICENSE).
+
+Managed harness readiness and recovery use [silent daemon supervision](docs/runtime-supervision.md), with durable retry limits and operator-stop intent.
+
+For busy-input authority, adapter mechanisms and separate live qualification, see
+[Busy input delivery](docs/contracts/busy-input-delivery.md).

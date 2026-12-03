@@ -47,6 +47,7 @@ async fn observation_distinguishes_validated_idle_legacy_resume_and_fresh_creati
                     codex_home: Some(home),
                     model: None,
                     bus_mcp: None,
+                    mcp_hub: None,
                     cwd: None,
                     env: response
                         .map(|value| vec![("FAKE_CODEX_RESUME_RESPONSE".into(), value.to_string())])
@@ -125,6 +126,7 @@ async fn superseded_resume_cannot_overwrite_newer_same_handle_persisted_thread()
         codex_home: Some(home),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_RESUME_GATE_THREAD".into(), THREAD_ID.into()),
@@ -239,6 +241,7 @@ async fn assert_native_terminal_before_resume_seed(script_env: &str) {
     bridge.launch_with_options(session.clone(), SupervisorOpts {
         codex_exe: FAKE_BIN.into(), session_dir: root.join("session"),
         codex_home: Some(home), model: None, bus_mcp: None, cwd: None,
+        mcp_hub: None,
         env: vec![
             (script_env.into(), notes.to_string()),
             ("FAKE_CODEX_RESUME_RESPONSE".into(), serde_json::json!({"thread": {"id": THREAD_ID, "turns": [{"id": "old", "status": "inProgress"}]}}).to_string()),
@@ -276,6 +279,7 @@ async fn fresh_bridge_retains_initialize_ingress_only_for_thread_start_result() 
                 codex_home: Some(root.join("home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![("FAKE_CODEX_INITIALIZE_SCRIPT".into(), notes.to_string())],
             },
@@ -322,6 +326,7 @@ async fn known_thread_resume_uses_existing_codex_home_without_copying_rollout() 
                 codex_home: Some(external_codex_home.clone()),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -410,6 +415,7 @@ async fn resumed_in_progress_turn_blocks_new_prompt_until_native_boundary() {
                 codex_home: Some(external_codex_home.clone()),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![(
                     "FAKE_CODEX_RESUME_RESPONSE".into(),
@@ -510,6 +516,7 @@ async fn resume_refuses_mismatched_or_ambiguous_native_turn_authority() {
                     codex_home: Some(external_codex_home.clone()),
                     model: None,
                     bus_mcp: None,
+                    mcp_hub: None,
                     cwd: None,
                     env: vec![(
                         "FAKE_CODEX_RESUME_RESPONSE".into(),

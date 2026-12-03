@@ -113,6 +113,8 @@ fn status_exit_codes_are_scriptable() {
             oldest_age_hint: None,
         },
         transport_pairs: Vec::new(),
+        startup_revive: None,
+        memory: None,
         store_error: None,
     };
     assert_eq!(base.exit_code(), ExitCode::SUCCESS);
@@ -126,6 +128,27 @@ fn status_exit_codes_are_scriptable() {
     let mut degraded = base.clone();
     degraded.restart_pending = true;
     assert_eq!(degraded.exit_code(), ExitCode::from(1));
+    let mut degraded_revive = base.clone();
+    degraded_revive.startup_revive = Some(nexus_contracts::StartupReviveStatus {
+        boot_epoch: "boot_deg".into(),
+        enabled: true,
+        degraded_reason: Some(
+            crate::daemon::app::STARTUP_REVIVE_DEGRADED_PLAN_CAPTURE_FAILED.into(),
+        ),
+        pending: 0,
+        in_progress: 0,
+        respawned: 0,
+        adopted: 0,
+        skipped: 0,
+        failed: 0,
+        notice_pending: 0,
+        candidates: Vec::new(),
+    });
+    assert_eq!(
+        degraded_revive.exit_code(),
+        ExitCode::from(1),
+        "degraded startup revive must report degraded exit code 1"
+    );
     let mut down = base;
     down.running = false;
     assert_eq!(down.exit_code(), ExitCode::from(2));
@@ -226,6 +249,8 @@ fn systemd_unit_pins_the_install_time_service_path() {
     );
 
     assert!(unit.contains("Environment=\"PATH=/opt/nexus/bin:/home/user/.local/bin:/usr/bin\""));
+    assert!(unit.contains("KillMode=mixed"));
+    assert!(unit.contains("TimeoutStopSec=60s"));
 }
 
 #[test]
@@ -368,4 +393,131 @@ fn windows_liveness_observes_native_process_exit_without_tasklist() {
     assert!(alive);
     assert!(!process_alive(child.id()));
     assert!(!process_alive(0));
+}
+
+fn test_launchd_supervisor(home: &Path) -> LaunchdSupervisor {
+    LaunchdSupervisor {
+        paths: DaemonPaths {
+            home: home.to_path_buf(),
+            pid_file: home.join("daemon.pid"),
+            lock_file: home.join("daemon.lock"),
+            log_file: home.join("daemon.log"),
+            gateway_file: home.join("gateway.json"),
+            shutdown_attribution_file: home.join("shutdown.json"),
+        },
+        binary: home.join("nexus"),
+    }
+}
+
+#[test]
+fn launchd_start_kickstarts_when_already_loaded() {
+    let home = tempfile::tempdir().unwrap();
+    let supervisor = test_launchd_supervisor(home.path());
+    let plist = home.path().join("io.egregore.nexus.daemon.plist");
+    let uid = current_uid_label();
+    let expected_target = format!("gui/{uid}/io.egregore.nexus.daemon");
+    let mut calls = Vec::new();
+
+    supervisor
+        .start_with(&plist, |args| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(
+        calls,
+        vec![
+            vec!["print".to_string(), expected_target.clone()],
+            vec!["kickstart".to_string(), expected_target],
+        ]
+    );
+}
+
+#[test]
+fn launchd_start_bootstraps_when_not_loaded() {
+    let home = tempfile::tempdir().unwrap();
+    let supervisor = test_launchd_supervisor(home.path());
+    let plist = home.path().join("io.egregore.nexus.daemon.plist");
+    let uid = current_uid_label();
+    let expected_domain = format!("gui/{uid}");
+    let expected_target = format!("{expected_domain}/io.egregore.nexus.daemon");
+    let mut calls = Vec::new();
+
+    supervisor
+        .start_with(&plist, |args| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            if args[0] == "print" {
+                Err((Some(113), "Could not find service".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    assert_eq!(
+        calls,
+        vec![
+            vec!["print".to_string(), expected_target],
+            vec![
+                "bootstrap".to_string(),
+                expected_domain,
+                plist.display().to_string(),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn launchd_start_propagates_print_errors_without_bootstrapping() {
+    let home = tempfile::tempdir().unwrap();
+    let supervisor = test_launchd_supervisor(home.path());
+    let plist = home.path().join("io.egregore.nexus.daemon.plist");
+    let mut calls = Vec::new();
+
+    let error = supervisor
+        .start_with(&plist, |args| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            Err((Some(1), "domain unavailable".into()))
+        })
+        .unwrap_err();
+
+    assert!(error.to_string().contains("domain unavailable"));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0][0], "print");
+}
+
+#[test]
+fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
+    let home = tempfile::tempdir().unwrap();
+    let supervisor = test_launchd_supervisor(home.path());
+    let uid = current_uid_label();
+    let expected_target = format!("gui/{uid}/io.egregore.nexus.daemon");
+
+    let mut loaded_calls = Vec::new();
+    supervisor
+        .stop_with(|args| {
+            loaded_calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        loaded_calls,
+        vec![
+            vec!["print".to_string(), expected_target.clone()],
+            vec!["bootout".to_string(), expected_target.clone()],
+        ]
+    );
+
+    let mut absent_calls = Vec::new();
+    supervisor
+        .stop_with(|args| {
+            absent_calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            Err((Some(113), "Could not find service".into()))
+        })
+        .unwrap();
+    assert_eq!(
+        absent_calls,
+        vec![vec!["print".to_string(), expected_target]]
+    );
 }

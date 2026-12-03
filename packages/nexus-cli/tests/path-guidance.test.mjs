@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { pathGuidance } from "../lib/path-guidance.mjs";
+import { findOtherNexusBinaries, pathGuidance } from "../lib/path-guidance.mjs";
 
 const postinstall = fileURLToPath(new URL("../scripts/postinstall.mjs", import.meta.url));
+const noOtherBinaries = () => false;
 
 test("stays silent when the Unix global npm bin directory is already on PATH", () => {
   assert.equal(pathGuidance({
@@ -14,6 +18,7 @@ test("stays silent when the Unix global npm bin directory is already on PATH", (
     pathValue: "/usr/local/bin:/opt/egregore/bin:/usr/bin",
     prefix: "/opt/egregore",
     home: "/home/ada",
+    probeExecutable: noOtherBinaries,
   }), null);
 });
 
@@ -24,6 +29,7 @@ test("prints an exact Bash profile command when the global bin directory is miss
     pathValue: "/usr/bin:/bin",
     prefix: "/home/ada/.npm-global",
     home: "/home/ada",
+    probeExecutable: noOtherBinaries,
   });
 
   assert.match(guidance, /not on PATH/);
@@ -39,6 +45,7 @@ test("uses the native Zsh and Fish profile commands", () => {
     pathValue: "/usr/bin",
     prefix: "/Users/ada/.npm-global",
     home: "/Users/ada",
+    probeExecutable: noOtherBinaries,
   });
   const fish = pathGuidance({
     platform: "linux",
@@ -46,6 +53,7 @@ test("uses the native Zsh and Fish profile commands", () => {
     pathValue: "/usr/bin",
     prefix: "/home/ada/.npm-global",
     home: "/home/ada",
+    probeExecutable: noOtherBinaries,
   });
 
   assert.match(zsh, /\.zshrc/);
@@ -61,6 +69,7 @@ test("prints a user-scoped PowerShell PATH command on Windows", () => {
     pathValue: String.raw`C:\Windows\System32;C:\Program Files\nodejs`,
     prefix: String.raw`C:\Users\Ada\AppData\Roaming\npm`,
     home: String.raw`C:\Users\Ada`,
+    probeExecutable: noOtherBinaries,
   });
 
   assert.match(guidance, /PowerShell/);
@@ -77,38 +86,123 @@ test("Windows PATH comparison is case-insensitive", () => {
     pathValue: String.raw`C:\WINDOWS;C:\USERS\ADA\APPDATA\ROAMING\NPM`,
     prefix: String.raw`C:\Users\Ada\AppData\Roaming\npm`,
     home: String.raw`C:\Users\Ada`,
+    probeExecutable: noOtherBinaries,
   }), null);
 });
 
-test("postinstall only emits guidance for a global install with a missing bin directory", () => {
-  const globalMissing = runPostinstall({
-    npm_config_global: "true",
-    npm_config_prefix: "/home/ada/.npm-global",
-    PATH: "/usr/bin:/bin",
-    SHELL: "/bin/bash",
-    HOME: "/home/ada",
-  });
-  const localMissing = runPostinstall({
-    npm_config_global: "false",
-    npm_config_prefix: "/home/ada/.npm-global",
-    PATH: "/usr/bin:/bin",
-    SHELL: "/bin/bash",
-    HOME: "/home/ada",
-  });
-  const globalPresent = runPostinstall({
-    npm_config_global: "true",
-    npm_config_prefix: "/home/ada/.npm-global",
-    PATH: "/home/ada/.npm-global/bin:/usr/bin",
-    SHELL: "/bin/bash",
-    HOME: "/home/ada",
+test("warns when an older nexus binary appears ahead of or behind the installed bin dir on PATH", () => {
+  const existing = new Set([
+    "/home/ada/.local/share/nexus/core-runtime/20261201-old/nexus",
+    "/home/ada/.cargo/bin/nexus",
+    "/home/ada/.npm-global/bin/nexus",
+  ]);
+  const guidance = pathGuidance({
+    platform: "linux",
+    shell: "/bin/zsh",
+    pathValue: [
+      "/home/ada/.local/share/nexus/core-runtime/20261201-old",
+      "/home/ada/.npm-global/bin",
+      "/home/ada/.cargo/bin",
+    ].join(":"),
+    prefix: "/home/ada/.npm-global",
+    home: "/home/ada",
+    probeExecutable: (p) => existing.has(p),
+    resolveRealpath: (p) => p,
   });
 
-  assert.equal(globalMissing.status, 0);
-  assert.match(globalMissing.stdout, /\.npm-global\/bin/);
-  assert.equal(localMissing.status, 0);
-  assert.equal(localMissing.stdout, "");
-  assert.equal(globalPresent.status, 0);
-  assert.equal(globalPresent.stdout, "");
+  assert.ok(guidance, "expected shadowed/shadowing PATH warning");
+  assert.match(guidance, /ahead of \/home\/ada\/\.npm-global\/bin on PATH/);
+  assert.match(guidance, /20261201-old\/nexus/);
+  assert.match(guidance, /shadowed behind \/home\/ada\/\.npm-global\/bin on PATH/);
+  assert.match(guidance, /\.cargo\/bin\/nexus/);
+  assert.doesNotMatch(guidance, /not on PATH/);
+});
+
+test("warns about stale shadowed binaries on Windows and ignores symlinks to the same target", () => {
+  const win = findOtherNexusBinaries({
+    platform: "win32",
+    pathValue: String.raw`C:\Users\Ada\AppData\Roaming\npm;C:\Users\Ada\.cargo\bin`,
+    binDir: String.raw`C:\Users\Ada\AppData\Roaming\npm`,
+    probeExecutable: (p) => p.toLowerCase().endsWith(String.raw`\.cargo\bin\nexus.exe`),
+    resolveRealpath: (p) => p,
+  });
+  assert.deepEqual(win.preceding, []);
+  assert.equal(win.trailing.length, 1);
+  assert.match(win.trailing[0], /nexus\.exe$/i);
+
+  // A symlink on PATH pointing to the exact same real binary as binDir/nexus is NOT a conflict.
+  const sameReal = pathGuidance({
+    platform: "linux",
+    shell: "/bin/bash",
+    pathValue: "/opt/nexus/bin:/usr/local/bin",
+    prefix: "/opt/nexus",
+    home: "/home/ada",
+    probeExecutable: (p) => p === "/usr/local/bin/nexus" || p === "/opt/nexus/bin/nexus",
+    resolveRealpath: () => "/opt/nexus/bin/nexus",
+  });
+  assert.equal(sameReal, null);
+});
+
+test("postinstall emits missing-PATH guidance and shadowed-binary warnings only for global installs", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "nx-path-guidance-"));
+  try {
+    const cleanBin = join(tempRoot, "clean-bin");
+    const prefix = join(tempRoot, "npm-global");
+    const installedBin = join(prefix, "bin");
+    const staleCargoBin = join(tempRoot, "cargo-bin");
+    const aliasBin = join(tempRoot, "alias-bin");
+    for (const dir of [cleanBin, installedBin, staleCargoBin, aliasBin]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    const installedExe = join(installedBin, "nexus");
+    const staleExe = join(staleCargoBin, "nexus");
+    writeFileSync(installedExe, "#!/bin/sh\nexit 0\n");
+    writeFileSync(staleExe, "#!/bin/sh\nexit 0\n");
+    chmodSync(installedExe, 0o755);
+    chmodSync(staleExe, 0o755);
+    symlinkSync(installedExe, join(aliasBin, "nexus"));
+
+    const globalMissing = runPostinstall({
+      npm_config_global: "true",
+      npm_config_prefix: prefix,
+      PATH: cleanBin,
+      SHELL: "/bin/bash",
+      HOME: tempRoot,
+    });
+    const localMissing = runPostinstall({
+      npm_config_global: "false",
+      npm_config_prefix: prefix,
+      PATH: `${cleanBin}:${staleCargoBin}`,
+      SHELL: "/bin/bash",
+      HOME: tempRoot,
+    });
+    const globalPresentClean = runPostinstall({
+      npm_config_global: "true",
+      npm_config_prefix: prefix,
+      PATH: `${installedBin}:${aliasBin}:${cleanBin}`,
+      SHELL: "/bin/bash",
+      HOME: tempRoot,
+    });
+    const globalPresentShadowed = runPostinstall({
+      npm_config_global: "true",
+      npm_config_prefix: prefix,
+      PATH: `${installedBin}:${staleCargoBin}`,
+      SHELL: "/bin/bash",
+      HOME: tempRoot,
+    });
+
+    assert.equal(globalMissing.status, 0);
+    assert.match(globalMissing.stdout, /npm-global\/bin/);
+    assert.equal(localMissing.status, 0);
+    assert.equal(localMissing.stdout, "");
+    assert.equal(globalPresentClean.status, 0);
+    assert.equal(globalPresentClean.stdout, "");
+    assert.equal(globalPresentShadowed.status, 0);
+    assert.match(globalPresentShadowed.stdout, /shadowed behind/);
+    assert.match(globalPresentShadowed.stdout, /cargo-bin\/nexus/);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
 
 function runPostinstall(overrides) {

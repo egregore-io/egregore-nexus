@@ -1,0 +1,20 @@
+{
+  "runtimeId": "s_supervised",
+  "agentId": "a_supervised",
+  "harness": "claude",
+  "transport": "pty",
+  "presence": "offline",
+  "active": false,
+  "startedAt": 100,
+  "stoppedAt": 120,
+  "lastHeartbeat": 110,
+  "supervisionReport": {
+    "revision": 7,
+    "state": "backoff",
+    "restartAttempts": 2,
+    "attemptLimit": 3,
+    "updatedAtMs": 120,
+    "nextRetryAtMs": 2120,
+    "reason": "revive_failed"
+  }
+}

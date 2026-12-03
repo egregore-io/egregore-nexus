@@ -1,9 +1,10 @@
-//! `nexus resume <name|session-id>` — revive a headed harness without taking over its terminal.
+//! `nexus resume <name|session-id>` — revive a stopped runtime (headed or headless ACP) while
+//! preserving its stored transport, mode, and native resume id.
 
 use std::process::ExitCode;
 
 use clap::Args;
-use nexus_contracts::{ContractError, SessionId, SpawnResponse};
+use nexus_contracts::{codes, ContractError, ReviveRequest, SessionId, SpawnResponse};
 use nexus_store::command_kinds;
 use serde::Serialize;
 
@@ -11,10 +12,11 @@ use crate::cli::read_client::ReadClient;
 use crate::cli::render;
 use crate::cli::store_client::StoreClient;
 
-/// `nexus resume <name|session-id>` — bring a headed runtime back without attaching.
+/// `nexus resume <name|session-id>` — bring a stopped runtime back (headed or headless ACP) while
+/// preserving its stored transport, mode, and native resume id, without attaching.
 #[derive(Args, Debug)]
 pub struct ResumeArgs {
-    /// Agent name or Nexus session id for the headed runtime to revive.
+    /// Agent name or Nexus session id for the stopped runtime to revive.
     pub target: String,
 }
 
@@ -25,9 +27,14 @@ pub struct ResumeResponse {
     pub name: String,
     pub session_id: SessionId,
     pub attach_command: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
-/// Revive the target runtime through the stored native resume key and leave it detached.
+/// Revive the target runtime through its stored native resume key while preserving its stored
+/// transport and mode (leaving headed runtimes detached).
 pub async fn resume(store: &StoreClient, read: &ReadClient, a: ResumeArgs, json: bool) -> ExitCode {
     render::finish_with(
         resume_target(store, read, &a.target).await,
@@ -41,22 +48,49 @@ async fn resume_target(
     read: &ReadClient,
     target: &str,
 ) -> Result<ResumeResponse, ContractError> {
-    let plan = read.attach_revive_plan(target).await?;
+    let plan = read.resume_revive_plan(target).await?;
+    let headless = plan.spawn.headless;
+    let backend = plan.spawn.backend.clone();
     let resp: SpawnResponse = store
-        .command(command_kinds::harness::LAUNCH, &plan.spawn)
+        .command(
+            command_kinds::harness::REVIVE,
+            &ReviveRequest {
+                session_id: plan.session_id.clone(),
+            },
+        )
         .await?;
+    if resp.session_id != plan.session_id {
+        return Err(ContractError {
+            code: codes::CONFLICT,
+            message: format!("resume of {} returned a different Nexus session {}; identity move was not authorized", plan.session_id, resp.session_id),
+        });
+    }
     Ok(ResumeResponse {
         name: plan.name,
-        attach_command: format!("nexus attach {}", resp.session_id.0),
+        attach_command: if headless {
+            String::new()
+        } else {
+            format!("nexus attach {}", resp.session_id.0)
+        },
         session_id: resp.session_id,
+        headless,
+        backend,
     })
 }
 
-fn render_resume(resp: &ResumeResponse) -> String {
-    format!(
-        "resumed {} as {}; attach with: {}",
-        resp.name, resp.session_id.0, resp.attach_command
-    )
+pub fn render_resume(resp: &ResumeResponse) -> String {
+    if resp.headless {
+        let backend = resp.backend.as_deref().unwrap_or("acp");
+        format!(
+            "resumed {} as {} (headless {backend})",
+            resp.name, resp.session_id.0
+        )
+    } else {
+        format!(
+            "resumed {} as {}; attach with: {}",
+            resp.name, resp.session_id.0, resp.attach_command
+        )
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +103,8 @@ mod tests {
             name: "hugo".to_string(),
             session_id: SessionId("s_resumed_hugo".to_string()),
             attach_command: "nexus attach s_resumed_hugo".to_string(),
+            headless: false,
+            backend: None,
         };
 
         assert_eq!(

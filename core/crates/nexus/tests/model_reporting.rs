@@ -194,6 +194,25 @@ mod model_reporting {
 
         struct Events;
 
+        #[test]
+        fn unconfirmed_purge_results_do_not_authorize_identity_removal() {
+            for result in [
+                Ok(SelectedIdentityPurge::SelectionChanged),
+                Err(ModelPurgeError::AfterStore {
+                    receipt: SelectedIdentityPurge::SelectionChanged,
+                    cause: NexusError::Store("settlement failed without deletion".into()),
+                }),
+                Err(ModelPurgeError::BeforeStore {
+                    cause: NexusError::Store("rejected before identity transaction".into()),
+                }),
+                Err(ModelPurgeError::OutcomeUnavailable {
+                    cause: NexusError::Store("commit outcome unavailable".into()),
+                }),
+            ] {
+                assert_eq!(committed_purge_agent(&result), None);
+            }
+        }
+
         #[tokio::test]
         async fn telemetry_handoff_invalid_clears_only_its_slot_and_exhaustion_closes_origin() {
             use nexus_contracts::telemetry::*;
@@ -5547,6 +5566,387 @@ mod model_reporting {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        async fn boot_selection_reconnect_wins_before_offline_admission() {
+            use crate::presence::TransportHandle;
+            for attached in [false, true] {
+                let (_dir, store, reporting, writer, events) = combined_fixture().await;
+                let old = reserve(&reporting).unwrap();
+                assert!(reporting.commit_claim(&old).await.unwrap());
+                let selection = writer.capture_boot_presume_dead().await.unwrap();
+                assert_eq!(
+                    Sessions::new(&store)
+                        .find_by_session_id(&"s_observer".into())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .created_at,
+                    1,
+                    "reconnect reuses an old session birth, not a new launch timestamp"
+                );
+                let held = store.lock_presence_transition().await;
+                let session = SessionId("s_observer".into());
+                let mut replacement = Box::pin(async {
+                    let admission = writer.binding_transition().await;
+                    let new = reserve(&reporting).unwrap();
+                    assert!(reporting.commit_claim(&new).await.unwrap());
+                    if attached {
+                        writer
+                            .registry()
+                            .attach(&session, TransportHandle::RawStream);
+                    }
+                    admission.materialize_online(&session).await.unwrap();
+                    new
+                });
+                // Both real operations enqueue on the same Tokio FIFO gate. Replacement
+                // finishes its guarded binding/liveness/attachment before boot can admit.
+                witness_presence_wait(&held, replacement.as_mut()).await;
+                let mut boot = Box::pin(writer.reconcile_boot_presume_dead(selection));
+                witness_presence_wait(&held, boot.as_mut()).await;
+                drop(held);
+                let new = replacement.await;
+                let before = row(&store).await;
+                assert!(
+                    before.model_observer_token.as_deref() == Some(new.cell.key.token.as_str())
+                );
+                assert_eq!(
+                    Sessions::new(&store)
+                        .find_by_session_id(&session)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .created_at,
+                    1
+                );
+                let statuses = events.statuses.load(Ordering::SeqCst);
+                let projections = events.projections.load(Ordering::SeqCst);
+                boot.await.unwrap();
+                assert!(
+                    row(&store).await == before,
+                    "new binding survives frozen old selection"
+                );
+                assert!(new.cell.current());
+                assert!(
+                    !new.cell.state.lock().unwrap().closed,
+                    "veto must precede offline's immediate cell closure"
+                );
+                assert!(
+                    !*new.cell.slot.offline_pending.lock().unwrap(),
+                    "no offline admission on a changed candidate"
+                );
+                assert_eq!(
+                    events.statuses.load(Ordering::SeqCst),
+                    statuses,
+                    "no offline fact"
+                );
+                assert_eq!(
+                    events.projections.load(Ordering::SeqCst),
+                    projections,
+                    "no offline projection"
+                );
+                assert_eq!(writer.registry().is_present(&session), attached);
+                reporting.shutdown(Duration::from_secs(2)).await.unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn boot_selection_each_changed_witness_vetoes_before_observer_closure() {
+            for change in [
+                "first_heartbeat",
+                "heartbeat",
+                "created_at",
+                "kind",
+                "agent_id",
+                "null_to_bound",
+                "client_key",
+                "harness",
+                "transport",
+                "native_binding",
+                "session_presence",
+                "missing_session",
+                "runtime_first_heartbeat",
+                "runtime_heartbeat",
+                "runtime_started",
+                "runtime_presence",
+                "runtime_active",
+                "runtime_stopped",
+                "runtime_agent",
+                "observer",
+                "missing_to_present",
+                "present_to_missing",
+                "attached",
+            ] {
+                let (_dir, store, reporting, writer, events) = combined_fixture().await;
+                extra_runtime(&store, "s_other", 1).await;
+                store
+                    .identity_conn()
+                    .execute(
+                        "UPDATE agent_runtimes SET active=0 WHERE runtime_id='s_other'",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                if change == "first_heartbeat" {
+                    store
+                        .conn
+                        .execute("UPDATE sessions SET last_heartbeat=NULL", ())
+                        .await
+                        .unwrap();
+                }
+                if change == "null_to_bound" {
+                    store
+                        .conn
+                        .execute("UPDATE sessions SET agent_id=NULL", ())
+                        .await
+                        .unwrap();
+                }
+                if change == "runtime_first_heartbeat" {
+                    store.identity_conn().execute("UPDATE agent_runtimes SET last_heartbeat=NULL WHERE runtime_id='s_observer'", ()).await.unwrap();
+                }
+                let old = reserve(&reporting).unwrap();
+                assert!(reporting.commit_claim(&old).await.unwrap());
+                if change == "missing_to_present" {
+                    store
+                        .identity_conn()
+                        .execute(
+                            "DELETE FROM agent_runtimes WHERE runtime_id='s_observer'",
+                            (),
+                        )
+                        .await
+                        .unwrap();
+                }
+                let selection = writer.capture_boot_presume_dead().await.unwrap();
+                let held = store.lock_presence_transition().await;
+                let mut boot = Box::pin(writer.reconcile_boot_presume_dead(selection));
+                witness_presence_wait(&held, boot.as_mut()).await;
+                // Direct writes deliberately isolate each equality witness. They do not claim
+                // to provide managed admission or an unobservable no-op generation boundary.
+                match change {
+                    "first_heartbeat" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET last_heartbeat=created_at", ())
+                            .await
+                            .unwrap();
+                    }
+                    "heartbeat" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET last_heartbeat=2", ())
+                            .await
+                            .unwrap();
+                    }
+                    "created_at" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET created_at=2", ())
+                            .await
+                            .unwrap();
+                    }
+                    "kind" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET kind='human'", ())
+                            .await
+                            .unwrap();
+                    }
+                    "agent_id" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET agent_id='a_s_other'", ())
+                            .await
+                            .unwrap();
+                    }
+                    "null_to_bound" => {
+                        Sessions::new(&store)
+                            .set_agent_id(&"s_observer".into(), "a_observer")
+                            .await
+                            .unwrap();
+                    }
+                    "client_key" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET client_key='replacement-key'", ())
+                            .await
+                            .unwrap();
+                    }
+                    "transport" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET transport='acp'", ())
+                            .await
+                            .unwrap();
+                    }
+                    "harness" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET agent='codex'", ())
+                            .await
+                            .unwrap();
+                    }
+                    "session_presence" => {
+                        store
+                            .conn
+                            .execute("UPDATE sessions SET presence='offline'", ())
+                            .await
+                            .unwrap();
+                    }
+                    "missing_session" => {
+                        store
+                            .conn
+                            .execute("DELETE FROM sessions", ())
+                            .await
+                            .unwrap();
+                    }
+                    "runtime_first_heartbeat" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET last_heartbeat=started_at WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "native_binding" => {
+                        store
+                            .conn
+                            .execute(
+                                "UPDATE sessions SET harness_session_id='replacement-native'",
+                                (),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "runtime_heartbeat" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET last_heartbeat=2 WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "runtime_started" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET started_at=2 WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "runtime_presence" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET presence='busy' WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "runtime_active" => {
+                        store
+                            .identity_conn()
+                            .execute(
+                                "UPDATE agent_runtimes SET active=0 WHERE runtime_id='s_observer'",
+                                (),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "runtime_stopped" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET stopped_at=2 WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "runtime_agent" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET agent_id='a_s_other' WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "observer" => {
+                        store.identity_conn().execute("UPDATE agent_runtimes SET model_observer_token='replacement-observer' WHERE runtime_id='s_observer'", ()).await.unwrap();
+                    }
+                    "missing_to_present" => {
+                        AgentRuntimes::new(&store)
+                            .create(NewAgentRuntime {
+                                runtime_id: "s_observer".into(),
+                                agent_id: "a_observer".into(),
+                                harness: "other".into(),
+                                cwd: None,
+                                transport: None,
+                                presence: Some("online".into()),
+                                active: true,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    "present_to_missing" => {
+                        store
+                            .identity_conn()
+                            .execute(
+                                "DELETE FROM agent_runtimes WHERE runtime_id='s_observer'",
+                                (),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "attached" => writer.registry().attach(
+                        &"s_observer".into(),
+                        crate::presence::TransportHandle::RawStream,
+                    ),
+                    _ => unreachable!(),
+                }
+                let runtime = AgentRuntimes::new(&store)
+                    .find_by_runtime_id("s_observer")
+                    .await
+                    .unwrap();
+                let session = Sessions::new(&store)
+                    .find_by_session_id(&"s_observer".into())
+                    .await
+                    .unwrap();
+                let projections = events.projections.load(Ordering::SeqCst);
+                drop(held);
+                boot.await.unwrap();
+                assert!(
+                    AgentRuntimes::new(&store)
+                        .find_by_runtime_id("s_observer")
+                        .await
+                        .unwrap()
+                        == runtime,
+                    "{change}: runtime unchanged"
+                );
+                assert!(
+                    Sessions::new(&store)
+                        .find_by_session_id(&"s_observer".into())
+                        .await
+                        .unwrap()
+                        == session,
+                    "{change}: session unchanged"
+                );
+                assert!(
+                    !old.cell.state.lock().unwrap().closed,
+                    "{change}: veto must precede cell closure"
+                );
+                assert!(
+                    !*old.cell.slot.offline_pending.lock().unwrap(),
+                    "{change}: no offline admission"
+                );
+                assert_eq!(
+                    events.statuses.load(Ordering::SeqCst),
+                    0,
+                    "{change}: no offline fact"
+                );
+                assert_eq!(
+                    events.projections.load(Ordering::SeqCst),
+                    projections,
+                    "{change}: no offline projection"
+                );
+                reporting.shutdown(Duration::from_secs(2)).await.unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn boot_selection_wins_then_existing_activity_does_not_reopen_old_observer() {
+            let (_dir, store, reporting, writer, events) = combined_fixture().await;
+            let old = reserve(&reporting).unwrap();
+            assert!(reporting.commit_claim(&old).await.unwrap());
+            let selection = writer.capture_boot_presume_dead().await.unwrap();
+            writer.reconcile_boot_presume_dead(selection).await.unwrap();
+            assert!(!row(&store).await.active);
+            assert!(row(&store).await.model_observer_token.is_none());
+            assert!(old.cell.state.lock().unwrap().closed);
+            assert!(!*old.cell.slot.offline_pending.lock().unwrap());
+            assert_eq!(events.statuses.load(Ordering::SeqCst), 1);
+            writer
+                .restore_online_on_activity(&"s_observer".into())
+                .await
+                .unwrap();
+            assert!(row(&store).await.active);
+            assert!(
+                row(&store).await.model_observer_token.is_none(),
+                "existing activity is liveness, not a fresh reporting bind"
+            );
+            assert!(
+                old.cell.state.lock().unwrap().closed,
+                "old owner is never reopened"
+            );
+            assert_eq!(events.statuses.load(Ordering::SeqCst), 2);
+            reporting.shutdown(Duration::from_secs(2)).await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
         async fn combined_stale_same_snapshot_protects_both_phases_and_captured_absence() {
             use crate::presence::TransportHandle;
             for attached in [false, true] {
@@ -8258,7 +8658,7 @@ mod model_reporting {
                     guard,
                     running.initialize(),
                     async { Ok(()) },
-                    async { Ok(InitialPresenceOutcome::default()) },
+                    |()| async { Ok(InitialPresenceOutcome::default()) },
                     async {},
                 )
                 .await
@@ -8305,7 +8705,7 @@ mod model_reporting {
                 guard,
                 reporting.initialize(),
                 async { Ok(()) },
-                async { Ok(InitialPresenceOutcome::default()) },
+                |()| async { Ok(InitialPresenceOutcome::default()) },
                 async {},
             )
             .await
@@ -8343,7 +8743,7 @@ mod model_reporting {
                     guard,
                     running.initialize(),
                     async { Ok(()) },
-                    async { Ok(InitialPresenceOutcome::default()) },
+                    |()| async { Ok(InitialPresenceOutcome::default()) },
                     async {},
                 )
                 .await

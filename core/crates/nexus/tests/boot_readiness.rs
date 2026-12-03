@@ -58,7 +58,7 @@ mod boot_readiness {
                     directory_gate.await.unwrap();
                     Ok(())
                 },
-                async {
+                |()| async {
                     adoption_entered.send(()).unwrap();
                     adoption_gate.await.unwrap();
                     Ok(InitialPresenceOutcome {
@@ -124,7 +124,7 @@ mod boot_readiness {
                 guard,
                 async { Err(internal("model authority corrupt")) },
                 async { panic!("directory must not run") },
-                async { panic!("adoption must not run") },
+                |(): ()| async { panic!("adoption must not run") },
                 async { panic!("backlog must not run") },
             )
             .await;
@@ -151,7 +151,7 @@ mod boot_readiness {
                 guard,
                 async { Ok(()) },
                 async { Ok(()) },
-                async { Err(internal("delivery restoration failed")) },
+                |()| async { Err(internal("delivery restoration failed")) },
                 async { panic!("no backlog") },
             )
             .await
@@ -173,7 +173,7 @@ mod boot_readiness {
                 guard,
                 async { Ok(()) },
                 async { Err(internal("directory insert failed")) },
-                async { panic!("no adoption") },
+                |(): ()| async { panic!("no adoption") },
                 async {},
             )
             .await
@@ -200,7 +200,7 @@ mod boot_readiness {
                 guard,
                 async { panic!("must never be polled") },
                 async { Ok(()) },
-                async { Ok(InitialPresenceOutcome::default()) },
+                |()| async { Ok(InitialPresenceOutcome::default()) },
                 async {},
             ));
             task.abort();
@@ -223,7 +223,7 @@ mod boot_readiness {
                     guard,
                     async { Ok(()) },
                     async { Ok(()) },
-                    async move {
+                    |()| async move {
                         entered.send(()).unwrap();
                         gate.await.unwrap();
                         panic!("adoption panic");
@@ -254,13 +254,139 @@ mod boot_readiness {
                 guard,
                 async { Ok(()) },
                 async { Ok(()) },
-                async { Ok(InitialPresenceOutcome::default()) },
+                |()| async { Ok(InitialPresenceOutcome::default()) },
                 async { panic!("backlog panic") },
             ));
             assert!(task.await.unwrap_err().is_panic());
             ingress(&readiness).await.unwrap();
             presence(&readiness).await.unwrap();
             assert_eq!(closed.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn owned_directory_payload_arrives_once_before_presence_and_releases_on_abort() {
+            struct Selection(Arc<AtomicUsize>);
+            impl Drop for Selection {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            for abort in [false, true] {
+                let readiness = BootReadiness::pending();
+                let (guard, closed) = guard(&readiness);
+                let drops = Arc::new(AtomicUsize::new(0));
+                let selected = Selection(drops.clone());
+                let (arrived, arrival) = oneshot::channel();
+                let (release, gate) = oneshot::channel();
+                let observed = readiness.clone();
+                let task = tokio::spawn(run_boot(
+                    guard,
+                    async { Ok(()) },
+                    async { Ok(selected) },
+                    move |selection| {
+                        assert_eq!(
+                            observed.outcomes.borrow().directory,
+                            Some(Ok(())),
+                            "readiness precedes one-shot factory invocation"
+                        );
+                        async move {
+                            arrived.send(()).unwrap();
+                            gate.await.unwrap();
+                            drop(selection);
+                            Ok(InitialPresenceOutcome::default())
+                        }
+                    },
+                    async {},
+                ));
+                arrival.await.unwrap();
+                ingress(&readiness).await.unwrap();
+                assert_eq!(
+                    drops.load(Ordering::SeqCst),
+                    0,
+                    "payload retained through initial presence"
+                );
+                if abort {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                    assert!(presence(&readiness).await.is_err());
+                } else {
+                    release.send(()).unwrap();
+                    task.await.unwrap().unwrap();
+                    presence(&readiness).await.unwrap();
+                }
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+                assert_eq!(closed.load(Ordering::SeqCst), usize::from(abort));
+                ingress(&readiness).await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn never_polled_payload_and_panicking_initial_factory_settle_guard() {
+            for poll in [false, true] {
+                let readiness = BootReadiness::pending();
+                let (guard, closed) = guard(&readiness);
+                let task = tokio::spawn(run_boot(
+                    guard,
+                    async { Ok(()) },
+                    async { Ok(vec![1]) },
+                    |_| -> std::future::Ready<Result<InitialPresenceOutcome, NexusError>> {
+                        panic!("initial presence factory panic")
+                    },
+                    async {},
+                ));
+                if !poll {
+                    task.abort();
+                }
+                assert!(task.await.is_err());
+                if poll {
+                    ingress(&readiness).await.unwrap();
+                } else {
+                    assert!(ingress(&readiness).await.is_err());
+                }
+                assert!(presence(&readiness).await.is_err());
+                assert_eq!(closed.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn selection_read_failure_is_nonfatal_payload_and_stale_still_attempts() {
+            let readiness = BootReadiness::pending();
+            let (guard, closed) = guard(&readiness);
+            let stale = Arc::new(AtomicUsize::new(0));
+            let stale_attempt = stale.clone();
+            let backlog = Arc::new(AtomicUsize::new(0));
+            run_boot(
+                guard,
+                async { Ok(()) },
+                async {
+                    Ok::<Result<Vec<()>, NexusError>, NexusError>(Err(internal(
+                        "selection read failed",
+                    )))
+                },
+                |selection| async move {
+                    let presume_dead = selection.map(|_| ()).map_err(|e| e.to_string());
+                    stale_attempt.fetch_add(1, Ordering::SeqCst);
+                    Ok(InitialPresenceOutcome {
+                        presume_dead,
+                        stale: Ok(()),
+                    })
+                },
+                async {
+                    backlog.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+            ingress(&readiness).await.unwrap();
+            let outcome = presence(&readiness).await.unwrap();
+            assert!(outcome
+                .presume_dead
+                .unwrap_err()
+                .contains("selection read failed"));
+            assert_eq!(outcome.stale, Ok(()));
+            assert_eq!(stale.load(Ordering::SeqCst), 1);
+            assert_eq!(backlog.load(Ordering::SeqCst), 1);
+            assert_eq!(closed.load(Ordering::SeqCst), 0);
         }
 
         #[tokio::test]

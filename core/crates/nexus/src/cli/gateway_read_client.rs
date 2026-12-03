@@ -8,16 +8,45 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use nexus_contracts::{
-    codes, ContractError, HistoryEntry, HistoryRequest, HistoryResponse, Message, SearchHit,
-    SearchMode, SearchRequest, SearchResponse,
+    codes, Ack, AgentId, ContractError, HistoryEntry, HistoryRequest, HistoryResponse, Locality,
+    MemberSummary, Message, SearchHit, SearchMode, SearchRequest, SearchResponse, SendRequest,
+    SessionId,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+
+const LOCAL_IPC_TOKEN_HEADER: &str = "x-nexus-local-ipc-token";
+const LOCAL_CLIENT_KEY_HEADER: &str = "x-nexus-client-key";
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+/// Local Gateway-discovery authentication context for CLI/MCP calls so cross-node requests carry
+/// authoritative, non-spoofable caller identity in both local and remote modes without exposing
+/// the daemon's IPC boot secret over HTTP.
+#[derive(Debug, Clone)]
+pub(crate) enum GatewayLocalAuth {
+    Agent { client_key: String },
+    LocalOperator,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayMemberRow {
+    name: String,
+    #[serde(default)]
+    session_id: String,
+    agent_id: Option<String>,
+    agent: Option<String>,
+    presence: Option<String>,
+    current_work: Option<String>,
+    remote: Option<bool>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GatewayDiscovery {
     url: String,
+    #[serde(default)]
+    local_bus_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,11 +80,24 @@ struct GatewayErrorBody {
 #[derive(Clone)]
 pub(crate) struct GatewayReadClient {
     base_url: String,
+    local_bus_token: Option<String>,
     bearer_token: Option<String>,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
 impl GatewayReadClient {
+    pub(crate) fn discover_if_present(home: &Path) -> Result<Option<Self>, ContractError> {
+        let path = home.join("gateway.json");
+        match std::fs::metadata(&path) {
+            Ok(_) => Self::discover(home).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(unavailable(&format!(
+                "cannot read {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
     pub(crate) fn discover(home: &Path) -> Result<Self, ContractError> {
         let path = home.join("gateway.json");
         let raw = std::fs::read_to_string(&path)
@@ -67,6 +109,10 @@ impl GatewayReadClient {
         }
         Ok(Self {
             base_url: discovery.url.trim_end_matches('/').to_string(),
+            local_bus_token: discovery
+                .local_bus_token
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
             bearer_token: std::env::var("NEXUS_REST_TOKEN")
                 .ok()
                 .map(|token| token.trim().to_string())
@@ -80,44 +126,24 @@ impl GatewayReadClient {
         caller: &str,
         request: SearchRequest,
     ) -> Result<SearchResponse, ContractError> {
-        let mut query = vec![
-            ("q", request.query),
-            (
-                "mode",
-                match request.mode {
-                    SearchMode::Fts => "fts",
-                    SearchMode::Semantic => "semantic",
-                    SearchMode::Hybrid => "hybrid",
-                }
-                .to_string(),
-            ),
-            ("me", caller.to_string()),
-        ];
-        push_opt(
-            &mut query,
-            "limit",
-            request.limit.map(|value| value.to_string()),
-        );
-        push_opt(&mut query, "thread", request.thread);
-        push_opt(&mut query, "with", request.with);
-        push_opt(
-            &mut query,
-            "since",
-            request.since.map(|value| value.to_string()),
-        );
+        let mut query = search_query(request);
+        query.push(("me", caller.to_string()));
         let hits: Vec<GatewaySearchHit> = self.get("/api/v1/search", &query).await?;
-        Ok(SearchResponse {
-            hits: hits
-                .into_iter()
-                .map(|hit| SearchHit {
-                    message_id: nexus_contracts::MessageId(hit.message_id),
-                    from: hit.from,
-                    when: hit.when,
-                    snippet: hit.snippet,
-                    score: hit.score,
-                })
-                .collect(),
-        })
+        Ok(search_response(hits))
+    }
+
+    /// Search as the authenticated caller: local bus token + client key, no ambient bearer and no
+    /// `me` parameter, so the Gateway derives the caller from the credential.
+    pub(crate) async fn search_as(
+        &self,
+        auth: &GatewayLocalAuth,
+        request: SearchRequest,
+    ) -> Result<SearchResponse, ContractError> {
+        let headers = self.local_auth_headers(auth)?;
+        let hits: Vec<GatewaySearchHit> = self
+            .request_json_with_headers(Method::GET, "/api/v1/search", &search_query(request), None, &headers, true)
+            .await?;
+        Ok(search_response(hits))
     }
 
     pub(crate) async fn history(
@@ -125,38 +151,43 @@ impl GatewayReadClient {
         caller: &str,
         request: HistoryRequest,
     ) -> Result<HistoryResponse, ContractError> {
-        let mut query = vec![("me", caller.to_string())];
-        push_opt(&mut query, "thread", request.thread);
-        push_opt(&mut query, "with", request.with);
-        push_opt(&mut query, "topic", request.topic);
-        push_opt(
-            &mut query,
-            "limit",
-            request.limit.map(|value| value.to_string()),
-        );
-        push_opt(
-            &mut query,
-            "before",
-            request.before.map(|value| value.to_string()),
-        );
+        let mut query = history_query(request);
+        query.push(("me", caller.to_string()));
         let entries: Vec<GatewayHistoryEntry> = self.get("/api/v1/history", &query).await?;
-        Ok(HistoryResponse {
-            entries: entries
-                .into_iter()
-                .map(|entry| HistoryEntry {
-                    from: entry.from,
-                    when: entry.when,
-                    summary: entry.summary,
-                    body: entry.body,
-                })
-                .collect(),
-        })
+        Ok(history_response(entries))
+    }
+
+    /// History as the authenticated caller (see [`Self::search_as`]).
+    pub(crate) async fn history_as(
+        &self,
+        auth: &GatewayLocalAuth,
+        request: HistoryRequest,
+    ) -> Result<HistoryResponse, ContractError> {
+        let headers = self.local_auth_headers(auth)?;
+        let entries: Vec<GatewayHistoryEntry> = self
+            .request_json_with_headers(Method::GET, "/api/v1/history", &history_query(request), None, &headers, true)
+            .await?;
+        Ok(history_response(entries))
     }
 
     pub(crate) async fn message(&self, caller: &str, id: &str) -> Result<Message, ContractError> {
         self.get(
             &format!("/api/v1/messages/{}", encode_component(id)),
             &[("me", caller.to_string())],
+        )
+        .await
+    }
+
+    /// One message as the authenticated caller (see [`Self::search_as`]).
+    pub(crate) async fn message_as(&self, auth: &GatewayLocalAuth, id: &str) -> Result<Message, ContractError> {
+        let headers = self.local_auth_headers(auth)?;
+        self.request_json_with_headers(
+            Method::GET,
+            &format!("/api/v1/messages/{}", encode_component(id)),
+            &[],
+            None,
+            &headers,
+            true,
         )
         .await
     }
@@ -177,6 +208,96 @@ impl GatewayReadClient {
         self.request_json(Method::DELETE, path, &[], None).await
     }
 
+    pub(crate) async fn send_message(
+        &self,
+        req: &SendRequest,
+        idempotency_key: Option<&str>,
+        auth: &GatewayLocalAuth,
+    ) -> Result<Ack, ContractError> {
+        let mut headers = self.local_auth_headers(auth)?;
+        let body = serde_json::to_value(req).map_err(|error| ContractError {
+            code: codes::INVALID_PARAMS,
+            message: format!("cannot encode send request: {error}"),
+        })?;
+        if let Some(key) = idempotency_key
+            .or(req.idempotency_key.as_deref())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            headers.push((IDEMPOTENCY_KEY_HEADER, key.to_string()));
+        }
+        self.request_json_with_headers(
+            Method::POST,
+            "/api/v1/messages",
+            &[],
+            Some(&body),
+            &headers,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn remote_members(
+        &self,
+        include_offline: bool,
+        auth: &GatewayLocalAuth,
+    ) -> Result<Vec<MemberSummary>, ContractError> {
+        let headers = self.local_auth_headers(auth)?;
+        let query = [(
+            "includeOffline",
+            if include_offline { "true" } else { "false" }.to_string(),
+        )];
+        let rows: Vec<GatewayMemberRow> = self
+            .request_json_with_headers(Method::GET, "/api/v1/members", &query, None, &headers, true)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.remote == Some(true))
+            .map(|row| MemberSummary {
+                agent_id: row
+                    .agent_id
+                    .map(|id| id.trim().to_string())
+                    .filter(|id| !id.is_empty())
+                    .map(AgentId),
+                name: Some(row.name),
+                session_id: SessionId(row.session_id),
+                agent: row.agent,
+                locality: Locality::Trusted,
+                access: Some("peer".to_string()),
+                role: None,
+                presence: nexus_common::presence::presence_from_token(row.presence.as_deref()),
+                current_work: row.current_work,
+                lifecycle_state: None,
+                dead_reason: None,
+                subagents: Vec::new(),
+            })
+            .collect())
+    }
+
+    fn local_auth_headers(
+        &self,
+        auth: &GatewayLocalAuth,
+    ) -> Result<Vec<(&'static str, String)>, ContractError> {
+        ensure_loopback_for_local_auth(&self.base_url)?;
+        let bus_token = self
+            .local_bus_token
+            .as_deref()
+            .ok_or_else(|| ContractError {
+                code: codes::UNAUTHORIZED,
+                message: "Gateway discovery is missing localBusToken; refusing local IPC auth"
+                    .into(),
+            })?;
+        Ok(match auth {
+            GatewayLocalAuth::Agent { client_key } => vec![
+                (LOCAL_IPC_TOKEN_HEADER, bus_token.to_string()),
+                (LOCAL_CLIENT_KEY_HEADER, client_key.clone()),
+            ],
+            GatewayLocalAuth::LocalOperator => {
+                vec![(LOCAL_IPC_TOKEN_HEADER, bus_token.to_string())]
+            }
+        })
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -191,6 +312,19 @@ impl GatewayReadClient {
         path: &str,
         query: &[(&str, String)],
         body: Option<&serde_json::Value>,
+    ) -> Result<T, ContractError> {
+        self.request_json_with_headers(method, path, query, body, &[], false)
+            .await
+    }
+
+    async fn request_json_with_headers<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        extra_headers: &[(&str, String)],
+        suppress_bearer: bool,
     ) -> Result<T, ContractError> {
         let suffix = if query.is_empty() {
             String::new()
@@ -216,8 +350,13 @@ impl GatewayReadClient {
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
-        if let Some(token) = &self.bearer_token {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        if !suppress_bearer {
+            if let Some(token) = &self.bearer_token {
+                builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, value.as_str());
         }
         let bytes = body
             .map(serde_json::to_vec)
@@ -248,6 +387,8 @@ impl GatewayReadClient {
                     codes::NOT_FOUND
                 } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                     codes::UNAUTHORIZED
+                } else if status == StatusCode::BAD_REQUEST {
+                    codes::INVALID_PARAMS
                 } else {
                     codes::INTERNAL_ERROR
                 },
@@ -259,6 +400,41 @@ impl GatewayReadClient {
             message: format!("Gateway returned an invalid response: {error}"),
         })
     }
+}
+
+fn ensure_loopback_for_local_auth(base_url: &str) -> Result<(), ContractError> {
+    let uri: hyper::Uri = base_url.parse().map_err(|_| ContractError {
+        code: codes::UNAUTHORIZED,
+        message: "refusing to send local IPC credentials to malformed Gateway URL".into(),
+    })?;
+    if uri.scheme_str() != Some("http") {
+        return Err(ContractError {
+            code: codes::UNAUTHORIZED,
+            message: "refusing to send local IPC credentials over non-http Gateway URL".into(),
+        });
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(ContractError {
+            code: codes::UNAUTHORIZED,
+            message: "refusing to send local IPC credentials to Gateway URL without host".into(),
+        });
+    };
+    if authority.as_str().contains('@') {
+        return Err(ContractError {
+            code: codes::UNAUTHORIZED,
+            message: "refusing to send local IPC credentials to Gateway URL with userinfo".into(),
+        });
+    }
+    let host = authority.host().to_ascii_lowercase();
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        return Ok(());
+    }
+    Err(ContractError {
+        code: codes::UNAUTHORIZED,
+        message: format!(
+            "refusing to send local IPC credentials to non-loopback Gateway host '{host}'"
+        ),
+    })
 }
 
 fn push_opt(query: &mut Vec<(&'static str, String)>, key: &'static str, value: Option<String>) {
@@ -285,4 +461,63 @@ fn encode_component(value: &str) -> String {
         }
     }
     encoded
+}
+
+fn search_query(request: SearchRequest) -> Vec<(&'static str, String)> {
+    let mut query = vec![
+        ("q", request.query),
+        (
+            "mode",
+            match request.mode {
+                SearchMode::Fts => "fts",
+                SearchMode::Semantic => "semantic",
+                SearchMode::Hybrid => "hybrid",
+            }
+            .to_string(),
+        ),
+    ];
+    push_opt(&mut query, "limit", request.limit.map(|value| value.to_string()));
+    push_opt(&mut query, "thread", request.thread);
+    push_opt(&mut query, "with", request.with);
+    push_opt(&mut query, "since", request.since.map(|value| value.to_string()));
+    query
+}
+
+fn search_response(hits: Vec<GatewaySearchHit>) -> SearchResponse {
+    SearchResponse {
+        hits: hits
+            .into_iter()
+            .map(|hit| SearchHit {
+                message_id: nexus_contracts::MessageId(hit.message_id),
+                from: hit.from,
+                when: hit.when,
+                snippet: hit.snippet,
+                score: hit.score,
+            })
+            .collect(),
+    }
+}
+
+fn history_query(request: HistoryRequest) -> Vec<(&'static str, String)> {
+    let mut query = Vec::new();
+    push_opt(&mut query, "thread", request.thread);
+    push_opt(&mut query, "with", request.with);
+    push_opt(&mut query, "topic", request.topic);
+    push_opt(&mut query, "limit", request.limit.map(|value| value.to_string()));
+    push_opt(&mut query, "before", request.before.map(|value| value.to_string()));
+    query
+}
+
+fn history_response(entries: Vec<GatewayHistoryEntry>) -> HistoryResponse {
+    HistoryResponse {
+        entries: entries
+            .into_iter()
+            .map(|entry| HistoryEntry {
+                from: entry.from,
+                when: entry.when,
+                summary: entry.summary,
+                body: entry.body,
+            })
+            .collect(),
+    }
 }

@@ -20,7 +20,7 @@ pub enum MetadataEntityKind {
     Agent,
 }
 
-/// Set/replace the metadata bag for one project-scoped entity.
+/// Set, replace, or merge-patch the metadata bag for one globally stable entity.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -28,8 +28,19 @@ pub struct MetadataSetRequest {
     pub entity: MetadataEntityKind,
     /// Entity id. For threads and agents this may be the public name; messages/sessions use ids.
     pub id: String,
-    /// Opaque JSON payload. Nexus stores and returns it without interpreting its shape.
+    /// Opaque JSON payload. For agents this is an RFC 7396 JSON Merge Patch by default unless `replace` is `true`.
     pub metadata: serde_json::Value,
+    /// Optional optimistic concurrency revision fence (`If-Match` / `expectedRevision`).
+    #[typeshare(serialized_as = "Option<number>")]
+    #[serde(
+        default,
+        alias = "expected_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_revision: Option<i64>,
+    /// Optional full-replace opt-in; agent metadata writes default to RFC 7396 JSON Merge Patch when omitted or `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<bool>,
 }
 
 /// Read request for one entity metadata bag.
@@ -48,7 +59,14 @@ pub struct MetadataGetRequest {
 pub struct MetadataResponse {
     pub entity: MetadataEntityKind,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub metadata: serde_json::Value,
+    #[typeshare(serialized_as = "number")]
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
 }
 
 /// Idempotent recursive metadata merge produced by one completed hook invocation.

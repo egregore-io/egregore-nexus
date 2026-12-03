@@ -147,6 +147,11 @@ impl FleetEventService {
             gap,
         }
     }
+
+    /// Number of fleet-status events currently retained in the replay ring.
+    pub fn retained_events(&self) -> usize {
+        self.inner.lock().unwrap().ring.len()
+    }
 }
 
 #[cfg(test)]

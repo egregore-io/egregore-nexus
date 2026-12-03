@@ -1,6 +1,7 @@
 //! Durable agent identity/admin verbs: groups, roles, projects, tiers, credentials,
 //! delegated ACLs, runtime listing, and metadata writes. Owns only the ports these paths use.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nexus_common::{hash_runtime_credential, now, NexusError};
@@ -13,18 +14,21 @@ use nexus_contracts::{
     AgentListRequest, AgentListResponse, AgentOwnerTransferRequest, AgentOwnerTransferResponse,
     AgentRuntimeListRequest, AgentRuntimeListResponse, AgentRuntimeSummary, AgentShowRequest,
     AgentShowResponse, AgentSummary, AssignProjectRequest, AssignProjectResponse,
-    AssignRoleRequest, AssignRoleResponse, Caller, ContractError, EventSink, GrantTierRequest,
-    GrantTierResponse, HarnessId, MetadataEntityKind, MetadataResponse, MetadataSetRequest,
-    Presence, Tier, WsEvent,
+    AssignRoleRequest, AssignRoleResponse, Caller, ContractError, EventSink,
+    GatewayProjectionEffect, GatewayProjectionKind, GrantTierRequest, GrantTierResponse, HarnessId,
+    Locality, MetadataEntityKind, MetadataGetRequest, MetadataResponse, MetadataSetRequest,
+    Presence, RpcError, RuntimeSubagentSummary, RuntimeSupervisionReport, Tier, WsEvent,
 };
 use nexus_store::repos::{
-    AgentAccessGrants, AgentCredentials, AgentGroups, AgentOwner, AgentRef, AgentRuntimes, Agents,
-    DeveloperEvents, Metadata, MetadataEntity, NewAgent, NewAgentAccessGrant, NewAgentCredential,
-    Sessions, ROLE_CO_OWNER, ROLE_VIEWER,
+    agent_acl_audit_with_event, AgentAccessGrants, AgentCredentials, AgentGroups,
+    AgentMetadataWriter, AgentOwner, AgentRef, AgentRuntimes, Agents, DaemonState, DeveloperEvents,
+    Metadata, MetadataEntity, NewAgent, NewAgentAccessGrant, NewAgentCredential, Sessions,
+    AGENT_ACL_AUDIT_METADATA_KEY, ROLE_CO_OWNER, ROLE_VIEWER,
 };
 use nexus_store::types::{AgentRow, AgentRuntimeRow, SessionRow};
 use nexus_store::Store;
 
+use crate::daemon::subagents::RuntimeSubagentRegistry;
 use crate::local_operator::LOCAL_OPERATOR_SESSION_ID;
 
 struct AclPrincipalRefs {
@@ -47,6 +51,7 @@ pub(crate) struct IdentityAdminService {
     store: Arc<Store>,
     events: Arc<dyn EventSink>,
     admin: Arc<dyn AdminPort>,
+    subagents: Option<Arc<RuntimeSubagentRegistry>>,
 }
 
 impl IdentityAdminService {
@@ -59,7 +64,48 @@ impl IdentityAdminService {
             store,
             events,
             admin,
+            subagents: None,
         }
+    }
+
+    pub(crate) fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
+        self.subagents = Some(subagents);
+        self
+    }
+
+    async fn live_subagents_snapshot(&self) -> HashMap<String, Vec<RuntimeSubagentSummary>> {
+        let Some(registry) = &self.subagents else {
+            return HashMap::new();
+        };
+        let runtime_roots = AgentRuntimes::new(&self.store)
+            .list_active_runtime_pids()
+            .await
+            .unwrap_or_default();
+        let registry = registry.clone();
+        tokio::task::spawn_blocking(move || registry.snapshot_all(&runtime_roots))
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn supervision_snapshot(
+        &self,
+    ) -> Result<HashMap<(String, String), RuntimeSupervisionReport>, ContractError> {
+        let plan = DaemonState::new(&self.store)
+            .startup_revive_state()
+            .await
+            .map_err(|error| error.to_contract_error())?;
+        Ok(plan
+            .into_iter()
+            .flat_map(|plan| plan.candidates)
+            .filter_map(|candidate| {
+                candidate.supervision.map(|supervision| {
+                    (
+                        (candidate.runtime_id, candidate.agent_id),
+                        supervision.report,
+                    )
+                })
+            })
+            .collect())
     }
 
     pub(crate) fn random_suffix() -> String {
@@ -103,7 +149,22 @@ impl IdentityAdminService {
         }
     }
 
-    fn row_to_runtime_summary(row: AgentRuntimeRow) -> AgentRuntimeSummary {
+    fn row_to_runtime_summary_with_subagents(
+        row: AgentRuntimeRow,
+        subagents_by_runtime: &HashMap<String, Vec<RuntimeSubagentSummary>>,
+        supervision_by_owner: &HashMap<(String, String), RuntimeSupervisionReport>,
+    ) -> AgentRuntimeSummary {
+        let supervision_report = supervision_by_owner
+            .get(&(row.runtime_id.clone(), row.agent_id.clone()))
+            .cloned();
+        let live_subagents = if row.active && row.stopped_at.is_none() {
+            subagents_by_runtime
+                .get(&row.runtime_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         AgentRuntimeSummary {
             runtime_id: SessionId(row.runtime_id),
             agent_id: AgentId(row.agent_id),
@@ -116,12 +177,28 @@ impl IdentityAdminService {
             stopped_at: row.stopped_at,
             last_heartbeat: row.last_heartbeat,
             model_report: row.model_report,
+            supervision_report,
+            subagents: live_subagents,
         }
     }
 
     fn row_to_agent_summary(
         row: AgentRow,
         active_runtime: Option<AgentRuntimeRow>,
+    ) -> AgentSummary {
+        Self::row_to_agent_summary_with_subagents(
+            row,
+            active_runtime,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+    }
+
+    fn row_to_agent_summary_with_subagents(
+        row: AgentRow,
+        active_runtime: Option<AgentRuntimeRow>,
+        subagents_by_runtime: &HashMap<String, Vec<RuntimeSubagentSummary>>,
+        supervision_by_owner: &HashMap<(String, String), RuntimeSupervisionReport>,
     ) -> AgentSummary {
         AgentSummary {
             agent_id: AgentId(row.agent_id),
@@ -131,7 +208,13 @@ impl IdentityAdminService {
             role: row.role,
             tier: Some(row.tier),
             disabled: row.disabled_at.is_some(),
-            active_runtime: active_runtime.map(Self::row_to_runtime_summary),
+            active_runtime: active_runtime.map(|rt| {
+                Self::row_to_runtime_summary_with_subagents(
+                    rt,
+                    subagents_by_runtime,
+                    supervision_by_owner,
+                )
+            }),
         }
     }
 
@@ -190,6 +273,19 @@ impl IdentityAdminService {
             Some(row) => Ok(row.is_human()),
             None => Ok(caller.session.0 == LOCAL_OPERATOR_SESSION_ID),
         }
+    }
+
+    /// A local operator: an Admin-tier human (or the local operator session) whose locality is
+    /// local. Remote (External/Trusted) Admin Principals and every agent, Admin-tier agents
+    /// included, are not operators.
+    pub(crate) async fn caller_is_local_operator(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        if caller.locality != Locality::Local {
+            return Ok(false);
+        }
+        self.caller_is_human_admin(caller).await
     }
 
     async fn require_human_admin(&self, caller: &Caller) -> Result<(), ContractError> {
@@ -520,38 +616,72 @@ impl IdentityAdminService {
         event: serde_json::Value,
     ) -> Result<(), ContractError> {
         let metadata_repo = Metadata::new(&self.store);
-        let mut metadata = metadata_repo
-            .get(&agent.project, MetadataEntity::Agent, &agent.agent_id)
-            .await
-            .map_err(|e| e.to_contract_error())?
-            .metadata;
-        if !metadata.is_object() {
-            metadata = serde_json::json!({});
+        for attempt in 0..4 {
+            let current = metadata_repo
+                .get(&agent.project, MetadataEntity::Agent, &agent.agent_id)
+                .await
+                .map_err(|e| e.to_contract_error())?;
+            // Daemon-internal writer: the unguarded merge path is the only way to change the
+            // externally protected `nexusAclAudit` key.
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                AGENT_ACL_AUDIT_METADATA_KEY.to_string(),
+                agent_acl_audit_with_event(&current.metadata, event.clone()),
+            );
+            let patch = serde_json::Value::Object(patch);
+            match metadata_repo
+                .merge_patch(
+                    &agent.project,
+                    MetadataEntity::Agent,
+                    &agent.agent_id,
+                    &patch,
+                    Some(current.revision),
+                )
+                .await
+            {
+                Ok(updated) => {
+                    self.emit_agent_metadata_updated(
+                        &agent.agent_id,
+                        agent.name.as_deref(),
+                        &updated.metadata,
+                        updated.revision,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(NexusError::PreconditionFailed { .. }) if attempt < 3 => continue,
+                Err(error) => return Err(error.to_contract_error()),
+            }
         }
-        let mut events = metadata
-            .get("nexusAclAudit")
-            .and_then(|audit| audit.get("events"))
-            .and_then(|events| events.as_array())
-            .cloned()
-            .unwrap_or_default();
-        events.push(event.clone());
-        if events.len() > 20 {
-            events = events.split_off(events.len() - 20);
-        }
-        metadata["nexusAclAudit"] = serde_json::json!({
-            "last": event,
-            "events": events,
-        });
-        metadata_repo
-            .set(
-                &agent.project,
-                MetadataEntity::Agent,
-                &agent.agent_id,
-                &metadata,
-            )
-            .await
-            .map_err(|e| e.to_contract_error())?;
-        Ok(())
+        Err(
+            NexusError::Store("exhausted retries updating agent ACL audit metadata".into())
+                .to_contract_error(),
+        )
+    }
+
+    async fn emit_agent_metadata_updated(
+        &self,
+        agent_id: &str,
+        name: Option<&str>,
+        metadata: &serde_json::Value,
+        revision: i64,
+    ) {
+        self.events
+            .project(GatewayProjectionEffect {
+                event_id: format!(
+                    "identity-metadata:{agent_id}:{revision}:{}",
+                    uuid::Uuid::new_v4().simple()
+                ),
+                occurred_at: now(),
+                kind: GatewayProjectionKind::IdentityMetadataUpdated,
+                payload: serde_json::json!({
+                    "agentId": agent_id,
+                    "name": name,
+                    "metadata": metadata,
+                    "revision": revision,
+                }),
+            })
+            .await;
     }
 
     async fn republish_materialized_identity(&self, agent: &AgentRow) {
@@ -815,6 +945,8 @@ impl IdentityAdminService {
     ) -> Result<AgentListResponse, ContractError> {
         let project = req.project.unwrap_or_else(|| caller.project.clone());
         let runtimes = AgentRuntimes::new(&self.store);
+        let subagents = self.live_subagents_snapshot().await;
+        let supervision = self.supervision_snapshot().await?;
         let mut agents = Vec::new();
         for row in Agents::new(&self.store)
             .list(Some(&project), req.include_disabled.unwrap_or(false))
@@ -825,7 +957,12 @@ impl IdentityAdminService {
                 .active_for_agent(&row.agent_id)
                 .await
                 .map_err(|e| e.to_contract_error())?;
-            agents.push(Self::row_to_agent_summary(row, active));
+            agents.push(Self::row_to_agent_summary_with_subagents(
+                row,
+                active,
+                &subagents,
+                &supervision,
+            ));
         }
         Ok(AgentListResponse { agents })
     }
@@ -840,6 +977,8 @@ impl IdentityAdminService {
             .resolve_agent(req.agent_id.as_ref(), req.name.as_deref())
             .await?;
         let runtimes_repo = AgentRuntimes::new(&self.store);
+        let subagents = self.live_subagents_snapshot().await;
+        let supervision = self.supervision_snapshot().await?;
         let active = runtimes_repo
             .active_for_agent(&row.agent_id)
             .await
@@ -849,10 +988,10 @@ impl IdentityAdminService {
             .await
             .map_err(|e| e.to_contract_error())?
             .into_iter()
-            .map(Self::row_to_runtime_summary)
+            .map(|rt| Self::row_to_runtime_summary_with_subagents(rt, &subagents, &supervision))
             .collect();
         Ok(AgentShowResponse {
-            agent: Self::row_to_agent_summary(row, active),
+            agent: Self::row_to_agent_summary_with_subagents(row, active, &subagents, &supervision),
             runtimes,
         })
     }
@@ -1118,12 +1257,14 @@ impl IdentityAdminService {
         let row = self
             .resolve_agent(req.agent_id.as_ref(), req.name.as_deref())
             .await?;
+        let subagents = self.live_subagents_snapshot().await;
+        let supervision = self.supervision_snapshot().await?;
         let runtimes = AgentRuntimes::new(&self.store)
             .list_for_agent(&row.agent_id, req.include_stopped.unwrap_or(false))
             .await
             .map_err(|e| e.to_contract_error())?
             .into_iter()
-            .map(Self::row_to_runtime_summary)
+            .map(|rt| Self::row_to_runtime_summary_with_subagents(rt, &subagents, &supervision))
             .collect();
         Ok(AgentRuntimeListResponse {
             agent_id: AgentId(row.agent_id),
@@ -1131,27 +1272,108 @@ impl IdentityAdminService {
         })
     }
 
-    /// Replace a core entity's opaque metadata JSON bag in the caller's project.
+    /// Read one core entity's opaque metadata JSON bag.
+    pub async fn get_entity_metadata(
+        &self,
+        caller: &Caller,
+        req: MetadataGetRequest,
+    ) -> Result<MetadataResponse, RpcError> {
+        let entity = metadata_entity(req.entity);
+        let row = Metadata::new(&self.store)
+            .get(&caller.project, entity, &req.id)
+            .await
+            .map_err(|e| crate::error::nexus_error_to_rpc(&e))?;
+        let etag = (row.entity == MetadataEntity::Agent).then(|| format!("\"{}\"", row.revision));
+        Ok(MetadataResponse {
+            entity: metadata_entity_kind(row.entity),
+            id: row.id,
+            agent_id: row.agent_id,
+            metadata: row.metadata,
+            revision: row.revision,
+            etag,
+        })
+    }
+
+    /// Merge-patch (for agents by default) or replace a core entity's opaque metadata JSON bag.
     ///
-    /// Metadata is authenticated but intentionally ungated: it is integration state, not routing
-    /// state, authorization state, or delivery state. The only domain check is that the target
-    /// entity exists within the caller's project.
+    /// Metadata is authenticated and otherwise ungated integration state, with two agent keys as
+    /// the exception, checked atomically with the write: `role` (it drives the Gateway MCP ACL
+    /// `role:` subjects) may be set, changed or cleared only by a local operator, and every such
+    /// change is appended to the agent's ACL audit; `nexusAclAudit` is daemon-owned and no
+    /// external caller may write or remove it. Refusals are `forbidden` (HTTP 403).
     pub async fn set_entity_metadata(
         &self,
         caller: &Caller,
         req: MetadataSetRequest,
-    ) -> Result<MetadataResponse, ContractError> {
+    ) -> Result<MetadataResponse, RpcError> {
         let entity = metadata_entity(req.entity);
-        let row = Metadata::new(&self.store)
-            .set(&caller.project, entity, &req.id, &req.metadata)
-            .await
-            .map_err(|e| e.to_contract_error())?;
+        let repo = Metadata::new(&self.store);
+        let row = if entity == MetadataEntity::Agent {
+            let writer = self
+                .agent_metadata_writer(caller)
+                .await
+                .map_err(|e| crate::error::contract_to_rpc(&e))?;
+            let updated = repo
+                .write_agent_metadata_as(
+                    &req.id,
+                    &req.metadata,
+                    req.expected_revision,
+                    req.replace == Some(true),
+                    &writer,
+                )
+                .await
+                .map_err(|e| crate::error::nexus_error_to_rpc(&e))?;
+            if let Some(resolved_agent_id) = updated.agent_id.as_deref() {
+                let agent_name = Agents::new(&self.store)
+                    .find_by_id(resolved_agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|agent| agent.name);
+                self.emit_agent_metadata_updated(
+                    resolved_agent_id,
+                    agent_name.as_deref(),
+                    &updated.metadata,
+                    updated.revision,
+                )
+                .await;
+            }
+            updated
+        } else {
+            repo.set(&caller.project, entity, &req.id, &req.metadata)
+                .await
+                .map_err(|e| crate::error::nexus_error_to_rpc(&e))?
+        };
         self.append_metadata_action_best_effort(caller, row.entity, &row.id)
             .await;
+        let etag = (row.entity == MetadataEntity::Agent).then(|| format!("\"{}\"", row.revision));
         Ok(MetadataResponse {
             entity: metadata_entity_kind(row.entity),
             id: row.id,
+            agent_id: row.agent_id,
             metadata: row.metadata,
+            revision: row.revision,
+            etag,
+        })
+    }
+
+    /// The caller facts the agent-metadata guard needs: operator status and a stable identity
+    /// for the role-change audit event.
+    async fn agent_metadata_writer(
+        &self,
+        caller: &Caller,
+    ) -> Result<AgentMetadataWriter, ContractError> {
+        let actor_id = match (&caller.agent_id, &caller.principal_id) {
+            (Some(agent_id), _) => format!("agent:{}", agent_id.0),
+            (None, Some(principal_id)) => format!("principal:{principal_id}"),
+            (None, None) => format!("session:{}", caller.session.0),
+        };
+        Ok(AgentMetadataWriter {
+            operator: self.caller_is_local_operator(caller).await?,
+            actor: caller.name.clone(),
+            actor_id,
+            actor_project: caller.project.clone(),
+            at: now(),
         })
     }
 

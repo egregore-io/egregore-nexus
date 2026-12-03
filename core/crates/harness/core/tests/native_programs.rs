@@ -17,6 +17,7 @@ fn windows_uses_native_harness_executable_names() {
         native_harness_program("hermes", platform),
         Some("hermes.exe")
     );
+    assert_eq!(native_harness_program("agy", platform), Some("agy.exe"));
     assert_eq!(native_npm_runner(platform), "npx.cmd");
 }
 
@@ -40,6 +41,7 @@ fn unix_platforms_use_their_native_path_tokens() {
         Some("opencode")
     );
     assert_eq!(native_harness_program("hermes", platform), Some("hermes"));
+    assert_eq!(native_harness_program("agy", platform), Some("agy"));
     assert_eq!(native_npm_runner(platform), "npx");
 }
 
@@ -48,5 +50,20 @@ fn non_headed_harnesses_have_no_native_program() {
     for platform in [NativeProcessPlatform::Unix, NativeProcessPlatform::Windows] {
         assert_eq!(native_harness_program("pi", platform), None);
         assert_eq!(native_harness_program("other", platform), None);
+    }
+}
+
+#[test]
+fn canonical_agy_program_has_no_antigravity_alias() {
+    assert_eq!(
+        native_harness_program("agy", NativeProcessPlatform::Unix),
+        Some("agy")
+    );
+    assert_eq!(
+        native_harness_program("agy", NativeProcessPlatform::Windows),
+        Some("agy.exe")
+    );
+    for platform in [NativeProcessPlatform::Unix, NativeProcessPlatform::Windows] {
+        assert_eq!(native_harness_program("antigravity", platform), None);
     }
 }

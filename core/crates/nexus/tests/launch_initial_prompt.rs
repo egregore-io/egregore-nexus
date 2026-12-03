@@ -19,8 +19,8 @@ const PROJECT: &str = "default";
 fn headed_claude_observes_completion_before_delivering_its_initial_prompt() {
     let source = include_str!("../src/daemon/app/launch_orchestration.rs");
     let observer = source
-        .rfind("initial_prompt_needs_claude_forwarder")
-        .expect("headed Claude completion observer preflight");
+        .rfind("initial_prompt_needs_native_forwarder")
+        .expect("headed native completion observer preflight");
     let deliver = source[observer..]
         .find("deliver_prepared_initial_prompt")
         .map(|offset| observer + offset)
@@ -28,7 +28,7 @@ fn headed_claude_observes_completion_before_delivering_its_initial_prompt() {
 
     assert!(
         observer < deliver,
-        "Claude's native forwarder must observe Stop before prompt_observed waits for it"
+        "native hook forwarder must observe Stop before prompt_observed waits for it"
     );
 }
 

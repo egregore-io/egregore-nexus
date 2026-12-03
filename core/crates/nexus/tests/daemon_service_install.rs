@@ -355,8 +355,30 @@ fn wsl_install_transfers_a_running_self_daemon_to_systemd() {
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    fs::write(home.join("daemon.pid"), format!("{}\n", old_daemon.id())).unwrap();
+    // A daemon PID is eligible for handoff only while it owns the home flock.
+    let pid_file = home.join("daemon.pid");
+    let mut old_daemon = Command::new("flock")
+        .arg("--no-fork")
+        .arg(home.join("daemon.lock"))
+        .args([
+            "/bin/sh",
+            "-c",
+            r#"printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#,
+            "daemon-fixture",
+        ])
+        .arg(&pid_file)
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if fs::read_to_string(&pid_file).unwrap_or_default().trim() == old_daemon.id().to_string() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap().trim(),
+        old_daemon.id().to_string()
+    );
 
     let output = nexus()
         .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
@@ -396,4 +418,840 @@ fn wsl_install_transfers_a_running_self_daemon_to_systemd() {
         calls.contains("--user start nexus-daemon.service"),
         "{calls}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_applies_safe_stop_dropin_before_stopping_legacy_systemd_unit() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    // Seed a legacy unit without KillMode=mixed and a sibling gateway unit that must stay untouched.
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart=/old/nexus daemon run\nRestart=on-failure\n",
+    )
+    .unwrap();
+    let gateway_unit_before = "[Unit]\nDescription=Gateway\n";
+    fs::write(units.join("nexus-gateway.service"), gateway_unit_before).unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    let dropin_seen = root.path().join("dropin-seen.txt");
+    let loaded_state = root.path().join("loaded-state.txt");
+    fs::write(&loaded_state, "KillMode=mixed\nTimeoutStopUSec=1s\n").unwrap();
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            units.display(),
+            loaded_state.display(),
+            loaded_state.display(),
+            units.display(),
+            units.display(),
+            dropin_seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let calls = fs::read_to_string(&calls).unwrap();
+    let first_reload = calls.find("--user daemon-reload").expect("daemon-reload");
+    let stop_pos = calls
+        .find("--user stop nexus-daemon.service")
+        .expect("stop old unit");
+    assert!(
+        first_reload < stop_pos,
+        "daemon-reload must apply KillMode=mixed drop-in before stopping legacy unit:\n{calls}"
+    );
+
+    let dropin_content = fs::read_to_string(&dropin_seen)
+        .expect("temporary safe-stop drop-in must exist when old unit stops");
+    assert!(
+        dropin_content.contains("KillMode=mixed"),
+        "{dropin_content}"
+    );
+    assert!(
+        dropin_content.contains("TimeoutStopSec=60s"),
+        "{dropin_content}"
+    );
+    assert!(
+        !units
+            .join("nexus-daemon.service.d/99-nexus-upgrade-stop.conf")
+            .exists(),
+        "temporary upgrade drop-in must be cleaned up after stop"
+    );
+
+    let new_unit = fs::read_to_string(units.join("nexus-daemon.service")).unwrap();
+    assert!(new_unit.contains("KillMode=mixed"), "{new_unit}");
+    assert!(new_unit.contains("TimeoutStopSec=60s"), "{new_unit}");
+    assert_eq!(
+        fs::read_to_string(units.join("nexus-gateway.service")).unwrap(),
+        gateway_unit_before,
+        "upgrade must never mutate nexus-gateway.service"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_preserves_foreign_upgrade_dropin_on_collision_and_reload_error() {
+    for fail_reload in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fake_bin = root.path().join("bin");
+        let config = root.path().join("config");
+        let home = root.path().join("nexus-home");
+        let calls = root.path().join("systemctl.log");
+        let units = config.join("systemd/user");
+        let dropin_dir = units.join("nexus-daemon.service.d");
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&dropin_dir).unwrap();
+
+        fs::write(
+            units.join("nexus-daemon.service"),
+            "[Service]\nExecStart=/old/nexus daemon run\n",
+        )
+        .unwrap();
+
+        let dropin_path = dropin_dir.join("99-nexus-upgrade-stop.conf");
+        let original = "# operator owned bytes\n[Service]\nEnvironment=FOREIGN=keep\n";
+        fs::write(&dropin_path, original).unwrap();
+        fs::set_permissions(&dropin_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let old_pid = old_daemon.id();
+        fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+        let systemctl = fake_bin.join("systemctl");
+        let reload_block = if fail_reload {
+            "if [ \"$*\" = \"--user daemon-reload\" ]; then exit 7; fi\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\n{reload_block}if [ \"$*\" = \"--user stop nexus-daemon.service\" ]; then\n  kill -9 {old_pid} 2>/dev/null || true\nfi\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = nexus()
+            .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+            .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("NEXUS_HOME", &home)
+            .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+            .env_remove("NEXUS_NAME")
+            .env_remove("NEXUS_CLIENT_KEY")
+            .env_remove("NEXUS_SESSION_ID")
+            .output()
+            .unwrap();
+
+        stop_fake_service(&home);
+        let _ = old_daemon.kill();
+        let _ = old_daemon.wait();
+
+        assert!(
+            !output.status.success(),
+            "fail_reload={fail_reload}: install must refuse collision instead of overwriting foreign drop-in"
+        );
+        assert!(
+            dropin_path.exists(),
+            "fail_reload={fail_reload}: pre-existing foreign drop-in must not be deleted"
+        );
+        assert_eq!(
+            fs::read_to_string(&dropin_path).unwrap(),
+            original,
+            "fail_reload={fail_reload}: pre-existing foreign drop-in bytes must be preserved"
+        );
+        let mode = fs::metadata(&dropin_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o640,
+            "fail_reload={fail_reload}: pre-existing foreign drop-in mode must stay 0640"
+        );
+        let calls_text = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !calls_text.contains("--user stop nexus-daemon.service"),
+            "fail_reload={fail_reload}: must not stop daemon when foreign drop-in collides:\n{calls_text}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_protects_mixed_unit_with_short_timeout_stop_sec() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\nKillMode=mixed\nTimeoutStopSec=1s\n",
+    )
+    .unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    let dropin_seen = root.path().join("dropin-seen.txt");
+    let loaded_state = root.path().join("loaded-state.txt");
+    fs::write(&loaded_state, "KillMode=mixed\nTimeoutStopUSec=1s\n").unwrap();
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            units.display(),
+            loaded_state.display(),
+            loaded_state.display(),
+            units.display(),
+            units.display(),
+            dropin_seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dropin_content = fs::read_to_string(&dropin_seen)
+        .expect("mixed unit with TimeoutStopSec=1s must still receive temporary safe-stop drop-in");
+    assert!(
+        dropin_content.contains("KillMode=mixed"),
+        "{dropin_content}"
+    );
+    assert!(
+        dropin_content.contains("TimeoutStopSec=60s"),
+        "{dropin_content}"
+    );
+    assert!(
+        !units
+            .join("nexus-daemon.service.d/99-nexus-upgrade-stop.conf")
+            .exists(),
+        "temporary upgrade drop-in must be cleaned up after stop"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_refuses_stop_when_later_dropin_overrides_safe_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let units = config.join("systemd/user");
+    let dropin_dir = units.join("nexus-daemon.service.d");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&dropin_dir).unwrap();
+
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\n",
+    )
+    .unwrap();
+    let override_path = dropin_dir.join("zz-operator.conf");
+    let override_content = "[Service]\nKillMode=control-group\nTimeoutStopSec=1s\n";
+    fs::write(&override_path, override_content).unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user stop nexus-daemon.service\" ]; then\n  kill -9 {old_pid} 2>/dev/null || true\nfi\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        !output.status.success(),
+        "install must refuse before stopping when a lexically later drop-in overrides KillMode/TimeoutStopSec"
+    );
+    let calls_text = fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !calls_text.contains("--user stop nexus-daemon.service"),
+        "must not call --user stop when later drop-in overrides safe stop:\n{calls_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&override_path).unwrap(),
+        override_content,
+        "foreign overriding drop-in must be preserved untouched"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_reloads_stale_loaded_systemd_state_when_disk_unit_is_safe() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let loaded_state = root.path().join("loaded-state.txt");
+    let stop_snapshot = root.path().join("stop-snapshot.txt");
+    let dropin_at_stop = root.path().join("dropin-at-stop.txt");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    // On-disk unit already satisfies KillMode=mixed and TimeoutStopSec=60s, but the running
+    // systemd manager still holds a stale loaded configuration (control-group / 1s).
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\nKillMode=mixed\nTimeoutStopSec=60s\n",
+    )
+    .unwrap();
+    fs::write(
+        &loaded_state,
+        "KillMode=control-group\nTimeoutStopUSec=1s\n",
+    )
+    .unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            loaded_state.display(),
+            loaded_state.display(),
+            loaded_state.display(),
+            stop_snapshot.display(),
+            units.display(),
+            dropin_at_stop.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let calls_text = fs::read_to_string(&calls).unwrap();
+    let lines: Vec<&str> = calls_text.lines().collect();
+    let stop_idx = lines
+        .iter()
+        .position(|line| *line == "--user stop nexus-daemon.service")
+        .expect("stop call must be recorded");
+    let first_show_idx = lines[..stop_idx]
+        .iter()
+        .position(|line| line.starts_with("--user show "))
+        .expect("must inspect loaded systemd properties before stop");
+    let reload_idx = lines[..stop_idx]
+        .iter()
+        .position(|line| *line == "--user daemon-reload")
+        .expect("must run daemon-reload before stop when loaded properties are stale");
+    let recheck_show_idx = lines[reload_idx + 1..stop_idx]
+        .iter()
+        .position(|line| line.starts_with("--user show "))
+        .map(|offset| reload_idx + 1 + offset)
+        .expect("must re-check loaded systemd properties after daemon-reload and before stop");
+    assert!(
+        first_show_idx < reload_idx && reload_idx < recheck_show_idx && recheck_show_idx < stop_idx,
+        "expected show -> daemon-reload -> show -> stop ordering:\n{calls_text}"
+    );
+
+    let snapshot = fs::read_to_string(&stop_snapshot).unwrap();
+    assert!(
+        snapshot.contains("KillMode=mixed") && snapshot.contains("TimeoutStopUSec=60s"),
+        "loaded manager state at stop must be safe after daemon-reload:\n{snapshot}"
+    );
+    assert!(
+        !dropin_at_stop.exists(),
+        "must not create unnecessary temporary drop-in when on-disk unit is already safe"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_refuses_stop_when_loaded_systemd_state_remains_unsafe_after_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\nKillMode=mixed\nTimeoutStopSec=60s\n",
+    )
+    .unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    // Manager continues reporting unsafe loaded properties even after daemon-reload.
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=control-group\\nTimeoutStopUSec=1s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        !output.status.success(),
+        "install must refuse before stop when loaded systemd properties remain unsafe after daemon-reload"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to stop"),
+        "expected refusal error in stderr, got: {stderr}"
+    );
+    let calls_text = fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls_text.contains("--user daemon-reload"),
+        "must attempt daemon-reload before refusing:\n{calls_text}"
+    );
+    assert!(
+        !calls_text.contains("--user stop nexus-daemon.service"),
+        "must NOT call --user stop when loaded state remains unsafe:\n{calls_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_allows_safe_disk_unit_with_already_safe_loaded_state_without_dropin() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let dropin_at_stop = root.path().join("dropin-at-stop.txt");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\nKillMode=mixed\nTimeoutStopSec=60s\n",
+    )
+    .unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            units.display(),
+            dropin_at_stop.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let calls_text = fs::read_to_string(&calls).unwrap();
+    let lines: Vec<&str> = calls_text.lines().collect();
+    let stop_idx = lines
+        .iter()
+        .position(|line| *line == "--user stop nexus-daemon.service")
+        .expect("stop call must be recorded");
+    let show_idx = lines[..stop_idx]
+        .iter()
+        .position(|line| line.starts_with("--user show "))
+        .expect("must inspect loaded systemd properties before stop");
+    assert!(show_idx < stop_idx, "{calls_text}");
+    assert!(
+        !lines[..stop_idx].contains(&"--user daemon-reload"),
+        "must not run unnecessary daemon-reload before stop when loaded state is already safe:\n{calls_text}"
+    );
+    assert!(
+        !dropin_at_stop.exists(),
+        "must not create unnecessary temporary drop-in when on-disk and loaded states are already safe"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_refuses_stop_when_show_returns_empty_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\nKillMode=mixed\nTimeoutStopSec=60s\n",
+    )
+    .unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    // `systemctl --user show` exits 0 with empty stdout (Unavailable): must fail closed.
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit 0\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        !output.status.success(),
+        "install must fail closed when `systemctl --user show` returns empty stdout"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to stop"),
+        "expected refusal error in stderr, got: {stderr}"
+    );
+    let calls_text = fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls_text.contains("--user show "),
+        "must query loaded properties before refusing:\n{calls_text}"
+    );
+    assert!(
+        !calls_text.contains("--user stop nexus-daemon.service"),
+        "must NOT call --user stop when `show` returns empty stdout:\n{calls_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_refuses_stop_when_show_exits_nonzero() {
+    let root = tempfile::tempdir().unwrap();
+    let fake_bin = root.path().join("bin");
+    let config = root.path().join("config");
+    let home = root.path().join("nexus-home");
+    let calls = root.path().join("systemctl.log");
+    let units = config.join("systemd/user");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&units).unwrap();
+
+    fs::write(
+        units.join("nexus-daemon.service"),
+        "[Service]\nExecStart=/old/nexus daemon run\nKillMode=mixed\nTimeoutStopSec=60s\n",
+    )
+    .unwrap();
+
+    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let old_pid = old_daemon.id();
+    fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+    // `systemctl --user show` exits 7 (Unavailable): must fail closed.
+    let systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit 7\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = nexus()
+        .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+        .env_remove("NEXUS_NAME")
+        .env_remove("NEXUS_CLIENT_KEY")
+        .env_remove("NEXUS_SESSION_ID")
+        .output()
+        .unwrap();
+
+    stop_fake_service(&home);
+    let _ = old_daemon.kill();
+    let _ = old_daemon.wait();
+
+    assert!(
+        !output.status.success(),
+        "install must fail closed when `systemctl --user show` exits non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to stop"),
+        "expected refusal error in stderr, got: {stderr}"
+    );
+    let calls_text = fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        calls_text.contains("--user show "),
+        "must query loaded properties before refusing:\n{calls_text}"
+    );
+    assert!(
+        !calls_text.contains("--user stop nexus-daemon.service"),
+        "must NOT call --user stop when `show` exits non-zero:\n{calls_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_install_refuses_stop_when_legacy_post_reload_show_unavailable() {
+    for show_exit_code in [0, 7] {
+        let root = tempfile::tempdir().unwrap();
+        let fake_bin = root.path().join("bin");
+        let config = root.path().join("config");
+        let home = root.path().join("nexus-home");
+        let calls = root.path().join("systemctl.log");
+        let units = config.join("systemd/user");
+        let dropin_dir = units.join("nexus-daemon.service.d");
+        let dropin_path = dropin_dir.join("99-nexus-upgrade-stop.conf");
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&units).unwrap();
+
+        fs::write(
+            units.join("nexus-daemon.service"),
+            "[Service]\nExecStart=/old/nexus daemon run\n",
+        )
+        .unwrap();
+
+        let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let old_pid = old_daemon.id();
+        fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
+
+        // Reload succeeds, but post-reload `show` returns Unavailable (empty stdout or exit 7).
+        let systemctl = fake_bin.join("systemctl");
+        fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit {show_exit_code}\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = nexus()
+            .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
+            .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("NEXUS_HOME", &home)
+            .env("NEXUS_TEST_SYSTEMCTL_LOG", &calls)
+            .env_remove("NEXUS_NAME")
+            .env_remove("NEXUS_CLIENT_KEY")
+            .env_remove("NEXUS_SESSION_ID")
+            .output()
+            .unwrap();
+
+        stop_fake_service(&home);
+        let _ = old_daemon.kill();
+        let _ = old_daemon.wait();
+
+        assert!(
+            !output.status.success(),
+            "show_exit_code={show_exit_code}: install must fail closed when post-reload `show` is unavailable"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("refusing to stop"),
+            "show_exit_code={show_exit_code}: expected refusal error in stderr, got: {stderr}"
+        );
+        let calls_text = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            calls_text.contains("--user daemon-reload"),
+            "show_exit_code={show_exit_code}: must run daemon-reload before post-reload show:\n{calls_text}"
+        );
+        assert!(
+            calls_text.contains("--user show "),
+            "show_exit_code={show_exit_code}: must query loaded properties after daemon-reload:\n{calls_text}"
+        );
+        assert!(
+            !calls_text.contains("--user stop nexus-daemon.service"),
+            "show_exit_code={show_exit_code}: must NOT call --user stop when post-reload `show` is unavailable:\n{calls_text}"
+        );
+        assert!(
+            !dropin_path.exists(),
+            "show_exit_code={show_exit_code}: temporary drop-in must be cleaned up on refusal"
+        );
+        assert!(
+            !dropin_dir.exists(),
+            "show_exit_code={show_exit_code}: newly created empty drop-in dir must be cleaned up on refusal"
+        );
+    }
 }

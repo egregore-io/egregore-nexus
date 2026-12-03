@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   ApiDeps,
   ApiResponse,
@@ -5,10 +6,12 @@ import type {
   PrincipalScope,
 } from "@server/api/http";
 import { fail } from "@server/api/http";
-import { principalHasScope, principalMeetsTier } from "@server/auth/principal";
+import { MCP_CALL_SCOPE, principalHasMcpScope, principalHasScope, principalMeetsTier } from "@server/auth/principal";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { assertSendRequestBody } from "@server/messagePost/validate";
 import { Tier, type Ack, type SendRequest } from "@shared/types";
+import { McpHubUnavailableError, type McpWireTool } from "./hubClient";
+import { loadMcpAccess, recordMcpDenial, type McpAccess } from "./acl";
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -100,10 +103,12 @@ export async function handleNetworkMcp(
         serverInfo: { name: "nexus-gateway", version: "0.0.0" },
         capabilities: { tools: {} },
       });
-    case "tools/list":
+    case "tools/list": {
+      const localTools = visibleTools(caller).map(({ scope: _scope, tier: _tier, ...tool }) => tool);
       return jsonRpcResult(req.id, {
-        tools: visibleTools(caller).map(({ scope: _scope, tier: _tier, ...tool }) => tool),
+        tools: deps.mcpHub ? [...localTools, ...(await hubTools(caller, deps))] : localTools,
       });
+    }
     case "tools/call":
       return toolCall(req.id, req.params, caller, deps);
     default:
@@ -113,6 +118,85 @@ export async function handleNetworkMcp(
 
 function visibleTools(caller: GatewayCallerIdentity): McpTool[] {
   return TOOLS.filter((tool) => allowed(caller, tool));
+}
+
+/**
+ * Hub tools are namespaced `<provider>__<tool>`. The hub's own bus provider (bare names and
+ * `nexus_bus__*` aliases) is left out: bus tools here are the Gateway's own, served locally.
+ */
+export function isHubToolName(name: string): boolean {
+  return name.includes("__") && !name.startsWith("nexus_bus__") && !TOOLS.some((t) => t.name === name);
+}
+
+/** Credential cap for hub tools: `mcp:call` at Agent tier. The ACL decides per tool. */
+function mayCallHubTools(caller: GatewayCallerIdentity): boolean {
+  return principalHasMcpScope(caller, MCP_CALL_SCOPE);
+}
+
+/**
+ * Hub tools visible to `caller`: those the ACL lets it `list`. An absent or unreachable hub,
+ * or an unreadable ACL (fail closed), contributes none.
+ */
+async function hubTools(caller: GatewayCallerIdentity, deps: ApiDeps): Promise<McpWireTool[]> {
+  if (!deps.mcpHub || !mayCallHubTools(caller)) return [];
+  let access: McpAccess;
+  try {
+    access = await loadMcpAccess(deps, caller);
+  } catch {
+    return [];
+  }
+  try {
+    return (await deps.mcpHub.listTools(caller)).filter((tool) =>
+      isHubToolName(tool.name) && access.allows("list", { type: "tool", name: tool.name }));
+  } catch {
+    return [];
+  }
+}
+
+async function hubToolCall(
+  id: unknown,
+  name: string,
+  record: Record<string, unknown>,
+  caller: GatewayCallerIdentity,
+  deps: ApiDeps,
+): Promise<ApiResponse> {
+  if (!mayCallHubTools(caller)) {
+    await recordMcpDenial(deps.mcpAcl, caller, name, "call", "scope");
+    return jsonRpcToolResult(id, `missing required scope: ${MCP_CALL_SCOPE}`, true);
+  }
+  // The ACL decides before any hub contact or hub token minting; an unreadable ACL refuses.
+  let access: McpAccess;
+  try {
+    access = await loadMcpAccess(deps, caller);
+  } catch {
+    return jsonRpcError(id, -32004, "MCP access control list is unavailable");
+  }
+  const decision = access.decide("call", { type: "tool", name });
+  if (decision.decision !== "allow") {
+    await recordMcpDenial(deps.mcpAcl, caller, name, "call", "acl", decision.decidedBy);
+    return jsonRpcToolResult(id, `not allowed to call ${name}`, true);
+  }
+  if (!deps.mcpHub) return jsonRpcError(id, -32004, "MCP hub is not configured or not running");
+  // The Gateway reaches the hub without an MCP session, so the hub would derive the
+  // idempotency key from (caller session, "stateless", JSON-RPC id) and two clients of one
+  // Principal reusing id 1 would collide. Supply a unique key unless the client sent one.
+  const meta = objectParam(record._meta);
+  const idempotencyKey = typeof meta.idempotencyKey === "string" && meta.idempotencyKey
+    ? meta.idempotencyKey
+    : `gateway:${randomUUID()}`;
+  try {
+    const body = await deps.mcpHub.callTool(caller, id, {
+      name,
+      arguments: objectParam(record.arguments),
+      _meta: { ...meta, idempotencyKey },
+    });
+    return { status: 200, body };
+  } catch (err) {
+    if (err instanceof McpHubUnavailableError) {
+      return jsonRpcError(id, err.reason === "timeout" ? -32005 : -32004, err.message);
+    }
+    return jsonRpcError(id, -32603, "MCP hub tool call failed");
+  }
 }
 
 async function toolCall(
@@ -126,7 +210,10 @@ async function toolCall(
   if (!name) return jsonRpcError(id, -32602, "missing 'name' in tools/call params");
 
   const tool = TOOLS.find((candidate) => candidate.name === name);
-  if (!tool) return jsonRpcError(id, -32601, `unknown tool '${name}'`);
+  if (!tool) {
+    if (isHubToolName(name)) return hubToolCall(id, name, record, caller, deps);
+    return jsonRpcError(id, -32601, `unknown tool '${name}'`);
+  }
   if (!allowed(caller, tool)) {
     return jsonRpcToolResult(id, `missing required scope: ${tool.scope}`, true);
   }

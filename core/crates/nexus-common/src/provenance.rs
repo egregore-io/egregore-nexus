@@ -35,7 +35,7 @@ pub fn render_nexus(p: &Provenance, body: &str) -> String {
 
 /// Render a drained `NexusBatch` into the `<nexus-batch …>…</nexus-batch>` injected turn (spec §2.3.1).
 pub fn render_batch(batch: &NexusBatch) -> String {
-    render_batch_inner(batch, None)
+    render_batch_inner(batch, None, false)
 }
 
 /// Render a drained `NexusBatch` for a specific recipient session.
@@ -46,12 +46,17 @@ pub fn render_batch(batch: &NexusBatch) -> String {
 /// directive (`nexus-identity` `startup_directive`). The contract
 /// `NexusBatch` stays transport-neutral; the receiver is known at the injection seam.
 pub fn render_batch_for(batch: &NexusBatch, receiver: &str) -> String {
-    render_batch_inner(batch, Some(receiver))
+    render_batch_inner(batch, Some(receiver), false)
+}
+
+/// Render the injected bus turn with an id-bearing envelope for every message.
+pub fn render_identified_input_for(batch: &NexusBatch, receiver: &str) -> String {
+    render_batch_inner(batch, Some(receiver), true)
 }
 
 /// Render the text that is injected into a harness turn for one drained batch.
 ///
-/// This applies the plain-user-DM exception used by daemon agent transports: a single direct human
+/// Headless ACP applies the plain-user-DM exception: a single direct human
 /// DM is delivered as bare text, while all other bus traffic is delivered as a rendered
 /// `<nexus-batch>`.
 pub fn render_injected_turn_for(batch: &NexusBatch, receiver: &str) -> String {
@@ -82,9 +87,12 @@ fn single_plain_human_dm(batch: &NexusBatch) -> Option<&nexus_contracts::BatchMe
     None
 }
 
-fn render_batch_inner(batch: &NexusBatch, receiver: Option<&str>) -> String {
+fn render_batch_inner(batch: &NexusBatch, receiver: Option<&str>, native: bool) -> String {
     let c = &batch.counts;
-    let mut s = if let Some(receiver) = receiver {
+    let mut s = if native {
+        // Queue previews can show only the first line. Put the first id early in that line.
+        String::from("<nexus-batch>")
+    } else if let Some(receiver) = receiver {
         format!(
             "<nexus-batch dms=\"{}\" thread=\"{}\" total=\"{}\" receiver=\"{}\">\n",
             c.dms, c.thread, c.total, receiver
@@ -103,6 +111,15 @@ fn render_batch_inner(batch: &NexusBatch, receiver: Option<&str>) -> String {
             scope_token(m.scope),
             m.id
         );
+        if native {
+            attrs = format!(
+                "id=\"{}\" from=\"{}\" kind=\"{}\" scope=\"{}\"",
+                m.id,
+                m.from,
+                kind_token(m.kind),
+                scope_token(m.scope)
+            );
+        }
         if let Some(receiver) = receiver {
             attrs.push_str(&format!(
                 " target=\"{}\" receiver=\"{}\"",

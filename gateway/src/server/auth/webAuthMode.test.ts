@@ -52,10 +52,8 @@ describe("web auth mode resolver", () => {
     );
   });
 
-  it("rejects reserved peer mode as not implemented", () => {
-    expect(() => resolveWebAuthMode({ NEXUS_WEB_AUTH_MODE: "peer" })).toThrow(
-      /not implemented/i,
-    );
+  it("accepts explicit peer mode facet", () => {
+    expect(resolveWebAuthMode({ NEXUS_WEB_AUTH_MODE: "peer" })).toBe("peer");
   });
 
   it("does not infer mode from request-controlled headers", () => {

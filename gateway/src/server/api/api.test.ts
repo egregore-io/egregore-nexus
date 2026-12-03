@@ -11,7 +11,9 @@
 //     GatewayError → status, unknown route → 404;
 //   - handlers never reach a DB write path.
 import { createHmac } from "node:crypto";
+import { createClient } from "@libsql/client";
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { migrateGatewayStore } from "@server/store/migrations";
 
 import {
   handle,
@@ -397,6 +399,7 @@ describe("public API — writes/ops dispatch through the right transport", () =>
         req: {
           to: { verb: "post", thread: "design" },
           body: "hello thread",
+          metadata: { peerTargets: { originThreadId: "", peers: {} } },
         },
         caller: { name: "erin", project: "default" },
       },
@@ -525,6 +528,7 @@ describe("public API — writes/ops dispatch through the right transport", () =>
         body: {
           to: { verb: "post", thread: "design" },
           body: "hello thread",
+          metadata: { peerTargets: { originThreadId: "", peers: {} } },
         },
         caller: {
           name: "erin",
@@ -532,6 +536,7 @@ describe("public API — writes/ops dispatch through the right transport", () =>
           sessionId: "s_human",
           clientKey: "ck_human",
         },
+        opts: undefined,
       },
     ]);
   });
@@ -624,10 +629,11 @@ describe("public API — reads go to the read-view (NOT the daemon)", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = res.body as Array<{ name: string; members: string[] }>;
+    const body = res.body as Array<{ threadId?: string; name: string; members: string[] }>;
     const names = body.map((t) => t.name);
     expect(names).toContain("design");
     expect(names).toContain("ops");
+    expect(body.find((t) => t.name === "design")?.threadId).toBeTruthy();
     // DM threads are excluded by the read-view.
     expect(names).not.toContain("dm:erin:ben");
   });
@@ -640,6 +646,7 @@ describe("public API — reads go to the read-view (NOT the daemon)", () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
+      threadId: expect.any(String),
       name: "design",
       members: ["ben", "blake", "erin"],
     });
@@ -2011,6 +2018,56 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     ]);
   });
 
+  it("DELETE /api/v1/threads/:name forwards expectedThreadId, rejects malformed values with 400, and maps daemon CONFLICT (-32012) to 409", async () => {
+    const commands = makeCommandSpy({ name: "design", deleted: true });
+
+    const matched = await handle(
+      req({
+        method: "DELETE",
+        path: "/api/v1/threads/design",
+        query: { expectedThreadId: "t_design_1" },
+      }),
+      deps(undefined, commands),
+    );
+    expect(matched.status).toBe(200);
+    expect(commands.calls).toEqual([
+      {
+        kind: COMMAND_KINDS.threadDelete,
+        req: { name: "design", expectedThreadId: "t_design_1" },
+        caller: API_CALLER,
+      },
+    ]);
+
+    for (const bad of ["", "   ", "t_a b", "t_a\nb", "x".repeat(129)]) {
+      const badCommands = makeCommandSpy();
+      const res = await handle(
+        req({
+          method: "DELETE",
+          path: "/api/v1/threads/design",
+          query: { expectedThreadId: bad },
+        }),
+        deps(undefined, badCommands),
+      );
+      expect(res.status).toBe(400);
+      expect(badCommands.calls).toHaveLength(0);
+    }
+
+    const conflictCommands: CommandIntentSender = {
+      submit: async () => {
+        throw new GatewayError(-32012, "conflict: thread:design expectedThreadId mismatch");
+      },
+    };
+    const conflict = await handle(
+      req({
+        method: "DELETE",
+        path: "/api/v1/threads/design",
+        query: { expectedThreadId: "t_stale" },
+      }),
+      deps(undefined, conflictCommands),
+    );
+    expect(conflict.status).toBe(409);
+  });
+
   it("PATCH /api/v1/threads/:name enqueues thread.rename", async () => {
     const commands = makeCommandSpy({ name: "research", previous: "design" });
 
@@ -2355,6 +2412,20 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
       },
     ]);
     expect(res.body).toMatchObject({ name: "alex", previous: "erin" });
+  });
+
+  it("reports Send now only after a positive live daemon capability", async () => {
+    const request = req({ method: "GET", path: "/api/v1/capabilities" });
+    const unavailable = async () => { throw new Error("method not found"); };
+    for (const [sendNowAvailable, sendNow] of [
+      [undefined, false],
+      [unavailable, false],
+      [async () => false, false],
+      [async () => true, true],
+    ] as const) {
+      const capabilities = await handle(request, { ...deps(), sendNowAvailable });
+      expect(capabilities.body).toMatchObject({ features: { sendNow } });
+    }
   });
 
   it("GET /api/v1/capabilities + /api/v1/openapi disclose the REST command spine", async () => {
@@ -2811,5 +2882,281 @@ describe("public API — thin: handlers never reach a DB write path", () => {
     expect(insertSpy).not.toHaveBeenCalled();
     expect(updateSpy).not.toHaveBeenCalled();
     expect(deleteSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("agent metadata canonical read, merge patch, and ETag/If-Match optimistic concurrency", () => {
+  it("returns 400 for an ambiguous metadata name before IPC and keeps stable-ID reads valid", async () => {
+    const canonicalDb = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(canonicalDb);
+      await canonicalDb.batch([
+        `INSERT INTO identities VALUES
+          ('a_one', 'duplicate', NULL, 'agent', 'agent', '{}', 1),
+          ('a_two', 'duplicate', NULL, 'agent', 'agent', '{}', 1)`,
+        `INSERT INTO agent_metadata VALUES
+          ('a_one', '{"role":"worker"}', 1, 1), ('a_two', '{}', 1, 1)`,
+      ], "write");
+      const daemonQuery = vi.fn();
+      const testDeps: ApiDeps = { ...deps(), canonicalDb: () => canonicalDb, daemonQuery };
+      const ambiguous = await handle(req({ path: "/api/v1/agents/duplicate/metadata" }), testDeps);
+      expect(ambiguous.status).toBe(400);
+      expect(ambiguous.body).toMatchObject({ error: { code: "bad_request" } });
+      expect(daemonQuery).not.toHaveBeenCalled();
+      const exact = await handle(req({ path: "/api/v1/agents/a_one/metadata" }), testDeps);
+      expect(exact.status).toBe(200);
+      expect(exact.body).toMatchObject({ agentId: "a_one", metadata: { role: "worker" } });
+    } finally {
+      canonicalDb.close();
+    }
+  });
+
+  it("distinguishes cold metadata upstream failures from not-found and preserves cached fallback", async () => {
+    const canonicalDb = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(canonicalDb);
+      const upstreamStatusCases = [
+        [503, 503],
+        [-32000, 502],
+        [-32003, 404],
+        [404, 404],
+        [-32602, 400],
+      ] as const;
+      for (const [code, status] of upstreamStatusCases) {
+        const daemonQuery = vi.fn(async () => { throw new GatewayError(code, "upstream fixture"); });
+        const response = await handle(req({ path: "/api/v1/agents/a_missing/metadata" }), {
+          ...deps(), canonicalDb: () => canonicalDb, daemonQuery,
+        });
+        expect(response.status).toBe(status);
+        if (status >= 500) expect(JSON.stringify(response.body)).not.toContain("upstream fixture");
+      }
+      const plainFailure = await handle(req({ path: "/api/v1/agents/a_missing/metadata" }), {
+        ...deps(), canonicalDb: () => canonicalDb,
+        daemonQuery: async () => { throw new Error("private transport detail"); },
+      });
+      expect(plainFailure.status).toBe(502);
+      expect(plainFailure.body).toMatchObject({ error: { code: "bad_gateway" } });
+      expect(JSON.stringify(plainFailure.body)).not.toContain("private transport detail");
+      const unavailable = await handle(req({ path: "/api/v1/agents/a_missing/metadata" }), {
+        ...deps(), canonicalDb: () => canonicalDb,
+      });
+      expect(unavailable.status).toBe(503);
+
+      await canonicalDb.execute("INSERT INTO identities VALUES ('a_cached', 'cached', NULL, 'agent', 'agent', '{}', 1)");
+      const cached = await handle(req({ path: "/api/v1/agents/a_cached/metadata" }), {
+        ...deps(), canonicalDb: () => canonicalDb,
+        daemonQuery: async () => { throw new Error("temporarily offline"); },
+      });
+      expect(cached.status).toBe(200);
+      expect(cached.body).toMatchObject({ agentId: "a_cached", metadata: {}, revision: 0 });
+    } finally {
+      canonicalDb.close();
+    }
+  });
+
+  function jsonMergePatch(target: unknown, patch: Record<string, unknown>): Record<string, unknown> {
+    const base = target && typeof target === "object" && !Array.isArray(target)
+      ? { ...(target as Record<string, unknown>) }
+      : {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) {
+        delete base[key];
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        base[key] = jsonMergePatch(base[key], value as Record<string, unknown>);
+      } else {
+        base[key] = value;
+      }
+    }
+    return base;
+  }
+
+  it("reads canonical agent_metadata (never identities.metadata_json), backfills cold rows, and enforces ETag/If-Match", async () => {
+    const canonicalDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(canonicalDb);
+    await canonicalDb.execute({
+      sql: "INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      args: ["a_ada", "ada", null, "agent", "agent", JSON.stringify({ kind: "local.agent", project: "secret-envelope" }), 1],
+    });
+
+    const daemonState = {
+      agentId: "a_ada",
+      metadata: { lens: { project: "nexus" }, other: "keep" } as Record<string, unknown>,
+      revision: 1,
+    };
+
+    const commands: CommandIntentSender = {
+      submit: async (_kind, rawReq) => {
+        const body = rawReq as {
+          id: string;
+          metadata: Record<string, unknown>;
+          expectedRevision?: number;
+        };
+        if (body.expectedRevision !== undefined && body.expectedRevision !== daemonState.revision) {
+          throw new GatewayError(
+            412,
+            `Agent metadata revision mismatch: expected ${body.expectedRevision}, current ${daemonState.revision}`,
+            {
+              code: "precondition_failed",
+              currentRevision: daemonState.revision,
+              etag: `"${daemonState.revision}"`,
+            },
+          );
+        }
+        daemonState.metadata = jsonMergePatch(daemonState.metadata, body.metadata);
+        daemonState.revision += 1;
+        return {
+          entity: "agent",
+          id: body.id,
+          agentId: daemonState.agentId,
+          metadata: daemonState.metadata,
+          revision: daemonState.revision,
+          etag: `"${daemonState.revision}"`,
+        } as never;
+      },
+    };
+
+    const daemonQuery = vi.fn(async (method: string) => {
+      if (method === "metadata.get") {
+        return {
+          entity: "agent",
+          id: "ada",
+          agentId: daemonState.agentId,
+          metadata: daemonState.metadata,
+          revision: daemonState.revision,
+          etag: `"${daemonState.revision}"`,
+        };
+      }
+      throw new Error(`unexpected query ${method}`);
+    });
+
+    const testDeps: ApiDeps = {
+      ...deps(undefined, commands),
+      canonicalDb: () => canonicalDb,
+      daemonQuery: daemonQuery as ApiDeps["daemonQuery"],
+      now: () => 500,
+    };
+
+    // 1. Cold GET backfills from daemon metadata.get into canonical agent_metadata and returns ETag.
+    const coldGet = await handle(req({ method: "GET", path: "/api/v1/agents/ada/metadata" }), testDeps);
+    expect(coldGet.status).toBe(200);
+    expect(coldGet.headers).toEqual({ ETag: '"1"' });
+    expect(coldGet.body).toEqual({
+      entity: "agent",
+      id: "ada",
+      agentId: "a_ada",
+      metadata: { lens: { project: "nexus" }, other: "keep" },
+      revision: 1,
+      etag: '"1"',
+    });
+    expect(coldGet.body).not.toHaveProperty("hasAuthoritativeRow");
+    expect(daemonQuery).toHaveBeenCalledTimes(1);
+
+    // 2. Warm GET reads directly from canonical agent_metadata without hitting daemon again.
+    const warmGet = await handle(req({ method: "GET", path: "/api/v1/agents/a_ada/metadata" }), testDeps);
+    expect(warmGet.status).toBe(200);
+    expect(warmGet.headers).toEqual({ ETag: '"1"' });
+    expect(daemonQuery).toHaveBeenCalledTimes(1);
+
+    // 3. Simulate concurrent sibling write on daemon (bumping revision to 2), then PATCH with stale If-Match "1" -> 412.
+    daemonState.metadata = jsonMergePatch(daemonState.metadata, { lens: { sibling: "concurrent" } });
+    daemonState.revision = 2;
+
+    const stalePatch = await handle(
+      req({
+        method: "PATCH",
+        path: "/api/v1/agents/a_ada/metadata",
+        headers: { "If-Match": '"1"' },
+        body: { metadata: { lens: { jobRole: "reviewer" } } },
+      }),
+      testDeps,
+    );
+    expect(stalePatch.status).toBe(412);
+    expect(stalePatch.headers).toEqual({ ETag: '"2"' });
+    expect(stalePatch.body).toEqual({
+      error: {
+        code: "precondition_failed",
+        message: "Agent metadata revision mismatch: expected 1, current 2",
+        currentRevision: 2,
+        etag: '"2"',
+      },
+    });
+
+    // 4. Retry with current ETag W/"2" -> succeeds, preserves sibling keys, updates canonical DB read-your-writes.
+    const okPatch = await handle(
+      req({
+        method: "PATCH",
+        path: "/api/v1/agents/a_ada/metadata",
+        headers: { "if-match": 'W/"2"' },
+        body: { metadata: { lens: { jobRole: "reviewer" } } },
+      }),
+      testDeps,
+    );
+    expect(okPatch.status).toBe(200);
+    expect(okPatch.headers).toEqual({ ETag: '"3"' });
+    expect(okPatch.body).toEqual({
+      entity: "agent",
+      id: "a_ada",
+      agentId: "a_ada",
+      metadata: { lens: { project: "nexus", sibling: "concurrent", jobRole: "reviewer" }, other: "keep" },
+      revision: 3,
+      etag: '"3"',
+    });
+
+    const readAfterWrite = await handle(req({ method: "GET", path: "/api/v1/agents/ada/metadata" }), testDeps);
+    expect(readAfterWrite.status).toBe(200);
+    expect(readAfterWrite.headers).toEqual({ ETag: '"3"' });
+    expect(readAfterWrite.body).toMatchObject({
+      metadata: { lens: { project: "nexus", sibling: "concurrent", jobRole: "reviewer" }, other: "keep" },
+      revision: 3,
+      etag: '"3"',
+    });
+
+    // 5. PATCH with {"lens":{"jobRole":null}} clears jobRole while preserving siblings.
+    const clearPatch = await handle(
+      req({
+        method: "PATCH",
+        path: "/api/v1/agents/a_ada/metadata",
+        body: { metadata: { lens: { jobRole: null } }, expectedRevision: 3 },
+      }),
+      testDeps,
+    );
+    expect(clearPatch.status).toBe(200);
+    expect(clearPatch.headers).toEqual({ ETag: '"4"' });
+    expect(clearPatch.body).toMatchObject({
+      metadata: { lens: { project: "nexus", sibling: "concurrent" }, other: "keep" },
+      revision: 4,
+      etag: '"4"',
+    });
+
+    // 6. Reject non-object metadata, malformed If-Match, and mismatched If-Match vs expectedRevision with 400 invalid_params.
+    const nonObject = await handle(
+      req({ method: "PATCH", path: "/api/v1/agents/a_ada/metadata", body: { metadata: ["nope"] } }),
+      testDeps,
+    );
+    expect(nonObject).toMatchObject({ status: 400, body: { error: { code: "invalid_params" } } });
+
+    const badIfMatch = await handle(
+      req({
+        method: "PATCH",
+        path: "/api/v1/agents/a_ada/metadata",
+        headers: { "if-match": '"not-an-int"' },
+        body: { metadata: { a: 1 } },
+      }),
+      testDeps,
+    );
+    expect(badIfMatch).toMatchObject({ status: 400, body: { error: { code: "invalid_params" } } });
+
+    const mismatch = await handle(
+      req({
+        method: "PATCH",
+        path: "/api/v1/agents/a_ada/metadata",
+        headers: { "if-match": '"4"' },
+        body: { metadata: { a: 1 }, expectedRevision: 3 },
+      }),
+      testDeps,
+    );
+    expect(mismatch).toMatchObject({ status: 400, body: { error: { code: "invalid_params" } } });
+
+    canonicalDb.close();
   });
 });

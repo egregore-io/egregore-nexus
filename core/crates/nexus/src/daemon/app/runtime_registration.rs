@@ -127,7 +127,8 @@ impl AppState {
     /// as itself —
     /// its OUTBOUND. The client key is the stored per-runtime secret from [`AppState::bind_member`],
     /// not the raw session id and not ambient shell state.
-    pub(crate) fn agent_launch_ctx(
+    #[doc(hidden)]
+    pub fn agent_launch_ctx(
         &self,
         agent_id: &str,
         name: Option<&str>,
@@ -154,12 +155,25 @@ impl AppState {
         let (dir, private_cwd) = resolve_agent_launch_cwd(agent_id, name, cwd);
         ensure_agent_launch_cwd(&dir, private_cwd);
 
-        let path = match std::env::var("PATH") {
-            Ok(p) if !exe_dir.is_empty() => format!("{exe_dir}:{p}"),
-            Ok(p) => p,
-            Err(_) => exe_dir.clone(),
+        let path = {
+            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+            if !exe_dir.is_empty() {
+                dirs.push(std::path::PathBuf::from(&exe_dir));
+            }
+            if let Some(existing) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&existing));
+            }
+            std::env::join_paths(dirs)
+                .map(|joined| joined.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_else(|_| exe_dir.clone()))
         };
-        let mut env = vec![
+        let resolved_memory = self.resolved_agent_memory(harness_token(&kind), Some(agent_id));
+        let mut env: Vec<(String, String)> = resolved_memory
+            .env
+            .into_iter()
+            .filter(|(k, v)| nexus_common::validate_launch_env_entry(k, v).is_ok())
+            .collect();
+        env.extend([
             ("NEXUS_AGENT_ID".to_string(), agent_id.to_string()),
             ("NEXUS_CLIENT_KEY".to_string(), client_key.to_string()),
             ("NEXUS_PROJECT".to_string(), project.to_string()),
@@ -171,7 +185,7 @@ impl AppState {
             // daemon environment can never elevate a spawned agent (B21 — admin is assigned via
             // `admin grant-tier`, never inherited or defaulted).
             ("NEXUS_TIER".to_string(), String::new()),
-        ];
+        ]);
         if let Some(name) = name {
             env.push(("NEXUS_NAME".to_string(), name.to_string()));
         }
@@ -381,6 +395,11 @@ impl AppState {
         Ok(())
     }
 
+    /// Read-only handle to the in-memory realtime wake registry when loop wiring is installed.
+    pub fn wake_registry(&self) -> Option<&nexus_dispatch::AgentRegistry> {
+        self.loop_wiring.as_ref().map(|w| &w.registry)
+    }
+
     /// Bridge a self-/admin-pause into the realtime wake state so the wake policy actually holds a
     /// paused agent (spec §2.4). `IdentityPort::status` persists the `paused` flag, but the bus's
     /// `enqueue` consults the in-memory [`AgentRegistry`] — so without this bridge a "paused" agent
@@ -390,6 +409,19 @@ impl AppState {
     /// (mock-port tests).
     pub fn apply_pause_state(&self, session: &SessionId, paused: bool) {
         let Some(w) = &self.loop_wiring else { return };
+        if paused {
+            w.registry.set(session, nexus_dispatch::AgentState::Paused);
+        } else {
+            w.registry.set(session, nexus_dispatch::AgentState::Idle);
+            w.bell.ring(session);
+        }
+    }
+
+    /// Locked counterpart of [`apply_pause_state`] coordinated under `presence_transition` so
+    /// concurrent `AlreadyLive` offline-hold repairs cannot race pause/resume registry updates.
+    pub async fn apply_pause_state_locked(&self, session: &SessionId, paused: bool) {
+        let Some(w) = &self.loop_wiring else { return };
+        let _transition = w.store.lock_presence_transition().await;
         if paused {
             w.registry.set(session, nexus_dispatch::AgentState::Paused);
         } else {

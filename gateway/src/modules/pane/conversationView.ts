@@ -24,6 +24,12 @@ export interface ConversationView {
   glyph?: string;
   /** A leading presence dot (DMs). Mutually exclusive with `glyph`. */
   presence?: PresenceValue;
+  /** Home node when the DM peer is a remote agent (`name@node`). */
+  remoteNode?: string;
+  /** Peer nodes this channel is shared with (mirrored over the link), with link state. */
+  sharedWith?: Array<{ node: string; unreachable: boolean }>;
+  /** When set, the composer refuses to send and shows this reason (e.g. link down). */
+  composerDisabledReason?: string;
   faces?: Face[];
   /** Composer chrome. */
   composerPlaceholder?: string;

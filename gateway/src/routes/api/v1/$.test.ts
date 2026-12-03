@@ -12,18 +12,25 @@ import { seedDb } from "@drizzle/__mocks__/seedDb";
 import { registerHuman } from "@server/identity/human";
 import { currentBearer, issueBearerToken } from "@server/identity/bearer";
 import type { CommandIntentSender, MessagePostSender } from "@server/api/http";
-import { AGENT_ATTACH_SCOPE } from "@server/auth/principal";
+import { AGENT_ATTACH_SCOPE, AGENT_LIFECYCLE_SCOPE } from "@server/auth/principal";
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { migrateGatewayStore } from "@server/store/migrations";
 import { Kind, Locality, Tier } from "@shared/types";
 // The chokepoint must expose a `makeDispatch` factory for DI; we test that.
 import { makeDispatch } from "./$";
+import { makeLoginHandler } from "../login";
+import { runWithSocketLocality } from "@server/auth/requestIdentity";
+import type { PeerLinkManager } from "@server/peer/manager";
+import { PeerRelay } from "@server/peer/relay";
 
-vi.mock("node:child_process", () => ({
-  spawn: vi.fn(() => {
-    throw new Error("CLI spawn should not be used by Message Post route wiring");
-  }),
-}));
+vi.mock("node:child_process", async importOriginal => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return { ...original,
+    spawn: vi.fn(() => {
+      throw new Error("CLI spawn should not be used by Message Post route wiring");
+    }),
+  };
+});
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -213,6 +220,208 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it("exposes live degraded and recovered projection status on GET /api/v1/projection/status and /api/v1/health", async () => {
+    const canonicalDb = await makeCanonicalDb();
+    let currentStatus = {
+      status: "degraded" as "ok" | "degraded",
+      lastError: "sqlite_full" as string | null,
+      since: 1_700_000_000_000 as number | null,
+      throughSeq: 41 as number | null,
+      daemonEpoch: "boot-1" as string | null,
+      consecutiveFailures: 3,
+    };
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "remote",
+      projectionStatus: () => ({ ...currentStatus }),
+    });
+
+    const degradedRes = await dispatch(new Request("http://localhost/api/v1/projection/status"));
+    expect(degradedRes.status).toBe(200);
+    expect(await degradedRes.json()).toEqual({
+      status: "degraded",
+      lastError: "sqlite_full",
+      since: 1_700_000_000_000,
+      throughSeq: 41,
+      daemonEpoch: "boot-1",
+      consecutiveFailures: 3,
+    });
+
+    const degradedHealth = await dispatch(new Request("http://localhost/api/v1/health"));
+    expect(degradedHealth.status).toBe(200);
+    expect(await degradedHealth.json()).toMatchObject({
+      status: "ok",
+      store: "gateway",
+      projection: {
+        status: "degraded",
+        lastError: "sqlite_full",
+        since: 1_700_000_000_000,
+        throughSeq: 41,
+      },
+    });
+
+    currentStatus = {
+      status: "ok",
+      lastError: null,
+      since: null,
+      throughSeq: 44,
+      daemonEpoch: "boot-1",
+      consecutiveFailures: 0,
+    };
+
+    const recoveredRes = await dispatch(new Request("http://localhost/api/v1/projection/status"));
+    expect(recoveredRes.status).toBe(200);
+    expect(await recoveredRes.json()).toEqual({
+      status: "ok",
+      lastError: null,
+      since: null,
+      throughSeq: 44,
+      daemonEpoch: "boot-1",
+      consecutiveFailures: 0,
+    });
+  });
+
+  it("exposes sanitized short-class hook status on GET /api/v1/hooks/status and /api/v1/health without leaking paths, SQL, or message bodies", async () => {
+    const canonicalDb = await makeCanonicalDb();
+    let currentHookStatus = {
+      status: "degraded" as "ok" | "degraded",
+      lastError: "SQLITE_FULL at /home/private/gateway.db running INSERT INTO bus_messages VALUES ('secret-body-text')" as string | null,
+      since: 1_700_000_000_000 as number | null,
+      consecutiveFailures: 2,
+      pendingReceipts: 3,
+      abandonedReceipts: 0,
+    };
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "remote",
+      hookStatus: () => ({ ...currentHookStatus }),
+    });
+
+    const degradedRes = await dispatch(new Request("http://localhost/api/v1/hooks/status"));
+    expect(degradedRes.status).toBe(200);
+    const degradedBody = await degradedRes.json();
+    expect(degradedBody).toEqual({
+      status: "degraded",
+      lastError: "hook_receipt_error",
+      since: 1_700_000_000_000,
+      consecutiveFailures: 2,
+      pendingReceipts: 3,
+      abandonedReceipts: 0,
+    });
+    const degradedText = JSON.stringify(degradedBody);
+    expect(degradedText).not.toContain("/home/private/gateway.db");
+    expect(degradedText).not.toContain("INSERT INTO bus_messages");
+    expect(degradedText).not.toContain("secret-body-text");
+
+    const healthRes = await dispatch(new Request("http://localhost/api/v1/health"));
+    expect(healthRes.status).toBe(200);
+    const healthBody = await healthRes.json();
+    expect(healthBody).toMatchObject({
+      status: "ok",
+      store: "gateway",
+      hooks: {
+        status: "degraded",
+        lastError: "hook_receipt_error",
+        since: 1_700_000_000_000,
+        consecutiveFailures: 2,
+        pendingReceipts: 3,
+        abandonedReceipts: 0,
+      },
+    });
+    const healthText = JSON.stringify(healthBody);
+    expect(healthText).not.toContain("/home/private/gateway.db");
+    expect(healthText).not.toContain("INSERT INTO bus_messages");
+    expect(healthText).not.toContain("secret-body-text");
+
+    currentHookStatus = {
+      status: "ok",
+      lastError: null,
+      since: null,
+      consecutiveFailures: 0,
+      pendingReceipts: 0,
+      abandonedReceipts: 52,
+    };
+    const recoveredRes = await dispatch(new Request("http://localhost/api/v1/hooks/status"));
+    expect(recoveredRes.status).toBe(200);
+    expect(await recoveredRes.json()).toEqual({
+      status: "ok",
+      lastError: null,
+      since: null,
+      consecutiveFailures: 0,
+      pendingReceipts: 0,
+      abandonedReceipts: 52,
+    });
+  });
+
+  it("never leaks raw sentinels on any unauthenticated status or health endpoint (including 503 store failure)", async () => {
+    const sentinel = "SECRET_STATUS_SENTINEL_777";
+    const fakePath = "/home/private/.nexus/gateway.db";
+    const fakeSql = "SELECT secret_col FROM bus_messages";
+    const canonicalDb = await makeCanonicalDb();
+
+    const dispatch200 = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "remote",
+      projectionStatus: () => ({
+        status: "degraded",
+        lastError: `SQLITE_FULL at ${fakePath} running ${fakeSql} ${sentinel}`,
+        since: 1_700_000_000_000,
+        throughSeq: 12,
+        daemonEpoch: "boot-1",
+        consecutiveFailures: 2,
+      }),
+      hookStatus: () => ({
+        status: "degraded",
+        lastError: `SQLITE_BUSY at ${fakePath} running ${fakeSql} ${sentinel}`,
+        since: 1_700_000_000_000,
+        consecutiveFailures: 1,
+        pendingReceipts: 1,
+      }),
+    });
+
+    for (const url of [
+      "http://localhost/api/v1/projection/status",
+      "http://localhost/api/v1/hooks/status",
+      "http://localhost/api/v1/health",
+    ]) {
+      const res = await dispatch200(new Request(url));
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).not.toContain(sentinel);
+      expect(text).not.toContain(fakePath);
+      expect(text).not.toContain(fakeSql);
+    }
+
+    const brokenDb = {
+      execute: async () => {
+        throw Object.assign(
+          new Error(`SQLITE_FULL at ${fakePath} running ${fakeSql} ${sentinel}`),
+          { code: "SQLITE_FULL" },
+        );
+      },
+    } as unknown as Client;
+    const dispatch503 = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => brokenDb,
+      authMode: "remote",
+    });
+    const res503 = await dispatch503(new Request("http://localhost/api/v1/health"));
+    expect(res503.status).toBe(503);
+    const body503 = await res503.json();
+    expect(body503).toEqual({
+      status: "degraded",
+      store: "unreachable",
+      detail: "sqlite_full",
+    });
+    const text503 = JSON.stringify(body503);
+    expect(text503).not.toContain(sentinel);
+    expect(text503).not.toContain(fakePath);
+    expect(text503).not.toContain(fakeSql);
+  });
+
   it("writes a command intent with human identity when a valid nexus_human cookie is present", async () => {
     // Seed a human session so currentHuman resolves.
     const { commands: seedCommands } = makeCommandCapture();
@@ -268,6 +477,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       to: { verb: "post", thread: "backend" },
       body: "hello",
       idempotencyKey: "web:post:backend:client-1",
+      metadata: { peerTargets: { originThreadId: "", peers: {} } },
     });
   });
 
@@ -982,7 +1192,11 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
     expect(send.status).toBe(201);
     expect(messagePost.send).toHaveBeenCalledWith(
-      { to: { verb: "post", thread: "backend" }, body: "bearer send" },
+      {
+        to: { verb: "post", thread: "backend" },
+        body: "bearer send",
+        metadata: { peerTargets: { originThreadId: "", peers: {} } },
+      },
       expect.objectContaining({
         name: "machine-owner",
         credentialFacet: "machine",
@@ -1346,6 +1560,106 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
     ]);
   });
 
+  it("mints and refreshes launch authority without granting lifecycle or admin access", async () => {
+    const { commands, calls } = makeCommandCapture();
+    const dispatch = makeDispatch({ db: async () => db, commands, authMode: "local" });
+    function request(method: string, path: string, body?: object, token?: string) {
+      return dispatch(new Request(`http://localhost${path}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      }));
+    }
+    async function mint(scopes: string[]) {
+      const response = await request("POST", "/api/v1/auth/operator-token", {
+        name: "launch-operator", scopes,
+      });
+      expect(response.status).toBe(201);
+      return await response.json() as { accessToken: string; refreshToken: string; scopes: string[] };
+    }
+
+    const launch = await mint(["agent:launch"]);
+    const lifecycle = await mint(["agent:lifecycle"]);
+    expect(launch.scopes).toEqual(["agent:launch"]);
+    const body = { kind: "claude", name: "fixture-launch" };
+    expect((await request("POST", "/api/v1/agents", body, lifecycle.accessToken)).status).toBe(403);
+    expect((await request("DELETE", "/api/v1/agents/a_fixture?delete=1", undefined, launch.accessToken)).status).toBe(403);
+    expect((await request("POST", "/api/v1/agents/a_fixture/tier", { tier: "admin" }, launch.accessToken)).status).toBe(403);
+    expect((await request("POST", "/api/v1/agents", body, launch.accessToken)).status).toBe(201);
+
+    const refresh = await request("POST", "/api/v1/auth/tokens/refresh", {
+      refreshToken: launch.refreshToken, scopes: ["admin:*", "agent:lifecycle"],
+    });
+    expect(refresh.status).toBe(201);
+    const rotated = await refresh.json() as { accessToken: string; scopes: string[] };
+    expect(rotated.scopes).toEqual(["agent:launch"]);
+    expect((await request("POST", "/api/v1/agents", body, launch.accessToken)).status).toBe(401);
+    expect((await request("POST", "/api/v1/agents", body, rotated.accessToken)).status).toBe(201);
+    expect(calls.filter((call) => call.kind === "admin.spawn")).toHaveLength(2);
+    expect(calls.filter((call) => call.kind !== "admin.spawn")).toEqual([]);
+  });
+
+  it("lets an agent:lifecycle credential kill, evict and delete an agent without admin:*", async () => {
+    const { commands: seedCommands } = makeCommandCapture();
+    let idSeq = 0;
+    const { cookieToken } = await registerHuman({ name: "lifecycle-owner", password: "pw" }, {
+      db,
+      commands: seedCommands,
+      genId: () => `id_lifecycle_${++idSeq}`,
+      now: () => 1_000_000,
+    });
+    const { commands, calls } = makeCommandCapture();
+    const dispatch = makeDispatch({
+      db: async () => db,
+      commands,
+      authMode: "remote",
+      now: () => 2_000_000,
+      genId: () => `lifecycle_${++idSeq}`,
+      randomSecret: (prefix) => `${prefix}_secret_${++idSeq}`,
+    });
+
+    async function issue(scopes: string[]): Promise<string> {
+      const res = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: `nexus_human=${cookieToken}; nexus_csrf=csrf-lifecycle`,
+          "x-nexus-csrf": "csrf-lifecycle",
+        },
+        body: JSON.stringify({ scopes }),
+      }));
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { accessToken: string }).accessToken;
+    }
+    const lifecycle = await issue([AGENT_LIFECYCLE_SCOPE]);
+    const control = await issue(["message:read", "message:send", "agent:read", "agent:configure"]);
+    const del = (bearer: string, query: string) =>
+      dispatch(new Request(`http://localhost/api/v1/agents/a_ben?${query}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${bearer}` },
+      }));
+
+    for (const query of ["delete=1", "evict=1", "kill=1"]) {
+      expect((await del(lifecycle, query)).status).toBe(200);
+    }
+    const denied = await del(control, "delete=1");
+    expect(denied.status).toBe(403);
+    await expect(denied.json()).resolves.toEqual({
+      error: { code: "forbidden", message: `missing required scope: ${AGENT_LIFECYCLE_SCOPE}` },
+    });
+    // The narrow scope stops at lifecycle: other agent admin routes still need admin:*.
+    const tier = await dispatch(new Request("http://localhost/api/v1/agents/a_ben/tier", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${lifecycle}` },
+      body: JSON.stringify({ tier: "admin" }),
+    }));
+    expect(tier.status).toBe(403);
+    expect(calls.map((call) => call.kind)).toEqual(["admin.delete", "admin.evict", "admin.remove"]);
+  });
+
   it("allows authenticated metadata writes without a route scope", async () => {
     const { commands: seedCommands } = makeCommandCapture();
     let idSeq = 0;
@@ -1518,5 +1832,511 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       body: JSON.stringify({ to: { verb: "post", thread: "backend" }, body: "revoked" }),
     }));
     expect(afterRevoke.status).toBe(401);
+  });
+
+  it("forwards ETag header on agent metadata 200 and 412 responses", async () => {
+    const canonicalDb = createClient({ url: ":memory:" });
+    const { migrateGatewayStore } = await import("@server/store/migrations");
+    await migrateGatewayStore(canonicalDb);
+    await canonicalDb.execute({
+      sql: "INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      args: ["a_ada", "ada", null, "agent", "agent", JSON.stringify({ kind: "local.agent" }), 1],
+    });
+    await canonicalDb.execute({
+      sql: "INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES (?, ?, ?, ?)",
+      args: ["a_ada", JSON.stringify({ lens: { jobRole: "qa" } }), 2, 1],
+    });
+
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "local",
+      commands: {
+        submit: async () => {
+          const { GatewayError } = await import("@server/api/http");
+          throw new GatewayError(412, "Agent metadata revision mismatch: expected 1, current 2", {
+            code: "precondition_failed",
+            currentRevision: 2,
+            etag: '"2"',
+          });
+        },
+      },
+    });
+
+    const getRes = await dispatch(new Request("http://localhost/api/v1/agents/a_ada/metadata"));
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("etag")).toBe('"2"');
+    expect(await getRes.json()).toEqual({
+      entity: "agent",
+      id: "a_ada",
+      agentId: "a_ada",
+      metadata: { lens: { jobRole: "qa" } },
+      revision: 2,
+      etag: '"2"',
+    });
+
+    const patchRes = await dispatch(
+      new Request("http://localhost/api/v1/agents/a_ada/metadata", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "if-match": '"1"',
+        },
+        body: JSON.stringify({ metadata: { lens: { jobRole: "lead" } } }),
+      }),
+    );
+    expect(patchRes.status).toBe(412);
+    expect(patchRes.headers.get("etag")).toBe('"2"');
+    expect(await patchRes.json()).toEqual({
+      error: {
+        code: "precondition_failed",
+        message: "Agent metadata revision mismatch: expected 1, current 2",
+        currentRevision: 2,
+        etag: '"2"',
+      },
+    });
+
+    canonicalDb.close();
+  });
+
+  it("restricts /api/v1/links* to local operator or loopback-created local human admin and refuses remote human sessions 403", async () => {
+    const canonicalDb = await makeCanonicalDb();
+    try {
+      const { commands } = makeCommandCapture();
+      const peerLinks = () => ({
+        localNodeName: "relay",
+        localOwnerName: "earl",
+        localFingerprint: "fp_relay",
+        listLinks: async () => [],
+        getActiveSessionPresence: () => false,
+        createInvite: async () => ({
+          inviteCode: "nxinvite_loopback",
+          token: "nxlink_loopback",
+          expiresAt: Date.now() + 60_000,
+        }),
+        inspectInviteToken: async () => ({ status: "invalid" as const }),
+      } as unknown as PeerLinkManager);
+
+      const localDispatch = makeDispatch({
+        db: async () => db,
+        canonicalDb: () => canonicalDb,
+        authMode: "local-operator",
+        requireLocalSocket: true,
+        commands,
+        peerLinks,
+      });
+
+      const localOperatorRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () => localDispatch(new Request("http://127.0.0.1:4100/api/v1/links")),
+      );
+      expect(localOperatorRes.status).toBe(200);
+
+      let seq = 0;
+      const loginHandler = makeLoginHandler({
+        db: async () => db,
+        commands,
+        genId: () => `lb_${++seq}`,
+        now: () => 2_000_000,
+        authMode: "remote-human",
+        env: { NEXUS_PUBLIC_URL: "https://node.egregorelabs.io" },
+      });
+
+      // 1. Operator SSHed into the relay node bootstraps an admin via direct loopback POST /api/login.
+      const loopbackLogin = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          loginHandler(new Request("http://127.0.0.1:4100/api/login", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ name: "earl", password: "relay-admin-pw" }),
+          })),
+      );
+      expect(loopbackLogin.status).toBe(200);
+      const loopbackBody = (await loopbackLogin.json()) as { csrfToken: string };
+      const loopbackToken = loopbackLogin.headers
+        .getSetCookie()
+        .find((c) => c.startsWith("nexus_human="))!
+        .split(";")[0]!
+        .slice("nexus_human=".length);
+
+      const remoteDispatch = makeDispatch({
+        db: async () => db,
+        canonicalDb: () => canonicalDb,
+        authMode: "remote-human",
+        requireLocalSocket: true,
+        now: () => 2_000_000,
+        commands,
+        peerLinks,
+      });
+
+      // 2. Loopback-bootstrapped human admin can manage /api/v1/links* over direct loopback.
+      const loopbackLinksGet = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/links", {
+            headers: { cookie: `nexus_human=${loopbackToken}` },
+          })),
+      );
+      expect(loopbackLinksGet.status).toBe(200);
+
+      const loopbackInvitePost = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/links/invites", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie: `nexus_human=${loopbackToken}; nexus_csrf=${loopbackBody.csrfToken}`,
+              "x-nexus-csrf": loopbackBody.csrfToken,
+            },
+            body: JSON.stringify({ mode: "owner" }),
+          })),
+      );
+      expect(loopbackInvitePost.status).toBe(201);
+
+      // 3. Replaying that loopback session through Traefik (x-forwarded-* present) is refused 403.
+      const replayedViaProxy = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: true },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/links", {
+            headers: {
+              cookie: `nexus_human=${loopbackToken}`,
+              "x-forwarded-for": "203.0.113.5",
+              "x-forwarded-proto": "https",
+            },
+          })),
+      );
+      expect(replayedViaProxy.status).toBe(403);
+
+      // 4. A remote human session logged in through Traefik is refused 403 on all /api/v1/links* routes.
+      const remoteLogin = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: true },
+        () =>
+          loginHandler(new Request("http://127.0.0.1:4100/api/login", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-forwarded-for": "203.0.113.5",
+              "x-forwarded-proto": "https",
+            },
+            body: JSON.stringify({ name: "earl", password: "relay-admin-pw" }),
+          })),
+      );
+      expect(remoteLogin.status).toBe(200);
+      const remoteLoginBody = (await remoteLogin.json()) as { csrfToken: string };
+      const remoteToken = remoteLogin.headers
+        .getSetCookie()
+        .find((c) => c.startsWith("nexus_human="))!
+        .split(";")[0]!
+        .slice("nexus_human=".length);
+
+      for (const [method, path, body] of [
+        ["GET", "/api/v1/links", undefined],
+        ["POST", "/api/v1/links/invites", { mode: "owner" }],
+        ["POST", "/api/v1/links/box2/approve", undefined],
+        ["POST", "/api/v1/links/box2/refuse", undefined],
+        ["POST", "/api/v1/links/box2/grants", { subjectKind: "agent", subjectId: "a_1" }],
+        ["GET", "/api/v1/links/box2/threads", undefined],
+      ] as const) {
+        const res = await runWithSocketLocality(
+          { remoteAddress: "127.0.0.1", forwarded: true },
+          () =>
+            remoteDispatch(new Request(`http://127.0.0.1:4100${path}`, {
+              method,
+              headers: {
+                ...(body ? { "content-type": "application/json" } : {}),
+                cookie: `nexus_human=${remoteToken}; nexus_csrf=${remoteLoginBody.csrfToken}`,
+                "x-nexus-csrf": remoteLoginBody.csrfToken,
+                "x-forwarded-for": "203.0.113.5",
+                "x-forwarded-proto": "https",
+              },
+              ...(body ? { body: JSON.stringify(body) } : {}),
+            })),
+        );
+        expect(res.status).toBe(403);
+      }
+
+      // Even if a remote-created session cookie is presented directly on loopback, it stays refused 403.
+      const remoteCookieOnLoopback = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/links", {
+            headers: { cookie: `nexus_human=${remoteToken}` },
+          })),
+      );
+      expect(remoteCookieOnLoopback.status).toBe(403);
+
+      // 5. External human bearer and agent admin bearer are also refused 403, while peer invite-preview stays open.
+      const externalHumanBearer = await issueBearerToken(
+        {
+          actor: {
+            name: "remote-bearer",
+            project: "default",
+            kind: Kind.Human,
+            locality: Locality.External,
+            tier: Tier.Admin,
+            scopes: ["admin:*"],
+          },
+          scopes: ["admin:*"],
+        },
+        { db, now: () => 2_000_000 },
+      );
+      const externalRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/links", {
+            headers: { authorization: `Bearer ${externalHumanBearer.accessToken}` },
+          })),
+      );
+      expect(externalRes.status).toBe(403);
+
+      const agentAdminBearer = await issueBearerToken(
+        {
+          actor: {
+            name: "ada",
+            agentId: "a_ada",
+            project: "default",
+            kind: Kind.Agent,
+            locality: Locality.Local,
+            tier: Tier.Admin,
+            scopes: ["admin:*"],
+          },
+          scopes: ["admin:*"],
+        },
+        { db, now: () => 2_000_000 },
+      );
+      const agentRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/links", {
+            headers: { authorization: `Bearer ${agentAdminBearer.accessToken}` },
+          })),
+      );
+      expect(agentRes.status).toBe(403);
+
+      const invitePreviewRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: true },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/peer/invite-preview", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie: `nexus_human=${remoteToken}; nexus_csrf=${remoteLoginBody.csrfToken}`,
+              "x-nexus-csrf": remoteLoginBody.csrfToken,
+              "x-forwarded-for": "203.0.113.5",
+            },
+            body: JSON.stringify({ token: "nxinvite_invalid" }),
+          })),
+      );
+      expect(invitePreviewRes.status).toBe(400);
+    } finally {
+      canonicalDb.close();
+    }
+  });
+
+  it("restricts /api/v1/relay* to local operator or loopback-created local human admin and refuses remote human sessions 403", async () => {
+    const canonicalDb = await makeCanonicalDb();
+    const relay = new PeerRelay({ db: () => canonicalDb, enabled: true });
+    await relay.start();
+    try {
+      const { commands } = makeCommandCapture();
+      const localDispatch = makeDispatch({
+        db: async () => db,
+        canonicalDb: () => canonicalDb,
+        authMode: "local-operator",
+        requireLocalSocket: true,
+        commands,
+        peerRelay: () => relay,
+      });
+
+      const localStatusRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () => localDispatch(new Request("http://127.0.0.1:4100/api/v1/relay/status")),
+      );
+      expect(localStatusRes.status).toBe(200);
+
+      let seq = 0;
+      const loginHandler = makeLoginHandler({
+        db: async () => db,
+        commands,
+        genId: () => `relay_lb_${++seq}`,
+        now: () => 2_000_000,
+        authMode: "remote-human",
+        env: { NEXUS_PUBLIC_URL: "https://node.egregorelabs.io" },
+      });
+
+      const loopbackLogin = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          loginHandler(new Request("http://127.0.0.1:4100/api/login", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ name: "earl", password: "relay-admin-pw" }),
+          })),
+      );
+      expect(loopbackLogin.status).toBe(200);
+      const loopbackBody = (await loopbackLogin.json()) as { csrfToken: string };
+      const loopbackToken = loopbackLogin.headers
+        .getSetCookie()
+        .find((c) => c.startsWith("nexus_human="))!
+        .split(";")[0]!
+        .slice("nexus_human=".length);
+
+      const remoteDispatch = makeDispatch({
+        db: async () => db,
+        canonicalDb: () => canonicalDb,
+        authMode: "remote-human",
+        requireLocalSocket: true,
+        now: () => 2_000_000,
+        commands,
+        peerRelay: () => relay,
+      });
+
+      const createRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/relay/members", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              cookie: `nexus_human=${loopbackToken}; nexus_csrf=${loopbackBody.csrfToken}`,
+              "x-nexus-csrf": loopbackBody.csrfToken,
+            },
+            body: JSON.stringify({ label: "laptop" }),
+          })),
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as { member: { memberId: string } };
+
+      const listRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/relay/members", {
+            headers: { cookie: `nexus_human=${loopbackToken}` },
+          })),
+      );
+      expect(listRes.status).toBe(200);
+
+      // Remote-created session via Traefik is refused 403 across all /api/v1/relay* routes,
+      // including when replayed directly on loopback.
+      const remoteLogin = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: true },
+        () =>
+          loginHandler(new Request("http://127.0.0.1:4100/api/login", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-forwarded-for": "203.0.113.5",
+              "x-forwarded-proto": "https",
+            },
+            body: JSON.stringify({ name: "earl", password: "relay-admin-pw" }),
+          })),
+      );
+      expect(remoteLogin.status).toBe(200);
+      const remoteLoginBody = (await remoteLogin.json()) as { csrfToken: string };
+      const remoteToken = remoteLogin.headers
+        .getSetCookie()
+        .find((c) => c.startsWith("nexus_human="))!
+        .split(";")[0]!
+        .slice("nexus_human=".length);
+
+      for (const [method, path, body] of [
+        ["GET", "/api/v1/relay/members", undefined],
+        ["GET", "/api/v1/relay/status", undefined],
+        ["POST", "/api/v1/relay/members", { label: "blocked" }],
+        ["DELETE", `/api/v1/relay/members/${created.member.memberId}`, undefined],
+      ] as const) {
+        const proxiedRes = await runWithSocketLocality(
+          { remoteAddress: "127.0.0.1", forwarded: true },
+          () =>
+            remoteDispatch(new Request(`http://127.0.0.1:4100${path}`, {
+              method,
+              headers: {
+                ...(body ? { "content-type": "application/json" } : {}),
+                cookie: `nexus_human=${remoteToken}; nexus_csrf=${remoteLoginBody.csrfToken}`,
+                "x-nexus-csrf": remoteLoginBody.csrfToken,
+                "x-forwarded-for": "203.0.113.5",
+                "x-forwarded-proto": "https",
+              },
+              ...(body ? { body: JSON.stringify(body) } : {}),
+            })),
+        );
+        expect(proxiedRes.status).toBe(403);
+
+        const remoteCookieOnLoopback = await runWithSocketLocality(
+          { remoteAddress: "127.0.0.1", forwarded: false },
+          () =>
+            remoteDispatch(new Request(`http://127.0.0.1:4100${path}`, {
+              method,
+              headers: {
+                ...(body ? { "content-type": "application/json" } : {}),
+                cookie: `nexus_human=${remoteToken}; nexus_csrf=${remoteLoginBody.csrfToken}`,
+                "x-nexus-csrf": remoteLoginBody.csrfToken,
+              },
+              ...(body ? { body: JSON.stringify(body) } : {}),
+            })),
+        );
+        expect(remoteCookieOnLoopback.status).toBe(403);
+      }
+
+      // External human admin bearer, agent admin bearer, and absent socket provenance are all refused 403.
+      const externalHumanBearer = await issueBearerToken(
+        {
+          actor: {
+            name: "remote-bearer",
+            project: "default",
+            kind: Kind.Human,
+            locality: Locality.External,
+            tier: Tier.Admin,
+            scopes: ["admin:*"],
+          },
+          scopes: ["admin:*"],
+        },
+        { db, now: () => 2_000_000 },
+      );
+      const externalRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/relay/members", {
+            headers: { authorization: `Bearer ${externalHumanBearer.accessToken}` },
+          })),
+      );
+      expect(externalRes.status).toBe(403);
+
+      const agentAdminBearer = await issueBearerToken(
+        {
+          actor: {
+            name: "ada",
+            agentId: "a_ada",
+            project: "default",
+            kind: Kind.Agent,
+            locality: Locality.Local,
+            tier: Tier.Admin,
+            scopes: ["admin:*"],
+          },
+          scopes: ["admin:*"],
+        },
+        { db, now: () => 2_000_000 },
+      );
+      const agentRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          remoteDispatch(new Request("http://127.0.0.1:4100/api/v1/relay/members", {
+            headers: { authorization: `Bearer ${agentAdminBearer.accessToken}` },
+          })),
+      );
+      expect(agentRes.status).toBe(403);
+
+      const noSocketRes = await remoteDispatch(
+        new Request("http://127.0.0.1:4100/api/v1/relay/members", {
+          headers: { cookie: `nexus_human=${loopbackToken}` },
+        }),
+      );
+      expect(noSocketRes.status).toBe(403);
+    } finally {
+      await relay.stop();
+      canonicalDb.close();
+    }
   });
 });

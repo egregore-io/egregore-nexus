@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { EventType } from "@ag-ui/client";
 import type { BaseEvent } from "@ag-ui/client";
 import { useEffect } from "react";
@@ -11,6 +11,7 @@ import {
   type AguiEventSource,
   type AguiInputFrame,
 } from "./aguiConversation";
+import { Composer } from "./Composer";
 import type { PaneMessage } from "./types";
 
 class FakeEventAguiSource implements AguiEventSource {
@@ -244,6 +245,75 @@ describe("AG-UI WebSocket verification source parity", () => {
     await waitFor(() => expect(rowText(wsRows)).toContain("same pane row"));
     expect(wsRows).toEqual(sseRows);
     rendered.unmount();
+  });
+
+  it("posts the exact session pair for a typed model switch over the SSE composer", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({ ok: true, modelSwitch: { requested: { modelId: "provider/next" } } }));
+    vi.stubGlobal("fetch", fetch);
+    const source = new FakeEventAguiSource("/api/agui/observe");
+    let send: (text: string) => Promise<void> = async () => {};
+    function Harness() {
+      const session = useAgentSession({ name: "iris", agentId: "a_iris", sessionId: "s_iris", openSource: () => source });
+      send = session.send;
+      return <div>{session.modelStatus} {session.messages.length} messages</div>;
+    }
+    const rendered = render(<Harness />);
+    try {
+      await act(() => send("/model provider/next"));
+      const posts = fetch.mock.calls.filter(([url]) => url === "/api/conversation/prompt");
+      expect(posts).toHaveLength(1);
+      expect(rendered.container).toHaveTextContent("Requested model provider/next. 0 messages");
+      expect(JSON.parse(String(posts[0]?.[1]?.body))).toMatchObject({
+        agentId: "a_iris", expectedSessionId: "s_iris", text: "/model provider/next",
+      });
+    } finally { rendered.unmount(); }
+  });
+
+  it("shows the model control result from a bound WebSocket separately from the transcript", async () => {
+    const Socket = installFakeWebSocket();
+    let send!: (text: string) => Promise<void>;
+    function Harness() {
+      const session = useAgentSession({ name: "iris", sessionId: "s_iris", openSource: openWsSource });
+      send = session.send;
+      return <div>{session.modelStatus} {session.messages.length} messages</div>;
+    }
+    const rendered = render(<Harness />);
+    const socket = Socket.instances[0]!;
+    try {
+      socket.open();
+      socket.message({ t: "session.bound", agentId: "a_iris", sessionId: "s_iris" });
+      await act(async () => {
+        const pending = send("/model opus");
+        const input = JSON.parse(socket.sent.at(-1)!);
+        socket.message({ t: "input.ack", clientMessageId: input.clientMessageId, sessionId: "s_iris",
+          modelSwitch: { requested: { modelId: "opus" }, reason: "needs_confirmation_in_terminal" } });
+        await pending;
+      });
+      expect(rendered.container).toHaveTextContent("Requested model opus. Confirm the selection in the terminal. 0 messages");
+    } finally { rendered.unmount(); }
+  });
+
+  it("keeps a bare name unresolved and restores a rejected model command to the draft", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(
+      { error: "unable to resolve a unique model switch target" }, { status: 409 }));
+    vi.stubGlobal("fetch", fetch);
+    const source = new FakeEventAguiSource("/api/agui/observe");
+    function Harness() {
+      const session = useAgentSession({ name: "iris", openSource: () => source });
+      return <><Composer label="Send" placeholder="Input" onSend={session.send} status={session.modelStatus} />
+        <span>{session.messages.length} messages</span></>;
+    }
+    const rendered = render(<Harness />);
+    try {
+      const editor = rendered.getByRole("textbox");
+      editor.textContent = "/model opus";
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() => expect(rendered.getByRole("status")).toHaveTextContent("unique model switch target"));
+      expect(editor).toHaveTextContent("/model opus");
+      expect(rendered.container).toHaveTextContent("0 messages");
+      const post = fetch.mock.calls.find(([url]) => url === "/api/conversation/prompt");
+      expect(JSON.parse(String(post?.[1]?.body))).toEqual({ name: "iris", text: "/model opus", clientMessageId: expect.any(String) });
+    } finally { rendered.unmount(); }
   });
 
   it.each([false, true])(

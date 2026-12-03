@@ -1,0 +1,9 @@
+{
+  "protocol": "nexus.processing/v1",
+  "requestId": "attempt_1",
+  "invocationId": "work_1",
+  "generation": "program_sha256_fixture",
+  "event": "agent.output",
+  "binding": {"agentId": "a_fixture", "runtimeId": "r_fixture", "sessionId": "s_fixture"},
+  "document": {"kind": "text", "data": {"text": "", "image": {"mimeType": "image/png", "data": "AA=="}, "optional": null}}
+}

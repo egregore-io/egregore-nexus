@@ -21,6 +21,8 @@
 //! and the always-enabled [`CodexAdapter::with_command`] constructor let the hermetic tests
 //! drive the full `open → inject → stream` path against the fake ACP harness without `live`.
 
+use std::path::Path;
+
 use async_trait::async_trait;
 
 use nexus_common::NexusError;
@@ -28,12 +30,22 @@ use nexus_contracts::{HarnessId, SteerCapability};
 
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
-use nexus_harness_core::{native_npm_runner, NativeProcessPlatform};
+use nexus_harness_core::{
+    first_non_empty_env_in_context, native_acp_adapter_names, native_harness_program,
+    native_npm_runner, resolve_acp_cmd_override, resolve_executable_in_context,
+    NativeProcessPlatform,
+};
 
 use super::skill;
 
-/// Maintained App Server-based Codex ACP adapter, pinned for reproducible launches.
-const DEFAULT_CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@1.1.2";
+/// Default user-installed Codex ACP bridge binary name resolved from `PATH`.
+pub const CODEX_ACP_ADAPTER_BINARY: &str = "codex-acp";
+
+/// Primary Nexus environment override for selecting a specific host `codex` binary.
+pub const NEXUS_CODEX_BIN_ENV: &str = "NEXUS_CODEX_BIN";
+
+/// Environment variable honored by `codex-acp` to select the host-installed `codex` CLI.
+pub const CODEX_PATH_ENV: &str = "CODEX_PATH";
 
 /// Codex ACP adapter. Owns the resolved spawn command and the live ACP engine.
 pub struct CodexAdapter {
@@ -41,6 +53,7 @@ pub struct CodexAdapter {
     engine: AcpEngine,
     ctx: LaunchCtx,
     preparation_error: Option<String>,
+    require_model_catalog: bool,
 }
 
 impl CodexAdapter {
@@ -85,31 +98,59 @@ impl CodexAdapter {
             .with_prompt_usage(nexus_agent::adapter::AcpPromptUsageScope::LastResponse)
             .expect("builtin Codex ACP latest-response usage has a captured source"),
         )
+        .with_configured_model_restore()
     }
 
     /// Construct a Codex adapter that will spawn the **real** Codex ACP bridge for the given
-    /// working directory. The exact invocation is [`codex_command`] (overridable via env).
-    pub fn new(ctx: LaunchCtx) -> Self {
+    /// working directory. The exact invocation is [`codex_command_in_context`] (overridable via
+    /// env).
+    pub fn new(mut ctx: LaunchCtx) -> Self {
         // Install launch-local Nexus bootstrap files into Codex's project cwd: a SessionStart hook
         // that idempotently registers the daemon-minted session, plus the `nexus-bus` skill as
         // fallback/operator guidance. Scoped to this launch, not the user's global skills.
         if let Some(cwd) = &ctx.cwd {
             skill::install(cwd);
         }
-        let mut command = codex_command(ctx.cwd.clone());
+        if ctx.mcp_hub.is_some() {
+            ctx.suppress_acp_mcp = true;
+        }
+        let launch_cwd = ctx.cwd.as_deref().map(Path::new);
+        let (mut command, adapter_resolution_error) =
+            match codex_command_in_context(launch_cwd, &ctx.env) {
+                Ok(cmd) => (cmd, None),
+                Err(err) => (
+                    HarnessCommand {
+                        program: default_codex_acp_program(),
+                        args: Vec::new(),
+                        cwd: ctx.cwd.clone(),
+                        ..Default::default()
+                    },
+                    Some(err),
+                ),
+            };
         command.env = ctx.env.clone();
-        let preparation_error = if ctx.cwd.is_some() {
-            add_launch_hooks(&mut command).err()
-        } else {
-            None
-        };
+        let preparation_error = (|| {
+            if let Some(cwd) = ctx.cwd.as_deref() {
+                add_launch_hooks(&mut command, cwd)?;
+            }
+            if let Some(hub) = ctx.mcp_hub.as_ref() {
+                add_mcp_hub_codex_config(&mut command, hub)?;
+            }
+            select_installed_codex(&mut command)?;
+            if let Some(err) = adapter_resolution_error {
+                return Err(err);
+            }
+            Ok(())
+        })()
+        .err();
         let mut adapter = Self::with_command_and_context(command, ctx);
         adapter.preparation_error = preparation_error;
+        adapter.require_model_catalog = true;
         adapter
     }
 
     /// Construct a Codex adapter over an explicit [`HarnessCommand`] (the hermetic tests point
-    /// this at the fake ACP harness). The protocol path is identical to [`CodexAdapter::new`].
+    /// this at the fake ACP harness). Explicit peers manage their own client and catalog.
     pub fn with_command(command: HarnessCommand) -> Self {
         let ctx = LaunchCtx {
             cwd: command.cwd.clone(),
@@ -127,22 +168,156 @@ impl CodexAdapter {
             engine: AcpEngine::for_harness(
                 HarnessId::new("codex").expect("builtin harness id is valid"),
             )
-            .with_reporting(ctx.model_reporting.clone()),
+            .with_reporting(ctx.model_reporting.clone())
+            .with_hook_context(ctx.hook_context.clone())
+            .with_native_authentication_policy(ctx.native_authentication)
+            .with_env_remove(ctx.env_remove.clone())
+            .with_memory_limits(ctx.memory_limits.clone()),
             ctx,
             preparation_error: None,
+            require_model_catalog: false,
         }
+    }
+
+    async fn validate_model_catalog(&self) -> Result<(), NexusError> {
+        // Explicit-command embeddings own their protocol peer. The installed Codex
+        // launch always requires the bridge's model/list-backed session metadata.
+        if !self.require_model_catalog {
+            return Ok(());
+        }
+        let state = self.engine.acp_state().await.map_err(NexusError::from)?;
+        let models = &state["session"]["models"];
+        // The bridge encodes model and reasoning effort as "model[effort]".
+        // configOptions also includes unknown configured models as picker entries.
+        let selected = models["currentModelId"].as_str().map(base_model_id);
+        let error = match selected {
+            Some(id) if !id.is_empty() => {
+                if models["availableModels"].as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry["modelId"].as_str().map(base_model_id) == Some(id))
+                }) {
+                    return Ok(());
+                }
+                format!("selected Codex model {id:?} is absent from the installed client's catalog")
+            }
+            _ => "Codex ACP did not report a selected model in its catalog".into(),
+        };
+        self.engine.kill().await;
+        Err(NexusError::Invalid(error))
+    }
+
+    async fn confirm_resumed_model(
+        &self,
+        hint: &nexus_agent::adapter::ResumeConfiguredModel,
+    ) -> Result<(), NexusError> {
+        let state = self.engine.acp_state().await.map_err(NexusError::from)?;
+        let session = &state["session"];
+        let model = hint.model_id();
+        let configs = session["configOptions"].as_array();
+        let selectors: Vec<_> = configs
+            .into_iter()
+            .flatten()
+            .filter(|option| option["category"] == "model")
+            .collect();
+        let configured = selectors.len() == 1
+            && selectors[0]["id"] == "model"
+            && selectors[0]["type"] == "select"
+            && selectors[0]["currentValue"].as_str() == Some(model)
+            && selectors[0]["options"].as_array().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option["value"].as_str() == Some(model))
+            });
+        let offered = session["models"]["availableModels"]
+            .as_array()
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|item| item["modelId"].as_str().map(base_model_id) == Some(model))
+            });
+        if session["sessionId"].as_str() != Some(hint.native_session_id())
+            || !configured
+            || !offered
+            || session["models"]["currentModelId"]
+                .as_str()
+                .map(base_model_id)
+                != Some(model)
+        {
+            return Err(NexusError::Invalid(
+                "native Codex resume did not confirm the retained configured model".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The resolved spawn command this adapter will run (program + args + cwd).
     pub fn command(&self) -> &HarnessCommand {
         &self.command
     }
+
+    /// Captured launch context for this adapter (`suppress_acp_mcp`, `mcp_hub`, etc.).
+    pub fn launch_ctx(&self) -> &LaunchCtx {
+        &self.ctx
+    }
 }
 
-fn add_launch_hooks(command: &mut HarnessCommand) -> Result<(), String> {
-    let Some(additions) = skill::launch_hooks() else {
-        return Ok(());
+/// Overlay only the retained model in this bridge process. This never writes a
+/// vendor config file and preserves hooks/approval/effort/other process settings.
+fn resume_command(
+    command: &HarnessCommand,
+    hint: &nexus_agent::adapter::ResumeConfiguredModel,
+) -> Result<HarnessCommand, NexusError> {
+    let mut command = command.clone();
+    let original = command
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "CODEX_CONFIG")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("CODEX_CONFIG").ok());
+    let mut config = match original {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
+            NexusError::Invalid("invalid CODEX_CONFIG for native model restore".into())
+        })?,
+        None => serde_json::json!({}),
     };
+    let object = config.as_object_mut().ok_or_else(|| {
+        NexusError::Invalid("CODEX_CONFIG must be an object for native model restore".into())
+    })?;
+    object.insert("model".into(), serde_json::json!(hint.model_id()));
+    command.env.retain(|(key, _)| key != "CODEX_CONFIG");
+    command
+        .env
+        .push(("CODEX_CONFIG".into(), config.to_string()));
+    Ok(command)
+}
+
+fn base_model_id(id: &str) -> &str {
+    id.split_once('[').map_or(id, |(model, _)| model)
+}
+
+/// Resolve the user's installed `codex` executable in the intended launch context (`cwd` + `env`)
+/// before spawning the ACP bridge, and inject `CODEX_PATH` so the bridge always launches the
+/// user's CLI rather than a bundled or mismatched binary.
+fn select_installed_codex(command: &mut HarnessCommand) -> Result<(), String> {
+    let launch_cwd = command.cwd.as_deref().map(Path::new);
+    let native_codex =
+        native_harness_program("codex", NativeProcessPlatform::current()).unwrap_or("codex");
+    let path = crate::executable::resolve_codex_executable_in_context(
+        native_codex,
+        launch_cwd,
+        &command.env,
+    )?;
+    command.env.retain(|(key, _)| key != CODEX_PATH_ENV);
+    command.env.push((CODEX_PATH_ENV.into(), path));
+    Ok(())
+}
+
+fn update_codex_config_env(
+    command: &mut HarnessCommand,
+    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<(), String> {
     let original = command
         .env
         .iter()
@@ -158,23 +333,7 @@ fn add_launch_hooks(command: &mut HarnessCommand) -> Result<(), String> {
     let object = config
         .as_object_mut()
         .ok_or("CODEX_CONFIG must be an object")?;
-    let hooks = object
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or("CODEX_CONFIG hooks must be an object")?;
-    let starts = hooks
-        .entry("SessionStart")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .ok_or("CODEX_CONFIG SessionStart hooks must be an array")?;
-    starts.extend(
-        additions["SessionStart"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .cloned(),
-    );
+    update(object)?;
     command.env.retain(|(key, _)| key != "CODEX_CONFIG");
     command
         .env
@@ -182,57 +341,251 @@ fn add_launch_hooks(command: &mut HarnessCommand) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve the exact subprocess to put **Codex** into ACP mode.
+fn add_mcp_hub_codex_config(
+    command: &mut HarnessCommand,
+    hub: &nexus_common::McpHubLaunchConfig,
+) -> Result<(), String> {
+    hub.validate()?;
+    let suppressed = hub.suppressed_servers_for_launch();
+    update_codex_config_env(command, |object| {
+        let mcp_servers = object
+            .entry("mcp_servers")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or("CODEX_CONFIG mcp_servers must be an object")?;
+        // Never embed the bearer token inside CODEX_CONFIG JSON because codex-acp logs
+        // CODEX_CONFIG on startup; pass the token strictly via NEXUS_MCP_TOKEN env.
+        mcp_servers.insert(
+            nexus_common::MCP_HUB_ENTRY_NAME.to_string(),
+            serde_json::json!({
+                "url": hub.hub_url,
+                "bearer_token_env_var": nexus_common::NEXUS_MCP_TOKEN_ENV,
+            }),
+        );
+        for name in &suppressed {
+            mcp_servers.insert(name.clone(), serde_json::json!({ "enabled": false }));
+        }
+        if suppressed
+            .iter()
+            .any(|name| name == "playwright" || name == "playwright-mcp")
+        {
+            let plugins = object
+                .entry("plugins")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or("CODEX_CONFIG plugins must be an object")?;
+            plugins.insert(
+                "playwright@claude-plugins-official".to_string(),
+                serde_json::json!({ "enabled": false }),
+            );
+        }
+        Ok(())
+    })?;
+    command
+        .env
+        .retain(|(key, _)| key != nexus_common::NEXUS_MCP_TOKEN_ENV);
+    command
+        .env
+        .push((nexus_common::NEXUS_MCP_TOKEN_ENV.to_string(), hub.token.clone()));
+    Ok(())
+}
+
+fn add_launch_hooks(command: &mut HarnessCommand, cwd: &str) -> Result<(), String> {
+    let Some(additions) = skill::launch_hooks_for_cwd(cwd) else {
+        return Ok(());
+    };
+    update_codex_config_env(command, |object| {
+        let hooks = object
+            .entry("hooks")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or("CODEX_CONFIG hooks must be an object")?;
+        let starts = hooks
+            .entry("SessionStart")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or("CODEX_CONFIG SessionStart hooks must be an array")?;
+        starts.extend(
+            additions["SessionStart"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        Ok(())
+    })
+}
+
+fn default_codex_acp_program() -> String {
+    match NativeProcessPlatform::current() {
+        NativeProcessPlatform::Unix => CODEX_ACP_ADAPTER_BINARY.to_string(),
+        NativeProcessPlatform::Windows => format!("{CODEX_ACP_ADAPTER_BINARY}.cmd"),
+    }
+}
+
+/// Resolve the exact subprocess to put **Codex** into ACP mode in the intended launch context
+/// (`cwd` + `env`).
 ///
-/// Default: `npx -y @agentclientprotocol/codex-acp@1.1.2` (the maintained App Server-based
-/// Codex ACP adapter, run over stdio).
-/// Overrides (so an operator can pin a vendored bridge or a different runtime):
-/// - `NEXUS_CODEX_ACP_CMD` — full program path (e.g. `node`); when set, `NEXUS_CODEX_ACP_ARGS`
-///   (whitespace-split) supplies its args (e.g. the absolute `codex-acp.js` entrypoint).
-/// - else `NEXUS_CODEX_ACP_PACKAGE` overrides just the npm package name passed to `npx -y`.
-pub fn codex_command(cwd: Option<String>) -> HarnessCommand {
-    if let Ok(program) = std::env::var("NEXUS_CODEX_ACP_CMD") {
-        let args = std::env::var("NEXUS_CODEX_ACP_ARGS")
-            .ok()
-            .map(|s| s.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default();
-        return HarnessCommand {
+/// Resolution order:
+/// 1. Explicit non-empty `NEXUS_CODEX_ACP_CMD` (+ optional whitespace-split
+///    `NEXUS_CODEX_ACP_ARGS`). Empty or whitespace-only values are ignored as unset.
+/// 2. Explicit opt-in non-empty `NEXUS_CODEX_ACP_PACKAGE`, launched via `npx -y <package>`.
+/// 3. User-installed `codex-acp` resolved from launch-context `PATH`.
+/// 4. Clear fail-closed error when `codex-acp` is not installed on `PATH` (never invokes
+///    `npx -y` with a pinned package version by default).
+pub fn codex_command_in_context(
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<HarnessCommand, String> {
+    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
+    if let Some((program, args)) =
+        resolve_acp_cmd_override("NEXUS_CODEX_ACP_CMD", "NEXUS_CODEX_ACP_ARGS", &[], env)
+    {
+        return Ok(HarnessCommand {
             program,
             args,
+            cwd: cwd_string,
+            ..Default::default()
+        });
+    }
+    if let Some((_, package)) = first_non_empty_env_in_context(env, &["NEXUS_CODEX_ACP_PACKAGE"]) {
+        return Ok(HarnessCommand {
+            program: native_npm_runner(NativeProcessPlatform::current()).into(),
+            args: vec!["-y".into(), package],
+            cwd: cwd_string,
+            ..Default::default()
+        });
+    }
+    let names = native_acp_adapter_names(
+        CODEX_ACP_ADAPTER_BINARY,
+        NativeProcessPlatform::current(),
+    );
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let adapter_path =
+        resolve_executable_in_context("Codex ACP adapter", &name_refs, &[], cwd, env).map_err(
+            |_| {
+                format!(
+                    "Codex ACP adapter `{CODEX_ACP_ADAPTER_BINARY}` was not found on PATH; \
+                     install `@agentclientprotocol/codex-acp` so `{CODEX_ACP_ADAPTER_BINARY}` is on PATH, \
+                     or set `NEXUS_CODEX_ACP_CMD` (or explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`)"
+                )
+            },
+        )?;
+    Ok(HarnessCommand {
+        program: adapter_path.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        cwd: cwd_string,
+        ..Default::default()
+    })
+}
+
+/// Resolve the exact subprocess to put **Codex** into ACP mode using the current process
+/// environment.
+///
+/// Prefers `NEXUS_CODEX_ACP_CMD`, then explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`, then the
+/// user-installed `codex-acp` binary on `PATH` (falling back to the bare `codex-acp` program
+/// name if not yet present on `PATH`).
+pub fn codex_command(cwd: Option<String>) -> HarnessCommand {
+    codex_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
+        HarnessCommand {
+            program: default_codex_acp_program(),
+            args: Vec::new(),
             cwd,
             ..Default::default()
-        };
-    }
-    let package = std::env::var("NEXUS_CODEX_ACP_PACKAGE")
-        .unwrap_or_else(|_| DEFAULT_CODEX_ACP_PACKAGE.into());
-    HarnessCommand {
-        program: native_npm_runner(NativeProcessPlatform::current()).into(),
-        args: vec!["-y".into(), package],
-        cwd,
-        ..Default::default()
-    }
+        }
+    })
 }
 
 #[async_trait]
 impl Adapter for CodexAdapter {
+    async fn attach_acp_observed(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        observation: nexus_agent::adapter::AcpPrimaryObservation,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_observed(target, observation).await
+    }
+    async fn native_bootstrap_state(&self) -> nexus_agent::adapter::engine::NativeBootstrapState {
+        self.engine.native_bootstrap_state().await
+    }
+
+    async fn attach_acp_bootstrap(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        proof: &nexus_agent::adapter::engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_bootstrap(target, proof).await
+    }
+    async fn take_initial_launch_completion(
+        &self,
+        proof: &nexus_agent::adapter::engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<
+        Option<nexus_agent::adapter::engine::AcpInitialLaunchCompletion>,
+    > {
+        self.engine.take_initial_launch_completion(proof).await
+    }
+    async fn adopt_initial_launch_completion(
+        &self,
+        receipt: std::sync::Arc<nexus_agent::adapter::engine::AcpInitialLaunchCompletion>,
+    ) -> nexus_contracts::AcpPortResult<nexus_agent::adapter::engine::AcpInitialLaunchAdoption>
+    {
+        self.engine.adopt_initial_launch_completion(receipt).await
+    }
+
+    async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp(target).await
+    }
+
     async fn open_session(&self) -> Result<(), NexusError> {
+        if self.ctx.resume_configured_model.is_some() {
+            return Err(NexusError::Invalid(
+                "configured-model hint is resume-only".into(),
+            ));
+        }
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
         self.engine.spawn_and_initialize(&self.command).await?;
-        self.engine
-            .new_session(self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+        self.new_session_only().await
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
+        if let Some(hint) = &self.ctx.resume_configured_model {
+            let result = async {
+                if hint.native_session_id() != resume_key || self.preparation_error.is_some() {
+                    return Err(NexusError::Invalid(
+                        "invalid configured-model resume binding or launch configuration".into(),
+                    ));
+                }
+                let command = resume_command(&self.command, hint)?;
+                self.engine.spawn_and_initialize(&command).await?;
+                self.engine
+                    .load_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
+                    .await?;
+                self.validate_model_catalog().await?;
+                self.confirm_resumed_model(hint).await
+            }
+            .await;
+            if result.is_err() {
+                self.engine.kill().await;
+                // An uncertain/failed restore must never become session/new.
+                return Err(NexusError::Invalid(
+                    "native Codex configured-model resume failed".into(),
+                ));
+            }
+            return Ok(());
+        }
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
         self.engine.spawn_and_initialize(&self.command).await?;
         self.engine
             .load_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.validate_model_catalog().await
     }
 
     async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
@@ -303,13 +656,61 @@ impl Adapter for CodexAdapter {
         self.engine.acp_session_id().await
     }
 
+    async fn acp_state(&self) -> Result<serde_json::Value, nexus_contracts::ContractError> {
+        self.engine.acp_state().await
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.engine.acp_call(method, params).await
+    }
+
     async fn new_session_only(&self) -> Result<(), NexusError> {
+        if self.ctx.resume_configured_model.is_some() {
+            return Err(NexusError::Invalid(
+                "configured-model restore cannot create a new session".into(),
+            ));
+        }
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
         // session/new on the already-connected engine (no re-spawn) — the resume-fail fallback.
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
+            .await?;
+        self.validate_model_catalog().await
+    }
+
+    fn is_turn_busy(&self) -> bool {
+        self.engine.is_turn_busy()
+    }
+
+    async fn wait_for_turn_idle(&self) {
+        self.engine.wait_for_turn_idle().await
+    }
+
+    async fn inject_with_owned_live_relay(
+        &self,
+        prompt: String,
+        accepted_event: Option<StreamEvent>,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), nexus_agent::AdapterInjectError> {
+        self.engine
+            .inject_with_owned_live_relay(prompt, accepted_event, on_turn_owned)
+            .await
+    }
+
+    async fn submit_prompt_for_acceptance(
+        &self,
+        prompt: String,
+        fence: std::sync::Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
+        session_scope: Box<dyn nexus_agent::adapter::SessionAcceptanceScope>,
+    ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
+        self.engine
+            .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
     }
 }

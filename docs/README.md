@@ -22,6 +22,10 @@ connects only to the Gateway.
 - [ACP activity pass-through](acp-passthrough.md) — normalized activity from structured harness
   events.
 - [Tool-call contract](tool-call-contract.md) — the canonical C-TOOL event shape.
+- [Terminal snapshot handoff](contracts/terminal-snapshot-handoff.md) — coherent screen seeds,
+  ordered live output and synchronized repaint boundaries.
+- [Stop observation](contracts/stop-observation.md) — native terminal proof, fast queue
+  reconciliation, and release timing diagnostics.
 - [Child streams](child-streams.md) — subagent identity: how child records are attributed, bounded, and looked up.
 - [Message hooks](hooks.md) — Gateway-owned `before_send` and `after_receipt` local programs,
   delivery timing, and signed audit provenance.

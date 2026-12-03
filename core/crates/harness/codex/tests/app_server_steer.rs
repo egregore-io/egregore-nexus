@@ -5,11 +5,32 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nexus_contracts::{AgentUpdateKind, EventSink, SessionId, SteerDelivery, WsEvent};
+use nexus_harness_codex::app_server::{spawn_codex_forwarder_scoped, CodexThreadScope};
 use nexus_harness_codex::{
-    spawn_codex_forwarder, AutoApprove, CodexAppServer, CodexAppServerClient,
-    CodexAppServerTransport, SupervisorOpts,
+    AutoApprove, CodexAppServer, CodexAppServerClient, CodexAppServerTransport, SupervisorOpts,
 };
 use serde_json::json;
+
+fn spawn_steer_forwarder(
+    dir: &std::path::Path,
+    thread_id: &str,
+    session: SessionId,
+    client: Arc<CodexAppServerClient>,
+    events: Arc<dyn EventSink>,
+    turn_tracker: nexus_harness_codex::CodexTurnTracker,
+) -> tokio::task::JoinHandle<()> {
+    let sessions = dir.join("codex-home").join("sessions");
+    turn_tracker.set_rollout_source(thread_id, Some(sessions.clone()), None);
+    spawn_codex_forwarder_scoped(
+        session,
+        client,
+        events,
+        Arc::new(AutoApprove),
+        turn_tracker,
+        None,
+        CodexThreadScope::bound(thread_id.to_string(), Some(sessions)),
+    )
+}
 
 const FAKE_BIN: &str = env!("CARGO_BIN_EXE_fake_codex_app_server");
 
@@ -68,6 +89,7 @@ async fn setup_with_env(
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env,
     })
@@ -124,11 +146,12 @@ async fn busy_steer_publishes_only_native_recorded_input_and_later_send_progress
         );
         client.thread_resume("fake-thread").await.unwrap();
         let sink = Arc::new(RecSink::default());
-        let forwarder = spawn_codex_forwarder(
+        let forwarder = spawn_steer_forwarder(
+            &dir,
+            "fake-thread",
             session.clone(),
             client,
             sink.clone(),
-            Arc::new(AutoApprove),
             transport.turn_tracker().clone(),
         );
         transport
@@ -275,11 +298,12 @@ async fn tracked_active_turn_uses_native_turn_steer() {
             .unwrap(),
     );
     client.thread_resume("fake-thread").await.unwrap();
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_steer_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client,
         sink.clone(),
-        Arc::new(AutoApprove),
         transport.turn_tracker().clone(),
     );
 
@@ -360,11 +384,12 @@ async fn oversized_native_user_message_settles_exact_steer_receipt() {
         .thread_resume(&thread_id)
         .await
         .expect("forwarder subscribes to the thread");
-    let forwarder = spawn_codex_forwarder(
+    let forwarder = spawn_steer_forwarder(
+        &dir,
+        "fake-thread",
         session.clone(),
         client.clone(),
         Arc::new(RecSink::default()),
-        Arc::new(AutoApprove),
         transport.turn_tracker().clone(),
     );
     transport
@@ -518,6 +543,270 @@ async fn non_steerable_turn_rejects_without_emitting_accepted_input() {
 
     assert!(error.message.contains("cannot steer a review turn"));
     assert!(sink.0.lock().await.is_empty());
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// T-539: a Lens prompt to a busy Codex is not held behind the running turn: it goes through
+/// `turn/steer` and settles on Codex's exact userMessage echo. Busy Codex accepts prompts.
+#[tokio::test]
+async fn t539_lens_prompt_to_busy_codex_steers_and_settles_on_its_echo() {
+    use nexus_contracts::ports::AgentTurnExecutionPort;
+    let dir = tempdir("t539_lens_steer");
+    let gate = dir.join("record-input");
+    std::fs::write(&gate, b"consume").unwrap();
+    let (dir, server, transport, session) = setup_with_env(
+        "t539_lens_steer",
+        dir,
+        vec![(
+            "FAKE_CODEX_STEER_CONSUME_GATE".into(),
+            gate.to_string_lossy().into_owned(),
+        )],
+    )
+    .await;
+    assert!(AgentTurnExecutionPort::accepts_prompt_while_busy(
+        &transport, &session
+    ));
+    assert_eq!(
+        AgentTurnExecutionPort::busy_input_behavior(&transport, &session),
+        nexus_contracts::BusyInputBehavior::NativeSteer,
+        "Codex app-server uses its own turn/steer protocol, not a TUI composer queue",
+    );
+    let foreign_session = SessionId("s_t543_unbound_codex".into());
+    assert_eq!(
+        AgentTurnExecutionPort::busy_input_behavior(&transport, &foreign_session),
+        nexus_contracts::BusyInputBehavior::NexusMainTurnQueue,
+        "an unbound session cannot inherit another session's native steer admission",
+    );
+    assert!(!AgentTurnExecutionPort::accepts_prompt_while_busy(
+        &transport,
+        &foreign_session,
+    ));
+    transport
+        .turn_tracker()
+        .observe_active_turn("fake-thread", "t1");
+    let sink = Arc::new(RecSink::default());
+    let client = Arc::new(
+        CodexAppServerClient::connect(server.socket(), "observer")
+            .await
+            .unwrap(),
+    );
+    client.thread_resume("fake-thread").await.unwrap();
+    let forwarder = spawn_steer_forwarder(
+        &dir,
+        "fake-thread",
+        session.clone(),
+        client,
+        sink.clone(),
+        transport.turn_tracker().clone(),
+    );
+
+    let admission = tokio::time::timeout(
+        Duration::from_secs(3),
+        AgentTurnExecutionPort::admit_operator_prompt(
+            &transport,
+            &session,
+            "lens prompt while busy".into(),
+            sink.clone(),
+            accepted_event(&session, "lens prompt while busy"),
+        ),
+    )
+    .await
+    .expect("never waits for the running turn's boundary")
+    .expect("admitted");
+    assert_eq!(
+        admission,
+        nexus_contracts::OperatorPromptAdmission::Submitted
+    );
+    assert_eq!(
+        sink.0
+            .lock()
+            .await
+            .iter()
+            .filter(|event| matches!(
+                event,
+                WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::UserInput,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "published once, at the native echo"
+    );
+    // The running turn is still the native active turn: no new turn/start replaced it.
+    assert_eq!(
+        transport.turn_tracker().active_turn_id("fake-thread").as_deref(),
+        Some("t1")
+    );
+    forwarder.abort();
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn user_inputs(events: &[WsEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::UserInput,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// T-539 round 3: a bus message to a busy Codex is steered in at once (never a wait for the
+/// running turn's boundary under dispatch's completion timeout). Codex records a steered input at
+/// its next tool-call boundary, so when the echo is not prompt the admission returns
+/// `NativeQueued` and its settlement resolves at that exact echo; the accepted event publishes
+/// once, then. A turn that closes without the echo settles as outcome unknown, never replayed.
+#[tokio::test]
+async fn t539_bus_to_busy_codex_steers_now_and_settles_at_its_later_echo() {
+    use nexus_contracts::ports::AgentTurnExecutionPort;
+    use nexus_contracts::BusPromptAdmission;
+    for abort in [false, true] {
+        let dir = tempdir("t539_bus_steer");
+        let gate = dir.join("record-input");
+        // Codex holds the steered input: no echo until the gate says so.
+        std::fs::write(&gate, b"").unwrap();
+        let (dir, server, transport, session) = setup_with_env(
+            "t539_bus_steer",
+            dir,
+            vec![(
+                "FAKE_CODEX_STEER_CONSUME_GATE".into(),
+                gate.to_string_lossy().into_owned(),
+            )],
+        )
+        .await;
+        transport
+            .turn_tracker()
+            .observe_active_turn("fake-thread", "t1");
+        let sink = Arc::new(RecSink::default());
+        let client = Arc::new(
+            CodexAppServerClient::connect(server.socket(), "observer")
+                .await
+                .unwrap(),
+        );
+        client.thread_resume("fake-thread").await.unwrap();
+        let forwarder = spawn_steer_forwarder(
+            &dir,
+            "fake-thread",
+            session.clone(),
+            client,
+            sink.clone(),
+            transport.turn_tracker().clone(),
+        );
+
+        let admission = tokio::time::timeout(
+            Duration::from_secs(6),
+            AgentTurnExecutionPort::queue_prompt_observed(
+                &transport,
+                &session,
+                "<nexus id=\"m_busy\">bus while busy</nexus>".into(),
+                sink.clone(),
+                accepted_event(&session, "bus while busy"),
+            ),
+        )
+        .await
+        .expect("returns at the steer, never at the running turn's boundary")
+        .expect("admitted");
+        let BusPromptAdmission::NativeQueued(settlement) = admission else {
+            panic!("an unechoed steer is natively queued, got {admission:?}");
+        };
+        assert_eq!(
+            user_inputs(&sink.0.lock().await),
+            0,
+            "the steer acknowledgement is not the agent's record"
+        );
+        assert_eq!(
+            transport.turn_tracker().active_turn_id("fake-thread").as_deref(),
+            Some("t1"),
+            "no turn/start replaced the running turn"
+        );
+        let mut settlement = tokio::spawn(settlement);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut settlement)
+                .await
+                .is_err(),
+            "the settlement waits for the echo"
+        );
+        std::fs::write(&gate, if abort { b"abort".as_slice() } else { b"consume".as_slice() })
+            .unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(3), settlement)
+            .await
+            .expect("settles at the later echo (or the turn's close)")
+            .unwrap();
+        if abort {
+            let error = settled.expect_err("a turn closed without the echo is not delivered");
+            assert!(error.starts_with("headed_delivery_uncertain:"), "{error}");
+            assert_eq!(user_inputs(&sink.0.lock().await), 0);
+        } else {
+            settled.expect("delivered at the exact userMessage echo");
+            assert_eq!(user_inputs(&sink.0.lock().await), 1, "published once");
+        }
+        forwarder.abort();
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// An echo that arrives promptly settles the bus steer inline (`Submitted`).
+#[tokio::test]
+async fn t539_bus_to_busy_codex_echoed_promptly_is_submitted() {
+    use nexus_contracts::ports::AgentTurnExecutionPort;
+    let dir = tempdir("t539_bus_steer_prompt");
+    let gate = dir.join("record-input");
+    std::fs::write(&gate, b"consume").unwrap();
+    let (dir, server, transport, session) = setup_with_env(
+        "t539_bus_steer_prompt",
+        dir,
+        vec![(
+            "FAKE_CODEX_STEER_CONSUME_GATE".into(),
+            gate.to_string_lossy().into_owned(),
+        )],
+    )
+    .await;
+    transport
+        .turn_tracker()
+        .observe_active_turn("fake-thread", "t1");
+    let sink = Arc::new(RecSink::default());
+    let client = Arc::new(
+        CodexAppServerClient::connect(server.socket(), "observer")
+            .await
+            .unwrap(),
+    );
+    client.thread_resume("fake-thread").await.unwrap();
+    let forwarder = spawn_steer_forwarder(
+        &dir,
+        "fake-thread",
+        session.clone(),
+        client,
+        sink.clone(),
+        transport.turn_tracker().clone(),
+    );
+    let admission = tokio::time::timeout(
+        Duration::from_secs(3),
+        AgentTurnExecutionPort::queue_prompt_observed(
+            &transport,
+            &session,
+            "bus echoed".into(),
+            sink.clone(),
+            accepted_event(&session, "bus echoed"),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        admission,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+    assert_eq!(user_inputs(&sink.0.lock().await), 1);
+    forwarder.abort();
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -165,6 +165,7 @@ async fn a_child_on_the_parents_turn_id_never_touches_the_bound_ingress_tracker(
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS".into(), "1".into()),

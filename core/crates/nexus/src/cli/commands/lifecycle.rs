@@ -91,6 +91,8 @@ pub struct ResolvedLaunchArgs {
     /// Tail args that only make sense for a headed runtime should force TUI mode unless `--headless`
     /// was explicitly requested, in which case validation rejects the launch.
     pub requires_tui: bool,
+    /// Whether the harness contract classifies this tail as a native resume/reuse invocation.
+    pub is_resume_or_reuse: bool,
 }
 
 impl ResolvedLaunchArgs {
@@ -99,6 +101,7 @@ impl ResolvedLaunchArgs {
             resume: None,
             harness_args: Vec::new(),
             requires_tui: false,
+            is_resume_or_reuse: false,
         }
     }
 }
@@ -113,15 +116,21 @@ pub fn resolve_launch_resume(
     kind: &HarnessId,
     harness_args: &[String],
 ) -> Result<ResolvedLaunchArgs, String> {
+    if kind.as_str() == "antigravity" {
+        return Err("unknown harness 'antigravity'; use `nexus launch agy` for the CLI (Antigravity names the GUI)".into());
+    }
     if harness_args.is_empty() {
         return Ok(ResolvedLaunchArgs::fresh());
     }
 
     let resolved = resolve_tail_for(kind, harness_args).map_err(|e| e.to_string())?;
+    let is_resume_or_reuse = resolved.resume.is_some()
+        || harness_registry_by_id(kind).is_resume_or_reuse_tail(&resolved.argv);
     Ok(ResolvedLaunchArgs {
         resume: resolved.resume,
         harness_args: resolved.argv,
         requires_tui: resolved.requires_tui,
+        is_resume_or_reuse,
     })
 }
 
@@ -140,14 +149,6 @@ pub fn validate_launch_harness_args(
     Ok(())
 }
 
-fn looks_like_native_resume_or_reuse_tail(arg: &str) -> bool {
-    matches!(
-        arg,
-        "resume" | "continue" | "--resume" | "--continue" | "--session" | "-s"
-    ) || arg.starts_with("--resume=")
-        || arg.starts_with("--session=")
-}
-
 /// `--initial-prompt` is a boot-only contract. Reject resume/reuse tails before enqueueing the
 /// daemon command so a boot prompt cannot be replayed into an existing native conversation.
 pub fn validate_initial_prompt_launch(
@@ -157,12 +158,7 @@ pub fn validate_initial_prompt_launch(
     if initial_prompt.is_none() {
         return Ok(());
     }
-    if resolved.resume.is_some()
-        || resolved
-            .harness_args
-            .iter()
-            .any(|arg| looks_like_native_resume_or_reuse_tail(arg))
-    {
+    if resolved.resume.is_some() || resolved.is_resume_or_reuse {
         return Err("--initial-prompt is fresh-launch only; remove resume/reuse harness arguments");
     }
     Ok(())
@@ -186,7 +182,7 @@ pub fn launch_mode_for_resume(
 /// `nexus launch <kind>` — submit a daemon-owned harness launch; the agent then self-registers.
 #[derive(Args, Debug)]
 pub struct LaunchArgs {
-    /// Harness id (`claude`|`codex`|`opencode`|`hermes`|`pi`|any registered id).
+    /// Harness id (`agy`|`claude`|`codex`|`opencode`|`hermes`|`pi`|any registered id).
     #[arg(value_parser = parse::harness)]
     pub kind: HarnessId,
     #[arg(long)]
@@ -216,14 +212,11 @@ pub struct LaunchArgs {
     /// Exec the harness TUI (the existing build_harness_command path).
     #[arg(long)]
     pub tui: bool,
-    /// Local terminal backend for headed launches: `pty` (raw daemon-owned PTY, the default —
+    /// Local terminal backend for headed launches: `mux` (per-agent `nexus mux-host`, the default —
     /// attach/view it from any terminal emulator, e.g. `alacritty -e nexus attach <name>`) or
-    /// `tmux` (the legacy multiplexer backend).
-    #[arg(long, default_value = "pty", value_parser = ["pty", "tmux"])]
+    /// `pty` (accepted as a backward-compatible alias for `mux`).
+    #[arg(long, default_value = "mux", value_parser = ["mux", "pty"])]
     pub backend: String,
-    /// Use the legacy tmux headed backend instead of the default daemon-owned raw PTY.
-    #[arg(long, conflicts_with = "backend")]
-    pub tmux: bool,
 }
 
 /// `nexus register` — bind an ALREADY-RUNNING harness process to the bus (register-once;
@@ -402,11 +395,6 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
     }
     let (request_name, identity_policy) =
         launch_identity_fields(&a.kind, a.name.clone(), resolved.resume.as_deref());
-    let backend = if a.tmux {
-        "tmux".to_string()
-    } else {
-        a.backend.clone()
-    };
     let spawn_req = SpawnRequest {
         kind: a.kind.clone(),
         name: request_name.clone(),
@@ -418,18 +406,8 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         resume: resolved.resume,
         harness_args: resolved.harness_args,
         headless: matches!(mode, Mode::Headless),
-        backend: Some(backend.clone()),
+        backend: Some(a.backend.clone()),
     };
-    // The raw-PTY backend keeps the harness on a daemon-owned PTY with no terminal emulator of
-    // its own. Detached, a full-screen TUI (claude) may hold an injected turn incomplete until a
-    // viewer attaches — tmux does not have that failure mode because it IS a terminal emulator.
-    if a.detach && backend == "pty" && !matches!(mode, Mode::Headless) {
-        eprintln!(
-            "warning: --detach with the raw pty backend leaves the TUI unattended; \
-             injected turns may not complete until you attach (`nexus attach <name>`). \
-             Use `--tmux` for a fully detached headed launch."
-        );
-    }
     let session_id = match store
         .command::<_, SpawnResponse>(nexus_store::command_kinds::harness::LAUNCH, &spawn_req)
         .await
@@ -454,6 +432,8 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
                     entity: nexus_contracts::MetadataEntityKind::Agent,
                     id: name.clone(),
                     metadata,
+                    expected_revision: None,
+                    replace: None,
                 },
             )
             .await;
@@ -1145,33 +1125,30 @@ mod arg_tests {
     }
 
     #[test]
-    fn launch_default_backend_is_raw_pty() {
+    fn launch_default_backend_is_mux() {
         let cli = parse(&["launch", "claude"]);
         match cli.command {
             crate::cli::Command::Launch(a) => {
-                assert_eq!(a.backend, "pty", "raw pty is the launch default");
+                assert_eq!(a.backend, "mux", "mux is the launch default");
             }
             other => panic!("expected Launch, got {:?}", other),
         }
     }
 
     #[test]
-    fn launch_backend_tmux_opt_in_parses() {
-        let cli = parse(&["launch", "--backend", "tmux", "claude"]);
+    fn launch_backend_pty_compat_alias_parses() {
+        let cli = parse(&["launch", "--backend", "pty", "claude"]);
         match cli.command {
-            crate::cli::Command::Launch(a) => assert_eq!(a.backend, "tmux"),
+            crate::cli::Command::Launch(a) => assert_eq!(a.backend, "pty"),
             other => panic!("expected Launch, got {:?}", other),
         }
     }
 
     #[test]
-    fn launch_tmux_flag_is_backend_tmux_alias() {
-        let cli = parse(&["launch", "--tmux", "codex"]);
+    fn launch_backend_mux_opt_in_parses() {
+        let cli = parse(&["launch", "--backend", "mux", "codex"]);
         match cli.command {
-            crate::cli::Command::Launch(a) => {
-                assert!(a.tmux);
-                assert_eq!(a.backend, "pty");
-            }
+            crate::cli::Command::Launch(a) => assert_eq!(a.backend, "mux"),
             other => panic!("expected Launch, got {:?}", other),
         }
     }

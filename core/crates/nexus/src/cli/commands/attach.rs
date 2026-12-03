@@ -18,6 +18,9 @@ use crate::cli::store_client::StoreClient;
 pub struct AttachArgs {
     /// Agent name or Nexus session id for the headed runtime.
     pub name: String,
+    /// Print displaced drafts from this live terminal binding as a JSON array.
+    #[arg(long)]
+    pub saved_drafts: bool,
 }
 
 /// Resolve a headed runtime from the store and attach to its local terminal session.
@@ -31,6 +34,17 @@ pub async fn attach(
     _json: bool,
 ) -> ExitCode {
     match read.pty_attach_descriptor(&a.name).await {
+        Ok(descriptor) if a.saved_drafts => {
+            if let Err(error) = record_attach_event(store, &descriptor.session_id).await {
+                eprintln!("error: {}", error.message);
+                return ExitCode::from(1);
+            }
+            super::terminal_client::print_saved_drafts(descriptor.session_id).await
+        }
+        Err(error) if a.saved_drafts => {
+            eprintln!("error: {}", error.message);
+            ExitCode::from(1)
+        }
         Ok(descriptor) => match local_attach_target_is_live(&descriptor) {
             Some(false) => revive_and_attach(store, read, &a.name, None).await,
             Some(true) | None => record_then_exec_pty_attach(store, &descriptor).await,
@@ -123,9 +137,9 @@ pub async fn record_attach_event(
 
 /// Take over a local headed harness using its backend-provided attach descriptor.
 ///
-/// On Unix we `exec` so the operator's process becomes the backend attach client. If the operator
-/// is already inside tmux and the runtime itself is tmux-backed, opening the harness in a new
-/// window avoids nested-tmux attach failures. Raw PTY attaches stay in the current pane.
+/// On Unix we `exec` so the operator's process becomes the `nexus terminal-client` viewer directly
+/// in the current terminal/pane — working seamlessly inside tmux, screen, or any terminal emulator
+/// with zero nested-tmux workaround and no hijacked detach key.
 pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
     let backend = descriptor.backend.as_str();
     let argv = descriptor.argv.as_slice();
@@ -134,33 +148,7 @@ pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
         return ExitCode::from(1);
     };
 
-    if should_open_tmux_window_for_attach(backend, std::env::var_os("TMUX").is_some()) {
-        eprintln!(
-            "[attach] in tmux - opening the harness in a new window of your current tmux ..."
-        );
-        let status = std::process::Command::new("tmux")
-            .arg("new-window")
-            .arg("-n")
-            .arg("nexus")
-            .args(argv)
-            .status();
-        return match status {
-            Ok(s) if s.success() => {
-                eprintln!("[attach] opened in a new tmux window.");
-                ExitCode::SUCCESS
-            }
-            Ok(_) => {
-                eprintln!("error: `tmux new-window` failed");
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                eprintln!("error: could not run `tmux new-window`: {e}");
-                ExitCode::from(1)
-            }
-        };
-    }
-
-    eprintln!("[attach] attaching via {backend} (detach: Ctrl-b d; agent keeps running) ...");
+    eprintln!("{}", attach_banner(backend));
     let mut cmd = std::process::Command::new(bin);
     cmd.args(rest);
     #[cfg(unix)]
@@ -183,8 +171,8 @@ pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
     }
 }
 
-fn should_open_tmux_window_for_attach(backend: &str, in_tmux: bool) -> bool {
-    in_tmux && backend == "tmux"
+pub(super) fn attach_banner(backend: &str) -> String {
+    format!("[attach] attaching via {backend} (close terminal/pane to detach; agent keeps running) ...")
 }
 
 fn attach_repair_error_message<'a>(
@@ -209,28 +197,50 @@ fn liveness_probe_argv(descriptor: &PtyAttachDescriptor) -> Option<&[String]> {
 }
 
 fn local_attach_target_is_live(descriptor: &PtyAttachDescriptor) -> Option<bool> {
-    if descriptor.backend == "raw-pty" {
+    if matches!(descriptor.backend.as_str(), "mux" | "raw-pty") {
         return raw_pty_attach_target_is_live(descriptor);
     }
     let argv = liveness_probe_argv(descriptor)?;
     let (bin, rest) = argv.split_first()?;
-    std::process::Command::new(bin)
+    match std::process::Command::new(bin)
         .args(rest)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .ok()
-        .map(|status| status.success())
+    {
+        Ok(status) => Some(status.success()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 #[cfg(unix)]
 fn raw_pty_attach_target_is_live(descriptor: &PtyAttachDescriptor) -> Option<bool> {
-    let session = descriptor.argv.get(2)?;
-    let endpoint = crate::daemon::terminal_socket::read_terminal_endpoint_manifest(&SessionId(
-        session.clone(),
-    ))?;
-    Some(std::os::unix::net::UnixStream::connect(&endpoint.path).is_ok())
+    let session = descriptor
+        .argv
+        .get(2)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&descriptor.session_id.0);
+    let Some(endpoint) = crate::daemon::terminal_socket::read_terminal_endpoint_manifest(
+        &SessionId(session.clone()),
+    ) else {
+        return Some(false);
+    };
+    if std::os::unix::net::UnixStream::connect(&endpoint.path).is_err() {
+        return Some(false);
+    }
+    if descriptor.backend == "mux" {
+        let nexus_home = nexus_common::resolve_nexus_home();
+        let Ok(Some(manifest)) = nexus_mux::read_manifest(&nexus_home, &descriptor.session_id.0)
+        else {
+            return Some(false);
+        };
+        if std::os::unix::net::UnixStream::connect(&manifest.socket_path).is_err() {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// A named pipe exists only while its server holds an instance open, so `open` succeeding — or
@@ -239,20 +249,47 @@ fn raw_pty_attach_target_is_live(descriptor: &PtyAttachDescriptor) -> Option<boo
 fn raw_pty_attach_target_is_live(descriptor: &PtyAttachDescriptor) -> Option<bool> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
-    let session = descriptor.argv.get(2)?;
-    let endpoint = crate::daemon::terminal_socket::read_terminal_endpoint_manifest(&SessionId(
-        session.clone(),
-    ))?;
-    match std::fs::OpenOptions::new()
+    let session = descriptor
+        .argv
+        .get(2)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&descriptor.session_id.0);
+    let Some(endpoint) = crate::daemon::terminal_socket::read_terminal_endpoint_manifest(
+        &SessionId(session.clone()),
+    ) else {
+        return Some(false);
+    };
+    let endpoint_live = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&endpoint.path)
     {
-        Ok(_) => Some(true),
-        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => Some(true),
-        Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Some(false),
-        Err(_) => None,
+        Ok(_) => true,
+        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => true,
+        Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => false,
+        Err(_) => return None,
+    };
+    if !endpoint_live {
+        return Some(false);
     }
+    if descriptor.backend == "mux" {
+        let nexus_home = nexus_common::resolve_nexus_home();
+        let Ok(Some(manifest)) = nexus_mux::read_manifest(&nexus_home, &descriptor.session_id.0)
+        else {
+            return Some(false);
+        };
+        return match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&manifest.socket_path)
+        {
+            Ok(_) => Some(true),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => Some(true),
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Some(false),
+            Err(_) => None,
+        };
+    }
+    Some(true)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -357,7 +394,7 @@ mod tests {
         .unwrap();
         let descriptor = PtyAttachDescriptor {
             session_id: session.clone(),
-            backend: "raw-pty".to_string(),
+            backend: "mux".to_string(),
             argv: vec![
                 "nexus".to_string(),
                 "terminal-client".to_string(),
@@ -371,10 +408,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn tmux_window_wrapper_only_applies_to_tmux_backend() {
-        assert!(should_open_tmux_window_for_attach("tmux", true));
-        assert!(!should_open_tmux_window_for_attach("raw-pty", true));
-        assert!(!should_open_tmux_window_for_attach("tmux", false));
+    fn mux_attach_target_requires_both_terminal_and_mux_sockets_live() {
+        let tmp = tempfile::Builder::new()
+            .prefix("nxa-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let term_dir = tmp.path().join("term");
+        let nexus_home = tmp.path().join("nh");
+        std::fs::create_dir_all(&term_dir).unwrap();
+        std::fs::create_dir_all(&nexus_home).unwrap();
+        let term_dir_s = term_dir.to_string_lossy().into_owned();
+        let nexus_home_s = nexus_home.to_string_lossy().into_owned();
+        let _env = crate::cli::ambient::TestEnvGuard::new(&[
+            ("NEXUS_TERMINAL_MANIFEST_DIR", Some(term_dir_s.as_str())),
+            ("NEXUS_HOME", Some(nexus_home_s.as_str())),
+        ]);
+
+        let session = SessionId("s_mux_live_check".to_string());
+        let term_sock = tmp.path().join("term.sock");
+        let _term_listener = std::os::unix::net::UnixListener::bind(&term_sock).unwrap();
+        let manifest_path =
+            crate::daemon::terminal_socket::terminal_endpoint_manifest_path(&session);
+        std::fs::write(
+            &manifest_path,
+            format!(
+                r#"{{"session_id":"{}","path":"{}","token":"tok"}}"#,
+                session.0,
+                term_sock.display()
+            ),
+        )
+        .unwrap();
+
+        let mux_desc = PtyAttachDescriptor {
+            session_id: session.clone(),
+            backend: "mux".to_string(),
+            argv: vec![
+                "nexus".to_string(),
+                "terminal-client".to_string(),
+                session.0.clone(),
+            ],
+            liveness_argv: None,
+        };
+        let raw_desc = PtyAttachDescriptor {
+            backend: "raw-pty".to_string(),
+            ..mux_desc.clone()
+        };
+
+        // Without a mux manifest, raw-pty is live but mux must treat the target as dead.
+        assert_eq!(local_attach_target_is_live(&raw_desc), Some(true));
+        assert_eq!(local_attach_target_is_live(&mux_desc), Some(false));
+
+        // With a stale mux manifest pointing at a missing socket, mux is still dead.
+        let mux_sock = tmp.path().join("mux.sock");
+        let mux_manifest = nexus_mux::MuxManifest {
+            session_id: session.0.clone(),
+            pid: 99999,
+            child_pid: Some(99998),
+            scope_unit: None,
+            socket_path: mux_sock.to_string_lossy().into_owned(),
+            token: "mux-tok".to_string(),
+            protocol_version: nexus_mux::PROTOCOL_VERSION,
+            cols: 80,
+            rows: 24,
+            created_at_ms: 1,
+        };
+        nexus_mux::write_manifest(&nexus_home, &mux_manifest).unwrap();
+        assert_eq!(local_attach_target_is_live(&mux_desc), Some(false));
+
+        // Once both the terminal socket and mux socket are connectable, mux is live.
+        let _mux_listener = std::os::unix::net::UnixListener::bind(&mux_sock).unwrap();
+        assert_eq!(local_attach_target_is_live(&mux_desc), Some(true));
     }
 }

@@ -1,5 +1,5 @@
 use nexus_common::NexusError;
-use nexus_store::repos::{Metadata, MetadataEntity};
+use nexus_store::repos::{AgentMetadataWriter, Metadata, MetadataEntity};
 use nexus_store::Store;
 
 async fn migrated() -> Store {
@@ -187,6 +187,526 @@ async fn hook_metadata_merge_is_recursive_global_and_provenance_idempotent() {
     assert_eq!(replay["indexed"], true);
     assert_eq!(
         replay["_nexus"]["hooks"]["executedBy"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn json_merge_patch_follows_rfc_7396_semantics() {
+    let mut target = serde_json::json!({
+        "title": "Goodbye!",
+        "author": {
+            "givenName": "John",
+            "familyName": "Doe"
+        },
+        "tags": ["example", "sample"],
+        "content": "This will be unchanged"
+    });
+    let patch = serde_json::json!({
+        "title": "Hello!",
+        "phoneNumber": "+01-123-456-7890",
+        "author": {
+            "familyName": null
+        },
+        "tags": ["example"],
+        "nested": {
+            "keep": 1,
+            "drop": null
+        }
+    });
+    nexus_store::repos::json_merge_patch(&mut target, &patch);
+    assert_eq!(
+        target,
+        serde_json::json!({
+            "title": "Hello!",
+            "phoneNumber": "+01-123-456-7890",
+            "author": {
+                "givenName": "John"
+            },
+            "tags": ["example"],
+            "content": "This will be unchanged",
+            "nested": {
+                "keep": 1
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn agent_metadata_replacement_requires_an_object_without_advancing_revision() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    for value in [
+        serde_json::json!(null),
+        serde_json::json!(["not", "an", "object"]),
+        serde_json::json!("scalar"),
+        serde_json::json!(false),
+        serde_json::json!(12),
+    ] {
+        let error = repo
+            .set_agent_with_expected_revision("a_1", &value, Some(0))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NexusError::Invalid(_)));
+        let unchanged = repo
+            .get("nexus", MetadataEntity::Agent, "a_1")
+            .await
+            .unwrap();
+        assert_eq!(unchanged.revision, 0);
+        assert_eq!(unchanged.metadata, serde_json::json!({}));
+    }
+    let replaced = repo
+        .set_agent_with_expected_revision("a_1", &serde_json::json!({"role": "worker"}), Some(0))
+        .await
+        .unwrap();
+    assert_eq!(replaced.revision, 1);
+    let cleared = repo
+        .set_agent_with_expected_revision("a_1", &serde_json::json!({}), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(cleared.revision, 2);
+    assert_eq!(cleared.metadata, serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn agent_metadata_merge_patch_preserves_siblings_deletes_nulls_and_enforces_revision() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+
+    let initial = repo
+        .get("nexus", MetadataEntity::Agent, "bianca")
+        .await
+        .unwrap();
+    assert_eq!(initial.revision, 0);
+    assert_eq!(initial.agent_id.as_deref(), Some("a_1"));
+    assert_eq!(initial.metadata, serde_json::json!({}));
+
+    let bad = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "bianca",
+            &serde_json::json!(["not-an-object"]),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad, NexusError::Invalid(_)));
+
+    let first = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "bianca",
+            &serde_json::json!({ "lens": { "project": "core" }, "other": "v1" }),
+            Some(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.revision, 1);
+
+    let second = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "bianca",
+            &serde_json::json!({ "lens": { "jobRole": "reviewer" } }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.revision, 2);
+    assert_eq!(
+        second.metadata,
+        serde_json::json!({
+            "lens": { "project": "core", "jobRole": "reviewer" },
+            "other": "v1"
+        })
+    );
+
+    let stale = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "bianca",
+            &serde_json::json!({ "lens": { "jobRole": "stale" } }),
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale,
+        NexusError::PreconditionFailed {
+            current_revision: Some(2),
+            ..
+        }
+    ));
+
+    let after_stale = repo
+        .get("nexus", MetadataEntity::Agent, "a_1")
+        .await
+        .unwrap();
+    assert_eq!(after_stale.revision, 2);
+    assert_eq!(after_stale.metadata["lens"]["jobRole"], "reviewer");
+
+    let cleared = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({ "lens": { "jobRole": null } }),
+            Some(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.revision, 3);
+    assert_eq!(
+        cleared.metadata,
+        serde_json::json!({
+            "lens": { "project": "core" },
+            "other": "v1"
+        })
+    );
+}
+
+#[tokio::test]
+async fn agent_metadata_concurrent_sibling_writes_survive() {
+    let store = std::sync::Arc::new(migrated().await);
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    repo.merge_patch(
+        "nexus",
+        MetadataEntity::Agent,
+        "a_1",
+        &serde_json::json!({ "lens": { "seed": true } }),
+        Some(0),
+    )
+    .await
+    .unwrap();
+
+    let role_patch = serde_json::json!({ "lens": { "jobRole": "architect" } });
+    let project_patch = serde_json::json!({ "lens": { "project": "platform" }, "extra": 42 });
+    let (r1, r2) = tokio::join!(
+        repo.merge_patch("nexus", MetadataEntity::Agent, "a_1", &role_patch, None),
+        repo.merge_patch("nexus", MetadataEntity::Agent, "a_1", &project_patch, None),
+    );
+    r1.unwrap();
+    r2.unwrap();
+
+    let final_row = repo
+        .get("nexus", MetadataEntity::Agent, "a_1")
+        .await
+        .unwrap();
+    assert_eq!(final_row.revision, 3);
+    assert_eq!(
+        final_row.metadata,
+        serde_json::json!({
+            "lens": { "seed": true, "jobRole": "architect", "project": "platform" },
+            "extra": 42
+        })
+    );
+}
+
+fn agent_writer() -> AgentMetadataWriter {
+    AgentMetadataWriter {
+        operator: false,
+        actor: "bianca".into(),
+        actor_id: "agent:a_1".into(),
+        actor_project: "nexus".into(),
+        at: 1_000,
+    }
+}
+
+fn operator_writer() -> AgentMetadataWriter {
+    AgentMetadataWriter {
+        operator: true,
+        actor: "operator".into(),
+        actor_id: "session:local-operator".into(),
+        actor_project: "nexus".into(),
+        at: 2_000,
+    }
+}
+
+/// Seed `a_1` with a role and an audit trail through the internal (unguarded) writer.
+async fn seed_role_and_audit(repo: &Metadata<'_>) -> serde_json::Value {
+    let row = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "role": "reviewer",
+                "nexusAclAudit": { "last": { "op": "grant" }, "events": [{ "op": "grant" }] },
+                "lens": { "jobRole": "worker" }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.revision, 1);
+    row.metadata
+}
+
+fn assert_forbidden(error: NexusError) {
+    assert!(matches!(error, NexusError::Forbidden(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn guarded_agent_write_refuses_non_operator_role_changes_without_writing() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let seeded = seed_role_and_audit(&repo).await;
+    let writer = agent_writer();
+
+    // Change, null deletion, and a replacement that drops or alters the role.
+    for (value, replace) in [
+        (serde_json::json!({ "role": "lead" }), false),
+        (serde_json::json!({ "role": null }), false),
+        (
+            serde_json::json!({ "nexusAclAudit": seeded["nexusAclAudit"].clone() }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "role": "lead",
+                "nexusAclAudit": seeded["nexusAclAudit"].clone()
+            }),
+            true,
+        ),
+    ] {
+        let error = repo
+            .write_agent_metadata_as("a_1", &value, None, replace, &writer)
+            .await
+            .unwrap_err();
+        assert_forbidden(error);
+    }
+    let unchanged = repo
+        .get("nexus", MetadataEntity::Agent, "a_1")
+        .await
+        .unwrap();
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.metadata, seeded);
+}
+
+#[tokio::test]
+async fn guarded_agent_write_refuses_non_operator_setting_a_first_role() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let error = repo
+        .write_agent_metadata_as(
+            "bianca",
+            &serde_json::json!({ "role": "lead" }),
+            Some(0),
+            false,
+            &agent_writer(),
+        )
+        .await
+        .unwrap_err();
+    assert_forbidden(error);
+    let unchanged = repo
+        .get("nexus", MetadataEntity::Agent, "a_1")
+        .await
+        .unwrap();
+    assert_eq!(unchanged.revision, 0);
+    assert_eq!(unchanged.metadata, serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn guarded_agent_write_allows_ordinary_keys_and_role_preserving_replace() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let seeded = seed_role_and_audit(&repo).await;
+    let writer = agent_writer();
+
+    let merged = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({ "lens": { "jobRole": "lead" }, "role": "reviewer" }),
+            Some(1),
+            false,
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged.revision, 2);
+    assert_eq!(merged.metadata["lens"]["jobRole"], "lead");
+    assert_eq!(merged.metadata["role"], "reviewer");
+    assert_eq!(merged.metadata["nexusAclAudit"], seeded["nexusAclAudit"]);
+
+    let replaced = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({
+                "role": "reviewer",
+                "nexusAclAudit": seeded["nexusAclAudit"].clone(),
+                "custom": true
+            }),
+            Some(2),
+            true,
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced.revision, 3);
+    assert_eq!(
+        replaced.metadata,
+        serde_json::json!({
+            "role": "reviewer",
+            "nexusAclAudit": seeded["nexusAclAudit"].clone(),
+            "custom": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn guarded_agent_write_refuses_any_caller_touching_the_acl_audit() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let seeded = seed_role_and_audit(&repo).await;
+    for writer in [agent_writer(), operator_writer()] {
+        for (value, replace) in [
+            (serde_json::json!({ "nexusAclAudit": null }), false),
+            (
+                serde_json::json!({ "nexusAclAudit": { "events": [] } }),
+                false,
+            ),
+            (
+                serde_json::json!({ "nexusAclAudit": { "forged": true } }),
+                false,
+            ),
+            (serde_json::json!({ "role": "reviewer" }), true),
+        ] {
+            let error = repo
+                .write_agent_metadata_as("a_1", &value, None, replace, &writer)
+                .await
+                .unwrap_err();
+            assert_forbidden(error);
+        }
+    }
+    let unchanged = repo
+        .get("nexus", MetadataEntity::Agent, "a_1")
+        .await
+        .unwrap();
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.metadata, seeded);
+}
+
+#[tokio::test]
+async fn guarded_agent_write_lets_an_operator_change_the_role_and_audits_it() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let writer = operator_writer();
+
+    let set = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({ "role": "reviewer" }),
+            Some(0),
+            false,
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(set.revision, 1);
+    assert_eq!(set.metadata["role"], "reviewer");
+    let last = &set.metadata["nexusAclAudit"]["last"];
+    assert_eq!(last["kind"], "role");
+    assert_eq!(last["from"], serde_json::Value::Null);
+    assert_eq!(last["to"], "reviewer");
+    assert_eq!(last["actor"], "operator");
+    assert_eq!(last["actorId"], "session:local-operator");
+    assert_eq!(last["at"], 2_000);
+    assert_eq!(last["revision"], 1);
+
+    let changed = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({ "role": "lead" }),
+            Some(1),
+            false,
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        changed.metadata["nexusAclAudit"]["last"]["from"],
+        "reviewer"
+    );
+    assert_eq!(changed.metadata["nexusAclAudit"]["last"]["to"], "lead");
+
+    let cleared = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({ "role": null }),
+            Some(2),
+            false,
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.revision, 3);
+    assert!(cleared.metadata.get("role").is_none());
+    let events = cleared.metadata["nexusAclAudit"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["from"], "lead");
+    assert_eq!(events[2]["to"], serde_json::Value::Null);
+    assert_eq!(events[2]["revision"], 3);
+
+    // An operator replace that keeps role and audit, and a no-op role merge, add no event.
+    let same = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({
+                "nexusAclAudit": cleared.metadata["nexusAclAudit"].clone(),
+                "note": "kept"
+            }),
+            Some(3),
+            true,
+            &writer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        same.metadata["nexusAclAudit"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn internal_acl_audit_writer_still_updates_the_protected_key() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let seeded = seed_role_and_audit(&repo).await;
+    let patch = serde_json::json!({
+        "nexusAclAudit": nexus_store::repos::agent_acl_audit_with_event(
+            &seeded,
+            serde_json::json!({ "op": "revoke" }),
+        )
+    });
+    let updated = repo
+        .merge_patch("nexus", MetadataEntity::Agent, "a_1", &patch, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.metadata["nexusAclAudit"]["last"]["op"], "revoke");
+    assert_eq!(
+        updated.metadata["nexusAclAudit"]["events"]
             .as_array()
             .unwrap()
             .len(),

@@ -1,5 +1,10 @@
 import { createClient, type Client } from "@libsql/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { migrateGatewayStore } from "@server/store/migrations";
+import { DaemonIpcError } from "@server/daemon/ipc";
+import { issueBearerToken } from "@server/identity/bearer";
+import { Kind, Tier } from "@shared/types";
+import { makeDispatch } from "./v1/$";
 
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { handleConversationPromptPost } from "./conversation.prompt";
@@ -179,6 +184,92 @@ async function makeCommandDb(): Promise<Client> {
 }
 
 describe("POST /api/conversation/prompt", () => {
+  it("keeps the existing durable prompt receipt for an explicitly headless target", async () => {
+    const db = await makeCommandDb();
+    const canonical = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(canonical);
+      await canonical.batch([
+        `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES ('a_target','target','default','agent','{}',1)`,
+        `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at)
+         VALUES ('s_target','a_target','s_target','codex','headless','online',1)`,
+      ], "write");
+      const dispatchAcp = vi.fn(async () => Response.json({}, { status: 400 }));
+      const response = await handleConversationPromptPost(new Request("http://localhost/api/conversation/prompt", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "target", text: "/model old" }),
+      }), { env: { NEXUS_WEB_AUTH_MODE: "local" }, getWriteDb: async () => db,
+        canonicalDb: () => canonical, dispatchAcp, commandIngress: { db } });
+      expect(response.status).toBe(201);
+      expect(dispatchAcp).not.toHaveBeenCalled();
+      expect((await response.json()).receipt.state).toBe("queued");
+    } finally { db.close(); canonical.close(); }
+  });
+
+  it("routes typed model switches through exact configuration authority before prompt enqueue", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.batch([
+        `INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at)
+         VALUES ('a_target','target','default','agent','{"ownerAgentId":"a_owner"}',1)`,
+        `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at)
+         VALUES ('s_target','a_target','s_target','codex','headed','online',1)`,
+      ], "write");
+      const modelSwitch = { requested: { modelId: "provider/exact-id" }, sent: null, confirmed: null };
+      const call = vi.fn(async () => ({ modelSwitch }));
+      const dispatchAcp = makeDispatch({ db: async () => db, canonicalDb: () => db, authMode: "remote",
+        sessionAcp: { state: vi.fn(), call } });
+      const daemonEnqueue = vi.fn();
+      const send = (text: string, bearer: string, expectedSessionId: string | undefined = "s_target") =>
+        handleConversationPromptPost(new Request("http://localhost/api/conversation/prompt", {
+          method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+          body: JSON.stringify({ name: "target", agentId: "a_target", expectedSessionId, text, clientMessageId: "client" }),
+        }), { env: { NEXUS_WEB_AUTH_MODE: "remote" }, commandIngress: { db, daemonEnqueue }, dispatchAcp, getWriteDb: async () => db, canonicalDb: () => db });
+      async function token(agentId: string, scopes: string[]) {
+        return (await issueBearerToken({ actor: { name: agentId, agentId, project: "default", kind: Kind.Agent,
+          tier: Tier.Agent, scopes, credentialFacet: "machine" }, scopes }, { db, now: Date.now })).accessToken;
+      }
+      const owner = await token("a_owner", ["agent:read", "agent:configure"]);
+      expect((await send("/model provider/exact-id", "expired")).status).toBe(401);
+      expect((await send("/model provider/exact-id", await token("a_owner", ["message:send"]))).status).toBe(403);
+      expect((await send("/model provider/exact-id", await token("a_peer", ["agent:configure"]))).status).toBe(403);
+      expect((await send("/model provider/exact-id", owner, "s_stale")).status).toBe(404);
+      for (const text of ["/model", "/model a b", "/model ok\n/prompt"]) expect((await send(text, owner)).status).toBe(400);
+      expect(call).not.toHaveBeenCalled();
+      const response = await send("  /model provider/exact-id", owner);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, sessionId: "s_target", modelSwitch });
+      expect(call).toHaveBeenCalledExactlyOnceWith({ agentId: "a_target", sessionId: "s_target" },
+        "_nexus/session/queue_model_switch", { sessionId: "s_target", modelId: "provider/exact-id" },
+        expect.objectContaining({ agentId: "a_owner" }), expect.any(AbortSignal));
+      const legacy = new Request("http://localhost/api/conversation/prompt", {
+        method: "POST", headers: { authorization: `Bearer ${owner}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "target", text: "/model provider/exact-id" }),
+      });
+      const deps = { env: { NEXUS_WEB_AUTH_MODE: "remote" }, getWriteDb: async () => db,
+        canonicalDb: () => db, commandIngress: { db, daemonEnqueue }, dispatchAcp };
+      expect((await handleConversationPromptPost(legacy.clone(), deps)).status).toBe(200);
+      expect(call).toHaveBeenCalledTimes(2);
+      await db.execute(`INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at)
+        VALUES ('a_ambiguous','target','default','agent','{}',1)`);
+      expect((await handleConversationPromptPost(legacy, deps)).ok).toBe(false);
+      expect(call).toHaveBeenCalledTimes(2);
+      call.mockRejectedValueOnce(new DaemonIpcError("older daemon has no model control", -32601));
+      expect((await send("/model provider/exact-id", owner)).status).toBe(400);
+      call.mockRejectedValueOnce(new Error("connection lost"));
+      expect((await send("/model provider/exact-id", owner)).status).toBe(503);
+      expect(call).toHaveBeenCalledTimes(4);
+      const csrf = new Request("http://localhost/api/conversation/prompt", { method: "POST",
+        headers: { authorization: `Bearer ${owner}`, cookie: "nexus_human=present", "content-type": "application/json" },
+        body: JSON.stringify({ agentId: "a_target", expectedSessionId: "s_target", text: "/model new" }),
+      });
+      expect((await handleConversationPromptPost(csrf, deps)).status).toBe(403);
+      expect(call).toHaveBeenCalledTimes(4);
+      expect(daemonEnqueue).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
   it.each([
     { delivery: "auto" },
     { modelSelection: { modelId: "target-model", expectedSessionId: "s_target" } },

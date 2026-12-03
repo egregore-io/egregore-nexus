@@ -1,0 +1,27 @@
+{
+  "name": "@egregore/nexus-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Gateway-only exact-session HTTP configuration and owned partial native-primary ACP duplex client",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "8.22.0"
+  }
+}

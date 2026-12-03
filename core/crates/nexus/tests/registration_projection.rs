@@ -389,4 +389,121 @@ async fn late_gateway_connection_replays_post_resume_online_snapshot() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn boot_adoption_upgrades_legacy_tmux_capsule_and_keeps_pty_transport_projection() {
+    use nexus_store::repos::{IdentitySessions, NewIdentitySession};
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let state = AppState::wire_pty_with_gateway_stream(
+        store.clone(),
+        &Config::default(),
+        Some(publisher.clone()),
+    );
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let sid = SessionId("s_t622_legacy_tmux".into());
+    let aid = "a_t622_legacy_tmux".to_string();
+    state
+        .register_and_wake(
+            &sid,
+            &aid,
+            Some("legacy-neon"),
+            "default",
+            HarnessId::new("agy").unwrap(),
+            None,
+            "ck_t622_legacy_tmux",
+            Some(dir.path().to_string_lossy().into_owned()),
+            "pty",
+            None,
+        )
+        .await
+        .unwrap();
+    IdentitySessions::new(&store)
+        .upsert(NewIdentitySession {
+            runtime_id: sid.0.clone(),
+            agent_id: aid.clone(),
+            project: "default".into(),
+            harness: "agy".into(),
+            mode: "headed".into(),
+            backend: Some("tmux".into()),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            native_resume_key: None,
+            client_key: Some("ck_t622_legacy_tmux".into()),
+        })
+        .await
+        .unwrap();
+
+    // Seed a passive bound PTY backend so adopt_active_pty_runtimes takes the adoption path.
+    let supervisor = state.pty_supervisor().unwrap();
+    supervisor
+        .launch(
+            &sid,
+            "cat",
+            &aid,
+            Some("legacy-neon"),
+            "default",
+            "legacy-neon",
+            "nexus",
+            dir.path().to_str().unwrap(),
+            portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    state.adopt_active_pty_runtimes().await;
+
+    let capsule = IdentitySessions::new(&store)
+        .find(&sid.0)
+        .await
+        .unwrap()
+        .expect("capsule must exist after adoption");
+    assert_eq!(
+        capsule.backend.as_deref(),
+        Some("mux"),
+        "adopting a legacy tmux-marked headed runtime onto mux must heal identity_sessions.backend to mux"
+    );
+
+    // Emit a fresh snapshot (as boot restoration / late Gateway replay does) and confirm
+    // runtime.upserted still carries canonical transport="pty" and mode="headed".
+    while rx.try_recv().is_ok() {}
+    state
+        .ws
+        .emit(nexus_contracts::WsEvent::AgentSpawned {
+            session_id: sid.clone(),
+            name: Some("legacy-neon".into()),
+            agent_id: Some(aid.clone()),
+        })
+        .await;
+    let runtime_event = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::Projection { event } = rx.recv().await.unwrap() {
+                if event.kind == GatewayProjectionKind::RuntimeUpserted
+                    && event.payload["runtimeId"] == sid.0
+                {
+                    return event;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(runtime_event.payload["transport"], "pty");
+    assert_eq!(runtime_event.payload["mode"], "headed");
+    assert_eq!(runtime_event.payload["backend"], "mux");
+
+    supervisor.kill_all();
+}
+
 use nexus_contracts::EventSink;

@@ -165,20 +165,33 @@ impl<'a> Agents<'a> {
 
     /// List every identity carrying a name label, across projects (ambiguity detection).
     pub async fn find_all_by_name(&self, name: &str) -> Result<Vec<AgentRow>, NexusError> {
-        let mut rows = self
-            .store
-            .identity_conn()
-            .query(
-                &format!("{SELECT} WHERE name = ?1 ORDER BY created_at"),
-                params![name],
-            )
+        self.query_all("WHERE name = ?1 ORDER BY created_at", params![name])
             .await
-            .map_err(store_err)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await.map_err(store_err)? {
-            out.push(row_to_agent(&row)?);
-        }
-        Ok(out)
+    }
+
+    /// List every identity matching a name label case-insensitively across projects.
+    pub async fn find_all_by_name_case_insensitive(
+        &self,
+        name: &str,
+    ) -> Result<Vec<AgentRow>, NexusError> {
+        self.query_all(
+            "WHERE LOWER(name) = LOWER(?1) ORDER BY created_at",
+            params![name],
+        )
+        .await
+    }
+
+    /// List identities matching a name label case-insensitively within a single project.
+    pub async fn find_by_project_name_case_insensitive(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<Vec<AgentRow>, NexusError> {
+        self.query_all(
+            "WHERE project = ?1 AND LOWER(name) = LOWER(?2) ORDER BY created_at",
+            params![project, name],
+        )
+        .await
     }
 
     /// Resolve a parsed [`AgentRef`] to its durable row (identity-by-id edge resolution).
@@ -223,6 +236,45 @@ impl<'a> Agents<'a> {
                     ))),
                 }
             }
+        }
+    }
+
+    /// Exact-first [`Self::resolve_ref`] with case-insensitive fallback for [`AgentRef::Name`]
+    /// when exact resolution returns [`NexusError::NotFound`]. Fails closed on ambiguity.
+    pub async fn resolve_ref_case_insensitive(
+        &self,
+        project: &str,
+        agent_ref: &AgentRef,
+        any_project: bool,
+    ) -> Result<AgentRow, NexusError> {
+        match self.resolve_ref(project, agent_ref, any_project).await {
+            Err(NexusError::NotFound(not_found_msg)) => {
+                let AgentRef::Name(name) = agent_ref else {
+                    return Err(NexusError::NotFound(not_found_msg));
+                };
+                let mut matches = if any_project {
+                    self.find_all_by_name_case_insensitive(name).await?
+                } else {
+                    self.find_by_project_name_case_insensitive(project, name)
+                        .await?
+                };
+                match matches.len() {
+                    0 => Err(NexusError::NotFound(not_found_msg)),
+                    1 => Ok(matches.remove(0)),
+                    n => Err(NexusError::Ambiguous(if any_project {
+                        format!(
+                            "agent name {name:?} matches {n} identities across projects; \
+                             address it by a_* id or project-scoped name"
+                        )
+                    } else {
+                        format!(
+                            "agent name {name:?} matches {n} identities in project {project:?}; \
+                             address it by a_* id or exact case"
+                        )
+                    })),
+                }
+            }
+            other => other,
         }
     }
 
@@ -416,6 +468,24 @@ impl<'a> Agents<'a> {
         Ok(out)
     }
 
+    async fn query_all(
+        &self,
+        where_clause: &str,
+        p: impl libsql::params::IntoParams,
+    ) -> Result<Vec<AgentRow>, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(&format!("{SELECT} {where_clause}"), p)
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(row_to_agent(&row)?);
+        }
+        Ok(out)
+    }
+
     async fn query_one(
         &self,
         where_clause: &str,
@@ -435,7 +505,7 @@ impl<'a> Agents<'a> {
 }
 
 const SELECT: &str = "SELECT agent_id, project, name, default_harness, role, tier, disabled_at, \
-     created_at, metadata_json, owner_name, owner_project, owner_session_id, owner_agent_id \
+     created_at, metadata_json, metadata_revision, owner_name, owner_project, owner_session_id, owner_agent_id \
      FROM agents";
 
 pub(crate) fn row_to_agent(row: &libsql::Row) -> Result<AgentRow, NexusError> {
@@ -449,9 +519,10 @@ pub(crate) fn row_to_agent(row: &libsql::Row) -> Result<AgentRow, NexusError> {
         disabled_at: get_opt_int(row, 6)?,
         created_at: get_opt_int(row, 7)?.unwrap_or(0),
         metadata_json: get_opt_text(row, 8)?,
-        owner_name: get_opt_text(row, 9)?,
-        owner_project: get_opt_text(row, 10)?,
-        owner_session_id: get_opt_text(row, 11)?,
-        owner_agent_id: get_opt_text(row, 12)?,
+        metadata_revision: get_opt_int(row, 9)?.unwrap_or(0),
+        owner_name: get_opt_text(row, 10)?,
+        owner_project: get_opt_text(row, 11)?,
+        owner_session_id: get_opt_text(row, 12)?,
+        owner_agent_id: get_opt_text(row, 13)?,
     })
 }

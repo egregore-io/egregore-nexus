@@ -18,6 +18,13 @@ import {
   type CommandIngressOptions,
 } from "@server/command/ingress";
 import type { Client } from "@libsql/client";
+import { gatewayMcpHub, type McpHubClient } from "@server/mcp/hubClient";
+import {
+  createDbMcpAclStore,
+  createDbMcpRoleResolver,
+  type McpAclStore,
+  type McpRoleResolver,
+} from "@server/mcp/acl";
 import {
   bearerFromAuthorization,
   identityFromBearer,
@@ -32,6 +39,12 @@ export interface McpDispatchDeps {
   commandIngressDb?: () => Promise<Client> | Client;
   commandIngress?: Omit<CommandIngressOptions, "db">;
   now?: () => number;
+  /** Per-machine MCP hub client; hub tools are merged next to the bus tools when present. */
+  mcpHub?: () => McpHubClient | undefined;
+  /** MCP ACL store; default is the Gateway DB behind `db`, read per request. */
+  mcpAcl?: McpAclStore;
+  /** Role lookup for `role:` ACL entries; default reads `agent_metadata` behind `db`. */
+  mcpRoles?: McpRoleResolver;
 }
 
 let readDbPromise: Promise<ReadDb> | undefined;
@@ -58,6 +71,7 @@ function getWriteDbLazy(): Promise<Client> {
 
 const realMcpDeps: McpDispatchDeps = {
   db: () => getWriteDbLazy(),
+  mcpHub: gatewayMcpHub,
 };
 
 export function makeMcpDispatch(deps: McpDispatchDeps) {
@@ -71,6 +85,8 @@ export function makeMcpDispatch(deps: McpDispatchDeps) {
   const messagePost =
     deps.messagePost ??
     createCommandIngressSender(commandIngressOptions);
+  const mcpAcl = deps.mcpAcl ?? createDbMcpAclStore(deps.db, { now: deps.now });
+  const mcpRoles = deps.mcpRoles ?? createDbMcpRoleResolver(deps.db);
 
   return async function dispatch(request: Request): Promise<Response> {
     const caller = await bearerPrincipal(request, deps);
@@ -89,6 +105,9 @@ export function makeMcpDispatch(deps: McpDispatchDeps) {
       db: deps.readDb ?? getReadDbLazy,
       messagePost,
       commands,
+      mcpHub: deps.mcpHub?.(),
+      mcpAcl,
+      mcpRoles,
     };
     const res = await handleNetworkMcp(body, caller, mcpDeps);
     return json(res.body, res.status);

@@ -13,7 +13,8 @@ use nexus_contracts::{
     Request, RpcError, SessionId, Tier, Whoami, DAEMON_IPC_PROTOCOL_VERSION, JSONRPC_VERSION,
 };
 use nexus_store::repos::{
-    Agents, CommandIntents, CommandQueue, DaemonState, Inbox, NewCommandIntent, Sessions,
+    AgentRuntimes, Agents, CommandIntents, CommandQueue, DaemonState, Inbox, NewCommandIntent,
+    Sessions,
 };
 use nexus_store::types::SessionRow;
 use serde_json::{json, Value};
@@ -55,6 +56,10 @@ pub struct DaemonStoreStatusSnapshot {
     pub dead_letter_count: u64,
     pub dead_letter_oldest_created_at: Option<i64>,
     pub transport_pairs: Vec<DaemonTransportPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_revive: Option<nexus_contracts::StartupReviveStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::daemon::memory::DaemonMemoryReport>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -78,18 +83,44 @@ pub struct DaemonTransportPair {
 pub struct DaemonIpcHandle {
     endpoint: DaemonIpcEndpoint,
     manifest_path: PathBuf,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+    state: AppState,
 }
 
 impl DaemonIpcHandle {
     pub fn endpoint(&self) -> &DaemonIpcEndpoint {
         &self.endpoint
     }
+    /// Normal daemon shutdown revokes live attachments and joins every accepted socket task
+    /// within a bounded 2s grace window before aborting stuck listener tasks.
+    pub async fn shutdown(self) {
+        self.shutdown_with_budget(std::time::Duration::from_secs(2))
+            .await;
+    }
+
+    /// Bounded daemon IPC shutdown using the caller's remaining shutdown deadline budget.
+    pub async fn shutdown_with_budget(mut self, budget: std::time::Duration) {
+        self.state.acp_channel_registry.revoke();
+        self.state.acp_channel_shutdown.cancel();
+        if let Some(mut task) = self.task.take() {
+            if budget.is_zero() || tokio::time::timeout(budget, &mut task).await.is_err() {
+                tracing::warn!(
+                    budget_ms = budget.as_millis(),
+                    "daemon IPC listener shutdown timed out; aborting"
+                );
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
 }
 
 impl Drop for DaemonIpcHandle {
     fn drop(&mut self) {
-        self.task.abort();
+        self.state.acp_channel_registry.revoke();
+        // Keep the listener's owned JoinSet alive to drain its revoked channels. Normal shutdown
+        // explicitly awaits it; Drop cannot await, but must never abort away attachment cleanup.
+        self.state.acp_channel_shutdown.cancel();
         cleanup_socket_path(&self.endpoint.path);
         let _ = std::fs::remove_file(&self.manifest_path);
     }
@@ -110,7 +141,7 @@ pub fn spawn_daemon_ipc(
         created_at: now(),
     };
     cleanup_socket_path(&endpoint.path);
-    let task = spawn_socket_listener(endpoint.clone(), state)?;
+    let task = spawn_socket_listener(endpoint.clone(), state.clone())?;
     let manifest_path = daemon_ipc_endpoint_manifest_path(nexus_home);
     if let Err(error) = write_daemon_ipc_endpoint(&manifest_path, &endpoint) {
         task.abort();
@@ -120,7 +151,8 @@ pub fn spawn_daemon_ipc(
     Ok(DaemonIpcHandle {
         endpoint,
         manifest_path,
-        task,
+        task: Some(task),
+        state,
     })
 }
 
@@ -250,18 +282,25 @@ fn spawn_socket_listener(
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(&endpoint.path, std::fs::Permissions::from_mode(0o600))?;
     Ok(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
+            let accepted = tokio::select! {
+                _=state.acp_channel_shutdown.cancelled()=>break,
+                _=connections.join_next(),if !connections.is_empty()=>continue,
+                accepted=listener.accept(),if connections.len()<128=>accepted,
+            };
+            let Ok((stream, _)) = accepted else {
+                break;
             };
             let state = state.clone();
             let token = endpoint.token.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 if let Err(error) = serve_connection(stream, state, token).await {
                     tracing::debug!(%error, "daemon IPC connection closed with error");
                 }
             });
         }
+        while connections.join_next().await.is_some() {}
     }))
 }
 
@@ -277,25 +316,32 @@ fn spawn_socket_listener(
         .first_pipe_instance(true)
         .create(&name)?;
     Ok(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         let mut server = first;
         loop {
-            if server.connect().await.is_err() {
-                return;
+            if connections.len() >= 128 {
+                tokio::select! {_=state.acp_channel_shutdown.cancelled()=>break,_=connections.join_next()=>continue}
+            }
+            let connected = tokio::select! {_=state.acp_channel_shutdown.cancelled()=>break,result=server.connect()=>result};
+            if connected.is_err() {
+                break;
             }
             let connected = server;
             let next = match ServerOptions::new().pipe_mode(PipeMode::Byte).create(&name) {
                 Ok(next) => next,
-                Err(_) => return,
+                Err(_) => break,
             };
             let state = state.clone();
             let token = endpoint.token.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 if let Err(error) = serve_connection(connected, state, token).await {
                     tracing::debug!(%error, "daemon IPC pipe closed with error");
                 }
             });
             server = next;
+            while connections.try_join_next().is_some() {}
         }
+        while connections.join_next().await.is_some() {}
     }))
 }
 
@@ -328,19 +374,76 @@ pub async fn serve_connection<S>(
     expected_token: String,
 ) -> std::io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let request = read_request_frame(&mut stream).await?;
+    let request = tokio::select! {
+        request=read_request_frame(&mut stream)=>request?,
+        _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+    };
+    if matches!(&request.call,DaemonIpcCall::Query {method,..} if method=="agent.acp.channel.open")
+    {
+        if request.version != DAEMON_IPC_PROTOCOL_VERSION || request.token != expected_token {
+            let response = handle_request(&state, &expected_token, request).await;
+            return write_connection_response(&mut stream, &state, &response).await;
+        }
+        let DaemonIpcCall::Query { params, .. } = request.call else {
+            unreachable!()
+        };
+        // Open cancels each pre-ownership/read wait internally. Do not select/drop the whole
+        // future: it may own an attachment whose explicit close must be joined before return.
+        return match super::services::acp_channel::open(&state, request.caller, params).await {
+            Err(error) => {
+                write_connection_response(
+                    &mut stream,
+                    &state,
+                    &store_failure(request.request_id, error),
+                )
+                .await
+            }
+            Ok((authority, attachment, ack)) => {
+                // Ordinary IPC success is completely written before any plain ACP frames.
+                let ack = DaemonIpcResponse::success(request.request_id, ack);
+                let written = tokio::select! {
+                    result=write_response_frame(&mut stream,&ack)=>result,
+                    _=state.acp_channel_shutdown.cancelled()=>Err(std::io::Error::new(std::io::ErrorKind::Interrupted,"ACP shutdown")),
+                };
+                if let Err(error) = written {
+                    let _ = attachment.close().await;
+                    return Err(error);
+                }
+                super::acp_channel_socket::run(stream, authority, attachment).await
+            }
+        };
+    }
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
-    let response = handle_request(&state, &expected_token, request).await;
-    let written = write_response_frame(&mut stream, &response).await;
+    let response = tokio::select! {
+        response=handle_request(&state,&expected_token,request)=>response,
+        _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+    };
+    let written = tokio::select! {
+        result=write_response_frame(&mut stream,&response)=>result,
+        _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+    };
     // Attempt the ACK before waking main, which drops the listening task. A lost ACK does not
     // revoke an admitted stop; the caller verifies actual process exit, never resends to a new PID.
     if shutdown && response.error.is_none() {
         state.request_shutdown();
     }
     written
+}
+
+/// Error ACKs own the same shutdown boundary as successful ordinary exchanges. A peer which
+/// refuses to read a rejection must not retain an accepted listener task during daemon drain.
+async fn write_connection_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    state: &AppState,
+    response: &DaemonIpcResponse,
+) -> std::io::Result<()> {
+    tokio::select! {
+        result=write_response_frame(writer,response)=>result,
+        _=state.acp_channel_shutdown.cancelled()=>Ok(()),
+    }
 }
 
 pub async fn write_request_frame<W>(
@@ -593,6 +696,12 @@ async fn handle_query(
     if method == "local.humanRead.markDelivered" {
         return handle_local_human_read_settlement(state, request_id, caller, params).await;
     }
+    if method == "local.daemon.sendNowCapability" {
+        return DaemonIpcResponse::success(request_id, json!({"available": true}));
+    }
+    if method == "local.runtime.subagents" {
+        return handle_local_runtime_subagents_query(state, request_id, caller).await;
+    }
     if method == "local.daemon.storeStatus" {
         return handle_local_daemon_status_query(state, request_id, caller).await;
     }
@@ -604,8 +713,24 @@ async fn handle_query(
             state, request_id, caller, &method, params,
         );
     }
+    if matches!(
+        method.as_str(),
+        "local.settings.agentMemory.get"
+            | "local.settings.agentMemory.set"
+            | "local.settings.agentMemory.getAgent"
+            | "local.settings.agentMemory.setAgent"
+            | "local.settings.agentMemory.deleteAgent"
+    ) {
+        return handle_local_agent_memory_query(state, request_id, caller, &method, params).await;
+    }
     if method == "local.mcp.resolveIdentity" {
         return handle_local_mcp_identity_query(state, request_id, caller, params).await;
+    }
+    if method == "local.caller.resolve" {
+        return handle_local_caller_resolve_query(state, request_id, caller, params).await;
+    }
+    if method == "local.reply.target" {
+        return handle_local_reply_target_query(state, request_id, caller, params).await;
     }
     if matches!(
         method.as_str(),
@@ -629,24 +754,35 @@ async fn handle_query(
             .unwrap_or(Value::Null),
         );
     }
-    let caller = match caller {
-        None => None,
-        Some(caller) if is_local_operator(&caller) => Some(Caller {
-            agent_id: None,
-            session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
-            name: local_operator_display_name(),
-            project: caller.project,
-            tier: Tier::Admin,
-            locality: Default::default(),
-            access: None,
-            principal_id: None,
-        }),
-        Some(caller) => match resolve_registered_query_caller(state, &caller).await {
-            Ok(caller) => Some(caller),
-            Err(error) => return store_failure(request_id, error),
-        },
+    let (caller, registered) = match caller {
+        None => (None, None),
+        Some(caller) if is_local_operator(&caller) => (
+            Some(Caller {
+                agent_id: None,
+                session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
+                name: local_operator_display_name(),
+                project: caller.project,
+                tier: Tier::Admin,
+                locality: Default::default(),
+                access: None,
+                principal_id: None,
+            }),
+            None,
+        ),
+        Some(evidence) => {
+            match resolve_registered_query_caller_with_session(state, &evidence).await {
+                Ok((caller, row)) => (
+                    Some(caller),
+                    Some(RegisteredQueryCredential {
+                        evidence,
+                        session: row.session_id,
+                    }),
+                ),
+                Err(error) => return store_failure(request_id, error),
+            }
+        }
     };
-    let response = crate::daemon::routing::route_request(
+    let route = crate::daemon::routing::route_request(
         state,
         caller,
         Request {
@@ -655,8 +791,8 @@ async fn handle_query(
             method,
             params: Some(params),
         },
-    )
-    .await;
+    );
+    let response = REGISTERED_QUERY_CREDENTIAL.scope(registered, route).await;
     match (response.result, response.error) {
         (Some(result), None) => DaemonIpcResponse::success(request_id, result),
         (_, Some(error)) => DaemonIpcResponse::failure(request_id, error),
@@ -739,6 +875,177 @@ fn gateway_delivery_mode_token(mode: nexus_common::GatewayProjectionDeliveryMode
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalAgentMemoryAgentTarget {
+    agent_id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalAgentMemorySetAgentRequest {
+    agent_id: String,
+    #[serde(default)]
+    mode: Option<nexus_common::AgentMemoryMode>,
+    #[serde(default, alias = "memory_high")]
+    memory_high: Option<String>,
+    #[serde(default, alias = "memory_max")]
+    memory_max: Option<String>,
+    #[serde(default, alias = "tasks_max")]
+    tasks_max: Option<u64>,
+    #[serde(default, alias = "agy_go_mem_limit")]
+    agy_go_mem_limit: Option<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+}
+
+async fn handle_local_agent_memory_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    method: &str,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !caller.as_ref().is_some_and(is_local_operator) {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "agent memory settings require local operator authority",
+        );
+    }
+    if method == "local.settings.agentMemory.get" {
+        let response = state.agent_memory_settings_response();
+        return match serde_json::to_value(response) {
+            Ok(value) => DaemonIpcResponse::success(request_id, value),
+            Err(error) => failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("serialize agent memory settings: {error}"),
+            ),
+        };
+    }
+
+    if method == "local.settings.agentMemory.getAgent" {
+        let req: LocalAgentMemoryAgentTarget = match serde_json::from_value(params) {
+            Ok(req) => req,
+            Err(error) => {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    format!("invalid agent memory target payload: {error}"),
+                );
+            }
+        };
+        let response = match state.agent_memory_agent_response(&req.agent_id).await {
+            Ok(response) => response,
+            Err(error) => return failure(request_id, codes::INVALID_PARAMS, error),
+        };
+        return match serde_json::to_value(response) {
+            Ok(value) => DaemonIpcResponse::success(request_id, value),
+            Err(error) => failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("serialize agent memory settings: {error}"),
+            ),
+        };
+    }
+
+    if method == "local.settings.agentMemory.setAgent" {
+        let req: LocalAgentMemorySetAgentRequest = match serde_json::from_value(params) {
+            Ok(req) => req,
+            Err(error) => {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    format!("invalid per-agent memory override payload: {error}"),
+                );
+            }
+        };
+        let update = nexus_common::AgentMemoryAgentUpdate {
+            mode: req.mode,
+            memory_high: req.memory_high,
+            memory_max: req.memory_max,
+            tasks_max: req.tasks_max,
+            agy_go_mem_limit: req.agy_go_mem_limit,
+            env: req.env,
+        };
+        let response = match state.set_agent_memory_override(&req.agent_id, update).await {
+            Ok(response) => response,
+            Err(crate::daemon::app::AgentMemoryOverrideError::Invalid(error)) => {
+                return failure(request_id, codes::INVALID_PARAMS, error);
+            }
+            Err(crate::daemon::app::AgentMemoryOverrideError::Persist(error)) => {
+                return failure(request_id, codes::INTERNAL_ERROR, error);
+            }
+        };
+        return match serde_json::to_value(response) {
+            Ok(value) => DaemonIpcResponse::success(request_id, value),
+            Err(error) => failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("serialize agent memory settings: {error}"),
+            ),
+        };
+    }
+
+    if method == "local.settings.agentMemory.deleteAgent" {
+        let req: LocalAgentMemoryAgentTarget = match serde_json::from_value(params) {
+            Ok(req) => req,
+            Err(error) => {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    format!("invalid agent memory target payload: {error}"),
+                );
+            }
+        };
+        let response = match state.delete_agent_memory_override(&req.agent_id).await {
+            Ok(response) => response,
+            Err(crate::daemon::app::AgentMemoryOverrideError::Invalid(error)) => {
+                return failure(request_id, codes::INVALID_PARAMS, error);
+            }
+            Err(crate::daemon::app::AgentMemoryOverrideError::Persist(error)) => {
+                return failure(request_id, codes::INTERNAL_ERROR, error);
+            }
+        };
+        return match serde_json::to_value(response) {
+            Ok(value) => DaemonIpcResponse::success(request_id, value),
+            Err(error) => failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("serialize agent memory settings: {error}"),
+            ),
+        };
+    }
+
+    let update: nexus_common::AgentMemorySettingsUpdate = match serde_json::from_value(params) {
+        Ok(update) => update,
+        Err(error) => {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                format!("invalid agent memory settings payload: {error}"),
+            );
+        }
+    };
+    let next = match update.into_settings() {
+        Ok(settings) => settings,
+        Err(error) => return failure(request_id, codes::INVALID_PARAMS, error),
+    };
+    let response = match state.update_agent_memory_settings(next) {
+        Ok(response) => response,
+        Err(error) => return failure(request_id, codes::INTERNAL_ERROR, error),
+    };
+    match serde_json::to_value(response) {
+        Ok(value) => DaemonIpcResponse::success(request_id, value),
+        Err(error) => failure(
+            request_id,
+            codes::INTERNAL_ERROR,
+            format!("serialize agent memory settings: {error}"),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalStoreExportRequest {
     kind: String,
@@ -774,16 +1081,16 @@ async fn handle_local_store_export_query(
             )
         }
     };
-    let table = match request.kind.as_str() {
-        "identities" => "agents",
-        "runtimes" => "agent_runtimes",
-        "threads" => "threads",
-        "thread_members" => "thread_members",
-        "topics" => "topics",
-        "topic_subscriptions" => "subscriptions",
-        "messages" => "messages",
-        "notifications" => "notifications",
-        "delivery_outcomes" => "in_flight",
+    let (use_identity_conn, table) = match request.kind.as_str() {
+        "identities" => (true, "agents"),
+        "runtimes" => (true, "agent_runtimes"),
+        "threads" => (false, "threads"),
+        "thread_members" => (false, "thread_members"),
+        "topics" => (false, "topics"),
+        "topic_subscriptions" => (false, "subscriptions"),
+        "messages" => (false, "messages"),
+        "notifications" => (false, "notifications"),
+        "delivery_outcomes" => (false, "in_flight"),
         _ => {
             return failure(
                 request_id,
@@ -813,9 +1120,12 @@ async fn handle_local_store_export_query(
     let sql = format!(
         "SELECT rowid AS _cursor, * FROM {table} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2"
     );
-    let mut rows = match state
-        .store
-        .conn
+    let conn = if use_identity_conn {
+        state.store.identity_conn()
+    } else {
+        state.store.conn.clone()
+    };
+    let mut rows = match conn
         .query(&sql, libsql::params![after_rowid, fetch_limit])
         .await
     {
@@ -855,6 +1165,7 @@ async fn handle_local_store_export_query(
         request_id,
         json!({
             "kind": request.kind,
+            "authority": if use_identity_conn { "identity" } else { "transport" },
             "rows": output.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
             "nextCursor": next_cursor,
         }),
@@ -1042,9 +1353,8 @@ async fn handle_local_session_queue_read(
                     )
                     .await
             };
-            snapshot
-                .map_err(|error| error.to_contract_error())
-                .map(|mut snapshot| {
+            let snapshot = match snapshot {
+                Ok(mut snapshot) => {
                     if let Some(session) = snapshot.session_id.clone() {
                         let observed = state.agent.observe_turn(&SessionId(session.clone()));
                         snapshot.steer_capability = observed.steer_capability;
@@ -1062,8 +1372,10 @@ async fn handle_local_session_queue_read(
                         );
                     }
                     snapshot
-                })
-                .and_then(|snapshot| serde_json::to_value(snapshot).map_err(json_contract_error))
+                }
+                Err(error) => return session_queue_failure(request_id, error),
+            };
+            serde_json::to_value(snapshot).map_err(json_contract_error)
         }
     };
     match result {
@@ -1200,7 +1512,7 @@ async fn handle_local_session_queue_mutation(
             request_id,
             json!({ "status": outcome.status, "body": outcome.body }),
         ),
-        Err(error) => store_failure(request_id, error.to_contract_error()),
+        Err(error) => session_queue_failure(request_id, error),
     }
 }
 
@@ -1421,7 +1733,11 @@ async fn handle_local_daemon_status_query(
         .filter(|row| {
             matches!(
                 row.presence.as_deref(),
-                Some("online") | Some("busy") | Some("paused")
+                Some("online")
+                    | Some("busy")
+                    | Some("paused")
+                    | Some("not_responding")
+                    | Some("needs_setup")
             )
         })
         .filter_map(|row| {
@@ -1435,12 +1751,16 @@ async fn handle_local_daemon_status_query(
             })
         })
         .collect();
+    let startup_revive = state.startup_revive_status().await;
+    let memory = Some(crate::daemon::memory::collect_daemon_memory_report(state).await);
     let snapshot = DaemonStoreStatusSnapshot {
         lane_depths,
         wedged_intents,
         dead_letter_count: dead_letters.count,
         dead_letter_oldest_created_at: dead_letters.oldest_created_at,
         transport_pairs,
+        startup_revive,
+        memory,
     };
     match serde_json::to_value(snapshot) {
         Ok(value) => DaemonIpcResponse::success(request_id, value),
@@ -1482,14 +1802,35 @@ async fn handle_local_terminal_query(
         Tier::Admin,
     );
     let result = match method {
-        "local.terminal.describe" => read
-            .pty_attach_descriptor(target)
-            .await
-            .and_then(|value| serde_json::to_value(value).map_err(json_contract_error)),
-        "local.terminal.revivePlan" => read
-            .attach_revive_plan(target)
-            .await
-            .and_then(|value| serde_json::to_value(value).map_err(json_contract_error)),
+        "local.terminal.describe" => {
+            read.pty_attach_descriptor(target)
+                .await
+                .and_then(|descriptor| {
+                    if state
+                        .pty_supervisor()
+                        .and_then(|s| s.bound_harness_alive(&descriptor.session_id))
+                        == Some(false)
+                    {
+                        return Err(ContractError {
+                            code: codes::NOT_FOUND,
+                            message: format!("harness {} exited", descriptor.session_id),
+                        });
+                    }
+                    serde_json::to_value(descriptor).map_err(json_contract_error)
+                })
+        }
+        "local.terminal.revivePlan" => {
+            let preserve_transport = params
+                .get("preserveTransport")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let plan = if preserve_transport {
+                read.resume_revive_plan(target).await
+            } else {
+                read.attach_revive_plan(target).await
+            };
+            plan.and_then(|value| serde_json::to_value(value).map_err(json_contract_error))
+        }
         _ => unreachable!("terminal query method checked by caller"),
     };
     match result {
@@ -1507,22 +1848,337 @@ async fn resolve_registered_query_caller(
         .map(|(caller, _)| caller)
 }
 
+/// Trusted local operator proof is the existing exact local operator shape plus the boot token
+/// checked at socket ingress. All other callers must resolve through their registered client key.
+pub(crate) async fn resolve_acp_channel_caller(
+    state: &AppState,
+    evidence: &DaemonIpcCaller,
+) -> Result<Caller, ContractError> {
+    if is_local_operator(evidence)
+        && evidence.locality == Locality::Local
+        && evidence.agent_id.is_none()
+    {
+        Ok(Caller {
+            agent_id: None,
+            session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
+            name: local_operator_display_name(),
+            project: evidence.project.clone(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        })
+    } else {
+        resolve_registered_query_caller(state, evidence).await
+    }
+}
+
+// Keep authenticated evidence outside the serializable Caller. Only a queued switch
+// retains it beyond this request, including the exact row selected at authentication.
+#[derive(Clone)]
+pub(crate) struct RegisteredQueryCredential {
+    evidence: DaemonIpcCaller,
+    session: SessionId,
+}
+
+tokio::task_local! {
+    pub(crate) static REGISTERED_QUERY_CREDENTIAL: Option<RegisteredQueryCredential>;
+}
+
+impl RegisteredQueryCredential {
+    pub(crate) async fn recheck(
+        &self,
+        store: &nexus_store::Store,
+        identity: &dyn nexus_contracts::IdentityPort,
+        caller: &Caller,
+    ) -> Result<(), &'static str> {
+        let (current, row) = resolve_registered_query(store, identity, &self.evidence)
+            .await
+            .map_err(|e| match e.code {
+                codes::UNAUTHORIZED | codes::NOT_FOUND => "credential_revoked",
+                _ => "authority_unavailable",
+            })?;
+        if row.session_id != self.session
+            || current.session != caller.session
+            || current.agent_id != caller.agent_id
+        {
+            return Err("credential_revoked");
+        }
+        Ok(())
+    }
+}
+
 async fn resolve_registered_query_caller_with_session(
     state: &AppState,
     evidence: &DaemonIpcCaller,
 ) -> Result<(Caller, SessionRow), ContractError> {
-    let client_key = evidence
-        .client_key
-        .as_deref()
-        .ok_or_else(|| unauthorized("daemon IPC caller requires a registered client key"))?;
-    let session = Sessions::new(&state.store)
+    resolve_registered_query(&state.store, state.identity.as_ref(), evidence).await
+}
+
+async fn handle_local_reply_target_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    params: Value,
+) -> DaemonIpcResponse {
+    let Some(evidence) = caller else {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "local reply target resolution requires an authenticated caller",
+        );
+    };
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LocalReplyTargetRequest {
+        #[serde(default)]
+        client_key: Option<String>,
+        #[serde(default)]
+        caller: Option<DaemonIpcCaller>,
+    }
+    let request = if params.is_null() {
+        LocalReplyTargetRequest::default()
+    } else {
+        match serde_json::from_value::<LocalReplyTargetRequest>(params) {
+            Ok(request) => request,
+            Err(error) => {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    format!("invalid local reply target request: {error}"),
+                );
+            }
+        }
+    };
+    let is_operator = is_local_operator(&evidence) && evidence.locality == Locality::Local;
+    let target_caller = if is_operator {
+        let param_client_key = request
+            .client_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        if let Some(mut delegated) = request.caller {
+            let delegated_client_key = delegated
+                .client_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(ToString::to_string);
+            if let (Some(param_ck), Some(delegated_ck)) =
+                (param_client_key, delegated_client_key.as_deref())
+            {
+                if param_ck != delegated_ck {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        "conflicting clientKey and caller.clientKey in local reply target request",
+                    );
+                }
+            }
+            let has_client_key = delegated_client_key.is_some() || param_client_key.is_some();
+            delegated.client_key =
+                delegated_client_key.or_else(|| param_client_key.map(ToString::to_string));
+            if has_client_key {
+                match resolve_registered_query_caller_with_session(state, &delegated).await {
+                    Ok((resolved, _)) => resolved,
+                    Err(error) => return store_failure(request_id, error),
+                }
+            } else if is_local_operator(&delegated) && delegated.locality == Locality::Local {
+                Caller {
+                    agent_id: None,
+                    session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
+                    name: delegated
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(local_operator_display_name),
+                    project: delegated.project,
+                    tier: Tier::Admin,
+                    locality: Locality::Local,
+                    access: delegated.access,
+                    principal_id: delegated.principal_id,
+                }
+            } else {
+                let agent_id = delegated
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(|id| AgentId(id.to_string()));
+                let session_str = delegated
+                    .session_id
+                    .as_deref()
+                    .or(delegated.runtime_id.as_deref())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToString::to_string);
+                let session = match session_str.as_deref() {
+                    Some(id) => SessionId(id.to_string()),
+                    None if agent_id.is_some() => SessionId(String::new()),
+                    None if delegated.kind == Kind::Human
+                        && delegated.tier == Tier::Admin
+                        && delegated.locality == Locality::Local =>
+                    {
+                        SessionId(LOCAL_OPERATOR_SESSION_ID.into())
+                    }
+                    None if delegated.kind == Kind::Human && delegated.tier == Tier::Admin => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            "local.reply.target requires local locality or explicit sessionId/runtimeId/agentId",
+                        );
+                    }
+                    None => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            "delegated reply target caller without clientKey requires sessionId, runtimeId, or agentId",
+                        );
+                    }
+                };
+                let name = delegated
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| agent_id.as_ref().map(|id| id.0.clone()))
+                    .or(session_str)
+                    .unwrap_or_else(local_operator_display_name);
+                Caller {
+                    agent_id,
+                    session,
+                    name,
+                    project: delegated.project,
+                    tier: delegated.tier,
+                    locality: delegated.locality,
+                    access: delegated.access,
+                    principal_id: delegated.principal_id,
+                }
+            }
+        } else if let Some(client_key) = param_client_key {
+            match resolve_registered_client_key(
+                &state.store,
+                state.identity.as_ref(),
+                client_key,
+                None,
+            )
+            .await
+            {
+                Ok((resolved, _)) => resolved,
+                Err(error) => return store_failure(request_id, error),
+            }
+        } else {
+            Caller {
+                agent_id: None,
+                session: SessionId(LOCAL_OPERATOR_SESSION_ID.into()),
+                name: local_operator_display_name(),
+                project: evidence.project,
+                tier: Tier::Admin,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            }
+        }
+    } else {
+        if request.client_key.is_some() || request.caller.is_some() {
+            return failure(
+                request_id,
+                codes::UNAUTHORIZED,
+                "only local operator may resolve another caller's reply target",
+            );
+        }
+        match resolve_registered_query_caller_with_session(state, &evidence).await {
+            Ok((resolved, _)) => resolved,
+            Err(error) => return store_failure(request_id, error),
+        }
+    };
+    match state.bus.resolve_reply_target(&target_caller).await {
+        Ok(target) => match serde_json::to_value(target) {
+            Ok(value) => DaemonIpcResponse::success(request_id, value),
+            Err(error) => store_failure(request_id, json_contract_error(error)),
+        },
+        Err(error) => store_failure(request_id, error),
+    }
+}
+
+async fn handle_local_caller_resolve_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !caller.as_ref().is_some_and(is_local_operator) {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "local caller resolution requires local operator authority",
+        );
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LocalCallerResolveRequest {
+        client_key: String,
+    }
+    let request = match serde_json::from_value::<LocalCallerResolveRequest>(params) {
+        Ok(request) => request,
+        Err(error) => {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                format!("invalid local caller resolve request: {error}"),
+            );
+        }
+    };
+    let client_key = request.client_key.trim();
+    if client_key.is_empty() {
+        return failure(
+            request_id,
+            codes::INVALID_PARAMS,
+            "local caller resolution requires a non-empty clientKey",
+        );
+    }
+    match resolve_registered_client_key(&state.store, state.identity.as_ref(), client_key, None)
+        .await
+    {
+        Ok((resolved, session)) => {
+            let (locality, kind) = match session.entity_kind() {
+                Ok(parsed) => parsed,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            DaemonIpcResponse::success(
+                request_id,
+                json!({
+                    "agentId": resolved.agent_id.map(|id| id.0),
+                    "name": resolved.name,
+                    "project": resolved.project,
+                    "sessionId": resolved.session.0,
+                    "kind": kind,
+                    "locality": locality,
+                    "tier": resolved.tier,
+                }),
+            )
+        }
+        Err(error) => store_failure(request_id, error),
+    }
+}
+
+async fn resolve_registered_client_key(
+    store: &nexus_store::Store,
+    identity: &dyn nexus_contracts::IdentityPort,
+    client_key: &str,
+    principal_id: Option<String>,
+) -> Result<(Caller, SessionRow), ContractError> {
+    let session = Sessions::new(store)
         .find_by_client_key_any_project(client_key)
         .await
         .map_err(|error| error.to_contract_error())?
         .ok_or_else(|| unauthorized("daemon IPC caller client key is not registered"))?;
     let caller = match session.agent_id.as_deref() {
         Some(agent_id) => {
-            let agent = Agents::new(&state.store)
+            let agent = Agents::new(store)
                 .find_by_id(agent_id)
                 .await
                 .map_err(|error| error.to_contract_error())?
@@ -1545,7 +2201,7 @@ async fn resolve_registered_query_caller_with_session(
                 access: session
                     .access()
                     .map_err(|error| error.to_contract_error())?,
-                principal_id: evidence.principal_id.clone(),
+                principal_id,
             }
         }
         None if session
@@ -1572,11 +2228,11 @@ async fn resolve_registered_query_caller_with_session(
                 access: session
                     .access()
                     .map_err(|error| error.to_contract_error())?,
-                principal_id: evidence.principal_id.clone(),
+                principal_id,
             }
         }
         None => match session.name.as_deref() {
-            Some(name) => state.identity.resolve(&session.project, name).await?,
+            Some(name) => identity.resolve(&session.project, name).await?,
             None => {
                 return Err(unauthorized(
                     "daemon IPC caller session has no durable agent identity",
@@ -1584,6 +2240,21 @@ async fn resolve_registered_query_caller_with_session(
             }
         },
     };
+    Ok((caller, session))
+}
+
+async fn resolve_registered_query(
+    store: &nexus_store::Store,
+    identity: &dyn nexus_contracts::IdentityPort,
+    evidence: &DaemonIpcCaller,
+) -> Result<(Caller, SessionRow), ContractError> {
+    let client_key = evidence
+        .client_key
+        .as_deref()
+        .ok_or_else(|| unauthorized("daemon IPC caller requires a registered client key"))?;
+    let (caller, session) =
+        resolve_registered_client_key(store, identity, client_key, evidence.principal_id.clone())
+            .await?;
     validate_query_caller(evidence, &session, &caller)?;
     Ok((caller, session))
 }
@@ -1660,6 +2331,29 @@ fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
         && caller.tier == Tier::Admin
 }
 
+async fn handle_local_runtime_subagents_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+) -> DaemonIpcResponse {
+    if !caller.as_ref().is_some_and(is_local_operator) {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "runtime subagents query requires local operator authority",
+        );
+    }
+    let runtime_roots = AgentRuntimes::new(&state.store)
+        .list_active_runtime_pids()
+        .await
+        .unwrap_or_default();
+    let registry = state.subagents.clone();
+    let by_runtime_id = tokio::task::spawn_blocking(move || registry.snapshot_all(&runtime_roots))
+        .await
+        .unwrap_or_default();
+    DaemonIpcResponse::success(request_id, json!({ "byRuntimeId": by_runtime_id }))
+}
+
 async fn handle_command(
     state: &AppState,
     request_id: String,
@@ -1721,14 +2415,15 @@ async fn handle_command(
                 let error = row
                     .error_json
                     .as_deref()
-                    .and_then(|raw| serde_json::from_str::<ContractError>(raw).ok())
-                    .unwrap_or_else(|| ContractError {
+                    .and_then(|raw| serde_json::from_str::<RpcError>(raw).ok())
+                    .unwrap_or_else(|| RpcError {
                         code: codes::INTERNAL_ERROR,
                         message: format!(
                             "command intent failed without a valid error: {durable_command_id}"
                         ),
+                        data: None,
                     });
-                return store_failure(request_id, error);
+                return DaemonIpcResponse::failure(request_id, error);
             }
             "cancelled" => {
                 return failure(
@@ -1808,6 +2503,7 @@ async fn command_row_for_acceptance(
     ) {
         nexus_contracts::PromptRequest::validate_supported_options(&params)?;
     }
+    super::slash_commands::reject_queued_model_switch(&state.store, &kind, &params).await?;
     let Some(evidence) = caller else {
         return Ok((
             command_row(None, command_id, kind, params, idempotency_key),
@@ -1818,6 +2514,8 @@ async fn command_row_for_acceptance(
         || is_local_operator(&evidence)
         || is_source_push_caller(&kind, &evidence)
         || is_gateway_transport_external_principal(&kind, &evidence)
+        || is_gateway_local_bus_bridge_principal(&kind, &evidence)
+        || is_gateway_delegated_peer_principal(&kind, &evidence)
     {
         return Ok((
             command_row(Some(evidence), command_id, kind, params, idempotency_key),
@@ -1890,6 +2588,48 @@ fn is_gateway_transport_external_principal(kind: &str, caller: &DaemonIpcCaller)
         && caller.tier == Tier::Agent
 }
 
+fn is_gateway_local_bus_bridge_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
+    kind == nexus_store::command_kinds::message_post::SEND
+        && caller.session_id.as_deref() == Some("local-bus-cli")
+        && caller.runtime_id.as_deref() == Some("local-bus-cli")
+        && caller.agent_id.is_none()
+        && caller.client_key.is_none()
+        && caller.kind == Kind::Human
+        && caller.locality == Locality::Local
+        && caller.tier == Tier::Agent
+}
+
+/// The boot-token-authenticated local Gateway delegates a caller only after checking its peer
+/// link. Such a caller has no local client key and is never admitted as an operator.
+fn is_gateway_delegated_peer_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
+    let Some((name, node)) = caller
+        .name
+        .as_deref()
+        .and_then(|name| name.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let node_matches = |identity: Option<&str>| {
+        identity
+            .and_then(|value| value.strip_prefix("peer:"))
+            .and_then(|value| value.split_once(':'))
+            .is_some_and(|(owner, id)| owner == node && !id.is_empty())
+    };
+    super::command_worker::is_gateway_delegated_peer_command(kind)
+        && !name.is_empty()
+        && !node.is_empty()
+        && node_matches(caller.session_id.as_deref())
+        && node_matches(caller.principal_id.as_deref())
+        && caller.runtime_id == caller.session_id
+        && caller.agent_id.is_none()
+        && caller.client_key.is_none()
+        && matches!(caller.kind, Kind::Human | Kind::Agent)
+        && caller.locality == Locality::Trusted
+        && caller.access.as_deref() == Some("peer")
+        && caller.tier == Tier::Agent
+        && caller.project == "default"
+}
+
 fn command_row(
     caller: Option<DaemonIpcCaller>,
     command_id: String,
@@ -1944,6 +2684,20 @@ fn tier_token(tier: Tier) -> &'static str {
         Tier::Agent => "agent",
         Tier::Admin => "admin",
     }
+}
+
+fn session_queue_failure(request_id: String, error: nexus_common::NexusError) -> DaemonIpcResponse {
+    let contract = error.to_contract_error();
+    let data = nexus_store::repos::command_queue::is_session_not_retained_error(&error)
+        .then(|| json!({ "code": "session_not_retained" }));
+    DaemonIpcResponse::failure(
+        request_id,
+        RpcError {
+            code: contract.code,
+            message: contract.message,
+            data,
+        },
+    )
 }
 
 fn store_failure(request_id: String, error: ContractError) -> DaemonIpcResponse {

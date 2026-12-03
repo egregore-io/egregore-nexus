@@ -73,6 +73,45 @@ impl StoreConnection {
     }
 }
 
+/// Bounded retry parameters for `COMMIT` / `ROLLBACK` when a concurrent task on the same
+/// shared `:memory:` connection holds an active `libsql::Rows` (`sqlite3_stmt`) and SQLite
+/// returns `SQLITE_BUSY: cannot commit/rollback transaction - SQL statements in progress`.
+const TXN_END_MAX_BUSY_ATTEMPTS: usize = 80;
+const TXN_END_BUSY_RETRY_BASE_MS: u64 = 5;
+const TXN_END_BUSY_RETRY_MAX_MS: u64 = 25;
+
+fn txn_end_retry_delay(attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(3) as u32;
+    let ms = TXN_END_BUSY_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(TXN_END_BUSY_RETRY_MAX_MS);
+    Duration::from_millis(ms)
+}
+
+async fn rollback_conn_with_retry(conn: &Connection, label: &str) -> Result<bool, libsql::Error> {
+    let mut attempt = 0;
+    loop {
+        if conn.is_autocommit() {
+            return Ok(false);
+        }
+        match conn.execute("ROLLBACK", ()).await {
+            Ok(_) => return Ok(true),
+            Err(err) if is_retryable_busy_error(&err) && attempt < TXN_END_MAX_BUSY_ATTEMPTS => {
+                attempt += 1;
+                tracing::debug!(
+                    target: "nexus_store::write_txn",
+                    txn = %label,
+                    attempt,
+                    error = %err,
+                    "ROLLBACK busy; retrying"
+                );
+                tokio::time::sleep(txn_end_retry_delay(attempt)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// An explicit `BEGIN IMMEDIATE` write transaction over the store connection.
 ///
 /// A `WriteTxn` holds the store's write lock, opens one real embedded transaction, and rolls back
@@ -127,23 +166,41 @@ impl WriteTxn {
 
     /// Commit the transaction and release the write lock.
     pub async fn commit(mut self) -> Result<(), NexusError> {
-        self.guard_in_txn("at commit")?;
-        self.conn.execute("COMMIT", ()).await.map_err(store_err)?;
-        self.active = false;
-        self.guard.take();
-        Ok(())
+        let mut attempt = 0;
+        loop {
+            self.guard_in_txn("at commit")?;
+            match self.conn.execute("COMMIT", ()).await {
+                Ok(_) => {
+                    self.active = false;
+                    self.guard.take();
+                    return Ok(());
+                }
+                Err(err)
+                    if is_retryable_busy_error(&err) && attempt < TXN_END_MAX_BUSY_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tracing::debug!(
+                        target: "nexus_store::write_txn",
+                        txn = %self.label,
+                        attempt,
+                        error = %err,
+                        "COMMIT busy; retrying"
+                    );
+                    tokio::time::sleep(txn_end_retry_delay(attempt)).await;
+                }
+                Err(err) => return Err(store_err(err)),
+            }
+        }
     }
 
     /// Roll back after `original` failed. The original error stays primary; a rollback failure is
     /// appended so neither is swallowed. A connection already back in autocommit has no active
     /// transaction left to roll back — that counts as rolled back, not as a second failure.
     pub async fn rollback(mut self, original: &NexusError) -> Result<(), NexusError> {
-        if !self.conn.is_autocommit() {
-            if let Err(err) = self.conn.execute("ROLLBACK", ()).await {
-                return Err(NexusError::Store(format!(
-                    "{original}; rollback failed: {err}"
-                )));
-            }
+        if let Err(err) = rollback_conn_with_retry(&self.conn, &self.label).await {
+            return Err(NexusError::Store(format!(
+                "{original}; rollback failed: {err}"
+            )));
         }
         self.active = false;
         self.guard.take();
@@ -157,15 +214,13 @@ impl WriteTxn {
         mut self,
         original: &NexusError,
     ) -> Result<bool, NexusError> {
-        let confirmed = if self.conn.is_autocommit() {
-            false
-        } else {
-            if let Err(err) = self.conn.execute("ROLLBACK", ()).await {
+        let confirmed = match rollback_conn_with_retry(&self.conn, &self.label).await {
+            Ok(confirmed) => confirmed,
+            Err(err) => {
                 return Err(NexusError::Store(format!(
                     "{original}; rollback failed: {err}"
                 )));
             }
-            true
         };
         self.active = false;
         self.guard.take();
@@ -187,12 +242,7 @@ impl Drop for WriteTxn {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _write_guard = guard;
-                // Autocommit means the transaction is already gone. There is nothing to roll back,
-                // and issuing ROLLBACK would only obscure the original cancellation/failure.
-                if conn.is_autocommit() {
-                    return;
-                }
-                if let Err(err) = conn.execute("ROLLBACK", ()).await {
+                if let Err(err) = rollback_conn_with_retry(&conn, &label).await {
                     tracing::error!(
                         target: "nexus_store::write_txn",
                         txn = %label,
@@ -242,6 +292,9 @@ pub struct Store {
     /// The daemon's configured child lane bounds, set once at wiring so every writer of the lane
     /// (the sink and the harness passes) admits through the same bounds.
     child_stream_bounds: Arc<std::sync::OnceLock<crate::repos::ChildStreamBounds>>,
+    /// Serializes volatile `mem.stream_events` mutations and tracks row/byte retention bounds
+    /// plus per-session eviction watermarks.
+    stream_events_tracker: Arc<Mutex<crate::repos::stream_events::StreamEventsTracker>>,
     // Keep the database handle alive for the lifetime of the connection (in-memory dbs are
     // dropped with their `Database`).
     _db: Arc<libsql::Database>,
@@ -344,6 +397,9 @@ impl Store {
             presence_transition_lock: Arc::new(Mutex::new(())),
             child_lane_gate: Arc::new(Mutex::new(())),
             child_stream_bounds: Arc::new(std::sync::OnceLock::new()),
+            stream_events_tracker: Arc::new(Mutex::new(
+                crate::repos::stream_events::StreamEventsTracker::default(),
+            )),
             _db: db,
         })
     }
@@ -370,6 +426,7 @@ impl Store {
             presence_transition_lock: transport.presence_transition_lock.clone(),
             child_lane_gate: transport.child_lane_gate.clone(),
             child_stream_bounds: transport.child_stream_bounds.clone(),
+            stream_events_tracker: transport.stream_events_tracker.clone(),
             _db: transport._db.clone(),
         }
     }
@@ -402,6 +459,19 @@ impl Store {
         match self.identity_authority.as_ref() {
             Some(identity) => Some(identity.write_lock.clone().lock_owned().await),
             None => None,
+        }
+    }
+
+    /// Acquire the write fence for the identity/continuity authority.
+    ///
+    /// On a split store, this locks the separate identity authority's `write_lock` (the same mutex
+    /// held by [`Self::begin_identity_write_txn`] and [`Self::lock_split_identity_write`]) rather
+    /// than the boot-scoped transport store's write lock. On a unified store, this locks
+    /// `self.write_lock`.
+    pub async fn lock_identity_write(&self) -> OwnedMutexGuard<()> {
+        match self.identity_authority.as_ref() {
+            Some(identity) => identity.write_lock.clone().lock_owned().await,
+            None => self.write_lock.clone().lock_owned().await,
         }
     }
 
@@ -546,6 +616,13 @@ impl Store {
         self.child_lane_gate.clone()
     }
 
+    /// The volatile `mem.stream_events` retention tracker and mutation lock.
+    pub(crate) fn stream_events_tracker(
+        &self,
+    ) -> Arc<Mutex<crate::repos::stream_events::StreamEventsTracker>> {
+        self.stream_events_tracker.clone()
+    }
+
     /// Record the daemon's configured child lane bounds once; later calls keep the first value.
     /// Returns the effective bounds.
     pub fn configure_child_stream_bounds(
@@ -608,6 +685,59 @@ impl Store {
             .wait_after(epoch)
             .await;
     }
+    /// Current allocated size (in bytes) of this handle's primary transport database (`PRAGMA
+    /// page_count * page_size`).
+    pub async fn transport_db_size_bytes(&self) -> Result<Option<u64>, NexusError> {
+        pragma_db_size_bytes(&self.conn).await
+    }
+
+    /// Current allocated size (in bytes) of the split file-backed identity database, when split
+    /// authority is active (`None` on single-store test handles to avoid double-counting).
+    pub async fn identity_db_size_bytes(&self) -> Result<Option<u64>, NexusError> {
+        match self.identity_authority.as_ref() {
+            Some(identity) => pragma_db_size_bytes(&identity.conn).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Ask SQLite to release as much non-essential page-cache memory as possible on the transport
+    /// connection and (when split) the identity connection.
+    pub async fn shrink_memory(&self) -> Result<(), NexusError> {
+        pragma_shrink_memory(&self.conn).await?;
+        if let Some(identity) = self.identity_authority.as_ref() {
+            pragma_shrink_memory(&identity.conn).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn pragma_db_size_bytes(conn: &StoreConnection) -> Result<Option<u64>, NexusError> {
+    let Some(page_count) = pragma_single_i64(conn, "PRAGMA page_count").await? else {
+        return Ok(None);
+    };
+    let Some(page_size) = pragma_single_i64(conn, "PRAGMA page_size").await? else {
+        return Ok(None);
+    };
+    let pages = u64::try_from(page_count.max(0)).unwrap_or(0);
+    let size = u64::try_from(page_size.max(0)).unwrap_or(0);
+    Ok(Some(pages.saturating_mul(size)))
+}
+
+async fn pragma_single_i64(conn: &StoreConnection, sql: &str) -> Result<Option<i64>, NexusError> {
+    let mut rows = conn.query(sql, ()).await.map_err(store_err)?;
+    match rows.next().await.map_err(store_err)? {
+        Some(row) => row.get::<i64>(0).map(Some).map_err(store_err),
+        None => Ok(None),
+    }
+}
+
+async fn pragma_shrink_memory(conn: &StoreConnection) -> Result<(), NexusError> {
+    let mut rows = conn
+        .query("PRAGMA shrink_memory", ())
+        .await
+        .map_err(store_err)?;
+    while rows.next().await.map_err(store_err)?.is_some() {}
+    Ok(())
 }
 
 fn is_remote_url(location: &str) -> bool {
@@ -621,6 +751,7 @@ fn is_retryable_busy_error(err: &libsql::Error) -> bool {
     message.contains("database is locked")
         || message.contains("database is busy")
         || message.contains("sqlite_busy")
+        || message.contains("sql statements in progress")
         || message.contains("busy")
         || message.contains("locked")
 }
@@ -646,6 +777,14 @@ mod tests {
         assert!(is_retryable_busy_error(&libsql::Error::SqliteFailure(
             5,
             "SQLITE_BUSY: database is busy".into()
+        )));
+        assert!(is_retryable_busy_error(&libsql::Error::SqliteFailure(
+            5,
+            "cannot commit transaction - SQL statements in progress".into()
+        )));
+        assert!(is_retryable_busy_error(&libsql::Error::SqliteFailure(
+            5,
+            "cannot rollback transaction - SQL statements in progress".into()
         )));
         assert!(!is_retryable_busy_error(&libsql::Error::SqliteFailure(
             19,

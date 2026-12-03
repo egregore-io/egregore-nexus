@@ -56,7 +56,7 @@ impl<'a> IdentitySessions<'a> {
                    mode = excluded.mode,
                    backend = excluded.backend,
                    cwd = excluded.cwd,
-                   native_resume_key = excluded.native_resume_key,
+                   native_resume_key = COALESCE(excluded.native_resume_key, identity_sessions.native_resume_key),
                    client_key = COALESCE(excluded.client_key, identity_sessions.client_key),
                    updated_at = excluded.updated_at",
                 params![
@@ -176,6 +176,23 @@ impl<'a> IdentitySessions<'a> {
                  SET client_key = ?2, updated_at = ?3
                  WHERE runtime_id = ?1",
                 params![runtime_id, client_key, now()],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(changed > 0)
+    }
+
+    /// Normalize a legacy `"tmux"` viewer backend to `"mux"` once the runtime has been
+    /// adopted or respawned on `nexus-mux`, without altering non-`"tmux"` backends.
+    pub async fn upgrade_legacy_tmux_backend(&self, runtime_id: &str) -> Result<bool, NexusError> {
+        let changed = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE identity_sessions
+                 SET backend = 'mux', updated_at = ?2
+                 WHERE runtime_id = ?1 AND backend = 'tmux'",
+                params![runtime_id, now()],
             )
             .await
             .map_err(store_err)?;

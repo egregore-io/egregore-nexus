@@ -2,6 +2,9 @@
 //! revived. A durably dead subscriber is terminal immediately; a non-dead subscriber stays pending
 //! through the bounded pre-injection revive policy and is dead-lettered only after exhaustion.
 
+// The composed command worker future exceeds the default test crate layout depth.
+#![recursion_limit = "256"]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

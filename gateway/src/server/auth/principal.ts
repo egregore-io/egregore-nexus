@@ -5,7 +5,15 @@ import type {
   PrincipalScope,
 } from "@server/api/http";
 
+/** Launch an agent (POST /api/v1/agents). */
+export const AGENT_LAUNCH_SCOPE: PrincipalScope = "agent:launch";
 export const AGENT_ATTACH_SCOPE: PrincipalScope = "agent:attach";
+/** Kill, evict or delete one agent (DELETE /api/v1/agents/:id). */
+export const AGENT_LIFECYCLE_SCOPE: PrincipalScope = "agent:lifecycle";
+/** Register and serve MCP hub tool providers through the Gateway (`/api/v1/mcp/providers`). */
+export const MCP_PROVIDE_SCOPE: PrincipalScope = "mcp:provide";
+/** List and call MCP hub tools through the Gateway's `/api/mcp`. */
+export const MCP_CALL_SCOPE: PrincipalScope = "mcp:call";
 
 export const HUMAN_ADMIN_SCOPES: PrincipalScope[] = [
   "message:read",
@@ -13,14 +21,18 @@ export const HUMAN_ADMIN_SCOPES: PrincipalScope[] = [
   "thread:read",
   "thread:write",
   "agent:read",
+  "agent:configure",
   AGENT_ATTACH_SCOPE,
-  "agent:launch",
+  AGENT_LAUNCH_SCOPE,
   "agent:admin",
+  AGENT_LIFECYCLE_SCOPE,
   "runtime:register",
   "source:manage",
   "source:push",
   "search:read",
   "inbox:consume",
+  MCP_PROVIDE_SCOPE,
+  MCP_CALL_SCOPE,
   "admin:*",
 ];
 
@@ -55,6 +67,20 @@ export function localPrincipalAttributes(): PrincipalAttributes {
 export interface PrincipalAuthorizationContext {
   /** Future owner/grant predicates can layer on top of scope+tier without rewriting route policy. */
   ownsResource?: boolean;
+}
+
+/**
+ * Credential cap for MCP hub access through the Gateway: Agent tier or above holding the
+ * `mcp:*` scope. This is necessary, not sufficient: the MCP ACL (server/mcp/acl.ts) decides
+ * which tools and providers the Principal may use, and its built-in groups cover local
+ * Principals only, so a remote peer gets access only through an entry that names it.
+ */
+export function principalHasMcpScope(
+  principal: GatewayCallerIdentity | undefined,
+  required: PrincipalScope,
+): boolean {
+  if (!principal) return false;
+  return principalMeetsTier(principal, Tier.Agent) && principalHasScope(principal, required);
 }
 
 export function principalHasScope(

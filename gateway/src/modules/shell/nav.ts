@@ -33,6 +33,8 @@ export interface DmNavItem {
   presence: PresenceValue;
   /** The kind label shown faint on the right (e.g. "agent"). */
   kindLabel?: string;
+  /** Home node when the agent is remote (`name@node` on a linked Gateway). */
+  node?: string;
 }
 
 /** A team row (square team glyph + name). */

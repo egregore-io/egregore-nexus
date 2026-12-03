@@ -1,8 +1,25 @@
 //! Launch identity, initial-prompt, recovery, and thread-wake orchestration.
 
+use super::revive_headed::{EnsureAuthority, EnsureOutcome};
 use super::*;
 
+/// Return `true` only when a durable session's presence indicates it is genuinely offline or
+/// unknown. `"busy"` is an active, live presence (set by `nexus status busy`) and must never be
+/// treated as offline.
+pub fn is_presence_durably_offline(presence: Option<&str>) -> bool {
+    matches!(presence, None | Some("offline"))
+}
+
 impl AppState {
+    pub async fn launch_agent(
+        &self,
+        req: SpawnRequest,
+        caller_project: &str,
+        owner: Option<&Caller>,
+    ) -> Result<SpawnResponse, ContractError> {
+        Box::pin(self.launch_agent_inner(req, caller_project, owner)).await
+    }
+
     pub(crate) async fn resolve_existing_launch_id(
         &self,
         req: &SpawnRequest,
@@ -223,19 +240,34 @@ impl AppState {
         &self,
         registered: &RegisteredRuntime,
         prepared: PreparedInitialPrompt,
+        fence: &mut super::revive::FreshLaunchFence,
     ) -> Result<(), nexus_contracts::ContractError> {
         let accepted_event = Self::initial_prompt_event(registered, &prepared);
         let delivery = InitialPromptDeliveries::new(&self.store);
-        match self
-            .agent
-            .prompt_observed(
-                &registered.session,
-                prepared.rendered_prompt,
-                self.initial_prompt_events(),
-                accepted_event,
-            )
-            .await
-        {
+        let lease = match self.admit_fresh_initial_prompt(registered, fence).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = delivery
+                    .mark_failed(&registered.session.0, &error.message, now())
+                    .await;
+                return Err(error);
+            }
+        };
+        let mut first_poll_lease = Some(lease);
+        let mut prompt_fut = std::pin::pin!(self.agent.prompt_observed(
+            &registered.session,
+            prepared.rendered_prompt,
+            self.initial_prompt_events(),
+            accepted_event,
+        ));
+        let prompt_result = std::future::poll_fn(|cx| {
+            let lease = first_poll_lease.take();
+            let result = std::future::Future::poll(prompt_fut.as_mut(), cx);
+            drop(lease);
+            result
+        })
+        .await;
+        match prompt_result {
             Ok(()) => {
                 delivery
                     .mark_accepted(&registered.session.0, now())
@@ -351,139 +383,73 @@ impl AppState {
         &self,
         row: SessionRow,
     ) -> Result<SessionId, nexus_contracts::ContractError> {
-        // Spawn/resume under the agent's OWN project (from the row), not the caller's — the launch
-        // context (identity env, bus scope) must match where the agent actually lives.
-        let project = row.project.as_str();
-        let session = row.session_id.clone();
-        let name = row.name.as_deref().ok_or_else(|| {
-            NexusError::Invalid("cannot ensure unnamed session live".into()).to_contract_error()
-        })?;
+        self.ensure_live_row_with_authority(row, EnsureAuthority::AutomaticWake)
+            .await
+    }
 
-        // No concrete agent (mock-port wiring) → nothing to (re)bind; just return the id.
-        let Some(agent) = &self.agent_concrete else {
-            return Ok(session);
-        };
-        // Thread fan-out, boot recovery, and the periodic pending-delivery sweep can all discover
-        // the same cold runtime concurrently. Serialize the liveness check with the resume itself:
-        // once the winner binds its adapter, every waiter observes it as live and reuses it instead
-        // of spawning another ACP process against the same harness-native session.
-        let _revive = self.runtime_revive_gate.acquire(&session).await;
-        // (Re-)spawn + resume the bound harness unless it's already live. NOTE: `is_live`, not
-        // `has_session` — a bound-but-errored session (seed registration / failed open) reports
-        // has_session=true but can't be injected, so we must (re-)spawn it.
-        let was_live = agent.is_live(&session);
-        let durable_was_offline = row.presence.as_deref() == Some("offline");
-        let mut observation = None;
-        if !was_live {
-            // The harness label lives on the `agent` column.
-            let kind = harness_from_token(row.agent.as_deref());
-            let prepared = agent.prepare_adapter(&kind)?;
-            let reporting_agent = self
-                .capture_adapter_reporting_agent(&row, prepared.profile())
-                .await?;
-            observation = self.reserve_adapter_observation(
-                reporting_agent.as_deref().unwrap_or(""),
-                &session,
-                prepared.profile(),
-            )?;
-            let client_key = row.client_key.as_deref().unwrap_or(session.0.as_str());
-            let agent_key = reporting_agent
-                .as_deref()
-                .or(row.agent_id.as_deref())
-                .unwrap_or(name);
-            let (cwd, env) = self.agent_launch_ctx(
-                agent_key,
-                Some(name),
-                project,
-                kind.clone(),
-                client_key,
-                row.cwd.clone(),
+    pub(crate) async fn ensure_live_row_with_authority(
+        &self,
+        row: SessionRow,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, nexus_contracts::ContractError> {
+        self.ensure_live_row_with_key_and_authority(row, None, authority)
+            .await
+    }
+
+    pub(crate) async fn ensure_live_row_with_key_and_authority(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, nexus_contracts::ContractError> {
+        let session = row.session_id.clone();
+        if row.name.is_none() {
+            return Err(
+                NexusError::Invalid("cannot ensure unnamed session live".into())
+                    .to_contract_error(),
             );
-            let process_ledger = if let Some(observation) = observation.as_mut() {
-                observation.commit(self).await?;
-                let opened = agent
-                    .open_session_for_observed(
-                        session.clone(),
-                        name,
-                        project,
-                        prepared,
-                        cwd,
-                        env,
-                        row.harness_session_id.as_deref(),
-                        observation.sink(),
-                    )
-                    .await?;
-                observation.opened(opened)
-            } else {
-                agent
-                    .open_session_for(
-                        session.clone(),
-                        name,
-                        project,
-                        kind,
-                        cwd,
-                        env,
-                        row.harness_session_id.as_deref(), // the persisted ACP resume key (session/load)
-                    )
-                    .await?
-            };
-            if let Some(entry) = process_ledger {
-                self.set_runtime_process_ledger_best_effort(&session, entry, "acp ensure-live")
-                    .await;
+        }
+        if let Some(agent) = &self.agent_concrete {
+            if !agent.is_live(&session) && !agent.can_respawn(&session) {
+                return Err(NexusError::Invalid(
+                    "initial launch is retained and not Ready; automatic respawn is prohibited"
+                        .into(),
+                )
+                .to_contract_error());
             }
         }
-        // Ensure the per-agent DRAIN LOOP is running too — not just the adapter. Without it, messages
-        // delivered to this agent's inbox via the bus (THREAD posts, fan-out) sit `pending` forever:
-        // only direct DM `prompt` forces a turn. The loop is spawn-once and re-rings on attach, so it
-        // immediately drains anything already queued (e.g. the thread post that triggered this wake)
-        // and injects it as a turn → the agent replies.
-        //
-        // ORDERING INVARIANT (the boot-respawn liveness bug): spawn the loop ONLY once the adapter is
-        // actually LIVE (injectable). `spawn_loop` re-rings the bell on attach and drains immediately,
-        // so spawning it against a NON-live adapter makes that first drain's `inject_turn` fail ("no
-        // usable adapter for session"), the loop logs "rows stay pending" and re-parks, and the
-        // pending message stays stuck until some later post happens to wake it (or never). This is the
-        // exact stale-resume boot path: a not-fresh agent's `session/load` always fails after a daemon
-        // restart, and even after the `session/new` fallback we must confirm the rebind took before
-        // standing up the drainer. If it did NOT (errored bind / dead connection), DON'T spawn the
-        // loop — the member row remains and a future wake re-drives `ensure_live`, keeping the message
-        // re-driveable instead of burning the one attach re-ring on a dead adapter.
-        if row.is_agent() {
-            if !agent.is_live(&session) {
-                tracing::warn!(
-                    target: "nexus::launch",
-                    session = %session, name = %name,
-                    "ensure_live: adapter not live after (re)spawn; NOT spawning drain loop (message stays re-driveable)"
-                );
-                return Ok(session);
+        if self.agent_concrete.is_none() {
+            if authority == EnsureAuthority::ExplicitOperatorResume {
+                self.clear_operator_stop_for_row(&row).await?;
             }
-            // A thread/DM wake runs for every recipient after fan-out. If the adapter and durable
-            // row were already live, refreshing presence here is both redundant and dangerous:
-            // simultaneous harness replies can hold the SQLite writer while this best-effort wake
-            // attempts touch_heartbeat, turning an otherwise healthy recipient into a terminal
-            // `target_unreachable` delivery. A real rebind OR an explicitly offline durable row
-            // still needs offline->online materialization before its drain loop is rung. The latter
-            // covers externally managed/mock adapters that can remain injectable while the daemon
-            // has correctly converged their durable presence to offline.
-            if !was_live || durable_was_offline {
-                self.mark_rebound_agent_live(&session).await?;
-            }
-            if let Some(observation) = observation.as_mut() {
-                observation.activate(self, agent).await?;
-            }
-            if let Some(w) = &self.loop_wiring {
-                let transition = w.store.lock_presence_transition().await;
-                if !row.paused {
-                    w.registry.set(&session, nexus_dispatch::AgentState::Idle);
-                }
-                // Spawn the loop (no-op if already running) AND ring: `spawn_loop` re-rings only on a
-                // FRESH spawn, so after a rebind whose loop already existed we must ring here or the
-                // newly-live adapter's pending mail never drains.
-                w.spawn_loop_under_transition(&session, project, &transition);
-                w.ring(&session);
-            }
+            return Ok(session);
         }
-        Ok(session)
+        let durable_needs_recovery =
+            matches!(row.presence.as_deref(), Some("offline" | "not_responding"));
+        let (sid, outcome) = self
+            .ensure_via_two_stage(row.clone(), requested_key, authority)
+            .await?;
+        if row.is_agent() && matches!(outcome, EnsureOutcome::AlreadyLive) {
+            if durable_needs_recovery {
+                self.mark_rebound_agent_live(&sid).await?;
+            }
+            self.make_live_agent_wakeable(&sid, &row.project, row.paused)
+                .await;
+        }
+        Ok(sid)
+    }
+
+    #[doc(hidden)]
+    pub async fn hold_revive_lease_for_test(
+        &self,
+        agent_id: Option<&str>,
+        session: &SessionId,
+    ) -> Box<dyn std::any::Any + Send> {
+        Box::new(
+            self.runtime_revive_gate
+                .acquire_for_runtime(agent_id, session)
+                .await,
+        )
     }
 
     /// Mark a successfully rebound agent runtime live in the durable read/drain model before
@@ -500,7 +466,7 @@ impl AppState {
         session: &SessionId,
     ) -> Result<(), nexus_contracts::ContractError> {
         self.presence
-            .materialize_online(session)
+            .recover_online(session)
             .await
             .map_err(|e| e.to_contract_error())?;
         Ok(())
@@ -521,6 +487,12 @@ impl AppState {
 
     pub(crate) async fn respawn_pending_agents_with_cutoff(&self, created_before: Option<i64>) {
         use nexus_store::repos::Sessions;
+        if let Some(supervisor) = &self.pty {
+            supervisor.transport().flush_paste_notices().await;
+        }
+        if self.is_startup_revive_degraded() || self.presence.is_background_offline_fenced() {
+            return;
+        }
         let inbox = nexus_store::repos::Inbox::new(&self.store);
         let dead_letter_result = match created_before {
             Some(cutoff) => {
@@ -564,6 +536,61 @@ impl AppState {
                     }
                     return;
                 }
+                let sessions = Sessions::new(&this.store);
+                let Ok(Some(row)) = sessions.find_by_session_id(&sid).await else {
+                    return;
+                };
+                if matches!(
+                    row.presence.as_deref(),
+                    Some("not_responding") | Some("needs_setup")
+                ) {
+                    tracing::debug!(
+                        target: "nexus::revive",
+                        session = %row.session_id,
+                        presence = ?row.presence,
+                        "respawn_pending_agents: skipping degraded session so pending mail is preserved until operator recovery"
+                    );
+                    return;
+                }
+                if this.startup_revive.enabled
+                    && row.is_agent()
+                    && matches!(
+                        row.transport.as_deref(),
+                        Some("acp" | "pty" | "codex-appserver" | "opencode-plugin")
+                    )
+                {
+                    match this.admit_supervision_failure(&row).await {
+                        Ok(true) => {
+                            if this.supervised_process_alive(&row) {
+                                this.make_live_agent_wakeable(
+                                    &row.session_id,
+                                    &row.project,
+                                    row.paused,
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(target:"nexus::revive", session=%row.session_id, %error, "pending-mail supervision admission failed closed")
+                        }
+                    }
+                    // No third mailbox-specific retry budget or permanent lifecycle DEAD
+                    // marking for runtimes owned by continuous supervision.
+                    return;
+                }
+                if this
+                    .should_skip_pending_mail_revive(&row.session_id.0, row.agent_id.as_deref())
+                    .await
+                {
+                    return;
+                }
+                let Some(_recovery) = this
+                    .runtime_revive_gate
+                    .try_background_recovery(row.agent_id.as_deref(), &row.session_id)
+                else {
+                    return;
+                };
                 if let Some(backoff) = this.pending_respawn_backoff_for(&sid, now()) {
                     tracing::debug!(
                         target: "nexus::revive",
@@ -574,98 +601,105 @@ impl AppState {
                     );
                     return;
                 }
-                let sessions = Sessions::new(&this.store);
-                if let Ok(Some(row)) = sessions.find_by_session_id(&sid).await {
-                    if row.is_agent() && !Self::is_externally_drained_session(&row) {
-                        tracing::info!(
-                            target: "nexus::revive",
-                            name = %row.display_name(),
-                            agent_id = ?row.agent_id,
-                            session = %row.session_id,
-                            "respawn_pending_agents: ensuring live recipient with pending inbox"
-                        );
-                        let revive = match row.agent_id.as_deref() {
-                            Some(agent_id) => this.ensure_alive_agent(agent_id).await,
-                            None => match row.name.as_deref() {
-                                Some(name) => this.ensure_alive(name, &row.project).await,
-                                None => Err(ContractError {
-                                    code: nexus_contracts::codes::INVALID_PARAMS,
-                                    message: format!(
-                                        "{} is unnamed and cannot be revived by name",
-                                        row.session_id.0
-                                    ),
-                                }),
-                            },
-                        };
-                        match revive {
-                            Ok(_) => this.clear_pending_respawn_backoff(&row.session_id),
-                            Err(e) => {
-                                let backoff = this
-                                    .record_revive_failure_or_terminalize(
-                                        None,
-                                        &row.session_id,
-                                        &format!("target could not be revived: {}", e.message),
-                                        "pending_recipient_revive",
-                                    )
-                                    .await;
-                                if backoff.failures >= PENDING_RESPAWN_TOMBSTONE_FAILURES {
-                                    if let Err(mark_error) =
-                                        this.presence.mark_transport_offline(&row.session_id).await
+                if row.is_agent() && !Self::is_externally_drained_session(&row) {
+                    tracing::info!(
+                        target: "nexus::revive",
+                        name = %row.display_name(),
+                        agent_id = ?row.agent_id,
+                        session = %row.session_id,
+                        "respawn_pending_agents: ensuring live recipient with pending inbox"
+                    );
+                    let revive = match row.agent_id.as_deref() {
+                        Some(agent_id) => this.ensure_alive_agent(agent_id).await,
+                        None => match row.name.as_deref() {
+                            Some(name) => this.ensure_alive(name, &row.project).await,
+                            None => Err(ContractError {
+                                code: nexus_contracts::codes::INVALID_PARAMS,
+                                message: format!(
+                                    "{} is unnamed and cannot be revived by name",
+                                    row.session_id.0
+                                ),
+                            }),
+                        },
+                    };
+                    match revive {
+                        Ok(_) => this.clear_pending_respawn_backoff(&row.session_id),
+                        Err(e) => {
+                            if this
+                                .is_operator_stopped_revive_error(
+                                    &e,
+                                    &row.session_id.0,
+                                    row.agent_id.as_deref(),
+                                )
+                                .await
+                            {
+                                return;
+                            }
+                            let backoff = this
+                                .record_revive_failure_or_terminalize(
+                                    None,
+                                    &row.session_id,
+                                    &format!("target could not be revived: {}", e.message),
+                                    "pending_recipient_revive",
+                                )
+                                .await;
+                            if backoff.failures >= PENDING_RESPAWN_TOMBSTONE_FAILURES {
+                                if let Err(mark_error) =
+                                    this.presence.mark_transport_offline(&row.session_id).await
+                                {
+                                    tracing::warn!(
+                                        target: "nexus::revive",
+                                        name = %row.display_name(),
+                                        session = %row.session_id,
+                                        error = %mark_error,
+                                        "respawn_pending_agents: failed to materialize tombstoned recipient offline"
+                                    );
+                                }
+                                // Revive backoff hit the
+                                // tombstone threshold — durable lifecycle_state='dead'
+                                // (revive_exhausted), best-effort, never blocks the sweep.
+                                if let Some(agent_id) = row.agent_id.as_deref() {
+                                    match nexus_store::repos::Agents::new(&this.store)
+                                        .mark_dead(agent_id, "revive_exhausted")
+                                        .await
                                     {
-                                        tracing::warn!(
-                                            target: "nexus::revive",
-                                            name = %row.display_name(),
-                                            session = %row.session_id,
-                                            error = %mark_error,
-                                            "respawn_pending_agents: failed to materialize tombstoned recipient offline"
-                                        );
-                                    }
-                                    // Revive backoff hit the
-                                    // tombstone threshold — durable lifecycle_state='dead'
-                                    // (revive_exhausted), best-effort, never blocks the sweep.
-                                    if let Some(agent_id) = row.agent_id.as_deref() {
-                                        match nexus_store::repos::Agents::new(&this.store)
-                                            .mark_dead(agent_id, "revive_exhausted")
-                                            .await
-                                        {
-                                            Ok(true) => {
-                                                this.append_agent_lifecycle_best_effort(
-                                                    &row.display_name(),
-                                                    &row.session_id,
-                                                    "dead",
-                                                    "respawn_pending_agents dead-marking",
-                                                )
-                                                .await;
-                                                tracing::warn!(
-                                                    target: "nexus::revive",
-                                                    name = %row.display_name(),
-                                                    session = %row.session_id,
-                                                    agent_id,
-                                                    failures = backoff.failures,
-                                                    "respawn_pending_agents: agent marked DEAD (revive_exhausted)"
-                                                );
-                                            }
-                                            Ok(false) => {}
-                                            Err(error) => tracing::warn!(
+                                        Ok(true) => {
+                                            this.append_agent_lifecycle_best_effort(
+                                                &row.display_name(),
+                                                &row.session_id,
+                                                "dead",
+                                                "respawn_pending_agents dead-marking",
+                                            )
+                                            .await;
+                                            tracing::warn!(
                                                 target: "nexus::revive",
+                                                name = %row.display_name(),
                                                 session = %row.session_id,
-                                                error = %error,
-                                                "respawn_pending_agents: dead-marking failed (best-effort)"
-                                            ),
+                                                agent_id,
+                                                failures = backoff.failures,
+                                                "respawn_pending_agents: agent marked DEAD (revive_exhausted)"
+                                            );
                                         }
+                                        Ok(false) => {}
+                                        Err(error) => tracing::warn!(
+                                            target: "nexus::revive",
+                                            session = %row.session_id,
+                                            error = %error,
+                                            "respawn_pending_agents: dead-marking failed (best-effort)"
+                                        ),
                                     }
                                 }
-                                tracing::warn!(
-                                    target: "nexus::revive",
-                                    name = %row.display_name(),
-                                    session = %row.session_id,
-                                    failures = backoff.failures,
-                                    next_retry_at = backoff.next_retry_at,
-                                    tombstoned = backoff.failures >= PENDING_RESPAWN_TOMBSTONE_FAILURES,
-                                    error = ?e,
-                                    "respawn_pending_agents: ensure_alive failed; backing off pending recipient"
-                                );
                             }
+                            tracing::warn!(
+                                target: "nexus::revive",
+                                name = %row.display_name(),
+                                session = %row.session_id,
+                                failures = backoff.failures,
+                                next_retry_at = backoff.next_retry_at,
+                                tombstoned = backoff.failures >= PENDING_RESPAWN_TOMBSTONE_FAILURES,
+                                error = ?e,
+                                "respawn_pending_agents: ensure_alive failed; backing off pending recipient"
+                            );
                         }
                     }
                 }
@@ -675,6 +709,7 @@ impl AppState {
 
     /// Drive pending rows after an explicit operator DLQ requeue. This is the only path that
     /// clears a provider-limit hold for failed mail; reset hints and daemon timers never do so.
+    /// Schedule recipients independently so a desktop prerequisite cannot hold later requeues.
     pub async fn drive_explicit_delivery_requeue(&self) {
         let inbox = Inbox::new(&self.store);
         let recipients = match inbox.recipients_with_pending().await {
@@ -689,59 +724,83 @@ impl AppState {
             }
         };
         for session in recipients {
-            self.clear_pending_respawn_backoff(&session);
-            if let Some(wiring) = &self.loop_wiring {
-                wiring
-                    .registry
-                    .set(&session, nexus_dispatch::AgentState::Idle);
-            }
+            let state = self.clone();
+            tokio::spawn(async move {
+                state.drive_one_explicit_requeue(session).await;
+            });
+        }
+    }
 
-            let Some(row) = Sessions::new(&self.store)
-                .find_by_session_id(&session)
-                .await
-                .ok()
-                .flatten()
-            else {
-                continue;
-            };
-            if !row.is_agent() {
-                continue;
+    async fn drive_one_explicit_requeue(&self, session: SessionId) {
+        let inbox = Inbox::new(&self.store);
+        self.clear_pending_respawn_backoff(&session);
+        if let Some(wiring) = &self.loop_wiring {
+            wiring
+                .registry
+                .set(&session, nexus_dispatch::AgentState::Idle);
+        }
+
+        let Some(row) = Sessions::new(&self.store)
+            .find_by_session_id(&session)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        if !row.is_agent() {
+            return;
+        }
+        if Self::is_externally_drained_session(&row) {
+            return;
+        }
+        if self.inbox_subscription_owns_delivery(&session).await {
+            if let Some(wiring) = &self.loop_wiring {
+                wiring.ring(&session);
             }
-            if Self::is_externally_drained_session(&row) {
-                continue;
-            }
-            if self.inbox_subscription_owns_delivery(&session).await {
+            return;
+        }
+        let Some(_recovery) = self
+            .runtime_revive_gate
+            .try_background_recovery(row.agent_id.as_deref(), &row.session_id)
+        else {
+            return;
+        };
+        let result = match row.agent_id.as_deref() {
+            Some(agent_id) => self.ensure_alive_agent(agent_id).await,
+            None => match row.name.as_deref() {
+                Some(name) => self.ensure_alive(name, &row.project).await,
+                None => Err(ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: "unnamed target cannot be revived".into(),
+                }),
+            },
+        };
+        match result {
+            Ok(live_session) => {
                 if let Some(wiring) = &self.loop_wiring {
-                    wiring.ring(&session);
+                    wiring.ring(&live_session);
                 }
-                continue;
             }
-            let result = match row.agent_id.as_deref() {
-                Some(agent_id) => self.ensure_alive_agent(agent_id).await,
-                None => match row.name.as_deref() {
-                    Some(name) => self.ensure_alive(name, &row.project).await,
-                    None => Err(ContractError {
-                        code: nexus_contracts::codes::INVALID_PARAMS,
-                        message: "unnamed target cannot be revived".into(),
-                    }),
-                },
-            };
-            match result {
-                Ok(live_session) => {
-                    if let Some(wiring) = &self.loop_wiring {
-                        wiring.ring(&live_session);
-                    }
+            Err(error) => {
+                if self
+                    .is_operator_stopped_revive_error(
+                        &error,
+                        &row.session_id.0,
+                        row.agent_id.as_deref(),
+                    )
+                    .await
+                {
+                    return;
                 }
-                Err(error) => {
-                    let _ = inbox
-                        .mark_recipient_pending_error(
-                            &session,
-                            TARGET_UNREACHABLE_ERROR_CODE,
-                            &format!("explicit retry could not revive target: {}", error.message),
-                            Some("{\"source\":\"explicit_dlq_requeue\"}"),
-                        )
-                        .await;
-                }
+                let _ = inbox
+                    .mark_recipient_pending_error(
+                        &session,
+                        TARGET_UNREACHABLE_ERROR_CODE,
+                        &format!("explicit retry could not revive target: {}", error.message),
+                        Some("{\"source\":\"explicit_dlq_requeue\"}"),
+                    )
+                    .await;
             }
         }
     }
@@ -758,6 +817,9 @@ impl AppState {
         project: String,
         message_id: nexus_contracts::MessageId,
     ) {
+        if self.is_startup_revive_degraded() {
+            return;
+        }
         let this = self.clone();
         tokio::spawn(async move {
             let sessions = Sessions::new(&this.store);
@@ -803,6 +865,16 @@ impl AppState {
                 },
             };
             if let Err(error) = revive {
+                if this
+                    .is_operator_stopped_revive_error(
+                        &error,
+                        &target.session_id.0,
+                        target.agent_id.as_deref(),
+                    )
+                    .await
+                {
+                    return;
+                }
                 let reason = format!("target could not be revived: {}", error.message);
                 if !this
                     .settle_delivery_if_target_dead(&message_id, &target, &reason, "bus_dm_revive")
@@ -893,9 +965,17 @@ impl AppState {
         {
             return;
         }
-        let durably_offline = target.presence.as_deref() != Some("online");
+        let durably_offline = is_presence_durably_offline(target.presence.as_deref());
         let transport_dead = self.agent.is_harness_alive(&target.session_id) == Some(false);
         if durably_offline || transport_dead {
+            tracing::info!(
+                target: "nexus::delivery",
+                session = %target.session_id,
+                presence = target.presence.as_deref().unwrap_or("none"),
+                durably_offline,
+                transport_dead,
+                "holding cold DM target offline before fan-out"
+            );
             wiring
                 .registry
                 .set(&target.session_id, nexus_dispatch::AgentState::Offline);
@@ -911,15 +991,35 @@ impl AppState {
     pub async fn wake_thread_agents(
         &self,
         thread: &str,
+        project: &str,
+        exclude: &str,
+        message_id: &nexus_contracts::ids::MessageId,
+    ) {
+        self.wake_thread_agents_checked(thread, None, project, exclude, message_id)
+            .await;
+    }
+
+    pub async fn wake_thread_agents_checked(
+        &self,
+        thread: &str,
+        expected_thread_id: Option<&str>,
         _project: &str,
         exclude: &str,
         message_id: &nexus_contracts::ids::MessageId,
     ) {
         use nexus_store::repos::{Sessions, Threads};
+        if self.is_startup_revive_degraded() {
+            return;
+        }
         let threads = Threads::new(&self.store);
         let Ok(Some(row)) = threads.find_active_any_by_name(thread).await else {
             return;
         };
+        if let Some(expected) = expected_thread_id {
+            if row.thread_id.0 != expected {
+                return;
+            }
+        }
         let Ok(members) = threads.members(&row.thread_id).await else {
             return;
         };
@@ -946,6 +1046,16 @@ impl AppState {
                             None => this.ensure_alive(&name, &member_project).await,
                         };
                         if let Err(e) = revive {
+                            if this
+                                .is_operator_stopped_revive_error(
+                                    &e,
+                                    &member_session.0,
+                                    member_agent_id.as_deref(),
+                                )
+                                .await
+                            {
+                                return;
+                            }
                             tracing::warn!(target: "nexus::thread", member = %name, error = ?e, "wake_thread_agents: ensure_alive failed");
                             let is_dead = match member_agent_id.as_deref() {
                                 Some(agent_id) => {

@@ -6,6 +6,7 @@ import {
   COMMAND_KINDS,
   enqueueCommandIntent,
   submitCommandIntent,
+  daemonQueryCaller,
   type CommandIngressOptions,
 } from "./ingress";
 import { localOperatorCaller } from "@server/auth/webAuthMode";
@@ -64,6 +65,44 @@ BEGIN
      NEW.revision, NEW.created_at);
 END;
 `;
+
+it("cancels a channel-owned human boot rebind instead of holding channel shutdown", async () => {
+  let release!: () => void; let started!: () => void;
+  const observed = new Promise<void>(resolve => { started = resolve; });
+  const controller = new AbortController();
+  const caller = { name: "channel-only-human", project: "default", kind: Kind.Human, tier: Tier.Admin,
+    credentialFacet: "human" as const, clientKey: "nexus_ck_cancellable_query_fixture" };
+  const command = vi.fn((_kind, _params, _caller, options) => new Promise((resolve, reject) => {
+    release = () => resolve({ sessionId: "s_rebound" });
+    options.signal?.addEventListener("abort", () => reject(new DaemonIpcError("cancelled")), { once: true }); started();
+  }));
+  const pending = daemonQueryCaller(caller, { daemonBootId: async () => "query-cancel-boot", daemonCommand: command }, controller.signal);
+  const outcome = pending.then(() => "success", () => "cancelled");
+  try {
+    await observed; controller.abort();
+    expect(await Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve("blocked"), 100))])).toBe("cancelled");
+    expect(command).toHaveBeenCalledOnce(); expect(command.mock.calls[0]![3].signal).toBe(controller.signal);
+  } finally { release(); await outcome; }
+});
+
+it("one cancelled channel rebind does not abort a separate same-human channel", async () => {
+  const first = new AbortController(); const second = new AbortController();
+  const releases: Array<() => void> = [];
+  const command = vi.fn((_kind, _params, _caller, options) => new Promise((resolve, reject) => {
+    releases.push(() => resolve({ sessionId: "s_independent_rebound" }));
+    options.signal.addEventListener("abort", () => reject(new DaemonIpcError("cancelled")), { once: true });
+  }));
+  const caller = { name: "independent-channel-human", project: "default", kind: Kind.Human, tier: Tier.Admin,
+    credentialFacet: "human" as const, clientKey: "nexus_ck_two_cancellable_query_fixture" };
+  const options = { daemonBootId: async () => "independent-query-boot", daemonCommand: command };
+  const a = daemonQueryCaller(caller, options, first.signal); const rejected = expect(a).rejects.toThrow();
+  const b = daemonQueryCaller(caller, options, second.signal);
+  try {
+    await vi.waitFor(() => expect(command).toHaveBeenCalledTimes(2)); first.abort(); await rejected;
+    expect(second.signal.aborted).toBe(false); releases[1]!();
+    expect(await b).toMatchObject({ sessionId: "s_independent_rebound" });
+  } finally { for (const release of releases) release(); await Promise.allSettled([a, b]); }
+});
 
 async function makeDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
@@ -728,6 +767,62 @@ describe("submitCommandIntent", () => {
     expect(rows.rows[0]).toMatchObject({
       command_id: "cmd_retry_1",
       idempotency_key: "web:post:backend:client-1",
+    });
+  });
+
+  it("maps daemon CONFLICT (-32012) IPC error to HTTP 409 GatewayError", async () => {
+    await expect(
+      submitCommandIntent(
+        COMMAND_KINDS.threadDelete,
+        { name: "sprint-sync", expectedThreadId: "t_stale" },
+        localOperatorCaller(),
+        {
+          daemonCommand: async () => {
+            throw new DaemonIpcError("conflict: thread:sprint-sync expectedThreadId mismatch", -32012);
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ code: 409 });
+  });
+
+  it("maps daemon FORBIDDEN (-32015) IPC error to HTTP 403 GatewayError preserving details", async () => {
+    await expect(
+      submitCommandIntent(
+        COMMAND_KINDS.metadataSet,
+        { entity: "agent", id: "a_1", metadata: { role: "lead" } },
+        localOperatorCaller(),
+        {
+          daemonCommand: async () => {
+            throw new DaemonIpcError(
+              "agent metadata key `role` is operator-only",
+              -32015,
+              { code: "forbidden" },
+            );
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ code: 403, details: { code: "forbidden" } });
+  });
+
+  it("maps daemon PRECONDITION_FAILED (-32014) IPC error to HTTP 412 GatewayError preserving details", async () => {
+    await expect(
+      submitCommandIntent(
+        COMMAND_KINDS.metadataSet,
+        { entity: "agent", id: "a_1", metadata: { lens: { jobRole: "lead" } }, expectedRevision: 1 },
+        localOperatorCaller(),
+        {
+          daemonCommand: async () => {
+            throw new DaemonIpcError(
+              "Agent metadata revision mismatch: expected 1, current 2",
+              -32014,
+              { code: "precondition_failed", currentRevision: 2, etag: '"2"' },
+            );
+          },
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: 412,
+      details: { code: "precondition_failed", currentRevision: 2, etag: '"2"' },
     });
   });
 });

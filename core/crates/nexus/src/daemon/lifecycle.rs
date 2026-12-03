@@ -25,6 +25,9 @@ use sha2::{Digest, Sha256};
 use crate::lifecycle_process;
 
 #[cfg(target_os = "linux")]
+mod linux_stop;
+
+#[cfg(target_os = "linux")]
 const SYSTEMD_SERVICE: &str = "nexus-daemon.service";
 #[cfg(target_os = "linux")]
 const LEGACY_SYSTEMD_SQLD_SERVICE: &str = "nexus-sqld.service";
@@ -349,12 +352,19 @@ async fn stop(args: StopArgs) -> Result<(), LifecycleError> {
     let paths = DaemonPaths::resolve();
     fs::create_dir_all(&paths.home)?;
     write_shutdown_attribution(&paths, "stop")?;
-    let supervisor = select_control_supervisor(&paths, current_exe()?);
-    supervisor.stop(args.force)?;
-    println!(
-        "nexus daemon stop requested supervisor={}",
+    #[cfg(target_os = "linux")]
+    let kind = SystemdUserSupervisor {
+        paths,
+        binary: current_exe()?,
+    }
+    .stop_selected_home(args.force)?;
+    #[cfg(not(target_os = "linux"))]
+    let kind = {
+        let supervisor = select_control_supervisor(&paths, current_exe()?);
+        supervisor.stop(args.force)?;
         supervisor.kind_label()
-    );
+    };
+    println!("nexus daemon stop requested supervisor={kind}");
     Ok(())
 }
 
@@ -399,6 +409,12 @@ async fn install_service_inner(
     let supervisor = select_platform_supervisor(&paths, binary);
     if was_running {
         write_shutdown_attribution(&paths, "install")?;
+        #[cfg(target_os = "linux")]
+        let _safe_stop_guard = if previous_supervisor.kind_label() == "systemd" {
+            SystemdSafeStopGuard::apply_if_legacy_unit()?
+        } else {
+            None
+        };
         previous_supervisor.stop(false)?;
         if !wait_until_down(&paths.pid_file, DEFAULT_STOP_GRACE) {
             return Err(LifecycleError::Command(
@@ -677,6 +693,15 @@ impl Supervisor for SelfDaemonSupervisor {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn stop(&self, force: bool) -> Result<(), LifecycleError> {
+        if let Some(owner) = linux_stop::Owner::for_home(&self.paths)? {
+            owner.stop(force)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn stop(&self, force: bool) -> Result<(), LifecycleError> {
         let Some(pid) = read_pid(&self.paths.pid_file)? else {
             return Ok(());
@@ -725,6 +750,58 @@ impl SystemdUserSupervisor {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.config")))
             .join(format!("systemd/user/{SYSTEMD_SERVICE}"))
+    }
+
+    fn stop_selected_home(&self, force: bool) -> Result<&'static str, LifecycleError> {
+        let Some(owner) = linux_stop::Owner::for_home(&self.paths)? else {
+            return Ok("none");
+        };
+        if !self.manages_owner(&owner)? {
+            owner.stop(force)?;
+            return Ok("self (no crash restart)");
+        }
+
+        CommandSpec::new("systemctl", ["--user", "stop", SYSTEMD_SERVICE]).run_checked()?;
+        if force {
+            owner.kill_if_running()?;
+        }
+        Ok(self.kind_label())
+    }
+
+    fn manages_owner(&self, owner: &linux_stop::Owner) -> Result<bool, LifecycleError> {
+        if !self.installed() {
+            return Ok(false);
+        }
+        let Some(invocation) = owner.systemd_invocation()? else {
+            return Ok(false);
+        };
+        let output = CommandSpec::new(
+            "systemctl",
+            [
+                "--user",
+                "show",
+                "--property=MainPID,InvocationID",
+                SYSTEMD_SERVICE,
+            ],
+        )
+        .run_capture()?;
+        let mut properties = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('='));
+        let main_pid = properties
+            .clone()
+            .find(|(key, _)| *key == "MainPID")
+            .and_then(|(_, value)| value.parse::<u32>().ok());
+        let invocation_id = properties.find(|(key, _)| *key == "InvocationID");
+        if !output.success || main_pid.is_none() {
+            return Err(LifecycleError::Command(format!(
+                "could not determine the owner of {SYSTEMD_SERVICE}: {}",
+                output.stderr.trim()
+            )));
+        }
+        Ok(main_pid == Some(owner.pid)
+            && invocation_id == Some(("InvocationID", invocation.as_str())))
     }
 
     fn sqld_unit_path(&self) -> PathBuf {
@@ -790,15 +867,7 @@ impl Supervisor for SystemdUserSupervisor {
     }
 
     fn stop(&self, force: bool) -> Result<(), LifecycleError> {
-        CommandSpec::new("systemctl", ["--user", "stop", SYSTEMD_SERVICE]).run_checked()?;
-        if force && read_pid(&self.paths.pid_file)?.is_some_and(process_alive) {
-            CommandSpec::new(
-                "systemctl",
-                ["--user", "kill", "-s", "SIGKILL", SYSTEMD_SERVICE],
-            )
-            .run_checked()?;
-        }
-        Ok(())
+        self.stop_selected_home(force).map(|_| ())
     }
 
     fn restart(&self, _force: bool) -> Result<(), LifecycleError> {
@@ -824,19 +893,40 @@ impl Supervisor for SystemdUserSupervisor {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct LaunchdSupervisor {
     paths: DaemonPaths,
     binary: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl LaunchdSupervisor {
     fn plist_path(&self) -> PathBuf {
         PathBuf::from(expand_tilde(
             "~/Library/LaunchAgents/io.egregore.nexus.daemon.plist",
         ))
+    }
+
+    fn start_with(
+        &self,
+        plist_path: &Path,
+        run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    ) -> Result<(), LifecycleError> {
+        let domain = format!("gui/{}", current_uid_label());
+        let definition = plist_path.display().to_string();
+        crate::gateway_service::launchd_start_with(&domain, LAUNCHD_LABEL, &definition, false, run)
+            .map_err(LifecycleError::Command)
+    }
+
+    fn stop_with(
+        &self,
+        run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    ) -> Result<(), LifecycleError> {
+        let target = format!("gui/{}/{LAUNCHD_LABEL}", current_uid_label());
+        crate::gateway_service::launchd_stop_with(&target, run).map_err(LifecycleError::Command)
     }
 }
 
@@ -880,26 +970,11 @@ impl Supervisor for LaunchdSupervisor {
     }
 
     fn start(&self) -> Result<(), LifecycleError> {
-        CommandSpec::new_owned(
-            "launchctl",
-            vec![
-                "bootstrap".into(),
-                format!("gui/{}", current_uid_label()),
-                self.plist_path().display().to_string(),
-            ],
-        )
-        .run_checked()
+        self.start_with(&self.plist_path(), crate::gateway_service::launchd_command)
     }
 
     fn stop(&self, _force: bool) -> Result<(), LifecycleError> {
-        CommandSpec::new_owned(
-            "launchctl",
-            vec![
-                "bootout".into(),
-                format!("gui/{}/{LAUNCHD_LABEL}", current_uid_label()),
-            ],
-        )
-        .run_checked()
+        self.stop_with(crate::gateway_service::launchd_command)
     }
 
     fn logs_command(&self, lines: usize, follow: bool) -> Option<CommandSpec> {
@@ -1056,7 +1131,7 @@ fn wait_for_windows_daemon_ready(
                 }
                 // Uses the boot-authenticated local IPC query; Gateway state, queue depth and
                 // dead letters are not startup gates. Recheck the same PID after the await.
-                let (_, _, _, _, error) = collect_store_status().await;
+                let (.., error) = collect_store_status().await;
                 error.is_none()
                     && read_pid(&paths.pid_file).ok().flatten() == Some(pid)
                     && process_alive(pid)
@@ -1228,6 +1303,8 @@ pub struct DaemonStatus {
     pub wedged_intents: i64,
     pub dead_letters: DeadLetterStatus,
     pub transport_pairs: Vec<TransportPairStatus>,
+    pub startup_revive: Option<nexus_contracts::StartupReviveStatus>,
+    pub memory: Option<crate::daemon::memory::DaemonMemoryReport>,
     pub store_error: Option<String>,
 }
 
@@ -1240,6 +1317,10 @@ impl DaemonStatus {
             || !self.gateway.ok()
             || self.wedged_intents > 0
             || self.store_error.is_some()
+            || self
+                .startup_revive
+                .as_ref()
+                .is_some_and(|r| r.degraded_reason.is_some())
         {
             ExitCode::from(1)
         } else {
@@ -1291,8 +1372,15 @@ async fn collect_status() -> DaemonStatus {
     let pid = read_pid(&paths.pid_file).ok().flatten();
     let running = pid.is_some_and(process_alive);
     let gateway = gateway_status(&paths.gateway_file);
-    let (lane_depths, wedged_intents, dead_letters, transport_pairs, store_error) =
-        collect_store_status().await;
+    let (
+        lane_depths,
+        wedged_intents,
+        dead_letters,
+        transport_pairs,
+        startup_revive,
+        memory,
+        store_error,
+    ) = collect_store_status().await;
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
     let uptime_hint = pid.and_then(|_| file_age_hint(&paths.pid_file));
     DaemonStatus {
@@ -1309,6 +1397,8 @@ async fn collect_status() -> DaemonStatus {
         wedged_intents,
         dead_letters,
         transport_pairs,
+        startup_revive,
+        memory,
         store_error,
     }
 }
@@ -1318,6 +1408,8 @@ async fn collect_store_status() -> (
     i64,
     DeadLetterStatus,
     Vec<TransportPairStatus>,
+    Option<nexus_contracts::StartupReviveStatus>,
+    Option<crate::daemon::memory::DaemonMemoryReport>,
     Option<String>,
 ) {
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
@@ -1358,6 +1450,8 @@ async fn collect_store_status() -> (
                 0,
                 DeadLetterStatus::default(),
                 Vec::new(),
+                None,
+                None,
                 Some(format!("daemon IPC unavailable: {error}")),
             )
         }
@@ -1368,6 +1462,8 @@ async fn collect_store_status() -> (
             0,
             DeadLetterStatus::default(),
             Vec::new(),
+            None,
+            None,
             Some(error.message),
         );
     }
@@ -1380,6 +1476,8 @@ async fn collect_store_status() -> (
                     0,
                     DeadLetterStatus::default(),
                     Vec::new(),
+                    None,
+                    None,
                     Some(format!("invalid daemon status response: {error}")),
                 )
             }
@@ -1411,6 +1509,8 @@ async fn collect_store_status() -> (
                 count: pair.count,
             })
             .collect(),
+        snapshot.startup_revive,
+        snapshot.memory,
         None,
     )
 }
@@ -1445,6 +1545,11 @@ fn print_status(status: &DaemonStatus) {
     if let Some(error) = &status.store_error {
         println!("store: degraded ({error})");
     }
+    if let Some(memory) = &status.memory {
+        for line in crate::daemon::memory::format_memory_report_lines(memory) {
+            println!("{line}");
+        }
+    }
     println!("wedged_intents: {}", status.wedged_intents);
     match &status.dead_letters.oldest_age_hint {
         Some(age) if status.dead_letters.count > 0 => {
@@ -1477,6 +1582,28 @@ fn print_status(status: &DaemonStatus) {
             );
         }
     }
+    if let Some(r) = &status.startup_revive {
+        let degraded = r
+            .degraded_reason
+            .as_deref()
+            .map(|v| format!(" degraded={v}"))
+            .unwrap_or_default();
+        println!(
+            "startup_revive: epoch={} enabled={}{degraded} pending={} in_progress={} respawned={} adopted={} skipped={} failed={} notice_pending={}",
+            r.boot_epoch, r.enabled, r.pending, r.in_progress, r.respawned, r.adopted, r.skipped, r.failed, r.notice_pending
+        );
+        for c in &r.candidates {
+            let reason = c
+                .reason_code
+                .as_deref()
+                .map(|v| format!(" reason={v}"))
+                .unwrap_or_default();
+            println!(
+                "  {} agent={} state={} attempts={} notice={}{reason}",
+                c.runtime_id, c.agent_id, c.state, c.attempts, c.notice_status
+            );
+        }
+    }
 }
 
 fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
@@ -1504,6 +1631,15 @@ fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
     }
     if let Some(error) = &status.store_error {
         findings.push(format!("store status unavailable: {error}"));
+    }
+    if let Some(reason) = status
+        .startup_revive
+        .as_ref()
+        .and_then(|r| r.degraded_reason.as_deref())
+    {
+        findings.push(format!(
+            "startup revive degraded ({reason}); resolve storage issue and restart daemon"
+        ));
     }
     for bin in ["node", "tmux", "codex", "opencode", "claude"] {
         if !path_has_executable(bin) {
@@ -1750,6 +1886,7 @@ fn wait_until_running(path: &Path, timeout: Duration) -> bool {
     false
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
 fn wait_pid_down(pid: u32, timeout: Duration) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
@@ -1809,7 +1946,7 @@ pub fn linux_proc_stat_is_alive(stat: &str) -> Option<bool> {
     Some(!matches!(state, 'Z' | 'X'))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn signal_process(pid: u32, kill: bool) -> io::Result<()> {
     let pid = libc::pid_t::try_from(pid)
         .ok()
@@ -1962,6 +2099,368 @@ fn powershell_single_quote(value: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
+const SYSTEMD_TIMEOUT_STOP_SECS: u64 = 60;
+#[cfg(target_os = "linux")]
+const SYSTEMD_UPGRADE_STOP_DROPIN: &str = "99-nexus-upgrade-stop.conf";
+
+#[cfg(target_os = "linux")]
+fn systemd_user_dir() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.config")))
+        .join("systemd/user")
+}
+
+/// Effective `[Service]` stop settings evaluated across a systemd unit and its drop-ins.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct SystemdStopSettings {
+    kill_mode: Option<String>,
+    timeout_stop_secs: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl SystemdStopSettings {
+    fn apply_ini(&mut self, text: &str) {
+        let mut in_service = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_service = line == "[Service]";
+                continue;
+            }
+            if !in_service {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            match key.trim() {
+                "KillMode" => {
+                    self.kill_mode = (!val.is_empty()).then(|| val.to_string());
+                }
+                "TimeoutStopSec" => {
+                    self.timeout_stop_secs = parse_systemd_timespan_secs(val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_safe(&self) -> bool {
+        self.kill_mode.as_deref() == Some("mixed")
+            && self
+                .timeout_stop_secs
+                .is_some_and(|secs| secs >= SYSTEMD_TIMEOUT_STOP_SECS)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_systemd_timespan_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "infinity" {
+        return Some(u64::MAX);
+    }
+    let mut total_usec: u128 = 0;
+    let mut saw_token = false;
+    for token in trimmed.split_ascii_whitespace() {
+        saw_token = true;
+        let split_at = token
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(token.len());
+        if split_at == 0 {
+            return None;
+        }
+        let amount: u128 = token[..split_at].parse().ok()?;
+        let unit = &token[split_at..];
+        let multiplier: u128 = match unit {
+            "" | "s" | "sec" | "second" | "seconds" => 1_000_000,
+            "us" | "usec" => 1,
+            "ms" | "msec" => 1_000,
+            "m" | "min" | "minute" | "minutes" => 60_000_000,
+            "h" | "hr" | "hour" | "hours" => 3_600_000_000,
+            "d" | "day" | "days" => 86_400_000_000,
+            "w" | "week" | "weeks" => 604_800_000_000,
+            _ => return None,
+        };
+        let delta = amount.checked_mul(multiplier)?;
+        total_usec = total_usec.checked_add(delta)?;
+    }
+    if !saw_token {
+        return None;
+    }
+    u64::try_from(total_usec / 1_000_000).ok()
+}
+
+#[cfg(target_os = "linux")]
+enum LoadedSystemdStopState {
+    Safe,
+    Unsafe {
+        kill_mode: Option<String>,
+        timeout_secs: Option<u64>,
+    },
+    Unavailable,
+}
+
+#[cfg(target_os = "linux")]
+fn query_loaded_systemd_stop_settings() -> LoadedSystemdStopState {
+    let Ok(output) = CommandSpec::new(
+        "systemctl",
+        [
+            "--user",
+            "show",
+            "--property=KillMode",
+            "--property=TimeoutStopUSec",
+            SYSTEMD_SERVICE,
+        ],
+    )
+    .run_capture() else {
+        return LoadedSystemdStopState::Unavailable;
+    };
+    if !output.success {
+        return LoadedSystemdStopState::Unavailable;
+    }
+
+    let mut observed_kill_mode: Option<String> = None;
+    let mut observed_timeout_secs: Option<u64> = None;
+    let mut saw_property = false;
+    for line in output.stdout.lines() {
+        if let Some((key, val)) = line.trim().split_once('=') {
+            match key.trim() {
+                "KillMode" => {
+                    saw_property = true;
+                    observed_kill_mode = Some(val.trim().to_string());
+                }
+                "TimeoutStopUSec" => {
+                    saw_property = true;
+                    observed_timeout_secs = parse_systemd_timespan_secs(val.trim());
+                }
+                _ => {}
+            }
+        }
+    }
+    if !saw_property {
+        return LoadedSystemdStopState::Unavailable;
+    }
+
+    if observed_kill_mode.as_deref() == Some("mixed")
+        && observed_timeout_secs.is_some_and(|secs| secs >= SYSTEMD_TIMEOUT_STOP_SECS)
+    {
+        LoadedSystemdStopState::Safe
+    } else {
+        LoadedSystemdStopState::Unsafe {
+            kill_mode: observed_kill_mode,
+            timeout_secs: observed_timeout_secs,
+        }
+    }
+}
+
+/// Temporary upgrade drop-in that applies `KillMode=mixed` and `TimeoutStopSec` to an older
+/// installed `nexus-daemon.service` unit BEFORE its first `systemctl --user stop`, without
+/// mutating the old unit's `ExecStart`, overwriting/deleting foreign drop-ins, or touching
+/// `nexus-gateway.service`.
+#[cfg(target_os = "linux")]
+struct SystemdSafeStopGuard {
+    dropin_path: PathBuf,
+    dropin_dir: PathBuf,
+    remove_dir_if_empty: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SystemdSafeStopGuard {
+    fn apply_if_legacy_unit() -> Result<Option<Self>, LifecycleError> {
+        use std::io::Write;
+
+        let user_dir = systemd_user_dir();
+        let unit_path = user_dir.join(SYSTEMD_SERVICE);
+        let existing_unit = match fs::read_to_string(&unit_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+
+        let dropin_dir = user_dir.join(format!("{SYSTEMD_SERVICE}.d"));
+        let mut dropin_dir_existed = false;
+        let mut existing_dropins: Vec<(String, String)> = Vec::new();
+        match fs::symlink_metadata(&dropin_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(LifecycleError::Command(format!(
+                        "refusing to use non-directory or symlinked systemd drop-in path {}",
+                        dropin_dir.display()
+                    )));
+                }
+                dropin_dir_existed = true;
+                let mut entries: Vec<(String, PathBuf)> = Vec::new();
+                for entry in fs::read_dir(&dropin_dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".conf") {
+                        entries.push((name, entry.path()));
+                    }
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, path) in entries {
+                    let content = fs::read_to_string(&path).map_err(|error| {
+                        LifecycleError::Command(format!(
+                            "cannot validate systemd drop-in {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    existing_dropins.push((name, content));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        // Evaluate effective settings across the existing unit and all drop-ins in lexical order.
+        let mut effective = SystemdStopSettings::default();
+        effective.apply_ini(&existing_unit);
+        for (_, content) in &existing_dropins {
+            effective.apply_ini(content);
+        }
+        if effective.is_safe() {
+            // Even when on-disk unit/drop-ins already look safe, the running systemd manager may
+            // still hold stale loaded properties (e.g., KillMode=control-group or short timeout)
+            // until `daemon-reload` runs. Require proven safe loaded manager state before allowing
+            // `--user stop`; fail closed when loaded properties cannot be verified.
+            match query_loaded_systemd_stop_settings() {
+                LoadedSystemdStopState::Safe => return Ok(None),
+                LoadedSystemdStopState::Unavailable => {
+                    return Err(LifecycleError::Command(format!(
+                        "refusing to stop systemd unit: could not verify loaded safe-stop properties (KillMode=mixed, TimeoutStopUSec>={SYSTEMD_TIMEOUT_STOP_SECS}s)"
+                    )));
+                }
+                LoadedSystemdStopState::Unsafe { .. } => {
+                    CommandSpec::new("systemctl", ["--user", "daemon-reload"]).run_checked()?;
+                    match query_loaded_systemd_stop_settings() {
+                        LoadedSystemdStopState::Safe => return Ok(None),
+                        LoadedSystemdStopState::Unsafe {
+                            kill_mode,
+                            timeout_secs,
+                        } => {
+                            return Err(LifecycleError::Command(format!(
+                                "refusing to stop systemd unit: effective properties after daemon-reload are KillMode={kill_mode:?} TimeoutStopUSec={timeout_secs:?}s (required mixed and >={SYSTEMD_TIMEOUT_STOP_SECS}s)"
+                            )));
+                        }
+                        LoadedSystemdStopState::Unavailable => {
+                            return Err(LifecycleError::Command(format!(
+                                "refusing to stop systemd unit: could not verify safe-stop properties (KillMode=mixed, TimeoutStopUSec>={SYSTEMD_TIMEOUT_STOP_SECS}s) after daemon-reload"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Refuse collision with any pre-existing drop-in (regular file or symlink) at our path.
+        let dropin_path = dropin_dir.join(SYSTEMD_UPGRADE_STOP_DROPIN);
+        if fs::symlink_metadata(&dropin_path).is_ok() {
+            return Err(LifecycleError::Command(format!(
+                "refusing to overwrite pre-existing systemd drop-in {}; remove it or configure KillMode=mixed and TimeoutStopSec>={}s before upgrading",
+                dropin_path.display(),
+                SYSTEMD_TIMEOUT_STOP_SECS
+            )));
+        }
+
+        // Verify that our temporary drop-in will not be overridden by a lexically later drop-in.
+        let dropin_body = format!(
+            "[Service]\nKillMode=mixed\nTimeoutStopSec={}s\n",
+            SYSTEMD_TIMEOUT_STOP_SECS
+        );
+        let mut simulated_dropins: Vec<(&str, &str)> = existing_dropins
+            .iter()
+            .map(|(name, content)| (name.as_str(), content.as_str()))
+            .collect();
+        simulated_dropins.push((SYSTEMD_UPGRADE_STOP_DROPIN, dropin_body.as_str()));
+        simulated_dropins.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut simulated = SystemdStopSettings::default();
+        simulated.apply_ini(&existing_unit);
+        for (_, content) in &simulated_dropins {
+            simulated.apply_ini(content);
+        }
+        if !simulated.is_safe() {
+            let later: Vec<&str> = existing_dropins
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| *name > SYSTEMD_UPGRADE_STOP_DROPIN)
+                .collect();
+            return Err(LifecycleError::Command(format!(
+                "refusing to stop legacy systemd unit: drop-in(s) [{}] override safe-stop KillMode=mixed / TimeoutStopSec>={}s",
+                later.join(", "),
+                SYSTEMD_TIMEOUT_STOP_SECS
+            )));
+        }
+
+        if !dropin_dir_existed {
+            fs::create_dir_all(&dropin_dir)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dropin_path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    LifecycleError::Command(format!(
+                        "refusing to overwrite pre-existing systemd drop-in {}",
+                        dropin_path.display()
+                    ))
+                } else {
+                    LifecycleError::Io(error)
+                }
+            })?;
+        // Construct guard immediately after exclusive creation so Drop removes ONLY the file we
+        // created if writing, daemon-reload, or effective-property validation fails.
+        let guard = Self {
+            dropin_path,
+            dropin_dir,
+            remove_dir_if_empty: !dropin_dir_existed,
+        };
+        file.write_all(dropin_body.as_bytes())?;
+        file.flush()?;
+        drop(file);
+
+        CommandSpec::new("systemctl", ["--user", "daemon-reload"]).run_checked()?;
+
+        // Require proven safe loaded properties after daemon-reload before stopping the legacy
+        // unit. Fail closed if `systemctl show` reports unsafe properties or is unavailable
+        // (Drop cleans up the temporary drop-in we created).
+        match query_loaded_systemd_stop_settings() {
+            LoadedSystemdStopState::Safe => Ok(Some(guard)),
+            LoadedSystemdStopState::Unsafe {
+                kill_mode,
+                timeout_secs,
+            } => Err(LifecycleError::Command(format!(
+                "refusing to stop legacy systemd unit: effective properties after daemon-reload are KillMode={kill_mode:?} TimeoutStopUSec={timeout_secs:?}s (required mixed and >={SYSTEMD_TIMEOUT_STOP_SECS}s)"
+            ))),
+            LoadedSystemdStopState::Unavailable => Err(LifecycleError::Command(format!(
+                "refusing to stop legacy systemd unit: could not verify safe-stop properties (KillMode=mixed, TimeoutStopUSec>={SYSTEMD_TIMEOUT_STOP_SECS}s) after daemon-reload"
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SystemdSafeStopGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.dropin_path);
+        if self.remove_dir_if_empty {
+            let _ = fs::remove_dir(&self.dropin_dir);
+        }
+        let _ = CommandSpec::new("systemctl", ["--user", "daemon-reload"]).run_capture();
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn systemd_unit(binary: &Path, paths: &DaemonPaths) -> String {
     let service_path = service_execution_path(binary, ServicePathPlatform::Linux);
     systemd_unit_with_path(binary, paths, &service_path)
@@ -1970,9 +2469,15 @@ fn systemd_unit(binary: &Path, paths: &DaemonPaths) -> String {
 #[cfg(target_os = "linux")]
 fn systemd_unit_with_path(binary: &Path, paths: &DaemonPaths, service_path: &str) -> String {
     let service_path = systemd_escape_environment(service_path);
+    // KillMode=mixed sends SIGTERM only to the daemon main PID so headed child harnesses stay
+    // alive while the daemon freezes/captures its startup-revive snapshot and drains commands,
+    // while preserving systemd's final SIGKILL containment over the service cgroup after the
+    // checked shutdown budget (30s command drain + 2s revive coordinator + 5s model reporting +
+    // transport teardown / WAL checkpoint headroom = 60s).
     format!(
-        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nEnvironment=NEXUS_HOME={}\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
         binary.display(),
+        SYSTEMD_TIMEOUT_STOP_SECS,
         paths.home.display(),
         service_path,
         env::current_dir()

@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +16,7 @@ export interface GatewayDiscovery {
   authMode: GatewayAuthMode;
   pid: number;
   boundAt: number;
+  localBusToken: string;
 }
 
 export interface GatewayPortEnv {
@@ -41,6 +42,7 @@ interface RuntimeDeps {
   pid?: number;
   now?: () => number;
   randomId?: () => string;
+  randomToken?: () => string;
   isPidAlive?: (pid: number) => boolean;
   fetch?: typeof fetch;
 }
@@ -80,6 +82,7 @@ export async function writeGatewayDiscovery(
     authMode: options.authMode,
     pid: deps.pid ?? process.pid,
     boundAt: deps.now?.() ?? Date.now(),
+    localBusToken: deps.randomToken?.() ?? randomBytes(32).toString("base64url"),
   };
   await atomicJsonWrite(gatewayDiscoveryPath(home), record);
   return record;
@@ -87,6 +90,29 @@ export async function writeGatewayDiscovery(
 
 export async function readGatewayDiscovery(home = nexusHome()): Promise<GatewayDiscovery> {
   return JSON.parse(await readFile(gatewayDiscoveryPath(home), "utf8")) as GatewayDiscovery;
+}
+
+/** Verify a local HTTP request's per-boot Gateway local bus token against this process's discovery file. */
+export async function verifyGatewayLocalBusToken(
+  presentedToken: string,
+  options: { home?: string; expectedPid?: number } = {},
+): Promise<boolean> {
+  const cleanToken = presentedToken.trim();
+  if (!cleanToken) return false;
+  try {
+    const record = await readGatewayDiscovery(options.home ?? nexusHome());
+    if (record.pid !== (options.expectedPid ?? process.pid)) {
+      return false;
+    }
+    const expectedRaw = typeof record.localBusToken === "string" ? record.localBusToken.trim() : "";
+    if (!expectedRaw) return false;
+    const expected = Buffer.from(expectedRaw, "utf8");
+    const actual = Buffer.from(cleanToken, "utf8");
+    if (expected.length === 0 || expected.length !== actual.length) return false;
+    return timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
 }
 
 /** Read discovery only if the recorded process and health endpoint are still live. */
@@ -171,7 +197,11 @@ async function loadOrCreateInstanceId(home: string, deps: RuntimeDeps): Promise<
 async function atomicJsonWrite(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  await chmod(tmp, 0o600);
   await rename(tmp, path);
 }
 

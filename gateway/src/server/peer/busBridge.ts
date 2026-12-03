@@ -1,0 +1,2356 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Client } from "@libsql/client";
+
+import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
+import { GatewayError } from "@server/api/http";
+import { resolveLocalOperatorName } from "@server/auth/webAuthMode";
+import { COMMAND_KINDS } from "@server/command/ingress";
+import type { CanonicalProjectionEvent } from "@server/projection/apply";
+import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
+import { insertCanonicalMessage, publishCanonicalMessageKeys, type CanonicalGatewayMessage } from "@server/store/repos/messages";
+import { Kind, Locality, type Ack, type SendRequest } from "@shared/types";
+import { PeerLinkError, type PeerLinkManager, type PeerLinkRequestContext } from "./manager";
+import { buildDelegatedPeerCaller } from "./sessionProxy";
+import {
+  formatQualifiedRemoteName,
+  isValidNodeName,
+  parseQualifiedRemoteAddress,
+  type PeerFrame,
+} from "./protocol";
+import {
+  bindPeerDmDelivery,
+  bindPeerThreadDelivery,
+  commitFencedPeerThreadShare,
+  commitPeerDmDeliveryReceipt,
+  findProjectedRemoteAgent,
+  getPeerDmDelivery,
+  getPeerGrant,
+  getPeerLink,
+  getPeerSharedThread,
+  getPriorSharedThread,
+  isPeerAuthorizedForAgent,
+  isPeerAuthorizedForThread,
+  listPeerGrants,
+  listPeersForSharedThread,
+  listPeerSharedThreads,
+  listPriorSharedThreadsForPeer,
+  recordPeerThreadDeliveryReceipt,
+  revokePeerGrant,
+  shareThreadWithPeer,
+  unshareThreadWithPeer,
+  upsertPeerGrant,
+  type PeerDmDeliveryRecord,
+  type PeerSharedThreadRow,
+} from "./store";
+
+export const PEER_BUS_RPC_METHODS = {
+  threadShare: "bus.thread.share",
+  threadMember: "bus.thread.member",
+  threadDeliver: "bus.thread.deliver",
+  dmSend: "bus.dm.send",
+} as const;
+
+const MAX_SEEN_DELIVERIES = 4096;
+const OPERATOR_BINDING_PREFIX = "operator:";
+
+function isOperatorBindingMarker(value: string | undefined): boolean {
+  return typeof value === "string" && value.startsWith(OPERATOR_BINDING_PREFIX);
+}
+
+export interface PeerMessageStamp {
+  originNode: string;
+  via: string[];
+  deliveryId: string;
+  remoteMessageId?: string;
+  fromName?: string;
+  fromAgentId?: string;
+}
+
+export interface PeerThreadTargetsStamp {
+  originThreadId: string;
+  peers: Record<string, string>;
+}
+
+export interface SharedThreadTarget {
+  localThreadId: string;
+  peers: Record<string, string>;
+}
+
+export interface ResolvedRemoteMember {
+  node: string;
+  remoteName: string;
+  qualifiedName: string;
+  agentId?: string;
+  linkExists: boolean;
+}
+
+export interface PeerBusBridgeDeps {
+  manager: PeerLinkManager;
+  db: () => Promise<Client> | Client;
+  commands: CommandIntentSender;
+  changeBus?: GatewayChangeBus;
+  localOperatorName?: () => string;
+  now?: () => number;
+}
+
+/**
+ * Bounded FIFO cache storing settled `scopedDeliveryKey -> durableMessageId`.
+ * Only populated AFTER the durable write commits; in-flight duplicates await the shared
+ * promise in `inFlightDeliveries` so no outcome is ever fabricated.
+ */
+class SeenDeliveryCache {
+  private readonly entries = new Map<string, string>();
+
+  constructor(private readonly capacity = MAX_SEEN_DELIVERIES) {}
+
+  get(key: string): string | undefined {
+    return this.entries.get(key);
+  }
+
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
+  set(key: string, value: string): void {
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.capacity) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+    this.entries.set(key, value);
+  }
+}
+
+/**
+ * Bridges bus messages (`name@node` DMs, shared-channel/thread mirroring, and cross-node
+ * thread membership changes) strictly at the Gateway peer-link border with:
+ * - Non-admin delegated peer caller identity (never `local-operator`),
+ * - Independent local thread consent pinned to immutable `thread_id` (never name-collision enrollment),
+ * - Fail-closed 503 ("not delivered") when the target peer is unreachable (no store-and-forward in MVP),
+ * - `originNode`/`via` loop prevention and sender+target-scoped idempotent deduplication.
+ */
+export class PeerBusBridge {
+  private readonly manager: PeerLinkManager;
+  private readonly getDb: () => Promise<Client> | Client;
+  private readonly commands: CommandIntentSender;
+  private readonly changeBus: GatewayChangeBus;
+  private readonly localOperatorName: () => string;
+  private readonly now: () => number;
+  private readonly seenInbound = new SeenDeliveryCache();
+  private readonly inFlightInbound = new Map<string, Promise<{ ok: true; messageId: string }>>();
+  private readonly seenOutboundDm = new SeenDeliveryCache();
+  private readonly seenOutboundThread = new SeenDeliveryCache();
+  private readonly failedThreadMirrors: Array<{
+    messageId: string;
+    threadName: string;
+    peerNode: string;
+    reason: string;
+    at: number;
+  }> = [];
+
+  constructor(deps: PeerBusBridgeDeps) {
+    this.manager = deps.manager;
+    this.getDb = deps.db;
+    this.commands = deps.commands;
+    this.changeBus = deps.changeBus ?? gatewayChangeBus;
+    this.localOperatorName = deps.localOperatorName ?? resolveLocalOperatorName;
+    this.now = deps.now ?? Date.now;
+  }
+
+  get localNodeName(): string {
+    return this.manager.localNodeName;
+  }
+
+  /** Register allowlisted border RPC and `bus.deliver` hooks on the peer link manager. */
+  register(): void {
+    this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadShare, async (params, ctx) =>
+      this.handleInboundThreadShareRpc(params, ctx),
+    );
+    this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadMember, async (params, ctx) =>
+      this.handleInboundThreadMemberRpc(params, ctx),
+    );
+    this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadDeliver, async (params, ctx) =>
+      this.handleInboundThreadDeliverRpc(params, ctx),
+    );
+    this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.dmSend, async (params, ctx) =>
+      this.handleInboundDmRpc(params, ctx),
+    );
+    this.manager.registerBusHandler(async (frame, ctx) => {
+      await this.handleInboundBusDeliver(frame, ctx);
+    });
+    this.manager.onLinkApproved(async (node) => {
+      await this.syncGrantedThreadsForPeer(node);
+    });
+    this.manager.onPeerConnected((node) => {
+      void this.syncGrantedThreadsForPeer(node);
+    });
+    this.manager.onGrantChanged(async ({ node, subjectKind, subjectId }) => {
+      if (subjectKind !== "thread") return;
+      const db = await this.getDb();
+      const allowed = await isPeerAuthorizedForThread(db, {
+        peerNode: node,
+        threadName: subjectId,
+        capability: "thread.read",
+      });
+      if (allowed && this.manager.isPeerConnected(node)) {
+        const grant = await getPeerGrant(db, node, "thread", subjectId);
+        if (grant && !grant.revokedAt) {
+          await this.syncGrantedThread(node, subjectId, grant.threadId).catch(() => undefined);
+        }
+      } else if (!allowed && this.manager.isPeerConnected(node)) {
+        await this.unshareThread(node, subjectId).catch(() => undefined);
+      }
+    });
+  }
+
+  /**
+   * Reconcile granted threads for an approved, connected Talk peer (runs on approval, grant
+   * mutation, and every reconnect so grants installed while offline converge automatically).
+   */
+  async syncGrantedThreadsForPeer(node: string): Promise<void> {
+    const normalized = normalizePeerNode(node);
+    if (!this.manager.isPeerConnected(normalized)) return;
+    const db = await this.getDb();
+    const link = await getPeerLink(db, normalized);
+    if (!link || link.approvalState !== "approved") return;
+    if (link.mode === "talk" && link.direction !== "inbound") return;
+    const grants = await listPeerGrants(db, normalized);
+    const activeThreadGrants = grants.filter(
+      (grant) => grant.subjectKind === "thread" && !grant.revokedAt,
+    );
+    const activeGrantedThreads = new Set<string>(
+      activeThreadGrants.map((grant) => grant.subjectId),
+    );
+    if (link.mode === "talk") {
+      const notifiedUnshare = new Set<string>();
+      const existingShares = await listPeerSharedThreads(db, normalized);
+      for (const share of existingShares) {
+        if (!activeGrantedThreads.has(share.threadName)) {
+          notifiedUnshare.add(share.threadName);
+          await this.unshareThread(normalized, share.threadName).catch(() => undefined);
+        }
+      }
+      // Reconcile any offline unshare/revoke-all tombstones so a disconnected invitee clears its side.
+      const unsharedThreads = await listPriorSharedThreadsForPeer(db, normalized);
+      for (const threadName of unsharedThreads) {
+        if (notifiedUnshare.has(threadName)) continue;
+        await this.manager
+          .callRpc(normalized, PEER_BUS_RPC_METHODS.threadShare, {
+            action: "unshare",
+            thread: threadName,
+            originNode: this.manager.localNodeName,
+          })
+          .catch(() => undefined);
+      }
+    }
+    for (const grant of activeThreadGrants) {
+      if (await getPriorSharedThread(db, grant.subjectId, normalized)) continue;
+      if (!grant.threadId) continue;
+      const localThreadId = await lookupLocalThreadId(db, grant.subjectId);
+      if (!localThreadId || localThreadId !== grant.threadId) continue;
+      await this.syncGrantedThread(normalized, grant.subjectId, grant.threadId).catch(() => undefined);
+    }
+  }
+
+  // ── shared-thread management (REST) ──────────────────────────────────────────
+
+  async listSharedThreads(node: string): Promise<{ node: string; threads: PeerSharedThreadRow[] }> {
+    const normalized = normalizePeerNode(node);
+    const db = await this.getDb();
+    const link = await getPeerLink(db, normalized);
+    if (!link) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    return {
+      node: normalized,
+      threads: await listPeerSharedThreads(db, normalized),
+    };
+  }
+
+  /**
+   * Fail honestly with 503 ("not delivered") if a thread is shared with an authorized peer
+   * that is currently unreachable (MVP has no store-and-forward queue), or 409 if an approved
+   * share lacks persisted remote-thread identity proof. Returns the pinned immutable local
+   * `thread_id` and exact `peerNode -> remoteThreadId` map so the caller can stamp that exact
+   * peer-share evidence onto the committed message at admission time.
+   */
+  async assertSharedThreadReachable(threadName: string): Promise<SharedThreadTarget | undefined> {
+    const cleanThread = threadName.trim();
+    if (!cleanThread) return undefined;
+    const db = await this.getDb();
+    const peers = await listPeersForSharedThread(db, cleanThread);
+    if (peers.length === 0) return undefined;
+    const localThreadId = await lookupLocalThreadId(db, cleanThread);
+    let pinnedLocalThreadId: string | undefined;
+    const targetPeers: Record<string, string> = {};
+    for (const peerNode of peers) {
+      const share = await getPeerSharedThread(db, cleanThread, peerNode);
+      if (!share?.threadId || !localThreadId || share.threadId !== localThreadId) continue;
+      const allowedOut = await isPeerAuthorizedForThread(db, {
+        peerNode,
+        threadName: cleanThread,
+        capability: "thread.read",
+      });
+      if (!allowedOut) continue;
+      if (!share.remoteThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_unverified",
+          `shared thread ${cleanThread} for peer ${peerNode} lacks persisted remote thread identity proof`,
+          409,
+        );
+      }
+      if (!this.manager.isPeerConnected(peerNode)) {
+        throw new PeerLinkError(
+          "peer_unreachable",
+          `peer node ${peerNode} is unreachable; message not delivered`,
+          503,
+        );
+      }
+      pinnedLocalThreadId = localThreadId;
+      targetPeers[peerNode] = share.remoteThreadId;
+    }
+    return pinnedLocalThreadId
+      ? { localThreadId: pinnedLocalThreadId, peers: targetPeers }
+      : undefined;
+  }
+
+  async shareThread(
+    node: string,
+    threadName: string,
+    callerName?: string,
+    expectedThreadId?: string,
+  ): Promise<{ ok: true; node: string; thread: string; threadId?: string; shared: true }> {
+    return this.shareThreadInternal(node, threadName, {
+      callerName,
+      expectedThreadId,
+      requireActiveGrant: false,
+    });
+  }
+
+  private async syncGrantedThread(
+    node: string,
+    threadName: string,
+    expectedThreadId?: string,
+  ): Promise<{ ok: true; node: string; thread: string; threadId?: string; shared: true }> {
+    return this.shareThreadInternal(node, threadName, {
+      expectedThreadId,
+      requireActiveGrant: true,
+    });
+  }
+
+  private async shareThreadInternal(
+    node: string,
+    threadName: string,
+    options: {
+      callerName?: string;
+      expectedThreadId?: string;
+      requireActiveGrant?: boolean;
+    } = {},
+  ): Promise<{ ok: true; node: string; thread: string; threadId?: string; shared: true }> {
+    const requireActiveGrant = options.requireActiveGrant === true;
+    const normalized = normalizePeerNode(node);
+    const cleanThread = requireThreadName(threadName);
+    const db = await this.getDb();
+    const link = await getPeerLink(db, normalized);
+    if (!link) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    if (link.approvalState !== "approved") {
+      throw new PeerLinkError(
+        link.approvalState === "refused" ? "link_refused" : "link_pending_approval",
+        `peer link ${normalized} is ${link.approvalState}`,
+        403,
+      );
+    }
+    const initialLinkGeneration = link.generation;
+    if (!this.manager.isPeerConnected(normalized)) {
+      throw new PeerLinkError(
+        "peer_unreachable",
+        `peer node ${normalized} is currently unreachable`,
+        503,
+      );
+    }
+    const localThreadId = await waitForLocalThreadId(db, cleanThread);
+    if (!localThreadId) {
+      throw new PeerLinkError("not_found", `local thread not found: ${cleanThread}`, 404);
+    }
+    if (options.expectedThreadId && localThreadId !== options.expectedThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `thread ${cleanThread} grant is pinned to ${options.expectedThreadId} and cannot authorize ${localThreadId}`,
+        409,
+      );
+    }
+    // Once a thread is unshared on a link, it can never be re-shared under the same name.
+    const priorUnshared = await getPriorSharedThread(db, cleanThread, normalized);
+    if (priorUnshared) {
+      throw new PeerLinkError(
+        "thread_unshared",
+        `thread ${cleanThread} was unshared on link ${normalized} and cannot be re-shared; share a new thread instead`,
+        409,
+      );
+    }
+    const existingGrant =
+      requireActiveGrant || link.mode === "talk"
+        ? await getPeerGrant(db, normalized, "thread", cleanThread)
+        : undefined;
+    if (requireActiveGrant) {
+      if (!existingGrant || existingGrant.revokedAt) {
+        throw new PeerLinkError(
+          "share_revoked",
+          `thread ${cleanThread} has no active grant on link ${normalized}`,
+          409,
+        );
+      }
+      if (!existingGrant.threadId || existingGrant.threadId !== localThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `thread ${cleanThread} grant is pinned to ${existingGrant.threadId ?? "missing"} and cannot authorize ${localThreadId}`,
+          409,
+        );
+      }
+    } else if (existingGrant?.threadId && existingGrant.threadId !== localThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `thread ${cleanThread} grant is pinned to ${existingGrant.threadId} and cannot authorize ${localThreadId}`,
+        409,
+      );
+    }
+    // Refuse explicit re-share BEFORE mutating the remote peer if a stale share row is pinned
+    // to a different local thread incarnation. Same-name reset/re-share is excluded; share a new thread.
+    const existingLocalShare = await getPeerSharedThread(db, cleanThread, normalized);
+    if (existingLocalShare && existingLocalShare.threadId !== localThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `thread ${cleanThread} is pinned to local thread ${existingLocalShare.threadId ?? "missing"} on link ${normalized} and cannot be re-bound to ${localThreadId}; share a new thread instead`,
+        409,
+      );
+    }
+    const remoteShareRes = await this.manager.callRpcForGeneration<{ ok?: boolean; threadId?: string }>(
+      normalized,
+      initialLinkGeneration,
+      PEER_BUS_RPC_METHODS.threadShare,
+      {
+        action: "share",
+        thread: cleanThread,
+        originNode: this.manager.localNodeName,
+        originThreadId: localThreadId,
+        ...(options.callerName?.trim() ? { callerName: stripNodeSuffix(options.callerName) } : {}),
+      },
+    );
+    const remoteThreadId = optionalString(remoteShareRes?.threadId);
+    if (!remoteThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_unavailable",
+        `peer ${normalized} did not return an immutable remote threadId for ${cleanThread}`,
+        502,
+      );
+    }
+    // Atomically re-fence and commit share + grant inside ONE write transaction so mid-flight
+    // revocations, tombstones, link rotations, or thread replacements fail closed without
+    // ever racing between check and commit.
+    const committed = await commitFencedPeerThreadShare(db, {
+      node: normalized,
+      threadName: cleanThread,
+      expectedGeneration: initialLinkGeneration,
+      expectedLocalThreadId: localThreadId,
+      remoteThreadId,
+      requireActiveGrant,
+      hadExistingGrant: Boolean(existingGrant),
+      expectedLinkMode: link.mode,
+      now: this.now(),
+    });
+    if (!committed.ok) {
+      if (this.manager.isPeerConnected(normalized)) {
+        await this.manager
+          .callRpcForGeneration(normalized, initialLinkGeneration, PEER_BUS_RPC_METHODS.threadShare, {
+            action: "unshare",
+            thread: cleanThread,
+            originNode: this.manager.localNodeName,
+            originThreadId: localThreadId,
+            expectedRemoteThreadId: remoteThreadId,
+          })
+          .catch(() => undefined);
+      }
+      throw new PeerLinkError(
+        "share_revoked",
+        `thread ${cleanThread} share on link ${normalized} was revoked or invalidated while in flight`,
+        409,
+      );
+    }
+    this.changeBus.publish("threads");
+    this.changeBus.publish(`thread-name:${cleanThread}`);
+    return {
+      ok: true,
+      node: normalized,
+      thread: cleanThread,
+      threadId: localThreadId,
+      shared: true,
+    };
+  }
+
+  async unshareThread(
+    node: string,
+    threadName: string,
+  ): Promise<{ ok: true; node: string; thread: string; shared: false }> {
+    const normalized = normalizePeerNode(node);
+    const cleanThread = requireThreadName(threadName);
+    const db = await this.getDb();
+    const now = this.now();
+    const link = await getPeerLink(db, normalized);
+    const existingGrant = await getPeerGrant(db, normalized, "thread", cleanThread, {
+      includeRevoked: true,
+    });
+    const localThreadId = existingGrant?.threadId ?? (await lookupLocalThreadId(db, cleanThread));
+    const removed = await unshareThreadWithPeer(db, cleanThread, normalized, {
+      preservePriorApproval: true,
+      now,
+      threadId: localThreadId,
+    });
+    let grantRevoked = false;
+    if (link?.mode === "talk" && link.direction === "inbound") {
+      grantRevoked = await revokePeerGrant(db, normalized, "thread", cleanThread, now);
+    }
+    if (this.manager.isPeerConnected(normalized)) {
+      await this.manager
+        .callRpc(normalized, PEER_BUS_RPC_METHODS.threadShare, {
+          action: "unshare",
+          thread: cleanThread,
+          originNode: this.manager.localNodeName,
+        })
+        .catch(() => undefined);
+    }
+    if (removed || grantRevoked) {
+      this.changeBus.publish("threads");
+      this.changeBus.publish(`thread-name:${cleanThread}`);
+    }
+    return { ok: true, node: normalized, thread: cleanThread, shared: false };
+  }
+
+  // ── remote thread membership resolution & sync ───────────────────────────────
+
+  /**
+   * Resolve whether a thread member reference identifies a remote agent (by home-minted
+   * `agentId` or qualified `name@node`). Returns `null` for local members.
+   */
+  async resolveRemoteMember(memberRef: string): Promise<ResolvedRemoteMember | null> {
+    const trimmed = memberRef.trim();
+    if (!trimmed) return null;
+    const db = await this.getDb();
+    const projected = await findProjectedRemoteAgent(db, trimmed);
+    if (projected) {
+      return {
+        node: projected.node,
+        remoteName: projected.remoteName,
+        qualifiedName: projected.qualifiedName,
+        agentId: projected.agentId,
+        linkExists: true,
+      };
+    }
+    const qualified = parseQualifiedRemoteAddress(trimmed);
+    if (!qualified || qualified.node === this.manager.localNodeName) {
+      return null;
+    }
+    const link = await getPeerLink(db, qualified.node);
+    return {
+      node: qualified.node,
+      remoteName: qualified.name,
+      qualifiedName: formatQualifiedRemoteName(qualified.name, qualified.node),
+      linkExists: Boolean(link),
+    };
+  }
+
+  /** Ensure a remote peer is connected before mutating a shared thread locally. */
+  assertPeerReachable(node: string): void {
+    if (!this.manager.isPeerConnected(node)) {
+      throw new PeerLinkError(
+        "peer_unreachable",
+        `peer node ${node} is currently unreachable; not delivered`,
+        503,
+      );
+    }
+  }
+
+  async isThreadSharedWithPeer(threadName: string, node: string): Promise<boolean> {
+    const cleanThread = requireThreadName(threadName);
+    const normalized = normalizePeerNode(node);
+    const db = await this.getDb();
+    return Boolean(await getPeerSharedThread(db, cleanThread, normalized));
+  }
+
+  /**
+   * Synchronize a locally-admitted thread membership add/remove across the peer link.
+   * Pins the local thread's immutable `thread_id` in `peer_shared_threads`.
+   */
+  async syncRemoteThreadMember(
+    action: "add" | "remove",
+    threadName: string,
+    target: ResolvedRemoteMember,
+    callerName?: string,
+  ): Promise<void> {
+    const cleanThread = requireThreadName(threadName);
+    const cleanCaller = callerName?.trim() ? stripNodeSuffix(callerName) : undefined;
+    const db = await this.getDb();
+    if (action === "add") {
+      if (!target.linkExists) {
+        throw new PeerLinkError("not_found", `unknown peer node: ${target.node}`, 404);
+      }
+      this.assertPeerReachable(target.node);
+      const localThreadId = await waitForLocalThreadId(db, cleanThread);
+      if (!localThreadId) {
+        throw new PeerLinkError("not_found", `local thread not found: ${cleanThread}`, 404);
+      }
+      const memberRes = await this.manager.callRpc<{ ok?: boolean; threadId?: string }>(
+        target.node,
+        PEER_BUS_RPC_METHODS.threadMember,
+        {
+          action: "add",
+          thread: cleanThread,
+          member: target.remoteName,
+          ...(target.agentId ? { agentId: target.agentId } : {}),
+          originNode: this.manager.localNodeName,
+          originThreadId: localThreadId,
+          ...(cleanCaller ? { callerName: cleanCaller } : {}),
+        },
+      );
+      const remoteThreadId = optionalString(memberRes?.threadId);
+      if (!remoteThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_unavailable",
+          `peer ${target.node} did not return an immutable remote threadId for ${cleanThread}`,
+          502,
+        );
+      }
+      const existingShare = await getPeerSharedThread(db, cleanThread, target.node);
+      if (
+        existingShare &&
+        ((existingShare.threadId && existingShare.threadId !== localThreadId) ||
+          (existingShare.remoteThreadId && existingShare.remoteThreadId !== remoteThreadId))
+      ) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `local thread ${cleanThread} share for ${target.node} does not match returned peer incarnation ${remoteThreadId}`,
+          409,
+        );
+      }
+      await shareThreadWithPeer(db, cleanThread, target.node, this.now(), localThreadId, remoteThreadId);
+      this.changeBus.publish("threads");
+      this.changeBus.publish(`thread-name:${cleanThread}`);
+      return;
+    }
+
+    if (!target.linkExists) {
+      // Peer link was already deleted; allow local thread cleanup without failing.
+      return;
+    }
+    const share = await getPeerSharedThread(db, cleanThread, target.node);
+    if (!share) {
+      // Thread is not shared with this peer on our side; allow local removal of an orphaned
+      // remote member without failing 403 on the peer RPC.
+      return;
+    }
+    this.assertPeerReachable(target.node);
+    await this.manager.callRpc(target.node, PEER_BUS_RPC_METHODS.threadMember, {
+      action: "remove",
+      thread: cleanThread,
+      member: target.remoteName,
+      ...(target.agentId ? { agentId: target.agentId } : {}),
+      originNode: this.manager.localNodeName,
+      ...(cleanCaller ? { callerName: cleanCaller } : {}),
+    });
+    this.changeBus.publish("threads");
+    this.changeBus.publish(`thread-name:${cleanThread}`);
+  }
+
+  // ── outbound REST `name@node` DM routing ─────────────────────────────────────
+
+  /**
+   * Route an HTTP `POST /api/v1/messages` DM targeting a remote agent (`name@node` or
+   * projected remote `agentId`) directly across the peer link with synchronous end-to-end receipt.
+   * Returns `null` when the target is local so the caller continues on the local path.
+   */
+  async trySendRemoteDm(
+    request: SendRequest,
+    caller: GatewayCallerIdentity,
+    idempotencyKey?: string,
+  ): Promise<Ack | null> {
+    if (request.to.verb !== "dm") return null;
+    const db = await this.getDb();
+    const lookup = request.to.agentId ?? request.to.name;
+    if (!lookup) return null;
+
+    const callerKey = caller.agentId ?? caller.sessionId ?? caller.id ?? caller.name;
+    const cleanIdempotencyKey = idempotencyKey?.trim();
+    const deliveryId = cleanIdempotencyKey
+      ? `dm_${createHash("sha256")
+          .update(`${this.manager.localNodeName}\0${callerKey}\0${cleanIdempotencyKey}`, "utf8")
+          .digest("hex")
+          .slice(0, 32)}`
+      : `dm_${randomUUID()}`;
+    const localMessageId = deterministicPeerMessageId("dm_out", this.manager.localNodeName, deliveryId);
+
+    const existing = cleanIdempotencyKey
+      ? await getPeerDmDelivery(db, this.manager.localNodeName, deliveryId)
+      : undefined;
+    if (existing) {
+      this.assertDmTargetMatchesBinding(request, existing, deliveryId);
+      if (existing.remoteMessageId) {
+        await this.ensureOriginDmHistory(db, {
+          localMessageId: existing.localMessageId,
+          deliveryId,
+          remoteMessageId: existing.remoteMessageId,
+          peerNode: existing.peerNode,
+          targetName: existing.targetName,
+          targetAgentId: existing.targetAgentId,
+          caller,
+          summary: request.summary,
+          body: request.body,
+          createdAt: existing.createdAt,
+        });
+        return { messageId: existing.localMessageId };
+      }
+    }
+
+    let target: ResolvedRemoteMember | null = null;
+    if (request.to.agentId) {
+      const qualified = request.to.name ? parseQualifiedRemoteAddress(request.to.name) : null;
+      const projected = await findProjectedRemoteAgent(db, request.to.agentId, qualified?.node);
+      if (projected) {
+        target = {
+          node: projected.node,
+          remoteName: projected.remoteName,
+          qualifiedName: projected.qualifiedName,
+          agentId: projected.agentId,
+          linkExists: true,
+        };
+      } else if (existing) {
+        const link = await getPeerLink(db, existing.peerNode);
+        target = {
+          node: existing.peerNode,
+          remoteName: existing.targetName,
+          qualifiedName: formatQualifiedRemoteName(existing.targetName, existing.peerNode),
+          agentId: existing.targetAgentId,
+          linkExists: Boolean(link),
+        };
+      } else {
+        // An explicit agentId must NEVER fall back to resolving `request.to.name` (which could
+        // retarget a stale ID onto a same-name replacement). Refuse remote-qualified names
+        // immediately, and let local-only IDs fall through to exact local ID resolution.
+        if (qualified && qualified.node !== this.manager.localNodeName) {
+          throw new PeerLinkError(
+            "dm_target_not_found",
+            `remote agentId ${request.to.agentId} was not found; refusing name fallback`,
+            404,
+          );
+        }
+        return null;
+      }
+    } else if (request.to.name) {
+      target = await this.resolveRemoteMember(request.to.name);
+      if (target && !target.agentId && existing) {
+        target = {
+          ...target,
+          agentId: existing.targetAgentId,
+        };
+      }
+    }
+    if (!target) return null;
+
+    if (!target.linkExists) {
+      throw new PeerLinkError("not_found", `unknown peer node: ${target.node}`, 404);
+    }
+
+    const peerLink = await getPeerLink(db, target.node);
+    if (!peerLink) {
+      throw new PeerLinkError("not_found", `unknown peer node: ${target.node}`, 404);
+    }
+
+    if (existing) {
+      if (
+        existing.peerNode !== target.node ||
+        existing.targetName.toLowerCase() !== target.remoteName.toLowerCase() ||
+        (request.to.agentId && existing.targetAgentId !== request.to.agentId)
+      ) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `idempotent DM delivery ${deliveryId} was bound to ${existing.targetName}@${existing.peerNode}, not ${target.remoteName}@${target.node}`,
+          409,
+        );
+      }
+      if (target.agentId && existing.targetAgentId !== target.agentId) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `idempotent DM delivery ${deliveryId} was bound to agentId ${existing.targetAgentId ?? "none"}, not replacement ${target.agentId}`,
+          409,
+        );
+      }
+    }
+
+    const normalizedTargetName = target.remoteName.trim().toLowerCase();
+    const knownPeerOwner = peerLink.ownerName?.trim().toLowerCase();
+    const isOperatorTarget =
+      peerLink.mode === "owner" &&
+      !request.to.agentId &&
+      !target.agentId &&
+      (normalizedTargetName === "operator" ||
+        (Boolean(knownPeerOwner) && normalizedTargetName === knownPeerOwner));
+
+    let pinnedTargetAgentId = existing ? existing.targetAgentId : target.agentId;
+    if (!pinnedTargetAgentId && isOperatorTarget) {
+      pinnedTargetAgentId = `${OPERATOR_BINDING_PREFIX}${knownPeerOwner ?? "operator"}`;
+    }
+    if (!pinnedTargetAgentId) {
+      if (peerLink.mode === "talk") {
+        throw new PeerLinkError(
+          "forbidden",
+          `peer ${target.node} is talk-only and requires a projected granted agent for ${target.qualifiedName}`,
+          403,
+        );
+      }
+      if (cleanIdempotencyKey) {
+        throw new PeerLinkError(
+          "dm_target_not_found",
+          `remote DM ${target.qualifiedName} lacks a projected exact agent identity; cannot bind idempotent delivery`,
+          404,
+        );
+      }
+    }
+
+    this.assertPeerReachable(target.node);
+
+    const createdAt = this.now();
+    const bound = await bindPeerDmDelivery(db, {
+      originNode: this.manager.localNodeName,
+      deliveryId,
+      callerKey,
+      peerNode: target.node,
+      targetName: target.remoteName,
+      targetAgentId: pinnedTargetAgentId,
+      localMessageId,
+      now: createdAt,
+    });
+    if (
+      bound.peerNode !== target.node ||
+      bound.targetName.toLowerCase() !== target.remoteName.toLowerCase() ||
+      (request.to.agentId && bound.targetAgentId !== request.to.agentId)
+    ) {
+      throw new PeerLinkError(
+        "dm_recipient_mismatch",
+        `idempotent DM delivery ${deliveryId} was bound to ${bound.targetName}@${bound.peerNode}, not ${target.remoteName}@${target.node}`,
+        409,
+      );
+    }
+    if (bound.remoteMessageId) {
+      await this.ensureOriginDmHistory(db, {
+        localMessageId: bound.localMessageId,
+        deliveryId,
+        remoteMessageId: bound.remoteMessageId,
+        peerNode: bound.peerNode,
+        targetName: bound.targetName,
+        targetAgentId: bound.targetAgentId,
+        caller,
+        summary: request.summary,
+        body: request.body,
+        createdAt: bound.createdAt,
+      });
+      return { messageId: bound.localMessageId };
+    }
+    if (target.agentId && bound.targetAgentId !== target.agentId) {
+      throw new PeerLinkError(
+        "dm_recipient_mismatch",
+        `idempotent DM delivery ${deliveryId} was bound to agentId ${bound.targetAgentId ?? "none"}, not replacement ${target.agentId}`,
+        409,
+      );
+    }
+    pinnedTargetAgentId = bound.targetAgentId;
+    if (!pinnedTargetAgentId && (peerLink.mode === "talk" || cleanIdempotencyKey)) {
+      throw new PeerLinkError(
+        "dm_recipient_unprojected",
+        `idempotent DM delivery ${deliveryId} lacks a bound exact remote agentId`,
+        409,
+      );
+    }
+
+    const operatorBinding = isOperatorBindingMarker(pinnedTargetAgentId);
+    const fromQualified = qualifySenderForOrigin(caller.name, this.manager.localNodeName);
+
+    const remoteRes = await this.manager.callRpc<{ ok?: boolean; messageId?: string }>(
+      target.node,
+      PEER_BUS_RPC_METHODS.dmSend,
+      {
+        deliveryId,
+        originNode: this.manager.localNodeName,
+        via: [this.manager.localNodeName],
+        to: target.remoteName,
+        ...(operatorBinding
+          ? { targetKind: "operator" }
+          : pinnedTargetAgentId
+            ? { toAgentId: pinnedTargetAgentId }
+            : {}),
+        from: caller.name,
+        fromQualified,
+        fromKind: caller.kind === Kind.Agent ? "agent" : "human",
+        ...(caller.agentId ? { fromAgentId: caller.agentId } : {}),
+        ...(request.summary !== undefined ? { summary: request.summary } : {}),
+        body: request.body,
+        mention: request.mention ?? [],
+        createdAt,
+      },
+    );
+    const confirmedRemoteId =
+      typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
+        ? remoteRes.messageId.trim()
+        : undefined;
+    if (!confirmedRemoteId) {
+      throw new PeerLinkError(
+        "delivery_failed",
+        `peer ${target.node} did not return a durable DM delivery receipt`,
+        502,
+      );
+    }
+
+    const originMessage = this.buildOriginDmMessage({
+      localMessageId: bound.localMessageId,
+      deliveryId,
+      remoteMessageId: confirmedRemoteId,
+      peerNode: target.node,
+      targetName: target.remoteName,
+      targetAgentId: pinnedTargetAgentId,
+      caller,
+      summary: request.summary,
+      body: request.body,
+      createdAt,
+    });
+    this.seenOutboundDm.set(bound.localMessageId, bound.localMessageId);
+    const inserted = await commitPeerDmDeliveryReceipt(db, {
+      originNode: this.manager.localNodeName,
+      deliveryId,
+      remoteMessageId: confirmedRemoteId,
+      message: originMessage,
+    });
+    if (inserted === "inserted") {
+      publishCanonicalMessageKeys(this.changeBus, originMessage);
+    }
+
+    return { messageId: bound.localMessageId };
+  }
+
+  private assertDmTargetMatchesBinding(
+    request: SendRequest,
+    existing: PeerDmDeliveryRecord,
+    deliveryId: string,
+  ): void {
+    if (request.to.verb !== "dm") return;
+    if (request.to.agentId && existing.targetAgentId !== request.to.agentId) {
+      throw new PeerLinkError(
+        "dm_recipient_mismatch",
+        `idempotent DM delivery ${deliveryId} was bound to agentId ${existing.targetAgentId ?? "none"}, not ${request.to.agentId}`,
+        409,
+      );
+    }
+    if (request.to.name) {
+      const qualified = parseQualifiedRemoteAddress(request.to.name);
+      if (qualified) {
+        if (
+          qualified.node !== existing.peerNode ||
+          qualified.name.toLowerCase() !== existing.targetName.toLowerCase()
+        ) {
+          throw new PeerLinkError(
+            "dm_recipient_mismatch",
+            `idempotent DM delivery ${deliveryId} was bound to ${existing.targetName}@${existing.peerNode}, not ${qualified.name}@${qualified.node}`,
+            409,
+          );
+        }
+      } else if (!request.to.agentId) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `idempotent DM delivery ${deliveryId} was bound to ${existing.targetName}@${existing.peerNode}, not local target ${request.to.name}`,
+          409,
+        );
+      } else if (request.to.name.trim().toLowerCase() !== existing.targetName.toLowerCase()) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `idempotent DM delivery ${deliveryId} was bound to ${existing.targetName}@${existing.peerNode}, not ${request.to.name}`,
+          409,
+        );
+      }
+    }
+  }
+
+  private buildOriginDmMessage(input: {
+    localMessageId: string;
+    deliveryId: string;
+    remoteMessageId: string;
+    peerNode: string;
+    targetName: string;
+    targetAgentId?: string;
+    caller: GatewayCallerIdentity;
+    summary?: string;
+    body: string;
+    createdAt: number;
+  }): CanonicalGatewayMessage {
+    return {
+      messageId: input.localMessageId,
+      kind: "dm",
+      fromName: input.caller.name,
+      fromAgentId: input.caller.agentId,
+      toName: formatQualifiedRemoteName(input.targetName, input.peerNode),
+      toAgentId: isOperatorBindingMarker(input.targetAgentId) ? undefined : input.targetAgentId,
+      summary: input.summary,
+      body: input.body,
+      provenance: {
+        from: input.caller.name,
+        kind: input.caller.kind ?? Kind.Human,
+        locality: input.caller.locality ?? Locality.Local,
+        peer: {
+          originNode: this.manager.localNodeName,
+          via: [this.manager.localNodeName],
+          deliveryId: input.deliveryId,
+          remoteMessageId: input.remoteMessageId,
+        },
+      },
+      createdAt: input.createdAt,
+    };
+  }
+
+  private async ensureOriginDmHistory(
+    db: Client,
+    input: {
+      localMessageId: string;
+      deliveryId: string;
+      remoteMessageId: string;
+      peerNode: string;
+      targetName: string;
+      targetAgentId?: string;
+      caller: GatewayCallerIdentity;
+      summary?: string;
+      body: string;
+      createdAt: number;
+    },
+  ): Promise<void> {
+    const existingRow = await db.execute({
+      sql: "SELECT 1 FROM bus_messages WHERE message_id = ? LIMIT 1",
+      args: [input.localMessageId],
+    });
+    if (existingRow.rows.length > 0) {
+      this.seenOutboundDm.set(input.localMessageId, input.localMessageId);
+      return;
+    }
+    const message = this.buildOriginDmMessage(input);
+    this.seenOutboundDm.set(input.localMessageId, input.localMessageId);
+    await insertCanonicalMessage(db, message, this.changeBus);
+    const repaired = await db.execute({
+      sql: "SELECT 1 FROM bus_messages WHERE message_id = ? LIMIT 1",
+      args: [input.localMessageId],
+    });
+    if (repaired.rows.length === 0) {
+      throw new PeerLinkError(
+        "delivery_failed",
+        `failed to persist local origin history for confirmed peer DM ${input.localMessageId}`,
+        500,
+      );
+    }
+  }
+
+  /**
+   * Synchronously mirror a REST-posted shared-thread message to every authorized peer sharing
+   * that exact committed thread incarnation and require a durable remote `messageId` receipt
+   * before REST returns 201.
+   *
+   * Proves committed `(messageId, thread_id, body)` from `bus_messages` before any network send
+   * so an idempotent retry returning an older message's ACK can NEVER mirror into a replaced or
+   * freshly re-shared same-name thread (`409 thread_identity_mismatch`).
+   */
+  async mirrorSharedThreadPostSync(input: {
+    messageId: string;
+    threadName: string;
+    expectedThreadId?: string;
+    expectedPeers?: Record<string, string>;
+    caller: GatewayCallerIdentity;
+    summary?: string;
+    body: string;
+    mention?: string[];
+  }): Promise<void> {
+    const cleanThread = input.threadName.trim();
+    if (!cleanThread) return;
+    const db = await this.getDb();
+    const peers = await listPeersForSharedThread(db, cleanThread);
+    if (input.expectedPeers) {
+      for (const expectedPeer of Object.keys(input.expectedPeers)) {
+        if (!peers.includes(expectedPeer)) {
+          throw new PeerLinkError(
+            "share_revoked",
+            `posted locally (${input.messageId}) but share with ${expectedPeer} was revoked before remote delivery`,
+            409,
+          );
+        }
+      }
+    }
+    if (peers.length === 0) return;
+
+    // Require positive committed message + thread_id proof from canonical storage before sending.
+    // Briefly await projection catch-up if the daemon IPC ACK arrived just ahead of the stream,
+    // and fail closed (409) if committed message/thread identity proof is absent or mismatched.
+    const committedRow = await this.waitForCommittedThreadMessage(db, input.messageId);
+    const committedKind = optionalString(committedRow?.kind);
+    const committedThreadId = optionalString(committedRow?.thread_id);
+    const committedBody = typeof committedRow?.body === "string" ? committedRow.body : undefined;
+    if (!committedRow || committedKind !== "thread" || !committedThreadId || !committedBody) {
+      throw new PeerLinkError(
+        "thread_identity_unverified",
+        `cannot mirror shared thread post ${input.messageId} without committed message/thread identity proof`,
+        409,
+      );
+    }
+
+    const localThreadId = await lookupLocalThreadId(db, cleanThread);
+    if (
+      !localThreadId ||
+      committedThreadId !== localThreadId ||
+      (input.expectedThreadId && committedThreadId !== input.expectedThreadId)
+    ) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `committed message ${input.messageId} belongs to thread ${committedThreadId}, not active shared thread ${localThreadId ?? "missing"}`,
+        409,
+      );
+    }
+
+    const committedPeerTargets = extractPeerTargets(parseJsonValue(committedRow.metadata_json));
+
+    const createdAt = this.now();
+    const fromName =
+      optionalString(committedRow.from_name) ?? input.caller.name?.trim() ?? "unknown";
+    const fromAgentId = optionalString(committedRow.from_agent_id) ?? input.caller.agentId;
+    const committedSummary = optionalString(committedRow.summary) ?? input.summary;
+    const fromQualified = qualifySenderForOrigin(fromName, this.manager.localNodeName);
+
+    for (const peerNode of peers) {
+      const share = await getPeerSharedThread(db, cleanThread, peerNode);
+      if (!share?.threadId) {
+        if (input.expectedPeers?.[peerNode]) {
+          throw new PeerLinkError(
+            "share_revoked",
+            `posted locally (${input.messageId}) but share with ${peerNode} was revoked before remote delivery`,
+            409,
+          );
+        }
+        continue;
+      }
+      if (share.threadId !== committedThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `committed message ${input.messageId} thread ${committedThreadId} does not match approved share ${share.threadId} for ${peerNode}`,
+          409,
+        );
+      }
+      const allowedOut = await isPeerAuthorizedForThread(db, {
+        peerNode,
+        threadName: cleanThread,
+        capability: "thread.read",
+        expectedGeneration: this.manager.currentLinkGeneration(peerNode),
+      });
+      if (!allowedOut) {
+        if (input.expectedPeers?.[peerNode]) {
+          throw new PeerLinkError(
+            "share_revoked",
+            `posted locally (${input.messageId}) but share with ${peerNode} was revoked before remote delivery`,
+            409,
+          );
+        }
+        continue;
+      }
+      if (!share.remoteThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_unverified",
+          `shared thread ${cleanThread} for peer ${peerNode} lacks persisted remote thread identity proof`,
+          409,
+        );
+      }
+      // Require original admission-time peer-share evidence for this committed message.
+      // Never adopt a newer peer incarnation for a previously admitted post or idempotent retry.
+      if (!committedPeerTargets || committedPeerTargets.originThreadId !== committedThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_unverified",
+          `committed message ${input.messageId} lacks original peer-share target proof for ${peerNode}`,
+          409,
+        );
+      }
+      const admittedRemoteThreadId = committedPeerTargets.peers[peerNode];
+      if (!admittedRemoteThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_unverified",
+          `committed message ${input.messageId} was not admitted for peer ${peerNode} on ${cleanThread}`,
+          409,
+        );
+      }
+      if (admittedRemoteThreadId !== share.remoteThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `committed message ${input.messageId} targets original peer thread ${admittedRemoteThreadId}, not active share ${share.remoteThreadId} on ${peerNode}`,
+          409,
+        );
+      }
+
+      // Bind/verify durable per-message delivery evidence across restarts (not an outbox).
+      const binding = await bindPeerThreadDelivery(db, {
+        peerNode,
+        messageId: input.messageId,
+        threadName: cleanThread,
+        originThreadId: committedThreadId,
+        remoteThreadId: admittedRemoteThreadId,
+        now: createdAt,
+      });
+      if (
+        binding.originThreadId !== committedThreadId ||
+        binding.remoteThreadId !== share.remoteThreadId
+      ) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `committed message ${input.messageId} is bound to (${binding.originThreadId}, ${binding.remoteThreadId}), not (${committedThreadId}, ${share.remoteThreadId})`,
+          409,
+        );
+      }
+      const dedupeKey = `${peerNode}:${committedThreadId}:${binding.remoteThreadId}:${input.messageId}`;
+      if (binding.remoteMessageId || this.seenOutboundThread.has(dedupeKey)) {
+        if (binding.remoteMessageId) {
+          this.seenOutboundThread.set(dedupeKey, binding.remoteMessageId);
+        }
+        continue;
+      }
+      if (!this.manager.isPeerConnected(peerNode)) {
+        throw new PeerLinkError(
+          "peer_unreachable",
+          `posted locally (${input.messageId}) but peer node ${peerNode} is unreachable; not delivered remotely`,
+          503,
+        );
+      }
+      const remoteRes = await this.manager
+        .callRpc<{ ok?: boolean; messageId?: string }>(peerNode, PEER_BUS_RPC_METHODS.threadDeliver, {
+          deliveryId: input.messageId,
+          originNode: this.manager.localNodeName,
+          via: [this.manager.localNodeName],
+          thread: cleanThread,
+          originThreadId: binding.originThreadId,
+          expectedRemoteThreadId: binding.remoteThreadId,
+          from: stripNodeSuffix(fromName),
+          fromQualified,
+          fromKind: input.caller.kind === Kind.Agent ? "agent" : "human",
+          ...(fromAgentId ? { fromAgentId } : {}),
+          ...(committedSummary !== undefined ? { summary: committedSummary } : {}),
+          body: committedBody,
+          mention: input.mention ?? [],
+          createdAt,
+          messageId: input.messageId,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof PeerLinkError) {
+            throw new PeerLinkError(
+              error.code,
+              `posted locally (${input.messageId}) but remote delivery to ${peerNode} failed: ${error.message}`,
+              error.status,
+            );
+          }
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new PeerLinkError(
+            "delivery_failed",
+            `posted locally (${input.messageId}) but remote delivery to ${peerNode} failed: ${detail}`,
+            502,
+          );
+        });
+      const confirmedRemoteId =
+        typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
+          ? remoteRes.messageId.trim()
+          : undefined;
+      if (!confirmedRemoteId) {
+        throw new PeerLinkError(
+          "delivery_failed",
+          `posted locally (${input.messageId}) but peer ${peerNode} did not return a durable thread delivery receipt`,
+          502,
+        );
+      }
+      await recordPeerThreadDeliveryReceipt(db, {
+        peerNode,
+        messageId: input.messageId,
+        originThreadId: binding.originThreadId,
+        remoteThreadId: binding.remoteThreadId,
+        remoteMessageId: confirmedRemoteId,
+      });
+      this.seenOutboundThread.set(dedupeKey, confirmedRemoteId);
+    }
+  }
+
+  private async waitForCommittedThreadMessage(
+    db: Client,
+    messageId: string,
+    maxWaitMs = 500,
+  ): Promise<Record<string, unknown> | undefined> {
+    const deadline = Date.now() + maxWaitMs;
+    while (true) {
+      const res = await db.execute({
+        sql: "SELECT kind, thread_id, body, summary, from_name, from_agent_id, metadata_json FROM bus_messages WHERE message_id = ? LIMIT 1",
+        args: [messageId],
+      });
+      if (res.rows[0]) {
+        return res.rows[0] as Record<string, unknown>;
+      }
+      if (Date.now() >= deadline) {
+        return undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+  }
+
+  /** Recent undelivered native/MCP thread mirror attempts (local-only posts when peer was offline). */
+  recentThreadMirrorFailures(): ReadonlyArray<{
+    messageId: string;
+    threadName: string;
+    peerNode: string;
+    reason: string;
+    at: number;
+  }> {
+    return this.failedThreadMirrors;
+  }
+
+  // ── projection hook: direct mirroring for connected peers (no store-and-forward in MVP)
+
+  /**
+   * Projection hook retained for interface compatibility.
+   * In the narrow MVP, ONLY REST posts with admission-time `peerTargets` proof cross to a peer
+   * synchronously via `mirrorSharedThreadPostSync` (and `trySendRemoteDm` for DMs). Unstamped
+   * native/MCP posts and delayed projections stay strictly local-only and NEVER derive late
+   * cross-peer authority.
+   */
+  async onLocalMessageAccepted(event: CanonicalProjectionEvent): Promise<void> {
+    if (event.kind !== "message.accepted") return;
+    // Intentionally local-only: cross-peer mirroring runs exclusively via proved synchronous REST
+    // admission (`mirrorSharedThreadPostSync` / `trySendRemoteDm`).
+  }
+
+  // ── inbound border handlers ──────────────────────────────────────────────────
+
+  private async handleInboundThreadShareRpc(
+    rawParams: unknown,
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ ok: true; thread: string; threadId?: string; shared: boolean }> {
+    const params = asPlainObject(rawParams);
+    if (!params) {
+      throw new PeerLinkError("bad_request", "bus.thread.share params must be an object", 400);
+    }
+    const action = params.action;
+    const thread = requireThreadName(typeof params.thread === "string" ? params.thread : "");
+    const callerBase = stripNodeSuffix(optionalString(params.callerName) ?? ctx.peerNode);
+    const peerCaller = this.delegatedPeerSenderCaller(ctx.peerNode, callerBase, "human");
+    const db = await this.getDb();
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
+      throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
+    }
+    // On Talk links, only the host owner may alter host thread consent; an inbound Talk peer
+    // cannot share, rebind, or unshare host-owned threads over RPC.
+    if (ctx.linkMode === "talk" && link.direction === "inbound") {
+      throw new PeerLinkError(
+        "forbidden",
+        `talk peer ${ctx.peerNode} cannot mutate host thread share consent for ${thread}`,
+        403,
+      );
+    }
+
+    if (action === "share") {
+      const originThreadId = optionalString(params.originThreadId);
+      if (!originThreadId) {
+        throw new PeerLinkError(
+          "bad_request",
+          "bus.thread.share action=share requires originThreadId",
+          400,
+        );
+      }
+      const boundThreadId = await this.verifyOrMaterializeInboundThreadConsent(
+        db,
+        thread,
+        ctx,
+        peerCaller,
+        undefined,
+        originThreadId,
+      );
+      this.changeBus.publish("threads");
+      this.changeBus.publish(`thread-name:${thread}`);
+      return { ok: true, thread, threadId: boundThreadId, shared: true };
+    }
+    if (action === "unshare") {
+      const originThreadId = optionalString(params.originThreadId);
+      const expectedRemoteThreadId = optionalString(params.expectedRemoteThreadId);
+      if (originThreadId || expectedRemoteThreadId) {
+        const existingShare = await getPeerSharedThread(db, thread, ctx.peerNode);
+        if (
+          !existingShare ||
+          (originThreadId && existingShare.remoteThreadId !== originThreadId) ||
+          (expectedRemoteThreadId && existingShare.threadId !== expectedRemoteThreadId)
+        ) {
+          return { ok: true, thread, shared: false };
+        }
+      }
+      if (ctx.linkMode === "talk") {
+        await revokePeerGrant(db, ctx.peerNode, "thread", thread, this.now());
+      } else {
+        await unshareThreadWithPeer(db, thread, ctx.peerNode, {
+          preservePriorApproval: true,
+          now: this.now(),
+        });
+      }
+      this.changeBus.publish("threads");
+      this.changeBus.publish(`thread-name:${thread}`);
+      return { ok: true, thread, shared: false };
+    }
+    throw new PeerLinkError("bad_request", "bus.thread.share action must be share or unshare", 400);
+  }
+
+  private async handleInboundThreadMemberRpc(
+    rawParams: unknown,
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ ok: true; thread: string; threadId?: string; member: string; shared: boolean }> {
+    if (ctx.linkMode !== "owner") {
+      throw new PeerLinkError(
+        "forbidden",
+        `peer ${ctx.peerNode} requires an owner link to modify thread membership`,
+        403,
+      );
+    }
+    const params = asPlainObject(rawParams);
+    if (!params) {
+      throw new PeerLinkError("bad_request", "bus.thread.member params must be an object", 400);
+    }
+    const action = params.action;
+    const thread = requireThreadName(typeof params.thread === "string" ? params.thread : "");
+    const rawMember = optionalString(params.member);
+    const agentId = optionalString(params.agentId);
+    if (!rawMember && !agentId) {
+      throw new PeerLinkError("bad_request", "bus.thread.member requires member or agentId", 400);
+    }
+    if (rawMember && rawMember.includes("@")) {
+      throw new PeerLinkError(
+        "bad_request",
+        "bus.thread.member target must be a local member on this node",
+        400,
+      );
+    }
+
+    const db = await this.getDb();
+    const canManage = await isPeerAuthorizedForThread(db, {
+      peerNode: ctx.peerNode,
+      threadName: thread,
+      capability: "thread.manage",
+      expectedGeneration: ctx.linkGeneration,
+    });
+    if (!canManage) {
+      throw new PeerLinkError(
+        "forbidden",
+        `peer ${ctx.peerNode} lacks thread.manage authority on ${thread}`,
+        403,
+      );
+    }
+    const resolved = await this.resolveLocalMember(db, rawMember, agentId);
+    if (!resolved.found) {
+      throw new PeerLinkError(
+        "not_found",
+        `local member not found on ${this.manager.localNodeName}: ${agentId ?? rawMember}`,
+        404,
+      );
+    }
+    const callerBase = stripNodeSuffix(optionalString(params.callerName) ?? ctx.peerNode);
+    const peerCaller = this.delegatedPeerSenderCaller(ctx.peerNode, callerBase, "human");
+
+    if (action === "add") {
+      const originThreadId = optionalString(params.originThreadId);
+      if (!originThreadId) {
+        throw new PeerLinkError(
+          "bad_request",
+          "bus.thread.member action=add requires originThreadId",
+          400,
+        );
+      }
+      // Carry the verified immutable `thread_id` through authoritative daemon dispatch.
+      const approvedThreadId = await this.verifyOrMaterializeInboundThreadConsent(
+        db,
+        thread,
+        ctx,
+        peerCaller,
+        [resolved.name],
+        originThreadId,
+      );
+      await this.commands.submit(
+        COMMAND_KINDS.threadAddMember,
+        { name: thread, member: resolved.name, expectedThreadId: approvedThreadId },
+        peerCaller,
+      );
+      this.changeBus.publish("threads");
+      this.changeBus.publish(`thread-name:${thread}`);
+      return { ok: true, thread, threadId: approvedThreadId, member: resolved.name, shared: true };
+    }
+    if (action === "remove") {
+      const share = await getPeerSharedThread(db, thread, ctx.peerNode);
+      if (!share) {
+        throw new PeerLinkError("forbidden", `thread ${thread} is not shared with ${ctx.peerNode}`, 403);
+      }
+      const localThreadId = await lookupLocalThreadId(db, thread);
+      if (!share.threadId || !localThreadId || share.threadId !== localThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `local thread ${thread} identity does not match approved share`,
+          409,
+        );
+      }
+      try {
+        await this.commands.submit(
+          COMMAND_KINDS.threadRemoveMember,
+          { name: thread, member: resolved.name, expectedThreadId: share.threadId },
+          peerCaller,
+        );
+      } catch (error) {
+        if (!isNotFoundError(error)) throw error;
+      }
+      this.changeBus.publish("threads");
+      this.changeBus.publish(`thread-name:${thread}`);
+      return { ok: true, thread, member: resolved.name, shared: true };
+    }
+    throw new PeerLinkError("bad_request", "bus.thread.member action must be add or remove", 400);
+  }
+
+  private async handleInboundThreadDeliverRpc(
+    rawParams: unknown,
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
+    const params = asPlainObject(rawParams);
+    if (!params) {
+      throw new PeerLinkError("bad_request", "bus.thread.deliver params must be an object", 400);
+    }
+    const deliveryId = optionalString(params.deliveryId);
+    const originNode = optionalString(params.originNode);
+    const via = stringArray(params.via);
+    if (!deliveryId || !originNode || !isValidNodeName(originNode) || via.length === 0) {
+      throw new PeerLinkError(
+        "bad_request",
+        "bus.thread.deliver requires deliveryId, originNode, and via",
+        400,
+      );
+    }
+    return this.deliverInboundThreadMessage(
+      {
+        deliveryId,
+        originNode,
+        via,
+        thread: optionalString(params.thread) ?? "",
+        originThreadId: optionalString(params.originThreadId),
+        expectedRemoteThreadId: optionalString(params.expectedRemoteThreadId),
+        from: optionalString(params.from) ?? "unknown",
+        fromAgentId: optionalString(params.fromAgentId),
+        fromKind: parseRemoteSenderKind(params.fromKind),
+        summary: optionalString(params.summary),
+        body: typeof params.body === "string" ? params.body : "",
+        mention: stringArray(params.mention),
+        remoteMessageId: optionalString(params.messageId),
+      },
+      ctx,
+    );
+  }
+
+  private async handleInboundDmRpc(
+    rawParams: unknown,
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
+    const params = asPlainObject(rawParams);
+    if (!params) {
+      throw new PeerLinkError("bad_request", "bus.dm.send params must be an object", 400);
+    }
+    const deliveryId = optionalString(params.deliveryId);
+    const originNode = optionalString(params.originNode);
+    const via = stringArray(params.via);
+    if (!deliveryId || !originNode || !isValidNodeName(originNode) || via.length === 0) {
+      throw new PeerLinkError("bad_request", "bus.dm.send requires deliveryId, originNode, and via", 400);
+    }
+    return this.deliverInboundDm(
+      {
+        deliveryId,
+        originNode,
+        via,
+        to: optionalString(params.to),
+        toAgentId: optionalString(params.toAgentId),
+        targetKind: parseRemoteDmTargetKind(params.targetKind),
+        from: optionalString(params.from) ?? "unknown",
+        fromAgentId: optionalString(params.fromAgentId),
+        fromKind: parseRemoteSenderKind(params.fromKind),
+        summary: optionalString(params.summary),
+        body: typeof params.body === "string" ? params.body : "",
+        mention: stringArray(params.mention),
+        createdAt: optionalNumber(params.createdAt) ?? this.now(),
+        remoteMessageId: optionalString(params.messageId),
+      },
+      ctx,
+    );
+  }
+
+  private async handleInboundBusDeliver(
+    frame: Extract<PeerFrame, { t: "bus.deliver" }>,
+    ctx: PeerLinkRequestContext,
+  ): Promise<void> {
+    if (frame.originNode === this.manager.localNodeName || frame.via.includes(this.manager.localNodeName)) {
+      return;
+    }
+    if (frame.kind === "thread") {
+      // Scoped shared-thread delivery MUST use ACK-returning `bus.thread.deliver` RPC with
+      // verified `(originThreadId, expectedRemoteThreadId)` proof; refuse legacy `bus.deliver`.
+      return;
+    }
+    if (frame.kind === "dm") {
+      const p = frame.payload;
+      try {
+        await this.deliverInboundDm(
+          {
+            deliveryId: frame.deliveryId,
+            originNode: frame.originNode,
+            via: frame.via,
+            to: optionalString(p.to),
+            toAgentId: optionalString(p.toAgentId),
+            targetKind: parseRemoteDmTargetKind(p.targetKind),
+            from: optionalString(p.from) ?? "unknown",
+            fromAgentId: optionalString(p.fromAgentId),
+            fromKind: parseRemoteSenderKind(p.fromKind),
+            summary: optionalString(p.summary),
+            body: typeof p.body === "string" ? p.body : "",
+            mention: stringArray(p.mention),
+            createdAt: optionalNumber(p.createdAt) ?? this.now(),
+            remoteMessageId: optionalString(p.messageId),
+          },
+          ctx,
+        );
+      } catch {
+        // Async frame path drops rejected/unauthorized frames cleanly.
+      }
+    }
+  }
+
+  /**
+   * Enforce immutable `thread_id` consent for owner-link thread sharing:
+   * - Never accepts incomplete share rows (`thread_id IS NULL`) as consent.
+   * - Never allows re-sharing a previously unshared thread on the same link (`409 thread_unshared`).
+   * - Never silently adopts a pre-existing unshared local thread by colliding name (`409`).
+   * - Never silently re-binds or re-attaches after either side's thread was deleted or recreated (`409`).
+   * - Always returns the exact verified immutable `thread_id` so callers carry it through dispatch.
+   */
+  private async verifyOrMaterializeInboundThreadConsent(
+    db: Client,
+    thread: string,
+    ctx: PeerLinkRequestContext,
+    peerCaller: GatewayCallerIdentity,
+    initialMembers?: string[],
+    originThreadId?: string,
+  ): Promise<string> {
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
+      throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
+    }
+    if (ctx.linkMode === "talk") {
+      // An inbound Talk peer (teammate connecting into host) CANNOT initiate, mutate, or rebind
+      // thread shares on the host; only the local host owner alters host thread consent.
+      // An outbound Talk invitee receiving a newly offered thread from its host may materialize
+      // a brand-new non-colliding mirrored thread (NEVER adopting a pre-existing local thread).
+      if (link.direction === "inbound") {
+        throw new PeerLinkError(
+          "forbidden",
+          `talk peer ${ctx.peerNode} cannot share or create thread ${thread} on host`,
+          403,
+        );
+      }
+    } else if (link.mode !== "owner") {
+      throw new PeerLinkError("forbidden", "owner link required for thread sharing", 403);
+    }
+    if (!originThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_unverified",
+        `peer ${ctx.peerNode} must supply immutable originThreadId for ${thread}`,
+        409,
+      );
+    }
+
+    // Once a thread is unshared on a link, neither side may re-share it under the same name.
+    const priorUnshared = await getPriorSharedThread(db, thread, ctx.peerNode);
+    if (priorUnshared) {
+      throw new PeerLinkError(
+        "thread_unshared",
+        `thread ${thread} was unshared on link ${ctx.peerNode} and cannot be re-shared; share a new thread instead`,
+        409,
+      );
+    }
+
+    const existingShare = await getPeerSharedThread(db, thread, ctx.peerNode);
+    const localThreadId = await lookupLocalThreadId(db, thread);
+
+    if (existingShare) {
+      if (!existingShare.threadId || !localThreadId || existingShare.threadId !== localThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `local thread ${thread} identity does not match approved immutable share`,
+          409,
+        );
+      }
+      if (!existingShare.remoteThreadId || existingShare.remoteThreadId !== originThreadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `origin thread ${originThreadId} does not match approved peer share ${existingShare.remoteThreadId ?? "missing"}; share a new thread instead`,
+          409,
+        );
+      }
+      return existingShare.threadId;
+    }
+
+    // No `peer_shared_threads` row yet: NEVER silently enroll a pre-existing unshared local thread!
+    if (localThreadId) {
+      throw new PeerLinkError(
+        "unapproved_thread_collision",
+        `local thread ${thread} already exists and has not been locally approved for sharing with ${ctx.peerNode}`,
+        409,
+      );
+    }
+
+    // Create a brand-new mirrored thread; NEVER swallow duplicate-name refusal to adopt a collision.
+    await this.createFreshMirroredThread(thread, peerCaller, initialMembers);
+    const pinnedThreadId = await waitForLocalThreadId(db, thread, 3_000);
+    if (!pinnedThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_unavailable",
+        `failed to observe immutable thread_id after creating mirrored thread ${thread}`,
+        502,
+      );
+    }
+    await shareThreadWithPeer(
+      db,
+      thread,
+      ctx.peerNode,
+      this.now(),
+      pinnedThreadId,
+      originThreadId,
+      { updateRemoteThreadId: true },
+    );
+    if (ctx.linkMode === "talk" && link.direction === "outbound") {
+      // Materialize reciprocal read/post grant on the invitee side for the freshly mirrored thread.
+      await upsertPeerGrant(db, {
+        node: ctx.peerNode,
+        subjectKind: "thread",
+        subjectId: thread,
+        threadId: pinnedThreadId,
+        now: this.now(),
+      });
+    }
+    return pinnedThreadId;
+  }
+
+  private async deliverInboundThreadMessage(
+    input: {
+      deliveryId: string;
+      originNode: string;
+      via: string[];
+      thread: string;
+      originThreadId?: string;
+      expectedRemoteThreadId?: string;
+      from: string;
+      fromAgentId?: string;
+      fromKind?: "agent" | "human";
+      summary?: string;
+      body: string;
+      mention: string[];
+      remoteMessageId?: string;
+    },
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
+    if (input.originNode === this.manager.localNodeName || input.via.includes(this.manager.localNodeName)) {
+      throw new PeerLinkError("loop_detected", "rejected looped peer thread frame", 400);
+    }
+    if (input.originNode !== ctx.peerNode) {
+      throw new PeerLinkError(
+        "forbidden_origin",
+        `peer ${ctx.peerNode} cannot originate thread post claiming node ${input.originNode}`,
+        403,
+      );
+    }
+    if (!input.thread || !input.body.trim()) {
+      throw new PeerLinkError("bad_request", "thread and non-empty body are required", 400);
+    }
+
+    const db = await this.getDb();
+    // Strict border enforcement: require an immutable-thread-id share row matching the live thread.
+    const share = await getPeerSharedThread(db, input.thread, ctx.peerNode);
+    if (!share) {
+      throw new PeerLinkError("forbidden", `thread ${input.thread} is not shared with ${ctx.peerNode}`, 403);
+    }
+    const allowed = await isPeerAuthorizedForThread(db, {
+      peerNode: ctx.peerNode,
+      threadName: input.thread,
+      capability: "thread.post",
+      expectedGeneration: ctx.linkGeneration,
+    });
+    if (!allowed) {
+      throw new PeerLinkError("forbidden", `peer ${ctx.peerNode} is not authorized on ${input.thread}`, 403);
+    }
+    const localThreadId = await lookupLocalThreadId(db, input.thread);
+    if (!localThreadId) {
+      throw new PeerLinkError("not_found", `local thread not found: ${input.thread}`, 404);
+    }
+    if (!share.threadId || share.threadId !== localThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `local thread ${input.thread} identity does not match approved immutable share`,
+        409,
+      );
+    }
+    if (!share.remoteThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `approved share for ${input.thread} with ${ctx.peerNode} lacks persisted origin thread identity`,
+        409,
+      );
+    }
+    if (!input.expectedRemoteThreadId || input.expectedRemoteThreadId !== share.threadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `expected remote thread ${input.expectedRemoteThreadId ?? "missing"} does not match approved share ${share.threadId}`,
+        409,
+      );
+    }
+    if (!input.originThreadId || input.originThreadId !== share.remoteThreadId) {
+      throw new PeerLinkError(
+        "thread_identity_mismatch",
+        `origin thread ${input.originThreadId ?? "missing"} does not match approved peer share ${share.remoteThreadId}`,
+        409,
+      );
+    }
+
+    const approvedThreadId = share.threadId;
+    const fromBase = stripNodeSuffix(input.from);
+    const dedupeKey = `thread:${input.originNode}:${fromBase}:${approvedThreadId}:${input.deliveryId}`;
+    return this.runDeduplicatedInbound(dedupeKey, async () => {
+      const idempotencyKey = `peer:thread:${input.originNode}:${approvedThreadId}:${input.deliveryId}`;
+      const ack = await this.commands.submit<Ack>(
+        COMMAND_KINDS.messagePostSend,
+        {
+          to: { verb: "post", thread: input.thread },
+          expectedThreadId: approvedThreadId,
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          body: input.body,
+          ...(input.mention.length > 0 ? { mention: input.mention } : {}),
+          metadata: {
+            peer: {
+              originNode: input.originNode,
+              via: input.via,
+              deliveryId: input.deliveryId,
+              ...(input.remoteMessageId ? { remoteMessageId: input.remoteMessageId } : {}),
+              fromName: fromBase,
+              fromQualified: formatQualifiedRemoteName(fromBase, input.originNode),
+              ...(input.fromAgentId ? { fromAgentId: input.fromAgentId } : {}),
+            },
+          },
+          idempotencyKey,
+        } as SendRequest & { expectedThreadId: string },
+        this.delegatedPeerSenderCaller(
+          ctx.peerNode,
+          fromBase,
+          input.fromKind === "agent" || Boolean(input.fromAgentId) ? "agent" : "human",
+        ),
+        { idempotencyKey },
+      );
+      if (!ack?.messageId) {
+        throw new PeerLinkError("delivery_failed", "local thread delivery did not return durable messageId", 502);
+      }
+      return { ok: true, messageId: ack.messageId };
+    });
+  }
+
+  private async deliverInboundDm(
+    input: {
+      deliveryId: string;
+      originNode: string;
+      via: string[];
+      to?: string;
+      toAgentId?: string;
+      targetKind?: "operator";
+      from: string;
+      fromAgentId?: string;
+      fromKind?: "agent" | "human";
+      summary?: string;
+      body: string;
+      mention: string[];
+      createdAt: number;
+      remoteMessageId?: string;
+    },
+    ctx: PeerLinkRequestContext,
+  ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
+    if (input.originNode === this.manager.localNodeName || input.via.includes(this.manager.localNodeName)) {
+      throw new PeerLinkError("loop_detected", "rejected looped peer DM frame", 400);
+    }
+    if (input.originNode !== ctx.peerNode) {
+      throw new PeerLinkError(
+        "forbidden_origin",
+        `peer ${ctx.peerNode} cannot originate DM claiming node ${input.originNode}`,
+        403,
+      );
+    }
+    if (!input.body.trim()) {
+      throw new PeerLinkError("bad_request", "DM body must not be empty", 400);
+    }
+    if (!input.to && !input.toAgentId) {
+      throw new PeerLinkError("bad_request", "DM target requires to or toAgentId", 400);
+    }
+    if (input.to && input.to.includes("@")) {
+      throw new PeerLinkError("bad_request", "inbound DM target must be unqualified on home node", 400);
+    }
+
+    const db = await this.getDb();
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
+      throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
+    }
+
+    const fromBase = stripNodeSuffix(input.from);
+    const fromQualified = formatQualifiedRemoteName(fromBase, input.originNode);
+    const senderKind: "agent" | "human" =
+      input.fromKind === "agent" || Boolean(input.fromAgentId) ? "agent" : "human";
+
+    // Keep exact agent and local-operator targets strictly disjoint all the way through dispatch:
+    // an exact agent DM can NEVER fall back into a human/operator DM on not-found, and an
+    // operator-targeted DM NEVER resolves a same-named local agent!
+    type DisjointDmTarget =
+      | { kind: "agent"; agentId: string; name: string }
+      | { kind: "operator"; name: string };
+    let dmTarget: DisjointDmTarget;
+
+    if (input.targetKind === "operator") {
+      if (input.toAgentId) {
+        throw new PeerLinkError(
+          "bad_request",
+          "operator-targeted DM must not include toAgentId",
+          400,
+        );
+      }
+      if (link.mode !== "owner") {
+        throw new PeerLinkError(
+          "forbidden",
+          `peer ${ctx.peerNode} requires an owner link for operator DM delivery`,
+          403,
+        );
+      }
+      if (!input.to || !this.matchesLocalOperatorName(input.to)) {
+        throw new PeerLinkError(
+          "dm_target_not_found",
+          `remote DM operator recipient not found on ${this.manager.localNodeName}: ${input.to ?? ""}`,
+          404,
+        );
+      }
+      dmTarget = {
+        kind: "operator",
+        name: this.localOperatorName(),
+      };
+    } else {
+      const resolvedTarget = await this.resolveLocalMember(db, input.to, input.toAgentId);
+
+      if (resolvedTarget.found) {
+        if (input.toAgentId && resolvedTarget.agentId !== input.toAgentId) {
+          throw new PeerLinkError(
+            "dm_target_not_found",
+            `remote DM recipient agentId mismatch on ${this.manager.localNodeName}`,
+            404,
+          );
+        }
+        // On Talk-only links, require an explicit per-agent `dm` grant for this exact agentId.
+        // A node link alone NEVER authorizes arbitrary local recipients.
+        const dmAllowed = await isPeerAuthorizedForAgent(db, {
+          peerNode: ctx.peerNode,
+          agentId: resolvedTarget.agentId,
+          capability: "dm",
+          expectedGeneration: ctx.linkGeneration,
+        });
+        if (!dmAllowed) {
+          throw new PeerLinkError(
+            "forbidden",
+            `peer ${ctx.peerNode} is not granted dm access to agent ${resolvedTarget.agentId}`,
+            403,
+          );
+        }
+        dmTarget = {
+          kind: "agent",
+          agentId: resolvedTarget.agentId,
+          name: resolvedTarget.name,
+        };
+      } else if (input.toAgentId) {
+        throw new PeerLinkError(
+          "dm_target_not_found",
+          `remote DM agent recipient not found on ${this.manager.localNodeName}: ${input.toAgentId}`,
+          404,
+        );
+      } else if (link.mode === "owner" && input.to && this.matchesLocalOperatorName(input.to)) {
+        dmTarget = {
+          kind: "operator",
+          name: this.localOperatorName(),
+        };
+      } else if (link.mode === "talk") {
+        throw new PeerLinkError(
+          "forbidden",
+          `peer ${ctx.peerNode} requires an explicit per-agent dm grant for a resolved agent`,
+          403,
+        );
+      } else {
+        throw new PeerLinkError(
+          "dm_target_not_found",
+          `remote DM recipient not found on ${this.manager.localNodeName}: ${input.to}`,
+          404,
+        );
+      }
+    }
+
+    const exactTargetKey =
+      dmTarget.kind === "agent" ? `agent:${dmTarget.agentId}` : `operator:${dmTarget.name}`;
+    const dedupeKey = `dm:${input.originNode}:${fromBase}:${exactTargetKey}:${input.deliveryId}`;
+
+    return this.runDeduplicatedInbound(dedupeKey, async () => {
+      const idempotencyKey = `peer:dm:${input.originNode}:${exactTargetKey}:${input.deliveryId}`;
+      if (dmTarget.kind === "agent") {
+        try {
+          const ack = await this.commands.submit<Ack>(
+            COMMAND_KINDS.messagePostSend,
+            {
+              to: { verb: "dm", agentId: dmTarget.agentId, name: dmTarget.name },
+              ...(input.summary !== undefined ? { summary: input.summary } : {}),
+              body: input.body,
+              ...(input.mention.length > 0 ? { mention: input.mention } : {}),
+              metadata: {
+                peer: {
+                  originNode: input.originNode,
+                  via: input.via,
+                  deliveryId: input.deliveryId,
+                  ...(input.remoteMessageId ? { remoteMessageId: input.remoteMessageId } : {}),
+                  fromName: fromBase,
+                  fromQualified,
+                  ...(input.fromAgentId ? { fromAgentId: input.fromAgentId } : {}),
+                },
+              },
+              idempotencyKey,
+            } satisfies SendRequest,
+            this.delegatedPeerSenderCaller(ctx.peerNode, fromBase, senderKind),
+            { idempotencyKey },
+          );
+          if (!ack?.messageId) {
+            throw new PeerLinkError("delivery_failed", "local DM delivery did not return durable messageId", 502);
+          }
+          return { ok: true, messageId: ack.messageId };
+        } catch (error) {
+          // Exact agent target NEVER falls back to operator/human DM on not-found!
+          if (isNotFoundError(error)) {
+            throw new PeerLinkError(
+              "dm_target_not_found",
+              `remote DM agent recipient not found on ${this.manager.localNodeName}: ${dmTarget.agentId}`,
+              404,
+            );
+          }
+          throw error;
+        }
+      }
+
+      // Disjoint operator-only sink path (verified owner link + explicit local operator target).
+      const messageId = deterministicPeerMessageId("dm_in", input.originNode, input.deliveryId);
+      await insertCanonicalMessage(
+        db,
+        {
+          messageId,
+          kind: "dm",
+          fromName: fromQualified,
+          fromAgentId: input.fromAgentId,
+          toName: dmTarget.name,
+          summary: input.summary,
+          body: input.body,
+          provenance: {
+            from: fromQualified,
+            kind: senderKind === "agent" ? Kind.Agent : Kind.Human,
+            locality: Locality.Trusted,
+            peer: {
+              originNode: input.originNode,
+              via: input.via,
+              deliveryId: input.deliveryId,
+              ...(input.remoteMessageId ? { remoteMessageId: input.remoteMessageId } : {}),
+            },
+          },
+          createdAt: input.createdAt,
+        },
+        this.changeBus,
+      );
+      return { ok: true, messageId };
+    });
+  }
+
+  /**
+   * Deduplicate inbound deliveries scoped to `(kind, originNode, verifiedSender, exactTarget, deliveryId)`.
+   * Concurrent duplicates await the exact in-flight promise so no caller ever receives a
+   * fabricated success while a write is still pending or failing.
+   */
+  private async runDeduplicatedInbound(
+    dedupeKey: string,
+    execute: () => Promise<{ ok: true; messageId: string }>,
+  ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
+    const settledId = this.seenInbound.get(dedupeKey);
+    if (settledId) {
+      return { ok: true, messageId: settledId, duplicate: true };
+    }
+    const existingFlight = this.inFlightInbound.get(dedupeKey);
+    if (existingFlight) {
+      const outcome = await existingFlight;
+      return { ...outcome, duplicate: true };
+    }
+    const promise = execute()
+      .then((result) => {
+        this.seenInbound.set(dedupeKey, result.messageId);
+        return result;
+      })
+      .finally(() => {
+        if (this.inFlightInbound.get(dedupeKey) === promise) {
+          this.inFlightInbound.delete(dedupeKey);
+        }
+      });
+    this.inFlightInbound.set(dedupeKey, promise);
+    return promise;
+  }
+
+  // ── internal helpers ─────────────────────────────────────────────────────────
+
+  private matchesLocalOperatorName(candidate: string): boolean {
+    const clean = candidate.trim().toLowerCase();
+    if (!clean) return false;
+    return clean === "operator" || clean === this.localOperatorName().trim().toLowerCase();
+  }
+
+  private delegatedPeerSenderCaller(
+    peerNode: string,
+    fromBase: string,
+    kind: "human" | "agent",
+  ): GatewayCallerIdentity {
+    return buildDelegatedPeerCaller(peerNode, {
+      name: fromBase,
+      node: peerNode,
+      kind,
+      tier: "agent",
+    });
+  }
+
+  /**
+   * Create a brand-new local mirrored thread. NEVER swallows duplicate-name refusal (`409`),
+   * ensuring a colliding unshared local thread cannot be adopted by race.
+   */
+  private async createFreshMirroredThread(
+    thread: string,
+    peerCaller: GatewayCallerIdentity,
+    members?: string[],
+  ): Promise<void> {
+    try {
+      await this.commands.submit(
+        COMMAND_KINDS.threadCreate,
+        members && members.length > 0 ? { name: thread, members } : { name: thread },
+        peerCaller,
+      );
+    } catch (error) {
+      if (isDuplicateNameError(error)) {
+        throw new PeerLinkError(
+          "unapproved_thread_collision",
+          `local thread ${thread} already exists and cannot be enrolled without local approval`,
+          409,
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async resolveLocalMember(
+    db: Client,
+    rawMember: string | undefined,
+    agentId: string | undefined,
+  ): Promise<{ found: true; agentId: string; name: string } | { found: false; name?: string }> {
+    if (agentId) {
+      const byId = await db.execute({
+        sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+        args: [agentId],
+      });
+      if (byId.rows[0]) {
+        const id = String(byId.rows[0].agent_id);
+        return {
+          found: true,
+          agentId: id,
+          name: optionalString(byId.rows[0].name) ?? rawMember ?? id,
+        };
+      }
+      return { found: false, name: rawMember };
+    }
+    if (rawMember) {
+      const byName = await db.execute({
+        sql: "SELECT agent_id, name FROM identities WHERE name = ? LIMIT 1",
+        args: [rawMember],
+      });
+      if (byName.rows[0]) {
+        const id = String(byName.rows[0].agent_id);
+        return {
+          found: true,
+          agentId: id,
+          name: optionalString(byName.rows[0].name) ?? rawMember,
+        };
+      }
+    }
+    return { found: false, name: rawMember };
+  }
+}
+
+async function lookupLocalThreadId(db: Client, threadName: string): Promise<string | undefined> {
+  const res = await db.execute({
+    sql: "SELECT thread_id FROM threads WHERE name = ? AND archived_at IS NULL LIMIT 1",
+    args: [threadName],
+  });
+  return optionalString(res.rows[0]?.thread_id);
+}
+
+async function waitForLocalThreadId(
+  db: Client,
+  threadName: string,
+  maxWaitMs = 3_000,
+): Promise<string | undefined> {
+  const first = await lookupLocalThreadId(db, threadName);
+  if (first) return first;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const next = await lookupLocalThreadId(db, threadName);
+    if (next) return next;
+  }
+  return undefined;
+}
+
+export function extractPeerStamp(metadata: unknown): PeerMessageStamp | null {
+  const root = asPlainObject(metadata);
+  const peer = asPlainObject(root?.peer);
+  if (!peer) return null;
+  const originNode = optionalString(peer.originNode);
+  const deliveryId = optionalString(peer.deliveryId);
+  const via = stringArray(peer.via);
+  if (!originNode || !deliveryId || via.length === 0) return null;
+  return {
+    originNode,
+    via,
+    deliveryId,
+    remoteMessageId: optionalString(peer.remoteMessageId),
+    fromName: optionalString(peer.fromName),
+    fromAgentId: optionalString(peer.fromAgentId),
+  };
+}
+
+export function extractPeerTargets(metadata: unknown): PeerThreadTargetsStamp | null {
+  const root = asPlainObject(metadata);
+  const targets = asPlainObject(root?.peerTargets);
+  if (!targets) return null;
+  const originThreadId = optionalString(targets.originThreadId);
+  const rawPeers = asPlainObject(targets.peers);
+  if (!originThreadId || !rawPeers) return null;
+  const peers: Record<string, string> = {};
+  for (const [node, remoteId] of Object.entries(rawPeers)) {
+    const cleanId = optionalString(remoteId);
+    if (node.trim() && cleanId) {
+      peers[node.trim()] = cleanId;
+    }
+  }
+  return { originThreadId, peers };
+}
+
+function parseJsonValue(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizePeerNode(node: string): string {
+  const normalized = node.trim().toLowerCase();
+  if (!isValidNodeName(normalized)) {
+    throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
+  }
+  return normalized;
+}
+
+function requireThreadName(thread: string): string {
+  const clean = thread.trim();
+  if (!clean || clean.length > 128) {
+    throw new PeerLinkError("bad_request", "thread name must be 1..128 characters", 400);
+  }
+  return clean;
+}
+
+function stripNodeSuffix(name: string): string {
+  const parsed = parseQualifiedRemoteAddress(name);
+  return parsed ? parsed.name : name.trim() || "unknown";
+}
+
+function qualifySenderForOrigin(sender: string, originNode: string): string {
+  const parsed = parseQualifiedRemoteAddress(sender);
+  if (parsed && parsed.node === originNode) {
+    return formatQualifiedRemoteName(parsed.name, originNode);
+  }
+  return formatQualifiedRemoteName(stripNodeSuffix(sender), originNode);
+}
+
+function deterministicPeerMessageId(prefix: string, originNode: string, deliveryId: string): string {
+  const hash = createHash("sha256")
+    .update(`${prefix}:${originNode}:${deliveryId}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  return `m_peer_${hash}`;
+}
+
+function isDuplicateNameError(error: unknown): boolean {
+  if (error instanceof GatewayError && (error.code === 409 || error.code === -32004)) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return msg.includes("already exists") || msg.includes("duplicate");
+}
+
+function isNotFoundError(error: unknown): boolean {
+  if (error instanceof GatewayError && (error.code === 404 || error.code === -32003)) {
+    return true;
+  }
+  if (error instanceof PeerLinkError && error.status === 404) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return msg.includes("not found") || msg.includes("-32003");
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseRemoteSenderKind(value: unknown): "agent" | "human" | undefined {
+  return value === "agent" || value === "human" ? value : undefined;
+}
+
+function parseRemoteDmTargetKind(value: unknown): "operator" | undefined {
+  return value === "operator" ? "operator" : undefined;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+}

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nexus_common::NexusError;
 use nexus_contracts::ids::SessionId;
+use nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo;
 use nexus_harness_claude::storage::ClaudeRuntimeStateRepo;
 use nexus_harness_codex::storage::CodexRuntimeStateRepo;
 use nexus_store::repos::{
@@ -143,6 +144,59 @@ pub async fn archive_codex_once(
         agent_name,
         project,
         harness: "codex".to_string(),
+        source_kind: "file".to_string(),
+        source_path,
+        archive_path,
+        last_event,
+    })
+    .await
+}
+
+pub async fn archive_antigravity_once(
+    store: Arc<Store>,
+    session: &SessionId,
+    last_event: Option<String>,
+) -> Result<ArchiveOutcome, NexusError> {
+    let Some(state) = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(session)
+        .await?
+    else {
+        return Ok(ArchiveOutcome::Skipped {
+            reason: "missing_antigravity_state".to_string(),
+        });
+    };
+    let Some(source_path) = state.validated_transcript_path() else {
+        return Ok(ArchiveOutcome::Skipped {
+            reason: "missing_or_invalid_transcript_path".to_string(),
+        });
+    };
+    if !source_path.exists() {
+        return Ok(ArchiveOutcome::Skipped {
+            reason: "transcript_file_missing".to_string(),
+        });
+    }
+    let session_row = Sessions::new(&store).find_by_session_id(session).await?;
+    let runtime_row = AgentRuntimes::new(&store)
+        .find_by_runtime_id(&session.0)
+        .await?;
+    let agent_id = runtime_row.as_ref().map(|runtime| runtime.agent_id.clone());
+    let agent_name = session_row
+        .as_ref()
+        .map(|row| row.display_name())
+        .unwrap_or_else(|| session.0.clone());
+    let project = session_row
+        .as_ref()
+        .map(|row| row.project.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let archive_path = default_archive_path(agent_id.as_deref(), &agent_name, session);
+
+    archive_file_once(ArchiveFileRequest {
+        store,
+        runtime_id: session.0.clone(),
+        agent_id,
+        agent_name,
+        project,
+        harness: "agy".to_string(),
         source_kind: "file".to_string(),
         source_path,
         archive_path,
@@ -374,14 +428,18 @@ async fn archive_file_once_locked(req: ArchiveFileRequest) -> Result<ArchiveOutc
 }
 
 fn archive_lock(runtime_id: &str) -> Arc<AsyncMutex<()>> {
-    static LOCKS: OnceLock<Mutex<std::collections::HashMap<String, Arc<AsyncMutex<()>>>>> =
+    use std::sync::Weak;
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<String, Weak<AsyncMutex<()>>>>> =
         OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut locks = locks.lock().expect("transcript archive lock map poisoned");
-    locks
-        .entry(runtime_id.to_string())
-        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-        .clone()
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = locks.get(runtime_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let fresh = Arc::new(AsyncMutex::new(()));
+    locks.insert(runtime_id.to_string(), Arc::downgrade(&fresh));
+    fresh
 }
 
 fn file_len(path: &Path) -> Result<u64, NexusError> {
@@ -526,6 +584,5 @@ fn safe_segment(raw: &str) -> String {
 }
 
 fn default_nexus_state_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".nexus")
+    nexus_common::resolve_nexus_home()
 }

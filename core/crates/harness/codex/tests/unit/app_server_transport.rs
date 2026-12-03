@@ -440,19 +440,119 @@ fn batch_with_agent_dm(msg: &str) -> NexusBatch {
 
 #[tokio::test]
 async fn inject_turn_delivers_turn_start_with_batch_text() {
-    let (sock, calls) = spawn_fake_server("cat-transport", "inject-turn").await;
+    use futures::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
 
-    let client = CodexAppServerClient::connect(&sock, "nexus-inject")
-        .await
-        .expect("client connect should succeed");
+    struct NullSink;
+    #[async_trait]
+    impl EventSink for NullSink {
+        async fn emit(&self, _event: WsEvent) {}
+    }
 
-    // Resume (or start) a thread — fake server returns null, which is fine.
-    // We supply a known thread_id directly.
+    let path = std::env::temp_dir().join(format!("codex-inject-turn-{}.sock", uuid_for_test()));
+    let rollout_dir =
+        std::env::temp_dir().join(format!("codex-inject-rollout-{}", uuid_for_test()));
+    std::fs::create_dir_all(&rollout_dir).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let calls: super::test_support::RecordedCalls = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn({
+        let calls = calls.clone();
+        let rollout_dir = rollout_dir.clone();
+        async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = request.get("id").cloned() else {
+                    continue;
+                };
+                if request["method"] == "initialize" {
+                    ws.send(Message::Text(
+                        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    continue;
+                }
+                calls.lock().unwrap().push(request.clone());
+                let result = if request["method"] == "turn/start" {
+                    json!({"turn": {"id": "t1"}})
+                } else {
+                    serde_json::Value::Null
+                };
+                ws.send(Message::Text(
+                    json!({"jsonrpc": "2.0", "id": id, "result": result})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                if request["method"] == "turn/start" {
+                    let thread_id = request["params"]["threadId"]
+                        .as_str()
+                        .unwrap_or("test-thread-1");
+                    let msg = request["params"]["input"][0]["text"].as_str().unwrap_or("");
+                    let rollout_path = rollout_dir.join("rollout-test-thread-1.jsonl");
+                    let now = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns());
+                    std::fs::write(
+                        &rollout_path,
+                        format!(
+                            "{}\n{}\n",
+                            json!({"timestamp":now,"type":"session_meta","payload":{"id":thread_id}}),
+                            json!({"timestamp":now,"type":"event_msg","payload":{"type":"user_message","message":msg}}),
+                        ),
+                    )
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "item/completed",
+                            "params": {
+                                "threadId": thread_id,
+                                "turnId": "t1",
+                                "item": {
+                                    "type": "userMessage",
+                                    "id": "um1",
+                                    "content": request["params"]["input"].clone(),
+                                }
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    let client = Arc::new(
+        CodexAppServerClient::connect(&path, "nexus-inject")
+            .await
+            .expect("client connect should succeed"),
+    );
+
     let thread_id = "test-thread-1".to_string();
-
     let transport = CodexAppServerTransport::new();
     let s1 = SessionId("s1".into());
-    transport.bind(s1.clone(), Arc::new(client), thread_id.clone());
+    transport.bind(s1.clone(), client.clone(), thread_id.clone());
+    transport
+        .turn_tracker()
+        .set_rollout_source(&thread_id, Some(rollout_dir.clone()), None);
+    let forwarder = super::super::forwarder::spawn_codex_forwarder_scoped(
+        s1.clone(),
+        client,
+        Arc::new(NullSink),
+        Arc::new(super::super::approvals::AutoApprove),
+        transport.turn_tracker(),
+        None,
+        super::super::forwarder::CodexThreadScope::bound(thread_id, Some(rollout_dir.clone())),
+    );
 
     // Use an agent DM so this path asserts envelope framing rather than the single-human-DM
     // plain-text exception.
@@ -461,6 +561,11 @@ async fn inject_turn_delivers_turn_start_with_batch_text() {
         .inject_turn(&s1, &batch)
         .await
         .expect("inject_turn should succeed");
+
+    forwarder.abort();
+    server.abort();
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(rollout_dir);
 
     // The fake server should have recorded a turn/start call.
     let recorded = calls.lock().unwrap().clone();
@@ -476,6 +581,10 @@ async fn inject_turn_delivers_turn_start_with_batch_text() {
     assert!(
         input_text.contains("hi"),
         "turn/start input must contain 'hi'; got: {input_text}"
+    );
+    assert!(
+        input_text.contains("id=\"m_test\""),
+        "turn/start input must carry message id 'm_test'; got: {input_text}"
     );
     assert!(
         input_text.contains("receiver=\"s1\""),

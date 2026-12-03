@@ -455,3 +455,113 @@ async fn message_row_recovers_sender_id_after_rename() {
         "reply routing recovers the original sender identity, not whoever now holds the old name"
     );
 }
+
+#[tokio::test]
+async fn case_insensitive_agent_ref_resolves_unique_match_and_prefers_exact_match() {
+    let store = migrated().await;
+    let agents = Agents::new(&store);
+    agents
+        .create(new_agent("a_theo_upper", "proj-a", "Theo"))
+        .await
+        .unwrap();
+
+    let any_proj = agents
+        .resolve_ref_case_insensitive("proj-b", &AgentRef::Name("theo".into()), true)
+        .await
+        .unwrap();
+    assert_eq!(any_proj.agent_id, "a_theo_upper");
+    assert_eq!(any_proj.name.as_deref(), Some("Theo"));
+
+    let scoped = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("THEO".into()), false)
+        .await
+        .unwrap();
+    assert_eq!(scoped.agent_id, "a_theo_upper");
+
+    let wrong_proj = agents
+        .resolve_ref_case_insensitive("proj-b", &AgentRef::Name("theo".into()), false)
+        .await;
+    assert!(matches!(wrong_proj, Err(NexusError::NotFound(_))));
+
+    let missing_id = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Id("a_missing".into()), true)
+        .await;
+    assert!(matches!(missing_id, Err(NexusError::NotFound(_))));
+
+    // When both "Theo" and "theo" exist, exact case wins and ambiguous case-only queries fail closed.
+    agents
+        .create(new_agent("a_theo_lower", "proj-a", "theo"))
+        .await
+        .unwrap();
+
+    let exact_lower = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("theo".into()), true)
+        .await
+        .unwrap();
+    assert_eq!(exact_lower.agent_id, "a_theo_lower");
+
+    let exact_upper = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("Theo".into()), false)
+        .await
+        .unwrap();
+    assert_eq!(exact_upper.agent_id, "a_theo_upper");
+
+    let ambiguous_global = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("THEO".into()), true)
+        .await;
+    assert!(matches!(ambiguous_global, Err(NexusError::Ambiguous(_))));
+
+    let ambiguous_scoped = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("THEO".into()), false)
+        .await;
+    assert!(matches!(ambiguous_scoped, Err(NexusError::Ambiguous(_))));
+}
+
+#[tokio::test]
+async fn case_insensitive_session_lookup_prefers_exact_and_fails_closed_on_ambiguity() {
+    let store = migrated().await;
+    let sessions = Sessions::new(&store);
+    sessions
+        .create(new_session("s_theo_upper", "proj-a", "Theo"))
+        .await
+        .unwrap();
+
+    let found_lower = sessions
+        .find_unique_by_name_any_project_case_insensitive("theo")
+        .await
+        .unwrap()
+        .expect("case-insensitive fallback finds Theo");
+    assert_eq!(found_lower.session_id.0, "s_theo_upper");
+    assert_eq!(found_lower.name.as_deref(), Some("Theo"));
+
+    let found_upper = sessions
+        .find_unique_by_name_any_project_case_insensitive("THEO")
+        .await
+        .unwrap()
+        .expect("case-insensitive fallback finds Theo");
+    assert_eq!(found_upper.session_id.0, "s_theo_upper");
+
+    sessions
+        .create(new_session("s_theo_lower", "proj-b", "theo"))
+        .await
+        .unwrap();
+
+    let exact_lower = sessions
+        .find_unique_by_name_any_project_case_insensitive("theo")
+        .await
+        .unwrap()
+        .expect("exact lowercase match wins");
+    assert_eq!(exact_lower.session_id.0, "s_theo_lower");
+
+    let exact_upper = sessions
+        .find_unique_by_name_any_project_case_insensitive("Theo")
+        .await
+        .unwrap()
+        .expect("exact mixed-case match wins");
+    assert_eq!(exact_upper.session_id.0, "s_theo_upper");
+
+    let ambiguous = sessions
+        .find_unique_by_name_any_project_case_insensitive("THEO")
+        .await;
+    assert!(matches!(ambiguous, Err(NexusError::Ambiguous(_))));
+}

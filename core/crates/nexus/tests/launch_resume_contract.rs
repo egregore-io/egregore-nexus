@@ -10,6 +10,17 @@ const CLAUDE_SESSION_ID: &str = "claude-session-test";
 const NATIVE_FLAG: &str = "--native-flag";
 const NATIVE_VALUE: &str = "value";
 
+#[test]
+fn old_gui_name_is_refused_with_agy_hint_before_launch() {
+    for tail in [vec![], vec!["--model".into(), "fixture".into()]] {
+        let error = resolve_launch_resume(&hid("antigravity"), &tail)
+            .expect_err("the GUI name must not launch the CLI harness");
+        assert!(error.contains("unknown harness"), "{error}");
+        assert!(error.contains("nexus launch agy"), "{error}");
+    }
+    assert!(resolve_launch_resume(&hid("agy"), &[]).is_ok());
+}
+
 fn test_cwd() -> String {
     std::env::current_dir()
         .expect("test cwd should be available")

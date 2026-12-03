@@ -119,12 +119,54 @@ pub struct Config {
     pub child_stream_max_lanes_per_session: u32,
     /// Distinct unresolved lanes per owner session before new unresolved observations are refused.
     pub child_stream_max_unresolved_lanes_per_session: u32,
+    /// Automatically revive previously active daemon-owned sessions after daemon restart.
+    pub revive_on_startup: bool,
+    /// Maximum concurrent startup-revive and pending-mail respawn attempts (`1..=16`).
+    pub revive_max_concurrency: usize,
+    /// Hard maximum revive attempts per runtime across crashes (`1..=3`).
+    pub revive_max_attempts: u32,
+    /// Base exponential backoff delay in milliseconds between revive retries (`100..=30_000`).
+    pub revive_base_backoff_ms: u64,
+    /// Maximum backoff delay in milliseconds between revive retries (`base..=30_000`).
+    pub revive_max_backoff_ms: u64,
+    /// Base per-attempt spawn/connect timeout in milliseconds (`1_000..=120_000`). Harnesses
+    /// resuming large persisted rollouts may scale above this base up to a bounded cap.
+    pub revive_attempt_timeout_ms: u64,
+    /// Stability observation window in milliseconds before restart notice (`1_000..=60_000`).
+    pub revive_crash_loop_window_ms: u64,
+    /// Per-agent / per-harness systemd memory limits (`MemoryHigh`/`MemoryMax`) and launch env.
+    #[serde(default, skip_serializing)]
+    pub agent_memory: crate::agent_memory::AgentMemorySettings,
+}
+
+/// Resolve the Nexus home directory from `NEXUS_HOME` (when set and non-empty, tilde-expanded),
+/// falling back to `~/.nexus` (or `/tmp/.nexus` when no user home is available).
+///
+/// Every Nexus config and daemon path helper delegates here so a temporary `NEXUS_HOME` never
+/// leaks into the operator's real `~/.nexus`, while leaving behavior identical when unset.
+pub fn resolve_nexus_home() -> PathBuf {
+    if let Some(raw) = std::env::var_os("NEXUS_HOME") {
+        let text = raw.to_string_lossy();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(expand_tilde(trimmed));
+        }
+    }
+    let expanded = expand_tilde("~/.nexus");
+    if expanded == "~/.nexus" {
+        PathBuf::from("/tmp/.nexus")
+    } else {
+        PathBuf::from(expanded)
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
-            db_path: "~/.nexus/nexus.db".into(),
+            db_path: resolve_nexus_home()
+                .join("nexus.db")
+                .to_string_lossy()
+                .into_owned(),
             db_url: None,
             db_auth_token: String::new(),
             drain_limit: 50,
@@ -141,6 +183,14 @@ impl Default for Config {
             child_stream_max_bytes_per_session: 4 * 1024 * 1024,
             child_stream_max_lanes_per_session: 256,
             child_stream_max_unresolved_lanes_per_session: 64,
+            revive_on_startup: true,
+            revive_max_concurrency: 4,
+            revive_max_attempts: 3,
+            revive_base_backoff_ms: 2_000,
+            revive_max_backoff_ms: 30_000,
+            revive_attempt_timeout_ms: 30_000,
+            revive_crash_loop_window_ms: 15_000,
+            agent_memory: crate::agent_memory::AgentMemorySettings::default(),
         }
     }
 }
@@ -183,9 +233,7 @@ impl Config {
             providers::{Env, Format, Serialized, Toml},
             Figment,
         };
-        let nexus_home = std::env::var("NEXUS_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.nexus")));
+        let nexus_home = resolve_nexus_home();
         let global_toml = nexus_home.join("nexus.toml");
         let mut cfg: Config = Figment::from(Serialized::defaults(Config::default()))
             .merge(Toml::file(global_toml))
@@ -207,7 +255,60 @@ impl Config {
         {
             cfg.gateway_projection.delivery_mode = mode;
         }
+        if let Some(settings) =
+            crate::agent_memory::read_agent_memory_settings(&nexus_home)
+                .map_err(figment::Error::from)?
+        {
+            cfg.agent_memory = settings;
+        }
+        cfg.validate().map_err(figment::Error::from)?;
         Ok(cfg)
+    }
+
+    /// Enforce hard safety limits on startup-revive bounds. Invalid values fail closed at load.
+    pub fn validate(&self) -> Result<(), String> {
+        let checks = [
+            (
+                "revive_max_concurrency",
+                self.revive_max_concurrency as u64,
+                1,
+                16,
+            ),
+            ("revive_max_attempts", self.revive_max_attempts as u64, 1, 3),
+            (
+                "revive_base_backoff_ms",
+                self.revive_base_backoff_ms,
+                100,
+                30_000,
+            ),
+            (
+                "revive_max_backoff_ms",
+                self.revive_max_backoff_ms,
+                self.revive_base_backoff_ms,
+                30_000,
+            ),
+            (
+                "revive_attempt_timeout_ms",
+                self.revive_attempt_timeout_ms,
+                1_000,
+                120_000,
+            ),
+            (
+                "revive_crash_loop_window_ms",
+                self.revive_crash_loop_window_ms,
+                1_000,
+                60_000,
+            ),
+        ];
+        for (name, val, min, max) in checks {
+            if !(min..=max).contains(&val) {
+                return Err(format!(
+                    "{name} {val} out of bounds (expected {min}..={max})"
+                ));
+            }
+        }
+        self.agent_memory.validate()?;
+        Ok(())
     }
 
     /// Legacy pre-v0.1 location projection retained for callers that deserialize old config.

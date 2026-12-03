@@ -37,22 +37,45 @@ const types = (events: BaseEvent[]) => events.map((e) => e.type);
 
 describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
   it.each(["text", "thinking", "user_input"] as const)(
-    "keeps %s fallback identity stable across replay-local bracket histories",
+    "passes producer-stamped %s IDs through verbatim without nexusMessageOrigin",
     (kind) => {
-      const event = upd(kind, { text: "same native occurrence", streamEventId: 40557 });
+      const idField = kind === "user_input" ? "clientMessageId" : "itemId";
+      const event = upd(kind, {
+        text: "same native occurrence",
+        [idField]: `producer_${kind}_1`,
+        streamEventId: 40557,
+      });
       const replay = newBracket();
       const live = newBracket();
       live.seq = 41;
-      expect(acpToAguiEvents(event, live).events).toEqual(
-        acpToAguiEvents(event, replay).events,
-      );
-      const next = acpToAguiEvents(
-        upd(kind, { text: "same native occurrence", streamEventId: 40558 }),
-        newBracket(),
-      );
-      expect(next.events[0]).not.toEqual(acpToAguiEvents(event, replay).events[0]);
+      const liveEvents = acpToAguiEvents(event, live).events;
+      const replayEvents = acpToAguiEvents(event, replay).events;
+      expect(liveEvents).toEqual(replayEvents);
+      for (const emitted of liveEvents) {
+        expect(emitted).toHaveProperty("messageId", `producer_${kind}_1`);
+        expect(emitted).not.toHaveProperty("nexusMessageOrigin");
+      }
     },
   );
+
+  it("guards legacy missing-ID text, thinking, and user_input rows without crashing or attaching nexusMessageOrigin", () => {
+    const { events, bracket } = run([
+      upd("user_input", { text: "old prompt" }),
+      upd("thinking", { text: "old thought" }),
+      upd("text", { text: "first" }),
+      upd("text", { text: " second" }),
+    ]);
+    const final = [...events, ...closeRun(bracket)];
+    expect(final.length).toBeGreaterThan(0);
+    for (const event of final) {
+      expect(event).not.toHaveProperty("nexusMessageOrigin");
+      const record = event as unknown as Record<string, unknown>;
+      if ("messageId" in record) {
+        expect(typeof record.messageId).toBe("string");
+        expect((record.messageId as string).length).toBeGreaterThan(0);
+      }
+    }
+  });
 
   it("marks repeated and replaced structured tool input as complete snapshots", () => {
     const values = [{ command: "pwd" }, { command: "pwd" }, { command: "ls" }, {}];
@@ -68,22 +91,14 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
     })));
   });
 
-  it("marks only Gateway-generated brackets with their opening source and channel", () => {
-    const { events, bracket } = run([
-      upd("text", { text: "first", streamEventId: 41 }),
-      upd("text", { text: " second", streamEventId: 42 }),
+  it("passes native itemId through verbatim without attaching nexusMessageOrigin", () => {
+    const native = run([
+      upd("text", { itemId: "acp_msg_1", text: "first", streamEventId: 41 }),
+      upd("text", { itemId: "acp_msg_1", text: " second", streamEventId: 42 }),
     ]);
-    for (const event of [...events, ...closeRun(bracket)]) {
-      expect(event).toHaveProperty("nexusMessageOrigin", {
-        kind: "generated", sessionId: "s_ben", sourceEventId: 41, channel: "text",
-      });
-    }
-    const native = run([upd("text", {
-      itemId: "s_ben:stream:41:msg:99", text: "native lookalike", streamEventId: 41,
-    })]);
     for (const event of [...native.events, ...closeRun(native.bracket)]) {
       expect(event).not.toHaveProperty("nexusMessageOrigin");
-      expect(event).toHaveProperty("messageId", "s_ben:stream:41:msg:99");
+      expect(event).toHaveProperty("messageId", "acp_msg_1");
     }
   });
 
@@ -261,6 +276,51 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
     });
   });
 
+  it("maps unresolved_text_pairing without splitting open text or emitting reasoning", () => {
+    const { events, bracket } = run([
+      upd("text", { text: "AB" }),
+      upd("commands", {
+        commands: [],
+        status: "unresolved_text_pairing",
+        resolution: "ambiguous_equal_text",
+        candidateOrigins: [
+          { source: "transcript", messageId: "model-A" },
+          { source: "message_display", messageId: "hook-A" },
+        ],
+      }),
+      upd("text", { text: "Z" }),
+    ]);
+    const final = [...events, ...closeRun(bracket)];
+    expect(types(final)).toEqual([
+      EventType.TEXT_MESSAGE_START,
+      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.CUSTOM,
+      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.TEXT_MESSAGE_END,
+    ]);
+    const startId = (final[0] as BaseEvent & { messageId: string }).messageId;
+    expect((final[1] as BaseEvent & { messageId: string; delta: string })).toMatchObject({
+      messageId: startId,
+      delta: "AB",
+    });
+    expect((final[3] as BaseEvent & { messageId: string; delta: string })).toMatchObject({
+      messageId: startId,
+      delta: "Z",
+    });
+    expect((final[4] as BaseEvent & { messageId: string }).messageId).toBe(startId);
+    const custom = final[2] as BaseEvent & { name: string; value: Record<string, unknown> };
+    expect(custom.name).toBe("nexus.unresolved_text_pairing");
+    expect(custom.value).toEqual({
+      sessionId: "s_ben",
+      status: "unresolved_text_pairing",
+      resolution: "ambiguous_equal_text",
+      candidateOrigins: [
+        { source: "transcript", messageId: "model-A" },
+        { source: "message_display", messageId: "hook-A" },
+      ],
+    });
+  });
+
   it("maps user_input clientMessageId to the AG-UI user message id", () => {
     const { events } = run([
       upd("user_input", { text: "hello agent", clientMessageId: "you:123:1" }),
@@ -395,5 +455,434 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
       | (BaseEvent & { content: string })
       | undefined;
     expect(result?.content).toBe("/tmp");
+  });
+
+  // --- Symptom 2 (R1/R2): status-only terminal tool completions & partial-patch merge ---
+
+  it.each([
+    ["completed", "ok"],
+    ["failed", "error"],
+    ["error", "error"],
+    ["done", "ok"],
+    ["success", "ok"],
+    ["cancelled", "ok"],
+    ["canceled", "ok"],
+  ] as const)(
+    "closes a status-only %s tool call with empty append-mode result and preserves status",
+    (terminalStatus, reducerStatus) => {
+      const { events } = run([
+        upd("tool_call", { id: "tc-status-only", tool: "shell", status: "pending" }),
+        upd("tool_call", { id: "tc-status-only", status: terminalStatus }),
+      ]);
+
+      expect(types(events)).toEqual([
+        EventType.TOOL_CALL_START,
+        EventType.TOOL_CALL_RESULT,
+      ]);
+      const result = events.find((e) => e.type === EventType.TOOL_CALL_RESULT);
+      expect(result).toEqual({
+        type: EventType.TOOL_CALL_RESULT,
+        messageId: "tc-status-only:result",
+        toolCallId: "tc-status-only",
+        content: "",
+        role: "tool",
+        status: terminalStatus,
+        append: true,
+      });
+
+      // Verify downstream AG-UI reducer closes the tool card with no invented output.
+      let state = newConversationState();
+      for (const event of [
+        { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+        ...events,
+        { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ]) state = reduceAguiEvents(state, event);
+      expect(state.messages[0]?.blocks).toEqual([
+        { b: "toolcall", name: "shell", status: reducerStatus, output: "" },
+      ]);
+    },
+  );
+
+  it.each([
+    ["completed", "ok", "important observed output\n"],
+    ["failed", "error", "stderr: permission denied\n"],
+  ] as const)(
+    "R1: preserves previously streamed in_progress output when closed by a status-only %s update",
+    (terminalStatus, reducerStatus, streamedOutput) => {
+      const { events, bracket } = run([
+        upd("tool_call", { id: "tc", tool: "shell", status: "in_progress", output: streamedOutput }),
+        upd("tool_call", { id: "tc", status: terminalStatus }),
+      ]);
+      const final = [...events, ...closeRun(bracket)];
+
+      expect(types(final)).toEqual([
+        EventType.TOOL_CALL_START,
+        EventType.TOOL_CALL_RESULT,
+        EventType.TOOL_CALL_RESULT,
+      ]);
+      const results = final.filter((e) => e.type === EventType.TOOL_CALL_RESULT);
+      expect(results[0]).toMatchObject({ content: streamedOutput, status: "in_progress", append: true });
+      expect(results[1]).toMatchObject({ content: "", status: terminalStatus, append: true });
+
+      let state = newConversationState();
+      for (const event of [
+        { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+        ...final,
+        { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ]) state = reduceAguiEvents(state, event);
+      expect(state.messages[0]?.blocks).toEqual([
+        { b: "toolcall", name: "shell", status: reducerStatus, output: streamedOutput },
+      ]);
+    },
+  );
+
+  it.each(["content", "output"] as const)(
+    "R1 mirror: preserves explicit empty %s snapshot replacement on terminal completion",
+    (field) => {
+      const { events } = run([
+        upd("tool_call", { id: "tc-empty", tool: "shell", status: "in_progress", output: "old" }),
+        upd("tool_call", { id: "tc-empty", status: "completed", [field]: "" }),
+      ]);
+
+      const results = events.filter((e) => e.type === EventType.TOOL_CALL_RESULT);
+      expect(results).toHaveLength(2);
+      expect(results[1]).toMatchObject({ content: "", status: "completed", append: false });
+
+      let state = newConversationState();
+      for (const event of [
+        { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+        ...events,
+        { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ]) state = reduceAguiEvents(state, event);
+      expect(state.messages[0]?.blocks).toEqual([
+        { b: "toolcall", name: "shell", status: "ok", output: "" },
+      ]);
+    },
+  );
+
+  it("emits no TOOL_CALL_RESULT for an in_progress status-only update without content", () => {
+    const { events } = run([
+      upd("tool_call", { id: "tc-prog", tool: "shell", status: "pending" }),
+      upd("tool_call", { id: "tc-prog", status: "in_progress" }),
+    ]);
+
+    expect(types(events)).toEqual([EventType.TOOL_CALL_START]);
+  });
+
+  it("deduplicates redundant status-only closures and exact streamEventId replays without reopening", () => {
+    const { events } = run([
+      upd("tool_call", { id: "tc-dup", tool: "shell", status: "pending", streamEventId: 10 }),
+      upd("tool_call", { id: "tc-dup", status: "completed", streamEventId: 11 }),
+      upd("tool_call", { id: "tc-dup", status: "completed" }),
+      upd("tool_call", { id: "tc-dup", status: "completed", content: "final", streamEventId: 12 }),
+      upd("tool_call", { id: "tc-dup", status: "completed", content: "final", streamEventId: 12 }),
+      upd("tool_call", { id: "tc-dup", status: "completed", streamEventId: 13 }),
+    ]);
+
+    expect(types(events)).toEqual([
+      EventType.TOOL_CALL_START,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TOOL_CALL_RESULT,
+    ]);
+    expect(events.filter((e) => e.type === EventType.TOOL_CALL_START)).toHaveLength(1);
+    const results = events.filter((e) => e.type === EventType.TOOL_CALL_RESULT);
+    expect(results).toEqual([
+      expect.objectContaining({ toolCallId: "tc-dup", content: "", status: "completed", append: true }),
+      expect.objectContaining({ toolCallId: "tc-dup", content: "final", status: "completed", append: false }),
+    ]);
+  });
+
+  it("R2: merges genuine delayed content and distinct args patches after status-only completion without reopening or splitting text", () => {
+    const { events, bracket } = run([
+      upd("tool_call", { id: "tc-late", tool: "shell", status: "pending", streamEventId: 20 }),
+      upd("tool_call", { id: "tc-late", status: "completed", streamEventId: 21 }),
+      upd("text", { text: "after tool" }),
+      upd("tool_call", { id: "tc-late", status: "completed", content: "actual delayed result", input: { cmd: "x" }, streamEventId: 22 }),
+      // Exact streamEventId replay of the delayed patch is suppressed; distinct late patch still merges without reverting terminal status.
+      upd("tool_call", { id: "tc-late", status: "completed", content: "actual delayed result", input: { cmd: "x" }, streamEventId: 22 }),
+      upd("tool_call", { id: "tc-late", status: "in_progress", content: "actual delayed result v2", streamEventId: 23 }),
+      upd("text", { text: " still same bubble" }),
+    ]);
+    const final = [...events, ...closeRun(bracket)];
+
+    expect(types(final)).toEqual([
+      EventType.TOOL_CALL_START,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TEXT_MESSAGE_START,
+      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.TOOL_CALL_ARGS,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.TEXT_MESSAGE_END,
+    ]);
+    expect(final.filter((e) => e.type === EventType.TOOL_CALL_START)).toHaveLength(1);
+    expect(final.filter((e) => e.type === EventType.TOOL_CALL_ARGS)).toEqual([
+      {
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId: "tc-late",
+        delta: JSON.stringify({ cmd: "x" }),
+        append: false,
+        streamEventId: 22,
+      },
+    ]);
+    const results = final.filter((e) => e.type === EventType.TOOL_CALL_RESULT);
+    expect(results).toEqual([
+      expect.objectContaining({ toolCallId: "tc-late", content: "", status: "completed", append: true }),
+      expect.objectContaining({ toolCallId: "tc-late", content: "actual delayed result", status: "completed", append: false }),
+      expect.objectContaining({ toolCallId: "tc-late", content: "actual delayed result v2", status: "completed", append: false }),
+    ]);
+
+    // Verify Gateway reducer retains one card, terminal status, delayed result, and one unsplit text bubble.
+    let state = newConversationState();
+    for (const event of [
+      { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ...final,
+      { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+    ]) state = reduceAguiEvents(state, event);
+    expect(state.messages[0]?.blocks).toEqual([
+      { b: "toolcall", name: "shell", status: "ok", output: "actual delayed result v2" },
+      { b: "p", runs: [{ t: "text", v: "after tool still same bubble" }] },
+    ]);
+  });
+
+  it("preserves identical in_progress chunks and normal multi-chunk streaming followed by final completed content", () => {
+    const { events } = run([
+      upd("tool_call", { id: "tc-stream", tool: "shell", status: "in_progress", output: ".", streamEventId: 30 }),
+      upd("tool_call", { id: "tc-stream", status: "in_progress", output: ".", streamEventId: 31 }),
+      upd("tool_call", { id: "tc-stream", status: "completed", output: "..done\n", streamEventId: 32 }),
+      // Exact streamEventId replay of final completed result is suppressed.
+      upd("tool_call", { id: "tc-stream", status: "completed", output: "..done\n", streamEventId: 32 }),
+    ]);
+
+    expect(types(events)).toEqual([
+      EventType.TOOL_CALL_START,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TOOL_CALL_RESULT,
+    ]);
+    const results = events.filter((e) => e.type === EventType.TOOL_CALL_RESULT) as Array<
+      BaseEvent & { content: string; append?: boolean; status?: string }
+    >;
+    expect(results.map((r) => ({ content: r.content, status: r.status, append: r.append }))).toEqual([
+      { content: ".", status: "in_progress", append: true },
+      { content: ".", status: "in_progress", append: true },
+      { content: "..done\n", status: "completed", append: false },
+    ]);
+  });
+
+  // --- r5 R1/R2 controls: delayed deltas after terminal closure & occurrence-aware dedup ---
+
+  it.each([
+    ["completed", "ok", "prefix ", "suffix"],
+    ["failed", "error", "err-prefix ", "err-suffix"],
+  ] as const)(
+    "r5 R1: delayed in_progress output delta after status-only %s appends onto prefix while staying terminal",
+    (terminalStatus, reducerStatus, prefix, suffix) => {
+      const { events, bracket } = run([
+        upd("tool_call", { id: "tc-r1", tool: "shell", status: "in_progress", output: prefix }),
+        upd("tool_call", { id: "tc-r1", status: terminalStatus }),
+        upd("tool_call", { id: "tc-r1", status: "in_progress", output: suffix }),
+      ]);
+      const final = [...events, ...closeRun(bracket)];
+
+      expect(final.filter((e) => e.type === EventType.TOOL_CALL_START)).toHaveLength(1);
+      const results = final.filter((e) => e.type === EventType.TOOL_CALL_RESULT);
+      expect(results).toEqual([
+        expect.objectContaining({ toolCallId: "tc-r1", content: prefix, status: "in_progress", append: true }),
+        expect.objectContaining({ toolCallId: "tc-r1", content: "", status: terminalStatus, append: true }),
+        expect.objectContaining({ toolCallId: "tc-r1", content: suffix, status: terminalStatus, append: true }),
+      ]);
+
+      let state = newConversationState();
+      for (const event of [
+        { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+        ...final,
+        { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ]) state = reduceAguiEvents(state, event);
+      expect(state.messages[0]?.blocks).toEqual([
+        { b: "toolcall", name: "shell", status: reducerStatus, output: `${prefix}${suffix}` },
+      ]);
+    },
+  );
+
+  it("r5 R2: preserves equal delayed deltas with distinct streamEventIds and suppresses exact same-streamEventId replays", () => {
+    const { events, bracket } = run([
+      upd("tool_call", { id: "tc-r2", tool: "shell", status: "in_progress", output: "prefix", streamEventId: 98 }),
+      upd("tool_call", { id: "tc-r2", status: "completed", streamEventId: 99 }),
+      upd("tool_call", { id: "tc-r2", status: "in_progress", output: ".", streamEventId: 100 }),
+      // Exact replay of streamEventId 100 must be suppressed.
+      upd("tool_call", { id: "tc-r2", status: "in_progress", output: ".", streamEventId: 100 }),
+      // Distinct occurrence streamEventId 101 with identical payload "." must be preserved.
+      upd("tool_call", { id: "tc-r2", status: "in_progress", output: ".", streamEventId: 101 }),
+    ]);
+    const final = [...events, ...closeRun(bracket)];
+
+    expect(final.filter((e) => e.type === EventType.TOOL_CALL_START)).toHaveLength(1);
+    const results = final.filter((e) => e.type === EventType.TOOL_CALL_RESULT) as Array<
+      BaseEvent & { content: string; status?: string; append?: boolean; streamEventId?: number }
+    >;
+    expect(results.map((r) => ({
+      content: r.content, status: r.status, append: r.append, streamEventId: r.streamEventId,
+    }))).toEqual([
+      { content: "prefix", status: "in_progress", append: true, streamEventId: 98 },
+      { content: "", status: "completed", append: true, streamEventId: 99 },
+      { content: ".", status: "completed", append: true, streamEventId: 100 },
+      { content: ".", status: "completed", append: true, streamEventId: 101 },
+    ]);
+
+    let state = newConversationState();
+    for (const event of [
+      { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ...final,
+      { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+    ]) state = reduceAguiEvents(state, event);
+    expect(state.messages[0]?.blocks).toEqual([
+      { b: "toolcall", name: "shell", status: "ok", output: "prefix.." },
+    ]);
+  });
+
+  it("r5 R2: never drops ambiguous delayed in_progress deltas when streamEventId is omitted", () => {
+    const { events, bracket } = run([
+      upd("tool_call", { id: "tc-r2-noid", tool: "shell", status: "pending" }),
+      upd("tool_call", { id: "tc-r2-noid", status: "completed" }),
+      upd("tool_call", { id: "tc-r2-noid", status: "in_progress", output: "." }),
+      upd("tool_call", { id: "tc-r2-noid", status: "in_progress", output: "." }),
+    ]);
+    const final = [...events, ...closeRun(bracket)];
+
+    expect(final.filter((e) => e.type === EventType.TOOL_CALL_START)).toHaveLength(1);
+    let state = newConversationState();
+    for (const event of [
+      { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ...final,
+      { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+    ]) state = reduceAguiEvents(state, event);
+    expect(state.messages[0]?.blocks).toEqual([
+      { b: "toolcall", name: "shell", status: "ok", output: ".." },
+    ]);
+  });
+
+  it("property: across 150 seeded random tool-call interleavings, final output matches unchanged base byte-for-byte while terminal status always closes", () => {
+    // Reference model of the unchanged base mapper's tool_call output logic (no status-only closure,
+    // no terminal-status clamping).
+    function mapWithUnchangedBase(updates: AgentUpdateEvent[]): BaseEvent[] {
+      const opened = new Set<string>();
+      const out: BaseEvent[] = [];
+      for (const u of updates) {
+        const data = u.data as Record<string, unknown>;
+        const id = String(data.id);
+        if (!opened.has(id)) {
+          opened.add(id);
+          out.push({
+            type: EventType.TOOL_CALL_START,
+            toolCallId: id,
+            toolCallName: typeof data.tool === "string" ? data.tool : "tool",
+          } as BaseEvent);
+        }
+        const hasContent = Object.prototype.hasOwnProperty.call(data, "content");
+        const hasOutput = Object.prototype.hasOwnProperty.call(data, "output");
+        const raw = hasContent ? data.content : hasOutput ? data.output : undefined;
+        if (typeof raw === "string") {
+          const status = typeof data.status === "string" ? data.status : undefined;
+          const append = status === "in_progress" && !hasContent;
+          const ev: Record<string, unknown> = {
+            type: EventType.TOOL_CALL_RESULT,
+            messageId: `${id}:result`,
+            toolCallId: id,
+            content: raw,
+            role: "tool",
+            append,
+          };
+          if (status !== undefined) ev.status = status;
+          out.push(ev as BaseEvent);
+        }
+      }
+      return out;
+    }
+
+    function foldSingleToolCard(events: BaseEvent[]) {
+      let state = newConversationState();
+      for (const ev of [
+        { type: EventType.RUN_STARTED, threadId: "s_ben", runId: "run" } as BaseEvent,
+        ...events,
+        { type: EventType.RUN_FINISHED, threadId: "s_ben", runId: "run" } as BaseEvent,
+      ]) state = reduceAguiEvents(state, ev);
+      const cards = (state.messages[0]?.blocks ?? []).filter((b) => b.b === "toolcall");
+      expect(cards).toHaveLength(1);
+      return cards[0] as { b: "toolcall"; name: string; status?: string; output?: string };
+    }
+
+    const chunks = ["a", ".", "line\n", "prefix ", "suffix", "0"];
+    const snapshots = ["", "snap-1", "snap-2", "actual delayed result"];
+    const terminalStatuses = ["completed", "failed"] as const;
+
+    for (let seed = 1; seed <= 150; seed++) {
+      let s = (seed * 2654435761) >>> 0;
+      const nextInt = (max: number) => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return s % max;
+      };
+
+      const withIds = seed % 2 === 0;
+      let streamId = 1000;
+      const updates: AgentUpdateEvent[] = [
+        upd("tool_call", {
+          id: "tc",
+          tool: "shell",
+          status: "pending",
+          ...(withIds ? { streamEventId: ++streamId } : {}),
+        }),
+      ];
+
+      let lastTerminal: "completed" | "failed" | undefined;
+      const steps = 2 + nextInt(12);
+      for (let step = 0; step < steps; step++) {
+        const kind = nextInt(6);
+        const idField = withIds ? { streamEventId: ++streamId } : {};
+        if (kind === 0 || kind === 1) {
+          // in_progress output delta (non-empty)
+          updates.push(upd("tool_call", {
+            id: "tc", status: "in_progress", output: chunks[nextInt(chunks.length)], ...idField,
+          }));
+        } else if (kind === 2) {
+          // explicit content snapshot (including explicit "")
+          const stChoice = nextInt(4);
+          const status = stChoice === 0 ? "completed" : stChoice === 1 ? "failed" : stChoice === 2 ? "in_progress" : undefined;
+          if (status === "completed" || status === "failed") lastTerminal = status;
+          updates.push(upd("tool_call", {
+            id: "tc",
+            ...(status ? { status } : {}),
+            content: snapshots[nextInt(snapshots.length)],
+            ...idField,
+          }));
+        } else if (kind === 3) {
+          // terminal output snapshot (including explicit "")
+          const status = terminalStatuses[nextInt(2)]!;
+          lastTerminal = status;
+          updates.push(upd("tool_call", {
+            id: "tc", status, output: snapshots[nextInt(snapshots.length)], ...idField,
+          }));
+        } else if (kind === 4) {
+          // status-only terminal update
+          const status = terminalStatuses[nextInt(2)]!;
+          lastTerminal = status;
+          updates.push(upd("tool_call", { id: "tc", status, ...idField }));
+        } else {
+          // status-only in_progress update
+          updates.push(upd("tool_call", { id: "tc", status: "in_progress", ...idField }));
+        }
+      }
+
+      const newMapped = run(updates);
+      const newCard = foldSingleToolCard([...newMapped.events, ...closeRun(newMapped.bracket)]);
+      const baseCard = foldSingleToolCard(mapWithUnchangedBase(updates));
+
+      // Output bytes MUST be 100% identical to unchanged base (zero byte loss, zero invented bytes).
+      expect(newCard.output ?? "").toBe(baseCard.output ?? "");
+      // Terminal status MUST close the card and never regress to running/undefined.
+      if (lastTerminal === "completed") expect(newCard.status).toBe("ok");
+      else if (lastTerminal === "failed") expect(newCard.status).toBe("error");
+    }
   });
 });

@@ -16,6 +16,39 @@ pub fn contract_to_rpc(e: &ContractError) -> RpcError {
     }
 }
 
+/// Map a [`nexus_common::NexusError`] onto a JSON-RPC [`RpcError`], preserving structured error
+/// data such as `currentRevision` / `etag` on [`nexus_common::NexusError::PreconditionFailed`].
+pub fn nexus_error_to_rpc(e: &nexus_common::NexusError) -> RpcError {
+    match e {
+        nexus_common::NexusError::PreconditionFailed {
+            message,
+            current_revision,
+        } => {
+            let data = match current_revision {
+                Some(rev) => serde_json::json!({
+                    "code": "precondition_failed",
+                    "currentRevision": rev,
+                    "etag": format!("\"{rev}\""),
+                }),
+                None => serde_json::json!({
+                    "code": "precondition_failed",
+                }),
+            };
+            RpcError {
+                code: codes::PRECONDITION_FAILED,
+                message: message.clone(),
+                data: Some(data),
+            }
+        }
+        nexus_common::NexusError::Forbidden(message) => RpcError {
+            code: codes::FORBIDDEN,
+            message: message.clone(),
+            data: Some(serde_json::json!({ "code": "forbidden" })),
+        },
+        other => contract_to_rpc(&other.to_contract_error()),
+    }
+}
+
 /// Build an `RpcError` from a raw code + message (used for dispatch-level failures such as
 /// unknown-method / bad-params that never reach a port).
 pub fn rpc_error(code: i32, message: impl Into<String>) -> RpcError {

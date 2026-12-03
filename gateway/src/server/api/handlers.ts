@@ -13,8 +13,56 @@
 // DTO the daemon expects, this file fails to compile instead of silently
 // drifting from the wire contract.
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { ApiDeps, GatewayCallerIdentity, Handler } from "./http";
-import { ok, fail, parseBody, GatewayError } from "./http";
+import type { Client } from "@libsql/client";
+import { boundAcpGrants } from "@server/acp/authority";
+import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import type { ResolvedRemoteMember } from "@server/peer/busBridge";
+import { PeerLinkError } from "@server/peer/manager";
+import { isValidNodeName } from "@server/peer/protocol";
+import { emptyPeerRelayStats } from "@server/peer/relay";
+import { gatewayPeerBusBridge, gatewayPeerLinkManager, gatewayPeerRelay } from "@server/peer/registry";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionHitlStatus,
+  resolveRemoteSessionTarget,
+} from "@server/peer/sessionProxy";
+import {
+  createPeerRelayMember,
+  getPeerLink,
+  listPeerLinks,
+  listPeerRelayMembers,
+  listPeerSharedThreads,
+  listProjectedRemoteAgents,
+  revokePeerRelayMember,
+} from "@server/peer/store";
+import type { ApiDeps, ApiResponse, GatewayCallerIdentity, Handler, HandlerCtx } from "./http";
+import { extractPreconditionDetails, ok, fail, parseBody, GatewayError, ValidationError } from "./http";
+import {
+  McpHubUnavailableError,
+  mcpHubUnavailableResponse,
+  type McpHubClient,
+} from "@server/mcp/hubClient";
+import { MCP_PROVIDE_SCOPE, principalHasMcpScope, principalHasScope, principalMeetsTier } from "@server/auth/principal";
+import {
+  AGENT_ACL_AUDIT_METADATA_KEY,
+  MCP_ROLE_METADATA_KEY,
+  evaluateMcpAcl,
+  isLocalAgent,
+  isLocalOperator,
+  loadMcpAccess,
+  mcpAclActor,
+  mcpAclMatchedGroups,
+  mcpAclSubjectMatches,
+  normalizeRoleId,
+  recordMcpDenial,
+  type McpAccess,
+  type McpAclAction,
+  type McpAclDocument,
+  type McpAclSubjectFacts,
+  type McpAclTarget,
+} from "@server/mcp/acl";
+import { isHubToolName } from "@server/mcp/http";
+import { PROVIDER_ID_PATTERN } from "@server/mcp/hubClient";
 import {
   notifySchema,
   notifySendSchema,
@@ -42,6 +90,22 @@ import {
   sourcePushSchema,
   metadataSchema,
   renameThreadSchema,
+  AGENT_MEMORY_ID_RE,
+  agentMemorySettingsSchema,
+  agentMemoryAgentOverrideSchema,
+  peerLinkUpsertSchema,
+  peerInviteCreateSchema,
+  peerInvitePreviewSchema,
+  peerInviteInspectSchema,
+  peerInviteAcceptSchema,
+  peerGrantUpsertSchema,
+  peerSharedThreadSchema,
+  peerRelayMemberCreateSchema,
+  mcpAclPutSchema,
+  mcpAclPreviewSchema,
+  MCP_ACL_AGENT_ID_PATTERN,
+  MCP_ACL_PRINCIPAL_ID_PATTERN,
+  mcpAclResourceKind,
 } from "./schemas";
 import {
   listThreads,
@@ -69,8 +133,11 @@ import {
 } from "@server/read/metadata";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import {
+  canonicalAgentAccessGrantsByAgentId,
+  canonicalDmChangeKeys,
   canonicalDmHistory,
   canonicalAgentRuntimesFor,
+  canonicalAgentSessionTarget,
   canonicalAgentShow,
   canonicalHistory,
   canonicalMembers,
@@ -81,13 +148,19 @@ import {
   canonicalRoutingRules,
   canonicalRuntimes,
   canonicalSearch,
+  canonicalSessionRuntimeId,
   canonicalThreadHistory,
   canonicalThreadHeader,
   canonicalThreadMembers,
   canonicalThreads,
   canonicalTopics,
+  formatMetadataEtag,
+  parseIfMatchRevision,
+  upsertCanonicalAgentMetadata,
 } from "@server/read/canonical";
 import { longPollCanonicalPage } from "@server/messagePost/longPoll";
+import { DaemonIpcError, type ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
+import { reconcileGatewayProjectionMembers } from "@server/projection/service";
 import { gatewayChangeBus } from "@server/store/changeBus";
 import {
   Kind,
@@ -95,6 +168,7 @@ import {
   Tier,
   type Ack,
   type NotifySendRequest,
+  type RuntimeSubagentSummary,
   type SendRequest,
 } from "@shared/types";
 import { dottedEntityKind } from "@server/identity/entityKind";
@@ -102,6 +176,7 @@ import {
   removeTransportSecret,
   setTransportSecret,
 } from "@server/transport/secrets";
+import { canObserveAgentSession } from "../../routes/api/agui.observe";
 
 /** Maximum time an authorized read may wait for its best-effort human delivery receipt. */
 const HUMAN_READ_RECEIPT_TIMEOUT_MS = 250;
@@ -190,8 +265,9 @@ export const getDmHistory: Handler = async ({ deps, params, req }) => {
       before: req.query.before,
       after: req.query.after,
     });
+    const keys = await canonicalDmChangeKeys(db, params.name!);
     const page = await longPollCanonicalPage({
-      key: `dm-name:${params.name!}`,
+      keys,
       after: req.query.after,
       waitMs: intParam(req.query.waitMs) ?? 0,
       bus: gatewayChangeBus,
@@ -212,20 +288,52 @@ export const getDmHistory: Handler = async ({ deps, params, req }) => {
   );
 };
 
+async function loadSubagentsByRuntimeId(
+  deps: ApiDeps,
+): Promise<Record<string, RuntimeSubagentSummary[]> | undefined> {
+  if (!deps.fetchRuntimeSubagents) return undefined;
+  try {
+    return await deps.fetchRuntimeSubagents();
+  } catch {
+    return {};
+  }
+}
+
 export const getMembers: Handler = async ({ deps, req }) =>
   ok(
     deps.canonicalDb ? await canonicalMembers(await deps.canonicalDb(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
+      subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
     }) : await listMembers(await deps.db(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
     }),
   );
 
+/**
+ * The name a read runs as. `?me=` may only name the authenticated caller, except for a local
+ * human operator (human, local, Admin tier, no agentId), who may read as anyone; any other
+ * principal naming someone else is refused, so `me` can never be used to impersonate.
+ */
+export function readerName(req: Parameters<Handler>[0]["req"]): string | undefined {
+  const me = req.query.me?.trim() || undefined;
+  const caller = req.caller;
+  if (!me || me === caller?.name) return caller?.name ?? me;
+  const localHumanOperator = !!caller
+    && (caller.kind ?? Kind.Human) === Kind.Human
+    && (caller.locality ?? Locality.Local) === Locality.Local
+    && caller.tier === Tier.Admin
+    && caller.agentId === undefined;
+  if (!localHumanOperator) {
+    throw new GatewayError(403, "me may only name the authenticated caller");
+  }
+  return me;
+}
+
 export const getSearch: Handler = async ({ deps, req }) => {
   const query = req.query.q ?? req.query.query ?? "";
-  const caller = req.query.me ?? req.caller?.name;
+  const caller = readerName(req);
   return ok(
     deps.canonicalDb ? await canonicalSearch(await deps.canonicalDb(), {
       query,
@@ -244,7 +352,7 @@ export const getSearch: Handler = async ({ deps, req }) => {
       with: req.query.with,
       since: intParam(req.query.since),
       project: req.query.project ?? req.caller?.project,
-      caller: req.caller?.name,
+      caller,
       limit: intParam(req.query.limit),
     }),
   );
@@ -253,7 +361,7 @@ export const getSearch: Handler = async ({ deps, req }) => {
 export const getHistory: Handler = async ({ deps, req }) => {
   if (!deps.canonicalDb) return fail(503, "Gateway canonical history is unavailable");
   return ok(await canonicalHistory(await deps.canonicalDb(), {
-    caller: req.query.me ?? req.caller?.name,
+    caller: readerName(req),
     thread: req.query.thread,
     with: req.query.with,
     topic: req.query.topic,
@@ -402,6 +510,72 @@ function signedNotificationCaller(source: string): GatewayCallerIdentity {
   };
 }
 
+interface ReplyParentRow {
+  kind: string;
+  fromName?: string;
+  fromAgentId?: string;
+  toName?: string;
+  toAgentId?: string;
+  threadId?: string;
+}
+
+function mapReplyParentRow(row: Record<string, unknown> | undefined): ReplyParentRow | undefined {
+  if (!row) return undefined;
+  const kind = typeof row.kind === "string" ? row.kind.trim() : "";
+  if (!kind) return undefined;
+  const opt = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+  return {
+    kind,
+    fromName: opt(row.from_name),
+    fromAgentId: opt(row.from_agent_id),
+    toName: opt(row.to_name),
+    toAgentId: opt(row.to_agent_id),
+    threadId: opt(row.thread_id),
+  };
+}
+
+async function lookupReplyParentById(
+  db: Client,
+  messageId: string,
+): Promise<ReplyParentRow | undefined> {
+  const res = await db.execute({
+    sql: `SELECT kind, from_name, from_agent_id, to_name, to_agent_id, thread_id
+          FROM bus_messages
+          WHERE message_id = ?
+          LIMIT 1`,
+    args: [messageId],
+  });
+  return mapReplyParentRow(res.rows[0] as Record<string, unknown> | undefined);
+}
+
+function isDmParticipant(parent: ReplyParentRow, caller: GatewayCallerIdentity): {
+  allowed: boolean;
+  matchesRecipient: boolean;
+} {
+  const callerAgentId = caller.agentId?.trim() || undefined;
+  const callerName = caller.name.trim();
+  const matchesRecipient = callerAgentId
+    ? parent.toAgentId === callerAgentId
+    : !parent.toAgentId && parent.toName === callerName;
+  const matchesSender = callerAgentId
+    ? parent.fromAgentId === callerAgentId
+    : !parent.fromAgentId && parent.fromName === callerName;
+  if (isLocalOperatorCaller(caller)) {
+    return { allowed: true, matchesRecipient: matchesRecipient || !matchesSender };
+  }
+  return { allowed: matchesRecipient || matchesSender, matchesRecipient };
+}
+
+async function lookupThreadNameById(db: Client, threadId: string): Promise<string | undefined> {
+  const res = await db.execute({
+    sql: "SELECT name FROM threads WHERE thread_id = ? AND archived_at IS NULL LIMIT 1",
+    args: [threadId],
+  });
+  const raw = res.rows[0]?.name;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
 export const postMessage: Handler = async ({ deps, ...rest }) => {
   if (!rest.req.caller) return fail(401, "not logged in", "unauthorized");
   const body = parseBody({ deps, ...rest }, sendSchema);
@@ -410,19 +584,221 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
   const requestBody = idempotencyKey && !body.idempotencyKey
     ? { ...body, idempotencyKey }
     : body;
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  let effectiveRequestBody: SendRequest = requestBody as SendRequest;
+  let mirrorThreadName: string | undefined =
+    effectiveRequestBody.to.verb === "post" ? effectiveRequestBody.to.thread : undefined;
+  let pinnedThreadId: string | undefined;
+
+  if (requestBody.to.verb === "reply") {
+    const explicitMessageId =
+      typeof requestBody.to.messageId === "string" && requestBody.to.messageId.trim()
+        ? requestBody.to.messageId.trim()
+        : undefined;
+    if (!explicitMessageId) {
+      if (deps.resolveReplyTarget) {
+        let resolved: ResolvedDaemonReplyTarget | null;
+        try {
+          resolved = await deps.resolveReplyTarget(rest.req.caller);
+        } catch (error) {
+          if (error instanceof DaemonIpcError) {
+            if (error.code === -32001) {
+              return fail(401, error.message, "unauthorized");
+            }
+            if (error.code === -32602) {
+              return fail(400, error.message, "bad_request");
+            }
+          }
+          return fail(
+            503,
+            error instanceof Error && error.message
+              ? error.message
+              : "daemon reply target resolver is unavailable",
+            "service_unavailable",
+          );
+        }
+        if (!resolved) {
+          return fail(404, "no conversation to reply to", "not_found");
+        }
+        if (resolved.kind === "dm") {
+          effectiveRequestBody = {
+            ...effectiveRequestBody,
+            to: {
+              verb: "dm",
+              name: resolved.toName,
+              ...(resolved.toAgentId ? { agentId: resolved.toAgentId } : {}),
+            },
+          };
+        } else {
+          mirrorThreadName = resolved.thread;
+          pinnedThreadId = resolved.threadId;
+          effectiveRequestBody = {
+            ...effectiveRequestBody,
+            to: { verb: "post", thread: resolved.thread },
+          };
+        }
+      } else if (peerBus) {
+        return fail(
+          503,
+          "authoritative reply target resolver is unavailable",
+          "service_unavailable",
+        );
+      }
+    } else {
+      if (!deps.canonicalDb) {
+        return fail(
+          400,
+          "cannot resolve reply parent message without canonical message store",
+          "bad_request",
+        );
+      }
+      const db = await deps.canonicalDb();
+      const parent = await lookupReplyParentById(db, explicitMessageId);
+      if (!parent) {
+        return fail(404, `reply parent message not found: ${explicitMessageId}`, "not_found");
+      }
+      if (parent.kind === "dm") {
+        const participant = isDmParticipant(parent, rest.req.caller);
+        if (!participant.allowed) {
+          return fail(403, "cannot reply to a private DM you are not a participant of", "forbidden");
+        }
+        const peerName = participant.matchesRecipient ? parent.fromName : parent.toName;
+        const peerAgentId = participant.matchesRecipient ? parent.fromAgentId : parent.toAgentId;
+        if (!peerName && !peerAgentId) {
+          return fail(
+            400,
+            `reply parent DM has no concrete recipient: ${explicitMessageId}`,
+            "bad_request",
+          );
+        }
+        effectiveRequestBody = {
+          ...effectiveRequestBody,
+          to: {
+            verb: "dm",
+            ...(peerName ? { name: peerName } : {}),
+            ...(peerAgentId ? { agentId: peerAgentId } : {}),
+          },
+        };
+      } else if (parent.kind === "thread") {
+        const threadName = parent.threadId
+          ? await lookupThreadNameById(db, parent.threadId)
+          : parent.toName;
+        if (!threadName) {
+          return fail(
+            404,
+            `reply parent thread not found: ${parent.threadId ?? explicitMessageId}`,
+            "not_found",
+          );
+        }
+        mirrorThreadName = threadName;
+        pinnedThreadId = parent.threadId;
+        effectiveRequestBody = {
+          ...effectiveRequestBody,
+          to: { verb: "post", thread: threadName },
+        };
+      } else {
+        return fail(400, `cannot reply to message kind '${parent.kind}'`, "bad_request");
+      }
+    }
+  }
+
+  // Route DMs addressed to a projected remote agent (`name@node`, remote `agentId`, or
+  // owner-link operator `owner@node`) across the authenticated Gateway peer link (fail-closed
+  // 503 when unreachable).
+  let sharedThreadTarget: { localThreadId: string; peers: Record<string, string> } | undefined;
+  if (mirrorThreadName && peerBus) {
+    try {
+      sharedThreadTarget = await peerBus.assertSharedThreadReachable(mirrorThreadName);
+    } catch (error) {
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+    if (
+      pinnedThreadId &&
+      sharedThreadTarget &&
+      sharedThreadTarget.localThreadId !== pinnedThreadId
+    ) {
+      return fail(
+        409,
+        `reply parent thread ${pinnedThreadId} does not match active shared thread ${mirrorThreadName} (${sharedThreadTarget.localThreadId})`,
+        "thread_identity_mismatch",
+      );
+    }
+  }
+  if (effectiveRequestBody.to.verb === "dm" && peerBus) {
+    try {
+      const remoteAck = await peerBus.trySendRemoteDm(
+        effectiveRequestBody,
+        rest.req.caller,
+        idempotencyKey,
+      );
+      if (remoteAck) {
+        return ok({ messageId: remoteAck.messageId }, 201);
+      }
+    } catch (error) {
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+  }
+  // Stamp authoritative exact peer-share target evidence at admission time for every REST
+  // thread post/reply (including known-empty `{ originThreadId: "", peers: {} }` for unshared
+  // threads). `sendSchema` strips unknown fields, so callers cannot spoof `metadata.peerTargets`.
+  const resolvedExpectedThreadId = sharedThreadTarget?.localThreadId ?? pinnedThreadId;
+  const sendPayload =
+    mirrorThreadName !== undefined
+      ? ({
+          ...effectiveRequestBody,
+          ...(resolvedExpectedThreadId ? { expectedThreadId: resolvedExpectedThreadId } : {}),
+          metadata: {
+            peerTargets: sharedThreadTarget
+              ? {
+                  originThreadId: sharedThreadTarget.localThreadId,
+                  peers: sharedThreadTarget.peers,
+                }
+              : {
+                  originThreadId: "",
+                  peers: {},
+                },
+          },
+        } as SendRequest)
+      : effectiveRequestBody;
   // `to` is the SendTarget union; the parsed shape is the contract SendRequest.
   const ack = deps.messagePost
     ? await deps.messagePost.send(
-      requestBody as SendRequest,
+      sendPayload,
       rest.req.caller,
       idempotencyOpts,
     )
     : await requireCommands(deps).submit<Ack>(
       COMMAND_KINDS.messagePostSend,
-      requestBody as SendRequest,
+      sendPayload,
       rest.req.caller,
       idempotencyOpts,
     );
+  // Only REST posts/replies proven for an active shared thread at admission time mirror across the peer link.
+  if (mirrorThreadName && sharedThreadTarget && peerBus) {
+    try {
+      await peerBus.mirrorSharedThreadPostSync({
+        messageId: ack.messageId,
+        threadName: mirrorThreadName,
+        expectedThreadId: sharedThreadTarget.localThreadId,
+        expectedPeers: sharedThreadTarget.peers,
+        caller: rest.req.caller,
+        summary: effectiveRequestBody.summary,
+        body: effectiveRequestBody.body,
+        mention: effectiveRequestBody.mention,
+      });
+    } catch (error) {
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+  }
   return ok({ messageId: ack.messageId }, 201);
 };
 
@@ -441,7 +817,7 @@ export const getMessage: Handler = async ({ deps, params, req }) => {
     ? await canonicalMessageById(
       await deps.canonicalDb(),
       params.id!,
-      req.query.me ?? req.caller?.name,
+      readerName(req),
     )
     : await messageById(await deps.db(), params.id!, req.caller?.project);
   if (!message) return fail(404, `message not found: ${params.id}`);
@@ -486,16 +862,221 @@ async function markHumanReadMessages(
   }
 }
 
+interface DaemonAgentMetadataResponse {
+  entity?: string;
+  id?: string;
+  agentId?: string;
+  metadata?: unknown;
+  revision?: number;
+  etag?: string;
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function findHeaderCaseInsensitive(
+  headers: Record<string, string | undefined>,
+  name: string,
+): string | undefined {
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target && value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 async function getMetadata(
   deps: Parameters<Handler>[0]["deps"],
   req: Parameters<Handler>[0]["req"],
   entity: MetadataEntityKind,
   id: string,
 ) {
+  if (entity === "agent" && deps.canonicalDb) {
+    const canonicalDb = await deps.canonicalDb();
+    const row = await canonicalMetadata(canonicalDb, "agent", id);
+    if (row && (row.hasAuthoritativeRow || !deps.daemonQuery)) {
+      const revision = row.revision ?? 0;
+      const etag = row.etag ?? formatMetadataEtag(revision);
+      return ok(
+        {
+          entity: "agent",
+          id: row.id,
+          ...(row.agentId ? { agentId: row.agentId } : {}),
+          metadata: row.metadata,
+          revision,
+          etag,
+        },
+        200,
+        { ETag: etag },
+      );
+    }
+    if (deps.daemonQuery) {
+      try {
+        const fetched = await deps.daemonQuery<DaemonAgentMetadataResponse>(
+          "metadata.get",
+          { entity: "agent", id },
+          req.caller,
+        );
+        const revision =
+          typeof fetched?.revision === "number" && Number.isInteger(fetched.revision)
+            ? fetched.revision
+            : 0;
+        const etag =
+          typeof fetched?.etag === "string" && fetched.etag.length > 0
+            ? fetched.etag
+            : formatMetadataEtag(revision);
+        const agentId = typeof fetched?.agentId === "string" ? fetched.agentId : row?.agentId;
+        const metadata = isPlainJsonObject(fetched?.metadata) ? fetched.metadata : {};
+        if (agentId) {
+          await upsertCanonicalAgentMetadata(
+            canonicalDb,
+            agentId,
+            metadata,
+            revision,
+            (deps.now ?? Date.now)(),
+          );
+        }
+        return ok(
+          {
+            entity: "agent",
+            id: typeof fetched?.id === "string" ? fetched.id : id,
+            ...(agentId ? { agentId } : {}),
+            metadata,
+            revision,
+            etag,
+          },
+          200,
+          { ETag: etag },
+        );
+      } catch (error) {
+        const ipcCode =
+          error && typeof error === "object" && "code" in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (ipcCode === -32003 || ipcCode === 404) {
+          return fail(404, `agent metadata target not found: ${id}`);
+        }
+        if (ipcCode === -32602 || ipcCode === 400) {
+          const message = error instanceof Error ? error.message : "invalid agent metadata target";
+          return fail(400, message, "invalid_params");
+        }
+        if (row) {
+          const revision = row.revision ?? 0;
+          const etag = row.etag ?? formatMetadataEtag(revision);
+          return ok(
+            {
+              entity: "agent",
+              id: row.id,
+              ...(row.agentId ? { agentId: row.agentId } : {}),
+              metadata: row.metadata,
+              revision,
+              etag,
+            },
+            200,
+            { ETag: etag },
+          );
+        }
+        return ipcCode === 503
+          ? fail(503, "daemon metadata query is unavailable", "service_unavailable")
+          : fail(502, "daemon metadata query failed", "bad_gateway");
+      }
+    }
+    if (!row && !deps.daemonQuery) {
+      return fail(503, "daemon metadata query is unavailable", "service_unavailable");
+    }
+    return fail(404, `agent metadata target not found: ${id}`);
+  }
   const row = deps.canonicalDb
     ? await canonicalMetadata(await deps.canonicalDb(), entity, id)
     : await entityMetadata(await deps.db(), entity, id, req.caller?.project);
   return row ? ok(row) : fail(404, `${entity} metadata target not found: ${id}`);
+}
+
+// ── protected agent metadata keys ─────────────────────────────────────────────
+// `role` drives MCP ACL `role:` subjects, so only a local operator may change it;
+// `nexusAclAudit` is the daemon's own audit trail and nobody may change it through PATCH.
+// The daemon enforces both atomically with the write (authoritative). This early check only
+// gives a clear 403 before ingress; when the current document is unknown it refuses a merge
+// that names a protected key it may not change and leaves a replace to the daemon.
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const other = b as unknown[];
+    return a.length === other.length && a.every((value, index) => jsonEqual(value, other[index]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(right, key) && jsonEqual(left[key], right[key]));
+}
+
+/** RFC 7396 merge patch, matching the daemon's json_merge_patch. */
+function jsonMergePatch(target: unknown, patch: unknown): unknown {
+  if (!isPlainJsonObject(patch)) return patch;
+  const out: Record<string, unknown> = isPlainJsonObject(target) ? { ...target } : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete out[key];
+    else out[key] = jsonMergePatch(out[key], value);
+  }
+  return out;
+}
+
+async function currentAgentMetadataForGuard(
+  ctx: Parameters<Handler>[0],
+  id: string,
+): Promise<Record<string, unknown> | undefined> {
+  try {
+    if (ctx.deps.canonicalDb) {
+      const row = await canonicalMetadata(await ctx.deps.canonicalDb(), "agent", id);
+      if (row?.hasAuthoritativeRow && isPlainJsonObject(row.metadata)) return row.metadata;
+    }
+    if (ctx.deps.daemonQuery) {
+      const fetched = await ctx.deps.daemonQuery<DaemonAgentMetadataResponse>(
+        "metadata.get",
+        { entity: "agent", id },
+        ctx.req.caller,
+      );
+      if (isPlainJsonObject(fetched?.metadata)) return fetched.metadata;
+    }
+  } catch {
+    // Unknown current document: fall through to the conservative rule; the daemon decides.
+  }
+  return undefined;
+}
+
+async function protectedAgentMetadataFailure(
+  ctx: Parameters<Handler>[0],
+  id: string,
+  metadata: Record<string, unknown>,
+  replace: boolean,
+): Promise<ApiResponse | undefined> {
+  const operator = isLocalOperator(ctx.req.caller);
+  const protectedKeys = operator ? [AGENT_ACL_AUDIT_METADATA_KEY] : [MCP_ROLE_METADATA_KEY, AGENT_ACL_AUDIT_METADATA_KEY];
+  const named = protectedKeys.filter((key) => Object.prototype.hasOwnProperty.call(metadata, key));
+  if (!replace && named.length === 0) return undefined;
+  const current = await currentAgentMetadataForGuard(ctx, id);
+  let changed: string | undefined;
+  if (current) {
+    const next = replace ? metadata : jsonMergePatch(current, metadata) as Record<string, unknown>;
+    changed = protectedKeys.find((key) => !jsonEqual(current[key], next[key]));
+  } else if (!replace) {
+    changed = named[0];
+  }
+  if (!changed) return undefined;
+  return fail(
+    403,
+    changed === MCP_ROLE_METADATA_KEY
+      ? `agent metadata key \`${MCP_ROLE_METADATA_KEY}\` is operator-only: only a local operator can set, change or clear an agent's role`
+      : `agent metadata key \`${AGENT_ACL_AUDIT_METADATA_KEY}\` is daemon-owned and cannot be written or removed through PATCH`,
+    "forbidden",
+  );
 }
 
 async function patchMetadata(
@@ -505,13 +1086,116 @@ async function patchMetadata(
 ) {
   if (!ctx.req.caller) return fail(401, "not logged in", "unauthorized");
   const body = parseBody(ctx, metadataSchema);
-  return ok(
-    await requireCommands(ctx.deps).submit(
+  if (entity !== "agent") {
+    return ok(
+      await requireCommands(ctx.deps).submit(
+        COMMAND_KINDS.metadataSet,
+        { entity, id, metadata: body.metadata },
+        ctx.req.caller,
+      ),
+    );
+  }
+  if (!isPlainJsonObject(body.metadata)) {
+    return fail(400, "agent metadata patch must be a plain JSON object", "invalid_params");
+  }
+  const ifMatchRaw = findHeaderCaseInsensitive(ctx.req.headers, "if-match");
+  let ifMatchRevision: number | undefined;
+  if (ifMatchRaw !== undefined) {
+    const parsed = parseIfMatchRevision(ifMatchRaw);
+    if (parsed === null) {
+      return fail(400, "invalid If-Match header; expected integer revision ETag", "invalid_params");
+    }
+    ifMatchRevision = parsed;
+  }
+  if (
+    body.expectedRevision !== undefined
+    && body.expected_revision !== undefined
+    && body.expectedRevision !== body.expected_revision
+  ) {
+    return fail(
+      400,
+      "conflicting expectedRevision and expected_revision values",
+      "invalid_params",
+    );
+  }
+  const bodyExpectedRevision = body.expectedRevision ?? body.expected_revision;
+  if (
+    ifMatchRevision !== undefined
+    && bodyExpectedRevision !== undefined
+    && ifMatchRevision !== bodyExpectedRevision
+  ) {
+    return fail(
+      400,
+      "If-Match header does not match expectedRevision",
+      "invalid_params",
+    );
+  }
+  const expectedRevision = ifMatchRevision ?? bodyExpectedRevision;
+  const protectedFailure = await protectedAgentMetadataFailure(ctx, id, body.metadata, body.replace === true);
+  if (protectedFailure) return protectedFailure;
+  try {
+    const result = await requireCommands(ctx.deps).submit<DaemonAgentMetadataResponse>(
       COMMAND_KINDS.metadataSet,
-      { entity, id, metadata: body.metadata },
+      {
+        entity,
+        id,
+        metadata: body.metadata,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(body.replace !== undefined ? { replace: body.replace } : {}),
+      },
       ctx.req.caller,
-    ),
-  );
+    );
+    const revision =
+      typeof result?.revision === "number" && Number.isInteger(result.revision)
+        ? result.revision
+        : 0;
+    const etag =
+      typeof result?.etag === "string" && result.etag.length > 0
+        ? result.etag
+        : formatMetadataEtag(revision);
+    const metadata = isPlainJsonObject(result?.metadata) ? result.metadata : body.metadata;
+    if (ctx.deps.canonicalDb && typeof result?.agentId === "string") {
+      await upsertCanonicalAgentMetadata(
+        await ctx.deps.canonicalDb(),
+        result.agentId,
+        metadata,
+        revision,
+        (ctx.deps.now ?? Date.now)(),
+        ctx.req.caller ? mcpAclActor(ctx.req.caller) : undefined,
+      );
+    }
+    return ok(
+      {
+        entity: "agent",
+        id: typeof result?.id === "string" ? result.id : id,
+        ...(typeof result?.agentId === "string" ? { agentId: result.agentId } : {}),
+        metadata,
+        revision,
+        etag,
+      },
+      200,
+      { ETag: etag },
+    );
+  } catch (error) {
+    if (error instanceof GatewayError && (error.code === 403 || error.code === -32015)) {
+      return fail(403, error.message, "forbidden");
+    }
+    if (error instanceof GatewayError && (error.code === 412 || error.code === -32014)) {
+      const info = extractPreconditionDetails(error.details);
+      const etag = info?.etag;
+      return fail(
+        412,
+        error.message,
+        "precondition_failed",
+        {
+          ...(info?.currentRevision !== undefined ? { currentRevision: info.currentRevision } : {}),
+          ...(etag ? { etag } : {}),
+        },
+        etag ? { ETag: etag } : undefined,
+      );
+    }
+    throw error;
+  }
 }
 
 export const getMessageMetadata: Handler = async ({ deps, params, req }) =>
@@ -543,6 +1227,7 @@ export const patchAgentMetadata: Handler = async (ctx) =>
 export const getAgent: Handler = async ({ deps, params, req }) => {
   const row = deps.canonicalDb ? await canonicalAgentShow(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
+    subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
   }) : await agentShow(await deps.db(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
   });
@@ -552,6 +1237,7 @@ export const getAgent: Handler = async ({ deps, params, req }) => {
 export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
+    subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
   }) : await agentRuntimesFor(await deps.db(), {
     id: params.id!,
     includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -566,6 +1252,7 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
     const runtimes = deps.canonicalDb ? await canonicalRuntimes(await deps.canonicalDb(), {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
+      subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
     }) : await listRuntimes(await deps.db(), {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -574,6 +1261,7 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
   }
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), id, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
+    subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
   }) : await agentRuntimesFor(await deps.db(), {
     id,
     includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -606,11 +1294,22 @@ export const deleteAgent: Handler = async ({ deps, params, req }) => {
   //   default / ?kill=1 → kill the process (kill=1) or detach (kill=0); record kept, resumable
   const commands = requireCommands(deps);
   if (boolParam(req.query.delete)) {
-    const result = await commands.submit(
-      COMMAND_KINDS.adminDelete,
-      target,
-      req.caller,
-    );
+    let result: unknown;
+    try {
+      result = await commands.submit(
+        COMMAND_KINDS.adminDelete,
+        target,
+        req.caller,
+      );
+    } catch (error) {
+      if (
+        (error instanceof GatewayError && (error.code === 404 || error.code === -32003))
+        || (error instanceof DaemonIpcError && error.code === -32003)
+      ) {
+        void reconcileGatewayProjectionMembers().catch(() => undefined);
+      }
+      throw error;
+    }
     try {
       const { getConversationStore, deleteConversation } = await import("@server/conversation/store");
       await deleteConversation(await getConversationStore(), `dm:${id}`);
@@ -725,14 +1424,65 @@ export const deleteAgentCredential: Handler = async ({ deps, params, req }) =>
 
 export const postThread: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, createThreadSchema);
-  return ok(
-    await requireCommands(deps).submit<null>(
-      COMMAND_KINDS.threadCreate,
-      body,
-      rest.req.caller,
-    ),
-    201,
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  const remoteMembers: ResolvedRemoteMember[] = [];
+  let normalizedMembers = body.members;
+  if (peerBus && body.members && body.members.length > 0) {
+    try {
+      const resolvedList: string[] = [];
+      for (const member of body.members) {
+        const remote = await peerBus.resolveRemoteMember(member);
+        if (remote) {
+          if (!remote.linkExists) {
+            return fail(404, `unknown peer node: ${remote.node}`, "not_found");
+          }
+          peerBus.assertPeerReachable(remote.node);
+          remoteMembers.push(remote);
+          resolvedList.push(remote.qualifiedName);
+        } else {
+          resolvedList.push(member);
+        }
+      }
+      normalizedMembers = resolvedList;
+    } catch (error) {
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+  }
+  const result = await requireCommands(deps).submit<null>(
+    COMMAND_KINDS.threadCreate,
+    normalizedMembers ? { ...body, members: normalizedMembers } : body,
+    rest.req.caller,
   );
+  if (peerBus && remoteMembers.length > 0) {
+    const synced: typeof remoteMembers = [];
+    try {
+      for (const remote of remoteMembers) {
+        await peerBus.syncRemoteThreadMember("add", body.name, remote, rest.req.caller?.name);
+        synced.push(remote);
+      }
+    } catch (error) {
+      // Remove unsynced remote members locally so origin membership does not silently diverge.
+      for (const remote of remoteMembers) {
+        if (!synced.includes(remote)) {
+          await requireCommands(deps)
+            .submit<null>(
+              COMMAND_KINDS.threadRemoveMember,
+              { name: body.name, member: remote.qualifiedName },
+              rest.req.caller,
+            )
+            .catch(() => undefined);
+        }
+      }
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+  }
+  return ok(result, 201);
 };
 
 export const postThreadJoin: Handler = async ({ deps, params, req }) =>
@@ -762,14 +1512,31 @@ export const postThreadArchive: Handler = async ({ deps, params, req }) =>
     ),
   );
 
-export const deleteThread: Handler = async ({ deps, params, req }) =>
-  ok(
+const EXPECTED_THREAD_ID_RE = /^[\x21-\x7e]{1,128}$/;
+
+export const deleteThread: Handler = async ({ deps, params, req }) => {
+  const hasExpectedThreadId = Object.prototype.hasOwnProperty.call(
+    req.query,
+    "expectedThreadId",
+  );
+  let expectedThreadId: string | undefined;
+  if (hasExpectedThreadId) {
+    const raw = req.query.expectedThreadId;
+    if (typeof raw !== "string" || !EXPECTED_THREAD_ID_RE.test(raw)) {
+      return fail(400, "invalid expectedThreadId");
+    }
+    expectedThreadId = raw;
+  }
+  return ok(
     await requireCommands(deps).submit<null>(
       COMMAND_KINDS.threadDelete,
-      { name: params.name! },
+      expectedThreadId === undefined
+        ? { name: params.name! }
+        : { name: params.name!, expectedThreadId },
       req.caller,
     ),
   );
+};
 
 export const patchThread: Handler = async ({ deps, params, ...rest }) => {
   const { name: newName } = parseBody({ deps, params, ...rest }, renameThreadSchema);
@@ -798,6 +1565,51 @@ export const getThreadHeader: Handler = async ({ deps, params }) => {
 
 export const postThreadMember: Handler = async ({ deps, params, ...rest }) => {
   const { member } = parseBody({ deps, params, ...rest }, addThreadMemberSchema);
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  if (peerBus) {
+    try {
+      const remote = await peerBus.resolveRemoteMember(member);
+      if (remote) {
+        if (!remote.linkExists) {
+          return fail(404, `unknown peer node: ${remote.node}`, "not_found");
+        }
+        peerBus.assertPeerReachable(remote.node);
+        // Check prior local membership so compensation only undoes a change this request actually
+        // made; never turn a DB read failure into assumed absence.
+        const beforeThread = deps.canonicalDb
+          ? await canonicalThreadMembers(await deps.canonicalDb(), params.name!).catch(() => null)
+          : null;
+        const alreadyMember = beforeThread ? beforeThread.members.includes(remote.qualifiedName) : null;
+        // Authorize and durably admit local membership FIRST before triggering remote side effects.
+        const admitted = await requireCommands(deps).submit<null>(
+          COMMAND_KINDS.threadAddMember,
+          { name: params.name!, member: remote.qualifiedName },
+          rest.req.caller,
+        );
+        try {
+          await peerBus.syncRemoteThreadMember("add", params.name!, remote, rest.req.caller?.name);
+        } catch (syncError) {
+          if (alreadyMember === false) {
+            // Compensate locally ONLY when prior membership was positively observed as absent.
+            await requireCommands(deps)
+              .submit<null>(
+                COMMAND_KINDS.threadRemoveMember,
+                { name: params.name!, member: remote.qualifiedName },
+                rest.req.caller,
+              )
+              .catch(() => undefined);
+          }
+          throw syncError;
+        }
+        return ok(admitted, 201);
+      }
+    } catch (error) {
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+  }
   return ok(
     await requireCommands(deps).submit<null>(
       COMMAND_KINDS.threadAddMember,
@@ -808,14 +1620,59 @@ export const postThreadMember: Handler = async ({ deps, params, ...rest }) => {
   );
 };
 
-export const deleteThreadMember: Handler = async ({ deps, params, req }) =>
-  ok(
+export const deleteThreadMember: Handler = async ({ deps, params, req }) => {
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  if (peerBus) {
+    try {
+      const remote = await peerBus.resolveRemoteMember(params.member!);
+      if (remote) {
+        if (remote.linkExists && (await peerBus.isThreadSharedWithPeer(params.name!, remote.node))) {
+          peerBus.assertPeerReachable(remote.node);
+        }
+        // Check prior local membership so compensation only restores a member this request
+        // positively removed; never turn a DB read failure into assumed membership.
+        const beforeThread = deps.canonicalDb
+          ? await canonicalThreadMembers(await deps.canonicalDb(), params.name!).catch(() => null)
+          : null;
+        const wasMember = beforeThread ? beforeThread.members.includes(remote.qualifiedName) : null;
+        // Authorize and durably admit local removal FIRST before triggering remote side effects.
+        const removed = await requireCommands(deps).submit<null>(
+          COMMAND_KINDS.threadRemoveMember,
+          { name: params.name!, member: remote.qualifiedName },
+          req.caller,
+        );
+        try {
+          await peerBus.syncRemoteThreadMember("remove", params.name!, remote, req.caller?.name);
+        } catch (syncError) {
+          if (wasMember === true) {
+            // Compensate locally ONLY when prior membership was positively observed as present.
+            await requireCommands(deps)
+              .submit<null>(
+                COMMAND_KINDS.threadAddMember,
+                { name: params.name!, member: remote.qualifiedName },
+                req.caller,
+              )
+              .catch(() => undefined);
+          }
+          throw syncError;
+        }
+        return ok(removed);
+      }
+    } catch (error) {
+      if (error instanceof PeerLinkError) {
+        return fail(error.status, error.message, error.code);
+      }
+      throw error;
+    }
+  }
+  return ok(
     await requireCommands(deps).submit<null>(
       COMMAND_KINDS.threadRemoveMember,
       { name: params.name!, member: params.member! },
       req.caller,
     ),
   );
+};
 
 // --- topics / pubsub ---
 
@@ -977,6 +1834,93 @@ export const postTransportSecret: Handler = async ({ deps, ...rest }) => {
 export const deleteTransportSecret: Handler = async ({ deps, params }) => {
   if (!deps.canonicalDb) throw new GatewayError(503, "canonical Gateway store is unavailable");
   return ok(await removeTransportSecret(await deps.canonicalDb(), params.key ?? ""));
+};
+
+function mapDaemonQueryError(err: unknown): GatewayError {
+  if (err instanceof GatewayError) return err;
+  const code =
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "number"
+      ? (err as { code: number }).code
+      : 503;
+  const message = err instanceof Error ? err.message : "daemon query failed";
+  return new GatewayError(code, message);
+}
+
+function parseAgentMemoryId(raw: string | undefined): string {
+  if (!raw || !AGENT_MEMORY_ID_RE.test(raw)) {
+    throw new ValidationError(
+      `invalid agentId ${JSON.stringify(raw ?? "")}: must match ^[a-zA-Z0-9_-]{1,256}$`,
+    );
+  }
+  return raw;
+}
+
+export const getAdminAgentMemory: Handler = async ({ deps }) => {
+  if (!deps.daemonQuery) {
+    throw new GatewayError(503, "daemon IPC query is unavailable");
+  }
+  try {
+    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
+export const putAdminAgentMemory: Handler = async ({ deps, ...rest }) => {
+  if (!deps.daemonQuery) {
+    throw new GatewayError(503, "daemon IPC query is unavailable");
+  }
+  const body = parseBody({ deps, ...rest }, agentMemorySettingsSchema);
+  try {
+    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
+export const getAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+  if (!deps.daemonQuery) {
+    throw new GatewayError(503, "daemon IPC query is unavailable");
+  }
+  const agentId = parseAgentMemoryId(params.agentId);
+  try {
+    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
+export const putAdminAgentMemoryAgent: Handler = async ({ deps, params, ...rest }) => {
+  if (!deps.daemonQuery) {
+    throw new GatewayError(503, "daemon IPC query is unavailable");
+  }
+  const agentId = parseAgentMemoryId(params.agentId);
+  const body = parseBody({ deps, params, ...rest }, agentMemoryAgentOverrideSchema);
+  try {
+    return ok(
+      await deps.daemonQuery("local.settings.agentMemory.setAgent", {
+        agentId,
+        ...body,
+      }),
+    );
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
+export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+  if (!deps.daemonQuery) {
+    throw new GatewayError(503, "daemon IPC query is unavailable");
+  }
+  const agentId = parseAgentMemoryId(params.agentId);
+  try {
+    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
 };
 
 // --- notification source management ---
@@ -1143,3 +2087,874 @@ function sourcePushCaller(name: string): GatewayCallerIdentity {
     runtimeId: `source:${name}`,
   };
 }
+
+// --- peer links (two-node Gateway federation) ---
+
+export const getLinks: Handler = async ({ deps }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (manager) {
+    const links = await manager.listLinks();
+    return ok({
+      node: manager.localNodeName,
+      ownerName: manager.localOwnerName,
+      fingerprint: manager.localFingerprint,
+      links: links.map((link) => ({
+        ...link,
+        inUse: manager.getActiveSessionPresence({ node: link.node }),
+      })),
+    });
+  }
+  if (!deps.canonicalDb) {
+    return fail(503, "Gateway peer link store is unavailable", "service_unavailable");
+  }
+  const db = await deps.canonicalDb();
+  return ok({ links: await listPeerLinks(db) });
+};
+
+export const getLinkDetail: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  if (!deps.canonicalDb) {
+    return fail(503, "Gateway peer link store is unavailable", "service_unavailable");
+  }
+  const db = await deps.canonicalDb();
+  const link = await getPeerLink(db, node);
+  if (!link) return fail(404, `peer link not found: ${node}`, "not_found");
+  const [grants, sharedThreads, remoteAgents] = await Promise.all([
+    manager.listGrants(node),
+    listPeerSharedThreads(db, node),
+    listProjectedRemoteAgents(db, { node }),
+  ]);
+  return ok({
+    link,
+    grants,
+    sharedThreads,
+    remoteAgents,
+    inUse: manager.getActiveSessionPresence({ node }),
+  });
+};
+
+export const postLinkApprove: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  try {
+    const link = await manager.approveLink(node);
+    return ok({ ok: true, link });
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const postLinkRefuse: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  try {
+    const link = await manager.refuseLink(node);
+    return ok({ ok: true, link });
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const postPeerInvitePreview: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerInviteInspectSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const inspected = await manager.inspectInviteToken(body.token);
+  if (inspected.status === "invalid") {
+    return fail(400, "peer invite is invalid", "invite_malformed");
+  }
+  return ok(inspected);
+};
+
+export const postLinkAcceptPreview: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerInvitePreviewSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  try {
+    const preview = await manager.previewInvite(body);
+    return ok(preview);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const postLink: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerLinkUpsertSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  try {
+    const mode = body.mode ?? "owner";
+    if (body.url) {
+      const result = await manager.addOutboundLink(body.node, body.url, body.token!, mode);
+      return ok({ ...result, localNode: manager.localNodeName }, 201);
+    }
+    const result = await manager.createInboundLink(body.node, body.token, mode);
+    return ok({ ...result, localNode: manager.localNodeName }, 201);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const getLinkInvites: Handler = async ({ deps }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  return ok({ node: manager.localNodeName, invites: await manager.listInvites() });
+};
+
+export const postLinkInvite: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerInviteCreateSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  try {
+    const result = await manager.createInvite({
+      ...body,
+      ownerName: body.ownerName,
+    });
+    return ok({ ...result, localNode: manager.localNodeName }, 201);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const deleteLinkInvite: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const inviteId = params.inviteId?.trim() ?? "";
+  if (!inviteId) return fail(400, "inviteId is required", "bad_request");
+  const revoked = await manager.revokeInvite(inviteId);
+  if (!revoked) return fail(404, `peer invite not found or already used: ${inviteId}`, "not_found");
+  return ok({ ok: true, inviteId });
+};
+
+export const postLinkAccept: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerInviteAcceptSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  try {
+    const result = await manager.acceptInvite(body);
+    return ok({ ...result, localNode: manager.localNodeName }, 201);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const getLinkGrants: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  return ok({ node, grants: await manager.listGrants(node) });
+};
+
+export const postLinkGrant: Handler = async ({ deps, params, ...rest }) => {
+  const body = parseBody({ deps, params, ...rest }, peerGrantUpsertSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  try {
+    const grant = await manager.grantPeerAccess(node, body.subjectKind, body.subjectId, body.capabilities);
+    return ok({ grant }, 201);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const deleteLinkGrant: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  const subjectKind = params.subjectKind === "thread" ? "thread" : params.subjectKind === "agent" ? "agent" : null;
+  const subjectId = params.subjectId?.trim() ?? "";
+  if (!node || !subjectKind || !subjectId) {
+    return fail(400, "node, subjectKind (agent|thread), and subjectId are required", "bad_request");
+  }
+  const revoked = await manager.revokePeerAccess(node, subjectKind, subjectId);
+  if (!revoked) return fail(404, `peer grant not found: ${node}/${subjectKind}/${subjectId}`, "not_found");
+  return ok({ ok: true, node, subjectKind, subjectId });
+};
+
+export const deleteLinkGrantsAll: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  try {
+    const revokedCount = await manager.revokeAllPeerAccess(node);
+    return ok({ ok: true, node, revokedCount });
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const getSessionPresence: Handler = async ({ deps, params, req }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  const sessionId = params.id?.trim() ?? "";
+  const agentId = req.query.agentId?.trim() || undefined;
+  if (!sessionId) return fail(400, "sessionId is required", "bad_request");
+  if (!manager) {
+    return ok({ sessionId, inUse: [], lastPrompter: null });
+  }
+  const inUse = manager.getActiveSessionPresence({ sessionId, ...(agentId ? { agentId } : {}) });
+  const lastPrompter = agentId ? manager.getLastPrompter(agentId, sessionId) ?? null : null;
+  return ok({ sessionId, inUse, lastPrompter });
+};
+
+export const getSessionHitlStatus: Handler = async ({ deps, params, req }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  const sessionId = params.id?.trim() ?? "";
+  const agentId = req.query.agentId?.trim() || undefined;
+  const hasNodeParam = Object.prototype.hasOwnProperty.call(req.query, "node");
+  const node = hasNodeParam ? (req.query.node ?? "") : undefined;
+  if (!sessionId) return fail(400, "sessionId is required", "bad_request");
+  const db = deps.canonicalDb ? await deps.canonicalDb() : undefined;
+  if (hasNodeParam && (!db || !manager)) {
+    return fail(503, "remote session directory is unavailable", "service_unavailable");
+  }
+  if (hasNodeParam && !isValidNodeName((node ?? "").trim().toLowerCase())) {
+    return fail(400, "invalid node parameter", "bad_request");
+  }
+  if (manager && db) {
+    const resolved = await resolveRemoteSessionTarget(db, { sessionId, agentId, node });
+    if (resolved && "notFound" in resolved) {
+      return fail(404, resolved.notFound, "not_found");
+    }
+    if (resolved && "target" in resolved) {
+      const authz = authorizeOriginRemoteSessionCaller(
+        req.caller,
+        manager.localNodeName,
+        "session.read",
+      );
+      if (!authz.ok) {
+        return fail(authz.status, authz.message, authz.code);
+      }
+      const res = await proxyRemoteSessionHitlStatus(manager, resolved.target, authz.peerCaller);
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        const err = (body as { error?: { code?: string; message?: string } } | null)?.error;
+        return fail(res.status, err?.message ?? "remote hitl status failed", err?.code ?? "peer_error");
+      }
+      return ok(body);
+    }
+  }
+  if (!db) {
+    return fail(503, "agent directory is unavailable", "service_unavailable");
+  }
+  if (!req.caller) {
+    return fail(401, "not logged in", "unauthorized");
+  }
+  const target = await canonicalAgentSessionTarget(db, {
+    sessionId,
+    ...(agentId ? { agentId, exact: true } : {}),
+  }).catch(() => undefined);
+  if (!target?.sessionId || target.sessionId !== sessionId) {
+    return fail(404, "agent session not found", "not_found");
+  }
+  const grants = await canonicalAgentAccessGrantsByAgentId(db, target.owner.agentId).catch(() => []);
+  const permitted = boundAcpGrants(grants, req.caller, false);
+  if (!canObserveAgentSession(target.owner, req.caller, permitted)) {
+    return fail(403, "agent session access required", "forbidden");
+  }
+  const observedRuntimeId = await canonicalSessionRuntimeId(
+    db,
+    target.owner.agentId,
+    sessionId,
+  ).catch(() => undefined);
+  const runtimeId = observedRuntimeId ?? target.runtimeId ?? sessionId;
+  const hookDecisions = deps.hookDecisions;
+  if (!hookDecisions) {
+    return fail(503, "hook decisions service is unavailable", "hitl_status_unavailable");
+  }
+  let listed: Array<Record<string, unknown>>;
+  try {
+    const raw = await hookDecisions.list(sessionId);
+    if (!Array.isArray(raw)) {
+      return fail(503, "hook decisions returned invalid payload", "hitl_status_unavailable");
+    }
+    listed = raw as Array<Record<string, unknown>>;
+  } catch (error) {
+    return fail(
+      503,
+      error instanceof Error ? error.message : "hook decisions service is unavailable",
+      "hitl_status_unavailable",
+    );
+  }
+  const pendingCount = listed.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const rec = item as Record<string, unknown>;
+    if (rec.sessionId !== sessionId) return false;
+    if (rec.runtimeId !== runtimeId) return false;
+    if (rec.agentId !== undefined && rec.agentId !== target.owner.agentId) return false;
+    return true;
+  }).length;
+  return ok({
+    state: pendingCount > 0 ? "waiting_on_owner" : "idle",
+    ownerName: manager?.localOwnerName ?? "operator",
+    pendingCount,
+    updatedAt: Date.now(),
+  });
+};
+
+export const deleteLink: Handler = async ({ deps, params }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  const removed = await manager.removeLink(node);
+  if (!removed) return fail(404, `peer link not found: ${node}`, "not_found");
+  return ok({ ok: true, node });
+};
+
+export const getLinkThreads: Handler = async ({ deps, params }) => {
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  if (!peerBus) {
+    return fail(503, "Gateway peer bus bridge is unavailable", "service_unavailable");
+  }
+  try {
+    return ok(await peerBus.listSharedThreads(params.node ?? ""));
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const postLinkThread: Handler = async ({ deps, params, ...rest }) => {
+  const { thread } = parseBody({ deps, params, ...rest }, peerSharedThreadSchema);
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  if (!peerBus) {
+    return fail(503, "Gateway peer bus bridge is unavailable", "service_unavailable");
+  }
+  try {
+    return ok(await peerBus.shareThread(params.node ?? "", thread, rest.req.caller?.name), 201);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+export const deleteLinkThread: Handler = async ({ deps, params }) => {
+  const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
+  if (!peerBus) {
+    return fail(503, "Gateway peer bus bridge is unavailable", "service_unavailable");
+  }
+  try {
+    return ok(await peerBus.unshareThread(params.node ?? "", params.thread ?? ""));
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code);
+    }
+    throw error;
+  }
+};
+
+// --- peer relay (opt-in byte-splice relay for NATed peer links) ---
+
+export const postRelayMember: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerRelayMemberCreateSchema);
+  const relay = deps.peerRelay?.() ?? gatewayPeerRelay();
+  if (relay) {
+    return ok(await relay.createMember(body.label), 201);
+  }
+  if (!deps.canonicalDb) {
+    return fail(503, "Gateway peer relay store is unavailable", "service_unavailable");
+  }
+  const db = await deps.canonicalDb();
+  return ok(await createPeerRelayMember(db, { label: body.label, now: deps.now?.() }), 201);
+};
+
+export const getRelayMembers: Handler = async ({ deps }) => {
+  const relay = deps.peerRelay?.() ?? gatewayPeerRelay();
+  if (relay) {
+    return ok({ members: await relay.listMembers() });
+  }
+  if (!deps.canonicalDb) {
+    return fail(503, "Gateway peer relay store is unavailable", "service_unavailable");
+  }
+  const db = await deps.canonicalDb();
+  return ok({ members: await listPeerRelayMembers(db) });
+};
+
+export const deleteRelayMember: Handler = async ({ deps, params }) => {
+  const memberId = params.id?.trim() ?? "";
+  if (!memberId) return fail(400, "relay member id is required", "bad_request");
+  const relay = deps.peerRelay?.() ?? gatewayPeerRelay();
+  let member;
+  if (relay) {
+    member = await relay.revokeMember(memberId);
+  } else if (deps.canonicalDb) {
+    const db = await deps.canonicalDb();
+    member = await revokePeerRelayMember(db, memberId, deps.now?.());
+  } else {
+    return fail(503, "Gateway peer relay store is unavailable", "service_unavailable");
+  }
+  if (!member) {
+    return fail(404, `relay member not found: ${memberId}`, "not_found");
+  }
+  return ok({ ok: true, member });
+};
+
+export const getRelayStatus: Handler = async ({ deps }) => {
+  const relay = deps.peerRelay?.() ?? gatewayPeerRelay();
+  return ok(relay ? relay.getStats() : emptyPeerRelayStats(false));
+};
+
+// ── MCP hub provider registry proxy (`/mcp/providers`) ───────────────────────
+// Thin translators over `deps.mcpHub`, which binds each provider to the Principal that
+// registered it and keeps hub/provider tokens server-side. Order: credential cap (mcp:provide)
+// → ACL `provide` on the provider id → hub; per-provider ownership is enforced by the client.
+// Refusals by scope, ACL or ownership are recorded in the denial log.
+type McpHubCall = (hub: McpHubClient, caller: GatewayCallerIdentity) => Promise<ApiResponse>;
+
+async function withMcpHub(ctx: HandlerCtx, providerId: unknown, call: McpHubCall): Promise<ApiResponse> {
+  const caller = ctx.req.caller;
+  if (!caller) return fail(401, "missing or invalid Principal");
+  const resource = typeof providerId === "string" ? providerId.slice(0, 64) : "";
+  if (!principalHasMcpScope(caller, MCP_PROVIDE_SCOPE)) {
+    await recordMcpDenial(ctx.deps.mcpAcl, caller, resource, "provide", "scope");
+    return fail(403, `missing required scope: ${MCP_PROVIDE_SCOPE}`, "forbidden");
+  }
+  if (typeof providerId !== "string" || !PROVIDER_ID_PATTERN.test(providerId)) {
+    return fail(400, "provider id must match ^[a-z][a-z0-9_]{0,31}$");
+  }
+  let access: McpAccess;
+  try {
+    access = await loadMcpAccess(ctx.deps, caller);
+  } catch {
+    return fail(503, "MCP access control list is unavailable", "mcp_acl_unavailable");
+  }
+  const decision = access.decide("provide", { type: "provider", provider: providerId });
+  if (decision.decision !== "allow") {
+    await recordMcpDenial(ctx.deps.mcpAcl, caller, providerId, "provide", "acl", decision.decidedBy);
+    return fail(403, `not allowed to provide '${providerId}'`, "forbidden");
+  }
+  if (!ctx.deps.mcpHub) return fail(503, "MCP hub is not configured or not running", "mcp_hub_unavailable");
+  let res: ApiResponse;
+  try {
+    res = await call(ctx.deps.mcpHub, caller);
+  } catch (err) {
+    if (err instanceof McpHubUnavailableError) return mcpHubUnavailableResponse(err);
+    throw err;
+  }
+  // 403 (another Principal's provider) and 409 provider_conflict are ownership refusals.
+  const code = (res.body as { error?: { code?: unknown } } | null)?.error?.code;
+  if (res.status === 403 || (res.status === 409 && code === "provider_conflict")) {
+    await recordMcpDenial(ctx.deps.mcpAcl, caller, providerId, "provide", "owner");
+  }
+  return res;
+}
+
+function bodyProviderId(body: unknown): unknown {
+  return body && typeof body === "object" && !Array.isArray(body)
+    ? (body as Record<string, unknown>).providerId
+    : undefined;
+}
+
+export const postMcpProvider: Handler = (ctx) =>
+  withMcpHub(ctx, bodyProviderId(ctx.req.body), (hub, caller) => hub.registerProvider(caller, ctx.req.body));
+
+export const postMcpProviderHeartbeat: Handler = (ctx) =>
+  withMcpHub(ctx, ctx.params.id, (hub, caller) => hub.heartbeat(caller, ctx.params.id!, ctx.req.body));
+
+export const putMcpProviderCatalog: Handler = (ctx) =>
+  withMcpHub(ctx, ctx.params.id, (hub, caller) => hub.updateCatalog(caller, ctx.params.id!, ctx.req.body));
+
+export const deleteMcpProvider: Handler = (ctx) =>
+  withMcpHub(ctx, ctx.params.id, (hub, caller) => hub.unregister(caller, ctx.params.id!, ctx.req.query));
+
+export const postMcpProviderPoll: Handler = (ctx) =>
+  withMcpHub(ctx, ctx.params.id, (hub, caller) => hub.poll(caller, ctx.params.id!, ctx.req.body, ctx.req.query));
+
+export const postMcpProviderResult: Handler = (ctx) =>
+  withMcpHub(ctx, ctx.params.id, (hub, caller) =>
+    hub.submitResult(caller, ctx.params.id!, ctx.params.requestId!, ctx.req.body));
+
+// ── MCP access-control list (`/mcp/acl`) ─────────────────────────────────────
+// Local operators only (local locality + Admin tier + admin:*): a remote Admin Principal must
+// not be able to edit the ACL and authorize itself. Route policy enforces the same at the edge;
+// this check is authoritative and keeps the pure router safe on its own.
+const MCP_ACL_LIST_DEFAULT_LIMIT = 50;
+const MCP_ACL_LIST_MAX_LIMIT = 500;
+/** Preview work bound: agents × concrete resources evaluated. */
+export const MCP_ACL_PREVIEW_MAX_PAIRS = 20_000;
+const MCP_ACL_PREVIEW_MAX_AGENTS = 2_000;
+
+function mcpAclOperatorFailure(caller: GatewayCallerIdentity | undefined): ApiResponse | undefined {
+  if (!caller) return fail(401, "missing or invalid Principal");
+  if (!principalMeetsTier(caller, Tier.Admin) || !principalHasScope(caller, "admin:*")) {
+    return fail(403, "requires admin tier and admin:* scope", "forbidden");
+  }
+  if ((caller.locality ?? Locality.Local) !== Locality.Local) {
+    return fail(403, "requires a local operator", "forbidden");
+  }
+  // Same operator notion as the metadata.role guard: a local human, never an agent, even an
+  // Admin-tier agent holding admin:*, so no agent can edit the ACL to grant itself access.
+  if (!isLocalOperator(caller)) {
+    return fail(403, "requires a local human operator", "forbidden");
+  }
+  return undefined;
+}
+
+function mcpAclUnavailable(): ApiResponse {
+  return fail(503, "MCP access control list is not configured", "mcp_acl_unavailable");
+}
+
+function listLimit(raw: string | undefined): number | ApiResponse {
+  if (raw === undefined) return MCP_ACL_LIST_DEFAULT_LIMIT;
+  if (!/^[0-9]{1,4}$/.test(raw) || Number(raw) < 1 || Number(raw) > MCP_ACL_LIST_MAX_LIMIT) {
+    return fail(400, `limit must be an integer from 1 to ${MCP_ACL_LIST_MAX_LIMIT}`);
+  }
+  return Number(raw);
+}
+
+export const getMcpAcl: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
+  const state = await ctx.deps.mcpAcl.get();
+  return ok({ revision: state.revision, acl: state.acl, isDefault: state.isDefault });
+};
+
+export const putMcpAcl: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
+  const body = parseBody(ctx, mcpAclPutSchema);
+  const result = await ctx.deps.mcpAcl.put(
+    body.acl as McpAclDocument,
+    body.expectedRevision,
+    mcpAclActor(ctx.req.caller!),
+  );
+  if (!result.ok) {
+    return fail(409, `ACL revision is ${result.currentRevision}, not ${body.expectedRevision}`, "revision_conflict", {
+      currentRevision: result.currentRevision,
+    });
+  }
+  return ok({ revision: result.state.revision, acl: result.state.acl, changes: result.changes });
+};
+
+export const getMcpAclAudit: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
+  const limit = listLimit(ctx.req.query.limit);
+  if (typeof limit !== "number") return limit;
+  const includeDoc = ctx.req.query.includeDoc === "true";
+  const rows = await ctx.deps.mcpAcl.audit(limit);
+  return ok({
+    entries: rows.map((row) => ({
+      revision: row.revision,
+      actor: row.actor,
+      at: row.at,
+      changes: row.changes,
+      ...(includeDoc ? { acl: row.acl } : {}),
+    })),
+  });
+};
+
+export const getMcpAclDenials: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
+  const limit = listLimit(ctx.req.query.limit);
+  if (typeof limit !== "number") return limit;
+  const subject = ctx.req.query.subject;
+  if (subject !== undefined && (!subject || subject.length > 300)) return fail(400, "subject must be 1-300 characters");
+  return ok({ entries: await ctx.deps.mcpAcl.denials({ limit, ...(subject ? { subject } : {}) }) });
+};
+
+const ACL_SUBJECT_PATTERN = /^(agent|principal):(.+)$/;
+/** Concrete targets (and the actions that apply) for a resource string, or null when none. */
+function concreteTarget(resource: string): { target: McpAclTarget; actions: McpAclAction[] } | null {
+  const kind = mcpAclResourceKind(resource);
+  if (kind === "tool") return { target: { type: "tool", name: resource }, actions: ["list", "call"] };
+  if (kind === "provider") return { target: { type: "provider", provider: resource }, actions: ["provide"] };
+  return null;
+}
+
+/** Hub tool names (hub-local `<provider>__<tool>` only), or undefined when the hub is unusable. */
+async function currentHubTools(ctx: HandlerCtx): Promise<string[] | undefined> {
+  if (!ctx.deps.mcpHub || !ctx.req.caller) return undefined;
+  try {
+    return (await ctx.deps.mcpHub.listTools(ctx.req.caller))
+      .map((tool) => tool.name)
+      .filter((name) => isHubToolName(name));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What one subject may do under the current ACL, with the deciding entry and every matching
+ * entry (`considered`) per concrete resource/action, so Lens can explain why a tool is or is
+ * not visible. With `action` (and `resource`), answers that single decision.
+ */
+export const getMcpAclEffective: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
+  const q = ctx.req.query;
+
+  const subject = q.subject ?? "";
+  const match = ACL_SUBJECT_PATTERN.exec(subject);
+  const idOk = match && (match[1] === "agent"
+    ? MCP_ACL_AGENT_ID_PATTERN.test(match[2]!)
+    : MCP_ACL_PRINCIPAL_ID_PATTERN.test(match[2]!));
+  if (!match || !idOk) return fail(400, "subject must be agent:<agentId> or principal:<principalId>");
+  const isAgentSubject = match[1] === "agent";
+
+  const assumed: Record<string, string> = {};
+  const pick = <T extends string>(key: "kind" | "locality" | "tier", values: readonly T[], fallback: T): T | null => {
+    const value = q[key];
+    if (value === undefined) {
+      assumed[key] = fallback;
+      return fallback;
+    }
+    return (values as readonly string[]).includes(value) ? (value as T) : null;
+  };
+  const kind = pick("kind", Object.values(Kind), isAgentSubject ? Kind.Agent : Kind.Human);
+  const locality = pick("locality", Object.values(Locality), Locality.Local);
+  const tier = pick("tier", Object.values(Tier), Tier.Agent);
+  if (!kind || !locality || !tier) return fail(400, "kind, locality or tier is not a known value");
+
+  const facts: McpAclSubjectFacts = {
+    ...(isAgentSubject ? { agentId: match[2]! } : { principalId: match[2]! }),
+    kind,
+    locality,
+    tier,
+  };
+  let role: string | undefined;
+  let roleSource: "override" | "metadata" | null = null;
+  if (q.role !== undefined) {
+    if (q.role !== "" && !normalizeRoleId(q.role)) return fail(400, "role must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$");
+    role = q.role || undefined;
+    roleSource = "override";
+  } else if (isLocalAgent(facts) && facts.agentId && ctx.deps.mcpRoles) {
+    role = normalizeRoleId(await ctx.deps.mcpRoles({ name: "", project: "", agentId: facts.agentId, kind, locality, tier }));
+    roleSource = role ? "metadata" : null;
+  }
+  // Roles count for local agents only.
+  if (role && isLocalAgent(facts)) facts.role = role;
+  else role = undefined;
+
+  const state = await ctx.deps.mcpAcl.get();
+  const doc = state.acl;
+  const decide = (action: McpAclAction, target: McpAclTarget) =>
+    evaluateMcpAcl(doc, facts, action, target, { isDefault: state.isDefault });
+  const head = {
+    subject,
+    revision: state.revision,
+    isDefault: state.isDefault,
+    assumed,
+    role: role ?? null,
+    roleSource: role ? roleSource : null,
+  };
+
+  // Single-decision form.
+  if (q.action !== undefined) {
+    const action = q.action as McpAclAction;
+    if (!["list", "call", "provide"].includes(action)) return fail(400, "action must be list, call or provide");
+    const concrete = q.resource !== undefined ? concreteTarget(q.resource) : null;
+    if (!concrete || !concrete.actions.includes(action)) {
+      return fail(400, action === "provide"
+        ? "resource must be a provider id for provide"
+        : "resource must be a <provider>__<tool> name for list or call");
+    }
+    const decision = decide(action, concrete.target);
+    return ok({ ...head, resource: q.resource, action, ...decision });
+  }
+
+  const entries = doc.entries
+    .map((entry, index) => ({ index, ...entry, effect: entry.effect ?? "allow" }))
+    .filter((entry) => mcpAclSubjectMatches(doc, entry.subject, facts));
+  const resourcesFor = (action: McpAclAction, effect: "allow" | "deny") =>
+    [...new Set(entries.filter((e) => e.effect === effect && e.actions.includes(action)).map((e) => e.resource))];
+
+  // Concrete targets: exact resources named in the subject's entries, the optional
+  // `resource=` query, and (when reachable) the hub's current tools and their providers.
+  const targets = new Map<string, { target: McpAclTarget; actions: McpAclAction[] }>();
+  const addTarget = (resource: string) => {
+    const concrete = concreteTarget(resource);
+    if (concrete) targets.set(resource, concrete);
+  };
+  for (const entry of entries) addTarget(entry.resource);
+  if (q.resource !== undefined) {
+    if (!concreteTarget(q.resource)) return fail(400, "resource must be a provider id or a <provider>__<tool> name");
+    addTarget(q.resource);
+  }
+  const hubToolNames = await currentHubTools(ctx);
+  for (const name of hubToolNames ?? []) {
+    addTarget(name);
+    addTarget(name.split("__")[0]!);
+  }
+  const decisions = [...targets.keys()].sort().flatMap((resource) => {
+    const { target, actions } = targets.get(resource)!;
+    return actions.map((action) => ({ resource, action, ...decide(action, target) }));
+  });
+
+  return ok({
+    ...head,
+    groups: mcpAclMatchedGroups(doc, facts),
+    entries,
+    list: resourcesFor("list", "allow"),
+    call: resourcesFor("call", "allow"),
+    provide: resourcesFor("provide", "allow"),
+    deny: {
+      list: resourcesFor("list", "deny"),
+      call: resourcesFor("call", "deny"),
+      provide: resourcesFor("provide", "deny"),
+    },
+    decisions,
+    ...(hubToolNames
+      ? {
+          tools: {
+            list: hubToolNames.filter((name) => decide("list", { type: "tool", name }).decision === "allow"),
+            call: hubToolNames.filter((name) => decide("call", { type: "tool", name }).decision === "allow"),
+          },
+        }
+      : { hub: "unavailable" }),
+  });
+};
+
+/**
+ * What a proposed ACL and/or role switch would change for every known local agent, over the
+ * hub's current providers and tools (basis "hub") or, when the hub is unavailable, every concrete
+ * resource named in the current and proposed documents (basis "acl"). Nothing is stored.
+ */
+export const postMcpAclPreview: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
+  const body = parseBody(ctx, mcpAclPreviewSchema);
+  const current = await ctx.deps.mcpAcl.get();
+  const proposed = (body.acl as McpAclDocument | undefined) ?? current.acl;
+  const proposedIsDefault = body.acl ? false : current.isDefault;
+  const roleOverrides = body.roles ?? {};
+
+  const known = await ctx.deps.mcpAcl.knownAgents(MCP_ACL_PREVIEW_MAX_AGENTS + 1);
+  let truncated = known.length > MCP_ACL_PREVIEW_MAX_AGENTS;
+  const agents = new Map(known.slice(0, MCP_ACL_PREVIEW_MAX_AGENTS).map((a) => [a.agentId, a]));
+  for (const agentId of Object.keys(roleOverrides).sort()) {
+    if (!agents.has(agentId)) agents.set(agentId, { agentId, tier: Tier.Agent });
+  }
+
+  const targets = new Map<string, { target: McpAclTarget; actions: McpAclAction[] }>();
+  const addTarget = (resource: string) => {
+    const concrete = concreteTarget(resource);
+    if (concrete) targets.set(resource, concrete);
+  };
+  const hubToolNames = await currentHubTools(ctx);
+  const basis = hubToolNames ? "hub" : "acl";
+  if (hubToolNames) {
+    for (const name of hubToolNames) {
+      addTarget(name);
+      addTarget(name.split("__")[0]!);
+    }
+  } else {
+    for (const entry of [...current.acl.entries, ...proposed.entries]) addTarget(entry.resource);
+  }
+  const resources = [...targets.keys()].sort();
+
+  const changes: Array<{
+    subject: string; resource: string; action: McpAclAction;
+    from: "allow" | "deny"; to: "allow" | "deny";
+  }> = [];
+  let pairs = 0;
+  outer: for (const agent of [...agents.values()].sort((a, b) => a.agentId.localeCompare(b.agentId))) {
+    const base = { agentId: agent.agentId, kind: Kind.Agent, locality: Locality.Local, tier: agent.tier };
+    const before: McpAclSubjectFacts = agent.role ? { ...base, role: agent.role } : base;
+    const override = Object.prototype.hasOwnProperty.call(roleOverrides, agent.agentId)
+      ? roleOverrides[agent.agentId]
+      : undefined;
+    const afterRole = override === undefined ? agent.role : override ?? undefined;
+    const after: McpAclSubjectFacts = afterRole ? { ...base, role: afterRole } : base;
+    for (const resource of resources) {
+      if (++pairs > MCP_ACL_PREVIEW_MAX_PAIRS) {
+        truncated = true;
+        break outer;
+      }
+      const { target, actions } = targets.get(resource)!;
+      for (const action of actions) {
+        const from = evaluateMcpAcl(current.acl, before, action, target, { isDefault: current.isDefault }).decision;
+        const to = evaluateMcpAcl(proposed, after, action, target, { isDefault: proposedIsDefault }).decision;
+        if (from !== to) changes.push({ subject: `agent:${agent.agentId}`, resource, action, from, to });
+      }
+    }
+  }
+
+  return ok({
+    basis,
+    revision: current.revision,
+    agents: agents.size,
+    resources: resources.length,
+    changes,
+    counts: {
+      losing: changes.filter((c) => c.to === "deny").length,
+      gaining: changes.filter((c) => c.to === "allow").length,
+    },
+    truncated,
+  });
+};
