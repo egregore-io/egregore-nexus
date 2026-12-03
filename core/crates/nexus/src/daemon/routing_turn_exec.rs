@@ -13,7 +13,8 @@ use async_trait::async_trait;
 
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::{
-    AgentTurnExecutionPort, ContractError, EventSink, InjectResult, PortResult,
+    AgentTurnExecutionPort, ContractError, EventSink, InjectError, InjectResult, InputHealth,
+    PortResult,
 };
 use nexus_contracts::{
     NexusBatch, RemoveRequest, RemoveResponse, SpawnRequest, SpawnResponse, SteerCapability,
@@ -21,15 +22,32 @@ use nexus_contracts::{
 };
 use nexus_harness_codex::CodexAppServerTransport;
 
-use crate::daemon::pty_transport::PtyTransport;
+use crate::daemon::pty_supervisor::PtySupervisor;
+use crate::daemon::pty_transport::{configuration_outcome_unknown, PtyTransport};
 
-/// Routes each injected turn to the correct backend by checking bindings in priority order:
-/// codex app-server → PTY/tmux → headless ACP. All three backends co-exist
-/// in the daemon; each session resolves at turn time.
+/// Daemon hook for app-server auth/setup state transitions observed during turn delivery.
+#[async_trait]
+pub(crate) trait CodexSetupStateHook: Send + Sync {
+    async fn on_operator_action(
+        &self,
+        session: &SessionId,
+        binding: &nexus_harness_codex::app_server::transport::CodexViewerReadiness,
+    );
+    async fn on_turn_accepted(
+        &self,
+        session: &SessionId,
+        binding: &nexus_harness_codex::app_server::transport::CodexViewerReadiness,
+    );
+}
+
+/// Text delivery and per-method configuration share existing runtime bindings. Live protocol
+/// attachment is routed independently; configuration never launches a replacement backend.
 pub struct RoutingTurnExec {
     codex: CodexAppServerTransport,
     pty: PtyTransport,
     acp: Arc<dyn AgentTurnExecutionPort>,
+    supervisor: Option<Arc<PtySupervisor>>,
+    codex_setup_hook: Arc<std::sync::OnceLock<Arc<dyn CodexSetupStateHook>>>,
 }
 
 impl RoutingTurnExec {
@@ -38,7 +56,24 @@ impl RoutingTurnExec {
         pty: PtyTransport,
         acp: Arc<dyn AgentTurnExecutionPort>,
     ) -> Self {
-        Self { codex, pty, acp }
+        Self {
+            codex,
+            pty,
+            acp,
+            supervisor: None,
+            codex_setup_hook: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub(crate) fn with_supervisor(mut self, supervisor: Arc<PtySupervisor>) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
+    pub(crate) fn codex_setup_hook_slot(
+        &self,
+    ) -> Arc<std::sync::OnceLock<Arc<dyn CodexSetupStateHook>>> {
+        self.codex_setup_hook.clone()
     }
 
     fn turn_backend(&self, recipient: &SessionId) -> &dyn AgentTurnExecutionPort {
@@ -50,14 +85,163 @@ impl RoutingTurnExec {
             self.acp.as_ref()
         }
     }
+
+    fn app_server(&self, recipient: &SessionId) -> Option<&CodexAppServerTransport> {
+        let backend = &self.codex;
+        (backend.is_bound(recipient) || backend.is_app_server_live(recipient)).then_some(backend)
+    }
+
+    fn all_transports(&self) -> [&dyn AgentTurnExecutionPort; 3] {
+        [&self.codex, &self.pty, self.acp.as_ref()]
+    }
+
+    fn configuration_route_changed(&self, recipient: &SessionId, selected_headless: bool) -> bool {
+        self.app_server(recipient).is_some() || (selected_headless && self.pty.is_bound(recipient))
+    }
+
+    fn codex_setup_screen_held(&self, recipient: &SessionId) -> bool {
+        self.supervisor
+            .as_ref()
+            .is_some_and(|supervisor| supervisor.codex_setup_screen_held(recipient))
+    }
+
+    fn capture_structured_readiness(
+        &self,
+        recipient: &SessionId,
+    ) -> Option<nexus_harness_codex::app_server::transport::CodexViewerReadiness> {
+        self.app_server(recipient)?
+            .capture_viewer_readiness(recipient)
+            .ok()
+    }
 }
 
 #[async_trait]
 impl AgentTurnExecutionPort for RoutingTurnExec {
+    /// Every transport holds input while the session has an open question or permission request
+    /// (the hook-decision broker also carries headless ACP permission requests).
+    fn bus_delivery_held(&self, recipient: &SessionId) -> bool {
+        self.supervisor
+            .as_ref()
+            .is_some_and(|supervisor| supervisor.bus_delivery_waiting_on_question(recipient))
+    }
+
+    async fn acp_state(&self, recipient: &SessionId) -> PortResult<serde_json::Value> {
+        if let Some(backend) = self.app_server(recipient) {
+            let mut state = if backend.is_bound(recipient) {
+                backend.headed_model_state(recipient).await?
+            } else {
+                serde_json::json!({"nativeSessionId": null, "methods": [], "reason": "awaiting_native_thread"})
+            };
+            state["backend"] = "headed".into();
+            state["revision"] = 0.into();
+            state["initialize"] = serde_json::Value::Null;
+            state["session"] = serde_json::Value::Null;
+            return Ok(state);
+        }
+        let input = self.pty.capture_acp_input(recipient);
+        let selected_headless = input.is_none();
+        let result = if let Some(input) = input {
+            input.acp_state().await
+        } else {
+            self.acp.acp_state(recipient).await
+        };
+        if self.configuration_route_changed(recipient, selected_headless) {
+            return Err(ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: "ACP configuration route changed during read".into(),
+            });
+        }
+        result
+    }
+
+    async fn acp_call(
+        &self,
+        recipient: &SessionId,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        if let Some(backend) = self.app_server(recipient) {
+            if method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
+                && backend.is_bound(recipient)
+            {
+                return backend
+                    .queue_model_switch(
+                        recipient,
+                        params,
+                        super::services::acp_session::capture_configure_check()?,
+                    )
+                    .await
+                    .map_err(Into::into);
+            }
+            return Err(ContractError {
+                code: nexus_contracts::codes::METHOD_NOT_FOUND,
+                message: "headed transport has no native ACP configuration API".into(),
+            }
+            .into());
+        }
+        let input = self.pty.capture_acp_input(recipient);
+        let selected_headless = input.is_none();
+        if selected_headless && method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
+            return Err(ContractError {
+                code: nexus_contracts::codes::METHOD_NOT_FOUND,
+                message: "queued native switch requires a headed binding".into(),
+            }
+            .into());
+        }
+        // Selection/preflight and captured-owner checks precede dispatch, but cannot undo a native
+        // mutation already accepted while the future was pending. Native implementations must
+        // fence their own emission boundary; no whole-operation routing lock or replay is added.
+        let result = if let Some(input) = input {
+            input.acp_call(method, params).await
+        } else {
+            self.acp.acp_call(recipient, method, params).await
+        };
+        if self.configuration_route_changed(recipient, selected_headless) {
+            return Err(configuration_outcome_unknown().into());
+        }
+        result
+    }
     async fn inject_turn(&self, recipient: &SessionId, batch: &NexusBatch) -> PortResult<()> {
-        self.turn_backend(recipient)
+        if self.bus_delivery_held(recipient) {
+            return Err(InjectError::Deferred {
+                session: recipient.clone(),
+                reason: "waiting on a question".into(),
+                retry_after_ms: Some(0),
+            }
+            .into());
+        }
+        let codex_binding = self.capture_structured_readiness(recipient);
+        if let Some(binding) = &codex_binding {
+            if self.codex_setup_screen_held(recipient) {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    hook.on_operator_action(recipient, binding).await;
+                }
+                return Err(ContractError {
+                    code: -32004,
+                    message: nexus_pty::headed_operator_action_deferred_error(
+                        nexus_pty::WAITING_FOR_SETUP,
+                    ),
+                });
+            }
+        }
+        let result = self
+            .turn_backend(recipient)
             .inject_turn(recipient, batch)
-            .await
+            .await;
+        if let Some(binding) = &codex_binding {
+            if binding.is_current() {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    match &result {
+                        Ok(()) => hook.on_turn_accepted(recipient, binding).await,
+                        Err(err) if err.message.contains("operator action required") => {
+                            hook.on_operator_action(recipient, binding).await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        result
     }
 
     async fn inject_turn_observed(
@@ -67,13 +251,80 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> InjectResult<()> {
-        self.turn_backend(recipient)
+        // A request may open while the dispatcher is persisting its pre-entry claim.
+        if self.bus_delivery_held(recipient) {
+            return Err(InjectError::Deferred {
+                session: recipient.clone(),
+                reason: "waiting on a question".into(),
+                retry_after_ms: Some(0),
+            });
+        }
+        let codex_binding = self.capture_structured_readiness(recipient);
+        if let Some(binding) = &codex_binding {
+            if self.codex_setup_screen_held(recipient) {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    hook.on_operator_action(recipient, binding).await;
+                }
+                return Err(InjectError::OperatorActionHold {
+                    session: recipient.clone(),
+                    reason: format!("operator action required: {}", nexus_pty::WAITING_FOR_SETUP),
+                    retry_after_ms: Some(10_000),
+                });
+            }
+        }
+        let result = self
+            .turn_backend(recipient)
             .inject_turn_observed(recipient, batch, events, accepted_event)
-            .await
+            .await;
+        if let Some(binding) = &codex_binding {
+            if binding.is_current() {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    match &result {
+                        Ok(()) => hook.on_turn_accepted(recipient, binding).await,
+                        Err(
+                            InjectError::OperatorAction(_)
+                            | InjectError::OperatorActionHold { .. },
+                        ) => {
+                            hook.on_operator_action(recipient, binding).await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        result
     }
 
     async fn prompt(&self, recipient: &SessionId, text: String) -> PortResult<()> {
-        self.turn_backend(recipient).prompt(recipient, text).await
+        let codex_binding = self.capture_structured_readiness(recipient);
+        if let Some(binding) = &codex_binding {
+            if self.codex_setup_screen_held(recipient) {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    hook.on_operator_action(recipient, binding).await;
+                }
+                return Err(ContractError {
+                    code: -32004,
+                    message: nexus_pty::headed_operator_action_deferred_error(
+                        nexus_pty::WAITING_FOR_SETUP,
+                    ),
+                });
+            }
+        }
+        let result = self.turn_backend(recipient).prompt(recipient, text).await;
+        if let Some(binding) = &codex_binding {
+            if binding.is_current() {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    match &result {
+                        Ok(()) => hook.on_turn_accepted(recipient, binding).await,
+                        Err(err) if err.message.contains("operator action required") => {
+                            hook.on_operator_action(recipient, binding).await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        result
     }
 
     async fn prompt_observed(
@@ -83,9 +334,120 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> PortResult<()> {
-        self.turn_backend(recipient)
+        let codex_binding = self.capture_structured_readiness(recipient);
+        if let Some(binding) = &codex_binding {
+            if self.codex_setup_screen_held(recipient) {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    hook.on_operator_action(recipient, binding).await;
+                }
+                return Err(ContractError {
+                    code: -32004,
+                    message: nexus_pty::headed_operator_action_deferred_error(
+                        nexus_pty::WAITING_FOR_SETUP,
+                    ),
+                });
+            }
+        }
+        let result = self
+            .turn_backend(recipient)
             .prompt_observed(recipient, text, events, accepted_event)
-            .await
+            .await;
+        if let Some(binding) = &codex_binding {
+            if binding.is_current() {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    match &result {
+                        Ok(()) => hook.on_turn_accepted(recipient, binding).await,
+                        Err(err) if err.message.contains("operator action required") => {
+                            hook.on_operator_action(recipient, binding).await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::BusPromptAdmission> {
+        let codex_binding = self.capture_structured_readiness(recipient);
+        if let Some(binding) = &codex_binding {
+            if self.codex_setup_screen_held(recipient) {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    hook.on_operator_action(recipient, binding).await;
+                }
+                return Err(ContractError {
+                    code: -32004,
+                    message: nexus_pty::headed_operator_action_deferred_error(
+                        nexus_pty::WAITING_FOR_SETUP,
+                    ),
+                });
+            }
+        }
+        let result = self
+            .turn_backend(recipient)
+            .queue_prompt_observed(recipient, text, events, accepted_event)
+            .await;
+        if let Some(binding) = &codex_binding {
+            if binding.is_current() {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    match &result {
+                        Ok(_) => hook.on_turn_accepted(recipient, binding).await,
+                        Err(err) if err.message.contains("operator action required") => {
+                            hook.on_operator_action(recipient, binding).await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn admit_operator_prompt(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        let codex_binding = self.capture_structured_readiness(recipient);
+        if let Some(binding) = &codex_binding {
+            if self.codex_setup_screen_held(recipient) {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    hook.on_operator_action(recipient, binding).await;
+                }
+                return Err(ContractError {
+                    code: -32004,
+                    message: nexus_pty::headed_operator_action_deferred_error(
+                        nexus_pty::WAITING_FOR_SETUP,
+                    ),
+                });
+            }
+        }
+        let result = self
+            .turn_backend(recipient)
+            .admit_operator_prompt(recipient, text, events, accepted_event)
+            .await;
+        if let Some(binding) = &codex_binding {
+            if binding.is_current() {
+                if let Some(hook) = self.codex_setup_hook.get() {
+                    match &result {
+                        Ok(_) => hook.on_turn_accepted(recipient, binding).await,
+                        Err(err) if err.message.contains("operator action required") => {
+                            hook.on_operator_action(recipient, binding).await;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        result
     }
 
     async fn steer_observed(
@@ -109,6 +471,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
             .accepts_prompt_while_busy(recipient)
     }
 
+    fn settles_bus_turn_at_receipt(&self, recipient: &SessionId) -> bool {
+        self.turn_backend(recipient)
+            .settles_bus_turn_at_receipt(recipient)
+    }
+
     fn observe_turn(&self, recipient: &SessionId) -> nexus_contracts::TurnObservation {
         self.turn_backend(recipient).observe_turn(recipient)
     }
@@ -123,8 +490,14 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         self.turn_backend(recipient).compact(recipient).await
     }
 
+    async fn send_queued_now(&self, recipient: &SessionId) -> PortResult<bool> {
+        self.turn_backend(recipient)
+            .send_queued_now(recipient)
+            .await
+    }
+
     fn is_harness_alive(&self, recipient: &SessionId) -> Option<bool> {
-        // THREE-STEP ordering — each step must check is_bound before dispatching:
+        // Prefer the owner of the agent process when multiple transports are bound:
         //
         // 1. codex: checked first so a session with a codex app-server binding is not
         //    accidentally resolved through the PTY path (a session can be bound in both
@@ -137,8 +510,9 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         //    dead — re-creating the zombie bug fixed for tmux.
         //
         // 3. acp: fallthrough for fully headless sessions.
-        if self.codex.is_bound(recipient) {
-            self.codex.is_harness_alive(recipient)
+        if let Some(alive) = self.codex.is_harness_alive(recipient) {
+            // A confirmed child exit takes precedence over a still-open viewer.
+            Some(alive)
         } else if self.codex.is_app_server_live(recipient) {
             // Pre-thread window: a FRESH headed codex has no Codex
             // thread until its first turn, so the turn client is not yet bound — but the
@@ -155,10 +529,35 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         }
     }
 
+    fn check_harness_input_health(&self, recipient: &SessionId) -> Option<InputHealth> {
+        if let Some(backend) = self.app_server(recipient) {
+            Some(if backend.is_harness_alive(recipient).unwrap_or(true) {
+                InputHealth::Healthy
+            } else {
+                InputHealth::Dead
+            })
+        } else if self.pty.is_bound(recipient) {
+            self.pty.check_harness_input_health(recipient)
+        } else {
+            self.acp.check_harness_input_health(recipient)
+        }
+    }
+
     fn active_turn_sessions(&self) -> Vec<SessionId> {
-        let mut sessions = self.codex.active_turn_sessions();
-        sessions.extend(self.pty.active_turn_sessions());
-        sessions.extend(self.acp.active_turn_sessions());
+        let mut sessions = Vec::new();
+        for transport in self.all_transports() {
+            sessions.extend(transport.active_turn_sessions());
+        }
+        sessions.sort_by(|left, right| left.0.cmp(&right.0));
+        sessions.dedup();
+        sessions
+    }
+
+    fn shutdown_drain_turn_sessions(&self) -> Vec<SessionId> {
+        let mut sessions = Vec::new();
+        for transport in self.all_transports() {
+            sessions.extend(transport.shutdown_drain_turn_sessions());
+        }
         sessions.sort_by(|left, right| left.0.cmp(&right.0));
         sessions.dedup();
         sessions
@@ -168,6 +567,29 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         self.turn_backend(recipient)
             .wait_for_turn_completion(recipient)
             .await
+    }
+
+    async fn wait_for_shutdown_turn_completion(&self, recipient: &SessionId) -> PortResult<()> {
+        self.turn_backend(recipient)
+            .wait_for_shutdown_turn_completion(recipient)
+            .await
+    }
+
+    async fn submit_prompt_for_acceptance(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+        fence: Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
+    ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
+        self.turn_backend(recipient)
+            .submit_prompt_for_acceptance(recipient, text, events, accepted_event, fence)
+            .await
+    }
+
+    async fn flush_pending_projections(&self, timeout: std::time::Duration) {
+        self.acp.flush_pending_projections(timeout).await
     }
 
     /// Not routed via this type — app.rs dispatches launch directly to the PTY supervisor or the

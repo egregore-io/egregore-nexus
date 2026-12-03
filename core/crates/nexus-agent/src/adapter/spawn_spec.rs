@@ -39,7 +39,9 @@ impl SpawnSpecAdapter {
         command.env.extend(ctx.env.iter().cloned());
         Self {
             command,
-            engine: AcpEngine::for_harness(id).with_reporting(ctx.model_reporting.clone()),
+            engine: AcpEngine::for_harness(id)
+                .with_reporting(ctx.model_reporting.clone())
+                .with_memory_limits(ctx.memory_limits.clone()),
             ctx,
         }
     }
@@ -52,6 +54,19 @@ impl SpawnSpecAdapter {
 
 #[async_trait]
 impl Adapter for SpawnSpecAdapter {
+    async fn attach_acp_observed(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        observation: super::AcpPrimaryObservation,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_observed(target, observation).await
+    }
+    async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp(target).await
+    }
     async fn open_session(&self) -> Result<(), NexusError> {
         self.engine.spawn_and_initialize(&self.command).await?;
         self.engine
@@ -126,10 +141,56 @@ impl Adapter for SpawnSpecAdapter {
         self.engine.acp_session_id().await
     }
 
+    async fn acp_state(&self) -> Result<serde_json::Value, nexus_contracts::ContractError> {
+        self.engine.acp_state().await
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.engine.acp_call(method, params).await
+    }
+
     async fn new_session_only(&self) -> Result<(), NexusError> {
         // session/new on the already-connected engine (no re-spawn) — the resume-fail fallback.
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
+            .await
+    }
+
+    fn is_turn_busy(&self) -> bool {
+        self.engine.is_turn_busy()
+    }
+
+    async fn wait_for_turn_idle(&self) {
+        self.engine.wait_for_turn_idle().await
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
+    }
+
+    async fn inject_with_owned_live_relay(
+        &self,
+        prompt: String,
+        accepted_event: Option<StreamEvent>,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), super::AdapterInjectError> {
+        self.engine
+            .inject_with_owned_live_relay(prompt, accepted_event, on_turn_owned)
+            .await
+    }
+
+    async fn submit_prompt_for_acceptance(
+        &self,
+        prompt: String,
+        fence: std::sync::Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
+        session_scope: Box<dyn super::SessionAcceptanceScope>,
+    ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
+        self.engine
+            .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
     }
 }

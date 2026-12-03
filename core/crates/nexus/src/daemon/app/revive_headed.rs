@@ -1,0 +1,1815 @@
+//! Headed revive helpers and concrete two-stage transport split (Phase 1 plan -> Phase 2
+//! unpublished spawn outside `LifecycleGate` -> Phase 3 fenced bind under `LifecycleGate`).
+
+use super::observed_adapter::AdapterObservation;
+use super::observed_native::NativeObservation;
+use super::*;
+use crate::daemon::harness_launch::harness_launch_spec;
+use crate::daemon::pty_supervisor::{
+    SpawnTarget, UnpublishedAdoptedMux, UnpublishedCodexAppServer, UnpublishedMux,
+    UnpublishedOpenCodePlugin,
+};
+use crate::daemon::runtime_revive_gate::LifecycleLease;
+use nexus_agent::service::{AcpResumeFallback, UnpublishedAcpSession};
+
+/// One selected root is used for BOTH hint capture and actual native load.
+/// A positive unsplit row is allowed; conflicting roots are not guessed. An
+/// absent root is separately admitted only by the existing cold/no-history path.
+fn selected_acp_resume_root(
+    row: &SessionRow,
+    capsule_root: Option<&str>,
+) -> Result<Option<String>, ContractError> {
+    let valid = |root: &str| {
+        !root.is_empty()
+            && root.len() <= 1024
+            && !root.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    let legacy = row
+        .harness_session_id
+        .as_deref()
+        .filter(|root| !root.is_empty());
+    let capsule = capsule_root.filter(|root| !root.is_empty());
+    if legacy.is_some_and(|root| !valid(root))
+        || capsule.is_some_and(|root| !valid(root))
+        || matches!((legacy, capsule), (Some(left),Some(right)) if left != right)
+    {
+        return Err(pty_err(
+            "ACP resume has conflicting or invalid native roots",
+        ));
+    }
+    Ok(capsule.or(legacy).map(str::to_owned))
+}
+
+/// Preserve the existing NULL/legacy-transport self-registration -> ACP fresh
+/// open route. Missing native identity grants no right to discard actual or
+/// inconclusive model history; it is fresh only with positive no-history proof.
+fn rootless_acp_open_allowed(
+    row: &SessionRow,
+    stored: Option<&nexus_store::types::AgentRuntimeRow>,
+    profile: Option<&nexus_agent::adapter::AdapterModelReportingProfile>,
+) -> bool {
+    use nexus_contracts::{ModelEvidenceSlot, ModelUnknownReason};
+    if !row.is_agent() || revive_route(row.transport.as_deref()) != ReviveRoute::Acp {
+        return false;
+    }
+    let Some(stored) = stored else {
+        return true;
+    };
+    if stored.runtime_id != row.session_id.0
+        || row.agent_id.as_deref() != Some(stored.agent_id.as_str())
+        || stored.harness != harness_from_token(row.agent.as_deref()).as_str()
+        || stored.cwd != row.cwd
+        || stored.transport != row.transport
+    {
+        return false;
+    }
+    if stored.model_report_revision == 0
+        && stored.model_report.is_none()
+        && stored.model_observer_token.is_none()
+        && stored.model_observer_sequence == 0
+    {
+        return true;
+    }
+    let (Some(report), Some(profile)) = (stored.model_report.as_ref(), profile) else {
+        return false;
+    };
+    if report.validate().is_err()
+        || &report.backend != profile.backend()
+        || stored.model_report_revision <= 0
+        || report.report_revision != stored.model_report_revision as u64
+        || report.observer_active != stored.model_observer_token.is_some()
+        || (report.observer_active && stored.model_observer_sequence <= 0)
+        || (!report.observer_active && stored.model_observer_sequence != 0)
+        || report
+            .telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.has_observations())
+    {
+        return false;
+    }
+    [
+        &report.configured,
+        &report.turn_selected,
+        &report.response_reported,
+    ]
+    .iter()
+    .all(|slot| {
+        matches!(
+            slot,
+            ModelEvidenceSlot::Unknown {
+                reason: Some(ModelUnknownReason::AwaitingNativeMetadata),
+                ..
+            }
+        )
+    })
+}
+
+/// Retained observations are restore hints only, never live model evidence.
+/// An inconclusive replacement claim is terminal rather than permission to use
+/// the provider's startup default on a second attempt.
+fn retained_acp_resume_model(
+    row: &SessionRow,
+    stored: &nexus_store::types::AgentRuntimeRow,
+    native_root: &str,
+    profile: &nexus_agent::adapter::AdapterModelReportingProfile,
+    allow_row_only_transport: bool,
+) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
+    use nexus_agent::adapter::AcpModelMetadataDialect;
+    use nexus_contracts::{ModelEvidenceCapability, ModelEvidenceSlot, ModelUnknownReason};
+    let refused =
+        || pty_err("retained configured-model resume authority is unconfirmed; resume refused");
+    if !profile.restores_configured_model() {
+        return Ok(None);
+    }
+    let no_history = stored.model_report.is_none()
+        && stored.model_report_revision == 0
+        && stored.model_observer_token.is_none()
+        && stored.model_observer_sequence == 0;
+    // Only an unsplit row with no evidence may resume its exact old root
+    // before ACP transport has been recorded. A model hint always needs ACP.
+    let row_only_no_history = allow_row_only_transport
+        && no_history
+        && row.transport.is_none()
+        && stored.transport.is_none();
+    if stored.runtime_id != row.session_id.0
+        || row.agent_id.as_deref() != Some(stored.agent_id.as_str())
+        || stored.harness != harness_from_token(row.agent.as_deref()).as_str()
+        || stored.cwd != row.cwd
+        || (stored.transport.as_deref() != Some("acp") && !row_only_no_history)
+        // Fresh publication records canonical runtime ACP, while a cold
+        // self-registered compatibility row can legitimately remain NULL.
+        // Only that NULL/ACP case is compatible; positive conflicting/unknown
+        // transport tokens still fail, with all A/S/harness/root/history fences.
+        || row.transport.as_deref().is_some_and(|transport| transport != "acp")
+        || row.harness_session_id.as_deref() != Some(native_root)
+        || profile.configured() != ModelEvidenceCapability::Supported
+    {
+        return Err(refused());
+    }
+    if no_history {
+        return Ok(None); // Genuine no-history runtime, not an erased replacement claim.
+    }
+    let report = stored.model_report.as_ref().ok_or_else(refused)?;
+    if report.validate().is_err()
+        || &report.backend != profile.backend()
+        || stored.model_report_revision <= 0
+        || report.report_revision != stored.model_report_revision as u64
+        || report.observer_active != stored.model_observer_token.is_some()
+        || (report.observer_active && stored.model_observer_sequence <= 0)
+        || (!report.observer_active && stored.model_observer_sequence != 0)
+    {
+        return Err(refused());
+    }
+    let observation = match &report.configured {
+        ModelEvidenceSlot::Observed {
+            capability: ModelEvidenceCapability::Supported,
+            observation,
+        } => observation,
+        ModelEvidenceSlot::Unknown {
+            capability: ModelEvidenceCapability::Supported,
+            reason: Some(ModelUnknownReason::AwaitingNativeMetadata),
+        } => return Ok(None),
+        // ObserverReplaced marks a claimed but unconfirmed restore. Claim/revoke
+        // cannot silently turn a previously selected model into "no history".
+        _ => return Err(refused()),
+    };
+    let expected_source = match profile.dialect() {
+        AcpModelMetadataDialect::ConfigOptions { source } => source,
+        AcpModelMetadataDialect::ConfigOptionsAndLegacyModels {
+            config_options_source,
+            ..
+        } => config_options_source,
+    };
+    if &observation.source != expected_source
+        || observation.native_session_id.as_deref() != Some(native_root)
+    {
+        return Err(refused());
+    }
+    nexus_agent::adapter::ResumeConfiguredModel::new(
+        native_root.into(),
+        observation.model_id.clone(),
+    )
+    .map(Some)
+    .map_err(|_| refused())
+}
+
+pub(crate) enum PlanRejection {
+    ReadinessHold(&'static str),
+    MissingNativeSessionId(ContractError),
+    AmbiguousBackendProvenance(String),
+    LiveMuxOwnerMissingUpstream(String),
+    LiveMuxOwnerUnverified(String),
+    Ineligible(ContractError),
+}
+
+impl PlanRejection {
+    pub(crate) fn reason_code(&self) -> &'static str {
+        match self {
+            Self::ReadinessHold(reason) => reason,
+            Self::MissingNativeSessionId(_) => "missing_native_session_id",
+            Self::AmbiguousBackendProvenance(_) => "ambiguous_backend_provenance",
+            Self::LiveMuxOwnerMissingUpstream(_) => "mux_owner_missing_upstream",
+            Self::LiveMuxOwnerUnverified(_) => "mux_owner_unverified",
+            Self::Ineligible(_) => "ineligible",
+        }
+    }
+    pub(crate) fn into_contract_error(self) -> ContractError {
+        match self {
+            Self::ReadinessHold(reason) => pty_err(format!("runtime readiness hold: {reason}")),
+            Self::MissingNativeSessionId(e) | Self::Ineligible(e) => e,
+            Self::AmbiguousBackendProvenance(message)
+            | Self::LiveMuxOwnerMissingUpstream(message)
+            | Self::LiveMuxOwnerUnverified(message) => ContractError {
+                code: -32004,
+                message,
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum SpawnRuntimeError {
+    HostConflict(ContractError),
+    Other(ContractError),
+}
+
+impl SpawnRuntimeError {
+    pub(super) fn into_contract_error(self) -> ContractError {
+        match self {
+            Self::HostConflict(err) | Self::Other(err) => err,
+        }
+    }
+}
+
+fn map_pty_spawn_error(err: nexus_pty::PtyError) -> SpawnRuntimeError {
+    match err {
+        nexus_pty::PtyError::HostAlreadyRunning(msg) => {
+            SpawnRuntimeError::HostConflict(pty_err(msg))
+        }
+        other => SpawnRuntimeError::Other(pty_err(other)),
+    }
+}
+
+pub(crate) enum EnsureOutcome {
+    AlreadyLive,
+    Adopted,
+    Respawned {
+        fallback_reason: Option<&'static str>,
+    },
+}
+
+struct AcpPublicationIdentity {
+    compatibility: SessionRow,
+    capsule: Option<nexus_store::repos::IdentitySessionRow>,
+}
+
+pub(crate) struct PlanMeta {
+    pub(crate) row: SessionRow,
+    pub(crate) kind: HarnessId,
+    pub(crate) cwd: String,
+    pub(crate) fallback: Option<&'static str>,
+    acp_identity: Option<AcpPublicationIdentity>,
+}
+
+impl PlanMeta {
+    pub(super) fn new(
+        row: SessionRow,
+        kind: HarnessId,
+        cwd: String,
+        fallback: Option<&'static str>,
+    ) -> Self {
+        Self {
+            row,
+            kind,
+            cwd,
+            fallback,
+            acp_identity: None,
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.row.name.as_deref().unwrap_or(&self.row.session_id.0)
+    }
+    fn client_key(&self) -> &str {
+        self.row
+            .client_key
+            .as_deref()
+            .unwrap_or(&self.row.session_id.0)
+    }
+    fn agent_id(&self) -> &str {
+        self.row.agent_id.as_deref().unwrap_or(self.name())
+    }
+    pub(super) fn target<'a>(
+        &'a self,
+        agent_id: &'a str,
+        size: portable_pty::PtySize,
+    ) -> SpawnTarget<'a> {
+        SpawnTarget {
+            session: &self.row.session_id,
+            agent_id,
+            name: Some(self.name()),
+            project: &self.row.project,
+            client_key: self.client_key(),
+            cwd: &self.cwd,
+            size,
+        }
+    }
+}
+
+pub(super) enum RevivePlan {
+    AlreadyLive,
+    Acp(
+        PlanMeta,
+        nexus_agent::registry::PreparedAdapterFactory,
+        Option<AdapterObservation>,
+        Option<String>,
+        Vec<(String, String)>,
+        Option<nexus_agent::adapter::ResumeConfiguredModel>,
+        AcpResumeFallback,
+    ),
+    CodexAppServer(
+        PlanMeta,
+        String,
+        String,
+        String,
+        Vec<std::path::PathBuf>,
+        NativeObservation,
+        bool,
+    ),
+    OpenCodePlugin(
+        PlanMeta,
+        String,
+        Vec<String>,
+        String,
+        bool,
+        NativeObservation,
+    ),
+    HeadedPty(PlanMeta, Vec<String>, Option<NativeObservation>),
+    AdoptMux(PlanMeta),
+}
+
+pub(super) enum UnpublishedRuntime {
+    Acp(PlanMeta, UnpublishedAcpSession, Option<AdapterObservation>),
+    CodexAppServer(PlanMeta, UnpublishedCodexAppServer, NativeObservation),
+    OpenCodePlugin(PlanMeta, UnpublishedOpenCodePlugin, NativeObservation),
+    HeadedPty(PlanMeta, UnpublishedMux, Option<NativeObservation>),
+    AdoptedMux(PlanMeta, UnpublishedAdoptedMux),
+}
+
+pub(crate) const OPERATOR_STOPPED_REVIVE_MESSAGE: &str = "runtime was stopped by operator";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnsureAuthority {
+    AutomaticWake,
+    ExplicitOperatorResume,
+}
+
+pub(super) enum PublicationFence {
+    OrdinaryEnsure {
+        revocation_epoch: u64,
+        authority: EnsureAuthority,
+    },
+    Coordinator {
+        still_owner: bool,
+    },
+}
+
+pub(super) enum BindLoss {
+    AlreadyLive,
+    Ineligible(&'static str),
+    LostRace(&'static str),
+}
+
+pub(super) enum BindFailure {
+    Loser(UnpublishedRuntime, BindLoss),
+    Error(Option<UnpublishedRuntime>, ContractError),
+}
+
+impl UnpublishedRuntime {
+    fn meta(&self) -> &PlanMeta {
+        match self {
+            Self::Acp(m, _, _)
+            | Self::CodexAppServer(m, _, _)
+            | Self::OpenCodePlugin(m, _, _)
+            | Self::HeadedPty(m, _, _)
+            | Self::AdoptedMux(m, _) => m,
+        }
+    }
+
+    pub(super) async fn dispose_loser(self) {
+        match self {
+            Self::Acp(_, u, _) => u.dispose_loser().await,
+            Self::CodexAppServer(_, u, _) => u.dispose_loser().await,
+            Self::OpenCodePlugin(_, u, _) => u.dispose_loser(),
+            Self::HeadedPty(_, u, _) => u.dispose_loser(),
+            Self::AdoptedMux(_, u) => u.dispose_loser(),
+        }
+    }
+}
+
+fn pty_err(e: impl std::fmt::Display) -> ContractError {
+    ContractError {
+        code: -32004,
+        message: e.to_string(),
+    }
+}
+
+impl AppState {
+    pub(super) async fn find_identity_capsule(
+        &self,
+        sid: &SessionId,
+    ) -> Result<Option<nexus_store::repos::IdentitySessionRow>, ContractError> {
+        if !self.store.has_split_authority() {
+            return Ok(None);
+        }
+        IdentitySessions::new(&self.store)
+            .find(&sid.0)
+            .await
+            .map_err(|e| e.to_contract_error())
+    }
+
+    pub(crate) async fn is_operator_stopped_revive_error(
+        &self,
+        err: &ContractError,
+        rid: &str,
+        aid: Option<&str>,
+    ) -> bool {
+        err.message == OPERATOR_STOPPED_REVIVE_MESSAGE
+            || err.message == "runtime was stopped by operator during revive"
+            || self.is_stopped(rid, aid.unwrap_or_default()).await
+    }
+
+    pub(crate) async fn ensure_via_two_stage(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        if authority == EnsureAuthority::AutomaticWake
+            && self.hold_automatic_supervision(&row).await?
+        {
+            return Err(pty_err(
+                "runtime recovery is owned by the durable supervisor",
+            ));
+        }
+        let sid = row.session_id.clone();
+        let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
+            row.agent_id.as_deref(),
+            &sid,
+        );
+        // Capture intent before waiting behind another resurrection. A newer operator stop
+        // must invalidate an older explicit-resume request, even if it was queued here.
+        let lease = self.acquire_revive_gate(&row).await;
+        let mut revocation_epoch = lease.revocation_epoch();
+        drop(lease);
+        let _spawn = self
+            .runtime_revive_gate
+            .acquire_spawn(&key, &self.startup_revive.shutdown)
+            .await
+            .ok_or_else(|| pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE))?;
+        let mut lease = self.acquire_revive_gate(&row).await;
+        let mut hold_logged = false;
+        let (plan, _permit) = loop {
+            self.check_revive_wait(&lease, &row, revocation_epoch, authority)
+                .await?;
+            // The original planner owns live/thread identity proof. It probes a cold branch
+            // before reserving observers or preparing sidecars and returns Hold separately.
+            drop(lease);
+            let permit = tokio::select! {
+                biased;
+                _ = self.startup_revive.shutdown.cancelled() => return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE)),
+                p = self.startup_revive.concurrency.clone().acquire_owned() => p.map_err(pty_err)?,
+            };
+            lease = self.acquire_revive_gate(&row).await;
+            self.check_revive_wait(&lease, &row, revocation_epoch, authority)
+                .await?;
+            // On explicit operator resume, never let a wedged/unresponsive backend short-circuit
+            // to `RevivePlan::AlreadyLive`: tear it down first so the planner replaces it cleanly.
+            if authority == EnsureAuthority::ExplicitOperatorResume
+                && matches!(
+                    self.agent.check_harness_input_health(&sid),
+                    Some(nexus_contracts::InputHealth::Unresponsive(_))
+                )
+            {
+                self.teardown_harness_row(&row).await;
+                if let Some(w) = &self.loop_wiring {
+                    w.teardown_session_transports(&sid);
+                }
+            }
+            let reason = match Box::pin(self.build_revive_plan_locked_with_key_and_authority(
+                &lease,
+                &row,
+                requested_key,
+                authority,
+            ))
+            .await
+            {
+                Ok(RevivePlan::AlreadyLive) => {
+                    if authority == EnsureAuthority::ExplicitOperatorResume {
+                        self.clear_operator_stop_under_lease(
+                            &lease,
+                            &sid.0,
+                            row.agent_id.as_deref(),
+                        )
+                        .await?;
+                    }
+                    self.enroll_supervision_locked(
+                        &row,
+                        authority == EnsureAuthority::ExplicitOperatorResume,
+                    )
+                    .await
+                    .map_err(|e| e.to_contract_error())?;
+                    return Ok((sid, EnsureOutcome::AlreadyLive));
+                }
+                Ok(plan) => {
+                    if authority == EnsureAuthority::ExplicitOperatorResume {
+                        self.clear_operator_stop_under_lease(
+                            &lease,
+                            &sid.0,
+                            row.agent_id.as_deref(),
+                        )
+                        .await?;
+                        self.stage_operator_supervision_retry_locked(&row)
+                            .await
+                            .map_err(|e| e.to_contract_error())?;
+                        revocation_epoch = lease.revocation_epoch();
+                    }
+                    break (plan, permit);
+                }
+                Err(PlanRejection::ReadinessHold(reason)) => reason,
+                Err(error) => return Err(error.into_contract_error()),
+            };
+            drop(permit);
+            drop(lease);
+            if !hold_logged {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    runtime_id = %sid.0,
+                    reason,
+                    "revive waiting for desktop readiness prerequisite"
+                );
+                hold_logged = true;
+            }
+            tokio::select! {
+                biased;
+                _ = self.startup_revive.shutdown.cancelled() => return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE)),
+                _ = tokio::time::sleep(self.readiness_poll_interval()) => {}
+            }
+            lease = self.acquire_revive_gate(&row).await;
+        };
+        let cancel = lease.arm_attempt_cancel();
+        drop(lease);
+        // ACP cancellation is handled inside Agent, where the exact opening
+        // adapter is still owned and can be disposed before this ensure returns.
+        // An outer select here would drop that cleanup along with the open future.
+        let opened = if matches!(&plan, RevivePlan::Acp(..)) {
+            self.spawn_unpublished_runtime_with_cancellation(
+                plan,
+                Some((self.startup_revive.shutdown.clone(), cancel.clone())),
+            )
+            .await
+            .map_err(SpawnRuntimeError::into_contract_error)?
+        } else {
+            tokio::select! { biased;
+                _ = self.startup_revive.shutdown.cancelled() => return Err(pty_err("daemon is shutting down")),
+                _ = cancel.cancelled() => return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE)),
+                result = Box::pin(self.spawn_unpublished_runtime(plan)) => {
+                    result.map_err(SpawnRuntimeError::into_contract_error)?
+                }
+            }
+        };
+        let Some(u) = opened else {
+            let lease = self.acquire_revive_gate(&row).await;
+            self.check_revive_wait(&lease, &row, revocation_epoch, authority)
+                .await?;
+            self.complete_supervision_resume_locked(&row)
+                .await
+                .map_err(|e| e.to_contract_error())?;
+            return Ok((sid, EnsureOutcome::AlreadyLive));
+        };
+        if cancel.is_cancelled() || self.startup_revive.shutdown.is_cancelled() {
+            u.dispose_loser().await;
+            return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE));
+        }
+        let lease = self.acquire_revive_gate(&row).await;
+        match Box::pin(self.bind_published_runtime_locked(
+            &lease,
+            u,
+            PublicationFence::OrdinaryEnsure {
+                revocation_epoch,
+                authority,
+            },
+        ))
+        .await
+        {
+            Ok(outcome) => {
+                if let Err(error) = self.complete_supervision_resume_locked(&row).await {
+                    self.teardown_failed_operator_stop_clear(&sid).await;
+                    return Err(error.to_contract_error());
+                }
+                Ok((sid, outcome))
+            }
+            Err(BindFailure::Loser(loser, loss)) => {
+                let enrollment = if matches!(loss, BindLoss::AlreadyLive) {
+                    self.complete_supervision_resume_locked(&row).await
+                } else {
+                    Ok(())
+                };
+                drop(lease);
+                loser.dispose_loser().await;
+                enrollment.map_err(|e| e.to_contract_error())?;
+                match loss {
+                    BindLoss::AlreadyLive => Ok((sid, EnsureOutcome::AlreadyLive)),
+                    BindLoss::Ineligible(msg) | BindLoss::LostRace(msg) => Err(pty_err(msg)),
+                }
+            }
+            Err(BindFailure::Error(loser, err)) => {
+                drop(lease);
+                if let Some(loser) = loser {
+                    loser.dispose_loser().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn check_revive_wait(
+        &self,
+        lease: &LifecycleLease,
+        row: &SessionRow,
+        epoch: u64,
+        authority: EnsureAuthority,
+    ) -> Result<(), ContractError> {
+        let aid = row.agent_id.as_deref().unwrap_or_default();
+        if self.startup_revive.shutdown.is_cancelled()
+            || lease.revocation_epoch() != epoch
+            || (authority == EnsureAuthority::AutomaticWake
+                && self
+                    .is_stopped_checked(&row.session_id.0, aid)
+                    .await
+                    .map_err(|e| e.to_contract_error())?)
+        {
+            return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE));
+        }
+        if self
+            .is_runtime_replaced(aid, &row.session_id.0)
+            .await
+            .map_err(|e| e.to_contract_error())?
+        {
+            return Err(pty_err("runtime replaced during revive readiness wait"));
+        }
+        if !self
+            .is_agent_revive_eligible(aid)
+            .await
+            .map_err(|e| e.to_contract_error())?
+        {
+            return Err(pty_err("runtime is no longer eligible for revival"));
+        }
+        Ok(())
+    }
+
+    /// Probe before building any plan: a plan may commit model observers or launch sidecars.
+    pub(super) async fn revive_readiness_for_row(
+        &self,
+        row: &SessionRow,
+    ) -> Result<(), &'static str> {
+        let kind = harness_from_token(row.agent.as_deref());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            harness_registry_by_id(&kind).revive_readiness(),
+        )
+        .await
+        .unwrap_or(Err("revive_prerequisite_unavailable"))
+    }
+
+    pub(super) async fn commit_native_obs(
+        &self,
+        row: &SessionRow,
+        profile: nexus_agent::adapter::NativeModelReportingProfile,
+    ) -> Result<(String, NativeObservation), PlanRejection> {
+        let rep = self
+            .capture_model_reporting_agent(row)
+            .await
+            .map_err(PlanRejection::Ineligible)?;
+        let obs = self
+            .reserve_native_observation(&rep, &row.session_id, profile)
+            .map_err(PlanRejection::Ineligible)?;
+        obs.commit(self).await.map_err(PlanRejection::Ineligible)?;
+        Ok((rep, obs))
+    }
+
+    pub(super) async fn build_revive_plan_locked_with_key(
+        &self,
+        lease: &LifecycleLease,
+        row: &SessionRow,
+        requested_key: Option<&str>,
+    ) -> Result<RevivePlan, PlanRejection> {
+        self.build_revive_plan_locked_with_key_and_authority(
+            lease,
+            row,
+            requested_key,
+            EnsureAuthority::AutomaticWake,
+        )
+        .await
+    }
+
+    pub(super) async fn build_revive_plan_locked_with_key_and_authority(
+        &self,
+        _lease: &LifecycleLease,
+        row: &SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+    ) -> Result<RevivePlan, PlanRejection> {
+        let name = row.name.clone().ok_or_else(|| {
+            PlanRejection::Ineligible(
+                NexusError::Invalid("unnamed session".into()).to_contract_error(),
+            )
+        })?;
+        let (sid, kind) = (&row.session_id, harness_from_token(row.agent.as_deref()));
+        let ck = row.client_key.as_deref().unwrap_or(&sid.0);
+        let cap = self
+            .find_identity_capsule(sid)
+            .await
+            .map_err(PlanRejection::Ineligible)?;
+        let mk_cwd = || {
+            let cwd = row
+                .cwd
+                .clone()
+                .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &name));
+            ensure_agent_launch_cwd(&cwd, row.cwd.is_none());
+            cwd
+        };
+        let meta = |cwd, fallback| PlanMeta {
+            row: row.clone(),
+            kind: kind.clone(),
+            cwd,
+            fallback,
+            acp_identity: None,
+        };
+        match revive_route(row.transport.as_deref()) {
+            ReviveRoute::Acp => {
+                let Some(agent) = &self.agent_concrete else {
+                    return Ok(RevivePlan::AlreadyLive);
+                };
+                if agent.is_live(sid) {
+                    return Ok(RevivePlan::AlreadyLive);
+                }
+                self.revive_readiness_for_row(row)
+                    .await
+                    .map_err(PlanRejection::ReadinessHold)?;
+                let prep = agent
+                    .prepare_adapter(&kind)
+                    .map_err(PlanRejection::Ineligible)?;
+                let publication_capsule = self
+                    .find_identity_capsule(sid)
+                    .await
+                    .map_err(PlanRejection::Ineligible)?;
+                let native_root = selected_acp_resume_root(
+                    row,
+                    publication_capsule
+                        .as_ref()
+                        .and_then(|c| c.native_resume_key.as_deref()),
+                )
+                .map_err(PlanRejection::Ineligible)?;
+                if authority == EnsureAuthority::ExplicitOperatorResume && native_root.is_none() {
+                    return Err(PlanRejection::MissingNativeSessionId(pty_err(
+                        "explicit ACP resume requires a stored native conversation; refusing session/new",
+                    )));
+                }
+                // Non-restoring adapters retain their native resume/open policy.
+                // Rootless cold registration uses the pre-existing ACP route only
+                // when no native/configured history would be discarded.
+                let needs_history = native_root.is_none()
+                    || prep
+                        .profile()
+                        .is_some_and(|profile| profile.restores_configured_model());
+                let stored = if needs_history {
+                    nexus_store::repos::AgentRuntimes::new(&self.store)
+                        .find_by_runtime_id(&sid.0)
+                        .await
+                        .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
+                } else {
+                    None
+                };
+                let resume_model = if let Some(native_root) = native_root.as_deref() {
+                    let mut selected_row = row.clone();
+                    selected_row.harness_session_id = Some(native_root.into());
+                    match (prep.profile(), stored.as_ref()) {
+                        (Some(profile), Some(stored)) if profile.restores_configured_model() => {
+                            retained_acp_resume_model(
+                                &selected_row,
+                                stored,
+                                native_root,
+                                profile,
+                                !self.store.has_split_authority(),
+                            )
+                            .map_err(PlanRejection::Ineligible)?
+                        }
+                        _ => None,
+                    }
+                } else {
+                    if !rootless_acp_open_allowed(row, stored.as_ref(), prep.profile()) {
+                        return Err(PlanRejection::Ineligible(pty_err(
+                            "rootless ACP open cannot discard native or unconfirmed model history",
+                        )));
+                    }
+                    None
+                };
+                let rep = self
+                    .capture_adapter_reporting_agent(row, prep.profile())
+                    .await
+                    .map_err(PlanRejection::Ineligible)?;
+                let obs = self
+                    .reserve_adapter_observation(
+                        rep.as_deref().unwrap_or(""),
+                        sid,
+                        prep.profile(),
+                        resume_model.is_some(),
+                    )
+                    .map_err(PlanRejection::Ineligible)?;
+                if let Some(o) = &obs {
+                    o.commit(self).await.map_err(PlanRejection::Ineligible)?;
+                }
+                let akey = rep.as_deref().or(row.agent_id.as_deref()).unwrap_or(&name);
+                let (cwd, env) = self.agent_launch_ctx(
+                    akey,
+                    Some(&name),
+                    &row.project,
+                    kind.clone(),
+                    ck,
+                    row.cwd.clone(),
+                );
+                let mut acp_meta = meta(cwd.clone().unwrap_or_default(), None);
+                acp_meta.row.harness_session_id = native_root;
+                acp_meta.acp_identity = Some(AcpPublicationIdentity {
+                    compatibility: row.clone(),
+                    capsule: publication_capsule,
+                });
+                let fallback = match authority {
+                    EnsureAuthority::ExplicitOperatorResume => {
+                        AcpResumeFallback::RefuseFreshSession
+                    }
+                    EnsureAuthority::AutomaticWake => AcpResumeFallback::AllowFreshSession,
+                };
+                Ok(RevivePlan::Acp(
+                    acp_meta,
+                    prep,
+                    obs,
+                    cwd,
+                    env,
+                    resume_model,
+                    fallback,
+                ))
+            }
+            ReviveRoute::CodexAppServer => {
+                let Some(sup) = &self.pty else {
+                    return Ok(RevivePlan::AlreadyLive);
+                };
+                let tr = sup.codex_transport();
+                // Release the exited server and its viewer before reusing the session socket.
+                if tr.owned_process_alive(sid) == Some(false) {
+                    sup.kill_and_wait(sid).await;
+                }
+                let bound = tr.bound_thread_id(sid);
+                if tr.is_bound(sid)
+                    && requested_key.map_or(bound.is_some(), |r| bound.as_deref() == Some(r))
+                {
+                    return Ok(RevivePlan::AlreadyLive);
+                }
+                let verified_upstream_sock = match sup.probe_mux_owner(sid).await {
+                    nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
+                        let codex_sock = self
+                            .codex_upstream_socket_path(sid)
+                            .await
+                            .map_err(PlanRejection::Ineligible)?;
+                        let upstream_live =
+                            nexus_harness_codex::CodexAppServer::probe_existing_socket(&codex_sock)
+                                .await
+                                .unwrap_or(false);
+                        if !upstream_live {
+                            let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
+                            return Err(PlanRejection::LiveMuxOwnerMissingUpstream(format!(
+                                "live mux-host viewer holds session {} (pid={}, scope_unit={}, socket_path={}, protocol_version={}) while upstream codex app-server socket {} is absent or unreachable; stop the stale viewer or restore the app-server before resuming",
+                                sid,
+                                manifest.pid,
+                                scope_detail,
+                                manifest.socket_path,
+                                manifest.protocol_version,
+                                codex_sock.display(),
+                            )));
+                        }
+                        Some(codex_sock)
+                    }
+                    nexus_mux::MuxOwnerProbe::LiveUnverified {
+                        socket_path,
+                        manifest,
+                        reason,
+                    } => {
+                        let pid_detail = manifest
+                            .as_ref()
+                            .map(|m| m.pid.to_string())
+                            .unwrap_or_else(|| "<unknown>".to_owned());
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
+                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
+                            sid, socket_path, pid_detail, reason
+                        )));
+                    }
+                    nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                        if stale_manifest {
+                            sup.remove_stale_mux_manifest(sid);
+                        }
+                        None
+                    }
+                };
+                // An already-owned server/viewer is inspected before cold-revive evidence.
+                // Only a cold explicit resume forbids the historical latest-rollout fallback.
+                let explicit_key = if authority == EnsureAuthority::ExplicitOperatorResume
+                    && verified_upstream_sock.is_none()
+                {
+                    Some(
+                        self.explicit_headed_resume_key(row, &kind, cap.as_ref(), requested_key)
+                            .await
+                            .map_err(PlanRejection::MissingNativeSessionId)?,
+                    )
+                } else {
+                    None
+                };
+                let requested_key = explicit_key.as_deref().or(requested_key);
+                self.revive_readiness_for_row(row)
+                    .await
+                    .map_err(PlanRejection::ReadinessHold)?;
+                let (mut sdir, tid, homes, fb) = self
+                    .resolve_codex_revive_seed(row, requested_key)
+                    .await
+                    .map_err(PlanRejection::MissingNativeSessionId)?;
+                let adopt_existing_mux = verified_upstream_sock.is_some();
+                if let Some(codex_sock) = verified_upstream_sock {
+                    if let Some(derived_sdir) = codex_sock
+                        .parent()
+                        .filter(|session_dir| {
+                            session_dir.file_name() == Some(std::ffi::OsStr::new(sid.0.as_str()))
+                        })
+                        .and_then(|session_dir| session_dir.parent())
+                        .filter(|sessions_dir| {
+                            sessions_dir.file_name() == Some(std::ffi::OsStr::new("codex-sessions"))
+                        })
+                        .and_then(|sessions_dir| sessions_dir.parent())
+                    {
+                        sdir = derived_sdir.to_string_lossy().into_owned();
+                    }
+                }
+                let (rep, obs) = self
+                    .commit_native_obs(row, Self::codex_revive_model_profile())
+                    .await?;
+                Ok(RevivePlan::CodexAppServer(
+                    meta(mk_cwd(), fb),
+                    rep,
+                    sdir,
+                    tid,
+                    homes,
+                    obs,
+                    adopt_existing_mux,
+                ))
+            }
+            ReviveRoute::OpenCodePlugin => {
+                let Some(sup) = &self.pty else {
+                    return Ok(RevivePlan::AlreadyLive);
+                };
+                if headed_runtime_kind(&kind) != HeadedRuntimeKind::OpenCodePlugin {
+                    return Err(PlanRejection::Ineligible(
+                        NexusError::Invalid(format!(
+                            "cannot revive runtime {sid}: harness metadata does not match plugin transport"
+                        ))
+                        .to_contract_error(),
+                    ));
+                }
+                self.revive_readiness_for_row(row)
+                    .await
+                    .map_err(PlanRejection::ReadinessHold)?;
+                let rep = self
+                    .capture_model_reporting_agent(row)
+                    .await
+                    .map_err(PlanRejection::Ineligible)?;
+                let sc = OpenCodeRuntimeStateRepo::new(&self.store)
+                    .find_by_runtime_id(sid)
+                    .await
+                    .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?;
+                let res = self
+                    .native_resume_plan_for_row(
+                        row,
+                        harness_registry_by_id(&kind),
+                        &rep,
+                        cap.as_ref(),
+                        sc.as_ref().and_then(|s| s.opencode_session_id.as_deref()),
+                        requested_key,
+                    )
+                    .await
+                    .map_err(PlanRejection::MissingNativeSessionId)?;
+                if sup.has_opencode_plugin(sid)
+                    && sup.transport().is_harness_alive(sid) == Some(true)
+                {
+                    return Ok(RevivePlan::AlreadyLive);
+                }
+                match sup.probe_mux_owner(sid).await {
+                    nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
+                        let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
+                        return Err(PlanRejection::LiveMuxOwnerMissingUpstream(format!(
+                            "live mux-host viewer holds opencode-plugin session {} (pid={}, scope_unit={}, socket_path={}, protocol_version={}) without an active in-daemon plugin HTTP bridge; stop the stale viewer before resuming",
+                            sid,
+                            manifest.pid,
+                            scope_detail,
+                            manifest.socket_path,
+                            manifest.protocol_version
+                        )));
+                    }
+                    nexus_mux::MuxOwnerProbe::LiveUnverified {
+                        socket_path,
+                        manifest,
+                        reason,
+                    } => {
+                        let pid_detail = manifest
+                            .as_ref()
+                            .map(|m| m.pid.to_string())
+                            .unwrap_or_else(|| "<unknown>".to_owned());
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
+                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
+                            sid, socket_path, pid_detail, reason
+                        )));
+                    }
+                    nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                        if stale_manifest {
+                            sup.remove_stale_mux_manifest(sid);
+                        }
+                    }
+                }
+                let persisted = sc
+                    .as_ref()
+                    .map(|s| s.viewer_backend.as_str())
+                    .or_else(|| cap.as_ref().and_then(|c| c.backend.as_deref()))
+                    .unwrap_or("mux");
+                let (_, obs) = self
+                    .commit_native_obs(row, Self::opencode_revive_model_profile())
+                    .await?;
+                let fb = (persisted == "tmux").then_some("legacy_backend_fallback_to_pty");
+                let sdir = nexus_common::resolve_nexus_home()
+                    .to_string_lossy()
+                    .into_owned();
+                Ok(RevivePlan::OpenCodePlugin(
+                    meta(mk_cwd(), fb),
+                    sdir,
+                    res.argv,
+                    res.native_key,
+                    res.store == nexus_harness_core::NativeResumeStore::OriginalRuntime,
+                    obs,
+                ))
+            }
+            ReviveRoute::Pty => {
+                let Some(sup) = &self.pty else {
+                    return Ok(RevivePlan::AlreadyLive);
+                };
+                if self.agent.is_harness_alive(sid) != Some(false) {
+                    return Ok(RevivePlan::AlreadyLive);
+                }
+                self.revive_readiness_for_row(row)
+                    .await
+                    .map_err(PlanRejection::ReadinessHold)?;
+                if harness_registry_by_id(&kind).program().is_empty() {
+                    return Err(PlanRejection::Ineligible(ContractError {
+                        code: nexus_contracts::codes::INVALID_PARAMS,
+                        message: format!("harness {kind:?} has no headed TUI program"),
+                    }));
+                }
+                let (cwd, priv_cwd, extra) =
+                    self.resolve_headed_revive_cwd_and_extra_args(&kind, row, &name);
+                ensure_agent_launch_cwd(&cwd, priv_cwd);
+                let backend = self
+                    .resolve_headed_revive_viewer_backend(
+                        &kind,
+                        sid,
+                        cap.as_ref().and_then(|c| c.backend.as_deref()),
+                    )
+                    .await
+                    .map_err(PlanRejection::Ineligible)?;
+                match sup.probe_mux_owner(sid).await {
+                    nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
+                        return Ok(RevivePlan::AdoptMux(meta(cwd, None)));
+                    }
+                    nexus_mux::MuxOwnerProbe::LiveUnverified {
+                        socket_path,
+                        manifest,
+                        reason,
+                    } => {
+                        if manifest.as_ref().is_some_and(|m| m.session_id != sid.0) {
+                            return Err(PlanRejection::AmbiguousBackendProvenance(reason));
+                        }
+                        let pid_detail = manifest
+                            .as_ref()
+                            .map(|m| m.pid.to_string())
+                            .unwrap_or_else(|| "<unknown>".to_owned());
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
+                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
+                            sid, socket_path, pid_detail, reason
+                        )));
+                    }
+                    nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                        if stale_manifest {
+                            sup.remove_stale_mux_manifest(sid);
+                        }
+                    }
+                }
+                // Live-owner adoption and unsupported headed programs retain their existing
+                // decisions. A cold explicit spawn alone requires exact stored native evidence.
+                let explicit_key = if authority == EnsureAuthority::ExplicitOperatorResume {
+                    Some(
+                        self.explicit_headed_resume_key(row, &kind, cap.as_ref(), requested_key)
+                            .await
+                            .map_err(PlanRejection::MissingNativeSessionId)?,
+                    )
+                } else {
+                    None
+                };
+                let gw = if headed_runtime_kind(&kind) == HeadedRuntimeKind::HermesGateway {
+                    Some(
+                        self.prepare_gateway_resume(
+                            row,
+                            Self::hermes_revive_model_profile(),
+                            explicit_key.as_deref(),
+                        )
+                        .await
+                        .map_err(PlanRejection::Ineligible)?,
+                    )
+                } else {
+                    None
+                };
+                let mut tail = if gw.is_some() {
+                    Vec::new()
+                } else {
+                    self.headed_revive_tail_for_row_with_key(row, &kind, explicit_key.as_deref())
+                        .await
+                        .map_err(PlanRejection::MissingNativeSessionId)?
+                };
+                for pair in extra.chunks(2) {
+                    if pair.len() == 2 && pair[0] == "--add-dir" {
+                        if !tail
+                            .windows(2)
+                            .any(|w| w[0] == "--add-dir" && w[1] == pair[1])
+                        {
+                            tail.extend_from_slice(pair);
+                        }
+                    } else {
+                        tail.extend(pair.iter().cloned());
+                    }
+                }
+                let fb = (backend == "tmux").then_some("legacy_backend_fallback_to_pty");
+                Ok(RevivePlan::HeadedPty(meta(cwd, fb), tail, gw))
+            }
+        }
+    }
+
+    pub(super) async fn codex_upstream_socket_path(
+        &self,
+        sid: &SessionId,
+    ) -> Result<std::path::PathBuf, ContractError> {
+        if let Some(sock) = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+            .find_by_runtime_id(sid)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .and_then(|s| s.app_server_sock)
+        {
+            return Ok(sock);
+        }
+        let session_dir = nexus_common::resolve_nexus_home()
+            .join("codex-sessions")
+            .join(sid.0.as_str());
+        Ok(nexus_harness_codex::CodexAppServer::socket_path_for_session_dir(&session_dir))
+    }
+
+    pub(super) fn revive_attempt_timeout_for_plan(&self, plan: &RevivePlan) -> std::time::Duration {
+        let base = std::time::Duration::from_millis(self.startup_revive.attempt_timeout_ms);
+        match plan {
+            RevivePlan::CodexAppServer(m, _, sdir, tid, homes, _, _) => self
+                .pty
+                .as_ref()
+                .map(|sup| {
+                    sup.recommended_appserver_revive_timeout(
+                        base,
+                        sdir,
+                        &m.row.session_id,
+                        tid,
+                        homes,
+                    )
+                })
+                .unwrap_or(base),
+            _ => base,
+        }
+    }
+
+    pub(super) async fn spawn_unpublished_runtime(
+        &self,
+        plan: RevivePlan,
+    ) -> Result<Option<UnpublishedRuntime>, SpawnRuntimeError> {
+        self.spawn_unpublished_runtime_with_cancellation(plan, None)
+            .await
+    }
+
+    async fn spawn_unpublished_runtime_with_cancellation(
+        &self,
+        plan: RevivePlan,
+        cancellation: Option<(
+            tokio_util::sync::CancellationToken,
+            tokio_util::sync::CancellationToken,
+        )>,
+    ) -> Result<Option<UnpublishedRuntime>, SpawnRuntimeError> {
+        let size = portable_pty::PtySize {
+            rows: nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
+            cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| "nexus".into());
+        let sup = || {
+            self.pty
+                .as_ref()
+                .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing supervisor")))
+        };
+        let evs = || {
+            self.loop_wiring
+                .as_ref()
+                .map(|w| w.events.clone())
+                .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing loop wiring")))
+        };
+        match plan {
+            RevivePlan::AlreadyLive => Ok(None),
+            RevivePlan::Acp(m, prep, obs, cwd, env, resume_model, fallback) => {
+                let agent = self
+                    .agent_concrete
+                    .as_ref()
+                    .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing concrete agent")))?;
+                let u = if let Some((shutdown, attempt)) = cancellation {
+                    agent
+                        .spawn_unpublished_session_with_resume_policy_cancellable(
+                            m.row.session_id.clone(),
+                            m.name(),
+                            &m.row.project,
+                            prep,
+                            cwd,
+                            env,
+                            m.row.harness_session_id.as_deref(),
+                            obs.as_ref().map(|o| o.sink()),
+                            resume_model,
+                            fallback,
+                            shutdown,
+                            attempt,
+                        )
+                        .await
+                        .map_err(SpawnRuntimeError::Other)?
+                } else {
+                    agent
+                        .spawn_unpublished_session_with_resume_policy(
+                            m.row.session_id.clone(),
+                            m.name(),
+                            &m.row.project,
+                            prep,
+                            cwd,
+                            env,
+                            m.row.harness_session_id.as_deref(),
+                            obs.as_ref().map(|o| o.sink()),
+                            resume_model,
+                            fallback,
+                        )
+                        .await
+                        .map_err(SpawnRuntimeError::Other)?
+                };
+                Ok(Some(UnpublishedRuntime::Acp(m, u, obs)))
+            }
+            RevivePlan::CodexAppServer(m, rep, sdir, tid, homes, obs, adopt_existing_mux) => {
+                let base_timeout =
+                    std::time::Duration::from_millis(self.startup_revive.attempt_timeout_ms);
+                let u = sup()?
+                    .spawn_unpublished_codex_appserver(
+                        m.target(&rep, size),
+                        &exe,
+                        evs()?,
+                        &sdir,
+                        tid,
+                        homes,
+                        Some(self.codex_thread_persistence_callback()),
+                        Some(obs.reporting()),
+                        base_timeout,
+                        adopt_existing_mux,
+                    )
+                    .await
+                    .map_err(map_pty_spawn_error)?;
+                Ok(Some(UnpublishedRuntime::CodexAppServer(m, u, obs)))
+            }
+            RevivePlan::OpenCodePlugin(m, sdir, argv, nkey, iso, obs) => {
+                let u = sup()?
+                    .spawn_unpublished_opencode_plugin(
+                        m.target(m.agent_id(), size),
+                        evs()?,
+                        &sdir,
+                        &argv,
+                        Some(&nkey),
+                        iso,
+                        "mux",
+                        Some(obs.reporting()),
+                    )
+                    .await
+                    .map_err(map_pty_spawn_error)?;
+                Ok(Some(UnpublishedRuntime::OpenCodePlugin(m, u, obs)))
+            }
+            RevivePlan::HeadedPty(m, tail, gw) => {
+                let (e, b) = (
+                    self.loop_wiring.as_ref().map(|w| w.events()),
+                    self.loop_wiring.as_ref().map(|w| w.bell()),
+                );
+                let u = sup()?
+                    .spawn_unpublished_mux(
+                        m.target(m.agent_id(), size),
+                        &m.kind,
+                        &exe,
+                        &tail,
+                        e,
+                        b,
+                        gw.as_ref().map(|o| o.reporting()),
+                    )
+                    .await
+                    .map_err(map_pty_spawn_error)?;
+                Ok(Some(UnpublishedRuntime::HeadedPty(m, u, gw)))
+            }
+            RevivePlan::AdoptMux(m) => {
+                let u = sup()?
+                    .prepare_adopted_mux(&m.row.session_id, headed_runtime_kind(&m.kind))
+                    .await
+                    .map_err(map_pty_spawn_error)?;
+                Ok(Some(UnpublishedRuntime::AdoptedMux(m, u)))
+            }
+        }
+    }
+
+    fn unpublished_can_bind(&self, u: &UnpublishedRuntime) -> bool {
+        match u {
+            UnpublishedRuntime::Acp(m, _, _) => self
+                .agent_concrete
+                .as_ref()
+                .is_some_and(|a| !a.is_live(&m.row.session_id)),
+            UnpublishedRuntime::CodexAppServer(m, _, _) => self
+                .pty
+                .as_ref()
+                .is_some_and(|s| !s.codex_transport().is_bound(&m.row.session_id)),
+            UnpublishedRuntime::OpenCodePlugin(m, _, _) => self.pty.as_ref().is_some_and(|s| {
+                !(s.has_opencode_plugin(&m.row.session_id)
+                    && s.transport().is_harness_alive(&m.row.session_id) == Some(true))
+            }),
+            UnpublishedRuntime::HeadedPty(m, _, _) | UnpublishedRuntime::AdoptedMux(m, _) => {
+                self.pty.is_some() && self.agent.is_harness_alive(&m.row.session_id) != Some(true)
+            }
+        }
+    }
+
+    /// Commit identity while the adapter is still unpublished, before binding or
+    /// fleet success. Prior capsule/root comes from planning, before observer claim.
+    async fn establish_owned_acp_identity(
+        &self,
+        meta: &PlanMeta,
+        unpublished: &UnpublishedAcpSession,
+        observation: Option<&AdapterObservation>,
+    ) -> Result<(), ContractError> {
+        let refused = || pty_err("owned native ACP identity publication could not be confirmed");
+        if unpublished.session_id() != &meta.row.session_id {
+            return Err(refused());
+        }
+        let Some(native_root) = unpublished.native_root() else {
+            // Legacy unobserved adapters without native identity acquire no new authority.
+            return if observation.is_none() {
+                Ok(())
+            } else {
+                Err(refused())
+            };
+        };
+        let prior = meta.acp_identity.as_ref().ok_or_else(refused)?;
+        let _transition = self.store.lock_presence_transition().await;
+        let current_row = Sessions::new(&self.store)
+            .find_by_session_id(&meta.row.session_id)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .ok_or_else(refused)?;
+        if current_row.agent_id != prior.compatibility.agent_id
+            || current_row.agent != prior.compatibility.agent
+            || current_row.project != prior.compatibility.project
+            || current_row.cwd != prior.compatibility.cwd
+            || current_row.transport != prior.compatibility.transport
+            || current_row.harness_session_id != prior.compatibility.harness_session_id
+            || self
+                .agent_concrete
+                .as_ref()
+                .is_some_and(|agent| agent.is_live(&meta.row.session_id))
+        {
+            return Err(refused());
+        }
+        let runtime = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&meta.row.session_id.0)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .ok_or_else(refused)?;
+        if observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
+            || (observation.is_none() && runtime.model_observer_token.is_some())
+        {
+            return Err(refused());
+        }
+        if !AgentRuntimes::new(&self.store)
+            .commit_owned_acp_identity(
+                &runtime,
+                prior.capsule.as_ref(),
+                &prior.compatibility,
+                native_root,
+                unpublished.used_fresh_fallback(),
+            )
+            .await
+            .map_err(|e| e.to_contract_error())?
+            || observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn bind_published_runtime_locked(
+        &self,
+        lease: &LifecycleLease,
+        unpublished: UnpublishedRuntime,
+        fence: PublicationFence,
+    ) -> Result<EnsureOutcome, BindFailure> {
+        let (sid, expected_aid) = {
+            let m = unpublished.meta();
+            (m.row.session_id.clone(), m.row.agent_id.clone())
+        };
+        let aid = expected_aid.as_deref().unwrap_or_default();
+        if self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
+            return Err(BindFailure::Loser(
+                unpublished,
+                BindLoss::LostRace("daemon is shutting down"),
+            ));
+        }
+        match fence {
+            PublicationFence::Coordinator { still_owner } => {
+                if !still_owner {
+                    return Err(BindFailure::Loser(
+                        unpublished,
+                        BindLoss::LostRace("revive attempt was cancelled or superseded"),
+                    ));
+                }
+                match self.is_stopped_checked(&sid.0, aid).await {
+                    Ok(true) => {
+                        return Err(BindFailure::Loser(
+                            unpublished,
+                            BindLoss::LostRace("runtime was stopped by operator"),
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        return Err(BindFailure::Error(
+                            Some(unpublished),
+                            err.to_contract_error(),
+                        ));
+                    }
+                }
+            }
+            PublicationFence::OrdinaryEnsure {
+                revocation_epoch,
+                authority,
+            } => {
+                if lease.revocation_epoch() != revocation_epoch {
+                    return Err(BindFailure::Loser(
+                        unpublished,
+                        BindLoss::LostRace(
+                            "runtime lifecycle was stopped or replaced during revive",
+                        ),
+                    ));
+                }
+                if authority == EnsureAuthority::AutomaticWake {
+                    match self.is_stopped_checked(&sid.0, aid).await {
+                        Ok(true) => {
+                            return Err(BindFailure::Loser(
+                                unpublished,
+                                BindLoss::LostRace("runtime was stopped by operator during revive"),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            return Err(BindFailure::Error(
+                                Some(unpublished),
+                                err.to_contract_error(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        match Sessions::new(&self.store).find_by_session_id(&sid).await {
+            Ok(Some(cur)) => {
+                if expected_aid.is_some() && cur.agent_id != expected_aid {
+                    return Err(BindFailure::Loser(
+                        unpublished,
+                        BindLoss::LostRace("session identity binding changed during revive"),
+                    ));
+                }
+            }
+            Ok(None) => {
+                return Err(BindFailure::Loser(
+                    unpublished,
+                    BindLoss::LostRace("session was deleted during revive"),
+                ));
+            }
+            Err(err) => {
+                return Err(BindFailure::Error(
+                    Some(unpublished),
+                    err.to_contract_error(),
+                ));
+            }
+        }
+        if !aid.is_empty() {
+            match self.is_agent_revive_eligible(aid).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(BindFailure::Loser(
+                        unpublished,
+                        BindLoss::Ineligible("agent is disabled or dead"),
+                    ));
+                }
+                Err(err) => {
+                    return Err(BindFailure::Error(
+                        Some(unpublished),
+                        err.to_contract_error(),
+                    ));
+                }
+            }
+            match self.is_runtime_replaced(aid, &sid.0).await {
+                Ok(true) => {
+                    return Err(BindFailure::Loser(
+                        unpublished,
+                        BindLoss::LostRace("agent was replaced by a newer active runtime"),
+                    ));
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(BindFailure::Error(
+                        Some(unpublished),
+                        err.to_contract_error(),
+                    ));
+                }
+            }
+        }
+        if !self.unpublished_can_bind(&unpublished) {
+            return Err(BindFailure::Loser(unpublished, BindLoss::AlreadyLive));
+        }
+        let fail = |e: ContractError| BindFailure::Error(None, e);
+        match unpublished {
+            UnpublishedRuntime::Acp(m, u, mut obs) => {
+                let agent = self.agent_concrete.as_ref().expect("checked");
+                let binding_fence = agent.capture_session_publication(&u);
+                if let Err(error) = self
+                    .establish_owned_acp_identity(&m, &u, obs.as_ref())
+                    .await
+                {
+                    u.dispose_loser().await;
+                    return Err(fail(error));
+                }
+                // Root + transport are committed before a usable binding or success event.
+                let receipt = match agent
+                    .publish_session_after_identity_commit(u, &binding_fence)
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(unpublished) => {
+                        unpublished.dispose_loser().await;
+                        return Err(fail(pty_err(
+                            "ACP binding replaced after native identity commit",
+                        )));
+                    }
+                };
+                let publication = async {
+                    if let Some(entry) = receipt.process_ids() {
+                        self.set_runtime_process_ledger_best_effort(
+                            &m.row.session_id,
+                            entry,
+                            "startup revive",
+                        )
+                        .await;
+                    }
+                    self.mark_rebound_agent_live(&m.row.session_id).await?;
+                    if let Some(o) = obs.as_mut() {
+                        o.activate_receipt(self, agent, &receipt).await?;
+                    }
+                    Ok::<(), ContractError>(())
+                }
+                .await;
+                if let Err(error) = publication {
+                    // No SID/name-based cleanup: an old receipt cannot remove or
+                    // kill a replacement that won while the store was awaited.
+                    agent.detach_opened_session(&receipt, true).await;
+                    return Err(fail(error));
+                }
+                self.make_live_agent_wakeable(&m.row.session_id, &m.row.project, m.row.paused)
+                    .await;
+                Ok(EnsureOutcome::Respawned {
+                    fallback_reason: None,
+                })
+            }
+            UnpublishedRuntime::CodexAppServer(m, u, mut obs) => {
+                let sup = self.pty.as_ref().expect("checked");
+                sup.publish_codex_appserver(u)
+                    .await
+                    .map_err(|e| fail(pty_err(e)))?;
+                self.finish_codex_appserver_resume(
+                    m.name(),
+                    &m.row.session_id,
+                    &m.row.project,
+                    m.row.paused,
+                )
+                .await
+                .map_err(fail)?;
+                obs.activate_codex(self, &sup.codex_transport())
+                    .await
+                    .map_err(fail)?;
+                self.kick_setup_monitor();
+                Ok(EnsureOutcome::Respawned {
+                    fallback_reason: m.fallback,
+                })
+            }
+            UnpublishedRuntime::OpenCodePlugin(m, u, mut obs) => {
+                let sup = self.pty.as_ref().expect("checked");
+                sup.publish_opencode_plugin(u)
+                    .await
+                    .map_err(|e| fail(pty_err(e)))?;
+                self.attach_opencode_plugin_session_machinery(&m.row.session_id, &m.row.project)
+                    .await
+                    .map_err(fail)?;
+                obs.activate_plugin(self, sup).await.map_err(fail)?;
+                Ok(EnsureOutcome::Respawned {
+                    fallback_reason: m.fallback,
+                })
+            }
+            UnpublishedRuntime::HeadedPty(m, u, mut gw) => {
+                let sup = self.pty.as_ref().expect("checked");
+                sup.publish_mux(u).await.map_err(|e| fail(pty_err(e)))?;
+                if let Some(o) = gw.as_mut() {
+                    self.attach_pty_session_machinery_checked(
+                        sup,
+                        &m.row.session_id,
+                        &m.row.project,
+                        m.row.agent.as_deref(),
+                        m.row.paused,
+                    )
+                    .await
+                    .map_err(fail)?;
+                    o.finish_gateway(self, sup).await.map_err(fail)?;
+                } else {
+                    self.attach_pty_session_machinery(
+                        sup,
+                        &m.row.session_id,
+                        &m.row.project,
+                        m.row.agent.as_deref(),
+                        m.row.paused,
+                    )
+                    .await;
+                }
+                Ok(EnsureOutcome::Respawned {
+                    fallback_reason: m.fallback,
+                })
+            }
+            UnpublishedRuntime::AdoptedMux(m, u) => {
+                let sup = self.pty.as_ref().expect("checked");
+                sup.publish_adopted_mux(u).map_err(|e| fail(pty_err(e)))?;
+                let mut health = sup
+                    .transport()
+                    .check_harness_input_health(&m.row.session_id);
+                if matches!(health, Some(nexus_contracts::InputHealth::Unresponsive(_))) {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+                    while tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        health = sup
+                            .transport()
+                            .check_harness_input_health(&m.row.session_id);
+                        if !matches!(health, Some(nexus_contracts::InputHealth::Unresponsive(_))) {
+                            break;
+                        }
+                    }
+                }
+                if let Some(
+                    health @ (nexus_contracts::InputHealth::Dead
+                    | nexus_contracts::InputHealth::Unresponsive(_)),
+                ) = health
+                {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %m.row.session_id,
+                        health = ?health,
+                        "adopted mux session failed post-publish input-health check; tearing down for resume"
+                    );
+                    sup.kill_and_wait(&m.row.session_id).await;
+                    return Err(fail(pty_err(format!(
+                        "adopted mux runtime failed input-health check: {health:?}"
+                    ))));
+                }
+                self.attach_pty_session_machinery(
+                    sup,
+                    &m.row.session_id,
+                    &m.row.project,
+                    m.row.agent.as_deref(),
+                    m.row.paused,
+                )
+                .await;
+                Ok(EnsureOutcome::Adopted)
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_headed_revive_cwd_and_extra_args(
+        &self,
+        kind: &HarnessId,
+        row: &SessionRow,
+        name: &str,
+    ) -> (String, bool, Vec<String>) {
+        if kind.as_str() == "agy" {
+            let spec = harness_launch_spec(
+                kind,
+                row.agent_id.as_deref().unwrap_or(name),
+                &row.session_id.0,
+                row.cwd.clone(),
+                true,
+            );
+            return (spec.cwd, spec.private_cwd, spec.extra_args);
+        }
+        let cwd = row
+            .cwd
+            .clone()
+            .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), name));
+        (cwd, row.cwd.is_none(), Vec::new())
+    }
+
+    pub(super) async fn antigravity_sidecar_revive_spec(
+        &self,
+        session: &SessionId,
+    ) -> Result<(Option<String>, Vec<String>, Option<String>), ContractError> {
+        let dir = nexus_common::resolve_nexus_home();
+        nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
+            .find_revive_spec(session, Some(&dir))
+            .await
+            .map_err(|e| e.to_contract_error())
+    }
+
+    pub(super) async fn stored_native_resume_key_for_row(
+        &self,
+        row: &SessionRow,
+        kind: &HarnessId,
+    ) -> Result<Option<String>, ContractError> {
+        let sidecar = match headed_runtime_kind(kind) {
+            HeadedRuntimeKind::AntigravityNative => {
+                self.antigravity_sidecar_revive_spec(&row.session_id)
+                    .await?
+                    .0
+            }
+            HeadedRuntimeKind::ClaudeNative => {
+                nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+                    .find_by_runtime_id(&row.session_id)
+                    .await
+                    .map_err(|e| e.to_contract_error())?
+                    .and_then(|s| s.claude_session_id)
+            }
+            _ => None,
+        };
+        let cap = self
+            .find_identity_capsule(&row.session_id)
+            .await?
+            .and_then(|c| c.native_resume_key);
+        Ok(cap
+            .or(sidecar)
+            .or_else(|| row.harness_session_id.clone())
+            .filter(|id| !id.is_empty()))
+    }
+
+    pub(super) async fn validate_requested_native_key_for_row(
+        &self,
+        row: &SessionRow,
+        requested_key: &str,
+    ) -> Result<(), ContractError> {
+        let stored = self
+            .stored_native_resume_key_for_row(row, &harness_from_token(row.agent.as_deref()))
+            .await?;
+        if stored.as_deref() == Some(requested_key) {
+            return Ok(());
+        }
+        Err(NexusError::Invalid(format!("native resume key {requested_key:?} does not match selected runtime {} (stored: {stored:?})", row.session_id.0)).to_contract_error())
+    }
+}
+
+#[path = "../../../tests/unit/configured_model_resume.rs"]
+mod configured_resume_tests;

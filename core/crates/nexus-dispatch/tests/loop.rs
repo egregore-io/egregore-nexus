@@ -3160,3 +3160,2442 @@ async fn completion_timeout_dead_letters_not_delivered() {
     );
     assert_eq!(row.get::<String>(2).unwrap(), "completion_timeout");
 }
+
+#[tokio::test]
+async fn t24_gap1_deferred_pre_entry_hold_retries_indefinitely_without_terminal_error_and_delivers_when_ready(
+) {
+    struct DeferredThenReadyExec {
+        defer_remaining: std::sync::atomic::AtomicUsize,
+        attempts: std::sync::atomic::AtomicUsize,
+        delivered: Mutex<Vec<NexusBatch>>,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for DeferredThenReadyExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            batch: &NexusBatch,
+            events: Arc<dyn EventSink>,
+            accepted_event: WsEvent,
+        ) -> InjectResult<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let remaining = self.defer_remaining.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.defer_remaining.fetch_sub(1, Ordering::SeqCst);
+                return Err(InjectError::Deferred {
+                    session: recipient.clone(),
+                    reason: "bus message waiting: human typing active".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            self.delivered.lock().unwrap().push(batch.clone());
+            events.emit(accepted_event).await;
+            Ok(())
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t24_deferred_retry".into());
+    insert(&store, &dm("m_t24_deferred", "peer", "deliver after hold")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_t24_deferred".into()), &session)
+        .await
+        .unwrap();
+
+    // Defer 6 consecutive times (exceeding the old 3-retry cap and simulating extended hold).
+    let exec = Arc::new(DeferredThenReadyExec {
+        defer_remaining: std::sync::atomic::AtomicUsize::new(6),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        delivered: Mutex::new(Vec::new()),
+    });
+    let events = RecordingSink::default();
+    let cfg = Config::default();
+    let deps = LoopDeps {
+        store: store.clone(),
+        bell: Bell::new(),
+        registry: AgentRegistry::new(),
+        turn_exec: exec.clone(),
+        events: Arc::new(events.clone()),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+        completion_timeout: Duration::from_secs(30),
+        provider_limit_default_cooldown: Duration::from_secs(300),
+    };
+    let task = EventLoop::spawn(session.clone(), deps);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if !exec.delivered.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        exec.attempts.load(Ordering::SeqCst),
+        7,
+        "must retry all 6 pre-entry deferrals and succeed on attempt 7"
+    );
+    assert_eq!(exec.delivered.lock().unwrap().len(), 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, error_code FROM in_flight WHERE message_id = 'm_t24_deferred'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("in_flight row");
+        if row.get::<String>(0).unwrap() == "delivered" {
+            assert_eq!(row.get::<Option<String>>(1).unwrap(), None);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "deferred pre-entry hold must deliver once ready, got state={}",
+            row.get::<String>(0).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn t24_gap1_post_submit_error_is_never_replayed_as_deferred() {
+    struct PostSubmitFailExec {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for PostSubmitFailExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            _: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(InjectError::Contract(ContractError {
+                code: -32004,
+                message: "headed raw PTY did not accept the submitted turn within 10s; draft remains visible"
+                    .into(),
+            }))
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t24_post_submit".into());
+    insert(&store, &dm("m_t24_post_submit", "peer", "do not replay")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_t24_post_submit".into()), &session)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(PostSubmitFailExec {
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let events = RecordingSink::default();
+    let cfg = Config::default();
+    let bell = Bell::new();
+    let deps = LoopDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: AgentRegistry::new(),
+        turn_exec: exec.clone(),
+        events: Arc::new(events),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+        completion_timeout: Duration::from_secs(30),
+        provider_limit_default_cooldown: Duration::from_secs(300),
+    };
+    let task = EventLoop::spawn(session.clone(), deps);
+    for _ in 0..5 {
+        bell.ring(&session);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        exec.attempts.load(Ordering::SeqCst),
+        1,
+        "post-submit failure must NEVER be replayed automatically"
+    );
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT state FROM in_flight WHERE message_id = 'm_t24_post_submit'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().expect("in_flight row");
+    assert_eq!(row.get::<String>(0).unwrap(), "error");
+    task.abort();
+}
+
+#[tokio::test]
+async fn fault1_operator_action_hold_sets_provider_limited_coalesces_sender_notice_and_auto_delivers_after_signin(
+) {
+    struct SignInHoldThenReadyExec {
+        hold_remaining: AtomicUsize,
+        attempts: AtomicUsize,
+        delivered: Mutex<Vec<NexusBatch>>,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for SignInHoldThenReadyExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            batch: &NexusBatch,
+            events: Arc<dyn EventSink>,
+            accepted_event: WsEvent,
+        ) -> InjectResult<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let remaining = self.hold_remaining.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.hold_remaining.fetch_sub(1, Ordering::SeqCst);
+                return Err(InjectError::OperatorActionHold {
+                    session: recipient.clone(),
+                    reason: "operator action required: sign in to harness".into(),
+                    retry_after_ms: Some(30),
+                });
+            }
+            self.delivered.lock().unwrap().push(batch.clone());
+            events.emit(accepted_event).await;
+            Ok(())
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let recipient = SessionId("s_agy_signin".into());
+    let sender = SessionId("s_kane_sender".into());
+    let sessions = nexus_store::repos::Sessions::new(&store);
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: recipient.clone(),
+            name: Some("sage".into()),
+            agent: Some("agy".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("conv-sage".into()),
+            client_key: Some("ck_sage".into()),
+            cwd: Some("/tmp".into()),
+            project: PROJECT.into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: sender.clone(),
+            name: Some("kane".into()),
+            agent: Some("agy".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("conv-kane".into()),
+            client_key: Some("ck_kane".into()),
+            cwd: Some("/tmp".into()),
+            project: PROJECT.into(),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+
+    insert(&store, &dm("m_signin_1", "kane", "please review PR")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_signin_1".into()), &recipient)
+        .await
+        .unwrap();
+
+    // Hold for 3 retry cycles (~90ms total), then succeed on attempt 4 once sign-in completes.
+    let exec = Arc::new(SignInHoldThenReadyExec {
+        hold_remaining: AtomicUsize::new(3),
+        attempts: AtomicUsize::new(0),
+        delivered: Mutex::new(Vec::new()),
+    });
+    let registry = AgentRegistry::new();
+    let events = RecordingSink::default();
+    let cfg = Config::default();
+    let deps = LoopDeps {
+        store: store.clone(),
+        bell: Bell::new(),
+        registry: registry.clone(),
+        turn_exec: exec.clone(),
+        events: Arc::new(events.clone()),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+        completion_timeout: Duration::from_secs(30),
+        provider_limit_default_cooldown: Duration::from_secs(300),
+    };
+    let task = EventLoop::spawn(recipient.clone(), deps);
+
+    // Wait until first hold sets ProviderLimited.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if registry.get(&recipient) == AgentState::ProviderLimited {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        registry.get(&recipient),
+        AgentState::ProviderLimited,
+        "operator-action hold must surface ProviderLimited while sign-in is pending"
+    );
+
+    // Wait for auto-delivery once the 4th attempt succeeds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if !exec.delivered.lock().unwrap().is_empty()
+            && registry.get(&recipient) == AgentState::Idle
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(
+        exec.attempts.load(Ordering::SeqCst),
+        4,
+        "must retry across all 3 sign-in holds and deliver on attempt 4"
+    );
+    assert_eq!(exec.delivered.lock().unwrap().len(), 1);
+    assert_eq!(
+        registry.get(&recipient),
+        AgentState::Idle,
+        "registry state must clear automatically back to Idle after delivery succeeds"
+    );
+
+    // Verify original message settled to delivered (never dropped / never errored).
+    wait_for_delivery_state(&store, "m_signin_1", "delivered").await;
+
+    // Verify sender (`kane`) received EXACTLY ONE coalesced `"operator action required"` notice
+    // across all 3 retry cycles.
+    let mut notice_rows = store
+        .conn
+        .query(
+            "SELECT m.body FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
+             WHERE f.recipient_session = ?1",
+            [sender.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let mut notices = Vec::new();
+    while let Some(row) = notice_rows.next().await.unwrap() {
+        notices.push(row.get::<String>(0).unwrap());
+    }
+    assert_eq!(
+        notices.len(),
+        1,
+        "sender must receive exactly ONE coalesced notice across 3 retry cycles, got: {notices:?}"
+    );
+    assert!(
+        notices[0]
+            .to_ascii_lowercase()
+            .contains("operator action required"),
+        "sender notice must state 'operator action required', got: {}",
+        notices[0]
+    );
+
+    // Verify developer_events recorded exactly one `operator_action_required` lifecycle event.
+    let mut dev_rows = store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM developer_events WHERE session_id = ?1 AND lifecycle = 'operator_action_required'",
+            [recipient.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let dev_count = dev_rows
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get::<i64>(0)
+        .unwrap();
+    assert_eq!(dev_count, 1);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn fault1_dead_runtime_terminal_failure_does_not_retry_and_notifies_sender() {
+    struct DeadPtyExec {
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for DeadPtyExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            _: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(InjectError::Contract(ContractError {
+                code: -32004,
+                message: "headed raw PTY exited before its input prompt rendered".into(),
+            }))
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let recipient = SessionId("s_dead_pty".into());
+    let sender = SessionId("s_sender_alive".into());
+    let sessions = nexus_store::repos::Sessions::new(&store);
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: recipient.clone(),
+            name: Some("dead_agent".into()),
+            agent: Some("agy".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_dead".into()),
+            cwd: Some("/tmp".into()),
+            project: PROJECT.into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: sender.clone(),
+            name: Some("kane".into()),
+            agent: Some("agy".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_kane".into()),
+            cwd: Some("/tmp".into()),
+            project: PROJECT.into(),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+
+    insert(&store, &dm("m_dead_pty", "kane", "hello dead runtime")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_dead_pty".into()), &recipient)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(DeadPtyExec {
+        attempts: AtomicUsize::new(0),
+    });
+    let cfg = Config::default();
+    let bell = Bell::new();
+    let deps = LoopDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: AgentRegistry::new(),
+        turn_exec: exec.clone(),
+        events: Arc::new(RecordingSink::default()),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+        completion_timeout: Duration::from_secs(30),
+        provider_limit_default_cooldown: Duration::from_secs(300),
+    };
+    let task = EventLoop::spawn(recipient.clone(), deps);
+    wait_for_delivery_state(&store, "m_dead_pty", "error").await;
+
+    for _ in 0..3 {
+        bell.ring(&recipient);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        exec.attempts.load(Ordering::SeqCst),
+        1,
+        "dead runtime must fail terminally and not retry forever"
+    );
+
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT error_code FROM in_flight WHERE message_id = 'm_dead_pty'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "target_unreachable");
+
+    // Sender must receive a delivery-failure notification (never silently dropped).
+    let mut notice_rows = store
+        .conn
+        .query(
+            "SELECT m.body FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
+             WHERE f.recipient_session = ?1",
+            [sender.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let mut notices = Vec::new();
+    while let Some(row) = notice_rows.next().await.unwrap() {
+        notices.push(row.get::<String>(0).unwrap());
+    }
+    assert_eq!(
+        notices.len(),
+        1,
+        "sender must be notified when delivery fails terminally"
+    );
+    assert!(
+        notices[0].contains("failed (target_unreachable)"),
+        "sender notice should report failure code, got: {}",
+        notices[0]
+    );
+    task.abort();
+}
+
+#[test]
+fn fault1_r1_atomic_registry_transitions_preserve_paused_and_offline() {
+    let registry = AgentRegistry::new();
+    let session = SessionId("s_r1_atomic".into());
+
+    assert_eq!(registry.get(&session), AgentState::Idle);
+    assert!(registry.enter_busy_unless_held(&session));
+    assert_eq!(registry.get(&session), AgentState::Busy);
+    assert!(registry.enter_provider_limited_unless_held(&session));
+    assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+    assert!(!registry.enter_busy_unless_held(&session));
+    assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+    assert!(registry.clear_provider_limited_to_idle(&session));
+    assert_eq!(registry.get(&session), AgentState::Idle);
+
+    for held in [AgentState::Paused, AgentState::Offline] {
+        registry.set(&session, held);
+        assert!(
+            !registry.enter_provider_limited_unless_held(&session),
+            "{held:?} must not be overwritten by ProviderLimited"
+        );
+        assert_eq!(registry.get(&session), held);
+        assert!(
+            !registry.enter_busy_unless_held(&session),
+            "{held:?} must not be overwritten by Busy"
+        );
+        assert_eq!(registry.get(&session), held);
+        assert!(
+            !registry.clear_provider_limited_to_idle(&session),
+            "{held:?} must not be cleared to Idle"
+        );
+        assert_eq!(registry.get(&session), held);
+    }
+}
+
+#[tokio::test]
+async fn fault1_r1_late_operator_action_hold_preserves_paused_and_offline_across_start_turn_and_native_queue(
+) {
+    struct GatedOperatorHoldExec {
+        session: SessionId,
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+        native_queue: bool,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for GatedOperatorHoldExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        fn active_turn_sessions(&self) -> Vec<SessionId> {
+            if self.native_queue {
+                vec![self.session.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn accepts_prompt_while_busy(&self, _: &SessionId) -> bool {
+            self.native_queue
+        }
+
+        async fn prompt_observed(
+            &self,
+            _: &SessionId,
+            _: String,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> Result<(), ContractError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(ContractError {
+                    code: -32004,
+                    message:
+                        "headed_operator_action_deferred: operator action required: sign in to harness"
+                            .into(),
+                });
+            }
+            Ok(())
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            session: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(InjectError::OperatorActionHold {
+                    session: session.clone(),
+                    reason: "operator action required: sign in to harness".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            Ok(())
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    async fn row_state(store: &Store, msg_id: &str) -> String {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM in_flight WHERE message_id = ?1",
+                [msg_id],
+            )
+            .await
+            .unwrap();
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    }
+
+    for native_queue in [false, true] {
+        let cases: Vec<Option<AgentState>> = if native_queue {
+            vec![Some(AgentState::Paused), Some(AgentState::Offline)]
+        } else {
+            vec![None, Some(AgentState::Paused), Some(AgentState::Offline)]
+        };
+        for held in cases {
+            let store = Arc::new(Store::open(":memory:").await.unwrap());
+            store.migrate().await.unwrap();
+            let session = SessionId("s_r1_hold_race".into());
+            insert(&store, &dm("m_r1_hold", "peer", "hold race")).await;
+            Inbox::new(&store)
+                .enqueue(&MessageId("m_r1_hold".into()), &session)
+                .await
+                .unwrap();
+
+            let exec = Arc::new(GatedOperatorHoldExec {
+                session: session.clone(),
+                calls: AtomicUsize::new(0),
+                entered: Notify::new(),
+                release: Notify::new(),
+                native_queue,
+            });
+            let registry = AgentRegistry::new();
+            let bell = Bell::new();
+            let cfg = Config::default();
+            let task = EventLoop::spawn(
+                session.clone(),
+                LoopDeps {
+                    store: store.clone(),
+                    bell: bell.clone(),
+                    registry: registry.clone(),
+                    turn_exec: exec.clone(),
+                    events: Arc::new(RecordingSink::default()),
+                    project: PROJECT.into(),
+                    drain_limit: cfg.drain_limit,
+                    preview_chars: cfg.msg_preview_chars,
+                    completion_timeout: Duration::from_secs(5),
+                    provider_limit_default_cooldown: Duration::from_secs(300),
+                },
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+                .await
+                .expect("first harness attempt should enter");
+
+            if let Some(stronger_hold) = held {
+                registry.set(&session, stronger_hold);
+            }
+            exec.release.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            match held {
+                Some(expected) => {
+                    assert_eq!(
+                        registry.get(&session),
+                        expected,
+                        "native_queue={native_queue} must preserve {expected:?}"
+                    );
+                    assert_eq!(
+                        exec.calls.load(Ordering::SeqCst),
+                        1,
+                        "native_queue={native_queue} must not retry while {expected:?}"
+                    );
+                    assert_eq!(
+                        row_state(&store, "m_r1_hold").await,
+                        "notified",
+                        "native_queue={native_queue} must leave restored row waiting while {expected:?}"
+                    );
+                    // Once explicitly unpaused/online, ringing the bell delivers cleanly.
+                    registry.set(&session, AgentState::Idle);
+                    bell.ring(&session);
+                    wait_for_delivery_state(&store, "m_r1_hold", "delivered").await;
+                    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+                }
+                None => {
+                    wait_for_delivery_state(&store, "m_r1_hold", "delivered").await;
+                    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+                    assert_eq!(registry.get(&session), AgentState::Idle);
+                }
+            }
+            task.abort();
+        }
+    }
+
+    // Also verify a scheduled ProviderLimited retry timer honors Paused/Offline set while sleeping.
+    for stronger_hold in [AgentState::Paused, AgentState::Offline] {
+        struct DelayedRetryHoldExec {
+            calls: AtomicUsize,
+            first_done: Notify,
+        }
+        #[async_trait]
+        impl AgentTurnExecutionPort for DelayedRetryHoldExec {
+            async fn inject_turn(
+                &self,
+                _: &SessionId,
+                _: &NexusBatch,
+            ) -> Result<(), ContractError> {
+                unreachable!()
+            }
+            async fn inject_turn_observed(
+                &self,
+                session: &SessionId,
+                _: &NexusBatch,
+                _: Arc<dyn EventSink>,
+                _: WsEvent,
+            ) -> InjectResult<()> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.first_done.notify_one();
+                    return Err(InjectError::OperatorActionHold {
+                        session: session.clone(),
+                        reason: "operator action required: sign in to harness".into(),
+                        retry_after_ms: Some(60),
+                    });
+                }
+                Ok(())
+            }
+            async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+                unreachable!()
+            }
+            async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+                unreachable!()
+            }
+        }
+
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let session = SessionId("s_r1_timer_pause".into());
+        insert(&store, &dm("m_r1_timer", "peer", "timer pause")).await;
+        Inbox::new(&store)
+            .enqueue(&MessageId("m_r1_timer".into()), &session)
+            .await
+            .unwrap();
+        let exec = Arc::new(DelayedRetryHoldExec {
+            calls: AtomicUsize::new(0),
+            first_done: Notify::new(),
+        });
+        let registry = AgentRegistry::new();
+        let cfg = Config::default();
+        let task = EventLoop::spawn(
+            session.clone(),
+            LoopDeps {
+                store: store.clone(),
+                bell: Bell::new(),
+                registry: registry.clone(),
+                turn_exec: exec.clone(),
+                events: Arc::new(RecordingSink::default()),
+                project: PROJECT.into(),
+                drain_limit: cfg.drain_limit,
+                preview_chars: cfg.msg_preview_chars,
+                completion_timeout: Duration::from_secs(5),
+                provider_limit_default_cooldown: Duration::from_secs(300),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), exec.first_done.notified())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while registry.get(&session) != AgentState::ProviderLimited
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+        registry.set(&session, stronger_hold);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            registry.get(&session),
+            stronger_hold,
+            "scheduled retry must preserve {stronger_hold:?}"
+        );
+        assert_eq!(
+            exec.calls.load(Ordering::SeqCst),
+            1,
+            "scheduled retry must not inject after {stronger_hold:?} took over"
+        );
+        assert_eq!(row_state(&store, "m_r1_timer").await, "notified");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn fault1_r2_restore_write_failure_retains_supervised_ownership_until_storage_recovers() {
+    struct HoldOnceExec {
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for HoldOnceExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+        async fn inject_turn_observed(
+            &self,
+            session: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(InjectError::OperatorActionHold {
+                    session: session.clone(),
+                    reason: "operator action required: sign in to harness".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    async fn row_state(store: &Store, msg_id: &str) -> String {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM in_flight WHERE message_id = ?1",
+                [msg_id],
+            )
+            .await
+            .unwrap();
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    }
+
+    // 1. Recovery via bell wake AND autonomous supervised timer wake.
+    for trigger_bell in [true, false] {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let session = SessionId("s_r2_restore".into());
+        insert(&store, &dm("m_r2_single", "peer", "restore recovery")).await;
+        Inbox::new(&store)
+            .enqueue(&MessageId("m_r2_single".into()), &session)
+            .await
+            .unwrap();
+
+        let exec = Arc::new(HoldOnceExec {
+            calls: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let registry = AgentRegistry::new();
+        let bell = Bell::new();
+        let cfg = Config::default();
+        let task = EventLoop::spawn(
+            session.clone(),
+            LoopDeps {
+                store: store.clone(),
+                bell: bell.clone(),
+                registry: registry.clone(),
+                turn_exec: exec.clone(),
+                events: Arc::new(RecordingSink::default()),
+                project: PROJECT.into(),
+                drain_limit: cfg.drain_limit,
+                preview_chars: cfg.msg_preview_chars,
+                completion_timeout: Duration::from_secs(5),
+                provider_limit_default_cooldown: Duration::from_secs(300),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+            .await
+            .unwrap();
+
+        store
+            .conn
+            .execute(
+                "CREATE TRIGGER r2_restore_busy BEFORE UPDATE OF state ON in_flight \
+                 WHEN OLD.state='injecting' AND NEW.state='notified' \
+                 BEGIN SELECT RAISE(ABORT,'transient restore failure'); END",
+                (),
+            )
+            .await
+            .unwrap();
+        exec.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(row_state(&store, "m_r2_single").await, "injecting");
+        assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+        // Must not have emitted a misleading "queued" notice while restoration is incomplete.
+        let mut notice_count_rows = store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE from_name = 'nexus'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            notice_count_rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap(),
+            0,
+            "must not emit misleading queued notice before pre-entry restoration succeeds"
+        );
+
+        store
+            .conn
+            .execute("DROP TRIGGER r2_restore_busy", ())
+            .await
+            .unwrap();
+        if trigger_bell {
+            bell.ring(&session);
+        }
+        wait_for_delivery_state(&store, "m_r2_single", "delivered").await;
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while registry.get(&session) != AgentState::Idle && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(registry.get(&session), AgentState::Idle);
+        task.abort();
+    }
+
+    // 2. Combined R1 + R2: Paused won during await AND restore failed -> once storage recovers,
+    // row is restored to `notified` WITHOUT injecting while still Paused.
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_r1_r2_paused".into());
+    insert(&store, &dm("m_r1_r2", "peer", "paused restore recovery")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_r1_r2".into()), &session)
+        .await
+        .unwrap();
+    let exec = Arc::new(HoldOnceExec {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let registry = AgentRegistry::new();
+    let bell = Bell::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER r2_restore_busy_paused BEFORE UPDATE OF state ON in_flight \
+             WHEN OLD.state='injecting' AND NEW.state='notified' \
+             BEGIN SELECT RAISE(ABORT,'transient restore failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    registry.set(&session, AgentState::Paused);
+    exec.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(row_state(&store, "m_r1_r2").await, "injecting");
+    assert_eq!(registry.get(&session), AgentState::Paused);
+
+    store
+        .conn
+        .execute("DROP TRIGGER r2_restore_busy_paused", ())
+        .await
+        .unwrap();
+    bell.ring(&session);
+    wait_for_delivery_state(&store, "m_r1_r2", "notified").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(registry.get(&session), AgentState::Paused);
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(row_state(&store, "m_r1_r2").await, "notified");
+    task.abort();
+}
+
+#[tokio::test]
+async fn fault1_r2_partial_multi_message_restore_failure_blocks_out_of_order_delivery_and_recovers_in_order(
+) {
+    struct PartialBatchExec {
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+        delivered_ids: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for PartialBatchExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+        async fn inject_turn_observed(
+            &self,
+            session: &SessionId,
+            batch: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(InjectError::OperatorActionHold {
+                    session: session.clone(),
+                    reason: "operator action required: sign in to harness".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            self.delivered_ids.lock().unwrap().push(
+                batch
+                    .message_ids
+                    .iter()
+                    .map(|id| id.0.clone())
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    async fn row_state(store: &Store, msg_id: &str) -> String {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM in_flight WHERE message_id = ?1",
+                [msg_id],
+            )
+            .await
+            .unwrap();
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_r2_partial".into());
+
+    let mut m1 = dm("m_r2_first", "peer", "first in batch");
+    m1.created_at = 10;
+    let mut m2 = dm("m_r2_second", "peer", "second in batch");
+    m2.created_at = 20;
+    insert(&store, &m1).await;
+    insert(&store, &m2).await;
+    let inbox = Inbox::new(&store);
+    inbox.enqueue(&m1.id, &session).await.unwrap();
+    inbox.enqueue(&m2.id, &session).await.unwrap();
+
+    let exec = Arc::new(PartialBatchExec {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Notify::new(),
+        delivered_ids: Mutex::new(Vec::new()),
+    });
+    let registry = AgentRegistry::new();
+    let bell = Bell::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+        .await
+        .expect("initial 2-message batch should enter");
+
+    // Block restore ONLY for the OLDER message (`m_r2_first`), while allowing `m_r2_second` to
+    // restore cleanly to `notified`.
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER r2_partial_busy BEFORE UPDATE OF state ON in_flight \
+             WHEN OLD.message_id='m_r2_first' AND OLD.state='injecting' AND NEW.state='notified' \
+             BEGIN SELECT RAISE(ABORT,'partial restore failure on first message'); END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    exec.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Partial failure observed: `m_r2_first` stayed `injecting`, `m_r2_second` restored to `notified`.
+    assert_eq!(row_state(&store, "m_r2_first").await, "injecting");
+    assert_eq!(row_state(&store, "m_r2_second").await, "notified");
+    assert_eq!(
+        exec.calls.load(Ordering::SeqCst),
+        1,
+        "must not deliver m_r2_second out-of-order while m_r2_first is still pending restore"
+    );
+
+    // Even if a 3rd newer message arrives and rings the bell while `m_r2_first` is still blocked,
+    // harness entry must remain held so ordering is preserved.
+    let mut m3 = dm("m_r2_third", "peer", "third arrival");
+    m3.created_at = 30;
+    insert(&store, &m3).await;
+    inbox.enqueue(&m3.id, &session).await.unwrap();
+    bell.ring(&session);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        exec.calls.load(Ordering::SeqCst),
+        1,
+        "bell wake while pending restore fails must not jump ahead to deliver m_r2_second/m_r2_third"
+    );
+    assert_eq!(row_state(&store, "m_r2_first").await, "injecting");
+    assert_eq!(row_state(&store, "m_r2_second").await, "notified");
+
+    // Clear storage fault and ring bell: `m_r2_first` restores first, then all 3 deliver in exact
+    // chronological order `[m_r2_first, m_r2_second, m_r2_third]`.
+    store
+        .conn
+        .execute("DROP TRIGGER r2_partial_busy", ())
+        .await
+        .unwrap();
+    bell.ring(&session);
+    wait_for_delivery_state(&store, "m_r2_first", "delivered").await;
+    wait_for_delivery_state(&store, "m_r2_second", "delivered").await;
+    wait_for_delivery_state(&store, "m_r2_third", "delivered").await;
+
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+    let delivered = exec.delivered_ids.lock().unwrap().clone();
+    assert_eq!(
+        delivered,
+        vec![vec![
+            "m_r2_first".to_string(),
+            "m_r2_second".to_string(),
+            "m_r2_third".to_string()
+        ]],
+        "recovered batch must preserve exact chronological ordering"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while registry.get(&session) != AgentState::Idle && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(registry.get(&session), AgentState::Idle);
+    task.abort();
+}
+
+#[tokio::test]
+async fn fault1_r3_retry_claim_failure_retains_owned_recovery_wake_and_preserves_mirrors() {
+    struct HoldOnceExec {
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for HoldOnceExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+        async fn inject_turn_observed(
+            &self,
+            session: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(InjectError::OperatorActionHold {
+                    session: session.clone(),
+                    reason: "operator action required: sign in to harness".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    async fn row_state(store: &Store, msg_id: &str) -> String {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM in_flight WHERE message_id = ?1",
+                [msg_id],
+            )
+            .await
+            .unwrap();
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    }
+
+    async fn spawn_fixture(
+        session_name: &str,
+        msg_id: &str,
+    ) -> (
+        Arc<Store>,
+        SessionId,
+        Arc<HoldOnceExec>,
+        AgentRegistry,
+        Bell,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let session = SessionId(session_name.into());
+        insert(&store, &dm(msg_id, "peer", "retry claim recovery")).await;
+        Inbox::new(&store)
+            .enqueue(&MessageId(msg_id.into()), &session)
+            .await
+            .unwrap();
+        let exec = Arc::new(HoldOnceExec {
+            calls: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let registry = AgentRegistry::new();
+        let bell = Bell::new();
+        let cfg = Config::default();
+        let task = EventLoop::spawn(
+            session.clone(),
+            LoopDeps {
+                store: store.clone(),
+                bell: bell.clone(),
+                registry: registry.clone(),
+                turn_exec: exec.clone(),
+                events: Arc::new(RecordingSink::default()),
+                project: PROJECT.into(),
+                drain_limit: cfg.drain_limit,
+                preview_chars: cfg.msg_preview_chars,
+                completion_timeout: Duration::from_secs(5),
+                provider_limit_default_cooldown: Duration::from_secs(300),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+            .await
+            .unwrap();
+        (store, session, exec, registry, bell, task)
+    }
+
+    // 1. Normal no-fault mirror + failed retry claim recovering via explicit bell OR autonomous timer.
+    for (blocked, ring_bell) in [(false, false), (true, true), (true, false)] {
+        let (store, session, exec, registry, bell, task) =
+            spawn_fixture("s_r3_claim_recover", "m_r3_claim").await;
+        if blocked {
+            store
+                .conn
+                .execute(
+                    "CREATE TRIGGER r3_retry_claim_busy BEFORE UPDATE OF state ON in_flight \
+                     WHEN OLD.state='notified' AND NEW.state='injecting' \
+                     BEGIN SELECT RAISE(ABORT,'transient retry claim failure'); END",
+                    (),
+                )
+                .await
+                .unwrap();
+        }
+        exec.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if blocked {
+            assert_eq!(row_state(&store, "m_r3_claim").await, "notified");
+            assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+            assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+            store
+                .conn
+                .execute("DROP TRIGGER r3_retry_claim_busy", ())
+                .await
+                .unwrap();
+            if ring_bell {
+                bell.ring(&session);
+            }
+        }
+        wait_for_delivery_state(&store, "m_r3_claim", "delivered").await;
+        assert_eq!(
+            exec.calls.load(Ordering::SeqCst),
+            2,
+            "blocked={blocked} ring_bell={ring_bell} must deliver on retry without manual reset"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while registry.get(&session) != AgentState::Idle && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(registry.get(&session), AgentState::Idle);
+        task.abort();
+    }
+
+    // 2. Stronger-hold mirrors: Paused/Offline taking over after a failed retry claim must not be
+    // bypassed by storage recovery, bounded retry timers, or bells.
+    for stronger_hold in [AgentState::Paused, AgentState::Offline] {
+        let (store, session, exec, registry, bell, task) =
+            spawn_fixture("s_r3_claim_hold", "m_r3_claim_hold").await;
+        store
+            .conn
+            .execute(
+                "CREATE TRIGGER r3_retry_claim_hold BEFORE UPDATE OF state ON in_flight \
+                 WHEN OLD.state='notified' AND NEW.state='injecting' \
+                 BEGIN SELECT RAISE(ABORT,'transient retry claim failure'); END",
+                (),
+            )
+            .await
+            .unwrap();
+        exec.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(row_state(&store, "m_r3_claim_hold").await, "notified");
+        assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+        registry.set(&session, stronger_hold);
+        store
+            .conn
+            .execute("DROP TRIGGER r3_retry_claim_hold", ())
+            .await
+            .unwrap();
+        bell.ring(&session);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            registry.get(&session),
+            stronger_hold,
+            "failed retry claim must still preserve {stronger_hold:?}"
+        );
+        assert_eq!(row_state(&store, "m_r3_claim_hold").await, "notified");
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+        // Explicit unpause delivers cleanly afterwards.
+        registry.set(&session, AgentState::Idle);
+        bell.ring(&session);
+        wait_for_delivery_state(&store, "m_r3_claim_hold", "delivered").await;
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    // 3. Teardown mirror: aborting the loop while parked in failed-claim storage retry cancels the
+    // retry cleanly with no detached replay.
+    let (store, session, exec, registry, bell, mut task) =
+        spawn_fixture("s_r3_claim_abort", "m_r3_claim_abort").await;
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER r3_retry_claim_abort BEFORE UPDATE OF state ON in_flight \
+             WHEN OLD.state='notified' AND NEW.state='injecting' \
+             BEGIN SELECT RAISE(ABORT,'transient retry claim failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    exec.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(row_state(&store, "m_r3_claim_abort").await, "notified");
+    assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+    task.abort();
+    let _ = (&mut task).await;
+    store
+        .conn
+        .execute("DROP TRIGGER r3_retry_claim_abort", ())
+        .await
+        .unwrap();
+    bell.ring(&session);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(row_state(&store, "m_r3_claim_abort").await, "notified");
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn fault1_r3_pre_entry_mark_notified_failure_during_hold_retry_retains_recovery_wake() {
+    struct HoldOnceExec {
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for HoldOnceExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+        async fn inject_turn_observed(
+            &self,
+            session: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> InjectResult<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Err(InjectError::OperatorActionHold {
+                    session: session.clone(),
+                    reason: "operator action required: sign in to harness".into(),
+                    retry_after_ms: Some(15),
+                });
+            }
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    async fn row_state(store: &Store, msg_id: &str) -> String {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM in_flight WHERE message_id = ?1",
+                [msg_id],
+            )
+            .await
+            .unwrap();
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap()
+    }
+
+    for (ring_bell, pause_before_recovery) in [(true, false), (false, false), (true, true)] {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let session = SessionId("s_r3_mark_notified".into());
+        insert(&store, &dm("m_r3_mn_1", "peer", "first held message")).await;
+        Inbox::new(&store)
+            .enqueue(&MessageId("m_r3_mn_1".into()), &session)
+            .await
+            .unwrap();
+
+        let exec = Arc::new(HoldOnceExec {
+            calls: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let registry = AgentRegistry::new();
+        let bell = Bell::new();
+        let cfg = Config::default();
+        let task = EventLoop::spawn(
+            session.clone(),
+            LoopDeps {
+                store: store.clone(),
+                bell: bell.clone(),
+                registry: registry.clone(),
+                turn_exec: exec.clone(),
+                events: Arc::new(RecordingSink::default()),
+                project: PROJECT.into(),
+                drain_limit: cfg.drain_limit,
+                preview_chars: cfg.msg_preview_chars,
+                completion_timeout: Duration::from_secs(5),
+                provider_limit_default_cooldown: Duration::from_secs(300),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), exec.entered.notified())
+            .await
+            .unwrap();
+
+        // Enqueue a second pending message and block `pending -> notified` so the scheduled
+        // OperatorActionHold retry fails inside `inbox.mark_notified` before draining/claiming.
+        insert(&store, &dm("m_r3_mn_2", "peer", "second pending message")).await;
+        Inbox::new(&store)
+            .enqueue(&MessageId("m_r3_mn_2".into()), &session)
+            .await
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "CREATE TRIGGER r3_mark_notified_busy BEFORE UPDATE OF state ON in_flight \
+                 WHEN OLD.state='pending' AND NEW.state='notified' \
+                 BEGIN SELECT RAISE(ABORT,'transient mark_notified failure'); END",
+                (),
+            )
+            .await
+            .unwrap();
+
+        exec.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(row_state(&store, "m_r3_mn_1").await, "notified");
+        assert_eq!(row_state(&store, "m_r3_mn_2").await, "pending");
+        assert_eq!(registry.get(&session), AgentState::ProviderLimited);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+        if pause_before_recovery {
+            registry.set(&session, AgentState::Paused);
+        }
+        store
+            .conn
+            .execute("DROP TRIGGER r3_mark_notified_busy", ())
+            .await
+            .unwrap();
+        if ring_bell {
+            bell.ring(&session);
+        }
+
+        if pause_before_recovery {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(registry.get(&session), AgentState::Paused);
+            assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(row_state(&store, "m_r3_mn_1").await, "notified");
+        } else {
+            wait_for_delivery_state(&store, "m_r3_mn_1", "delivered").await;
+            wait_for_delivery_state(&store, "m_r3_mn_2", "delivered").await;
+            assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while registry.get(&session) != AgentState::Idle
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(registry.get(&session), AgentState::Idle);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn back_to_back_start_turn_and_native_queue_handoff_returns_idle_and_delivers_subsequent_message(
+) {
+    struct BackToBackNativeQueueExec {
+        session: SessionId,
+        turn_active: AtomicBool,
+        turn_started: Notify,
+        release_turn: Notify,
+        queued_delivered: Notify,
+        start_turn_batches: Mutex<Vec<Vec<MessageId>>>,
+        queued_prompts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for BackToBackNativeQueueExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            Ok(())
+        }
+        fn active_turn_sessions(&self) -> Vec<SessionId> {
+            if self.turn_active.load(Ordering::SeqCst) {
+                vec![self.session.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+            recipient == &self.session
+        }
+        async fn prompt_observed(
+            &self,
+            _: &SessionId,
+            text: String,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> Result<(), ContractError> {
+            self.queued_prompts.lock().unwrap().push(text);
+            self.queued_delivered.notify_one();
+            Ok(())
+        }
+        async fn inject_turn_observed(
+            &self,
+            _: &SessionId,
+            batch: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> Result<(), InjectError> {
+            self.start_turn_batches
+                .lock()
+                .unwrap()
+                .push(batch.message_ids.clone());
+            self.turn_active.store(true, Ordering::SeqCst);
+            self.turn_started.notify_one();
+            if batch.message_ids.iter().any(|id| id.0 == "m_fee99c3a") {
+                self.release_turn.notified().await;
+            }
+            self.turn_active.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unimplemented!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_trisha_t368".into());
+    let exec = Arc::new(BackToBackNativeQueueExec {
+        session: session.clone(),
+        turn_active: AtomicBool::new(false),
+        turn_started: Notify::new(),
+        release_turn: Notify::new(),
+        queued_delivered: Notify::new(),
+        start_turn_batches: Mutex::new(Vec::new()),
+        queued_prompts: Mutex::new(Vec::new()),
+    });
+    let registry = AgentRegistry::new();
+    let bell = Bell::new();
+    let cfg = Config::default();
+    let dispatch = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+    });
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    // 1. m_fee99c3a starts a turn via StartTurn.
+    insert(&store, &dm("m_fee99c3a", "peer", "first notice")).await;
+    dispatch
+        .enqueue(&session, &MessageId("m_fee99c3a".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), exec.turn_started.notified())
+        .await
+        .unwrap();
+
+    // 2. While m_fee99c3a is active, m_ac277282 arrives and delivers via mid-turn NativeQueue.
+    insert(&store, &dm("m_ac277282", "peer", "second notice")).await;
+    dispatch
+        .enqueue(&session, &MessageId("m_ac277282".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), exec.queued_delivered.notified())
+        .await
+        .unwrap();
+    wait_for_delivery_state(&store, "m_ac277282", "delivered").await;
+
+    // 3. Stop completes m_fee99c3a's turn; AgentRegistry must return to Idle.
+    exec.release_turn.notify_one();
+    wait_for_delivery_state(&store, "m_fee99c3a", "delivered").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while registry.get(&session) != AgentState::Idle && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        registry.get(&session),
+        AgentState::Idle,
+        "registry must return to Idle after StartTurn + NativeQueue handoff + Stop"
+    );
+
+    // 4. Subsequent message m_66c34b3d must wake and deliver cleanly.
+    insert(&store, &dm("m_66c34b3d", "peer", "third notice")).await;
+    dispatch
+        .enqueue(&session, &MessageId("m_66c34b3d".into()))
+        .await
+        .unwrap();
+    wait_for_delivery_state(&store, "m_66c34b3d", "delivered").await;
+    assert_eq!(exec.queued_prompts.lock().unwrap().len(), 1);
+    assert_eq!(exec.start_turn_batches.lock().unwrap().len(), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn repeated_pre_entry_deferred_and_hold_wakes_emit_rate_limited_warn() {
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+
+    #[derive(Default)]
+    struct FieldCollector {
+        fields: Vec<(String, String)>,
+    }
+
+    impl Visit for FieldCollector {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let mut s = String::new();
+            let _ = write!(&mut s, "{value:?}");
+            self.fields.push((field.name().to_string(), s));
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct WarnCaptureSubscriber {
+        events: Arc<Mutex<Vec<(tracing::Level, String, Vec<(String, String)>)>>>,
+    }
+
+    impl tracing::Subscriber for WarnCaptureSubscriber {
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if self.enabled(metadata) {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "nexus_dispatch::loop" && *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "nexus_dispatch::loop" {
+                return;
+            }
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            self.events.lock().unwrap().push((
+                *event.metadata().level(),
+                event.metadata().target().to_string(),
+                collector.fields,
+            ));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct AlwaysDeferExec {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for AlwaysDeferExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            Ok(())
+        }
+        async fn inject_turn_observed(
+            &self,
+            session: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> Result<(), InjectError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(InjectError::Deferred {
+                session: session.clone(),
+                reason: "composer draft uncertain".into(),
+                retry_after_ms: Some(15),
+            })
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unimplemented!()
+        }
+    }
+
+    let capture = WarnCaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    tracing::callsite::rebuild_interest_cache();
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_warn_observability".into());
+    insert(&store, &dm("m_deferred_warn", "peer", "stuck batch")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_deferred_warn".into()), &session)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(AlwaysDeferExec {
+        calls: AtomicUsize::new(0),
+    });
+    let registry = AgentRegistry::new();
+    let bell = Bell::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while exec.calls.load(Ordering::SeqCst) < 5 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        exec.calls.load(Ordering::SeqCst) >= 5,
+        "expected >= 5 consecutive deferrals"
+    );
+
+    // Trigger non-Busy Hold wakes while Paused.
+    registry.set(&session, AgentState::Paused);
+    for _ in 0..4 {
+        tracing::callsite::rebuild_interest_cache();
+        bell.ring(&session);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let events = capture.events.lock().unwrap().clone();
+    let deferred_warns: Vec<_> = events
+        .iter()
+        .filter(|(lvl, _, fields)| {
+            *lvl == tracing::Level::WARN
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "message_id" && v == "m_deferred_warn")
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "reason" && v.contains("composer draft uncertain"))
+                && fields.iter().any(|(k, _)| k == "agent_state")
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "session" && v.contains("s_warn_observability"))
+        })
+        .collect();
+    assert_eq!(
+        deferred_warns.len(),
+        1,
+        "repeated Deferred loop must emit a rate-limited WARN once within the rate-limit window; events={events:?}"
+    );
+
+    let hold_warns: Vec<_> = events
+        .iter()
+        .filter(|(lvl, _, fields)| {
+            *lvl == tracing::Level::WARN
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "agent_state" && v.contains("Paused"))
+                && fields.iter().any(|(k, _)| k == "reason")
+                && fields.iter().any(|(k, _)| k == "message_id")
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "session" && v.contains("s_warn_observability"))
+        })
+        .collect();
+    assert_eq!(
+        hold_warns.len(),
+        1,
+        "repeated non-Busy Hold wakes must emit a rate-limited WARN once within the rate-limit window; events={events:?}"
+    );
+
+    task.abort();
+}
+
+/// T-539 review finding 4: a natively queued bus input returns at its queued receipt, the next
+/// message is written at once, and each settles on its own submit record long after the
+/// completion timeout: delivered on the record, outcome unknown when the record can no longer
+/// arrive, never dead-lettered as a completion timeout.
+#[tokio::test]
+async fn natively_queued_bus_inputs_settle_on_their_records_beyond_the_completion_timeout() {
+    struct QueuedExec {
+        session: SessionId,
+        queued: Mutex<Vec<String>>,
+        settle: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        written: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for QueuedExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            panic!("a busy native agent never starts a turn here")
+        }
+        fn active_turn_sessions(&self) -> Vec<SessionId> {
+            vec![self.session.clone()]
+        }
+        fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+            recipient == &self.session
+        }
+        async fn queue_prompt_observed(
+            &self,
+            _: &SessionId,
+            text: String,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> Result<nexus_contracts::BusPromptAdmission, ContractError> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.queued.lock().unwrap().push(text);
+            self.settle.lock().unwrap().push(tx);
+            self.written.notify_one();
+            Ok(nexus_contracts::BusPromptAdmission::NativeQueued(Box::pin(
+                async move { rx.await.unwrap_or_else(|_| Err("dropped".into())) },
+            )))
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unimplemented!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t539_queued".into());
+    let exec = Arc::new(QueuedExec {
+        session: session.clone(),
+        queued: Mutex::new(Vec::new()),
+        settle: Mutex::new(Vec::new()),
+        written: Notify::new(),
+    });
+    let registry = AgentRegistry::new();
+    let bell = Bell::new();
+    let cfg = Config::default();
+    let dispatch = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+    });
+    let completion_timeout = Duration::from_millis(200);
+    let events = Arc::new(RecordingSink::default());
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: events.clone(),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout,
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    for (id, body) in [("m_q1", "first queued"), ("m_q2", "second queued")] {
+        insert(&store, &dm(id, "peer", body)).await;
+        dispatch
+            .enqueue(&session, &MessageId(id.into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !exec.queued.lock().unwrap().iter().any(|text| text.contains(body)) {
+                exec.written.notified().await;
+            }
+        })
+        .await
+        .expect("each message is written without waiting for an earlier one to settle");
+    }
+    // Well beyond the completion timeout, neither is dead-lettered nor delivered yet.
+    tokio::time::sleep(completion_timeout * 4).await;
+    for id in ["m_q1", "m_q2"] {
+        let mut rows = store
+            .conn
+            .query("SELECT state FROM in_flight WHERE message_id = ?1", [id])
+            .await
+            .unwrap();
+        let state: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(state, "injecting", "{id} stays pending until its submit record");
+    }
+    let mut settle = std::mem::take(&mut *exec.settle.lock().unwrap()).into_iter();
+    settle.next().unwrap().send(Ok(())).unwrap();
+    settle
+        .next()
+        .unwrap()
+        .send(Err(
+            "headed_delivery_uncertain: the queued input left Claude's native queue without a submit record".into(),
+        ))
+        .unwrap();
+    wait_for_delivery_state(&store, "m_q1", "delivered").await;
+    wait_for_delivery_state(&store, "m_q2", "error").await;
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT error_code FROM in_flight WHERE message_id = 'm_q2'",
+            (),
+        )
+        .await
+        .unwrap();
+    let code: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(
+        code,
+        nexus_store::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+    );
+    assert!(events
+        .events()
+        .iter()
+        .all(|event| !matches!(event, WsEvent::NotificationReceived { .. })));
+    assert_eq!(
+        Inbox::new(&store)
+            .dead_letter_summary()
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    let mut audit = store
+        .identity_conn()
+        .query(
+            "SELECT value FROM daemon_state WHERE key LIKE 'delivery_unknown:%'",
+            (),
+        )
+        .await
+        .unwrap();
+    let value: String = audit.next().await.unwrap().unwrap().get(0).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(value["messageId"], "m_q2");
+    assert_eq!(value["session"], session.0);
+    assert_eq!(exec.queued.lock().unwrap().len(), 2, "never replayed");
+    task.abort();
+}
+
+/// T-539 P0-1/P0-3: an idle headed Claude or agy settles bus input at its receipt, through the
+/// queue path, never a turn awaited to completion; a delivery that held after its paste settles
+/// in the background long after the completion timeout, and one that ended with the paste taken
+/// back (nothing submitted) is restored and retried, never dead-lettered.
+#[tokio::test]
+async fn idle_receipt_settled_bus_input_is_never_dead_lettered_by_the_completion_timeout() {
+    struct IdleReceiptExec {
+        session: SessionId,
+        written: Mutex<Vec<String>>,
+        settle: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        notify: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for IdleReceiptExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            panic!("an idle receipt-settled agent is never awaited to turn completion")
+        }
+        fn settles_bus_turn_at_receipt(&self, recipient: &SessionId) -> bool {
+            recipient == &self.session
+        }
+        fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+            recipient == &self.session
+        }
+        async fn queue_prompt_observed(
+            &self,
+            _: &SessionId,
+            text: String,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+        ) -> Result<nexus_contracts::BusPromptAdmission, ContractError> {
+            let first = {
+                let mut written = self.written.lock().unwrap();
+                written.push(text);
+                written.len() == 1
+            };
+            self.notify.notify_one();
+            if !first {
+                return Ok(nexus_contracts::BusPromptAdmission::Submitted);
+            }
+            // The paste is held behind a question: settled later, in the background.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.settle.lock().unwrap().push(tx);
+            Ok(nexus_contracts::BusPromptAdmission::NativeQueued(Box::pin(
+                async move { rx.await.unwrap_or_else(|_| Err("dropped".into())) },
+            )))
+        }
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unimplemented!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t539_idle_receipt".into());
+    let exec = Arc::new(IdleReceiptExec {
+        session: session.clone(),
+        written: Mutex::new(Vec::new()),
+        settle: Mutex::new(Vec::new()),
+        notify: Notify::new(),
+    });
+    let registry = AgentRegistry::new();
+    let bell = Bell::new();
+    let cfg = Config::default();
+    let dispatch = DispatchService::new(ServiceDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+    });
+    let completion_timeout = Duration::from_millis(200);
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout,
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    insert(&store, &dm("m_idle", "peer", "held behind a question")).await;
+    dispatch
+        .enqueue(&session, &MessageId("m_idle".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while exec.written.lock().unwrap().is_empty() {
+            exec.notify.notified().await;
+        }
+    })
+    .await
+    .expect("the idle agent's bus input is written through the queue path");
+    // Far beyond the completion timeout: still pending, never a completion-timeout dead letter.
+    tokio::time::sleep(completion_timeout * 4).await;
+    let mut rows = store
+        .conn
+        .query("SELECT state FROM in_flight WHERE message_id = 'm_idle'", ())
+        .await
+        .unwrap();
+    let state: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(state, "injecting");
+    // The held delivery ends with our paste taken back: nothing was submitted, so it is retried.
+    exec.settle
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .send(Err(
+            "headed_pre_entry_deferred: headed raw PTY composer kept the paste through 4 Enter presses; it was removed and nothing was submitted".into(),
+        ))
+        .unwrap();
+    wait_for_delivery_state(&store, "m_idle", "delivered").await;
+    assert_eq!(exec.written.lock().unwrap().len(), 2, "retried once after the restore");
+    task.abort();
+}
+
+#[tokio::test]
+async fn t546_operator_action_hold_wakes_immediately_on_provider_limited_clear_and_bell() {
+    struct LongHoldExec {
+        hold: AtomicBool,
+        attempts: AtomicUsize,
+        delivered: Mutex<Vec<NexusBatch>>,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for LongHoldExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            batch: &NexusBatch,
+            events: Arc<dyn EventSink>,
+            accepted_event: WsEvent,
+        ) -> InjectResult<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.hold.load(Ordering::SeqCst) {
+                return Err(InjectError::OperatorActionHold {
+                    session: recipient.clone(),
+                    reason: "operator action required: waiting for setup".into(),
+                    retry_after_ms: Some(10_000),
+                });
+            }
+            self.delivered.lock().unwrap().push(batch.clone());
+            events.emit(accepted_event).await;
+            Ok(())
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let recipient = SessionId("s_setup_wake".into());
+    let sender = SessionId("s_sender_wake".into());
+    let sessions = nexus_store::repos::Sessions::new(&store);
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: recipient.clone(),
+            name: Some("claude-setup".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_claude_setup".into()),
+            cwd: Some("/tmp".into()),
+            project: PROJECT.into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: sender.clone(),
+            name: Some("kane".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_kane_setup".into()),
+            cwd: Some("/tmp".into()),
+            project: PROJECT.into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+
+    insert(&store, &dm("m_setup_wake_1", "kane", "hello after setup")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_setup_wake_1".into()), &recipient)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(LongHoldExec {
+        hold: AtomicBool::new(true),
+        attempts: AtomicUsize::new(0),
+        delivered: Mutex::new(Vec::new()),
+    });
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let events = RecordingSink::default();
+    let cfg = Config::default();
+    let deps = LoopDeps {
+        store: store.clone(),
+        bell: bell.clone(),
+        registry: registry.clone(),
+        turn_exec: exec.clone(),
+        events: Arc::new(events.clone()),
+        project: PROJECT.into(),
+        drain_limit: cfg.drain_limit,
+        preview_chars: cfg.msg_preview_chars,
+        completion_timeout: Duration::from_secs(5),
+        provider_limit_default_cooldown: Duration::from_secs(300),
+    };
+    let task = EventLoop::spawn(recipient.clone(), deps);
+
+    // Wait for first hold to set ProviderLimited and emit the sender notice.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while registry.get(&recipient) != AgentState::ProviderLimited {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("must enter ProviderLimited during setup hold");
+
+    let mut notice_rows = store
+        .conn
+        .query(
+            "SELECT m.body FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
+             WHERE f.recipient_session = ?1",
+            [sender.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let mut notices = Vec::new();
+    while let Some(row) = notice_rows.next().await.unwrap() {
+        notices.push(row.get::<String>(0).unwrap());
+    }
+    let sender_notice = notices
+        .iter()
+        .find(|body| body.contains("waiting for setup"))
+        .expect("sender must receive a 'waiting for setup' notice");
+    assert!(
+        sender_notice.contains("operator action required"),
+        "notice must also preserve 'operator action required': {sender_notice}",
+    );
+    assert!(
+        !sender_notice.contains("operator action required: operator action required"),
+        "notice must not duplicate 'operator action required:' prefix: {sender_notice}",
+    );
+
+    // A stray bell while STILL ProviderLimited must NOT bypass the 10s hold backoff.
+    bell.ring(&recipient);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        exec.attempts.load(Ordering::SeqCst),
+        1,
+        "stray bell while still ProviderLimited must not spin or retry early"
+    );
+
+    // Clear setup hold: ProviderLimited -> Idle + bell.ring wakes dispatch IMMEDIATELY (< 1s vs 10s).
+    exec.hold.store(false, Ordering::SeqCst);
+    let wake_started = tokio::time::Instant::now();
+    assert!(registry.compare_and_set(&recipient, AgentState::ProviderLimited, AgentState::Idle));
+    bell.ring(&recipient);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while exec.delivered.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("clearing ProviderLimited + ringing bell must wake dispatch immediately");
+
+    assert!(
+        wake_started.elapsed() < Duration::from_secs(2),
+        "dispatch must wake immediately instead of sleeping 10s (elapsed={:?})",
+        wake_started.elapsed()
+    );
+    assert_eq!(exec.attempts.load(Ordering::SeqCst), 2);
+    wait_for_delivery_state(&store, "m_setup_wake_1", "delivered").await;
+    task.abort();
+}

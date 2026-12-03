@@ -5,6 +5,8 @@
 //! session subscription. The gateway still uses the stream store/materialized projection as the
 //! authoritative reconnect path for conversation state; developer events are bounded to the
 //! daemon boot epoch and never become durable rows.
+//! An explicitly negotiated optional agent hook instead receives original parent observations
+//! admitted before volatile append. This private single-owner lane has no replay or ACK.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,6 +23,7 @@ use nexus_contracts::{
 };
 use nexus_transcript::ToolCallObservation;
 
+use crate::daemon::gateway_agent_hook::{AgentHookEvent, GatewayAgentHook};
 use crate::daemon::gateway_projection_backlog::{
     AppendProjection, GatewayProjectionBacklog, GatewayProjectionBacklogError,
     GatewayProjectionBacklogStats, GatewayProjectionGap, GatewayProjectionModeTransition,
@@ -106,6 +109,8 @@ pub enum GatewayStreamFrame {
         version: u32,
         daemon_boot_id: String,
         resume: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        catchup_boundary: bool,
     },
     #[serde(rename = "agent.update", rename_all = "camelCase")]
     AgentUpdate {
@@ -134,12 +139,28 @@ pub enum GatewayStreamFrame {
     ProjectionGap { gap: GatewayProjectionGap },
     #[serde(rename = "hook.evaluate", rename_all = "camelCase")]
     HookEvaluate { evaluation: GatewayHookEvaluation },
+    /// Explicit capability acknowledgement; ordinary Ready alone never proves attachment.
+    #[serde(rename = "agent.hook.ready")]
+    AgentHookReady { protocol: String },
+    /// Private, optional live observation. Never a replay/subscription/projection fact.
+    #[serde(rename = "agent.hook")]
+    AgentHook { event: AgentHookEvent },
     #[serde(rename = "gap", rename_all = "camelCase")]
     Gap {
         lane: GatewayStreamLane,
         session_id: String,
         after_id: i64,
         retry: String,
+    },
+    /// Source-attested, boot- and lane-scoped end-of-catchup boundary. Emitted immediately after
+    /// `send_catchup` writes all stored catch-up rows (including zero rows) and before any
+    /// subsequent live frames for that subscription.
+    #[serde(rename = "catchup.end", rename_all = "camelCase")]
+    CatchupEnd {
+        lane: GatewayStreamLane,
+        session_id: String,
+        daemon_boot_id: String,
+        after_id: i64,
     },
     #[serde(rename = "pong", rename_all = "camelCase")]
     Pong { id: Option<String> },
@@ -150,10 +171,14 @@ pub enum GatewayStreamFrame {
 #[derive(Clone)]
 pub struct GatewayStreamPublisher {
     tx: broadcast::Sender<GatewayStreamFrame>,
+    /// Highest `stream_event_id` published per session, updated atomically with `tx.send` so
+    /// causal receipt watermarks never lag behind already-queued frames.
+    latest_agent_update_ids: Arc<std::sync::Mutex<HashMap<String, i64>>>,
     tool_call_events: ToolCallEventService,
     fleet_events: FleetEventService,
     projection_backlog: GatewayProjectionBacklog,
     hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge,
+    agent_hook: GatewayAgentHook,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +241,7 @@ impl GatewayStreamPublisher {
         let (tx, _rx) = broadcast::channel(capacity);
         Self {
             tx,
+            latest_agent_update_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
             tool_call_events: ToolCallEventService::new(
                 tool_call_ring_cap,
                 tool_call_start_cache_cap,
@@ -223,6 +249,7 @@ impl GatewayStreamPublisher {
             fleet_events: FleetEventService::default(),
             projection_backlog,
             hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge::default(),
+            agent_hook: GatewayAgentHook::default(),
         }
     }
 
@@ -232,6 +259,16 @@ impl GatewayStreamPublisher {
 
     pub fn hook_bridge(&self) -> crate::daemon::gateway_hook_bridge::GatewayHookBridge {
         self.hook_bridge.clone()
+    }
+
+    pub(crate) async fn observe_agent_output(
+        &self,
+        store: &Store,
+        session_id: &SessionId,
+        kind: AgentUpdateKind,
+        data: &Value,
+    ) {
+        self.agent_hook.observe(store, session_id, kind, data).await;
     }
 
     /// Publish a canonical fact without ever blocking the transport path on Gateway availability.
@@ -293,6 +330,16 @@ impl GatewayStreamPublisher {
         self.projection_backlog.ack(ack)
     }
 
+    /// Highest `stream_event_id` published so far for `session_id` (0 if none yet).
+    pub fn latest_agent_update_id(&self, session_id: &str) -> i64 {
+        self.latest_agent_update_ids
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn publish_agent_update(
         &self,
         session_id: &SessionId,
@@ -301,6 +348,11 @@ impl GatewayStreamPublisher {
         mut data: Value,
     ) {
         stamp_stream_event_id(&mut data, stream_event_id);
+        let mut latest = self.latest_agent_update_ids.lock().unwrap();
+        let entry = latest.entry(session_id.0.clone()).or_insert(0);
+        if stream_event_id > *entry {
+            *entry = stream_event_id;
+        }
         let _ = self.tx.send(GatewayStreamFrame::AgentUpdate {
             session_id: session_id.0.clone(),
             stream_event_id,
@@ -328,6 +380,42 @@ impl GatewayStreamPublisher {
             event: event.clone(),
         });
         Some(event)
+    }
+
+    /// Clear per-session tool-call dedupe state when a runtime binds a new native transcript or
+    /// its transcript file is replaced, without disrupting replay rings or live subscribers.
+    pub fn reset_tool_call_dedupe(&self, session_id: &SessionId) {
+        self.tool_call_events.reset_session_dedupe(session_id);
+    }
+
+    /// Publish one tool-call observation for a producer with occurrence-unique tool-call ids,
+    /// retaining the `Pre` phase dedupe key across `Post`.
+    pub fn publish_tool_call_observation_retaining_pre(
+        &self,
+        session_id: &SessionId,
+        agent_name: &str,
+        observation: ToolCallObservation,
+    ) -> Option<DeveloperEventEnvelope> {
+        let event = self.tool_call_events.publish_tool_call_retaining_pre(
+            session_id,
+            agent_name,
+            observation,
+        )?;
+        let _ = self.tx.send(GatewayStreamFrame::DeveloperEvent {
+            session_id: session_id.0.clone(),
+            event: event.clone(),
+        });
+        Some(event)
+    }
+
+    /// Subscribe to retained and live tool-call events for a session.
+    pub fn subscribe_tool_calls(
+        &self,
+        session_id: &SessionId,
+        after_seq: i64,
+    ) -> crate::daemon::services::tool_call_events::ToolCallEventSubscription {
+        self.tool_call_events
+            .subscribe_tool_calls(session_id, after_seq)
     }
 
     fn tool_call_events(&self) -> ToolCallEventService {
@@ -443,46 +531,82 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (hello, hook_capabilities) = match read_gateway_client_frame(&mut reader).await {
-        Ok(GatewayStreamClientFrame::Hello {
-            version: _,
-            token: received,
-            subscriptions,
-            hooks,
-        }) => {
-            if received != token {
+    let (hello, hook_capabilities, hello_version) =
+        match read_gateway_client_frame(&mut reader).await {
+            Ok(GatewayStreamClientFrame::Hello {
+                version,
+                token: received,
+                subscriptions,
+                hooks,
+            }) => {
+                if received != token {
+                    let _ = write_gateway_stream_frame(
+                        &mut writer,
+                        &GatewayStreamFrame::Error {
+                            code: "unauthorized".to_string(),
+                            message: "bad token".to_string(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+                (subscriptions, hooks, version)
+            }
+            Ok(_) => {
                 let _ = write_gateway_stream_frame(
                     &mut writer,
                     &GatewayStreamFrame::Error {
-                        code: "unauthorized".to_string(),
-                        message: "bad token".to_string(),
+                        code: "protocol".to_string(),
+                        message: "first frame must be hello".to_string(),
                     },
                 )
                 .await;
                 return Ok(());
             }
-            (subscriptions, hooks)
-        }
-        Ok(_) => {
-            let _ = write_gateway_stream_frame(
-                &mut writer,
-                &GatewayStreamFrame::Error {
-                    code: "protocol".to_string(),
-                    message: "first frame must be hello".to_string(),
-                },
-            )
-            .await;
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-        Err(error) => {
-            return Err(NexusError::Internal(format!(
-                "gateway stream read hello: {error}"
-            )))
-        }
-    };
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => {
+                return Err(NexusError::Internal(format!(
+                    "gateway stream read hello: {error}"
+                )))
+            }
+        };
 
+    let wants_agent_hook = hello_version == 1
+        && hook_capabilities.as_ref().is_some_and(|capabilities| {
+            capabilities.protocol_version == 1
+                && capabilities
+                    .events
+                    .iter()
+                    .any(|event| event == "agent.output")
+        });
+    let (_agent_hook_owner, mut agent_observations) = if wants_agent_hook {
+        match publisher.agent_hook.connect() {
+            Some((owner, observations)) => (Some(owner), Some(observations)),
+            None => {
+                write_gateway_stream_frame(
+                    &mut writer,
+                    &GatewayStreamFrame::Error {
+                        code: "agent_hook_owned".into(),
+                        message: "an agent hook observer is already connected".into(),
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    NexusError::Internal(format!("gateway stream write hook ownership error: {e}"))
+                })?;
+                return Ok(());
+            }
+        }
+    } else {
+        (None, None)
+    };
     let (hook_provider, mut hook_requests) = hook_capabilities
+        .filter(|capabilities| {
+            capabilities
+                .events
+                .iter()
+                .any(|event| event == "before_send" || event == "after_receipt")
+        })
         .map(|capabilities| publisher.hook_bridge.connect(capabilities))
         .map_or((None, None), |(provider, requests)| {
             (Some(provider), Some(requests))
@@ -493,12 +617,24 @@ where
         &mut writer,
         &GatewayStreamFrame::Ready {
             version: PROTOCOL_VERSION,
-            daemon_boot_id,
+            daemon_boot_id: daemon_boot_id.clone(),
             resume: "store".to_string(),
+            catchup_boundary: true,
         },
     )
     .await
     .map_err(|e| NexusError::Internal(format!("gateway stream write ready: {e}")))?;
+
+    if wants_agent_hook {
+        write_gateway_stream_frame(
+            &mut writer,
+            &GatewayStreamFrame::AgentHookReady {
+                protocol: crate::daemon::gateway_agent_hook::PROTOCOL.into(),
+            },
+        )
+        .await
+        .map_err(|e| NexusError::Internal(format!("gateway stream write agent hook ready: {e}")))?;
+    }
 
     let mut subscriptions = SubscriptionSet::default();
     // Subscribe before reading replay so an event appended in the replay→tail handoff cannot lose
@@ -509,140 +645,173 @@ where
     let mut projection_batch_in_flight = send_projection_batch(&mut writer, &publisher).await?;
     for sub in hello {
         subscriptions.insert(sub.clone());
-        let after_id = send_catchup(&mut writer, &store, &publisher, &sub).await?;
+        let after_id = send_catchup(&mut writer, &store, &publisher, &daemon_boot_id, &sub).await?;
         subscriptions.set_after(sub.lane, &sub.session_id, after_id);
     }
     loop {
-        tokio::select! {
-            client = read_gateway_client_frame(&mut reader) => {
-                match client {
-                    Ok(GatewayStreamClientFrame::Subscribe { lane, session_id, after_id }) => {
-                        let sub = GatewayStreamSubscription { lane, session_id, after_id };
-                        subscriptions.insert(sub.clone());
-                        let after_id = send_catchup(&mut writer, &store, &publisher, &sub).await?;
-                        subscriptions.set_after(sub.lane, &sub.session_id, after_id);
-                    }
-                    Ok(GatewayStreamClientFrame::Unsubscribe { lane, session_id }) => {
-                        subscriptions.remove(lane, &session_id);
-                    }
-                    Ok(GatewayStreamClientFrame::Ping { id }) => {
-                        write_gateway_stream_frame(&mut writer, &GatewayStreamFrame::Pong { id })
-                            .await
-                            .map_err(|e| NexusError::Internal(format!("gateway stream write pong: {e}")))?;
-                    }
-                    Ok(GatewayStreamClientFrame::ProjectionAck { ack }) => {
-                        match publisher.ack_projection(&ack) {
-                            Ok(_) => {
-                                // One replay window may contain many events. An ACK inside that
-                                // window only trims its settled prefix; replaying immediately would
-                                // resend the unacknowledged tail after every event and grow the
-                                // Gateway queue quadratically. Release the next window only when
-                                // the current window's terminal sequence is acknowledged.
-                                if projection_batch_in_flight
-                                    .is_some_and(|through_seq| ack.through_seq >= through_seq)
-                                {
-                                    projection_batch_in_flight =
-                                        send_projection_batch(&mut writer, &publisher).await?;
+        // Keep partial length/header/body bytes across outbound hook/live branches. Only a
+        // completed client frame replaces this read future; cancelling the connection drops it.
+        let client_frame = read_gateway_client_frame(&mut reader);
+        tokio::pin!(client_frame);
+        loop {
+            tokio::select! {
+                client = &mut client_frame => {
+                    match client {
+                        Ok(GatewayStreamClientFrame::Subscribe { lane, session_id, after_id }) => {
+                            let sub = GatewayStreamSubscription { lane, session_id, after_id };
+                            subscriptions.insert(sub.clone());
+                            let after_id = send_catchup(
+                                &mut writer,
+                                &store,
+                                &publisher,
+                                &daemon_boot_id,
+                                &sub,
+                            )
+                            .await?;
+                            subscriptions.set_after(sub.lane, &sub.session_id, after_id);
+                        }
+                        Ok(GatewayStreamClientFrame::Unsubscribe { lane, session_id }) => {
+                            subscriptions.remove(lane, &session_id);
+                        }
+                        Ok(GatewayStreamClientFrame::Ping { id }) => {
+                            write_gateway_stream_frame(&mut writer, &GatewayStreamFrame::Pong { id })
+                                .await
+                                .map_err(|e| NexusError::Internal(format!("gateway stream write pong: {e}")))?;
+                        }
+                        Ok(GatewayStreamClientFrame::ProjectionAck { ack }) => {
+                            match publisher.ack_projection(&ack) {
+                                Ok(_) => {
+                                    // One replay window may contain many events. An ACK inside that
+                                    // window only trims its settled prefix; replaying immediately would
+                                    // resend the unacknowledged tail after every event and grow the
+                                    // Gateway queue quadratically. Release the next window only when
+                                    // the current window's terminal sequence is acknowledged.
+                                    if projection_batch_in_flight
+                                        .is_some_and(|through_seq| ack.through_seq >= through_seq)
+                                    {
+                                        projection_batch_in_flight =
+                                            send_projection_batch(&mut writer, &publisher).await?;
+                                    }
+                                }
+                                Err(error) => {
+                                    write_gateway_stream_frame(
+                                        &mut writer,
+                                        &GatewayStreamFrame::Error {
+                                            code: "projection_ack".to_string(),
+                                            message: error.to_string(),
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| NexusError::Internal(format!("gateway stream write projection ACK error: {e}")))?;
                                 }
                             }
-                            Err(error) => {
+                        }
+                        Ok(GatewayStreamClientFrame::HookResult { correlation_id, result, error }) => {
+                            let accepted = match (&_hook_provider, result, error) {
+                                (Some(provider), Some(result), None) => {
+                                    provider.complete(correlation_id, Ok(result))
+                                }
+                                (Some(provider), None, Some(error)) => {
+                                    provider.complete(correlation_id, Err(error))
+                                }
+                                _ => false,
+                            };
+                            if !accepted {
                                 write_gateway_stream_frame(
                                     &mut writer,
                                     &GatewayStreamFrame::Error {
-                                        code: "projection_ack".to_string(),
-                                        message: error.to_string(),
+                                        code: "hook_result".to_string(),
+                                        message: "unknown or invalid hook correlation".to_string(),
                                     },
                                 )
                                 .await
-                                .map_err(|e| NexusError::Internal(format!("gateway stream write projection ACK error: {e}")))?;
+                                .map_err(|e| NexusError::Internal(format!("gateway stream write hook result error: {e}")))?;
                             }
                         }
-                    }
-                    Ok(GatewayStreamClientFrame::HookResult { correlation_id, result, error }) => {
-                        let accepted = match (&_hook_provider, result, error) {
-                            (Some(provider), Some(result), None) => {
-                                provider.complete(correlation_id, Ok(result))
-                            }
-                            (Some(provider), None, Some(error)) => {
-                                provider.complete(correlation_id, Err(error))
-                            }
-                            _ => false,
-                        };
-                        if !accepted {
+                        Ok(GatewayStreamClientFrame::Hello { .. }) => {
                             write_gateway_stream_frame(
                                 &mut writer,
                                 &GatewayStreamFrame::Error {
-                                    code: "hook_result".to_string(),
-                                    message: "unknown or invalid hook correlation".to_string(),
+                                    code: "protocol".to_string(),
+                                    message: "hello already received".to_string(),
                                 },
                             )
                             .await
-                            .map_err(|e| NexusError::Internal(format!("gateway stream write hook result error: {e}")))?;
+                            .map_err(|e| NexusError::Internal(format!("gateway stream write error: {e}")))?;
                         }
+                        Ok(GatewayStreamClientFrame::Unknown) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                        Err(error) => return Err(NexusError::Internal(format!("gateway stream read frame: {error}"))),
                     }
-                    Ok(GatewayStreamClientFrame::Hello { .. }) => {
-                        write_gateway_stream_frame(
-                            &mut writer,
-                            &GatewayStreamFrame::Error {
-                                code: "protocol".to_string(),
-                                message: "hello already received".to_string(),
-                            },
-                        )
-                        .await
-                        .map_err(|e| NexusError::Internal(format!("gateway stream write error: {e}")))?;
-                    }
-                    Ok(GatewayStreamClientFrame::Unknown) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-                    Err(error) => return Err(NexusError::Internal(format!("gateway stream read frame: {error}"))),
+                    break;
                 }
-            }
-            hook_request = async {
-                hook_requests
-                    .as_mut()
-                    .expect("hook request branch requires a provider")
-                    .recv()
-                    .await
-            }, if hook_requests.is_some() => {
-                match hook_request {
-                    Some(evaluation) => {
-                        write_gateway_stream_frame(
-                            &mut writer,
-                            &GatewayStreamFrame::HookEvaluate { evaluation },
-                        )
-                        .await
-                        .map_err(|e| NexusError::Internal(format!("gateway stream write hook evaluation: {e}")))?;
+                observation = async {
+                    agent_observations.as_mut().expect("agent hook receiver exists").recv().await
+                }, if agent_observations.is_some() => {
+                    match observation {
+                        Some(frame) => {
+                            // Already bounded and serialized before nonblocking admission. Complete
+                            // this write before selecting again; the frame retains its global leases
+                            // through flush, write failure, or cancellation. No partial frame is retried.
+                            let bytes = frame.bytes();
+                            writer.write_u32(bytes.len() as u32).await
+                                .map_err(|e| NexusError::Internal(format!("gateway stream write agent hook length: {e}")))?;
+                            writer.write_all(bytes).await
+                                .map_err(|e| NexusError::Internal(format!("gateway stream write agent hook: {e}")))?;
+                            writer.flush().await
+                                .map_err(|e| NexusError::Internal(format!("gateway stream flush agent hook: {e}")))?;
+                        }
+                        None => agent_observations = None,
                     }
-                    None => hook_requests = None,
                 }
-            }
-            live_frame = live.recv() => {
-                match live_frame {
-                    Ok(frame) => {
-                        if matches!(frame, GatewayStreamFrame::Projection { .. }) {
-                            if publisher.projection_stats().delivery_mode
-                                == GatewayProjectionDeliveryMode::BestEffort
-                            {
+                hook_request = async {
+                    hook_requests
+                        .as_mut()
+                        .expect("hook request branch requires a provider")
+                        .recv()
+                        .await
+                }, if hook_requests.is_some() => {
+                    match hook_request {
+                        Some(evaluation) => {
+                            write_gateway_stream_frame(
+                                &mut writer,
+                                &GatewayStreamFrame::HookEvaluate { evaluation },
+                            )
+                            .await
+                            .map_err(|e| NexusError::Internal(format!("gateway stream write hook evaluation: {e}")))?;
+                        }
+                        None => hook_requests = None,
+                    }
+                }
+                live_frame = live.recv() => {
+                    match live_frame {
+                        Ok(frame) => {
+                            if matches!(frame, GatewayStreamFrame::Projection { .. }) {
+                                if publisher.projection_stats().delivery_mode
+                                    == GatewayProjectionDeliveryMode::BestEffort
+                                {
+                                    write_gateway_stream_frame(&mut writer, &frame)
+                                        .await
+                                        .map_err(|e| NexusError::Internal(format!("gateway stream write best-effort projection: {e}")))?;
+                                } else if projection_batch_in_flight.is_none() {
+                                    projection_batch_in_flight =
+                                        send_projection_batch(&mut writer, &publisher).await?;
+                                }
+                            } else if subscriptions.matches(&frame) {
                                 write_gateway_stream_frame(&mut writer, &frame)
                                     .await
-                                    .map_err(|e| NexusError::Internal(format!("gateway stream write best-effort projection: {e}")))?;
-                            } else if projection_batch_in_flight.is_none() {
-                                projection_batch_in_flight =
-                                    send_projection_batch(&mut writer, &publisher).await?;
+                                    .map_err(|e| NexusError::Internal(format!("gateway stream write live frame: {e}")))?;
                             }
-                        } else if subscriptions.matches(&frame) {
-                            write_gateway_stream_frame(&mut writer, &frame)
-                                .await
-                                .map_err(|e| NexusError::Internal(format!("gateway stream write live frame: {e}")))?;
                         }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        for gap in subscriptions.gap_frames() {
-                            write_gateway_stream_frame(&mut writer, &gap)
-                                .await
-                                .map_err(|e| NexusError::Internal(format!("gateway stream write gap: {e}")))?;
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            for gap in subscriptions.gap_frames() {
+                                write_gateway_stream_frame(&mut writer, &gap)
+                                    .await
+                                    .map_err(|e| NexusError::Internal(format!("gateway stream write gap: {e}")))?;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
         }
@@ -855,6 +1024,7 @@ async fn send_catchup<W>(
     writer: &mut W,
     store: &Store,
     publisher: &GatewayStreamPublisher,
+    daemon_boot_id: &str,
     sub: &GatewayStreamSubscription,
 ) -> Result<i64>
 where
@@ -863,9 +1033,24 @@ where
     let mut last_id = sub.after_id;
     match sub.lane {
         GatewayStreamLane::Agent => {
-            let rows = StreamEvents::new(store)
-                .since(&SessionId(sub.session_id.clone()), sub.after_id)
+            let (rows, evicted_through) = StreamEvents::new(store)
+                .since_with_eviction(&SessionId(sub.session_id.clone()), sub.after_id)
                 .await?;
+            if sub.after_id > 0
+                && evicted_through.is_some_and(|evicted_id| evicted_id > sub.after_id)
+            {
+                write_gateway_stream_frame(
+                    writer,
+                    &GatewayStreamFrame::Gap {
+                        lane: GatewayStreamLane::Agent,
+                        session_id: sub.session_id.clone(),
+                        after_id: sub.after_id,
+                        retry: "store".to_string(),
+                    },
+                )
+                .await
+                .map_err(|e| NexusError::Internal(format!("gateway stream write agent gap: {e}")))?;
+            }
             for row in rows {
                 let kind = parse_agent_update_kind(&row.kind)?;
                 let mut data =
@@ -884,6 +1069,19 @@ where
                 .await
                 .map_err(|e| NexusError::Internal(format!("gateway stream write catch-up: {e}")))?;
             }
+            write_gateway_stream_frame(
+                writer,
+                &GatewayStreamFrame::CatchupEnd {
+                    lane: GatewayStreamLane::Agent,
+                    session_id: sub.session_id.clone(),
+                    daemon_boot_id: daemon_boot_id.to_string(),
+                    after_id: last_id,
+                },
+            )
+            .await
+            .map_err(|e| {
+                NexusError::Internal(format!("gateway stream write agent catch-up end: {e}"))
+            })?;
         }
         GatewayStreamLane::Raw => {
             write_gateway_stream_frame(
@@ -897,6 +1095,19 @@ where
             )
             .await
             .map_err(|e| NexusError::Internal(format!("gateway stream write raw gap: {e}")))?;
+            write_gateway_stream_frame(
+                writer,
+                &GatewayStreamFrame::CatchupEnd {
+                    lane: GatewayStreamLane::Raw,
+                    session_id: sub.session_id.clone(),
+                    daemon_boot_id: daemon_boot_id.to_string(),
+                    after_id: last_id,
+                },
+            )
+            .await
+            .map_err(|e| {
+                NexusError::Internal(format!("gateway stream write raw catch-up end: {e}"))
+            })?;
         }
         GatewayStreamLane::DeveloperEvent if sub.session_id == FLEET_SESSION_KEY => {
             let replay = publisher.fleet_events().replay(sub.after_id);

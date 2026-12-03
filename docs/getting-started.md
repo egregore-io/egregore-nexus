@@ -259,6 +259,11 @@ binaries are not mutated automatically.
 The daemon loads built-in defaults, `$NEXUS_HOME/nexus.toml`, a working-directory `nexus.toml`, and
 then `NEXUS_*` environment overrides. `NEXUS_HOME` defaults to `~/.nexus`.
 
+On Linux, `nexus daemon stop` (including `--force`) uses the selected home's
+singleton lock to verify the daemon PID. A detached daemon receives the signal
+directly. For a managed daemon, the CLI checks systemd's main PID and invocation
+ID before stopping the unit. An empty home is already stopped.
+
 Common daemon settings:
 
 | Setting | Purpose |

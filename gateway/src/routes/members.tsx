@@ -2,7 +2,7 @@
 //
 // This route names the roster in the main pane and shows the live Members
 // ctx-view (the full member directory) on the right.
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 
 import { MembersContext, PaneHead, useRoster } from "@modules/pane";
 import { ContextPanelContent } from "@modules/shell";
@@ -11,6 +11,7 @@ export const Route = createFileRoute("/members")({ component: MembersRoute });
 
 function MembersRoute() {
   const { members } = useRoster();
+  const navigate = useNavigate();
   return (
     <>
       <section className="flex min-h-0 flex-1 flex-col">
@@ -24,7 +25,12 @@ function MembersRoute() {
         </div>
       </section>
       <ContextPanelContent>
-        <MembersContext members={members} />
+        <MembersContext
+          members={members}
+          onMessage={(member) => {
+            if (member.agentId) void navigate({ to: "/dm/$agent", params: { agent: member.agentId } });
+          }}
+        />
       </ContextPanelContent>
     </>
   );

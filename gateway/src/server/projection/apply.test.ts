@@ -270,4 +270,137 @@ describe("canonical Gateway projection application", () => {
     expect((await db.execute("SELECT through_seq FROM projection_cursors WHERE daemon_epoch = 'same-boot'")).rows)
       .toMatchObject([{ through_seq: seq }]);
   });
+
+  it("admits runtime.subagents.changed without touching runtime_descriptors", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "subagents:1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 100,
+      kind: "identity.upserted",
+      version: 1,
+      payload: { agentId: "a_ada", name: "ada", project: "default" },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "subagents:2",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 101,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        runtimeId: "r_ada",
+        sessionId: "s_ada",
+        harness: "codex",
+        presence: "online",
+        active: true,
+      },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "subagents:3",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 102,
+      kind: "runtime.subagents.changed",
+      version: 1,
+      payload: { runtimeId: "r_ada", agentId: "a_ada" },
+    });
+    expect((await db.execute("SELECT runtime_id, status FROM runtime_descriptors")).rows).toMatchObject([
+      { runtime_id: "r_ada", status: "online" },
+    ]);
+    expect((await db.execute("SELECT through_seq FROM projection_cursors WHERE daemon_epoch = 'boot-1'")).rows)
+      .toMatchObject([{ through_seq: 3 }]);
+    await expect(applyCanonicalProjection(db, {
+      eventId: "subagents:bad",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 103,
+      kind: "runtime.subagents.changed",
+      version: 1,
+      payload: { runtimeId: "r_ada" },
+    })).rejects.toThrow(/agentId/);
+  });
+
+  it("applies identity.metadata.updated and identity.upserted agentMetadata monotonically and deletes on identity.removed", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "id:1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 100,
+      kind: "identity.upserted",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        project: "default",
+        agentMetadata: { lens: { jobRole: "initial" } },
+        metadataRevision: 1,
+      },
+    });
+    expect((await db.execute("SELECT agent_id, metadata_json, revision FROM agent_metadata WHERE agent_id = 'a_ada'")).rows)
+      .toMatchObject([{ agent_id: "a_ada", metadata_json: JSON.stringify({ lens: { jobRole: "initial" } }), revision: 1 }]);
+
+    await applyCanonicalProjection(db, {
+      eventId: "id:meta:3",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 101,
+      kind: "identity.metadata.updated",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        metadata: { lens: { jobRole: "lead", project: "nexus" } },
+        revision: 3,
+      },
+    });
+    // Stale revision must not rewind newer revision.
+    await applyCanonicalProjection(db, {
+      eventId: "id:meta:stale",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 102,
+      kind: "identity.metadata.updated",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        metadata: { lens: { jobRole: "stale" } },
+        revision: 2,
+      },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "id:upserted:stale",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 103,
+      kind: "identity.upserted",
+      version: 1,
+      payload: {
+        agentId: "a_ada",
+        name: "ada",
+        project: "default",
+        agentMetadata: { lens: { jobRole: "stale-upsert" } },
+        metadataRevision: 1,
+      },
+    });
+
+    const row = (await db.execute("SELECT metadata_json, revision FROM agent_metadata WHERE agent_id = 'a_ada'")).rows[0];
+    expect(row?.revision).toBe(3);
+    expect(JSON.parse(String(row?.metadata_json))).toEqual({
+      lens: { jobRole: "lead", project: "nexus" },
+    });
+
+    await applyCanonicalProjection(db, {
+      eventId: "id:remove",
+      daemonEpoch: "boot-1",
+      seq: 5,
+      occurredAt: 104,
+      kind: "identity.removed",
+      version: 1,
+      payload: { agentId: "a_ada" },
+    });
+    expect((await db.execute("SELECT * FROM agent_metadata WHERE agent_id = 'a_ada'")).rows).toHaveLength(0);
+  });
 });

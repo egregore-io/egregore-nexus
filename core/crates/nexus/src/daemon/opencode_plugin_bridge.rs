@@ -1,18 +1,18 @@
-//! Loopback bridge for headed OpenCode's native plugin.
+//! Loopback bridge for a headed plugin runtime's native plugin.
 //!
 //! The headed runtime is not driven by tmux keystrokes. The daemon binds this bridge as the
-//! [`HarnessInput`](nexus_pty::HarnessInput) for the OpenCode session, while an in-process
-//! `@opencode-ai/plugin` polls the loopback endpoint for pending turns, submits them through
-//! OpenCode's native `prompt_async`, and reports completion on `session.idle`. Because
+//! [`HarnessInput`](nexus_pty::HarnessInput) for the headed session, while an in-process
+//! native plugin polls the loopback endpoint for pending turns, submits them through
+//! the runtime's native `prompt_async`, and reports completion on `session.idle`. Because
 //! [`send_turn`](OpenCodePluginInput::send_turn) only returns after that completion callback, the
 //! existing realtime drain loop keeps its crash-safe "ack after turn finished" semantics. The plugin
 //! sends explicit prompt agent/model metadata on each turn so resumed sessions do not fall
-//! back to a stale model from their prior history. It also treats OpenCode's generic idle status as
-//! a completion/poll-resume signal so a stale native `busy` flag cannot leave Nexus turns queued.
+//! back to a stale model from their prior history. It also treats the runtime's generic idle status
+//! as a completion/poll-resume signal so a stale native `busy` flag cannot leave Nexus turns queued.
+//! The explicitly granted ACP text profile instead requires owned synchronous `/message` evidence.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,12 +23,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use nexus_agent::adapter::opencode::{native, telemetry::OpenCodeTelemetry};
 use nexus_agent::adapter::NativeModelReporting;
+use nexus_common::input_receipt::{matches_input_with_kind, InputReceiptKind};
 use nexus_contracts::events::ChildStream;
 use nexus_contracts::events::{AgentUpdateKind, WsEvent};
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
+use nexus_harness_opencode::model_selection::{ModelSelection, NativeCatalog, Selection};
+use nexus_harness_opencode::plugin_bridge::{self, OpenCodeTelemetry};
+pub use nexus_harness_opencode::plugin_files::{write_opencode_plugin_files, OpenCodePluginFiles};
 use nexus_pty::{HarnessInput, TurnAcceptanceObserver, TurnCompletionEvidence};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,9 +40,36 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Notify};
 use uuid::Uuid;
 
-pub(crate) const OPENCODE_PROVIDER_ERROR_PREFIX: &str = "__nexus_opencode_provider_error__:";
+pub const OPENCODE_PROVIDER_ERROR_PREFIX: &str =
+    nexus_harness_opencode::plugin_bridge::PROVIDER_ERROR_PREFIX;
 
-/// Runtime knobs for the OpenCode plugin bridge.
+/// Trusted construction policy; never supplied by a child or a public request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenCodeHeadedAcpPolicy {
+    Deny,
+    ExistingNativePolicy,
+}
+
+#[path = "opencode_plugin_bridge_acp.rs"]
+mod acp;
+
+impl OpenCodeHeadedAcpPolicy {
+    /// Read only the trusted Core-process setting, before child launch environment is built.
+    pub fn from_core_setting(
+        value: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, OpenCodePluginBridgeError> {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            None if value.is_none() => Ok(Self::Deny),
+            Some("deny") => Ok(Self::Deny),
+            Some("existing-native-policy") => Ok(Self::ExistingNativePolicy),
+            _ => Err(OpenCodePluginBridgeError::Model(
+                "invalid trusted headed native ACP policy".into(),
+            )),
+        }
+    }
+}
+
+/// Runtime knobs for the native plugin bridge.
 #[derive(Debug, Clone)]
 pub struct OpenCodePluginBridgeOptions {
     /// Maximum time the daemon waits for the plugin to report turn completion. Production launches
@@ -55,29 +85,12 @@ impl Default for OpenCodePluginBridgeOptions {
     }
 }
 
-/// The loopback endpoint and bearer token injected into the OpenCode plugin process.
+/// The loopback endpoint and bearer token injected into the native plugin process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCodePluginEndpoint {
     base_url: String,
     token: String,
     ready_owner: String,
-}
-
-/// Runtime files generated for a headed OpenCode launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenCodePluginFiles {
-    /// Native plugin loaded by `opencode serve` through `OPENCODE_CONFIG_CONTENT`.
-    pub plugin_path: PathBuf,
-    /// Node launcher that starts `opencode serve` and attaches the foreground TUI to the owned
-    /// session.
-    pub serve_path: PathBuf,
-    /// Per-Nexus-session OpenCode data root. Fresh launches point `opencode serve` at an isolated
-    /// DB here so parallel agents do not fight over a SQLite lock; explicit `--session` resumes
-    /// leave OpenCode on its native store so the existing `ses_*` can be found.
-    pub data_dir: PathBuf,
-    /// Handshake file written by the serve shim once `opencode serve` has created/adopted the
-    /// plugin-owned session and the foreground `opencode attach` TUI can be opened.
-    pub ready_path: PathBuf,
 }
 
 impl OpenCodePluginEndpoint {
@@ -106,6 +119,24 @@ pub struct OpenCodePluginBridge {
 }
 
 impl OpenCodePluginBridge {
+    pub async fn start_with_acp_policy(
+        session_id: SessionId,
+        agent_id: nexus_contracts::AgentId,
+        events: Arc<dyn EventSink>,
+        options: OpenCodePluginBridgeOptions,
+        reporting: Option<NativeModelReporting>,
+        policy: OpenCodeHeadedAcpPolicy,
+    ) -> Result<Self, OpenCodePluginBridgeError> {
+        let bridge = match reporting {
+            Some(reporting) => Self::start_observed(session_id, events, options, reporting).await,
+            None => Self::start(session_id, events, options).await,
+        }?;
+        if policy == OpenCodeHeadedAcpPolicy::ExistingNativePolicy {
+            *bridge.state.acp_authority.lock().unwrap() = Some(agent_id);
+        }
+        Ok(bridge)
+    }
+
     /// Capture a provisional model owner before polling native setup. The ready handshake, not an
     /// incoming message, subsequently binds its root. Root activation remains the caller's job.
     pub async fn start_observed(
@@ -123,7 +154,7 @@ impl OpenCodePluginBridge {
             telemetry_sequences: HashMap::new(),
             telemetry_id_bytes: 0,
         };
-        if reporter.reporting.profile().backend().as_str() != "opencode.plugin"
+        if reporter.reporting.profile().backend().as_str() != plugin_bridge::MODEL_BACKEND
             || !reporter
                 .reporting
                 .sink()
@@ -191,7 +222,42 @@ impl OpenCodePluginBridge {
         }
         Some(callback(model.root.as_deref()?))
     }
-    /// Start a token-authenticated loopback bridge for one headed OpenCode Nexus session.
+
+    /// Re-attach a freshly claimed model observer to this still-live plugin bridge ONLY when its
+    /// prior observer was revoked/closed. Never replaces an already-active observer or changes the
+    /// bound native session root.
+    pub fn reattach_model_reporting(&self, reporting: NativeModelReporting) -> Option<String> {
+        let mut guard = self.state.model.lock().unwrap();
+        if !self.state.alive.load(Ordering::SeqCst) {
+            return None;
+        }
+        if guard.as_ref().is_some_and(|existing| {
+            existing
+                .reporting
+                .sink()
+                .accepts_profile(existing.reporting.profile().identity())
+        }) {
+            return None;
+        }
+        let root = guard
+            .as_ref()
+            .and_then(|existing| existing.root.clone())
+            .or_else(|| self.state.child_root.lock().unwrap().clone())?;
+        if !reporting.sink().bind_native_root(&root) {
+            return None;
+        }
+        *guard = Some(ModelReporter {
+            reporting,
+            root: Some(root.clone()),
+            seen: HashSet::new(),
+            seen_bytes: 0,
+            telemetry: OpenCodeTelemetry::default(),
+            telemetry_sequences: HashMap::new(),
+            telemetry_id_bytes: 0,
+        });
+        Some(root)
+    }
+    /// Start a token-authenticated loopback bridge for one headed plugin runtime Nexus session.
     pub async fn start(
         session_id: SessionId,
         events: Arc<dyn EventSink>,
@@ -221,28 +287,53 @@ impl OpenCodePluginBridge {
             turns: Mutex::new(Turns::default()),
             next_id: AtomicU64::new(1),
             notify: Notify::new(),
+            interrupts: Mutex::new(InterruptQueue::default()),
+            interrupt_notify: Notify::new(),
             alive: AtomicBool::new(true),
+            owner_id: Uuid::new_v4().to_string(),
+            owner_valid: AtomicBool::new(true),
+            native_busy: AtomicBool::new(false),
+            status_observed: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
             model: Mutex::new(model),
             child_root: Mutex::new(None),
+            acp_authority: Mutex::new(None),
+            acp_budget: Default::default(),
+            acp_scopes: Default::default(),
         });
         let app = Router::new()
             .route("/turn/next", get(next_turn))
             .route("/turn/:id/bind", post(bind_turn))
             .route("/turn/:id/accepted", post(accept_turn))
+            .route("/turn/:id/model-selection", post(take_model_selection))
             .route("/turn/:id/complete", post(complete_turn))
             .route("/turn/:id/error", post(error_turn))
+            .route("/status", post(plugin_status))
+            .route("/interrupt/next", get(next_interrupt))
+            .route("/interrupt/:id/ack", post(ack_interrupt))
+            .route("/turn/:id/acp-result", post(acp::result))
+            .route("/turn/:id/acp-error", post(acp::error))
             .route("/event", post(plugin_event))
             .route("/child", post(plugin_child_event))
             .route("/model", post(plugin_model))
+            .route("/model-catalog", post(plugin_model_catalog))
             .with_state(state.clone());
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let maintenance = state.clone();
         tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-            {
+            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            let server = std::future::IntoFuture::into_future(server);
+            tokio::pin!(server);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let outcome = loop {
+                tokio::select! {
+                    result = &mut server => break result,
+                    _ = tick.tick() => acp::maintain(&maintenance),
+                }
+            };
+            if let Err(err) = outcome {
                 tracing::warn!(target: "nexus::opencode_plugin_bridge", error = %err, "bridge server exited with error");
             }
         });
@@ -272,13 +363,21 @@ impl OpenCodePluginBridge {
         {
             let mut model = self.state.model.lock().unwrap();
             self.state.alive.store(false, Ordering::SeqCst);
+            self.state.owner_valid.store(false, Ordering::SeqCst);
+            self.state.native_busy.store(false, Ordering::SeqCst);
             model.take(); // Revoke before releasing native reporting exclusion.
         }
         self.state.notify.notify_waiters();
+        self.state.interrupt_notify.notify_waiters();
+        acp::revoke_all(&self.state);
         let mut turns = self.state.turns.lock().unwrap();
         turns.queue.clear();
         turns.active.clear();
         drop(turns);
+        let mut interrupts = self.state.interrupts.lock().unwrap();
+        interrupts.queue.clear();
+        interrupts.active.clear();
+        drop(interrupts);
         if let Some(tx) = self.shutdown.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -291,44 +390,128 @@ impl Drop for OpenCodePluginBridge {
     }
 }
 
-/// Write the launch-local native plugin and serve shim for one OpenCode runtime.
-///
-/// The generated JavaScript is intentionally self-contained: no npm package is needed from Nexus.
-/// OpenCode loads the plugin through its normal `plugin` config field, and the shim uses only Node
-/// built-ins plus the installed `opencode` binary. The shim isolates fresh session storage, but
-/// does not set `OPENCODE_DB` for operator-supplied explicit `-s/--session` resumes so native
-/// OpenCode can resolve the requested session from its normal store. Daemon restart revives pass
-/// `NEXUS_OPENCODE_RESUME_ISOLATED=1` so the stored native session id is resolved in the same
-/// launch-local DB instead.
-pub fn write_opencode_plugin_files(
-    state_dir: &Path,
-    session: &SessionId,
-) -> Result<OpenCodePluginFiles, std::io::Error> {
-    let root = state_dir.join("opencode-plugin-sessions").join(&session.0);
-    let data_dir = root.join("opencode-home");
-    std::fs::create_dir_all(&data_dir)?;
-    let plugin_path = root.join("nexus-opencode-plugin.mjs");
-    let serve_path = root.join("nexus-opencode-serve.mjs");
-    let ready_path = root.join("ready.json");
-    std::fs::write(&plugin_path, OPENCODE_PLUGIN_JS)?;
-    std::fs::write(&serve_path, OPENCODE_SERVE_JS)?;
-    Ok(OpenCodePluginFiles {
-        plugin_path,
-        serve_path,
-        data_dir,
-        ready_path,
-    })
-}
-
-/// `HarnessInput` implementation that waits for the OpenCode plugin to finish each turn.
+/// `HarnessInput` implementation that waits for the native plugin to finish each turn.
 pub struct OpenCodePluginInput {
     state: Arc<BridgeState>,
 }
 
 #[async_trait]
 impl HarnessInput for OpenCodePluginInput {
+    fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
+        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+            .into_iter()
+            .collect()
+    }
+
+    async fn acp_state(&self) -> Result<Value, nexus_contracts::ContractError> {
+        let root = self.state.child_root.lock().unwrap().clone();
+        let turns = self.state.turns.lock().unwrap();
+        let available = self.state.alive.load(Ordering::SeqCst)
+            && self.state.owner_valid.load(Ordering::SeqCst)
+            && root.is_some()
+            && turns.models.available();
+        let methods = if available {
+            self.acp_config_methods()
+        } else {
+            Default::default()
+        };
+        Ok(json!({
+            "backend": "headed", "initialize": null, "session": null,
+            "revision": self.state.revision.load(Ordering::SeqCst),
+            "nativeSessionId": root, "methods": methods,
+            "modelCatalog": available.then(|| turns.models.catalog()),
+            "reason": (!available).then_some("native_model_catalog_unavailable"),
+            "modelSwitch": turns.models.facts(&self.state.owner_id)
+        }))
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, nexus_contracts::RpcError> {
+        use nexus_contracts::{
+            codes,
+            headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH},
+            ContractError,
+        };
+        if method != QUEUE_MODEL_SWITCH {
+            return Err(ContractError {
+                code: codes::METHOD_NOT_FOUND,
+                message: "native configuration method is not offered".into(),
+            }
+            .into());
+        }
+        let params: QueuedModelSwitchParams =
+            serde_json::from_value(params).map_err(|_| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "invalid model selection".into(),
+            })?;
+        let check = super::services::acp_session::capture_configure_check()?;
+        let bound = self.state.child_root.lock().unwrap();
+        let mut turns = self.state.turns.lock().unwrap();
+        if bound.is_none()
+            || params.session_id != self.state.session_id.0
+            || !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+        {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "native model binding unavailable".into(),
+            }
+            .into());
+        }
+        let reply = turns.models.queue(&self.state.owner_id, params, check)?;
+        self.state.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(reply)
+    }
+
+    async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        acp::attach(&self.state, target)
+    }
+
+    async fn send_bus_turn(
+        &self,
+        text: &str,
+        _context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.send_captured(text, InputReceiptKind::bus_from_envelope(text), None)
+            .await
+    }
+
+    async fn send_bus_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        _context: &nexus_pty::bus_paste::BusTurnContext,
+    ) -> Result<(), String> {
+        self.send_captured(
+            text,
+            InputReceiptKind::bus_from_envelope(text),
+            Some(observer),
+        )
+        .await
+    }
+
+    async fn submit_bus_prompt_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::BusPromptAdmission, String> {
+        self.send_captured(
+            text,
+            InputReceiptKind::bus_from_envelope(text),
+            Some(observer),
+        )
+        .await?;
+        Ok(nexus_contracts::BusPromptAdmission::Submitted)
+    }
     async fn send_turn(&self, text: &str) -> Result<(), String> {
-        self.send_captured(text, None).await
+        self.send_captured(text, InputReceiptKind::exact_prompt(), None)
+            .await
     }
 
     async fn send_turn_observed(
@@ -338,11 +521,104 @@ impl HarnessInput for OpenCodePluginInput {
     ) -> Result<(), String> {
         // Only the bound native persisted-user callback admits the display echo.
         // Terminal completion must not publish a second, late synthetic input.
-        self.send_captured(text, Some(observer)).await
+        self.send_captured(text, InputReceiptKind::exact_prompt(), Some(observer))
+            .await
     }
 
     fn turn_completion_evidence(&self) -> TurnCompletionEvidence {
         TurnCompletionEvidence::Terminal
+    }
+
+    fn has_observed_open_turn(&self) -> bool {
+        if !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        if self.state.native_busy.load(Ordering::SeqCst) {
+            return true;
+        }
+        let turns = self.state.turns.lock().unwrap();
+        !turns.queue.is_empty() || !turns.active.is_empty()
+    }
+
+    fn observe_turn(&self) -> nexus_contracts::TurnObservation {
+        if !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+        {
+            return nexus_contracts::TurnObservation {
+                state: nexus_contracts::TurnState::Unavailable,
+                ..Default::default()
+            };
+        }
+        let open = self.has_observed_open_turn();
+        let stamp = Some(nexus_contracts::TurnObservationStamp {
+            owner: self.state.owner_id.clone(),
+            revision: self.state.revision.load(Ordering::SeqCst),
+        });
+        if open {
+            nexus_contracts::TurnObservation {
+                state: nexus_contracts::TurnState::NativeOpen,
+                stamp,
+                steer_capability: nexus_contracts::SteerCapability::InterruptAndSend,
+            }
+        } else if self.state.status_observed.load(Ordering::SeqCst) {
+            nexus_contracts::TurnObservation {
+                state: nexus_contracts::TurnState::VerifiedIdle,
+                stamp,
+                steer_capability: nexus_contracts::SteerCapability::InterruptAndSend,
+            }
+        } else {
+            nexus_contracts::TurnObservation {
+                state: nexus_contracts::TurnState::Unknown,
+                stamp: None,
+                steer_capability: nexus_contracts::SteerCapability::None,
+            }
+        }
+    }
+
+    fn invalidate_observation_owner(&self) {
+        self.state.owner_valid.store(false, Ordering::SeqCst);
+        self.state.native_busy.store(false, Ordering::SeqCst);
+        self.state.revision.fetch_add(1, Ordering::SeqCst);
+        acp::revoke_all(&self.state);
+        let mut interrupts = self.state.interrupts.lock().unwrap();
+        interrupts.queue.clear();
+        interrupts.active.clear();
+        drop(interrupts);
+        self.state.interrupt_notify.notify_waiters();
+    }
+
+    async fn interrupt_active_turn(&self) -> Result<(), String> {
+        if !self.is_alive() || !self.state.owner_valid.load(Ordering::SeqCst) {
+            return Err("plugin bridge is not alive".to_string());
+        }
+        let id = self
+            .state
+            .next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .to_string();
+        let (tx, rx) = oneshot::channel();
+        let _claim = PendingInterrupt {
+            state: self.state.clone(),
+            id: id.clone(),
+        };
+        {
+            let mut interrupts = self.state.interrupts.lock().unwrap();
+            if !self.is_alive() || !self.state.owner_valid.load(Ordering::SeqCst) {
+                return Err("plugin bridge is not alive".into());
+            }
+            interrupts
+                .queue
+                .push_back(QueuedInterrupt { id, completion: tx });
+        }
+        self.state.interrupt_notify.notify_one();
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_closed)) => Err("plugin interrupt channel closed".to_string()),
+            Err(_elapsed) => Err("plugin interrupt timed out".to_string()),
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -354,10 +630,11 @@ impl OpenCodePluginInput {
     async fn send_captured(
         &self,
         text: &str,
+        receipt_kind: InputReceiptKind,
         observer: Option<Arc<dyn TurnAcceptanceObserver>>,
     ) -> Result<(), String> {
         if !self.is_alive() {
-            return Err("opencode plugin bridge is not alive".to_string());
+            return Err(plugin_bridge::ERR_BRIDGE_NOT_ALIVE.to_string());
         }
         let turn_id = self
             .state
@@ -365,28 +642,74 @@ impl OpenCodePluginInput {
             .fetch_add(1, Ordering::SeqCst)
             .to_string();
         let (tx, rx) = oneshot::channel();
-        let _claim = PendingTurn {
+        // An observed input settles at the headed plugin runtime's own persisted-user callback
+        // (`/accepted`), not at turn completion: the turn then runs on while this returns.
+        let (accepted_tx, accepted_rx) = if observer.is_some() {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let mut claim = PendingTurn {
             state: self.state.clone(),
             id: turn_id.clone(),
+            armed: true,
         };
         {
             let mut turns = self.state.turns.lock().unwrap();
             if !self.is_alive() {
-                return Err("opencode plugin bridge is not alive".into());
+                return Err(plugin_bridge::ERR_BRIDGE_NOT_ALIVE.into());
             }
-            turns.queue.push_back(QueuedTurn {
+            let turn = QueuedTurn {
                 id: turn_id,
                 text: text.to_string(),
+                receipt_kind,
                 completion: tx,
                 observer,
-            });
+                accepted: accepted_tx,
+                acp: None,
+            };
+            // Lens prompts go ahead of bus input the plugin has not taken yet.
+            if crate::daemon::input_priority::is_operator_prompt() {
+                turns.queue.push_front(turn);
+            } else {
+                turns.queue.push_back(turn);
+            }
+            self.state.revision.fetch_add(1, Ordering::SeqCst);
         }
         self.state.notify.notify_one();
-        match tokio::time::timeout(self.state.turn_timeout, rx).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(err))) => Err(err),
-            Ok(Err(_closed)) => Err("opencode plugin bridge completion channel closed".to_string()),
-            Err(_elapsed) => Err("opencode plugin turn timed out".to_string()),
+        let completion = async {
+            match rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(err),
+                Err(_closed) => Err(plugin_bridge::ERR_COMPLETION_CHANNEL_CLOSED.to_string()),
+            }
+        };
+        let outcome = tokio::time::timeout(self.state.turn_timeout, async {
+            match accepted_rx {
+                Some(accepted) => {
+                    tokio::pin!(completion);
+                    tokio::select! {
+                        biased;
+                        result = &mut completion => result,
+                        Ok(()) = accepted => {
+                            // Accepted into the headed plugin runtime's context: the running turn
+                            // keeps its entry (and the bridge's busy evidence) until the plugin
+                            // completes it.
+                            claim.armed = false;
+                            Ok(())
+                        }
+                    }
+                }
+                None => completion.await,
+            }
+        })
+        .await;
+        match outcome {
+            Ok(result) => result,
+            Err(_elapsed) => Err(nexus_pty::headed_delivery_uncertain_error(
+                plugin_bridge::ERR_INPUT_RECEIPT_TIMED_OUT,
+            )),
         }
     }
 }
@@ -394,11 +717,20 @@ impl OpenCodePluginInput {
 struct PendingTurn {
     state: Arc<BridgeState>,
     id: String,
+    armed: bool,
 }
 impl Drop for PendingTurn {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut turns = self.state.turns.lock().unwrap();
         turns.queue.retain(|turn| turn.id != self.id);
+        turns.finish_model(
+            &self.id,
+            &self.state.owner_id,
+            "model_selection_outcome_unknown",
+        );
         turns.active.remove(&self.id);
     }
 }
@@ -407,22 +739,84 @@ impl Drop for PendingTurn {
 struct Turns {
     queue: VecDeque<QueuedTurn>,
     active: HashMap<String, ActiveTurn>,
+    models: ModelSelection,
+}
+
+impl Turns {
+    fn finish_model(&mut self, turn_id: &str, owner: &str, reason: &str) {
+        if let Some(selection) = self
+            .active
+            .get_mut(turn_id)
+            .and_then(|turn| turn.selection.take())
+        {
+            self.models.reject(owner, &selection, reason);
+        }
+    }
 }
 
 struct ActiveTurn {
+    text: String,
+    receipt_kind: InputReceiptKind,
     completion: oneshot::Sender<Result<(), String>>,
     observer: Option<Arc<dyn TurnAcceptanceObserver>>,
+    /// Signalled once the native persisted-user callback (`/accepted`) admitted this input.
+    accepted_signal: Option<oneshot::Sender<()>>,
     binding: Option<NativeInputBinding>,
+    selection_checked: bool,
+    selection: Option<Selection>,
     accepting: bool,
     accepted: bool,
+    acp: Option<Arc<acp::Operation>>,
+    deadline: tokio::time::Instant,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct NativeInputBinding {
     #[serde(rename = "sessionID")]
     session_id: String,
     #[serde(rename = "messageID")]
     message_id: String,
+}
+
+struct PendingInterrupt {
+    state: Arc<BridgeState>,
+    id: String,
+}
+impl Drop for PendingInterrupt {
+    fn drop(&mut self) {
+        let mut interrupts = self.state.interrupts.lock().unwrap();
+        interrupts.queue.retain(|req| req.id != self.id);
+        interrupts.active.remove(&self.id);
+    }
+}
+
+#[derive(Default)]
+struct InterruptQueue {
+    queue: VecDeque<QueuedInterrupt>,
+    active: HashMap<String, oneshot::Sender<Result<(), String>>>,
+}
+
+struct QueuedInterrupt {
+    id: String,
+    completion: oneshot::Sender<Result<(), String>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginInterrupt {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginInterruptAck {
+    ok: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginStatus {
+    busy: bool,
 }
 
 struct BridgeState {
@@ -433,12 +827,22 @@ struct BridgeState {
     turns: Mutex<Turns>,
     next_id: AtomicU64,
     notify: Notify,
+    interrupts: Mutex<InterruptQueue>,
+    interrupt_notify: Notify,
     alive: AtomicBool,
+    owner_id: String,
+    owner_valid: AtomicBool,
+    native_busy: AtomicBool,
+    status_observed: AtomicBool,
+    revision: AtomicU64,
     model: Mutex<Option<ModelReporter>>,
     /// The immutable native root this bridge publishes children for, bound once by the
     /// launch handshake (`bind_child_root`, also set by `bind_model_root`). Child events name
     /// their root in the body, and the route accepts only this one.
     child_root: Mutex<Option<String>>,
+    acp_authority: Mutex<Option<nexus_contracts::AgentId>>,
+    acp_budget: Arc<Mutex<acp::Budget>>,
+    acp_scopes: Mutex<Vec<std::sync::Weak<acp::Scope>>>,
 }
 
 struct ModelReporter {
@@ -513,9 +917,10 @@ impl ModelReporter {
             let updates = if envelope.get("removed") == Some(&Value::Bool(true)) {
                 self.telemetry.remove(id, root)
             } else {
-                self.telemetry.observe(
+                self.telemetry.observe_with_reserve(
                     native,
                     &envelope["contextCapacity"],
+                    &envelope["outputReserve"],
                     root,
                     nexus_common::now(),
                 )
@@ -551,7 +956,7 @@ impl ModelReporter {
         {
             return true;
         }
-        let Some(update) = native::selected_model(info, root, nexus_common::now()) else {
+        let Some(update) = plugin_bridge::selected_model(info, root, nexus_common::now()) else {
             return true;
         };
         let message = match &update.value {
@@ -582,8 +987,11 @@ impl ModelReporter {
 struct QueuedTurn {
     id: String,
     text: String,
+    receipt_kind: InputReceiptKind,
     completion: oneshot::Sender<Result<(), String>>,
     observer: Option<Arc<dyn TurnAcceptanceObserver>>,
+    accepted: Option<oneshot::Sender<()>>,
+    acp: Option<Arc<acp::Operation>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -591,6 +999,8 @@ struct QueuedTurn {
 struct PluginTurn {
     id: String,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acp: Option<acp::NativePrompt>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -610,10 +1020,79 @@ struct PluginEvent {
 /// Errors returned when the loopback server cannot start.
 #[derive(Debug, Error)]
 pub enum OpenCodePluginBridgeError {
-    #[error("opencode plugin bridge io error: {0}")]
+    #[error("{}", nexus_harness_opencode::plugin_bridge::format_bridge_io_error(.0))]
     Io(#[from] std::io::Error),
     #[error("native model reporting: {0}")]
     Model(String),
+}
+
+async fn plugin_model_catalog(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(catalog): Json<NativeCatalog>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let root = state.child_root.lock().unwrap();
+    let mut turns = state.turns.lock().unwrap();
+    if root.as_deref() != Some(&catalog.session_id)
+        || !state.alive.load(Ordering::SeqCst)
+        || !state.owner_valid.load(Ordering::SeqCst)
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let accepted = turns.models.set_catalog(catalog.options);
+    state.revision.fetch_add(1, Ordering::SeqCst);
+    if accepted {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+    .into_response()
+}
+
+async fn take_model_selection(
+    State(state): State<Arc<BridgeState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(binding): Json<NativeInputBinding>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let root = state.child_root.lock().unwrap();
+    let mut turns = state.turns.lock().unwrap();
+    if root.as_deref() != Some(&binding.session_id)
+        || !state.alive.load(Ordering::SeqCst)
+        || !state.owner_valid.load(Ordering::SeqCst)
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let Turns { active, models, .. } = &mut *turns;
+    let Some(turn) = active.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if turn.binding.as_ref() != Some(&binding) || turn.accepted {
+        return StatusCode::CONFLICT.into_response();
+    }
+    if !turn.selection_checked {
+        turn.selection_checked = true;
+        turn.selection = models.take(&state.owner_id);
+    } else if turn
+        .selection
+        .as_ref()
+        .is_some_and(|selection| !models.recheck(&state.owner_id, selection))
+    {
+        // The same prepared prompt may return after native activity. Never
+        // claim another model choice for this turn.
+        turn.selection = None;
+    }
+    state.revision.fetch_add(1, Ordering::SeqCst);
+    match &turn.selection {
+        Some(selection) => Json(selection.native_override()).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
 }
 
 async fn plugin_model(
@@ -623,6 +1102,27 @@ async fn plugin_model(
 ) -> Response {
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(root) = state.child_root.lock().unwrap().as_deref() {
+        let mut turns = state.turns.lock().unwrap();
+        if state.alive.load(Ordering::SeqCst) && state.owner_valid.load(Ordering::SeqCst) {
+            if let Some(selection) = turns.active.values_mut().find_map(|turn| {
+                let binding = turn.binding.as_ref()?;
+                if binding.session_id == root
+                    && turn
+                        .selection
+                        .as_ref()?
+                        .matches(&info, root, &binding.message_id)
+                {
+                    turn.selection.take()
+                } else {
+                    None
+                }
+            }) {
+                turns.models.confirm(&state.owner_id, &selection, root);
+                state.revision.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
     let mut model = state.model.lock().unwrap();
     if state.alive.load(Ordering::SeqCst)
@@ -648,20 +1148,32 @@ async fn next_turn(State(state): State<Arc<BridgeState>>, headers: HeaderMap) ->
             if !state.alive.load(Ordering::SeqCst) {
                 return StatusCode::NO_CONTENT.into_response();
             }
-            if let Some(turn) = turns.queue.pop_front() {
+            while let Some(turn) = turns.queue.pop_front() {
+                if turn.acp.as_ref().is_some_and(|op| op.is_retired()) {
+                    continue;
+                }
+                let native = turn.acp.as_ref().map(|operation| operation.native());
                 turns.active.insert(
                     turn.id.clone(),
                     ActiveTurn {
+                        text: turn.text.clone(),
+                        receipt_kind: turn.receipt_kind,
                         completion: turn.completion,
                         observer: turn.observer,
-                        binding: None,
+                        accepted_signal: turn.accepted,
+                        binding: native.as_ref().map(|native| native.binding.clone()),
+                        selection_checked: false,
+                        selection: None,
                         accepting: false,
                         accepted: false,
+                        acp: turn.acp,
+                        deadline: tokio::time::Instant::now() + state.turn_timeout,
                     },
                 );
                 return Json(PluginTurn {
                     id: turn.id,
                     text: turn.text,
+                    acp: native,
                 })
                 .into_response();
             }
@@ -694,6 +1206,10 @@ async fn bind_turn(
         return StatusCode::NOT_FOUND.into_response();
     };
     if !state.alive.load(Ordering::SeqCst)
+        || turn
+            .acp
+            .as_ref()
+            .is_some_and(|operation| operation.is_retired())
         || turn.binding.as_ref().is_some_and(|old| old != &binding)
     {
         return StatusCode::CONFLICT.into_response();
@@ -702,21 +1218,36 @@ async fn bind_turn(
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(Deserialize)]
+struct NativeInputReceipt {
+    #[serde(flatten)]
+    binding: NativeInputBinding,
+    text: Option<String>,
+}
+
 async fn accept_turn(
     State(state): State<Arc<BridgeState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
-    Json(binding): Json<NativeInputBinding>,
+    Json(receipt): Json<NativeInputReceipt>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let binding = receipt.binding;
     let (observer, canonical_echo) = {
         let mut turns = state.turns.lock().unwrap();
         let Some(turn) = turns.active.get_mut(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
         if !state.alive.load(Ordering::SeqCst) || turn.binding.as_ref() != Some(&binding) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if !receipt
+            .text
+            .as_deref()
+            .is_some_and(|text| matches_input_with_kind(&turn.receipt_kind, &turn.text, text))
+        {
             return StatusCode::CONFLICT.into_response();
         }
         if turn.accepting {
@@ -745,6 +1276,9 @@ async fn accept_turn(
         }
         turn.accepting = false;
         turn.accepted = true;
+        if let Some(signal) = turn.accepted_signal.take() {
+            let _ = signal.send(());
+        }
     }
     Json(json!({"canonicalEcho": canonical_echo})).into_response()
 }
@@ -759,14 +1293,22 @@ async fn complete_turn(
     }
     let turn = {
         let mut turns = state.turns.lock().unwrap();
+        if turns.active.get(&id).is_some_and(|turn| turn.acp.is_some()) {
+            return StatusCode::CONFLICT.into_response();
+        }
         if turns.active.get(&id).is_some_and(|turn| turn.accepting) {
             return StatusCode::CONFLICT.into_response();
         }
+        turns.finish_model(&id, &state.owner_id, "native_model_confirmation_missing");
         turns.active.remove(&id)
     };
     if let Some(turn) = turn {
+        state.status_observed.store(true, Ordering::SeqCst);
+        state.revision.fetch_add(1, Ordering::SeqCst);
         let outcome = if turn.observer.is_some() && !turn.accepted {
-            Err("opencode completed without a captured native input receipt".to_string())
+            Err(nexus_pty::headed_delivery_uncertain_error(
+                plugin_bridge::ERR_INPUT_RECEIPT_MISSING,
+            ))
         } else {
             Ok(())
         };
@@ -790,7 +1332,17 @@ async fn error_turn(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some(turn) = state.turns.lock().unwrap().active.remove(&id) {
+    let turn = {
+        let mut turns = state.turns.lock().unwrap();
+        if turns.active.get(&id).is_some_and(|turn| turn.acp.is_some()) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        turns.finish_model(&id, &state.owner_id, "native_turn_failed");
+        turns.active.remove(&id)
+    };
+    if let Some(turn) = turn {
+        state.status_observed.store(true, Ordering::SeqCst);
+        state.revision.fetch_add(1, Ordering::SeqCst);
         let message = plugin_turn_error_message(body);
         let _ = turn.completion.send(Err(message));
         StatusCode::NO_CONTENT.into_response()
@@ -803,10 +1355,82 @@ async fn error_turn(
     }
 }
 
+async fn plugin_status(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<PluginStatus>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if state.alive.load(Ordering::SeqCst) && state.owner_valid.load(Ordering::SeqCst) {
+        state.native_busy.store(body.busy, Ordering::SeqCst);
+        state.status_observed.store(true, Ordering::SeqCst);
+        state.revision.fetch_add(1, Ordering::SeqCst);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn next_interrupt(State(state): State<Arc<BridgeState>>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let timeout = tokio::time::sleep(Duration::from_secs(25));
+    tokio::pin!(timeout);
+    loop {
+        if !state.alive.load(Ordering::SeqCst) || !state.owner_valid.load(Ordering::SeqCst) {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        {
+            let mut interrupts = state.interrupts.lock().unwrap();
+            if !state.alive.load(Ordering::SeqCst) || !state.owner_valid.load(Ordering::SeqCst) {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            if let Some(req) = interrupts.queue.pop_front() {
+                interrupts.active.insert(req.id.clone(), req.completion);
+                return Json(PluginInterrupt { id: req.id }).into_response();
+            }
+        }
+        tokio::select! {
+            _ = state.interrupt_notify.notified() => {}
+            _ = &mut timeout => return StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+}
+
+async fn ack_interrupt(
+    State(state): State<Arc<BridgeState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<PluginInterruptAck>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let waiter = state.interrupts.lock().unwrap().active.remove(&id);
+    if let Some(waiter) = waiter {
+        let outcome = if body.ok {
+            Ok(())
+        } else {
+            Err(body
+                .error
+                .unwrap_or_else(|| "plugin abort failed".to_string()))
+        };
+        let _ = waiter.send(outcome);
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown interrupt" })),
+        )
+            .into_response()
+    }
+}
+
 fn plugin_turn_error_message(body: PluginTurnError) -> String {
     let message = body
         .error
-        .unwrap_or_else(|| "opencode plugin turn failed".to_string());
+        .unwrap_or_else(|| plugin_bridge::ERR_TURN_FAILED.to_string());
     if let Some(provider_error) = body.provider_error.filter(|value| !value.is_null()) {
         return format!(
             "{OPENCODE_PROVIDER_ERROR_PREFIX}{}",
@@ -827,15 +1451,79 @@ async fn plugin_event(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let Value::Object(mut map) = body.data else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "event data must be a JSON object" })),
+        )
+            .into_response();
+    };
+    // C-TOOL v1 tool payloads are deliberately bounded and portable-JSON normalized before
+    // entering EventSink so oversized, binary, deep, wide, or non-portable values cannot break
+    // downstream recording hooks.
+    let data = if body.kind == AgentUpdateKind::ToolCall {
+        Value::Object(nexus_transcript::sanitize_tool_call_object(map))
+    } else {
+        ensure_opencode_plugin_event_id(body.kind, &mut map);
+        Value::Object(map)
+    };
     state
         .events
         .emit(WsEvent::AgentUpdate {
             session_id: state.session_id.clone(),
             kind: body.kind,
-            data: body.data,
+            data,
         })
         .await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+fn ensure_opencode_plugin_event_id(
+    kind: AgentUpdateKind,
+    map: &mut serde_json::Map<String, Value>,
+) {
+    let has_non_empty = |map: &serde_json::Map<String, Value>, keys: &[&str]| {
+        keys.iter().any(|k| {
+            map.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
+        })
+    };
+    match kind {
+        AgentUpdateKind::Text | AgentUpdateKind::Thinking => {
+            if !has_non_empty(map, &["itemId", "item_id"]) {
+                let fallback = map
+                    .get("nativeMessageId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let prefix = if kind == AgentUpdateKind::Text {
+                            "opencode_msg"
+                        } else {
+                            "opencode_thought"
+                        };
+                        format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
+                    });
+                map.insert("itemId".into(), Value::String(fallback));
+            }
+        }
+        AgentUpdateKind::UserInput => {
+            if !has_non_empty(map, &["clientMessageId", "client_message_id"]) {
+                let fallback = map
+                    .get("nativeMessageId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("opencode_user_{}", uuid::Uuid::new_v4().simple()));
+                map.insert("clientMessageId".into(), Value::String(fallback));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// One native child stream update from the plugin: a subagent session's part, status or idle,
@@ -883,6 +1571,12 @@ async fn plugin_child_event(
         }
         Some(_) => {}
     }
+    let mut data = body.data;
+    if let Value::Object(ref mut map) = data {
+        if body.kind != AgentUpdateKind::ToolCall {
+            ensure_opencode_plugin_event_id(body.kind, map);
+        }
+    }
     state
         .events
         .emit(WsEvent::ChildAgentUpdate {
@@ -890,7 +1584,7 @@ async fn plugin_child_event(
             child: body.child,
             kind: body.kind,
             source_ref: body.source_ref,
-            data: body.data,
+            data,
         })
         .await;
     StatusCode::NO_CONTENT.into_response()
@@ -910,10 +1604,6 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
-
-const OPENCODE_PLUGIN_JS: &str = native::PLUGIN_SOURCE;
-
-const OPENCODE_SERVE_JS: &str = nexus_harness_opencode::SERVE_SOURCE;
 
 #[allow(dead_code)]
 fn _assert_send_sync() {

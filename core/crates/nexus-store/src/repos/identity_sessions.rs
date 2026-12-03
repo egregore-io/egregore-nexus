@@ -56,7 +56,7 @@ impl<'a> IdentitySessions<'a> {
                    mode = excluded.mode,
                    backend = excluded.backend,
                    cwd = excluded.cwd,
-                   native_resume_key = excluded.native_resume_key,
+                   native_resume_key = COALESCE(excluded.native_resume_key, identity_sessions.native_resume_key),
                    client_key = COALESCE(excluded.client_key, identity_sessions.client_key),
                    updated_at = excluded.updated_at",
                 params![

@@ -1,26 +1,191 @@
 # Changelog
 
-## [0.1.9] - 2026-11-12
+## Unreleased
+
+### Added
+
+- Discover headed Claude Code's real per-account model catalog and per-model effort levels
+  from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake
+  (`source: "claude.cli.initialize"`, cached per binding, fail-closed on probe failure with
+  zero hard-coded aliases), support per-agent `/model` + `/effort` switching (with effort-only
+  fast path, warm-cache dialog confirmation, `statusline.json` live `reportedActive` with
+  same-snapshot `effort` and `choiceId`, and `--model`/`--effort` revive persistence without
+  setting `CLAUDE_CODE_EFFORT_LEVEL`), and expose the uniform `effortAvailability` contract
+  across Claude, Codex, Antigravity, OpenCode, Hermes, and Gateway `GET /api/v1/sessions/:id/models`.
+
+- Add configurable per-agent and per-harness memory limits (`MemoryHigh=2G` / `MemoryMax=3G`
+  defaults, normalized to canonical decimal bytes for `systemd-run --user --scope` across headed
+  `nexus-mux`, `codex app-server`, and headless ACP owners) and launch env overrides (`agy`
+  defaults `GOMEMLIMIT=1500MiB`, `GOGC=50`), backed by `nexus.toml` + atomic
+  `$NEXUS_HOME/agent-memory.json` overlay and exposed over
+  `GET/PUT /api/v1/admin/settings/agent-memory` with `next_natural_restart` application. See
+  `docs/rest-api.md` and `docs/runtime-supervision.md`.
+
+- Keep managed harnesses supervised after silent startup; preserve recovery backoff,
+  caps and operator stops, and project independent runtime supervision health.
+
+- Activate configured per-lane outbound hooks in both Gateway launchers, with
+  canonical agent identity, durable audit/delivery recovery, secret-free diagnostics
+  and fail-closed startup/shutdown. Preserve raw Hot Cache evidence and independent
+  nonblocking consumers. Validate partial hook-verdict migrations before advancing
+  their schema marker. See `docs/gateway-outbound-hooks.md`.
+
+- Add a default-denied, explicit initial-launch authentication channel on the isolated ACP
+  source branch, with checked process ownership, one-shot original-launch promotion and
+  Python/JavaScript intent selection. This does not enable installed services automatically.
 
 ### Fixed
 
+- Preserve the canonical Nexus session ID on explicit operator resume by routing the exact
+  stored target through the shared lifecycle instead of a name/native-key launch heuristic.
+
+- Resolve every harness (`claude`, `codex`, `opencode`, `agy`, `hermes`) across headed and headless
+  modes to the user's installed CLI via a shared launch-context (`cwd` + `env`) canonical
+  executable resolver (`NEXUS_<HARNESS>_BIN` and standard aliases `CLAUDE_CODE_EXECUTABLE`,
+  `CODEX_PATH`, `NEXUS_ANTIGRAVITY_BIN`, failing closed on relative/missing overrides, then strict
+  left-to-right `PATH` scan preserving POSIX empty `PATH` components as launch `cwd`). Remove
+  pinned `@0.58.1` / `@1.1.2` `npx -y` ACP bridge defaults in favor of user-installed
+  `claude-agent-acp` / `codex-acp` on `PATH` (with explicit `NEXUS_*_ACP_CMD` and opt-in
+  `NEXUS_*_ACP_PACKAGE`, ignoring empty overrides), resolve and inject the user's host `claude`
+  executable (`CLAUDE_CODE_EXECUTABLE`) as-is on every `ClaudeAdapter::new` open/resume including
+  custom `NEXUS_CLAUDE_ACP_CMD` launches (enforcing a minimum version only when declared in the
+  resolved adapter's `package.json` metadata via a bounded, cancellation-safe process-group
+  preflight before spawn), fix OpenCode's inverted `PATH` precedence, make Windows Codex fallback
+  resolution arch-aware, use cross-platform `std::env::join_paths` for runtime `PATH` construction,
+  and remove hard-coded developer tool paths from Gateway test fixtures (`T-668`, `T-799`).
+- Reconcile metadata-only agent orphans, report ambiguous metadata names as `400`, reject non-object
+  direct RPC replacements without changing the revision, and distinguish cold metadata upstream
+  failures (`502`/`503`) from known missing agents (`404`) while preserving cached reads (`T-646`).
+
+- Preserve sibling agent metadata fields with atomic recursive merge patches, canonical durable
+  agent reads, monotonic revisions and `ETag`/`If-Match` stale-write rejection (`412`), including
+  agents without a live runtime. Explicit full replacement remains available (`T-646`).
+- Point headless Claude ACP (`@agentclientprotocol/claude-agent-acp`) at a verified host `claude`
+  executable (`CLAUDE_CODE_EXECUTABLE`, numeric core `>= 2.1.290`) resolved as a canonical absolute
+  path in the agent's launch context (`cwd` + `env`) and checked via a bounded, cancellation-safe
+  process-group preflight before spawn; fail closed on missing, relative, or legacy binaries while
+  keeping explicit `NEXUS_CLAUDE_ACP_CMD` operator overrides as an intentional bypass (`T-668`).
+- Adopt surviving legacy `mux v1` hosts with daemon-fenced ordinary prompt delivery and automatic upgrade to `mux v2` on natural restart, while keeping `v2`-only host-fenced controls fail-closed on `v1`.
+- Recognize AGY mode hints when a running-task tray or `esc to cancel` footer appears below the composer so automated prompts submit once without triggering a clear loop.
+- Recognize AGY mode hints when the shortcuts footer wraps and back off repeated
+  unwritten prompt retries.
+- Preserve human drafts after attempted clear writes, including delayed repaints
+  and errors; skip recovery only when no write was attempted.
+- Refund only this supervisor’s interrupted launch claim at shutdown; retain
+  earlier-controller and known-failed attempt budgets across repeated drains.
+
+- Dispose the exact unpublished ACP adapter when ordinary restore is cancelled
+  during open or native-id acquisition, without touching a newer binding.
+
+- Retain failed-attempt accounting when a newly adopted harness is rebooted
+  before native stability is proven; adoption alone cannot renew its budget.
+
+- Bound the silent supervisor shutdown refund checkpoint so a held identity writer
+  cannot deadlock daemon shutdown; retain uncertain claims for reconciliation.
+
+- Continue silent, paced harness recovery after transient launch failures exhaust the
+  immediate restart budget. Retain the cooldown across daemon restarts and honor
+  operator stops without sending probe prompts or replaying failed deliveries.
+
+- Clear a stale Gateway recording-buffer warning when the latest admitted write
+  for that session commits. Rejected events are still logged and not replayed.
+- Refuse non-Unix PTY creation if its child-reaper thread cannot start, attempting
+  child cleanup instead of publishing a process that appears alive indefinitely.
+- Remove deleted agents and their runtime descriptors from the Gateway roster,
+  and refresh mounted Lens rows only after the deletion is committed.
+  Correct ConPTY termination-result handling so failed cleanup reports its native
+  error instead of being mistaken for success.
+- Settle every native resolution of a headed Codex question as resolved in Codex. Codex reports
+  no cause, so Nexus no longer infers 'Codex gave up waiting' from timing or the absence of
+  typing; that evidence is attached as diagnostics only.
+- Hold bus messages for headed sessions with an open native question or approval. The
+  existing terminal notice shows “waiting on a question,” and settlement wakes delivery.
+- Confirm headed bus messages and Lens prompts by ID in the harness's own input record.
+  Claude and Antigravity report queued from a new queue row showing the ID or a
+  sufficiently long prefix that matches a single pending input.
+  Unknown writes are logged for review without a Lens error or a retry. Immediate
+  paste and Enter, native question holds, and Lens-first ordering continue to apply.
+- Hold Linux AGY resurrection until its Secret Service login collection explicitly reports
+  unlocked. Unknown/locked readiness retries without consuming startup launch attempts or
+  starving other harnesses; persistent holds notify trisha through the canonical bus.
+  Nexus never retrieves credentials, unlocks the collection, or changes AGY settings.
+- On Linux, `nexus daemon stop` verifies ownership of the selected home before
+  signalling a process or stopping the user service.
+- Recover a stranded, unchanged Nexus-owned paste in headed native input with at most one
+  additional Enter after thirty seconds. The daemon records a durable claim before the key,
+  requires the same terminal owner and exact native input receipt, and stops with an owed
+  notification if acceptance remains uncertain. Human drafts and blocking prompts never
+  grant recovery authority.
+- Restore a headless Codex session's last validated native configured model for the
+  same native conversation using process-local settings. Require fresh loaded-root,
+  native offer and configuration confirmation; fail resume without a new-session
+  fallback on restoration failure. Do not write vendor configuration, replay input,
+  infer effort or claim response-model use.
+  Keep failed unpublished restore claims distinguishable from no model history,
+  so a retry refuses rather than adopting a startup default. Use the same proven
+  native root for capture and load; require matching canonical publication provenance.
+  Preserve fresh ACP opening for cold self-registered agents with no native/model
+  history, including non-restoring harnesses; never use it to discard failed restore history.
+  Preserve their later cold wake when canonical runtime ACP/native-root provenance
+  is positive but the compatibility row still has a NULL transport. Establish this
+  transport and native root atomically from a successful unpublished native open,
+  before binding or announcing a spawn. Failed provenance leaves prior roots intact
+  for retry; stale insertion cannot replace or kill a newer binding. Preserve the
+  positive unsplit row-only legacy ACP route and explicit no-hint native fallback.
+  Fence the split compatibility-root projection against its prior row and the
+  committed native owner so fallback A→B cold-resumes B; refuse publication on
+  projection failure without SID-only repair or canonical rollback.
+
+- Refresh headless ACP configured-model evidence from correlated native setter
+  responses, preserving native receive order and exact connection/session ownership
+  even when the provider emits no configuration notification. Keep response-model
+  use separate from configured metadata. Publish outside the bridge admission lock
+  before exposing success, and reject contradictory explicit native session identities
+  before either catalog updates or raw/facade acknowledgments.
+
+- Confirm headed Codex configuration from an independent, bounded read of the
+  loaded native thread after its own turn-start receipt. Fence late readbacks
+  against binding, account, request and native settings changes; preserve unknown
+  response-model evidence and never retry input to obtain confirmation. Record
+  native turn and input ownership before optional metadata work, so cancellation
+  cannot let a later prompt overtake an accepted turn.
+
+- Keep Antigravity ACP model selection deferred pending authenticated real-binary
+  verification. Preserve readable native configuration and unrelated setters;
+  reject model-category writes before dispatch across facade and live ACP paths.
+
+- Hide a Codex model after its exact binding receives a structured native
+  `model_not_found` rejection for that queued selection. Revalidate queued
+  choices against this negative evidence; reset it after an account update or
+  a new native connection. Delayed old-account refusals and unlabelled fallback
+  failures do not suppress choices. Transport failures and message text do not hide models.
+- Retry missing native model observer attachments after transient source capture failures on
+  live owned runtimes, without restarting providers or replaying old transcript evidence.
+  Require matching durable/session ownership and skip busy lifecycle operations during repair.
+- Headless Codex ACP uses the installed Codex CLI and checks its model catalog before the first prompt.
+
+## [0.1.6] - 2026-10-01
+
+### Fixed
+
+- Expose the last observed model and a source-labelled catalog for headed Claude Code
+  and Codex sessions. Queue native model changes at turn boundaries and expose separate
+  request, dispatch, confirmation, and rejection facts to Gateway clients.
+- Use `agy` as the Antigravity CLI harness token (the GUI name is not a launch alias).
+  Existing prototype harness records migrate atomically; native ids, sidecars and paths stay
+  unchanged. A migration count is logged, and manual reversal for older runtimes is documented.
 - Materialize fresh headed Codex threads with the initial user turn before attaching the viewer,
   avoiding premature native resume failures. The default is `Connected to Nexus.`; an explicit
   `--initial-prompt` replaces it. Startup now depends on that real model turn and bounded saved-history
   readiness; existing/resumed sessions and headless ACP do not receive the default.
 - Create new Unix Codex app-server session directories with private permissions,
   allowing launch under a group-writable umask without changing existing directories.
-
-## [0.1.8] - 2026-10-16
-
-### Added
-
-- Experimental macOS arm64/x64 npm installation packaging and candidate/clean-registry
-  install plus `nexus --version` gates. Runtime, bus, launchd, provider and GUI behavior
-  remain unqualified; ad-hoc signature verification is not Developer ID or notarization.
-- Native Mac artifact rows and all-five-target assembly within the existing three public
-  packages. Builds never publish automatically; public exact-version qualification must
-  precede manual `latest` promotion and bare-install checks.
+- Invoke synchronous agent-output hooks before admitting the next socket frame,
+  avoiding a false 16-call overload within a single burst; asynchronous hook
+  limits remain unchanged.
+- Buffer optional PACT recording bursts in a recorder-owned, bounded RAM FIFO,
+  preserving event order and separating intake from verified native commits.
+  Overflow and incomplete shutdown remain explicit; no durable replay is implied.
 
 ## [0.1.7] - 2026-10-08
 
@@ -40,6 +205,11 @@
 
 ### Fixed
 
+- Remove the optional recorder's separate 512 KiB evidence-payload cutoff so
+  supported inline image/tool records retain their complete source content.
+  Native record and transport limits remain unchanged.
+- Credential management rejects invalid explicit authentication instead of
+  falling back to local-operator authority; unsigned local bootstrap remains supported.
 - Keep the original send progressing while a mid-turn message waits for native input access,
   preventing a queue deadlock. Bound queued input waits without replaying uncertain submissions.
 - The Webconsole live-agent counter and roster recognize the defined scoped member kinds,

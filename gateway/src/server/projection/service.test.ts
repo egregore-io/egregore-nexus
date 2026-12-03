@@ -1,35 +1,139 @@
-import { createClient } from "@libsql/client";
-import { describe, expect, it, vi } from "vitest";
+import { createClient, type Client, type TransactionMode } from "@libsql/client";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { removeTempPath } from "../../test/removeTempPath";
 import { migrateGatewayStore } from "../store/migrations";
+import type { ProjectionFrame } from "./consumer";
 import { GatewayProjectionService } from "./service";
 
+function messageFrame(seq: number, overrides: Record<string, unknown> = {}): ProjectionFrame {
+  return {
+    t: "projection",
+    event: {
+      eventId: `message:m_${seq}`,
+      daemonEpoch: "boot-1",
+      seq,
+      occurredAt: seq * 10,
+      kind: "message.accepted",
+      version: 1,
+      payload: { messageId: `m_${seq}`, scope: "dm", body: `body ${seq}` },
+      ...overrides,
+    },
+  };
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("timed out waiting for projection condition");
+}
+
 describe("Gateway projection service", () => {
-  it("owns one daemon projection subscription for the whole Gateway process", async () => {
-    const db = createClient({ url: ":memory:" });
+  const clients: ReturnType<typeof createClient>[] = [];
+  const paths: string[] = [];
+  const services: GatewayProjectionService[] = [];
+
+  async function testDb() {
+    const dbPath = join(tmpdir(), `nexus-gateway-service-${randomUUID()}.db`);
+    const db = createClient({ url: `file:${dbPath}` });
+    clients.push(db);
+    paths.push(dbPath);
     await migrateGatewayStore(db);
+    return db;
+  }
+
+  function trackService(service: GatewayProjectionService): GatewayProjectionService {
+    services.push(service);
+    return service;
+  }
+
+  afterEach(async () => {
+    for (const service of services.splice(0)) {
+      await service.close();
+    }
+    vi.useRealTimers();
+    for (const client of clients.splice(0)) client.close();
+    await Promise.all(paths.splice(0).map((dbPath) => removeTempPath(dbPath)));
+  });
+
+  it("owns one daemon projection subscription for the whole Gateway process", async () => {
+    const db = await testDb();
     const unsubscribe = vi.fn();
     const subscribeProjections = vi.fn(() => unsubscribe);
-    const service = new GatewayProjectionService(db, {
+    const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
       subscribeProjections,
       ackProjection: vi.fn(async () => undefined),
       close: vi.fn(),
-    });
+    }));
     await Promise.all([service.start(), service.start()]);
     expect(subscribeProjections).toHaveBeenCalledTimes(1);
     await service.close();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
-    db.close();
+  });
+
+  it("coalesces a burst of repeated identity and runtime projections into bounded commits", async () => {
+    const db = await testDb();
+    await db.executeMultiple(`
+      CREATE TABLE identity_writes (stamp INTEGER);
+      CREATE TRIGGER count_identity_insert AFTER INSERT ON identities BEGIN INSERT INTO identity_writes VALUES (NEW.updated_at); END;
+      CREATE TRIGGER count_identity_update AFTER UPDATE ON identities BEGIN INSERT INTO identity_writes VALUES (NEW.updated_at); END;
+    `);
+    const transactions = vi.spyOn(db, "transaction");
+    let receive!: (frame: ProjectionFrame) => void;
+    const acks: number[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection({ throughSeq }) { acks.push(throughSeq); },
+    }));
+    await service.start();
+    for (let seq = 1; seq <= 96; seq++) {
+      receive(messageFrame(seq, seq % 2
+        ? { kind: "identity.upserted", payload: { agentId: "a_one", name: "one" } }
+        : { kind: "runtime.upserted", payload: { runtimeId: "r_one", agentId: "a_one", status: "running" } }));
+    }
+    await service.close();
+    expect(acks).toEqual(Array.from({ length: 96 }, (_, i) => i + 1));
+    console.info("96 canonical descriptors committed in", transactions.mock.calls.length, "write transactions");
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(96);
+    expect(transactions.mock.calls.length).toBeLessThan(12);
+    expect(transactions.mock.calls.length).toBeGreaterThan(1);
+    expect((await db.execute("SELECT count(*) AS n FROM identity_writes")).rows[0]?.n).toBeLessThan(12);
+    expect((await db.execute("SELECT updated_at FROM identities")).rows[0]?.updated_at).toBe(950);
+  });
+
+  it("rolls back a bad descriptor batch and settles the good prefix before quarantining poison", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const acks: number[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection({ throughSeq }) { acks.push(throughSeq); },
+    }));
+    await service.start();
+    for (let seq = 1; seq <= 6; seq++) {
+      receive(messageFrame(seq, { kind: "identity.upserted", payload: seq === 4 ? {} : { agentId: "a_one", name: String(seq) } }));
+    }
+    await service.close();
+    expect(acks).toEqual([1, 2, 3, 4, 5, 6]);
+    expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([1, 2, 3, 5, 6]);
+    expect((await db.execute("SELECT name FROM identities")).rows[0]?.name).toBe("6");
   });
 
   it("hands only newly applied accepted messages to the receipt processor before ACK", async () => {
-    const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    let onFrame: ((frame: any) => void) | undefined;
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const receipt = vi.fn(async () => "completed" as const);
     const ackProjection = vi.fn(async () => undefined);
-    const service = new GatewayProjectionService(db, {
+    const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
       subscribeProjections: (handlers) => {
         onFrame = handlers.onFrame;
@@ -37,7 +141,7 @@ describe("Gateway projection service", () => {
       },
       ackProjection,
       close: vi.fn(),
-    }, undefined, { afterReceipt: receipt });
+    }, undefined, { afterReceipt: receipt }));
     await service.start();
 
     const event = {
@@ -54,6 +158,1311 @@ describe("Gateway projection service", () => {
 
     expect(receipt).toHaveBeenCalledTimes(1);
     expect(ackProjection).toHaveBeenCalledAfter(receipt);
-    db.close();
+  });
+
+  it("retries SQLITE_FULL with backoff without fake quarantine/gaps and applies N, N+1, N+2 exactly once on recovery", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const receipts: string[] = [];
+    let clock = 1_700_000_000_000;
+    let remainingFailures = 2;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (mode === "write" && remainingFailures > 0) {
+        remainingFailures -= 1;
+        throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+          code: "SQLITE_FULL",
+        });
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: async (event) => {
+        receipts.push(event.eventId);
+      },
+      now: () => clock,
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+    await service.start();
+
+    onFrame?.(messageFrame(1));
+    await waitFor(() => service.status().status === "degraded");
+    expect(service.status()).toMatchObject({
+      status: "degraded",
+      since: 1_700_000_000_000,
+      throughSeq: null,
+      daemonEpoch: null,
+    });
+    expect(service.status().lastError).toBe("sqlite_full");
+    expect(service.status().consecutiveFailures).toBeGreaterThanOrEqual(1);
+
+    // N+1 and N+2 arrive while degraded — must not write fake projection_gaps or drop.
+    clock += 5;
+    onFrame?.(messageFrame(2));
+    onFrame?.(messageFrame(3));
+
+    await waitFor(() => acked.length === 3);
+    expect(acked).toEqual([1, 2, 3]);
+    expect(receipts).toEqual(["message:m_1", "message:m_2", "message:m_3"]);
+    expect(service.status()).toEqual({
+      status: "ok",
+      lastError: null,
+      since: null,
+      throughSeq: 3,
+      daemonEpoch: "boot-1",
+      consecutiveFailures: 0,
+    });
+    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
+      .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
+    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
+      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 3 }]);
+
+    await service.close();
+  });
+
+  it("retries SQLITE_BUSY on N after N-1 committed, preserves throughSeq while degraded, and recovers cleanly", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const receipts: string[] = [];
+    let failOnSeq2 = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (mode === "write" && acked.length === 1 && failOnSeq2) {
+        throw Object.assign(new Error("SQLITE_BUSY: database is locked"), {
+          code: "SQLITE_BUSY",
+        });
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: async (event) => {
+        receipts.push(event.eventId);
+      },
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+    await service.start();
+
+    onFrame?.(messageFrame(1));
+    await waitFor(() => acked.length === 1);
+
+    onFrame?.(messageFrame(2));
+    await waitFor(() => service.status().status === "degraded");
+    expect(service.status()).toMatchObject({
+      status: "degraded",
+      throughSeq: 1,
+      daemonEpoch: "boot-1",
+    });
+    expect(service.status().lastError).toBe("sqlite_busy");
+
+    onFrame?.(messageFrame(3));
+    onFrame?.(messageFrame(4));
+    failOnSeq2 = false;
+
+    await waitFor(() => acked.length === 4);
+    expect(acked).toEqual([1, 2, 3, 4]);
+    expect(receipts).toEqual(["message:m_1", "message:m_2", "message:m_3", "message:m_4"]);
+    expect(service.status()).toEqual({
+      status: "ok",
+      lastError: null,
+      since: null,
+      throughSeq: 4,
+      daemonEpoch: "boot-1",
+      consecutiveFailures: 0,
+    });
+    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+
+    await service.close();
+  });
+
+  it("triggers resyncProjections when degraded queue overflows and replays from cursor with zero gaps", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const receipts: string[] = [];
+    let failWrites = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (mode === "write" && failWrites) {
+        throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+          code: "SQLITE_FULL",
+        });
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    const allEvents = [messageFrame(1), messageFrame(2), messageFrame(3)];
+    const resyncProjections = vi.fn(() => {
+      const throughSeq = acked.length > 0 ? Math.max(...acked) : 0;
+      for (const frame of allEvents) {
+        if (frame.t === "projection" && frame.event.seq > throughSeq) {
+          queueMicrotask(() => onFrame?.(frame));
+        }
+      }
+    });
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections,
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: async (event) => {
+        receipts.push(event.eventId);
+      },
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+      maxPendingFrames: 2,
+    }));
+    await service.start();
+
+    onFrame?.(allEvents[0]!);
+    await waitFor(() => service.status().status === "degraded");
+
+    // Overflow maxPendingFrames (2): N+1 fills slot 2 and N+2 overflows -> must trigger resync on recovery.
+    onFrame?.(allEvents[1]!);
+    onFrame?.(allEvents[2]!);
+    failWrites = false;
+
+    await waitFor(() => service.status().throughSeq === 3 && service.status().status === "ok");
+    expect(resyncProjections).toHaveBeenCalledTimes(1);
+    expect(receipts).toEqual(["message:m_1", "message:m_2", "message:m_3"]);
+    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
+      .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
+    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+
+    await service.close();
+  });
+
+  it("still quarantines genuinely malformed domain events and records genuine non-degraded gaps", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }));
+    await service.start();
+
+    // Malformed domain payload -> quarantined and settled cleanly.
+    onFrame?.(messageFrame(1, { payload: { messageId: "missing_body" } }));
+    // Genuine non-degraded sequence gap (seq 3 when cursor is 1) -> recorded in projection_gaps.
+    onFrame?.(messageFrame(3));
+    await waitFor(() => acked.length === 1);
+    await service.close();
+
+    expect(service.status()).toMatchObject({
+      status: "ok",
+      lastError: null,
+      since: null,
+      throughSeq: 1,
+    });
+    expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)
+      .toMatchObject([{ event_id: "message:m_1" }]);
+    expect((await db.execute("SELECT reason FROM projection_gaps")).rows)
+      .toMatchObject([{ reason: "sequence_gap" }]);
+  });
+
+  it("cancels active retry backoff timers cleanly on close() with zero leaked handles", async () => {
+    const db = await testDb();
+    vi.useFakeTimers();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    let attempts = 0;
+    vi.spyOn(db, "transaction").mockImplementation(async () => {
+      attempts += 1;
+      throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+        code: "SQLITE_FULL",
+      });
+    });
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }, undefined, {
+      retryInitialDelayMs: 250,
+      retryMaxDelayMs: 15_000,
+    }));
+    await service.start();
+
+    onFrame?.(messageFrame(1));
+    await vi.waitFor(() => expect(service.status().status).toBe("degraded"));
+    expect(attempts).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await service.close();
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(attempts).toBe(1);
+  });
+
+  it("R1: retries unfinished post-commit afterReceipt and changeBus wakes before ACKing, while preserving once-only on lost ACK", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const receipts: string[] = [];
+    const wakes: string[] = [];
+    let failReceiptOnce = true;
+    let failAckOnce = true;
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        if (ack.throughSeq === 2 && failAckOnce) {
+          failAckOnce = false;
+          throw Object.assign(new Error("transport ack drop"), { code: "EIO" });
+        }
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never, {
+      afterReceipt: async (event) => {
+        if (event.seq === 1 && failReceiptOnce) {
+          failReceiptOnce = false;
+          throw Object.assign(new Error("SQLITE_BUSY: database is locked"), {
+            code: "SQLITE_BUSY",
+          });
+        }
+        receipts.push(event.eventId);
+      },
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+    await service.start();
+
+    // Seq 1: canonical commits, afterReceipt throws once -> must NOT ACK until retry finishes receipt + wakes.
+    onFrame?.(messageFrame(1));
+    await waitFor(() => acked.includes(1));
+    expect(receipts).toEqual(["message:m_1"]);
+    expect(wakes).toContain("runtime-snapshots");
+    expect(service.status().status).toBe("ok");
+
+    // Seq 2: afterReceipt succeeds, then ACK fails once -> retry ACKs without re-running afterReceipt (once-only).
+    onFrame?.(messageFrame(2));
+    await waitFor(() => acked.includes(2));
+    expect(receipts).toEqual(["message:m_1", "message:m_2"]);
+    expect(acked).toEqual([1, 2]);
+    expect(service.status().status).toBe("ok");
+
+    await service.close();
+  });
+
+  it("R1 real AfterReceiptProcessor: recovers when INSERT INTO hook_pipeline_evaluations fails SQLITE_FULL before claim", async () => {
+    const { AfterReceiptProcessor } = await import("../hooks/afterReceipt");
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const merged: string[] = [];
+    let failEvalInsertOnce = true;
+
+    const origExecute = db.execute.bind(db);
+    vi.spyOn(db, "execute").mockImplementation((async (...args: Parameters<Client["execute"]>) => {
+      const first = args[0] as string | { sql?: string } | undefined;
+      const sql = typeof first === "string" ? first : (first?.sql ?? "");
+      if (failEvalInsertOnce && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+        failEvalInsertOnce = false;
+        throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+          code: "SQLITE_FULL",
+        });
+      }
+      return origExecute(...args);
+    }) as typeof db.execute);
+
+    const processor = new AfterReceiptProcessor(db, {
+      execute: async (req) => ({
+        invocationId: req.invocationId,
+        metadata: { hookVerified: true },
+        executedBy: [],
+      }),
+      mergeDaemon: async (req) => {
+        merged.push(req.messageId);
+      },
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    });
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => processor.accept(event),
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+
+    try {
+      await service.start();
+      onFrame?.(messageFrame(1, {
+        payload: {
+          messageId: "m_1",
+          scope: "dm",
+          fromName: "ada",
+          body: "body 1",
+          provenance: { toName: "ben" },
+        },
+      }));
+      await waitFor(() => acked.includes(1));
+      expect(merged).toEqual(["m_1"]);
+      const completionRows = await db.execute(
+        "SELECT message_id, state FROM hook_receipt_completion WHERE message_id = 'm_1'",
+      );
+      expect(completionRows.rows).toMatchObject([{ message_id: "m_1", state: "completed" }]);
+      expect(service.status().status).toBe("ok");
+    } finally {
+      await service.close();
+      await processor.close();
+    }
+  });
+
+  it("R2: enforces maxPendingFrames even on the initial unclassified burst before first write rejects", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const resyncs: number[] = [];
+    let failFirst = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (mode === "write" && failFirst) {
+        failFirst = false;
+        throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+          code: "SQLITE_FULL",
+        });
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections: () => {
+        resyncs.push(acked.length);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      maxPendingFrames: 2,
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+    await service.start();
+
+    // Synchronous initial burst of 5 distinct frames before the first write settles:
+    // queue MUST cap at 2 and trigger resync for 3..5 once [1, 2] commit.
+    for (let seq = 1; seq <= 5; seq += 1) {
+      onFrame?.(messageFrame(seq));
+    }
+
+    await waitFor(() => resyncs.length === 1);
+    expect(acked).toEqual([1, 2]);
+    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
+      .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }]);
+    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    await service.close();
+  });
+
+  it("R3: does not silently drop a queued sequence collision with a different eventId", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    let failFirst = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (mode === "write" && failFirst) {
+        failFirst = false;
+        throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+          code: "SQLITE_FULL",
+        });
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+    await service.start();
+
+    onFrame?.(messageFrame(1, { eventId: "message:m_1_original" }));
+    await waitFor(() => service.status().status === "degraded");
+    // Conflicting eventId at the SAME (daemonEpoch, seq=1) must reach collision quarantine.
+    onFrame?.(messageFrame(1, { eventId: "message:m_1_conflict" }));
+
+    await waitFor(() => acked.length === 2);
+    const quarantined = await db.execute(
+      "SELECT event_id, error FROM projection_quarantine ORDER BY event_id",
+    );
+    expect(quarantined.rows).toHaveLength(1);
+    expect(quarantined.rows[0]?.event_id).toBe("message:m_1_conflict");
+    expect(String(quarantined.rows[0]?.error)).toMatch(/collision/i);
+    await service.close();
+  });
+
+  it("R4: quarantines unknown kinds or constraint errors containing SQLITE_FULL/BUSY instead of retrying forever", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+    await service.start();
+
+    // Unknown kind containing SQLITE_FULL must quarantine immediately, letting valid seq 2 proceed.
+    onFrame?.(messageFrame(1, {
+      eventId: "poison:1",
+      kind: "unsupported.SQLITE_FULL",
+    }));
+    onFrame?.(messageFrame(2));
+
+    await waitFor(() => acked.length === 2);
+    expect(acked).toEqual([1, 2]);
+    expect(service.status().status).toBe("ok");
+    expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)
+      .toMatchObject([{ event_id: "poison:1" }]);
+    expect((await db.execute("SELECT message_id FROM bus_messages")).rows)
+      .toMatchObject([{ message_id: "m_2" }]);
+    await service.close();
+  });
+
+  it("R5: exposes only short error class in status and writes bounded secret-free diagnostics to stderr", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      stderrLines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    const secretBody = "SECRET_BODY_SENTINEL_991";
+    const secretCred = "Bearer sk_live_SECRET_CRED_SENTINEL_992";
+    let failOnce = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (mode === "write" && failOnce) {
+        failOnce = false;
+        throw Object.assign(
+          new Error(
+            `SQLITE_FULL at /home/op/.nexus/gateway.db running INSERT INTO bus_messages VALUES ('${secretBody}') ${secretCred} ${"x".repeat(2500)}`,
+          ),
+          { code: "SQLITE_FULL" },
+        );
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }, undefined, {
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+
+    try {
+      await service.start();
+      onFrame?.(messageFrame(1, {
+        payload: {
+          messageId: "m_1",
+          scope: "dm",
+          fromName: "ada",
+          body: "body 1",
+          provenance: { toName: "ben" },
+        },
+      }));
+      await waitFor(() => service.status().status === "degraded");
+      expect(service.status().lastError).toBe("sqlite_full");
+      const statusJson = JSON.stringify(service.status());
+      expect(statusJson).not.toContain(secretBody);
+      expect(statusJson).not.toContain("SECRET_CRED_SENTINEL_992");
+      expect(statusJson).not.toContain("/home/op/.nexus/gateway.db");
+
+      expect(stderrLines.length).toBeGreaterThanOrEqual(1);
+      for (const line of stderrLines) {
+        expect(line.length).toBeLessThanOrEqual(360);
+        expect(line).not.toContain(secretBody);
+        expect(line).not.toContain("SECRET_CRED_SENTINEL_992");
+        expect(line).not.toContain("/home/op/.nexus/gateway.db");
+      }
+      await waitFor(() => service.status().status === "ok");
+    } finally {
+      stderrSpy.mockRestore();
+      await service.close();
+    }
+  });
+
+  it("N1: completes afterReceipt and wakes when real tx.commit commits then throws SQLITE_IOERR", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const receipts: string[] = [];
+    const wakes: string[] = [];
+    let throwAfterRealCommitOnce = true;
+
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      const tx = await origTransaction(mode);
+      if (mode === "write" && throwAfterRealCommitOnce) {
+        const origCommit = tx.commit.bind(tx);
+        tx.commit = (async () => {
+          await origCommit();
+          if (throwAfterRealCommitOnce) {
+            throwAfterRealCommitOnce = false;
+            throw Object.assign(new Error("SQLITE_IOERR: ambiguous post-commit I/O error"), {
+              code: "SQLITE_IOERR",
+            });
+          }
+        }) as typeof tx.commit;
+      }
+      return tx;
+    }) as typeof db.transaction);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never, {
+      afterReceipt: async (event) => {
+        receipts.push(event.eventId);
+      },
+      retryInitialDelayMs: 10,
+      retryMaxDelayMs: 40,
+    }));
+
+    await service.start();
+    onFrame?.(messageFrame(1));
+    await waitFor(() => acked.includes(1));
+
+    expect(acked).toEqual([1]);
+    expect(receipts).toEqual(["message:m_1"]);
+    expect(wakes).toContain("runtime-snapshots");
+    expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
+      { message_id: "m_1" },
+    ]);
+    expect(service.status().status).toBe("ok");
+    await service.close();
+  });
+
+  it("Fault #2: non-transient afterReceipt error still wakes changeBus, logs real error, keeps status degraded, and never stalls subsequent frames", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const wakes: string[] = [];
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      stderrLines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never, {
+      afterReceipt: async (event) => {
+        if (event.seq === 1) {
+          throw Object.assign(new TypeError("bad hook row SECRET_LEAK_99"), {
+            code: "SQLITE_CONSTRAINT_FOREIGNKEY",
+          });
+        }
+      },
+      retryInitialDelayMs: 5,
+      retryMaxDelayMs: 20,
+    }));
+
+    try {
+      await service.start();
+      onFrame?.(messageFrame(1, {
+        payload: { messageId: "m_1", scope: "dm", fromName: "ada", toName: "ben", body: "body 1" },
+      }));
+      onFrame?.(messageFrame(2));
+      onFrame?.(messageFrame(3));
+
+      await waitFor(() => acked.length === 3);
+      expect(acked).toEqual([1, 2, 3]);
+      expect(wakes).toContain("runtime-snapshots");
+      expect(wakes).toContain("dm-name:ada");
+      expect(wakes).toContain("dm-name:ben");
+      // Status MUST remain visibly degraded (never falsely claiming "ok") when a non-transient afterCommit failed!
+      expect(service.status()).toMatchObject({
+        status: "degraded",
+        lastError: "projection_error",
+        throughSeq: 3,
+      });
+      expect(service.diagnostics().skippedAfterCommit).toBe(1);
+      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
+        .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
+      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+
+      const joined = stderrLines.join("");
+      expect(joined).toContain("op=afterCommit");
+      expect(joined).toContain("errName=TypeError");
+      expect(joined).toContain("rawCode=SQLITE_CONSTRAINT_FOREIGNKEY");
+      expect(joined).not.toContain("SECRET_LEAK_99");
+    } finally {
+      stderrSpy.mockRestore();
+      await service.close();
+    }
+  });
+
+  it("Fault #2 R1: real AfterReceiptProcessor transient SQLITE_BUSY past old cap never ACKs or drops obligation, wakes UI, and admits on recovery", async () => {
+    const { AfterReceiptProcessor } = await import("../hooks/afterReceipt");
+    const db = await testDb();
+    let blockEvalInsert = true;
+    const proxy = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<Client["execute"]>) => {
+            const first = args[0] as string | { sql?: string } | undefined;
+            const sql = typeof first === "string" ? first : (first?.sql ?? "");
+            if (blockEvalInsert && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+              throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            }
+            return target.execute(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const execute = vi.fn(async (req: { invocationId: string }) => ({
+      invocationId: req.invocationId,
+      metadata: { admittedAfterRecovery: true },
+      executedBy: [],
+    }));
+    const processor = new AfterReceiptProcessor(proxy, {
+      execute,
+      mergeDaemon: async () => undefined,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+    });
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const wakes: string[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never, {
+      afterReceipt: (event) => processor.accept(event),
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+      maxPostCommitRetries: 1,
+      maxFrameRetries: 2,
+    }));
+
+    const frame1 = messageFrame(1, {
+      payload: {
+        messageId: "m_1",
+        scope: "dm",
+        fromName: "sender",
+        toName: "recipient",
+        body: "hello",
+        provenance: { toName: "recipient" },
+        createdAt: 1,
+      },
+    });
+    try {
+      await service.start();
+      onFrame?.(frame1);
+      // Let retries run well past old maxPostCommitRetries=1 and maxFrameRetries=2.
+      await waitFor(() => service.status().consecutiveFailures >= 5);
+
+      // Canonical message committed and UI wake fired, but ZERO ACKs, ZERO skippedAfterCommit, status degraded!
+      expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
+        { message_id: "m_1" },
+      ]);
+      expect(wakes).toContain("runtime-snapshots");
+      expect(acked).toEqual([]);
+      expect(service.status().status).toBe("degraded");
+      expect(service.status().lastError).toBe("sqlite_busy");
+      expect(service.diagnostics().skippedAfterCommit).toBe(0);
+      expect(service.diagnostics().pendingAfterCommit).toBe(1);
+      expect(execute).toHaveBeenCalledTimes(0);
+
+      // Unblock storage: backoff retry durably admits evaluation + receipt, executes hook once, ACKs once, returns ok.
+      blockEvalInsert = false;
+      await waitFor(() => acked.includes(1) && service.status().status === "ok");
+      expect(acked).toEqual([1]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect((await db.execute("SELECT * FROM hook_pipeline_evaluations")).rows).toHaveLength(1);
+      expect((await db.execute("SELECT state FROM hook_receipt_completion")).rows).toMatchObject([
+        { state: "completed" },
+      ]);
+      expect(service.diagnostics().skippedAfterCommit).toBe(0);
+      expect(service.diagnostics().pendingAfterCommit).toBe(0);
+    } finally {
+      await service.close();
+      await processor.close();
+    }
+  });
+
+  it("Fault #2 R2: canonical SQLITE_BUSY past old maxFrameRetries never discards head frame or manufactures false gaps and recovers N, N+1, N+2 in order", async () => {
+    const db = await testDb();
+    let blockWrites = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      if (blockWrites && mode === "write") {
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return origTransaction(mode);
+    }) as typeof db.transaction);
+
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const resync = vi.fn();
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections: resync,
+      close: vi.fn(),
+    }, undefined, {
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+      maxFrameRetries: 2,
+    }));
+
+    try {
+      await service.start();
+      onFrame?.(messageFrame(1));
+      onFrame?.(messageFrame(2));
+      // Wait well past old maxFrameRetries=2.
+      await waitFor(() => service.status().consecutiveFailures >= 6);
+
+      // Must NOT discard N=1, must NOT ACK uncommitted data, must NOT record false gaps, must remain degraded!
+      expect(service.status().status).toBe("degraded");
+      expect(service.status().lastError).toBe("sqlite_busy");
+      expect(service.diagnostics().skippedFrames).toBe(0);
+      expect(acked).toEqual([]);
+      expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+
+      // Restore storage and enqueue N+2: all three apply exactly once in order with zero gaps!
+      blockWrites = false;
+      onFrame?.(messageFrame(3));
+      await waitFor(() => acked.length === 3 && service.status().status === "ok");
+
+      expect(acked).toEqual([1, 2, 3]);
+      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
+        .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
+      expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+      expect(service.diagnostics().skippedFrames).toBe(0);
+      expect(resync).not.toHaveBeenCalled();
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("Fault #2: persistent transient ackProjection failure skips ACK after bounded retries and clears degraded once a later cumulative ACK succeeds", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const stderrLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      stderrLines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        if (ack.throughSeq === 2) {
+          throw Object.assign(new Error("transport broken"), { code: "EPIPE" });
+        }
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      maxAckRetries: 2,
+      retryInitialDelayMs: 5,
+      retryMaxDelayMs: 10,
+    }));
+
+    try {
+      await service.start();
+      onFrame?.(messageFrame(1));
+      onFrame?.(messageFrame(2));
+      await waitFor(() => service.diagnostics().skippedAck === 1);
+      // While seq 2 is the unacked tail, status remains degraded.
+      expect(service.status().status).toBe("degraded");
+
+      // Seq 3 commits and cumulatively ACKs throughSeq=3, superseding seq 2 and restoring ok!
+      onFrame?.(messageFrame(3));
+      await waitFor(() => acked.includes(3) && service.status().status === "ok");
+      expect(acked).toEqual([1, 3]);
+      expect(service.diagnostics().skippedAck).toBe(1);
+      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
+        .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
+      expect(stderrLines.join("")).toContain("op=transport.ack");
+    } finally {
+      stderrSpy.mockRestore();
+      await service.close();
+    }
+  });
+
+  it("Fault #2 R1(a): durable admission obligation survives clean service+processor replacement after SQLITE_BUSY and recovers exactly once both autonomously and on replay", async () => {
+    const { AfterReceiptProcessor } = await import("../hooks/afterReceipt");
+    const db = await testDb();
+    let blockEvalInsert = true;
+    const makeProxy = () => new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<Client["execute"]>) => {
+            const first = args[0] as string | { sql?: string } | undefined;
+            const sql = typeof first === "string" ? first : (first?.sql ?? "");
+            if (blockEvalInsert && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+              throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            }
+            return target.execute(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const execute = vi.fn(async (req: { invocationId: string }) => ({
+      invocationId: req.invocationId,
+      metadata: { recoveredAcrossReplacement: true },
+      executedBy: [],
+    }));
+    const frame1 = messageFrame(1, {
+      payload: {
+        messageId: "m_1",
+        scope: "dm",
+        fromName: "sender",
+        toName: "recipient",
+        body: "durable ownership",
+        provenance: { toName: "recipient" },
+        createdAt: 1,
+      },
+    });
+
+    let onFrame1: ((frame: ProjectionFrame) => void) | undefined;
+    const acks1: number[] = [];
+    const p1 = new AfterReceiptProcessor(makeProxy(), {
+      execute,
+      mergeDaemon: async () => undefined,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+    });
+    const s1 = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame1 = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acks1.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => p1.accept(event),
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+    }));
+
+    try {
+      await s1.start();
+      onFrame1?.(frame1);
+      await waitFor(() => s1.status().consecutiveFailures >= 2);
+      expect(acks1).toEqual([]);
+      expect(s1.diagnostics().pendingAfterCommit).toBe(1);
+      expect((await db.execute("SELECT state FROM projection_after_commit_obligations")).rows)
+        .toMatchObject([{ state: "pending" }]);
+    } finally {
+      await s1.close();
+      await p1.close();
+    }
+
+    // Replacement #1 while fault is STILL active: MUST immediately report degraded and pendingAfterCommit=1
+    // with zero incoming frames, then recover autonomously without external daemon replay once unblocked!
+    let onFrame2: ((frame: ProjectionFrame) => void) | undefined;
+    const acks2: number[] = [];
+    const p2 = new AfterReceiptProcessor(makeProxy(), {
+      execute,
+      mergeDaemon: async () => undefined,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+    });
+    const s2 = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame2 = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acks2.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => p2.accept(event),
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+    }));
+
+    try {
+      await s2.start();
+      expect(s2.status().status).toBe("degraded");
+      expect(s2.status().lastError).toBe("sqlite_busy");
+      expect(s2.diagnostics().pendingAfterCommit).toBe(1);
+      expect(execute).toHaveBeenCalledTimes(0);
+
+      // Unblock storage without sending any replay frame: autonomous backoff drain admits & executes once!
+      blockEvalInsert = false;
+      await waitFor(() => s2.status().status === "ok" && execute.mock.calls.length === 1);
+      expect(s2.diagnostics().pendingAfterCommit).toBe(0);
+      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM hook_pipeline_evaluations")).rows).toHaveLength(1);
+      expect((await db.execute("SELECT state FROM hook_receipt_completion")).rows).toMatchObject([
+        { state: "completed" },
+      ]);
+
+      // Subsequent retryPending() AND explicit duplicate replay MUST NOT re-execute hooks (exact-once!).
+      await p2.retryPending();
+      onFrame2?.(frame1);
+      await waitFor(() => acks2.length === 1);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(acks2).toEqual([1]);
+      expect(s2.status().status).toBe("ok");
+    } finally {
+      await s2.close();
+      await p2.close();
+    }
+  });
+
+  it("Fault #2 R1(b): non-transient SQLITE_CONSTRAINT retains durable obligation, stays degraded across replacement, and recovers exactly once when unblocked", async () => {
+    const { AfterReceiptProcessor } = await import("../hooks/afterReceipt");
+    const db = await testDb();
+    let blockConstraint = true;
+    const makeProxy = () => new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<Client["execute"]>) => {
+            const first = args[0] as string | { sql?: string } | undefined;
+            const sql = typeof first === "string" ? first : (first?.sql ?? "");
+            if (blockConstraint && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+              throw Object.assign(new Error("private admission constraint SECRET_999"), {
+                code: "SQLITE_CONSTRAINT",
+              });
+            }
+            return target.execute(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const execute = vi.fn(async (req: { invocationId: string }) => ({
+      invocationId: req.invocationId,
+      metadata: { recoveredConstraint: true },
+      executedBy: [],
+    }));
+    const frame1 = messageFrame(1, {
+      payload: {
+        messageId: "m_1",
+        scope: "dm",
+        fromName: "sender",
+        toName: "recipient",
+        body: "constraint test",
+        provenance: { toName: "recipient" },
+        createdAt: 1,
+      },
+    });
+
+    let onFrame1: ((frame: ProjectionFrame) => void) | undefined;
+    const acks1: number[] = [];
+    const p1 = new AfterReceiptProcessor(makeProxy(), {
+      execute,
+      mergeDaemon: async () => undefined,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+    });
+    const s1 = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame1 = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acks1.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => p1.accept(event),
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+    }));
+
+    try {
+      await s1.start();
+      onFrame1?.(frame1);
+      await waitFor(() => s1.diagnostics().skippedAfterCommit === 1);
+      expect(s1.status().status).toBe("degraded");
+      expect(acks1).toEqual([1]);
+      expect(execute).toHaveBeenCalledTimes(0);
+
+      // Durable failed obligation MUST exist in SQLite with no secret leakage.
+      const obligationRows = (await db.execute(
+        "SELECT event_id, state, attempts, last_error FROM projection_after_commit_obligations",
+      )).rows;
+      expect(obligationRows).toMatchObject([
+        {
+          event_id: "message:m_1",
+          state: "failed",
+          attempts: 1,
+          last_error: "projection_error",
+        },
+      ]);
+      expect(JSON.stringify(obligationRows)).not.toContain("SECRET_999");
+    } finally {
+      await s1.close();
+      await p1.close();
+    }
+
+    // Replacement while constraint fault is STILL active MUST stay visibly degraded!
+    const p2 = new AfterReceiptProcessor(makeProxy(), {
+      execute,
+      mergeDaemon: async () => undefined,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+    });
+    const s2 = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: () => () => undefined,
+      ackProjection: async () => undefined,
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => p2.accept(event),
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+    }));
+    try {
+      await s2.start();
+      expect(s2.status().status).toBe("degraded");
+      expect(execute).toHaveBeenCalledTimes(0);
+    } finally {
+      await s2.close();
+      await p2.close();
+    }
+
+    // Once constraint fault clears, replacement recovers cleanly on start() (and replay/retryPending stays exact-once!).
+    blockConstraint = false;
+    let onFrame3: ((frame: ProjectionFrame) => void) | undefined;
+    const acks3: number[] = [];
+    const p3 = new AfterReceiptProcessor(makeProxy(), {
+      execute,
+      mergeDaemon: async () => undefined,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+    });
+    const s3 = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame3 = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acks3.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => p3.accept(event),
+      retryInitialDelayMs: 2,
+      retryMaxDelayMs: 5,
+    }));
+    try {
+      await s3.start();
+      expect(s3.status().status).toBe("ok");
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM hook_pipeline_evaluations")).rows).toHaveLength(1);
+      expect((await db.execute("SELECT state FROM hook_receipt_completion")).rows).toMatchObject([
+        { state: "completed" },
+      ]);
+
+      await p3.retryPending();
+      onFrame3?.(frame1);
+      await waitFor(() => acks3.length === 1);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(s3.status().status).toBe("ok");
+    } finally {
+      await s3.close();
+      await p3.close();
+    }
+  });
+
+  it("publishes runtime-snapshots and agent-runtimes changeBus wakes for runtime.subagents.changed", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const wakes: string[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never));
+    await service.start();
+    onFrame?.({
+      t: "projection",
+      event: {
+        eventId: "subagents:wake-1",
+        daemonEpoch: "boot-1",
+        seq: 1,
+        occurredAt: 100,
+        kind: "runtime.subagents.changed",
+        version: 1,
+        payload: { runtimeId: "r_ada", agentId: "a_ada" },
+      },
+    });
+    await waitFor(() => acked.includes(1));
+    expect(wakes).toContain("runtime-snapshots");
+    expect(wakes).toContain("runtimes");
+    expect(wakes).toContain("runtime:r_ada");
+    expect(wakes).toContain("agent-runtimes:a_ada");
+    await service.close();
   });
 });

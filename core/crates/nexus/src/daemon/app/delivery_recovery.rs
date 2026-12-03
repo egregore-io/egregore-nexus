@@ -119,6 +119,29 @@ impl AppState {
                 );
                 continue;
             }
+            if obligation.state == "injecting" {
+                let session = obligation
+                    .recipient_runtime_id
+                    .as_deref()
+                    .unwrap_or(&obligation.recipient_agent_id);
+                let harness = nexus_store::repos::AgentRuntimes::new(&self.store)
+                    .find_by_runtime_id(session)
+                    .await?
+                    .map(|runtime| runtime.harness)
+                    .unwrap_or_else(|| "unknown".into());
+                nexus_store::repos::daemon_state::record_delivery_unknown(
+                    &self.store,
+                    &obligation.message_id,
+                    session,
+                    &harness,
+                    "daemon restarted before the native input receipt settled",
+                )
+                .await?;
+                DeliveryObligations::new(&self.store)
+                    .remove(&obligation.message_id, &obligation.recipient_agent_id)
+                    .await?;
+                continue;
+            }
             let payload = match decode_delivery_obligation(&obligation.payload_json) {
                 Ok(payload) => payload,
                 Err(error) => {

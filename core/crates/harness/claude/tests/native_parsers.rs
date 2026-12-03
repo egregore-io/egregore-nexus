@@ -538,3 +538,46 @@ fn response_model_distinguishes_missing_malformed_and_opaque_model() {
         ModelEvidenceValue::Invalid(_)
     ));
 }
+
+#[test]
+fn post_model_switch_correlates_only_explicit_user_selections() {
+    use nexus_harness_claude::native::transcript::parse_hook_record;
+    for (source, expected) in [
+        ("command", true),
+        ("picker", true),
+        ("auto", false),
+        ("resume", false),
+    ] {
+        let hook = parse_hook_record(
+            &serde_json::json!({"event":"PostModelSwitch","payload":{
+                "hook_event_name":"PostModelSwitch","session_id":"root","source":source,
+                "requested_model":"opus","to_model":"resolved-opaque-id"
+            }}),
+            25,
+        );
+        assert_eq!(hook.model_switch.is_some(), expected);
+    }
+}
+
+#[test]
+fn overflowed_composer_masks_quoted_dialogs_and_preserves_native_queue() {
+    use nexus_harness_claude::native::input_recovery::{blocking_dialog, native_queue_entries};
+
+    let screen = "\
+❯ queued task
+  ⎿  Queued · ctrl+enter to send now
+
+✶ Caramelizing…
+─── ↑ 4 more ───────────────────────────────────────────────────
+  do you want to proceed?
+  ❯ 1. Yes
+    2. No
+────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    assert_eq!(blocking_dialog(screen), None);
+    assert_eq!(native_queue_entries(screen), vec!["queued task"]);
+
+    let real_dialog_below_overflow = format!("{screen}\nEnter to select");
+    assert!(blocking_dialog(&real_dialog_below_overflow).is_some());
+}

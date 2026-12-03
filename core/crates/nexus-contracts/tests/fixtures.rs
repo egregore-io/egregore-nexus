@@ -17,6 +17,24 @@ fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
+#[test]
+fn headed_model_switch_params_roundtrip_without_prompt_or_terminal_input() {
+    use nexus_contracts::headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH};
+    let v = load("headed.model_switch.req.json");
+    assert_eq!(v["method"], QUEUE_MODEL_SWITCH);
+    let params = v["params"].clone();
+    let parsed: QueuedModelSwitchParams = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), params);
+    for invalid in [
+        serde_json::json!({"sessionId":"s","modelId":"opus\n/exit"}),
+        serde_json::json!({"sessionId":"s","modelId":" "}),
+        serde_json::json!({"sessionId":"s","modelId":"a","effort":null}),
+        serde_json::json!({"sessionId":"s","modelId":"a","prompt":"extra"}),
+    ] {
+        assert!(serde_json::from_value::<QueuedModelSwitchParams>(invalid).is_err());
+    }
+}
+
 /// This is a wire-shape example only, not captured native decoder evidence.
 #[test]
 fn runtime_model_report_fixture_roundtrips() {
@@ -55,6 +73,36 @@ fn runtime_telemetry_fixture_roundtrips() {
             .len(),
         2
     );
+}
+
+#[test]
+fn startup_revive_status_fixture_roundtrips() {
+    let original = load("startup_revive.status.json");
+    let status: nexus_contracts::StartupReviveStatus =
+        serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(status.degraded_reason, None);
+    assert_eq!(serde_json::to_value(status).unwrap(), original);
+
+    let degraded = serde_json::json!({
+        "bootEpoch": "boot_degraded_01",
+        "enabled": true,
+        "degradedReason": "startup_revive_plan_capture_failed",
+        "pending": 0,
+        "inProgress": 0,
+        "respawned": 0,
+        "adopted": 0,
+        "skipped": 0,
+        "failed": 0,
+        "noticePending": 0,
+        "candidates": []
+    });
+    let parsed: nexus_contracts::StartupReviveStatus =
+        serde_json::from_value(degraded.clone()).unwrap();
+    assert_eq!(
+        parsed.degraded_reason.as_deref(),
+        Some("startup_revive_plan_capture_failed")
+    );
+    assert_eq!(serde_json::to_value(parsed).unwrap(), degraded);
 }
 
 fn load(name: &str) -> serde_json::Value {
@@ -322,4 +370,26 @@ fn source_register_res_fixture_matches_envelope_and_result() {
     assert!(result.source.last_fired_at.is_none());
     assert_eq!(result.token, "tok_abc123secret");
     let _ = serde_json::to_value(&result).unwrap();
+}
+
+#[test]
+fn revive_request_keeps_only_canonical_session_identity() {
+    let fixture = load("revive.req.json");
+    let envelope: Request = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(envelope.method, "revive");
+    let request: nexus_contracts::ReviveRequest =
+        serde_json::from_value(envelope.params.unwrap()).unwrap();
+    assert_eq!(request.session_id, SessionId::from("s_existing"));
+    assert_eq!(serde_json::to_value(&request).unwrap(), fixture["params"]);
+    for field in [
+        "name",
+        "nativeId",
+        "backend",
+        "initialPrompt",
+        "harnessArgs",
+    ] {
+        let mut value = fixture["params"].clone();
+        value[field] = serde_json::json!("not allowed");
+        assert!(serde_json::from_value::<nexus_contracts::ReviveRequest>(value).is_err());
+    }
 }

@@ -432,6 +432,7 @@ async fn thread_join_leave_archive_delete_and_rename_write_action_events() {
         &admin_caller("ada", "s_ada"),
         DeleteThreadRequest {
             name: "delete-me".into(),
+            expected_thread_id: None,
         },
     )
     .await
@@ -440,6 +441,121 @@ async fn thread_join_leave_archive_delete_and_rename_write_action_events() {
         action_names(&store, "sys.thread.delete-me").await,
         vec!["thread.delete"]
     );
+}
+
+#[tokio::test]
+async fn conditional_thread_delete_rejects_replacement_and_malformed_ids_with_zero_effects() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let realtime = Arc::new(CountingRealtime::default());
+    let bus = bus(store.clone(), realtime.clone());
+    let threads = Threads::new(&store);
+    let admin = admin_caller("ada", "s_ada");
+
+    // Seed original channel #sprint-sync (t_orig) with a member, verify threads() exposes threadId.
+    let orig_id = ThreadId("t_orig".into());
+    threads
+        .create(&orig_id, "sprint-sync", PROJECT, "ada")
+        .await
+        .unwrap();
+    threads.add_member(&orig_id, "ada").await.unwrap();
+    let listed = bus.threads(&admin).await.unwrap();
+    assert_eq!(listed.threads.len(), 1);
+    assert_eq!(listed.threads[0].thread_id.as_deref(), Some("t_orig"));
+    assert_eq!(listed.threads[0].name, "sprint-sync");
+
+    // Malformed expectedThreadId values fail with INVALID_PARAMS and zero side effects.
+    for bad in ["", " ", "t_orig ", "t_a\nb", &"x".repeat(129)] {
+        let err = bus
+            .delete_thread(
+                &admin,
+                DeleteThreadRequest {
+                    name: "sprint-sync".into(),
+                    expected_thread_id: Some(bad.into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, nexus_contracts::codes::INVALID_PARAMS);
+    }
+    assert_eq!(
+        threads
+            .find_any_by_name("sprint-sync")
+            .await
+            .unwrap()
+            .unwrap()
+            .thread_id,
+        orig_id
+    );
+    assert!(action_names(&store, "sys.thread.sprint-sync")
+        .await
+        .is_empty());
+
+    // Delete original channel with matching expectedThreadId -> succeeds.
+    bus.delete_thread(
+        &admin,
+        DeleteThreadRequest {
+            name: "sprint-sync".into(),
+            expected_thread_id: Some("t_orig".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(threads
+        .find_any_by_name("sprint-sync")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        action_names(&store, "sys.thread.sprint-sync").await,
+        vec!["thread.delete"]
+    );
+
+    // Another operator recreates #sprint-sync as a replacement channel (t_replacement).
+    let replacement_id = ThreadId("t_replacement".into());
+    threads
+        .create(&replacement_id, "sprint-sync", PROJECT, "bob")
+        .await
+        .unwrap();
+    threads.add_member(&replacement_id, "bob").await.unwrap();
+
+    // A stale delete carrying the old threadId (t_orig) must fail with CONFLICT (-32012)
+    // and perform ZERO mutations (thread, members, and action log untouched).
+    let conflict = bus
+        .delete_thread(
+            &admin,
+            DeleteThreadRequest {
+                name: "sprint-sync".into(),
+                expected_thread_id: Some("t_orig".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, nexus_contracts::codes::CONFLICT);
+    let kept = threads
+        .find_any_by_name("sprint-sync")
+        .await
+        .unwrap()
+        .expect("replacement thread must survive conflicting delete");
+    assert_eq!(kept.thread_id, replacement_id);
+    assert_eq!(threads.members(&replacement_id).await.unwrap(), vec!["bob"]);
+    assert_eq!(
+        action_names(&store, "sys.thread.sprint-sync").await,
+        vec!["thread.delete"]
+    );
+
+    // Deleting a non-existent channel with expectedThreadId returns NOT_FOUND.
+    let missing = bus
+        .delete_thread(
+            &admin,
+            DeleteThreadRequest {
+                name: "never-existed".into(),
+                expected_thread_id: Some("t_orig".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, nexus_contracts::codes::NOT_FOUND);
 }
 
 #[tokio::test]

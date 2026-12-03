@@ -1,11 +1,17 @@
 //! The cross-crate trait seam. Same-layer crates never depend on each
 //! other's concrete structs — they call through these `Arc<dyn …Port>` traits, wired by the
-//! `nexus` binary's `AppState`. All methods are async and return `Result<_, ContractError>`.
+//! `nexus` binary's `AppState`. Domain operations return `Result<_, ContractError>`; native ACP
+//! calls retain `RpcError` so provider code, message and structured data survive unchanged.
 //! Store-backed command intents persist this same error shape for CLI/MCP/gateway callers.
 
 use async_trait::async_trait;
 
 use crate::ack::{AckRequest, AckResponse, AckThreadsRequest};
+pub use crate::acp_ports::{
+    AcpAttachment, AcpCapabilityProfile, AcpDriverMessage, AcpInboundMessage, AcpMessageReceiver,
+    AcpMessageSender, AcpPortError, AcpPortResult, AcpRequestResponder, AcpRequestTicket,
+    AcpSender, AcpSessionBackend, AcpSessionPort, AcpSessionTarget,
+};
 use crate::admin::{
     AdminAssignRequest, AdminAssignResponse, AdminRenameRequest, AdminRenameResponse,
     AssignProjectRequest, AssignProjectResponse, AssignRoleRequest, AssignRoleResponse,
@@ -48,6 +54,16 @@ impl std::fmt::Display for ContractError {
     }
 }
 impl std::error::Error for ContractError {}
+
+impl From<ContractError> for crate::RpcError {
+    fn from(error: ContractError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            data: None,
+        }
+    }
+}
 
 /// Convenience result alias for port methods.
 pub type PortResult<T> = Result<T, ContractError>;
@@ -119,15 +135,36 @@ pub struct OperatorAction {
     pub source: String,
 }
 
-/// Result shape for the observed injection path. Every variant is terminal for the current
-/// delivery attempt; none authorizes an automatic retry.
+/// Result shape for the observed injection path. Every variant except [`InjectError::Deferred`]
+/// is terminal for the current delivery attempt and never authorizes an automatic retry.
+/// [`InjectError::Deferred`] is strictly reserved for pre-entry holds where NO payload was
+/// submitted to the harness (e.g., active human typing or an uncertain/unreadable headed composer).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum InjectError {
     ProviderLimit(ProviderLimit),
     ProviderError(ProviderError),
     OperatorAction(OperatorAction),
-    CompletionTimeout { session: SessionId, source: String },
+    CompletionTimeout {
+        session: SessionId,
+        source: String,
+    },
+    /// Pre-entry delivery hold before harness submission; safe to restore to `notified` and retry.
+    Deferred {
+        session: SessionId,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
+    /// Pre-entry hold caused by an interactive operator-action screen (e.g. sign-in required)
+    /// before any bytes were written to the harness. Safe to restore to `notified` and retry
+    /// automatically while surfacing `"operator action required"` to operator and sender.
+    OperatorActionHold {
+        session: SessionId,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
     Contract(ContractError),
 }
 
@@ -166,6 +203,18 @@ impl From<InjectError> for ContractError {
                 code: crate::codes::INTERNAL_ERROR,
                 message: format!("turn completion timed out for {session} ({source})"),
             },
+            InjectError::Deferred {
+                session, reason, ..
+            } => ContractError {
+                code: crate::codes::INTERNAL_ERROR,
+                message: format!("delivery deferred for {session} ({reason})"),
+            },
+            InjectError::OperatorActionHold {
+                session, reason, ..
+            } => ContractError {
+                code: crate::codes::INTERNAL_ERROR,
+                message: format!("operator action required for {session} ({reason})"),
+            },
         }
     }
 }
@@ -192,6 +241,12 @@ impl std::fmt::Display for InjectError {
             InjectError::CompletionTimeout { session, source } => {
                 write!(f, "turn completion timed out for {session} ({source})")
             }
+            InjectError::Deferred {
+                session, reason, ..
+            } => write!(f, "delivery deferred for {session} ({reason})"),
+            InjectError::OperatorActionHold {
+                session, reason, ..
+            } => write!(f, "operator action required for {session} ({reason})"),
         }
     }
 }
@@ -368,6 +423,14 @@ pub use DispatchPort as RealtimePort;
 /// The one `to` contract: DM | thread | topic, fan-out, no orchestrator (backend §3).
 #[async_trait]
 pub trait BusPort: Send + Sync {
+    /// Resolve the caller's authoritative implicit `reply` target from `reply_contexts`
+    /// (falling back to the newest inbound DM or thread delivery) without mutating state.
+    async fn resolve_reply_target(&self, _caller: &Caller) -> PortResult<crate::send::ReplyTarget> {
+        Err(ContractError {
+            code: crate::codes::METHOD_NOT_FOUND,
+            message: "reply target resolution is not supported by this bus".into(),
+        })
+    }
     /// Resolve and validate one send target without committing a message, delivery row, or wake.
     /// Multi-effect producers use this to fail atomically before their first durable side effect.
     async fn preflight_send(&self, caller: &Caller, req: &SendRequest) -> PortResult<()>;
@@ -434,6 +497,22 @@ pub trait BusPort: Send + Sync {
     }
     /// Resolve `to` and deliver (write message + in_flight rows + ring bells). Returns the `Ack`.
     async fn send(&self, caller: &Caller, req: SendRequest) -> PortResult<Ack>;
+    /// Send with an optional immutable `expected_thread_id` fence carried through thread
+    /// recipient resolution and the atomic message write.
+    async fn send_with_expected_thread_id(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        expected_thread_id: Option<String>,
+    ) -> PortResult<Ack> {
+        if expected_thread_id.is_some() {
+            return Err(ContractError {
+                code: crate::codes::METHOD_NOT_FOUND,
+                message: "conditional expectedThreadId send is not supported by this bus".into(),
+            });
+        }
+        self.send(caller, req).await
+    }
     /// Trusted internal-origin variant used by notification transports whose synthetic caller has
     /// no durable session row. Ordinary client sends must use [`Self::send`]; the default keeps
     /// test doubles and non-overriding ports source-compatible.
@@ -487,12 +566,48 @@ pub trait BusPort: Send + Sync {
     }
     /// Add a SPECIFIC member to an existing thread (operator manages the roster).
     async fn add_thread_member(&self, caller: &Caller, req: ThreadMemberRequest) -> PortResult<()>;
+    /// Add a SPECIFIC member to an existing thread, enforcing an optional immutable
+    /// `expected_thread_id` atomically inside the membership write transaction.
+    async fn add_thread_member_checked(
+        &self,
+        caller: &Caller,
+        req: ThreadMemberRequest,
+        expected_thread_id: Option<String>,
+    ) -> PortResult<()> {
+        if expected_thread_id.is_some() {
+            return Err(ContractError {
+                code: crate::codes::METHOD_NOT_FOUND,
+                message:
+                    "conditional expectedThreadId thread.addMember is not supported by this bus"
+                        .into(),
+            });
+        }
+        self.add_thread_member(caller, req).await
+    }
     /// Remove a SPECIFIC member from an existing thread.
     async fn remove_thread_member(
         &self,
         caller: &Caller,
         req: ThreadMemberRequest,
     ) -> PortResult<()>;
+    /// Remove a SPECIFIC member from an existing thread, enforcing an optional immutable
+    /// `expected_thread_id` atomically inside the membership write transaction.
+    async fn remove_thread_member_checked(
+        &self,
+        caller: &Caller,
+        req: ThreadMemberRequest,
+        expected_thread_id: Option<String>,
+    ) -> PortResult<()> {
+        if expected_thread_id.is_some() {
+            return Err(ContractError {
+                code: crate::codes::METHOD_NOT_FOUND,
+                message:
+                    "conditional expectedThreadId thread.removeMember is not supported by this bus"
+                        .into(),
+            });
+        }
+        self.remove_thread_member(caller, req).await
+    }
     async fn threads(&self, caller: &Caller) -> PortResult<ThreadListResponse>;
     async fn thread_members(
         &self,
@@ -508,9 +623,100 @@ pub trait BusPort: Send + Sync {
     async fn topics(&self, caller: &Caller) -> PortResult<TopicListResponse>;
 }
 
+/// Result of the daemon's synchronous pre-entry fence run while `turn_lock` is already held.
+pub enum PromptFenceDecision {
+    /// Shutdown won before entry; caller must emit 0 wire frames and return `DeferredForShutdown`.
+    DeferredForShutdown,
+    /// Shutdown is NOT active and the daemon write fence is held inside the returned guard.
+    /// The caller MUST check `try_enter()` as the LAST check before irreversible handoff,
+    /// then drop the guard before any `.await`.
+    Armed(Box<dyn PromptEntryFenceGuard>),
+}
+
+/// Holds the daemon write fence across the synchronous pre-entry fence and exposes the atomic
+/// `PENDING -> ENTERED` + deadline point-of-no-return.
+pub trait PromptEntryFenceGuard: Send {
+    fn try_enter(&self) -> bool;
+}
+
+/// Daemon-supplied shutdown/attempt fence and turn-release wakeup for headless ACP prompt acceptance.
+#[async_trait]
+pub trait PromptAcceptanceFence: Send + Sync {
+    async fn acquire_before_shutdown(&self) -> PromptFenceDecision;
+    fn notify_turn_released(&self);
+}
+
+/// Transport-layer settlement published by the Native Turn Supervisor after irreversible handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptTransportReceipt {
+    /// Exact ACP `session/prompt` bytes + `\n` were flushed to the child's stdin.
+    AcceptedWritten,
+    /// Write failed, timed out, or disconnected after irreversible handoff; delivery is uncertain.
+    WriteUncertain { code: i32, message: String },
+}
+
+/// One-shot receiver handle for transport-written prompt acceptance.
+#[async_trait]
+pub trait PromptAcceptanceReceipt: Send {
+    async fn wait(self: Box<Self>) -> PromptTransportReceipt;
+}
+
+/// Outcome of `submit_prompt_for_acceptance` across `Adapter` -> `Agent` -> `AgentTurnExecutionPort`.
+pub enum PromptAcceptanceOutcome {
+    /// Pre-entry nonblocking `turn_lock.try_lock_owned()` failed (turn busy). 0 frames emitted.
+    BusyDeferred,
+    /// Daemon shutdown won before entry. 0 frames emitted.
+    DeferredForShutdown,
+    /// Rejected strictly before writing any bytes to the harness transport. 0 frames emitted.
+    RejectedBeforeWrite(ContractError),
+    /// Irreversible handoff succeeded; Native Turn Supervisor & Projection Task are spawned and
+    /// owned independently of the caller.
+    Submitted(Box<dyn PromptAcceptanceReceipt>),
+}
+
+impl std::fmt::Debug for PromptAcceptanceOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BusyDeferred => f.write_str("BusyDeferred"),
+            Self::DeferredForShutdown => f.write_str("DeferredForShutdown"),
+            Self::RejectedBeforeWrite(err) => {
+                f.debug_tuple("RejectedBeforeWrite").field(err).finish()
+            }
+            Self::Submitted(_) => f.write_str("Submitted(..)"),
+        }
+    }
+}
+
+/// Result of probing whether a runtime transport can currently accept input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputHealth {
+    /// Underlying process/pane is alive and its input path is ready to accept turns.
+    Healthy,
+    /// Underlying process/pane has exited or been destroyed.
+    Dead,
+    /// Underlying process/pane exists, but its input path is degraded or wedged.
+    Unresponsive(String),
+}
+
 /// Drives ACP `session/prompt` and relays `session/update` (backend §2.3). Implemented by `nexus-agent`.
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
+    /// Check bus admission before claiming a batch. A held session keeps its mail notified
+    /// until the transport signals its delivery loop to recheck.
+    fn bus_delivery_held(&self, _recipient: &SessionId) -> bool {
+        false
+    }
+
+    /// Whether bus input to an idle `recipient` is written through
+    /// [`queue_prompt_observed`](Self::queue_prompt_observed) and settled at the agent's own
+    /// receipt for it (its submit record), never at the end of the turn it starts. Headed
+    /// harnesses with a native input queue capability say yes: a long turn is not a lost
+    /// delivery, and a paste held behind a question settles outside the completion timeout.
+    /// Default: the turn is injected and awaited to completion.
+    fn settles_bus_turn_at_receipt(&self, _recipient: &SessionId) -> bool {
+        false
+    }
+
     /// Inject one drained batch as a single turn (renders `<nexus-batch>` from `NexusBatch`).
     async fn inject_turn(&self, recipient: &SessionId, batch: &NexusBatch) -> PortResult<()>;
 
@@ -564,6 +770,37 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         Ok(())
     }
 
+    /// Bus input while the recipient is busy: like [`prompt_observed`](Self::prompt_observed),
+    /// but a harness that queues the input natively returns at that queued receipt with a
+    /// settlement for its later submit record, so the caller never waits for the queue to drain
+    /// and the next message can be written at once. Default: the plain observed prompt.
+    async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: std::sync::Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<crate::BusPromptAdmission> {
+        self.prompt_observed(recipient, text, events, accepted_event)
+            .await?;
+        Ok(crate::BusPromptAdmission::Submitted)
+    }
+
+    /// Admit a normal operator prompt, optionally at a native queue boundary.
+    /// The accepted event still belongs to the exact native submission, even if admission
+    /// returns sooner. Bus and explicit steer callers use their stronger existing ports.
+    async fn admit_operator_prompt(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: std::sync::Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<crate::OperatorPromptAdmission> {
+        self.prompt_observed(recipient, text, events, accepted_event)
+            .await?;
+        Ok(crate::OperatorPromptAdmission::Submitted)
+    }
+
     /// Redirect input at the active-turn boundary, emitting `accepted_event` only after the
     /// adapter accepts it. Native-steer adapters append to the active turn; interrupt-and-send
     /// adapters cancel that turn and start this same durable message next. The operation stays
@@ -584,6 +821,27 @@ pub trait AgentTurnExecutionPort: Send + Sync {
             delivery: crate::SteerDelivery::InterruptedAndStarted,
             turn_id: None,
         })
+    }
+
+    /// Read the already-bound native ACP configuration without launching or discovery.
+    async fn acp_state(&self, _recipient: &SessionId) -> PortResult<serde_json::Value> {
+        Ok(
+            serde_json::json!({"backend":"unsupported","revision":0,"initialize":null,"session":null,"methods":[]}),
+        )
+    }
+
+    /// Standard native configuration calls only; legacy transports fail closed.
+    async fn acp_call(
+        &self,
+        _recipient: &SessionId,
+        _method: &str,
+        _params: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::RpcError> {
+        Err(ContractError {
+            code: crate::codes::METHOD_NOT_FOUND,
+            message: "native ACP is unsupported on this transport".into(),
+        }
+        .into())
     }
 
     /// Capability advertised by the adapter underneath this session.
@@ -610,13 +868,23 @@ pub trait AgentTurnExecutionPort: Send + Sync {
     }
 
     /// Trigger native CONTEXT COMPACTION on `recipient`'s session. Transport-specific:
-    /// codex app-server → `thread/compact/start`; headed PTY harnesses → the typed
-    /// `/compact` command. Default: unsupported — transports that cannot compact
+    /// structured app-server RPC transports → `thread/compact/start`; headed PTY harnesses →
+    /// the typed `/compact` command. Default: unsupported — transports that cannot compact
     /// must say so loudly instead of pretending (no silent plain-text injection).
     async fn compact(&self, _recipient: &SessionId) -> PortResult<()> {
         Err(ContractError {
             code: -32601,
             message: "compact is not supported on this transport".into(),
+        })
+    }
+
+    /// Send `recipient`'s natively queued input now (e.g., a headed harness's Ctrl+Enter "send
+    /// now" control). `Ok(false)` when no native queue entry is visible, so nothing was written.
+    /// Default: unsupported.
+    async fn send_queued_now(&self, _recipient: &SessionId) -> PortResult<bool> {
+        Err(ContractError {
+            code: -32601,
+            message: "send now is not supported on this transport".into(),
         })
     }
 
@@ -628,6 +896,19 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         None
     }
 
+    /// Probe whether `recipient`'s bound transport can actually accept input.
+    ///
+    /// Defaults to mapping [`is_harness_alive`](Self::is_harness_alive) into `Healthy`/`Dead`.
+    fn check_harness_input_health(&self, recipient: &SessionId) -> Option<InputHealth> {
+        self.is_harness_alive(recipient).map(|alive| {
+            if alive {
+                InputHealth::Healthy
+            } else {
+                InputHealth::Dead
+            }
+        })
+    }
+
     /// Sessions this transport wants the daemon prompt scheduler to treat as busy.
     ///
     /// Store-backed prompt command rows may complete as soon as the harness accepts the turn. A
@@ -636,6 +917,15 @@ pub trait AgentTurnExecutionPort: Send + Sync {
     /// weakens this queue contract.
     fn active_turn_sessions(&self) -> Vec<SessionId> {
         Vec::new()
+    }
+
+    /// Sessions whose in-flight daemon turns should be awaited during graceful daemon shutdown.
+    ///
+    /// Defaults to [`active_turn_sessions`](Self::active_turn_sessions). Headed PTY transports
+    /// whose terminal processes outlive daemon restart omit long-running observed interactive
+    /// turns so daemon restart does not block waiting for multi-minute user turns.
+    fn shutdown_drain_turn_sessions(&self) -> Vec<SessionId> {
+        self.active_turn_sessions()
     }
 
     /// This exact backend owns a native input queue. The daemon may submit prompts and immediate
@@ -654,6 +944,39 @@ pub trait AgentTurnExecutionPort: Send + Sync {
             message: "this transport cannot observe an active turn completion boundary".into(),
         })
     }
+
+    /// Await completion of a daemon-owned in-flight turn during graceful shutdown.
+    ///
+    /// Defaults to [`wait_for_turn_completion`](Self::wait_for_turn_completion). Headed PTY
+    /// transports override this to await only in-flight daemon-submitted writes rather than
+    /// long-running observed terminal turns.
+    async fn wait_for_shutdown_turn_completion(&self, recipient: &SessionId) -> PortResult<()> {
+        self.wait_for_turn_completion(recipient).await
+    }
+
+    /// Headless ACP prompt acceptance seam: returns once the prompt is irreversibly handed off
+    /// to an owned native supervisor and projection pipeline, yielding a receipt that fires
+    /// strictly after stdin write+flush succeed (or `WriteUncertain`).
+    ///
+    /// Default fails closed with `RejectedBeforeWrite(METHOD_NOT_FOUND)` — never falling back to
+    /// generic `prompt` / `prompt_observed`.
+    async fn submit_prompt_for_acceptance(
+        &self,
+        _recipient: &SessionId,
+        _text: String,
+        _events: std::sync::Arc<dyn EventSink>,
+        _accepted_event: WsEvent,
+        _fence: std::sync::Arc<dyn PromptAcceptanceFence>,
+    ) -> PromptAcceptanceOutcome {
+        PromptAcceptanceOutcome::RejectedBeforeWrite(ContractError {
+            code: crate::codes::METHOD_NOT_FOUND,
+            message: "transport-written prompt acceptance is unsupported on this transport".into(),
+        })
+    }
+
+    /// Best-effort bounded flush of pending detached projection tasks on graceful daemon shutdown.
+    /// Called after `wait_for_active_turns` completes. Default no-op.
+    async fn flush_pending_projections(&self, _timeout: std::time::Duration) {}
 }
 
 /// Internal notification ingest + Pub feed + routing rules (backend §7). Implemented by `nexus-notify`.
@@ -725,6 +1048,9 @@ pub trait AdminPort: Send + Sync {
 #[async_trait]
 pub trait EventSink: Send + Sync {
     async fn emit(&self, event: WsEvent);
+
+    /// Record a missing delivery receipt privately. A presentation sink may ignore it.
+    async fn input_delivery_unknown(&self, _reason: &str) {}
 
     /// Publish one canonical product fact that has already committed in the daemon store.
     ///

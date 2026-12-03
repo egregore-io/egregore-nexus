@@ -357,6 +357,53 @@ async fn cli_admin_delete_submits_admin_delete_intent() {
 }
 
 #[tokio::test]
+async fn cli_admin_delete_sends_agent_id_target_and_fails_on_not_found() {
+    let store = migrated_store().await;
+    let cli = client(store.clone());
+
+    let task = tokio::spawn({
+        let cli = cli.clone();
+        async move {
+            admin::run(
+                &cli,
+                AdminCmd::Delete {
+                    name: "a_s_gone".into(),
+                },
+                true,
+            )
+            .await
+        }
+    });
+    let row = wait_for_nth_command(&store, 1).await;
+    assert_eq!(row.kind, nexus_store::command_kinds::admin::DELETE);
+    let req: nexus_contracts::RemoveRequest = serde_json::from_str(&row.request_json).unwrap();
+    assert_eq!(
+        req.agent_id.as_ref().map(|id| id.0.as_str()),
+        Some("a_s_gone"),
+        "an a_* argument is a durable agent id, not a session name"
+    );
+    assert_eq!(req.name, "a_s_gone");
+    CommandIntents::new(&store)
+        .mark_done(
+            &row.command_id,
+            &serde_json::to_string(&RemoveResponse {
+                name: Some("a_s_gone".into()),
+                status: "not_found".into(),
+            })
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        task.await.unwrap(),
+        ExitCode::from(1),
+        "a delete that matched nothing must not exit 0"
+    );
+}
+
+#[tokio::test]
 async fn cli_admin_rename_submits_admin_rename_intent() {
     let store = migrated_store().await;
     let cli = client(store.clone());

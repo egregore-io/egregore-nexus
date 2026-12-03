@@ -101,6 +101,39 @@ pub struct PromptResponse {
     pub session_id: Option<SessionId>,
 }
 
+/// Admission of an operator prompt. Native queue admission is weaker than submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorPromptAdmission {
+    Submitted,
+    NativeQueued,
+    /// A write is outstanding and no native queue or submit receipt has been observed yet.
+    Written,
+}
+
+/// Resolves when a natively queued bus input reaches the agent's own record of its submit
+/// (`Ok`), or when that record can no longer arrive: the binding was replaced, or the input
+/// left the native queue without one (`Err`, delivery outcome unknown).
+pub type NativeQueueSettlement =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'static>>;
+
+/// Admission of a bus prompt written into a harness that may queue it natively.
+pub enum BusPromptAdmission {
+    /// Submitted; its receipt arrived before the call returned.
+    Submitted,
+    /// Queued natively: accepted for scheduling and never replayed. Settle the delivery when
+    /// the settlement resolves.
+    NativeQueued(NativeQueueSettlement),
+}
+
+impl std::fmt::Debug for BusPromptAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Submitted => "Submitted",
+            Self::NativeQueued(_) => "NativeQueued",
+        })
+    }
+}
+
 /// Durable lifecycle of one session-composer command.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +185,9 @@ pub struct CommandQueueEntry {
     /// Computed by the read authority from the authenticated requester and stored caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_owned: Option<bool>,
+    /// The harness has admitted the text into its own queue. The matching user-input event is separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_queued: Option<bool>,
 }
 
 /// Reconnect snapshot for one daemon-owned session lane.
@@ -319,6 +355,9 @@ pub struct CommandQueueTransition {
     pub revision: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_owned: Option<bool>,
+    /// The harness has admitted the text into its own queue. The matching user-input event is separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_queued: Option<bool>,
 }
 
 /// Redirect one durable operator message into the active turn. This is deliberately separate from
@@ -480,6 +519,13 @@ pub struct InterruptRequest {
 #[serde(rename_all = "camelCase")]
 pub struct InterruptResponse {
     pub interrupted: bool,
+    /// Set to `Some(true)` when Nexus held the interrupt (e.g. agent idle or repeat cooldown)
+    /// to avoid terminating the vendor CLI process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<bool>,
+    /// Machine-readable reason when `held == Some(true)` (e.g. `"idle"`, `"repeat_cooldown"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Actual runtime binding selected by the router.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,

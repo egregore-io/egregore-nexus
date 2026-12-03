@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use nexus_contracts::{
     AdminAssignRequest, AdminAssignResponse, AdminGroupAssignRequest, AdminGroupAssignResponse,
-    AdminRenameRequest, AdminRenameResponse, AssignProjectRequest, AssignProjectResponse,
-    AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, DlqListRequest,
-    DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest,
-    GrantTierResponse, HarnessId, MessageId, MonitorRequest, RemoveRequest, RemoveResponse,
-    RouteForwardRequest, SpawnRequest, SpawnResponse, Tier,
+    AdminRenameRequest, AdminRenameResponse, AgentId, AssignProjectRequest, AssignProjectResponse,
+    AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, ContractError,
+    DlqListRequest, DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest,
+    GrantTierRequest, GrantTierResponse, HarnessId, MessageId, MonitorRequest, RemoveRequest,
+    RemoveResponse, RouteForwardRequest, SpawnRequest, SpawnResponse, Tier,
 };
 
 use crate::cli::commands::parse;
@@ -158,6 +158,33 @@ pub enum AdminDlqCmd {
     },
 }
 
+/// Build a remove/delete target the same way the Gateway does (`agentCommandTarget`): an `a_*`
+/// argument is a durable agent id, so it travels as `agent_id` and the daemon selects the
+/// session by identity. Sent as a bare `name`, an id matches no session name and the daemon
+/// reports `not_found` without touching the agent.
+fn remove_request(name: String, kill: bool) -> RemoveRequest {
+    let agent_id = name.starts_with("a_").then(|| AgentId(name.clone()));
+    RemoveRequest {
+        agent_id,
+        name,
+        kill,
+    }
+}
+
+/// Render a remove/delete result. A `not_found` status means nothing was removed, so it exits
+/// non-zero instead of looking like success.
+fn finish_remove(res: Result<RemoveResponse, ContractError>, json: bool) -> ExitCode {
+    let not_found = matches!(&res, Ok(r) if r.status == "not_found");
+    let code = finish_with(res, json, |r| {
+        format!("{}: {}", r.name.as_deref().unwrap_or("<unnamed>"), r.status)
+    });
+    if not_found {
+        ExitCode::from(1)
+    } else {
+        code
+    }
+}
+
 /// Submit an admin op to the daemon command worker. Tier-gating is server-side: an agent-tier
 /// caller is rejected with `UNAUTHORIZED`, which [`finish`]/[`finish_with`] render as a message + a
 /// non-zero exit. The CLI never checks tier locally.
@@ -207,31 +234,19 @@ pub async fn run(client: &StoreClient, cmd: AdminCmd, json: bool) -> ExitCode {
             let res: Result<RemoveResponse, _> = client
                 .command(
                     nexus_store::command_kinds::admin::REMOVE,
-                    &RemoveRequest {
-                        agent_id: None,
-                        name,
-                        kill,
-                    },
+                    &remove_request(name, kill),
                 )
                 .await;
-            finish_with(res, json, |r| {
-                format!("{}: {}", r.name.as_deref().unwrap_or("<unnamed>"), r.status)
-            })
+            finish_remove(res, json)
         }
         AdminCmd::Delete { name } => {
             let res: Result<RemoveResponse, _> = client
                 .command(
                     nexus_store::command_kinds::admin::DELETE,
-                    &RemoveRequest {
-                        agent_id: None,
-                        name,
-                        kill: false,
-                    },
+                    &remove_request(name, false),
                 )
                 .await;
-            finish_with(res, json, |r| {
-                format!("{}: {}", r.name.as_deref().unwrap_or("<unnamed>"), r.status)
-            })
+            finish_remove(res, json)
         }
         AdminCmd::Rename { source, target } => {
             let res: Result<AdminRenameResponse, _> = client

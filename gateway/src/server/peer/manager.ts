@@ -1,0 +1,3146 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { hostname } from "node:os";
+import type { Client } from "@libsql/client";
+import WebSocket, { WebSocketServer, type RawData } from "ws";
+
+import { Kind } from "@shared/types";
+import { resolveLocalOperatorName } from "@server/auth/webAuthMode";
+import { EntityKindError, parseEntityKind } from "@server/identity/entityKind";
+import { readStoredModelReport } from "@server/projection/modelReport";
+import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
+import {
+  E2E_CLOSE_BUFFER_OVERFLOW,
+  E2E_HANDSHAKE_TIMEOUT_MS,
+  E2E_MAX_PENDING_INBOUND_BYTES,
+  E2E_MAX_PENDING_INBOUND_FRAMES,
+  EncryptedPeerSocket,
+  acceptEncryptedPeerSocket,
+  attachSocketErrorGuard,
+  connectEncryptedPeerSocket,
+  rawDataToBuffer,
+  type BufferedRawFrame,
+  type PeerSocket,
+  type PendingInboundByteBudget,
+} from "./e2e";
+import {
+  DEFAULT_PEER_CAPABILITIES,
+  MAX_PEER_FRAME_BYTES,
+  PEER_PROTOCOL_VERSION,
+  RELAY_SESSION_ID_REGEX,
+  decodePeerInviteCode,
+  encodePeerInviteCode,
+  formatRelayInviteUrl,
+  isRelayPeerUrl,
+  isValidNodeName,
+  parsePeerAuthFrame,
+  parsePeerFrame,
+  redactPeerText,
+  redactPeerUrl,
+  resolvePeerTransportTarget,
+  resolveRelayControlWsUrl,
+  sanitizeNodeName,
+  type PeerActiveSessionPresence,
+  type PeerAgentSnapshot,
+  type PeerFrame,
+  type PeerGrantCapability,
+  type PeerLastPrompter,
+  type PeerLinkApprovalState,
+  type PeerLinkMode,
+} from "./protocol";
+import {
+  RELAY_CLOSE_BUFFER_OVERFLOW,
+  RELAY_CLOSE_MEMBER_REVOKED,
+  RELAY_CLOSE_NOT_FOUND,
+  RELAY_CLOSE_RATE_LIMITED,
+  RELAY_CLOSE_SLOT_REPLACED,
+  RELAY_CLOSE_TIMEOUT,
+  RELAY_ROLE_HEADER,
+  RELAY_SESSION_HEADER,
+  RELAY_SLOT_HEADER,
+} from "./relay";
+import {
+  authenticateInboundPeerToken,
+  computePeerFingerprint,
+  createPeerInvite,
+  deletePeerLink,
+  generatePeerToken,
+  getOrCreatePeerRelaySlot,
+  getPeerGrant,
+  getPeerLink,
+  getPriorSharedThread,
+  hashPeerTokenRaw,
+  inspectInboundPeerInvite,
+  listGrantedAgentIdsForPeer,
+  listInboundPeerCandidatePsks,
+  listPeerGrants,
+  listPeerInvites,
+  listPeerLinks,
+  listPeerLinkSecrets,
+  markAllPeerLinksDisconnected,
+  replacePeerRemoteAgents,
+  revokeAllPeerGrants,
+  revokePeerGrant,
+  revokePeerInvite,
+  setPeerLinkApproval,
+  setPeerLinkMetadata,
+  setPeerLinkStatus,
+  upsertPeerGrant,
+  upsertPeerLink,
+  type PeerGrantRow,
+  type PeerGrantSubjectKind,
+  type PeerInviteGrantSpec,
+  type PeerInviteInspection,
+  type PeerInviteRow,
+  type PeerLinkRow,
+  type PeerLinkSecretRecord,
+} from "./store";
+
+export interface PeerLinkRequestContext {
+  peerNode: string;
+  linkGeneration: number;
+  linkMode: PeerLinkMode;
+}
+
+export interface PeerInvitePreviewResult {
+  machine: string;
+  owner?: string;
+  mode: PeerLinkMode;
+  fingerprint?: string;
+  url: string;
+  expiresAt?: number;
+  timeLeftMs?: number;
+  status: "valid";
+}
+
+export type PeerRpcHandler = (
+  params: unknown,
+  ctx: PeerLinkRequestContext,
+) => Promise<unknown>;
+
+export interface PeerStreamEmitter {
+  send(data: unknown): void;
+  close(reason?: string): void;
+}
+
+export type PeerStreamHandler = (
+  params: unknown,
+  ctx: PeerLinkRequestContext & { streamId: string; emitter: PeerStreamEmitter; signal: AbortSignal },
+) => Promise<void> | void;
+
+export type PeerBusDeliveryHandler = (
+  frame: Extract<PeerFrame, { t: "bus.deliver" }>,
+  ctx: PeerLinkRequestContext,
+) => Promise<void>;
+
+export interface PeerLinkManagerOptions {
+  db: () => Promise<Client> | Client;
+  localNodeName?: string;
+  localOwnerName?: () => string;
+  publicUrl?: string;
+  relayUrl?: string;
+  relayToken?: string;
+  e2eHandshakeTimeoutMs?: number;
+  relayAcceptOpenTimeoutMs?: number;
+  maxPendingRelayAccepts?: number;
+  maxPreAuthBytesPerChannel?: number;
+  maxTotalPreAuthBytes?: number;
+  relayListenPingIntervalMs?: number;
+  relayListenIdleTimeoutMs?: number;
+  allowTalkMode?: boolean;
+  changeBus?: GatewayChangeBus;
+  reconnectInitialMs?: number;
+  reconnectMaxMs?: number;
+  pingIntervalMs?: number;
+  rosterDebounceMs?: number;
+  now?: () => number;
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ClientStreamSubscription {
+  onEvent: (data: unknown) => void;
+  onClose?: (reason?: string) => void;
+}
+
+interface ActivePeerConnection {
+  node: string;
+  generation: number;
+  mode: PeerLinkMode;
+  approvalState: PeerLinkApprovalState;
+  ws: PeerSocket;
+  direction: "inbound" | "outbound";
+  remoteNodeId?: string;
+  handshakeComplete: boolean;
+  controlChain: Promise<void>;
+  lastActivityAt: number;
+  pingTimer?: ReturnType<typeof setInterval>;
+  pendingRpcs: Map<string, PendingRpc>;
+  outboundStreams: Map<string, ClientStreamSubscription>;
+  inboundStreams: Map<string, AbortController>;
+}
+
+type InboundPeerAuthResult =
+  | {
+      ok: true;
+      node: string;
+      generation: number;
+      mode: PeerLinkMode;
+      approvalState: PeerLinkApprovalState;
+      claimedNode?: string;
+    }
+  | {
+      ok: false;
+      httpStatus: number;
+      httpText: string;
+      wsCloseCode: number;
+      wsReason: string;
+    };
+
+export class PeerLinkError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 502,
+  ) {
+    super(message);
+    this.name = "PeerLinkError";
+  }
+}
+
+export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.NEXUS_NODE_NAME?.trim();
+  if (explicit) return sanitizeNodeName(explicit);
+  return sanitizeNodeName(hostname());
+}
+
+/**
+ * Manages persistent authenticated Gateway-to-Gateway peer links, generation-fenced
+ * automatic outbound reconnect, grant-filtered live local-roster broadcast, remote-agent
+ * projection, single-use expiring invites, and border-enforced RPC/stream/bus multiplexing.
+ */
+export class PeerLinkManager {
+  readonly localNodeName: string;
+  readonly localFingerprint: string;
+  readonly allowTalkMode: boolean;
+  private readonly getDb: () => Promise<Client> | Client;
+  private readonly localOwnerNameFn: () => string;
+  private readonly publicUrl?: string;
+  private readonly relayUrl?: string;
+  private readonly relayToken?: string;
+  private readonly e2eHandshakeTimeoutMs: number;
+  private readonly relayAcceptOpenTimeoutMs: number;
+  private readonly maxPendingRelayAccepts: number;
+  private readonly maxPreAuthBytesPerChannel: number;
+  private readonly maxTotalPreAuthBytes: number;
+  private readonly relayListenPingIntervalMs: number;
+  private readonly relayListenIdleTimeoutMs: number;
+  private readonly changeBus: GatewayChangeBus;
+  private readonly reconnectInitialMs: number;
+  private readonly reconnectMaxMs: number;
+  readonly pingIntervalMs: number;
+  private readonly rosterDebounceMs: number;
+  private readonly now: () => number;
+
+  private readonly wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_PEER_FRAME_BYTES,
+  });
+  private readonly active = new Map<string, ActivePeerConnection>();
+  private readonly linkGenerations = new Map<string, number>();
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly reconnectAttempts = new Map<string, number>();
+  private readonly outboundTargets = new Map<string, PeerLinkSecretRecord>();
+  private readonly pendingDialSockets = new Set<PeerSocket>();
+  private readonly pendingRelayAccepts = new Set<PeerSocket>();
+  private readonly pendingRelaySessions = new Set<string>();
+  private readonly pendingRelayAbortFns = new Set<() => void>();
+  private totalPreAuthBufferedBytes = 0;
+  private relaySlot?: string;
+  private relaySlotPromise?: Promise<string>;
+  private relayListenWs?: WebSocket;
+  private relayListenReconnectTimer?: ReturnType<typeof setTimeout>;
+  private relayListenPingTimer?: ReturnType<typeof setInterval>;
+  private relayListenAttempt = 0;
+
+  private readonly rpcHandlers = new Map<string, PeerRpcHandler>();
+  private readonly streamHandlers = new Map<string, PeerStreamHandler>();
+  private busHandler?: PeerBusDeliveryHandler;
+  private readonly connectListeners = new Set<(node: string) => void>();
+  private readonly approvalListeners = new Set<(node: string) => Promise<void> | void>();
+  private readonly grantListeners = new Set<
+    (event: { node: string; subjectKind: PeerGrantSubjectKind; subjectId: string }) => Promise<void> | void
+  >();
+  private readonly activePresence = new Map<string, PeerActiveSessionPresence>();
+  private readonly lastPrompters = new Map<string, PeerLastPrompter>();
+
+  private unsubscribes: Array<() => void> = [];
+  private rosterDebounceTimer?: ReturnType<typeof setTimeout>;
+  private readonly lastRosterDigestByPeer = new Map<string, string>();
+  private localRosterRevision = 0;
+  private started = false;
+  private stopped = false;
+
+  constructor(options: PeerLinkManagerOptions) {
+    this.getDb = options.db;
+    this.localNodeName = sanitizeNodeName(
+      options.localNodeName ?? resolveLocalNodeName(),
+    );
+    this.localOwnerNameFn = options.localOwnerName ?? resolveLocalOperatorName;
+    this.localFingerprint = computePeerFingerprint(this.localNodeName);
+    this.allowTalkMode = options.allowTalkMode ?? (process.env.NEXUS_ALLOW_TALK_LINKS === "1");
+    this.publicUrl = options.publicUrl?.trim() || undefined;
+    const rawRelayUrl =
+      options.relayUrl !== undefined ? options.relayUrl : process.env.NEXUS_PEER_RELAY_URL;
+    const rawRelayToken =
+      options.relayToken !== undefined ? options.relayToken : process.env.NEXUS_PEER_RELAY_TOKEN;
+    this.relayUrl = rawRelayUrl?.trim() || undefined;
+    this.relayToken = rawRelayToken?.trim() || undefined;
+    this.e2eHandshakeTimeoutMs = Math.max(50, options.e2eHandshakeTimeoutMs ?? E2E_HANDSHAKE_TIMEOUT_MS);
+    this.relayAcceptOpenTimeoutMs = Math.max(
+      20,
+      options.relayAcceptOpenTimeoutMs ?? 10_000,
+    );
+    this.maxPendingRelayAccepts = Math.max(1, options.maxPendingRelayAccepts ?? 8);
+    this.maxPreAuthBytesPerChannel = Math.max(
+      64,
+      options.maxPreAuthBytesPerChannel ?? E2E_MAX_PENDING_INBOUND_BYTES,
+    );
+    this.maxTotalPreAuthBytes = Math.max(
+      this.maxPreAuthBytesPerChannel,
+      options.maxTotalPreAuthBytes ?? 8 * 1024 * 1024,
+    );
+    this.relayListenPingIntervalMs = Math.max(50, options.relayListenPingIntervalMs ?? 15_000);
+    this.relayListenIdleTimeoutMs = Math.max(
+      this.relayListenPingIntervalMs * 2 + 50,
+      options.relayListenIdleTimeoutMs ?? 45_000,
+    );
+    this.changeBus = options.changeBus ?? gatewayChangeBus;
+    this.reconnectInitialMs = Math.max(50, options.reconnectInitialMs ?? 500);
+    this.reconnectMaxMs = Math.max(this.reconnectInitialMs, options.reconnectMaxMs ?? 10_000);
+    this.pingIntervalMs = Math.max(250, options.pingIntervalMs ?? 5_000);
+    this.rosterDebounceMs = Math.max(10, options.rosterDebounceMs ?? 50);
+    this.now = options.now ?? Date.now;
+  }
+
+  get localOwnerName(): string {
+    return this.localOwnerNameFn();
+  }
+
+  private assertModeAllowed(mode: PeerLinkMode): void {
+    if (mode === "talk" && !this.allowTalkMode) {
+      throw new PeerLinkError(
+        "talk_mode_disabled",
+        "talk-only peer links are disabled by default; owner links only",
+        501,
+      );
+    }
+  }
+
+  registerRpcHandler(method: string, handler: PeerRpcHandler): void {
+    this.rpcHandlers.set(method, handler);
+  }
+
+  registerStreamHandler(kind: string, handler: PeerStreamHandler): void {
+    this.streamHandlers.set(kind, handler);
+  }
+
+  registerBusHandler(handler: PeerBusDeliveryHandler): void {
+    this.busHandler = handler;
+  }
+
+  onPeerConnected(listener: (node: string) => void): () => void {
+    this.connectListeners.add(listener);
+    return () => {
+      this.connectListeners.delete(listener);
+    };
+  }
+
+  onLinkApproved(listener: (node: string) => Promise<void> | void): () => void {
+    this.approvalListeners.add(listener);
+    return () => {
+      this.approvalListeners.delete(listener);
+    };
+  }
+
+  onGrantChanged(
+    listener: (event: {
+      node: string;
+      subjectKind: PeerGrantSubjectKind;
+      subjectId: string;
+    }) => Promise<void> | void,
+  ): () => void {
+    this.grantListeners.add(listener);
+    return () => {
+      this.grantListeners.delete(listener);
+    };
+  }
+
+  registerActiveSessionPresence(key: string, presence: PeerActiveSessionPresence): void {
+    this.activePresence.set(key, presence);
+    this.changeBus.publish("peer-links");
+  }
+
+  unregisterActiveSessionPresence(key: string): void {
+    if (this.activePresence.delete(key)) {
+      this.changeBus.publish("peer-links");
+    }
+  }
+
+  getActiveSessionPresence(filter?: {
+    node?: string;
+    agentId?: string;
+    sessionId?: string;
+  }): PeerActiveSessionPresence[] {
+    const out: PeerActiveSessionPresence[] = [];
+    for (const entry of this.activePresence.values()) {
+      if (filter?.node && entry.peerNode !== filter.node) continue;
+      if (filter?.agentId && entry.agentId !== filter.agentId) continue;
+      if (filter?.sessionId && entry.sessionId !== filter.sessionId) continue;
+      out.push(entry);
+    }
+    return out;
+  }
+
+  recordLastPrompter(agentId: string, sessionId: string, info: PeerLastPrompter): void {
+    this.lastPrompters.set(`${agentId}:${sessionId}`, info);
+  }
+
+  getLastPrompter(agentId: string, sessionId: string): PeerLastPrompter | undefined {
+    return this.lastPrompters.get(`${agentId}:${sessionId}`);
+  }
+
+  isPeerConnected(node: string): boolean {
+    const conn = this.active.get(node);
+    return Boolean(
+      conn &&
+      conn.ws.readyState === WebSocket.OPEN &&
+      conn.handshakeComplete &&
+      conn.approvalState === "approved" &&
+      this.isCurrentGeneration(node, conn.generation),
+    );
+  }
+
+  connectedPeers(): string[] {
+    return [...this.active.entries()]
+      .filter(
+        ([node, conn]) =>
+          conn.ws.readyState === WebSocket.OPEN &&
+          conn.handshakeComplete &&
+          conn.approvalState === "approved" &&
+          this.isCurrentGeneration(node, conn.generation),
+      )
+      .map(([node]) => node);
+  }
+
+  currentLinkMode(node: string): PeerLinkMode | undefined {
+    const normalized = node.trim().toLowerCase();
+    return this.active.get(normalized)?.mode ?? this.outboundTargets.get(normalized)?.mode;
+  }
+
+  currentLinkGeneration(node: string): number | undefined {
+    return this.linkGenerations.get(node);
+  }
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    this.stopped = false;
+    const db = await this.getDb();
+    await markAllPeerLinksDisconnected(db, this.now());
+
+    // Watch local projection changes so connected peers receive live roster & presence updates.
+    const schedule = () => this.scheduleLocalRosterBroadcast();
+    this.unsubscribes.push(
+      this.changeBus.subscribe("runtime-snapshots", schedule),
+      this.changeBus.subscribe("fleet-roster", schedule),
+    );
+
+    // If relay listening is configured (URL + nxrelay_ token), initialize our persistent slot
+    // and maintain the `listen` control socket to accept NAT-traversed E2E connections.
+    if (this.isRelayListeningConfigured()) {
+      resolveRelayControlWsUrl(this.relayUrl!);
+      await this.ensureRelaySlot(db);
+      this.connectRelayListener();
+    }
+
+    // Load durable link generations and reconnect every non-refused outbound link across restarts.
+    const secrets = await listPeerLinkSecrets(db);
+    for (const link of secrets) {
+      this.linkGenerations.set(link.node, link.generation);
+      if (link.approvalState === "refused") {
+        continue;
+      }
+      if (!this.allowTalkMode && link.mode === "talk") {
+        continue;
+      }
+      if (link.direction === "outbound" && link.url && link.tokenSecret) {
+        this.outboundTargets.set(link.node, link);
+        this.dialOutbound(link);
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.rosterDebounceTimer) {
+      clearTimeout(this.rosterDebounceTimer);
+      this.rosterDebounceTimer = undefined;
+    }
+    for (const unsubscribe of this.unsubscribes.splice(0)) {
+      unsubscribe();
+    }
+    for (const timer of this.reconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reconnectTimers.clear();
+    this.reconnectAttempts.clear();
+    this.outboundTargets.clear();
+    this.lastRosterDigestByPeer.clear();
+
+    if (this.relayListenReconnectTimer) {
+      clearTimeout(this.relayListenReconnectTimer);
+      this.relayListenReconnectTimer = undefined;
+    }
+    if (this.relayListenPingTimer) {
+      clearInterval(this.relayListenPingTimer);
+      this.relayListenPingTimer = undefined;
+    }
+
+    for (const abortFn of [...this.pendingRelayAbortFns]) {
+      abortFn();
+    }
+    this.pendingRelayAbortFns.clear();
+    this.pendingRelaySessions.clear();
+    this.totalPreAuthBufferedBytes = 0;
+    const closing: Promise<void>[] = [];
+    if (this.relayListenWs) {
+      const listenWs = this.relayListenWs;
+      this.relayListenWs = undefined;
+      closing.push(closeWebSocketQuietly(listenWs, 1001, "gateway shutdown"));
+    }
+    for (const pendingWs of [...this.pendingRelayAccepts]) {
+      this.pendingRelayAccepts.delete(pendingWs);
+      closing.push(closeWebSocketQuietly(pendingWs, 1001, "gateway shutdown"));
+    }
+    for (const dialWs of [...this.pendingDialSockets]) {
+      this.pendingDialSockets.delete(dialWs);
+      closing.push(closeWebSocketQuietly(dialWs, 1001, "gateway shutdown"));
+    }
+    for (const [node, conn] of [...this.active.entries()]) {
+      this.active.delete(node);
+      this.cleanupConnectionState(conn, "gateway shutdown");
+      closing.push(closeWebSocketQuietly(conn.ws, 1001, "gateway shutdown"));
+    }
+    await Promise.allSettled(closing);
+    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+
+    try {
+      const db = await this.getDb();
+      await markAllPeerLinksDisconnected(db, this.now());
+    } catch {
+      // Best-effort during shutdown when DB may already be closing.
+    }
+  }
+
+  async listLinks(): Promise<PeerLinkRow[]> {
+    const db = await this.getDb();
+    return listPeerLinks(db);
+  }
+
+  /**
+   * Create (or rotate) an inbound pairing slot for a remote node and return the one-time
+   * pairing token. Only the SHA-256 hash is stored in SQLite. Defaults to `"talk"` mode
+   * (least privilege); pass `mode: "owner"` explicitly for same-owner machine links.
+   */
+  async createInboundLink(
+    node: string,
+    explicitToken?: string,
+    mode: PeerLinkMode = "owner",
+  ): Promise<{ link: PeerLinkRow; token: string }> {
+    this.assertModeAllowed(mode);
+    const normalized = node.trim().toLowerCase();
+    if (!isValidNodeName(normalized)) {
+      throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
+    }
+    const token = explicitToken?.trim() || generatePeerToken();
+    if (token.length < 16) {
+      throw new PeerLinkError(
+        "invalid_token",
+        "pairing token must be at least 16 characters",
+        400,
+      );
+    }
+    this.cancelReconnect(normalized);
+    this.outboundTargets.delete(normalized);
+    this.lastRosterDigestByPeer.delete(normalized);
+    const db = await this.getDb();
+    const link = await upsertPeerLink(db, {
+      node: normalized,
+      direction: "inbound",
+      mode,
+      approvalState: "approved",
+      token,
+      now: this.now(),
+    });
+    // Fence old generation BEFORE closing the previous socket so its close callback is inert.
+    this.linkGenerations.set(normalized, link.generation);
+    const existing = this.active.get(normalized);
+    if (existing) {
+      this.active.delete(normalized);
+      this.cleanupConnectionState(existing, "link rotated");
+      void closeWebSocketQuietly(existing.ws, 1000, "link rotated");
+    }
+    this.notifyRosterChanged();
+    return { link, token };
+  }
+
+  /**
+   * Configure an outbound persistent link to a peer Gateway URL (direct LAN, Tailscale, or
+   * future relay URL — identical identity & protocol) using its pairing/invite token, and
+   * immediately begin connecting with automatic reconnect.
+   */
+  async addOutboundLink(
+    node: string,
+    rawUrl: string,
+    token: string,
+    mode: PeerLinkMode = "owner",
+    options: {
+      approvalState?: PeerLinkApprovalState;
+      ownerName?: string;
+      fingerprint?: string;
+    } = {},
+  ): Promise<{ link: PeerLinkRow }> {
+    this.assertModeAllowed(mode);
+    const normalized = node.trim().toLowerCase();
+    if (!isValidNodeName(normalized)) {
+      throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
+    }
+    try {
+      resolvePeerTransportTarget(rawUrl);
+    } catch (error) {
+      throw new PeerLinkError(
+        "invalid_url",
+        redactPeerText(error instanceof Error ? error.message : "invalid peer URL"),
+        400,
+      );
+    }
+    const cleanToken = token.trim();
+    if (cleanToken.length < 16) {
+      throw new PeerLinkError(
+        "invalid_token",
+        "pairing token must be at least 16 characters",
+        400,
+      );
+    }
+    this.cancelReconnect(normalized);
+    this.lastRosterDigestByPeer.delete(normalized);
+    const db = await this.getDb();
+    const link = await upsertPeerLink(db, {
+      node: normalized,
+      url: rawUrl.trim(),
+      direction: "outbound",
+      mode,
+      approvalState: options.approvalState ?? "approved",
+      ownerName: options.ownerName,
+      fingerprint: options.fingerprint,
+      token: cleanToken,
+      now: this.now(),
+    });
+    // Fence old generation BEFORE closing the previous socket.
+    this.linkGenerations.set(normalized, link.generation);
+    const existing = this.active.get(normalized);
+    if (existing) {
+      this.active.delete(normalized);
+      this.cleanupConnectionState(existing, "link updated");
+      void closeWebSocketQuietly(existing.ws, 1000, "link updated");
+    }
+    const secret: PeerLinkSecretRecord = {
+      node: normalized,
+      url: rawUrl.trim(),
+      direction: "outbound",
+      mode: link.mode,
+      approvalState: link.approvalState,
+      ownerName: link.ownerName,
+      fingerprint: link.fingerprint,
+      generation: link.generation,
+      tokenHash: "",
+      tokenSecret: cleanToken,
+      status: "disconnected",
+      rosterSynced: false,
+      rosterRevision: 0,
+    };
+    this.outboundTargets.set(normalized, secret);
+    if (!this.stopped) {
+      this.dialOutbound(secret);
+    }
+    this.notifyRosterChanged();
+    return { link };
+  }
+
+  /**
+   * Create a single-use, expiring Talk-only (or Owner) invite token for another Nexus node.
+   * Returns a portable `inviteCode` suitable for `nexus link accept <invite>` over any
+   * reachable address (Tailscale, LAN, or future S7 relay).
+   */
+  async createInvite(input: {
+    node?: string;
+    mode?: PeerLinkMode;
+    expiresInMs?: number;
+    grants?: readonly PeerInviteGrantSpec[];
+    publicUrl?: string;
+    ownerName?: string;
+  }): Promise<{ invite: PeerInviteRow; token: string; inviteCode?: string }> {
+    const mode: PeerLinkMode = input.mode ?? (this.allowTalkMode ? "talk" : "owner");
+    this.assertModeAllowed(mode);
+    const normalized = input.node?.trim().toLowerCase() || (mode === "talk" ? "*" : "");
+    if (normalized !== "*" && !isValidNodeName(normalized)) {
+      throw new PeerLinkError("invalid_node", `invalid peer node name: ${input.node ?? ""}`, 400);
+    }
+    const grants = input.grants ?? [];
+    for (const grant of grants) {
+      if (grant.capabilities?.includes("session.hitl")) {
+        throw new PeerLinkError(
+          "forbidden",
+          "session.hitl is owner-only and cannot be bundled in a peer invite",
+          403,
+        );
+      }
+      if (mode === "talk" && grant.capabilities?.includes("thread.manage")) {
+        throw new PeerLinkError(
+          "forbidden",
+          "thread.manage is owner-only and cannot be bundled in a talk-only invite",
+          403,
+        );
+      }
+    }
+    const ownerName = input.ownerName?.trim() || this.localOwnerName;
+    const db = await this.getDb();
+    let invite: PeerInviteRow;
+    let token: string;
+    try {
+      ({ invite, token } = await createPeerInvite(db, {
+        node: normalized,
+        mode,
+        ownerName,
+        expiresInMs: input.expiresInMs,
+        grants: mode === "talk" ? grants : [],
+        now: this.now(),
+      }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.startsWith("thread not found:")) {
+        throw new PeerLinkError("not_found", msg, 404);
+      }
+      throw error;
+    }
+    const callerPublicUrl = input.publicUrl?.trim();
+    let advertiseUrl = callerPublicUrl;
+    if (!advertiseUrl && this.isRelayListeningConfigured()) {
+      const slot = await this.ensureRelaySlot(db);
+      advertiseUrl = formatRelayInviteUrl(this.relayUrl!, slot);
+    }
+    if (!advertiseUrl) {
+      advertiseUrl = this.publicUrl;
+    }
+    const inviteCode = advertiseUrl
+      ? encodePeerInviteCode({
+          v: PEER_PROTOCOL_VERSION,
+          node: this.localNodeName,
+          url: advertiseUrl,
+          token,
+          mode: invite.mode,
+          owner: ownerName,
+          fingerprint: this.localFingerprint,
+          expiresAt: invite.expiresAt,
+        })
+      : undefined;
+    return { invite, token, ...(inviteCode ? { inviteCode } : {}) };
+  }
+
+  async listInvites(): Promise<
+    Array<PeerInviteRow & { timeLeftMs: number; status: "active" | "expired" | "used" | "revoked" }>
+  > {
+    const db = await this.getDb();
+    const now = this.now();
+    const rows = await listPeerInvites(db);
+    return rows.map((inv) => {
+      const status: "active" | "expired" | "used" | "revoked" =
+        inv.revokedAt !== undefined
+          ? "revoked"
+          : inv.consumedAt !== undefined
+            ? "used"
+            : inv.expiresAt <= now
+              ? "expired"
+              : "active";
+      return {
+        ...inv,
+        timeLeftMs: status === "active" ? Math.max(0, inv.expiresAt - now) : 0,
+        status,
+      };
+    });
+  }
+
+  async revokeInvite(inviteId: string): Promise<boolean> {
+    const db = await this.getDb();
+    return revokePeerInvite(db, inviteId.trim(), this.now());
+  }
+
+  /**
+   * Read-only inspection on the inviter side (backs `POST /api/v1/peer/invite-preview`).
+   * NEVER consumes the single-use invite token.
+   */
+  async inspectInviteToken(token: string): Promise<
+    PeerInviteInspection & { machine: string; owner: string; fingerprint: string }
+  > {
+    const db = await this.getDb();
+    const res = await inspectInboundPeerInvite(db, token, this.now());
+    return {
+      ...res,
+      machine: this.localNodeName,
+      owner: res.ownerName ?? this.localOwnerName,
+      fingerprint: this.localFingerprint,
+    };
+  }
+
+  /**
+   * Preview a pasted invite code BEFORE accepting/committing (returns machine, owner, mode,
+   * fingerprint, expiry, and live status when reachable). Produces distinct machine-readable
+   * error codes for malformed (`invite_malformed`), expired (`invite_expired`), already-used
+   * (`invite_used`), and refused (`invite_refused`) invites.
+   */
+  async previewInvite(input: {
+    inviteCode: string;
+    probeRemote?: boolean;
+  }): Promise<PeerInvitePreviewResult> {
+    const decoded = decodePeerInviteCode(input.inviteCode);
+    if (!decoded) {
+      throw new PeerLinkError("invite_malformed", "malformed or incomplete peer invite code", 400);
+    }
+    const now = this.now();
+    if (decoded.expiresAt !== undefined && decoded.expiresAt <= now) {
+      throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
+    }
+    let owner = decoded.owner;
+    let fingerprint = decoded.fingerprint;
+    let mode = decoded.mode;
+    let expiresAt = decoded.expiresAt;
+    let timeLeftMs = expiresAt !== undefined ? Math.max(0, expiresAt - now) : undefined;
+
+    if (input.probeRemote !== false && !isRelayPeerUrl(decoded.url)) {
+      let previewUrl: string;
+      try {
+        const base = new URL(decoded.url.trim());
+        if (base.protocol === "ws:") base.protocol = "http:";
+        if (base.protocol === "wss:") base.protocol = "https:";
+        const cleanPath = base.pathname.replace(/\/api\/v1\/peer\/ws\/?$/, "").replace(/\/+$/, "");
+        base.pathname = `${cleanPath}/api/v1/peer/invite-preview`;
+        base.search = "";
+        previewUrl = base.toString();
+      } catch {
+        throw new PeerLinkError("invite_malformed", "peer invite contains an invalid URL", 400);
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4_000);
+      try {
+        const res = await fetch(previewUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: decoded.token }),
+          signal: controller.signal,
+        });
+        const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        const status = typeof data?.status === "string" ? data.status : undefined;
+        if (status === "expired") {
+          throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
+        }
+        if (status === "used") {
+          throw new PeerLinkError("invite_used", "peer invite has already been used", 409);
+        }
+        if (status === "refused") {
+          throw new PeerLinkError("invite_refused", "peer invite was refused or cancelled", 403);
+        }
+        if (status === "invalid" || (!res.ok && res.status === 400)) {
+          throw new PeerLinkError("invite_malformed", "peer invite is invalid", 400);
+        }
+        if (status === "valid") {
+          if (typeof data?.owner === "string" && data.owner.trim()) owner = data.owner.trim();
+          if (typeof data?.fingerprint === "string" && data.fingerprint.trim()) {
+            fingerprint = data.fingerprint.trim();
+          }
+          if (data?.mode === "owner" || data?.mode === "talk") mode = data.mode;
+          if (typeof data?.expiresAt === "number" && Number.isFinite(data.expiresAt)) {
+            expiresAt = data.expiresAt;
+            timeLeftMs = Math.max(0, expiresAt - now);
+          }
+        }
+      } catch (error) {
+        if (error instanceof PeerLinkError) throw error;
+        throw new PeerLinkError(
+          "peer_unreachable",
+          `could not reach ${decoded.node} to verify invite`,
+          503,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return {
+      machine: decoded.node,
+      ...(owner ? { owner } : {}),
+      mode,
+      ...(fingerprint ? { fingerprint } : {}),
+      url: redactPeerUrl(decoded.url),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(timeLeftMs !== undefined ? { timeLeftMs } : {}),
+      status: "valid",
+    };
+  }
+
+  /** Accept a portable invite code (or explicit `{ node, url, token }`) and connect outbound. */
+  async acceptInvite(input: {
+    inviteCode?: string;
+    node?: string;
+    url?: string;
+    token?: string;
+    mode?: PeerLinkMode;
+  }): Promise<{ link: PeerLinkRow }> {
+    let node = input.node?.trim().toLowerCase();
+    let url = input.url?.trim();
+    let token = input.token?.trim();
+    let mode: PeerLinkMode = input.mode ?? (this.allowTalkMode ? "talk" : "owner");
+    let ownerName: string | undefined;
+    let fingerprint: string | undefined;
+
+    if (input.inviteCode) {
+      const decoded = decodePeerInviteCode(input.inviteCode);
+      if (!decoded) {
+        throw new PeerLinkError("invite_malformed", "malformed peer invite code", 400);
+      }
+      if (decoded.expiresAt !== undefined && decoded.expiresAt <= this.now()) {
+        throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
+      }
+      node = node || decoded.node;
+      url = url || decoded.url;
+      token = token || decoded.token;
+      mode = input.mode ?? decoded.mode;
+      ownerName = decoded.owner;
+      fingerprint = decoded.fingerprint;
+    }
+
+    if (!node || !url || !token) {
+      throw new PeerLinkError(
+        "bad_request",
+        "accepting an invite requires inviteCode or node, url, and token",
+        400,
+      );
+    }
+    return this.addOutboundLink(node, url, token, mode, {
+      approvalState: mode === "owner" ? "approved" : "pending",
+      ownerName,
+      fingerprint,
+    });
+  }
+
+  /** Approve a pending Talk-only peer link so its grants and roster immediately take effect. */
+  async approveLink(node: string): Promise<PeerLinkRow> {
+    const normalized = node.trim().toLowerCase();
+    const db = await this.getDb();
+    const existing = await getPeerLink(db, normalized);
+    if (!existing) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    this.assertModeAllowed(existing.mode);
+    if (existing.direction !== "inbound") {
+      throw new PeerLinkError(
+        "forbidden",
+        `only the inviting host can approve pending link ${normalized}`,
+        403,
+      );
+    }
+    if (existing.approvalState === "refused") {
+      throw new PeerLinkError(
+        "link_refused",
+        `peer link ${normalized} was refused and cannot be approved; create a new invite`,
+        409,
+      );
+    }
+    const updated = await setPeerLinkApproval(db, normalized, "approved", {
+      expectedGeneration: existing.generation,
+      now: this.now(),
+    });
+    if (!updated) {
+      throw new PeerLinkError("conflict", `peer link ${normalized} changed during approval`, 409);
+    }
+    const conn = this.active.get(normalized);
+    if (conn && conn.generation === updated.generation) {
+      conn.approvalState = "approved";
+      this.sendFrame(conn.ws, {
+        t: "peer.approval",
+        state: "approved",
+        ownerName: this.localOwnerName,
+      });
+      this.lastRosterDigestByPeer.delete(normalized);
+      await this.pushLocalRosterTo(conn);
+      this.notifyPeerConnected(normalized);
+    }
+    await this.notifyLinkApproved(normalized);
+    this.notifyRosterChanged();
+    return updated;
+  }
+
+  /** Refuse a pending (or active) Talk-only peer link, revoking all grants and closing the socket. */
+  async refuseLink(node: string): Promise<PeerLinkRow> {
+    const normalized = node.trim().toLowerCase();
+    const db = await this.getDb();
+    const existing = await getPeerLink(db, normalized);
+    if (!existing) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    const revokedGrants = await revokeAllPeerGrants(db, normalized, this.now());
+    const updated = await setPeerLinkApproval(db, normalized, "refused", {
+      expectedGeneration: existing.generation,
+      now: this.now(),
+    });
+    if (!updated) {
+      throw new PeerLinkError("conflict", `peer link ${normalized} changed during refusal`, 409);
+    }
+    for (const grant of revokedGrants) {
+      await this.notifyGrantChanged({
+        node: normalized,
+        subjectKind: grant.subjectKind,
+        subjectId: grant.subjectId,
+      });
+    }
+    this.cancelReconnect(normalized);
+    this.outboundTargets.delete(normalized);
+    this.lastRosterDigestByPeer.delete(normalized);
+    const conn = this.active.get(normalized);
+    if (conn) {
+      conn.approvalState = "refused";
+      if (existing.direction === "inbound") {
+        this.sendFrame(conn.ws, {
+          t: "peer.approval",
+          state: "refused",
+          ownerName: this.localOwnerName,
+        });
+      }
+      this.active.delete(normalized);
+      this.cleanupConnectionState(conn, "link refused");
+      void closeWebSocketQuietly(conn.ws, 1008, "link refused");
+    }
+    this.notifyRosterChanged();
+    return updated;
+  }
+
+  /**
+   * Grant a Talk-only (or Owner) peer explicit revocable access to one local agent or thread.
+   * Rejects owner-only `session.hitl` and `thread.manage` capabilities fail-closed (`403`).
+   */
+  async grantPeerAccess(
+    node: string,
+    subjectKind: PeerGrantSubjectKind,
+    subjectId: string,
+    capabilities?: readonly PeerGrantCapability[],
+  ): Promise<PeerGrantRow> {
+    const normalized = node.trim().toLowerCase();
+    const cleanSubject = subjectId.trim();
+    if (!isValidNodeName(normalized) || !cleanSubject) {
+      throw new PeerLinkError("bad_request", "valid peer node and subjectId are required", 400);
+    }
+    const db = await this.getDb();
+    const link = await getPeerLink(db, normalized);
+    if (!link) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    this.assertModeAllowed(link.mode);
+    if (link.approvalState === "refused") {
+      throw new PeerLinkError("link_refused", `peer link ${normalized} was refused`, 409);
+    }
+    if (capabilities?.includes("session.hitl")) {
+      throw new PeerLinkError(
+        "forbidden",
+        "session.hitl is owner-only and cannot be granted to a peer",
+        403,
+      );
+    }
+    if (capabilities?.includes("thread.manage")) {
+      throw new PeerLinkError(
+        "forbidden",
+        "thread.manage is owner-only and cannot be granted to a talk peer",
+        403,
+      );
+    }
+    let threadId: string | undefined;
+    if (subjectKind === "agent") {
+      const exists = await db.execute({
+        sql: "SELECT 1 FROM identities WHERE agent_id = ? LIMIT 1",
+        args: [cleanSubject],
+      });
+      if (exists.rows.length === 0) {
+        throw new PeerLinkError("not_found", `local agent not found: ${cleanSubject}`, 404);
+      }
+    } else {
+      const threadRes = await db.execute({
+        sql: "SELECT thread_id FROM threads WHERE name = ? AND archived_at IS NULL LIMIT 1",
+        args: [cleanSubject],
+      });
+      const rawThreadId = threadRes.rows[0]?.thread_id;
+      threadId = typeof rawThreadId === "string" && rawThreadId.length > 0 ? rawThreadId : undefined;
+      if (!threadId) {
+        throw new PeerLinkError("not_found", `local thread not found: ${cleanSubject}`, 404);
+      }
+      const priorUnshared = await getPriorSharedThread(db, cleanSubject, normalized);
+      if (priorUnshared) {
+        throw new PeerLinkError(
+          "thread_unshared",
+          `thread ${cleanSubject} was unshared on link ${normalized} and cannot be re-shared; share a new thread instead`,
+          409,
+        );
+      }
+      const existingGrant = await getPeerGrant(db, normalized, "thread", cleanSubject);
+      if (existingGrant?.threadId && existingGrant.threadId !== threadId) {
+        throw new PeerLinkError(
+          "thread_identity_mismatch",
+          `thread grant ${cleanSubject} is pinned to ${existingGrant.threadId} and cannot be re-bound to ${threadId}`,
+          409,
+        );
+      }
+    }
+    const grant = await upsertPeerGrant(db, {
+      node: normalized,
+      subjectKind,
+      subjectId: cleanSubject,
+      ...(threadId ? { threadId } : {}),
+      capabilities,
+      now: this.now(),
+    });
+    await this.notifyGrantChanged({ node: normalized, subjectKind, subjectId: cleanSubject });
+    if (subjectKind === "agent") {
+      this.lastRosterDigestByPeer.delete(normalized);
+      await this.syncLocalRosterNow(true);
+    }
+    return grant;
+  }
+
+  /** Revoke ALL active agent & thread grants for `node` immediately while keeping the link intact. */
+  async revokeAllPeerAccess(node: string): Promise<number> {
+    const normalized = node.trim().toLowerCase();
+    const db = await this.getDb();
+    const link = await getPeerLink(db, normalized);
+    if (!link) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    const revoked = await revokeAllPeerGrants(db, normalized, this.now());
+    for (const item of revoked) {
+      await this.notifyGrantChanged({
+        node: normalized,
+        subjectKind: item.subjectKind,
+        subjectId: item.subjectId,
+      });
+    }
+    this.lastRosterDigestByPeer.delete(normalized);
+    await this.syncLocalRosterNow(true);
+    return revoked.length;
+  }
+
+  /** Revoke a peer's grant for one local agent or thread and immediately invalidate streams & roster. */
+  async revokePeerAccess(
+    node: string,
+    subjectKind: PeerGrantSubjectKind,
+    subjectId: string,
+  ): Promise<boolean> {
+    const normalized = node.trim().toLowerCase();
+    const cleanSubject = subjectId.trim();
+    const db = await this.getDb();
+    const revoked = await revokePeerGrant(db, normalized, subjectKind, cleanSubject, this.now());
+    if (revoked) {
+      await this.notifyGrantChanged({ node: normalized, subjectKind, subjectId: cleanSubject });
+    }
+    if (revoked && subjectKind === "agent") {
+      this.lastRosterDigestByPeer.delete(normalized);
+      await this.syncLocalRosterNow(true);
+    }
+    return revoked;
+  }
+
+  async listGrants(node?: string): Promise<PeerGrantRow[]> {
+    const db = await this.getDb();
+    return listPeerGrants(db, node?.trim().toLowerCase());
+  }
+
+  async removeLink(node: string): Promise<boolean> {
+    const normalized = node.trim().toLowerCase();
+    // Fence immediately so any in-flight async work from this link is inert.
+    this.linkGenerations.delete(normalized);
+    this.cancelReconnect(normalized);
+    this.outboundTargets.delete(normalized);
+    this.lastRosterDigestByPeer.delete(normalized);
+    const existing = this.active.get(normalized);
+    if (existing) {
+      this.active.delete(normalized);
+      this.cleanupConnectionState(existing, "link removed");
+      void closeWebSocketQuietly(existing.ws, 1000, "link removed");
+    }
+    const db = await this.getDb();
+    const deleted = await deletePeerLink(db, normalized);
+    if (deleted) {
+      this.notifyRosterChanged();
+    }
+    return deleted;
+  }
+
+  /**
+   * Handle an inbound HTTP Upgrade request targeting `/api/v1/peer/ws`.
+   * Authenticates the Bearer pairing/invite token and configured peer identity BEFORE
+   * completing the WebSocket handshake, fenced by the current link generation.
+   */
+  async handleUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): Promise<void> {
+    if (this.stopped) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+    const authHeader = typeof req.headers.authorization === "string"
+      ? req.headers.authorization.trim()
+      : "";
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+    const token = match?.[1]?.trim();
+    if (!token) {
+      rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+    const claimedNodeHeader = typeof req.headers["x-nexus-peer-node"] === "string"
+      ? req.headers["x-nexus-peer-node"].trim().toLowerCase()
+      : undefined;
+
+    const auth = await this.verifyInboundPeerAuth(token, claimedNodeHeader);
+    if (!auth.ok) {
+      rejectUpgrade(socket, auth.httpStatus, auth.httpText);
+      return;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      attachSocketErrorGuard(ws);
+      if (!this.allowTalkMode && auth.mode === "talk") {
+        void closeWebSocketQuietly(
+          ws,
+          4403,
+          "talk-only peer links are disabled by default; owner links only",
+        );
+        return;
+      }
+      if (this.stopped || !this.isCurrentGeneration(auth.node, auth.generation)) {
+        void closeWebSocketQuietly(ws, 1008, "link superseded");
+        return;
+      }
+      this.attachConnection(
+        auth.node,
+        auth.generation,
+        auth.mode,
+        auth.approvalState,
+        ws,
+        "inbound",
+        auth.claimedNode,
+      );
+    });
+  }
+
+  private async verifyInboundPeerAuth(
+    token: string,
+    claimedNode?: string,
+  ): Promise<InboundPeerAuthResult> {
+    if (this.stopped) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        httpText: "Service Unavailable",
+        wsCloseCode: 1001,
+        wsReason: "gateway stopped",
+      };
+    }
+    const cleanToken = token.trim();
+    if (!cleanToken) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        httpText: "Unauthorized",
+        wsCloseCode: 4401,
+        wsReason: "",
+      };
+    }
+    const cleanClaimedNode = claimedNode?.trim().toLowerCase() || undefined;
+
+    let link: PeerLinkSecretRecord | null;
+    try {
+      const db = await this.getDb();
+      link = await authenticateInboundPeerToken(db, cleanToken, cleanClaimedNode, this.now());
+    } catch {
+      return {
+        ok: false,
+        httpStatus: 503,
+        httpText: "Service Unavailable",
+        wsCloseCode: 1011,
+        wsReason: "auth store unavailable",
+      };
+    }
+    if (!link) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        httpText: "Unauthorized",
+        wsCloseCode: 4401,
+        wsReason: "",
+      };
+    }
+    if (link.approvalState === "refused") {
+      return {
+        ok: false,
+        httpStatus: 403,
+        httpText: "Forbidden",
+        wsCloseCode: 4403,
+        wsReason: "link refused",
+      };
+    }
+    if (!this.allowTalkMode && link.mode === "talk") {
+      return {
+        ok: false,
+        httpStatus: 403,
+        httpText: "Forbidden",
+        wsCloseCode: 4403,
+        wsReason: "talk-only peer links are disabled by default; owner links only",
+      };
+    }
+
+    // Re-check authoritative generation after async DB lookup so a concurrent rotation/delete wins.
+    const currentGen = this.linkGenerations.get(link.node);
+    if (currentGen !== undefined && link.generation < currentGen) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        httpText: "Unauthorized",
+        wsCloseCode: 4401,
+        wsReason: "",
+      };
+    }
+    // Verify persisted row still exists at this exact generation (e.g. concurrent delete).
+    let capturedApprovalState: PeerLinkApprovalState = link.approvalState;
+    try {
+      const db = await this.getDb();
+      const persisted = await getPeerLink(db, link.node);
+      if (!persisted || persisted.generation !== link.generation) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          httpText: "Unauthorized",
+          wsCloseCode: 4401,
+          wsReason: "",
+        };
+      }
+      if (persisted.approvalState === "refused") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          httpText: "Forbidden",
+          wsCloseCode: 4403,
+          wsReason: "link refused",
+        };
+      }
+      if (!this.allowTalkMode && persisted.mode === "talk") {
+        return {
+          ok: false,
+          httpStatus: 403,
+          httpText: "Forbidden",
+          wsCloseCode: 4403,
+          wsReason: "talk-only peer links are disabled by default; owner links only",
+        };
+      }
+      capturedApprovalState = persisted.approvalState;
+    } catch {
+      return {
+        ok: false,
+        httpStatus: 503,
+        httpText: "Service Unavailable",
+        wsCloseCode: 1011,
+        wsReason: "auth store unavailable",
+      };
+    }
+    this.linkGenerations.set(link.node, link.generation);
+    return {
+      ok: true,
+      node: link.node,
+      generation: link.generation,
+      mode: link.mode,
+      approvalState: capturedApprovalState,
+      claimedNode: cleanClaimedNode,
+    };
+  }
+
+  /** Send a border-checked RPC request over an active peer link and await its response. */
+  async callRpc<T = unknown>(
+    node: string,
+    method: string,
+    params: unknown,
+    timeoutMsOrOptions: number | { timeoutMs?: number; expectedGeneration?: number } = 15_000,
+  ): Promise<T> {
+    const timeoutMs =
+      typeof timeoutMsOrOptions === "number"
+        ? timeoutMsOrOptions
+        : (timeoutMsOrOptions?.timeoutMs ?? 15_000);
+    const expectedGeneration =
+      typeof timeoutMsOrOptions === "number"
+        ? undefined
+        : timeoutMsOrOptions?.expectedGeneration;
+    if (expectedGeneration !== undefined && !this.isCurrentGeneration(node, expectedGeneration)) {
+      throw new PeerLinkError(
+        "link_generation_mismatch",
+        `peer link ${node} generation changed before RPC ${method}`,
+        409,
+      );
+    }
+    const conn = this.active.get(node);
+    if (
+      !conn ||
+      conn.ws.readyState !== WebSocket.OPEN ||
+      !conn.handshakeComplete ||
+      !this.isCurrentGeneration(node, conn.generation)
+    ) {
+      throw new PeerLinkError(
+        "peer_unreachable",
+        `peer node ${node} is currently unreachable`,
+        503,
+      );
+    }
+    if (expectedGeneration !== undefined && conn.generation !== expectedGeneration) {
+      throw new PeerLinkError(
+        "link_generation_mismatch",
+        `peer link ${node} generation changed before RPC ${method}`,
+        409,
+      );
+    }
+    if (conn.approvalState !== "approved") {
+      throw new PeerLinkError(
+        "link_pending_approval",
+        `peer link ${node} is waiting for approval`,
+        403,
+      );
+    }
+    const id = `rpc_${randomUUID()}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        conn.pendingRpcs.delete(id);
+        reject(new PeerLinkError("peer_timeout", `peer RPC ${method} timed out on ${node}`, 504));
+      }, timeoutMs);
+      conn.pendingRpcs.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+      this.sendFrame(conn.ws, {
+        t: "rpc.request",
+        id,
+        method,
+        params,
+      });
+    });
+  }
+
+  /**
+   * Send a border-checked RPC request fenced to a specific link generation, refusing without
+   * sending if the active connection's `generation` does not match `expectedGeneration`.
+   */
+  callRpcForGeneration<T = unknown>(
+    node: string,
+    expectedGeneration: number,
+    method: string,
+    params: unknown,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    return this.callRpc<T>(node, method, params, { timeoutMs, expectedGeneration });
+  }
+
+  /** Open a multiplexed remote stream over an active peer link. */
+  openStream(
+    node: string,
+    kind: string,
+    params: unknown,
+    handlers: ClientStreamSubscription,
+  ): { streamId: string; close: (reason?: string) => void } {
+    const conn = this.active.get(node);
+    if (
+      !conn ||
+      conn.ws.readyState !== WebSocket.OPEN ||
+      !conn.handshakeComplete ||
+      !this.isCurrentGeneration(node, conn.generation)
+    ) {
+      throw new PeerLinkError(
+        "peer_unreachable",
+        `peer node ${node} is currently unreachable`,
+        503,
+      );
+    }
+    if (conn.approvalState !== "approved") {
+      throw new PeerLinkError(
+        "link_pending_approval",
+        `peer link ${node} is waiting for approval`,
+        403,
+      );
+    }
+    const streamId = `st_${randomUUID()}`;
+    conn.outboundStreams.set(streamId, handlers);
+    this.sendFrame(conn.ws, {
+      t: "stream.open",
+      streamId,
+      kind,
+      params,
+    });
+    return {
+      streamId,
+      close: (reason?: string) => {
+        if (conn.outboundStreams.delete(streamId) && conn.ws.readyState === WebSocket.OPEN) {
+          this.sendFrame(conn.ws, { t: "stream.close", streamId, reason });
+        }
+      },
+    };
+  }
+
+  /** Deliver a bus frame (DM / shared-channel post / membership change) over an active peer link. */
+  sendBusDeliver(
+    node: string,
+    frame: Omit<Extract<PeerFrame, { t: "bus.deliver" }>, "t">,
+  ): void {
+    const conn = this.active.get(node);
+    if (
+      !conn ||
+      conn.ws.readyState !== WebSocket.OPEN ||
+      !conn.handshakeComplete ||
+      !this.isCurrentGeneration(node, conn.generation)
+    ) {
+      throw new PeerLinkError(
+        "peer_unreachable",
+        `peer node ${node} is currently unreachable`,
+        503,
+      );
+    }
+    if (conn.approvalState !== "approved") {
+      throw new PeerLinkError(
+        "link_pending_approval",
+        `peer link ${node} is waiting for approval`,
+        403,
+      );
+    }
+    this.sendFrame(conn.ws, { t: "bus.deliver", ...frame });
+  }
+
+  /** Force an immediate grant-filtered local roster sync push to all connected peers. */
+  async syncLocalRosterNow(force = false): Promise<void> {
+    if (this.stopped) return;
+    const connected = [...this.active.values()].filter(
+      (conn) =>
+        conn.ws.readyState === WebSocket.OPEN &&
+        conn.handshakeComplete &&
+        conn.approvalState === "approved" &&
+        this.isCurrentGeneration(conn.node, conn.generation),
+    );
+    if (connected.length === 0) return;
+
+    const db = await this.getDb();
+    const allLocalAgents = await collectLocalAgentSnapshots(db);
+
+    for (const conn of connected) {
+      if (!this.isCurrentGeneration(conn.node, conn.generation)) continue;
+      const visibleAgents = await filterAgentsForPeer(
+        db,
+        conn.node,
+        conn.mode,
+        conn.approvalState,
+        allLocalAgents,
+      );
+      const digest = digestLocalRoster(visibleAgents);
+      if (!force && digest === this.lastRosterDigestByPeer.get(conn.node)) {
+        continue;
+      }
+      this.lastRosterDigestByPeer.set(conn.node, digest);
+      const revision = ++this.localRosterRevision;
+      this.sendFrame(conn.ws, {
+        t: "roster.snapshot",
+        node: this.localNodeName,
+        revision,
+        agents: visibleAgents,
+      });
+    }
+  }
+
+  private scheduleLocalRosterBroadcast(): void {
+    if (this.stopped || this.active.size === 0) return;
+    if (this.rosterDebounceTimer) return;
+    this.rosterDebounceTimer = setTimeout(() => {
+      this.rosterDebounceTimer = undefined;
+      void this.syncLocalRosterNow(false).catch(() => undefined);
+    }, this.rosterDebounceMs);
+  }
+
+  private isCurrentGeneration(node: string, generation: number): boolean {
+    return this.linkGenerations.get(node) === generation;
+  }
+
+  private isRelayListeningConfigured(): boolean {
+    return Boolean(this.relayUrl && this.relayToken);
+  }
+
+  private async ensureRelaySlot(db: Client): Promise<string> {
+    if (this.relaySlot) return this.relaySlot;
+    if (!this.relaySlotPromise) {
+      this.relaySlotPromise = getOrCreatePeerRelaySlot(db, this.now())
+        .then((slot) => {
+          this.relaySlot = slot;
+          return slot;
+        })
+        .finally(() => {
+          this.relaySlotPromise = undefined;
+        });
+    }
+    return this.relaySlotPromise;
+  }
+
+  private connectRelayListener(): void {
+    if (this.stopped || !this.relayUrl || !this.relayToken || !this.relaySlot) {
+      return;
+    }
+    if (
+      this.relayListenWs &&
+      (this.relayListenWs.readyState === WebSocket.OPEN ||
+        this.relayListenWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    if (this.relayListenReconnectTimer) {
+      clearTimeout(this.relayListenReconnectTimer);
+      this.relayListenReconnectTimer = undefined;
+    }
+
+    let controlUrl: string;
+    try {
+      controlUrl = resolveRelayControlWsUrl(this.relayUrl);
+    } catch {
+      return;
+    }
+
+    const ws = new WebSocket(controlUrl, {
+      headers: {
+        [RELAY_ROLE_HEADER]: "listen",
+        [RELAY_SLOT_HEADER]: this.relaySlot,
+        authorization: `Bearer ${this.relayToken}`,
+      },
+      maxPayload: MAX_PEER_FRAME_BYTES,
+    });
+    attachSocketErrorGuard(ws);
+    this.relayListenWs = ws;
+    const previousAttempt = this.relayListenAttempt;
+    let upgradeStatusCode: number | undefined;
+    let lastActivityAt = this.now();
+    let pingTimer: ReturnType<typeof setInterval> | undefined;
+
+    const clearPingTimer = () => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        if (this.relayListenPingTimer === pingTimer) {
+          this.relayListenPingTimer = undefined;
+        }
+        pingTimer = undefined;
+      }
+    };
+
+    ws.once("open", () => {
+      if (this.stopped || this.relayListenWs !== ws) {
+        void closeWebSocketQuietly(ws, 1001, "gateway shutdown");
+        return;
+      }
+      this.relayListenAttempt = 0;
+      lastActivityAt = this.now();
+      pingTimer = setInterval(() => {
+        if (this.stopped || this.relayListenWs !== ws) {
+          clearPingTimer();
+          return;
+        }
+        if (this.now() - lastActivityAt > this.relayListenIdleTimeoutMs) {
+          ws.terminate();
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.ping();
+          } catch {
+            ws.terminate();
+          }
+        }
+      }, this.relayListenPingIntervalMs);
+      pingTimer.unref?.();
+      this.relayListenPingTimer = pingTimer;
+    });
+
+    ws.on("ping", () => {
+      lastActivityAt = this.now();
+    });
+    ws.on("pong", () => {
+      lastActivityAt = this.now();
+    });
+
+    ws.on("message", (raw, isBinary) => {
+      lastActivityAt = this.now();
+      if (isBinary || this.stopped || this.relayListenWs !== ws) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawDataToBuffer(raw).toString("utf8"));
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const msg = parsed as { t?: unknown; session?: unknown };
+      if (
+        msg.t === "relay.incoming" &&
+        typeof msg.session === "string" &&
+        RELAY_SESSION_ID_REGEX.test(msg.session)
+      ) {
+        void this.handleRelayIncoming(msg.session);
+      }
+    });
+
+    ws.on("error", (err) => {
+      const status = parseUpgradeHttpStatus(err);
+      if (status !== undefined) {
+        upgradeStatusCode = status;
+      }
+      // Close handler manages cleanup and reconnect scheduling.
+    });
+
+    ws.once("close", (code, reason) => {
+      clearPingTimer();
+      if (this.relayListenPingTimer && this.relayListenWs === ws) {
+        clearInterval(this.relayListenPingTimer);
+        this.relayListenPingTimer = undefined;
+      }
+      if (this.relayListenWs === ws) {
+        this.relayListenWs = undefined;
+      }
+      if (this.stopped) return;
+      if (code === RELAY_CLOSE_MEMBER_REVOKED || upgradeStatusCode === 401) {
+        const detail = reason.toString("utf8").trim();
+        process.stderr.write(
+          `[gateway:peer-relay] relay listener rejected or revoked (code=${code}${
+            upgradeStatusCode !== undefined ? `, http=${upgradeStatusCode}` : ""
+          }${detail ? `, reason=${redactPeerText(detail)}` : ""}); auto-reconnect disabled\n`,
+        );
+        return;
+      }
+      if (
+        code === RELAY_CLOSE_BUFFER_OVERFLOW ||
+        code === RELAY_CLOSE_RATE_LIMITED ||
+        code === RELAY_CLOSE_SLOT_REPLACED
+      ) {
+        // Ensure rapid post-open closes (4413/4429/4409) advance backoff instead of resetting to 0.
+        this.relayListenAttempt = Math.max(this.relayListenAttempt, previousAttempt + 1);
+      }
+      this.scheduleRelayListenReconnect();
+    });
+  }
+
+  private scheduleRelayListenReconnect(): void {
+    if (
+      this.stopped ||
+      this.relayListenReconnectTimer ||
+      !this.isRelayListeningConfigured() ||
+      !this.relaySlot
+    ) {
+      return;
+    }
+    const attempt = this.relayListenAttempt;
+    this.relayListenAttempt = attempt + 1;
+    const baseDelay = Math.min(
+      this.reconnectMaxMs,
+      this.reconnectInitialMs * Math.pow(2, Math.min(attempt, 6)),
+    );
+    const delay = Math.max(10, Math.floor(baseDelay * (0.5 + Math.random() * 0.5)));
+    this.relayListenReconnectTimer = setTimeout(() => {
+      this.relayListenReconnectTimer = undefined;
+      if (!this.stopped) {
+        this.connectRelayListener();
+      }
+    }, delay);
+    this.relayListenReconnectTimer.unref?.();
+  }
+
+  private async handleRelayIncoming(sessionId: string): Promise<void> {
+    if (this.stopped || !this.relayUrl || !this.relayToken) return;
+    if (this.pendingRelaySessions.has(sessionId)) return;
+    if (this.pendingRelaySessions.size >= this.maxPendingRelayAccepts) return;
+
+    let controlUrl: string;
+    try {
+      controlUrl = resolveRelayControlWsUrl(this.relayUrl);
+    } catch {
+      return;
+    }
+
+    this.pendingRelaySessions.add(sessionId);
+    let channelReservedBytes = 0;
+    const channelBudget: PendingInboundByteBudget = {
+      tryReserve: (bytes: number): boolean => {
+        if (bytes < 0) return false;
+        if (channelReservedBytes + bytes > this.maxPreAuthBytesPerChannel) {
+          return false;
+        }
+        if (this.totalPreAuthBufferedBytes + bytes > this.maxTotalPreAuthBytes) {
+          return false;
+        }
+        channelReservedBytes += bytes;
+        this.totalPreAuthBufferedBytes += bytes;
+        return true;
+      },
+      release: (bytes: number): void => {
+        if (bytes <= 0 || channelReservedBytes <= 0) return;
+        const delta = Math.min(bytes, channelReservedBytes);
+        channelReservedBytes -= delta;
+        this.totalPreAuthBufferedBytes = Math.max(0, this.totalPreAuthBufferedBytes - delta);
+      },
+    };
+    const releaseAllChannelBytes = () => {
+      if (channelReservedBytes > 0) {
+        this.totalPreAuthBufferedBytes = Math.max(
+          0,
+          this.totalPreAuthBufferedBytes - channelReservedBytes,
+        );
+        channelReservedBytes = 0;
+      }
+    };
+    let admissionReleased = false;
+    const releaseAdmission = () => {
+      if (admissionReleased) return;
+      admissionReleased = true;
+      this.pendingRelaySessions.delete(sessionId);
+      releaseAllChannelBytes();
+    };
+
+    const ws = new WebSocket(controlUrl, {
+      headers: {
+        [RELAY_ROLE_HEADER]: "accept",
+        [RELAY_SESSION_HEADER]: sessionId,
+        authorization: `Bearer ${this.relayToken}`,
+      },
+      maxPayload: MAX_PEER_FRAME_BYTES,
+    });
+    attachSocketErrorGuard(ws);
+    this.pendingRelayAccepts.add(ws);
+
+    // Attach the raw frame reader synchronously at socket creation so a responder-bound
+    // `e2e.hello` coalesced with the relay's 101 response or arriving in the open tick
+    // cannot be missed across the await-open handoff.
+    const earlyFrames: BufferedRawFrame[] = [];
+    let earlyOverflow = false;
+    let earlyReaderDetached = false;
+    const onEarlyMessage = (raw: RawData, isBinary: boolean) => {
+      if (earlyOverflow || earlyReaderDetached) return;
+      const data = rawDataToBuffer(raw);
+      if (
+        earlyFrames.length >= E2E_MAX_PENDING_INBOUND_FRAMES ||
+        !channelBudget.tryReserve(data.byteLength)
+      ) {
+        earlyOverflow = true;
+        earlyFrames.length = 0;
+        releaseAllChannelBytes();
+        void closeWebSocketQuietly(ws, E2E_CLOSE_BUFFER_OVERFLOW, "pre-auth buffer limit exceeded");
+        return;
+      }
+      earlyFrames.push({ data, isBinary });
+    };
+    ws.on("message", onEarlyMessage);
+    const consumeEarlyFrames = (): BufferedRawFrame[] => {
+      if (!earlyReaderDetached) {
+        earlyReaderDetached = true;
+        ws.removeListener("message", onEarlyMessage);
+      }
+      const drained = earlyFrames.splice(0);
+      for (const frame of drained) {
+        channelBudget.release(frame.data.byteLength);
+      }
+      return drained;
+    };
+
+    let acceptCloseCode: number | undefined;
+    let acceptUpgradeStatus: number | undefined;
+    const opened = await new Promise<boolean>((resolve) => {
+      let openSettled = false;
+      const openTimer = setTimeout(() => {
+        if (openSettled) return;
+        openSettled = true;
+        cleanupOpen();
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+        resolve(false);
+      }, this.relayAcceptOpenTimeoutMs);
+      openTimer.unref?.();
+
+      const cleanupOpen = () => {
+        clearTimeout(openTimer);
+        this.pendingRelayAbortFns.delete(abortOpening);
+        ws.removeListener("open", onOpen);
+        ws.removeListener("close", onClose);
+        ws.removeListener("error", onError);
+      };
+      const abortOpening = () => {
+        if (openSettled) return;
+        openSettled = true;
+        cleanupOpen();
+        resolve(false);
+      };
+      const onOpen = () => {
+        if (openSettled) return;
+        openSettled = true;
+        cleanupOpen();
+        resolve(true);
+      };
+      const onClose = (code: number) => {
+        if (openSettled) return;
+        openSettled = true;
+        acceptCloseCode = code;
+        cleanupOpen();
+        resolve(false);
+      };
+      const onError = (err: Error) => {
+        if (openSettled) return;
+        openSettled = true;
+        const status = parseUpgradeHttpStatus(err);
+        if (status !== undefined) {
+          acceptUpgradeStatus = status;
+        }
+        cleanupOpen();
+        resolve(false);
+      };
+      this.pendingRelayAbortFns.add(abortOpening);
+      ws.once("open", onOpen);
+      ws.once("close", onClose);
+      ws.once("error", onError);
+    });
+
+    if (!opened || earlyOverflow) {
+      consumeEarlyFrames();
+      this.pendingRelayAccepts.delete(ws);
+      releaseAdmission();
+      if (acceptCloseCode === RELAY_CLOSE_MEMBER_REVOKED || acceptUpgradeStatus === 401) {
+        process.stderr.write(
+          `[gateway:peer-relay] relay accept rejected or revoked for session ${sessionId} (${
+            acceptCloseCode ?? acceptUpgradeStatus
+          })\n`,
+        );
+      }
+      return;
+    }
+    if (this.stopped) {
+      consumeEarlyFrames();
+      this.pendingRelayAccepts.delete(ws);
+      releaseAdmission();
+      void closeWebSocketQuietly(ws, 1001, "gateway shutdown");
+      return;
+    }
+
+    let handshakeCloseCode: number | undefined;
+    const trackHandshakeClose = (code: number) => {
+      handshakeCloseCode = code;
+    };
+    ws.once("close", trackHandshakeClose);
+
+    let encrypted: EncryptedPeerSocket;
+    try {
+      encrypted = await acceptEncryptedPeerSocket(ws, {
+        candidatePsks: async () => {
+          const db = await this.getDb();
+          return listInboundPeerCandidatePsks(db, this.now());
+        },
+        handshakeTimeoutMs: this.e2eHandshakeTimeoutMs,
+        maxFrameBytes: MAX_PEER_FRAME_BYTES,
+        maxPendingInboundFrames: E2E_MAX_PENDING_INBOUND_FRAMES,
+        maxPendingInboundBytes: this.maxPreAuthBytesPerChannel,
+        pendingByteBudget: channelBudget,
+        consumePrebufferedFrames: consumeEarlyFrames,
+      });
+    } catch {
+      consumeEarlyFrames();
+      ws.removeListener("close", trackHandshakeClose);
+      this.pendingRelayAccepts.delete(ws);
+      releaseAdmission();
+      if (handshakeCloseCode === RELAY_CLOSE_MEMBER_REVOKED) {
+        process.stderr.write(
+          `[gateway:peer-relay] relay accept closed during E2E handshake for session ${sessionId}: member revoked (4401)\n`,
+        );
+      }
+      return;
+    }
+
+    ws.removeListener("close", trackHandshakeClose);
+    this.pendingRelayAccepts.delete(ws);
+    attachSocketErrorGuard(encrypted);
+
+    if (this.stopped || encrypted.readyState !== WebSocket.OPEN) {
+      releaseAdmission();
+      void closeWebSocketQuietly(encrypted, 1001, "gateway shutdown");
+      return;
+    }
+
+    this.pendingRelayAccepts.add(encrypted);
+    const queuedPostAuthFrames: RawData[] = [];
+    let authStarted = false;
+    let authSettled = false;
+
+    const cleanupAuth = () => {
+      if (authSettled) return;
+      authSettled = true;
+      clearTimeout(authTimer);
+      encrypted.removeListener("message", onPreAuthMessage);
+      encrypted.removeListener("close", onPreAuthClose);
+      encrypted.removeListener("error", onPreAuthError);
+      this.pendingRelayAccepts.delete(encrypted);
+      queuedPostAuthFrames.length = 0;
+      releaseAdmission();
+    };
+
+    const authTimer = setTimeout(() => {
+      if (authSettled) return;
+      cleanupAuth();
+      void closeWebSocketQuietly(encrypted, 4408, "peer auth timeout");
+    }, this.e2eHandshakeTimeoutMs);
+    authTimer.unref?.();
+
+    const onPreAuthClose = () => {
+      if (authSettled) return;
+      cleanupAuth();
+    };
+    const onPreAuthError = () => {
+      if (authSettled) return;
+      cleanupAuth();
+    };
+
+    const onPreAuthMessage = (raw: RawData) => {
+      if (authSettled) return;
+      if (authStarted) {
+        const frameLen = rawDataToBuffer(raw).byteLength;
+        if (queuedPostAuthFrames.length >= 64 || !channelBudget.tryReserve(frameLen)) {
+          cleanupAuth();
+          void closeWebSocketQuietly(
+            encrypted,
+            E2E_CLOSE_BUFFER_OVERFLOW,
+            "pre-auth buffer limit exceeded",
+          );
+          return;
+        }
+        queuedPostAuthFrames.push(raw);
+        return;
+      }
+      authStarted = true;
+
+      const buf = rawDataToBuffer(raw);
+      const authFrame = parsePeerAuthFrame(buf);
+      if (!authFrame) {
+        cleanupAuth();
+        void closeWebSocketQuietly(encrypted, 4401, "");
+        return;
+      }
+
+      void this.verifyInboundPeerAuth(authFrame.token, authFrame.node)
+        .then((auth) => {
+          if (authSettled) return;
+          const framesToReplay = queuedPostAuthFrames.splice(0);
+          cleanupAuth();
+          if (this.stopped || encrypted.readyState !== WebSocket.OPEN) {
+            void closeWebSocketQuietly(encrypted, 1001, "gateway shutdown");
+            return;
+          }
+          if (!auth.ok) {
+            void closeWebSocketQuietly(encrypted, auth.wsCloseCode, auth.wsReason);
+            return;
+          }
+          if (!this.isCurrentGeneration(auth.node, auth.generation)) {
+            void closeWebSocketQuietly(encrypted, 1008, "link superseded");
+            return;
+          }
+          this.attachConnection(
+            auth.node,
+            auth.generation,
+            auth.mode,
+            auth.approvalState,
+            encrypted,
+            "inbound",
+            auth.claimedNode,
+          );
+          if (this.active.get(auth.node)?.ws === encrypted) {
+            for (const queued of framesToReplay) {
+              if (this.active.get(auth.node)?.ws !== encrypted) break;
+              encrypted.emit("message", queued);
+            }
+          }
+        })
+        .catch(() => {
+          if (authSettled) return;
+          cleanupAuth();
+          void closeWebSocketQuietly(encrypted, 1011, "peer auth error");
+        });
+    };
+
+    encrypted.on("message", onPreAuthMessage);
+    encrypted.once("close", onPreAuthClose);
+    encrypted.once("error", onPreAuthError);
+  }
+
+  private dialOutbound(link: PeerLinkSecretRecord): void {
+    const gen = link.generation;
+    if (
+      this.stopped ||
+      (!this.allowTalkMode && link.mode === "talk") ||
+      !link.url ||
+      !link.tokenSecret ||
+      !this.isCurrentGeneration(link.node, gen)
+    ) {
+      return;
+    }
+    const target = this.outboundTargets.get(link.node);
+    if (!target || target.generation !== gen) return;
+    this.clearReconnectTimer(link.node);
+
+    let resolved: ReturnType<typeof resolvePeerTransportTarget>;
+    try {
+      resolved = resolvePeerTransportTarget(link.url);
+    } catch (error) {
+      this.markDialStatus(link.node, gen, "error", {
+        lastError: redactPeerText(error instanceof Error ? error.message : "invalid peer URL"),
+      });
+      return;
+    }
+
+    this.markDialStatus(link.node, gen, "connecting", { resetRosterSync: true });
+
+    const isRelay = resolved.kind === "relay";
+    const ws = new WebSocket(resolved.wsUrl, {
+      headers:
+        resolved.kind === "relay"
+          ? {
+              [RELAY_ROLE_HEADER]: "connect",
+              [RELAY_SLOT_HEADER]: resolved.slot,
+            }
+          : {
+              authorization: `Bearer ${link.tokenSecret}`,
+              "x-nexus-peer-node": this.localNodeName,
+            },
+      maxPayload: MAX_PEER_FRAME_BYTES,
+    });
+    attachSocketErrorGuard(ws);
+    this.pendingDialSockets.add(ws);
+    let attached = false;
+
+    const earlyFrames: BufferedRawFrame[] = [];
+    let earlyOverflow = false;
+    let earlyBytes = 0;
+    let earlyDetached = false;
+    const onEarlyMessage = (raw: RawData, isBinary: boolean) => {
+      if (earlyOverflow || earlyDetached) return;
+      const data = rawDataToBuffer(raw);
+      if (
+        earlyFrames.length >= E2E_MAX_PENDING_INBOUND_FRAMES ||
+        earlyBytes + data.byteLength > this.maxPreAuthBytesPerChannel
+      ) {
+        earlyOverflow = true;
+        earlyFrames.length = 0;
+        earlyBytes = 0;
+        void closeWebSocketQuietly(ws, E2E_CLOSE_BUFFER_OVERFLOW, "pre-auth buffer limit exceeded");
+        return;
+      }
+      earlyBytes += data.byteLength;
+      earlyFrames.push({ data, isBinary });
+    };
+    ws.on("message", onEarlyMessage);
+    const consumeEarlyFrames = (): BufferedRawFrame[] => {
+      if (!earlyDetached) {
+        earlyDetached = true;
+        ws.removeListener("message", onEarlyMessage);
+      }
+      earlyBytes = 0;
+      return earlyFrames.splice(0);
+    };
+
+    const completeAttach = (peerWs: PeerSocket) => {
+      attached = true;
+      this.attachConnection(link.node, gen, link.mode, link.approvalState, peerWs, "outbound");
+    };
+
+    ws.once("open", () => {
+      const currentTarget = this.outboundTargets.get(link.node);
+      if (
+        earlyOverflow ||
+        this.stopped ||
+        !this.isCurrentGeneration(link.node, gen) ||
+        !currentTarget ||
+        currentTarget.generation !== gen
+      ) {
+        consumeEarlyFrames();
+        this.pendingDialSockets.delete(ws);
+        void closeWebSocketQuietly(ws, 1000, "link superseded");
+        return;
+      }
+      if (!isRelay) {
+        const prebuffered = consumeEarlyFrames();
+        this.pendingDialSockets.delete(ws);
+        completeAttach(ws);
+        if (this.active.get(link.node)?.ws === ws) {
+          for (const frame of prebuffered) {
+            if (this.active.get(link.node)?.ws !== ws) break;
+            ws.emit("message", frame.data);
+          }
+        }
+        return;
+      }
+      const psk = hashPeerTokenRaw(link.tokenSecret!);
+      void connectEncryptedPeerSocket(ws, {
+        psk,
+        handshakeTimeoutMs: this.e2eHandshakeTimeoutMs,
+        maxFrameBytes: MAX_PEER_FRAME_BYTES,
+        maxPendingInboundFrames: E2E_MAX_PENDING_INBOUND_FRAMES,
+        maxPendingInboundBytes: this.maxPreAuthBytesPerChannel,
+        consumePrebufferedFrames: consumeEarlyFrames,
+      })
+        .then((encrypted) => {
+          psk.fill(0);
+          this.pendingDialSockets.delete(ws);
+          attachSocketErrorGuard(encrypted);
+          const latestTarget = this.outboundTargets.get(link.node);
+          if (
+            this.stopped ||
+            !this.isCurrentGeneration(link.node, gen) ||
+            !latestTarget ||
+            latestTarget.generation !== gen ||
+            encrypted.readyState !== WebSocket.OPEN
+          ) {
+            void closeWebSocketQuietly(encrypted, 1000, "link superseded");
+            return;
+          }
+          encrypted.send(
+            JSON.stringify({
+              t: "peer.auth",
+              node: this.localNodeName,
+              token: link.tokenSecret!,
+            }),
+          );
+          completeAttach(encrypted);
+        })
+        .catch((error) => {
+          psk.fill(0);
+          consumeEarlyFrames();
+          this.pendingDialSockets.delete(ws);
+          if (attached || this.stopped || !this.isCurrentGeneration(link.node, gen)) return;
+          this.markDialStatus(link.node, gen, "error", {
+            lastError: redactPeerText(
+              error instanceof Error ? error.message : "e2e handshake failed",
+            ),
+            resetRosterSync: true,
+          });
+        });
+    });
+
+    ws.on("error", (error) => {
+      if (attached || !this.isCurrentGeneration(link.node, gen)) return;
+      this.markDialStatus(link.node, gen, "error", {
+        lastError: redactPeerText(error.message || "peer connection error"),
+        resetRosterSync: true,
+      });
+    });
+
+    ws.once("close", (code, reason) => {
+      consumeEarlyFrames();
+      this.pendingDialSockets.delete(ws);
+      if (attached || !this.isCurrentGeneration(link.node, gen)) return;
+      const relayCloseMessage = describeRelayCloseReason(code, reason);
+      void this.markStatusBestEffort(link.node, gen, "disconnected", {
+        ...(relayCloseMessage ? { lastError: relayCloseMessage } : {}),
+        resetRosterSync: true,
+      }).then((updated) => {
+        if (updated) this.notifyRosterChanged();
+      });
+      this.scheduleReconnect(link.node, gen);
+    });
+  }
+
+  private attachConnection(
+    node: string,
+    generation: number,
+    mode: PeerLinkMode,
+    approvalState: PeerLinkApprovalState,
+    ws: PeerSocket,
+    direction: "inbound" | "outbound",
+    claimedRemoteNode?: string,
+  ): void {
+    attachSocketErrorGuard(ws);
+    if (!this.allowTalkMode && mode === "talk") {
+      void closeWebSocketQuietly(
+        ws,
+        4403,
+        "talk-only peer links are disabled by default; owner links only",
+      );
+      return;
+    }
+    if (this.stopped || !this.isCurrentGeneration(node, generation)) {
+      void closeWebSocketQuietly(ws, 1008, "link superseded");
+      return;
+    }
+    const previous = this.active.get(node);
+    if (previous && previous.ws !== ws) {
+      this.active.delete(node);
+      this.cleanupConnectionState(previous, "replaced by newer connection");
+      void closeWebSocketQuietly(previous.ws, 1000, "replaced");
+    }
+
+    const conn: ActivePeerConnection = {
+      node,
+      generation,
+      mode,
+      approvalState,
+      ws,
+      direction,
+      remoteNodeId: claimedRemoteNode,
+      handshakeComplete: false,
+      controlChain: Promise.resolve(),
+      lastActivityAt: this.now(),
+      pendingRpcs: new Map(),
+      outboundStreams: new Map(),
+      inboundStreams: new Map(),
+    };
+    this.active.set(node, conn);
+
+    conn.pingTimer = setInterval(() => {
+      if (
+        this.stopped ||
+        this.active.get(node) !== conn ||
+        !this.isCurrentGeneration(node, generation)
+      ) {
+        clearInterval(conn.pingTimer);
+        return;
+      }
+      if (this.now() - conn.lastActivityAt > this.pingIntervalMs * 2 + 1_000) {
+        ws.terminate();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        this.sendFrame(ws, { t: "peer.ping", ts: this.now() });
+      }
+    }, this.pingIntervalMs);
+
+    ws.on("message", (raw) => {
+      if (!this.isCurrentGeneration(node, generation) || this.active.get(node) !== conn) {
+        return;
+      }
+      conn.lastActivityAt = this.now();
+      const buf = typeof raw === "string" || Buffer.isBuffer(raw)
+        ? raw
+        : Array.isArray(raw)
+          ? Buffer.concat(raw)
+          : Buffer.from(raw);
+      const frame = parsePeerFrame(buf);
+      if (!frame) {
+        void closeWebSocketQuietly(ws, 1008, "invalid peer frame");
+        return;
+      }
+      if (frame.t === "peer.hello" || frame.t === "peer.welcome" || frame.t === "peer.approval") {
+        conn.controlChain = conn.controlChain
+          .then(() => this.handleFrame(conn, frame))
+          .catch(() => undefined);
+      } else {
+        void conn.controlChain
+          .then(() => this.handleFrame(conn, frame))
+          .catch(() => undefined);
+      }
+    });
+
+    ws.on("error", () => {
+      // Close event handles cleanup and reconnect scheduling.
+    });
+
+    ws.once("close", (code, reason) => {
+      const wasActive = this.active.get(node) === conn;
+      if (wasActive) {
+        this.active.delete(node);
+      }
+      this.cleanupConnectionState(conn, "peer link disconnected");
+      if (wasActive && !this.stopped && this.isCurrentGeneration(node, generation)) {
+        this.lastRosterDigestByPeer.delete(node);
+        const relayCloseMessage = describeRelayCloseReason(code, reason);
+        void this.markStatusBestEffort(node, generation, "disconnected", {
+          ...(relayCloseMessage ? { lastError: relayCloseMessage } : {}),
+          resetRosterSync: true,
+        }).then((updated) => {
+          // Remote agents stay in SQLite and project as `presence: "unreachable"`.
+          if (updated) this.notifyRosterChanged();
+        });
+        const target = this.outboundTargets.get(node);
+        if (direction === "outbound" && target && target.generation === generation) {
+          this.scheduleReconnect(node, generation);
+        }
+      }
+    });
+
+    if (direction === "outbound") {
+      this.sendFrame(ws, {
+        t: "peer.hello",
+        version: PEER_PROTOCOL_VERSION,
+        node: this.localNodeName,
+        ownerName: this.localOwnerName,
+        fingerprint: this.localFingerprint,
+        capabilities: [...DEFAULT_PEER_CAPABILITIES],
+      });
+    }
+  }
+
+  private async handleFrame(conn: ActivePeerConnection, frame: PeerFrame): Promise<void> {
+    if (
+      this.stopped ||
+      this.active.get(conn.node) !== conn ||
+      !this.isCurrentGeneration(conn.node, conn.generation)
+    ) {
+      return;
+    }
+
+    switch (frame.t) {
+      case "peer.hello": {
+        if (!this.allowTalkMode && conn.mode === "talk") {
+          this.active.delete(conn.node);
+          this.cleanupConnectionState(conn, "talk-only peer links are disabled");
+          void closeWebSocketQuietly(
+            conn.ws,
+            4403,
+            "talk-only peer links are disabled by default; owner links only",
+          );
+          return;
+        }
+        if (conn.direction !== "inbound") {
+          void closeWebSocketQuietly(conn.ws, 1008, "unexpected peer.hello on outbound link");
+          return;
+        }
+        // Strict configured peer identity binding across authenticated pairing & negotiated node.
+        if (frame.node !== conn.node) {
+          void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
+          return;
+        }
+        conn.remoteNodeId = frame.node;
+        conn.handshakeComplete = true;
+        const db = await this.getDb();
+        if (frame.ownerName || frame.fingerprint) {
+          await setPeerLinkMetadata(db, conn.node, {
+            ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
+            ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
+            expectedGeneration: conn.generation,
+            now: this.now(),
+          });
+        }
+        this.sendFrame(conn.ws, {
+          t: "peer.welcome",
+          version: PEER_PROTOCOL_VERSION,
+          node: this.localNodeName,
+          ownerName: this.localOwnerName,
+          fingerprint: this.localFingerprint,
+          approvalState: conn.approvalState,
+          capabilities: [...DEFAULT_PEER_CAPABILITIES],
+        });
+        // Keep `roster_synced = 0` until the current connection commits a fresh snapshot.
+        await this.markStatusBestEffort(conn.node, conn.generation, "connected", {
+          remoteNodeId: frame.node,
+          lastError: null,
+          resetRosterSync: true,
+        });
+        this.changeBus.publish("peer-links");
+        if (conn.approvalState === "approved") {
+          await this.pushLocalRosterTo(conn);
+          this.notifyPeerConnected(conn.node);
+        }
+        return;
+      }
+      case "peer.welcome": {
+        if (!this.allowTalkMode && conn.mode === "talk") {
+          this.active.delete(conn.node);
+          this.cleanupConnectionState(conn, "talk-only peer links are disabled");
+          void closeWebSocketQuietly(
+            conn.ws,
+            4403,
+            "talk-only peer links are disabled by default; owner links only",
+          );
+          return;
+        }
+        if (conn.direction !== "outbound") {
+          void closeWebSocketQuietly(conn.ws, 1008, "peer.welcome is host-originated only");
+          return;
+        }
+        if (frame.node !== conn.node) {
+          void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
+          return;
+        }
+        conn.remoteNodeId = frame.node;
+        conn.handshakeComplete = true;
+        this.reconnectAttempts.delete(conn.node);
+        const nextApproval = frame.approvalState ?? conn.approvalState;
+        conn.approvalState = nextApproval;
+        const db = await this.getDb();
+        await setPeerLinkMetadata(db, conn.node, {
+          ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
+          ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
+          approvalState: nextApproval,
+          expectedGeneration: conn.generation,
+          now: this.now(),
+        });
+        // Keep `roster_synced = 0` until the current connection commits a fresh snapshot.
+        await this.markStatusBestEffort(conn.node, conn.generation, "connected", {
+          remoteNodeId: frame.node,
+          lastError: null,
+          resetRosterSync: true,
+        });
+        this.changeBus.publish("peer-links");
+        if (nextApproval === "refused") {
+          this.cancelReconnect(conn.node);
+          this.outboundTargets.delete(conn.node);
+          this.active.delete(conn.node);
+          this.cleanupConnectionState(conn, "link refused");
+          void closeWebSocketQuietly(conn.ws, 1008, "link refused");
+          this.notifyRosterChanged();
+          return;
+        }
+        if (nextApproval === "approved") {
+          await this.pushLocalRosterTo(conn);
+          this.notifyPeerConnected(conn.node);
+        }
+        return;
+      }
+      case "peer.approval": {
+        if (conn.direction !== "outbound") {
+          // Only the local host owner may transition an inbound link's approval state; an invitee
+          // can NEVER approve or mutate the host's pending row over the wire.
+          void closeWebSocketQuietly(conn.ws, 1008, "peer.approval is host-originated only");
+          return;
+        }
+        conn.approvalState = frame.state;
+        const db = await this.getDb();
+        await setPeerLinkMetadata(db, conn.node, {
+          approvalState: frame.state,
+          ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
+          expectedGeneration: conn.generation,
+          now: this.now(),
+        });
+        this.changeBus.publish("peer-links");
+        if (frame.state === "refused") {
+          this.cancelReconnect(conn.node);
+          this.outboundTargets.delete(conn.node);
+          this.active.delete(conn.node);
+          this.cleanupConnectionState(conn, "link refused");
+          void closeWebSocketQuietly(conn.ws, 1008, "link refused");
+          this.notifyRosterChanged();
+          return;
+        }
+        if (frame.state === "approved") {
+          const target = this.outboundTargets.get(conn.node);
+          if (target) target.approvalState = "approved";
+          await this.pushLocalRosterTo(conn);
+          this.notifyPeerConnected(conn.node);
+          this.notifyRosterChanged();
+        }
+        return;
+      }
+      case "peer.ping": {
+        this.sendFrame(conn.ws, { t: "peer.pong", ts: frame.ts });
+        return;
+      }
+      case "peer.pong": {
+        return;
+      }
+      case "roster.snapshot": {
+        if (!conn.handshakeComplete) return;
+        if (frame.node !== conn.node) {
+          void closeWebSocketQuietly(conn.ws, 1008, "roster snapshot node mismatch");
+          return;
+        }
+        if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
+        const db = await this.getDb();
+        const committed = await replacePeerRemoteAgents(db, conn.node, frame.agents, {
+          expectedGeneration: conn.generation,
+          revision: frame.revision,
+          now: this.now(),
+        });
+        if (committed && this.isCurrentGeneration(conn.node, conn.generation)) {
+          this.notifyRosterChanged();
+        }
+        return;
+      }
+      case "rpc.request": {
+        if (!conn.handshakeComplete) return;
+        if (conn.approvalState !== "approved") {
+          this.sendFrame(conn.ws, {
+            t: "rpc.response",
+            id: frame.id,
+            ok: false,
+            error: {
+              code: "link_pending_approval",
+              message: `peer link ${conn.node} is waiting for approval`,
+              status: 403,
+            },
+          });
+          return;
+        }
+        const handler = this.rpcHandlers.get(frame.method);
+        if (!handler) {
+          this.sendFrame(conn.ws, {
+            t: "rpc.response",
+            id: frame.id,
+            ok: false,
+            error: {
+              code: "unsupported_method",
+              message: `peer RPC method not permitted at border: ${frame.method}`,
+              status: 403,
+            },
+          });
+          return;
+        }
+        try {
+          const result = await handler(frame.params, {
+            peerNode: conn.node,
+            linkGeneration: conn.generation,
+            linkMode: conn.mode,
+          });
+          if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
+          this.sendFrame(conn.ws, {
+            t: "rpc.response",
+            id: frame.id,
+            ok: true,
+            result,
+          });
+        } catch (error) {
+          if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
+          const peerErr = error instanceof PeerLinkError ? error : undefined;
+          this.sendFrame(conn.ws, {
+            t: "rpc.response",
+            id: frame.id,
+            ok: false,
+            error: {
+              code: peerErr?.code ?? "rpc_error",
+              message: error instanceof Error ? error.message : "peer RPC failed",
+              status: peerErr?.status ?? 500,
+            },
+          });
+        }
+        return;
+      }
+      case "rpc.response": {
+        const pending = conn.pendingRpcs.get(frame.id);
+        if (!pending) return;
+        conn.pendingRpcs.delete(frame.id);
+        clearTimeout(pending.timer);
+        if (frame.ok) {
+          pending.resolve(frame.result);
+        } else {
+          pending.reject(
+            new PeerLinkError(
+              String(frame.error?.code ?? "rpc_error"),
+              frame.error?.message ?? "peer RPC failed",
+              frame.error?.status ?? 502,
+            ),
+          );
+        }
+        return;
+      }
+      case "stream.open": {
+        if (!conn.handshakeComplete) return;
+        if (conn.approvalState !== "approved") {
+          this.sendFrame(conn.ws, {
+            t: "stream.close",
+            streamId: frame.streamId,
+            reason: "link_pending_approval",
+          });
+          return;
+        }
+        const handler = this.streamHandlers.get(frame.kind);
+        if (!handler) {
+          this.sendFrame(conn.ws, {
+            t: "stream.close",
+            streamId: frame.streamId,
+            reason: `unsupported stream kind: ${frame.kind}`,
+          });
+          return;
+        }
+        const abort = new AbortController();
+        conn.inboundStreams.set(frame.streamId, abort);
+        const emitter: PeerStreamEmitter = {
+          send: (data) => {
+            if (
+              !abort.signal.aborted &&
+              conn.ws.readyState === WebSocket.OPEN &&
+              this.isCurrentGeneration(conn.node, conn.generation)
+            ) {
+              this.sendFrame(conn.ws, { t: "stream.event", streamId: frame.streamId, data });
+            }
+          },
+          close: (reason) => {
+            if (conn.inboundStreams.delete(frame.streamId)) {
+              abort.abort();
+              if (conn.ws.readyState === WebSocket.OPEN) {
+                this.sendFrame(conn.ws, { t: "stream.close", streamId: frame.streamId, reason });
+              }
+            }
+          },
+        };
+        void Promise.resolve(
+          handler(frame.params, {
+            peerNode: conn.node,
+            linkGeneration: conn.generation,
+            linkMode: conn.mode,
+            streamId: frame.streamId,
+            emitter,
+            signal: abort.signal,
+          }),
+        ).catch((error) => {
+          emitter.close(error instanceof Error ? error.message : "stream error");
+        });
+        return;
+      }
+      case "stream.event": {
+        const sub = conn.outboundStreams.get(frame.streamId);
+        if (sub) sub.onEvent(frame.data);
+        return;
+      }
+      case "stream.close": {
+        const outbound = conn.outboundStreams.get(frame.streamId);
+        if (outbound) {
+          conn.outboundStreams.delete(frame.streamId);
+          outbound.onClose?.(frame.reason);
+        }
+        const inbound = conn.inboundStreams.get(frame.streamId);
+        if (inbound) {
+          conn.inboundStreams.delete(frame.streamId);
+          inbound.abort();
+        }
+        return;
+      }
+      case "bus.deliver": {
+        if (!conn.handshakeComplete || conn.approvalState !== "approved") return;
+        // Loop guard: reject any frame that already traversed this node.
+        if (frame.via.includes(this.localNodeName) || frame.originNode === this.localNodeName) {
+          return;
+        }
+        if (this.busHandler && this.isCurrentGeneration(conn.node, conn.generation)) {
+          await this.busHandler(frame, {
+            peerNode: conn.node,
+            linkGeneration: conn.generation,
+            linkMode: conn.mode,
+          });
+        }
+        return;
+      }
+    }
+  }
+
+  private async pushLocalRosterTo(conn: ActivePeerConnection): Promise<void> {
+    if (
+      this.stopped ||
+      conn.ws.readyState !== WebSocket.OPEN ||
+      conn.approvalState !== "approved" ||
+      !this.isCurrentGeneration(conn.node, conn.generation)
+    ) {
+      return;
+    }
+    const db = await this.getDb();
+    const allLocalAgents = await collectLocalAgentSnapshots(db);
+    if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
+    const visibleAgents = await filterAgentsForPeer(
+      db,
+      conn.node,
+      conn.mode,
+      conn.approvalState,
+      allLocalAgents,
+    );
+    if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
+    this.lastRosterDigestByPeer.set(conn.node, digestLocalRoster(visibleAgents));
+    const revision = ++this.localRosterRevision;
+    this.sendFrame(conn.ws, {
+      t: "roster.snapshot",
+      node: this.localNodeName,
+      revision,
+      agents: visibleAgents,
+    });
+  }
+
+  private scheduleReconnect(node: string, generation: number): void {
+    if (this.stopped || !this.isCurrentGeneration(node, generation)) return;
+    const target = this.outboundTargets.get(node);
+    if (!target || target.generation !== generation) return;
+    if (!this.allowTalkMode && target.mode === "talk") return;
+    if (this.reconnectTimers.has(node)) return;
+    const attempt = this.reconnectAttempts.get(node) ?? 0;
+    this.reconnectAttempts.set(node, attempt + 1);
+    const delay = Math.min(
+      this.reconnectMaxMs,
+      this.reconnectInitialMs * Math.pow(2, Math.min(attempt, 6)),
+    );
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(node);
+      const latest = this.outboundTargets.get(node);
+      if (
+        latest &&
+        latest.generation === generation &&
+        (this.allowTalkMode || latest.mode !== "talk") &&
+        !this.stopped &&
+        this.isCurrentGeneration(node, generation)
+      ) {
+        this.dialOutbound(latest);
+      }
+    }, delay);
+    this.reconnectTimers.set(node, timer);
+  }
+
+  private clearReconnectTimer(node: string): void {
+    const timer = this.reconnectTimers.get(node);
+    if (timer) {
+      clearTimeout(timer);
+      this.reconnectTimers.delete(node);
+    }
+  }
+
+  private cancelReconnect(node: string): void {
+    this.clearReconnectTimer(node);
+    this.reconnectAttempts.delete(node);
+  }
+
+  private cleanupConnectionState(conn: ActivePeerConnection, reason: string): void {
+    if (conn.pingTimer) {
+      clearInterval(conn.pingTimer);
+      conn.pingTimer = undefined;
+    }
+    for (const [id, pending] of conn.pendingRpcs.entries()) {
+      conn.pendingRpcs.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(new PeerLinkError("peer_unreachable", reason, 503));
+    }
+    for (const [id, sub] of conn.outboundStreams.entries()) {
+      conn.outboundStreams.delete(id);
+      sub.onClose?.(reason);
+    }
+    for (const [id, abort] of conn.inboundStreams.entries()) {
+      conn.inboundStreams.delete(id);
+      abort.abort();
+    }
+    let clearedPresence = false;
+    for (const [key, entry] of [...this.activePresence.entries()]) {
+      if (entry.peerNode === conn.node) {
+        this.activePresence.delete(key);
+        clearedPresence = true;
+      }
+    }
+    if (clearedPresence) {
+      this.changeBus.publish("peer-links");
+    }
+  }
+
+  private sendFrame(ws: PeerSocket, frame: PeerFrame): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch {
+      // Disconnect handler will reconcile state.
+    }
+  }
+
+  private markDialStatus(
+    node: string,
+    generation: number,
+    status: "connecting" | "error",
+    options: { lastError?: string | null; resetRosterSync?: boolean } = {},
+  ): void {
+    const sanitized = options.lastError
+      ? { ...options, lastError: redactPeerText(options.lastError) }
+      : options;
+    void this.markStatusBestEffort(node, generation, status, sanitized).then((updated) => {
+      if (updated) this.changeBus.publish("peer-links");
+    });
+  }
+
+  private async markStatusBestEffort(
+    node: string,
+    generation: number,
+    status: "connecting" | "connected" | "disconnected" | "error",
+    options: { remoteNodeId?: string; lastError?: string | null; resetRosterSync?: boolean } = {},
+  ): Promise<boolean> {
+    if (!this.isCurrentGeneration(node, generation)) return false;
+    try {
+      const db = await this.getDb();
+      const sanitizedOptions = options.lastError
+        ? { ...options, lastError: redactPeerText(options.lastError) }
+        : options;
+      return await setPeerLinkStatus(db, node, status, {
+        ...sanitizedOptions,
+        expectedGeneration: generation,
+        now: this.now(),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private notifyRosterChanged(): void {
+    this.changeBus.publish("runtime-snapshots");
+    this.changeBus.publish("fleet-roster");
+    this.changeBus.publish("runtimes");
+    this.changeBus.publish("peer-links");
+  }
+
+  private notifyPeerConnected(node: string): void {
+    for (const listener of [...this.connectListeners]) {
+      try {
+        listener(node);
+      } catch {
+        // Connect listener errors must never disrupt peer link frames.
+      }
+    }
+  }
+
+  private async notifyGrantChanged(event: {
+    node: string;
+    subjectKind: PeerGrantSubjectKind;
+    subjectId: string;
+  }): Promise<void> {
+    await Promise.all(
+      [...this.grantListeners].map((listener) =>
+        Promise.resolve()
+          .then(() => listener(event))
+          .catch(() => undefined),
+      ),
+    );
+  }
+
+  private async notifyLinkApproved(node: string): Promise<void> {
+    await Promise.all(
+      [...this.approvalListeners].map((listener) =>
+        Promise.resolve()
+          .then(() => listener(node))
+          .catch(() => undefined),
+      ),
+    );
+  }
+}
+
+async function filterAgentsForPeer(
+  db: Client,
+  peerNode: string,
+  mode: PeerLinkMode,
+  approvalState: PeerLinkApprovalState,
+  allLocalAgents: readonly PeerAgentSnapshot[],
+): Promise<PeerAgentSnapshot[]> {
+  if (approvalState !== "approved") {
+    return [];
+  }
+  if (mode === "owner") {
+    return [...allLocalAgents];
+  }
+  const grantedIds = await listGrantedAgentIdsForPeer(db, peerNode);
+  if (grantedIds.size === 0) return [];
+  return allLocalAgents.filter((agent) => grantedIds.has(agent.agentId));
+}
+
+/**
+ * Snapshot ONLY local agents owned by this node's Gateway store (`identities` +
+ * `runtime_descriptors`). Never exports projected remote agents from `peer_remote_agents`,
+ * preventing transitive loops across peers. Tolerates provisioned identities that have no
+ * runtime row yet without aborting roster collection for other live agents.
+ */
+export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentSnapshot[]> {
+  const result = await db.execute(`
+    SELECT i.agent_id, i.name, i.tier, i.metadata_json, i.updated_at AS identity_updated_at,
+           r.runtime_id, r.session_id, r.harness, r.mode, r.backend, r.cwd,
+           r.status, r.updated_at AS runtime_updated_at,
+           r.model_report_revision, r.model_report_json
+    FROM identities i
+    LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
+    ORDER BY i.agent_id ASC,
+      CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
+      r.updated_at DESC
+  `);
+  const seen = new Set<string>();
+  const agents: PeerAgentSnapshot[] = [];
+  for (const row of result.rows) {
+    const agentId = String(row.agent_id);
+    if (seen.has(agentId)) continue;
+    seen.add(agentId);
+
+    const metadata = parseMetadataObject(row.metadata_json);
+    if (metadata.disabledAt !== undefined && metadata.disabledAt !== null) continue;
+    const kind = optionalString(metadata.kind) ?? "agent";
+    if (!isLocalAgentKind(kind)) continue;
+
+    const name = optionalString(row.name) ?? agentId;
+    const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness) ?? "other";
+    const mode = optionalString(row.mode) ?? "headless";
+    const rawBackend = optionalString(row.backend);
+    const transport = mode === "headed" && (rawBackend === "mux" || rawBackend === "tmux")
+      ? "pty"
+      : rawBackend;
+    const hasRuntime = optionalString(row.runtime_id) !== undefined || optionalString(row.session_id) !== undefined;
+    const rawStatus = optionalString(row.status);
+    const presence = normalizeLocalPresence(rawStatus);
+    const active = hasRuntime && rawStatus !== undefined && rawStatus.toLowerCase() !== "stopped";
+    const updatedAt = Number(row.runtime_updated_at ?? row.identity_updated_at ?? 0);
+
+    let modelReport: unknown = undefined;
+    let modelReportRevision: number | undefined = undefined;
+    if (row.model_report_revision != null && row.model_report_json != null) {
+      const rev = Number(row.model_report_revision);
+      if (Number.isInteger(rev) && rev > 0) {
+        try {
+          modelReport = readStoredModelReport(rev, row.model_report_json);
+          if (modelReport !== undefined) {
+            modelReportRevision = rev;
+          }
+        } catch {
+          // One invalid stored model report must never stall roster export for other agents.
+          modelReport = undefined;
+          modelReportRevision = undefined;
+        }
+      }
+    }
+
+    agents.push({
+      agentId,
+      name,
+      sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id),
+      runtimeId: optionalString(row.runtime_id) ?? optionalString(row.session_id),
+      harness,
+      mode,
+      transport,
+      cwd: optionalString(row.cwd),
+      tier: optionalString(row.tier) ?? "agent",
+      presence,
+      active,
+      currentWork: optionalString(metadata.currentWork),
+      ...(modelReport !== undefined && modelReportRevision !== undefined
+        ? { modelReportRevision, modelReport }
+        : {}),
+      startedAt: updatedAt,
+      ...(active
+        ? { lastHeartbeat: updatedAt }
+        : hasRuntime
+          ? { stoppedAt: updatedAt }
+          : {}),
+      updatedAt,
+    });
+  }
+  return agents;
+}
+
+function digestLocalRoster(agents: readonly PeerAgentSnapshot[]): string {
+  return createHash("sha256").update(JSON.stringify(agents)).digest("hex");
+}
+
+function isLocalAgentKind(kind: string): boolean {
+  try {
+    return parseEntityKind(kind).kind === Kind.Agent;
+  } catch (error) {
+    if (error instanceof EntityKindError) return false;
+    throw error;
+  }
+}
+
+function normalizeLocalPresence(value: string | undefined): string {
+  const s = value?.toLowerCase();
+  if (s === "online" || s === "busy" || s === "needs_setup" || s === "not_responding") {
+    return s;
+  }
+  return "offline";
+}
+
+function parseMetadataObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function parseUpgradeHttpStatus(error: Error): number | undefined {
+  const match = /Unexpected server response:\s*(\d+)/.exec(error.message);
+  return match ? Number(match[1]) : undefined;
+}
+
+function describeRelayCloseReason(code: number, reason: Buffer): string | undefined {
+  const detail = reason.toString("utf8").trim();
+  switch (code) {
+    case RELAY_CLOSE_MEMBER_REVOKED:
+      return detail ? `relay member revoked: ${detail}` : "relay member revoked";
+    case RELAY_CLOSE_NOT_FOUND:
+      return detail ? `relay slot or session unavailable: ${detail}` : "relay slot or session unavailable";
+    case RELAY_CLOSE_TIMEOUT:
+      return detail ? `relay timeout: ${detail}` : "relay timeout";
+    case RELAY_CLOSE_SLOT_REPLACED:
+      return detail ? `relay slot replaced: ${detail}` : "relay slot replaced";
+    case RELAY_CLOSE_BUFFER_OVERFLOW:
+      return detail ? `relay buffer overflow: ${detail}` : "relay buffer overflow";
+    case RELAY_CLOSE_RATE_LIMITED:
+      return detail ? `relay rate limited: ${detail}` : "relay rate limited";
+    default:
+      return undefined;
+  }
+}
+
+function rejectUpgrade(socket: Duplex, status: number, text: string): void {
+  try {
+    socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } catch {
+    // Ignore write failure on already-closed socket.
+  }
+  socket.destroy();
+}
+
+function closeWebSocketQuietly(ws: PeerSocket, code: number, reason: string): Promise<void> {
+  attachSocketErrorGuard(ws);
+  if (ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      ws.removeListener("close", onClose);
+      try { ws.terminate(); } catch { /* ignore */ }
+      resolve();
+    }, 500);
+    timer.unref?.();
+    ws.once("close", onClose);
+    if (ws.readyState === WebSocket.CLOSING) {
+      return;
+    }
+    try {
+      ws.close(code, reason);
+    } catch {
+      clearTimeout(timer);
+      ws.removeListener("close", onClose);
+      try { ws.terminate(); } catch { /* ignore */ }
+      resolve();
+    }
+  });
+}

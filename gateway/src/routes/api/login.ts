@@ -22,8 +22,15 @@ import {
   localOperatorCaller,
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
+  type WebAuthEnv,
   type WebAuthMode,
 } from "@server/auth/webAuthMode";
+import {
+  currentSocketLocality,
+  hasForwardedProxyHeaders,
+  isLoopbackSocketAddress,
+  type SocketLocalityContext,
+} from "@server/auth/requestIdentity";
 
 // ── DI types ─────────────────────────────────────────────────────────────────
 
@@ -36,11 +43,18 @@ export interface LoginHandlerDeps {
   genId: () => string;
   /** Epoch-ms clock. */
   now: () => number;
+  /** Server-configured web auth facet; production resolves from process env. */
+  authMode?: WebAuthMode;
+  /** Optional env override for testing signup/cookie policy. */
+  env?: WebAuthEnv & { NEXUS_ALLOW_REMOTE_SIGNUP?: string };
+  /** Optional verified peer socket address for unit tests. */
+  remoteAddress?: string | null;
 }
 
 export interface GetLoginHandlerDeps {
   db: () => Promise<Client>;
   authMode?: WebAuthMode;
+  env?: WebAuthEnv;
 }
 
 // ── Response helper ───────────────────────────────────────────────────────────
@@ -50,6 +64,65 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+function resolveSocketLocality(
+  deps: Pick<LoginHandlerDeps, "remoteAddress">,
+): SocketLocalityContext | undefined {
+  if (deps.remoteAddress !== undefined) {
+    return { remoteAddress: deps.remoteAddress, forwarded: false };
+  }
+  return currentSocketLocality();
+}
+
+function isDirectLoopback(
+  request: Request,
+  deps: Pick<LoginHandlerDeps, "remoteAddress">,
+): boolean {
+  if (hasForwardedProxyHeaders(request.headers)) return false;
+  const socketCtx = resolveSocketLocality(deps);
+  if (!socketCtx || socketCtx.forwarded) return false;
+  return isLoopbackSocketAddress(socketCtx.remoteAddress);
+}
+
+function isSignupAllowed(
+  request: Request,
+  mode: WebAuthMode,
+  deps: LoginHandlerDeps,
+): boolean {
+  if (isLocalOperatorWebAuthMode(mode)) return true;
+  const env = deps.env ?? process.env;
+  if (env.NEXUS_ALLOW_REMOTE_SIGNUP?.trim() === "1") return true;
+  return isDirectLoopback(request, deps);
+}
+
+function isHttpsRequest(
+  request: Request,
+  deps: Pick<LoginHandlerDeps, "remoteAddress">,
+): boolean {
+  try {
+    if (new URL(request.url).protocol === "https:") return true;
+  } catch {
+    // Ignore malformed URL; fall through to proxy checks.
+  }
+
+  const socketCtx = resolveSocketLocality(deps);
+  const cameThroughLocalProxy = Boolean(
+    socketCtx &&
+      isLoopbackSocketAddress(socketCtx.remoteAddress) &&
+      hasForwardedProxyHeaders(request.headers),
+  );
+  if (!cameThroughLocalProxy) return false;
+
+  const xfProto = request.headers
+    .get("x-forwarded-proto")
+    ?.split(",", 1)[0]
+    ?.trim()
+    .toLowerCase();
+  if (xfProto === "https") return true;
+
+  const forwarded = request.headers.get("forwarded") ?? "";
+  return /(?:^|[;,])\s*proto\s*=\s*"?https"?(?:\s*[;,]|$)/i.test(forwarded);
 }
 
 // ── POST handler factory ──────────────────────────────────────────────────────
@@ -73,11 +146,18 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
     const password = typeof body.password === "string" ? body.password : "";
     if (!password) return json({ error: "password is required" }, 400);
 
+    const env = deps.env ?? process.env;
+    const mode = deps.authMode ?? webAuthModeFromEnv(env);
+    const directLoopback = isDirectLoopback(request, deps);
+    const allowSignup = isSignupAllowed(request, mode, deps);
+
     const humanDeps: HumanDeps = {
       db: await deps.db(),
       commands: deps.commands,
       genId: deps.genId,
       now: deps.now,
+      allowSignup,
+      sessionLocality: directLoopback ? "local" : "remote",
     };
 
     let cookieToken: string;
@@ -86,23 +166,29 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
       cookieToken = result.cookieToken;
     } catch (err) {
       if (err instanceof HumanAuthError) {
-        return json({ error: err.message }, 401);
+        return json(
+          err.code ? { error: err.message, code: err.code } : { error: err.message },
+          err.status,
+        );
       }
       const msg = err instanceof Error ? err.message : String(err);
       return json({ error: `registration failed: ${msg}` }, 500);
     }
 
     const csrfToken = deps.genId();
+    const secure = isHttpsRequest(request, deps);
     const sessionCookie = [
       `nexus_human=${cookieToken}`,
       "Path=/",
       "HttpOnly",
       "SameSite=Lax",
+      ...(secure ? ["Secure"] : []),
     ].join("; ");
     const csrfCookie = [
       `nexus_csrf=${csrfToken}`,
       "Path=/",
       "SameSite=Lax",
+      ...(secure ? ["Secure"] : []),
     ].join("; ");
 
     const headers = new Headers({ "content-type": "application/json" });
@@ -124,7 +210,7 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
  */
 export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
   return async function handleGet(request: Request): Promise<Response> {
-    const mode = deps.authMode ?? webAuthModeFromEnv(process.env);
+    const mode = deps.authMode ?? webAuthModeFromEnv(deps.env ?? process.env);
     const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
     const identity = token
       ? await currentHuman(token, { db: await deps.db() }).catch(() => null)

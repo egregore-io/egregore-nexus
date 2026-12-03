@@ -168,6 +168,128 @@ fn native_model_admission_captures_source_before_first_response_and_excludes_par
 }
 
 #[test]
+fn resume_model_admission_waits_for_fresh_session_start_before_confirming_or_rotating() {
+    use nexus_harness_claude::native::model_reporting::{
+        capture_response_source, capture_response_source_for_resume,
+    };
+    let dir = temp_dir("resume-response-admission");
+    let hook = dir.join("hooks.jsonl");
+    let old = dir.join("old.jsonl");
+    let rotated = dir.join("rotated.jsonl");
+    std::fs::write(&old, "old-history\n").unwrap();
+    std::fs::write(&rotated, "rot-history\n").unwrap();
+
+    let history = format!(
+        "{}\n",
+        json!({"event":"SessionStart","session_id":"old-root","transcript_path":old})
+    );
+    std::fs::write(&hook, &history).unwrap();
+    let after = history.len() as u64;
+
+    // Strict non-resume capture still falls back to exact retained historical/stored source.
+    let strict = capture_response_source(&hook, after, Some("old-root"), Some(("old-root", &old)))
+        .unwrap()
+        .expect("strict non-resume capture keeps historical/stored fallback");
+    assert_eq!(strict.root(), "old-root");
+    assert_eq!(
+        strict.into_checkpoint().byte_floor(),
+        "old-history\n".len() as u64
+    );
+
+    // Resume capture must NOT eagerly fall back to historical/stored old-root before a fresh
+    // post-offset SessionStart arrives.
+    assert!(
+        capture_response_source_for_resume(
+            &hook,
+            after,
+            Some("old-root"),
+            Some(("old-root", &old))
+        )
+        .unwrap()
+        .is_none(),
+        "unconfirmed resume seed must stay Pending until a fresh post-offset SessionStart lands"
+    );
+
+    // Single fresh rotated SessionStart resolves to rotated-root with its exact byte floor.
+    let rotated_start = format!(
+        "{}\n",
+        json!({"event":"SessionStart","session_id":"rotated-root","transcript_path":rotated})
+    );
+    std::fs::write(&hook, format!("{history}{rotated_start}")).unwrap();
+    let captured = capture_response_source_for_resume(
+        &hook,
+        after,
+        Some("old-root"),
+        Some(("old-root", &old)),
+    )
+    .unwrap()
+    .expect("single fresh rotated SessionStart must resolve");
+    assert_eq!(captured.root(), "rotated-root");
+    assert_eq!(
+        captured.into_checkpoint().byte_floor(),
+        "rot-history\n".len() as u64
+    );
+
+    // Single fresh SessionStart confirming old-root without transcript_path may use stored/history.
+    let confirm_no_path = format!(
+        "{}\n",
+        json!({"event":"SessionStart","session_id":"old-root"})
+    );
+    std::fs::write(&hook, format!("{history}{confirm_no_path}")).unwrap();
+    let confirmed = capture_response_source_for_resume(
+        &hook,
+        after,
+        Some("old-root"),
+        Some(("old-root", &old)),
+    )
+    .unwrap()
+    .expect("fresh SessionStart confirming old-root resolves to old-root");
+    assert_eq!(confirmed.root(), "old-root");
+    assert_eq!(
+        confirmed.into_checkpoint().byte_floor(),
+        "old-history\n".len() as u64
+    );
+
+    // Single fresh rotated SessionStart WITHOUT transcript_path stays Pending (must not fall back to old).
+    let rotated_no_path = format!(
+        "{}\n",
+        json!({"event":"SessionStart","session_id":"rotated-root"})
+    );
+    std::fs::write(&hook, format!("{history}{rotated_no_path}")).unwrap();
+    assert!(
+        capture_response_source_for_resume(
+            &hook,
+            after,
+            Some("old-root"),
+            Some(("old-root", &old)),
+        )
+        .unwrap()
+        .is_none(),
+        "rotated SessionStart without transcript_path must stay Pending, never fall back to old"
+    );
+
+    // Two conflicting fresh SessionStart IDs after offset must fail closed.
+    let conflict = format!(
+        "{history}{}\n{}\n",
+        json!({"event":"SessionStart","session_id":"a","transcript_path":dir.join("a.jsonl")}),
+        json!({"event":"SessionStart","session_id":"b","transcript_path":dir.join("b.jsonl")})
+    );
+    std::fs::write(&hook, conflict).unwrap();
+    assert!(
+        capture_response_source_for_resume(
+            &hook,
+            after,
+            Some("old-root"),
+            Some(("old-root", &old))
+        )
+        .is_err(),
+        "conflicting fresh SessionStart IDs must fail closed"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_model_source_requires_retained_file_and_unchanged_prefix() {
     use nexus_harness_claude::native::model_reporting::ClaudeTranscriptRead;
     let dir = temp_dir("model-source-continuity");
@@ -764,6 +886,49 @@ async fn forwarder_groups_transcript_only_thinking_and_text_into_one_completion(
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn forwarder_transcript_fallback_stamps_item_id_when_present_and_omits_when_missing() {
+    let (store, session, paths, sink) = setup("transcript-fallback-itemid").await;
+    std::fs::write(
+        paths.bridge_dir.join("transcript.jsonl"),
+        [
+            r#"{"type":"assistant","message":{"id":"msg_fallback_1","role":"assistant","content":[{"type":"text","text":"with id"}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"without id"}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"assistant","message":{"id":"   ","role":"assistant","content":[{"type":"text","text":"blank id"}],"stop_reason":"end_turn"}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let stats = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+
+    assert_eq!(stats.text_events, 3);
+    let text_payloads: Vec<serde_json::Value> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                data,
+                ..
+            } => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text_payloads,
+        vec![
+            json!({ "text": "with id", "itemId": "msg_fallback_1" }),
+            json!({ "text": "without id" }),
+            json!({ "text": "blank id" }),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1788,6 +1953,7 @@ async fn real_bridge_copy_forwards_from_its_persisted_cursors() {
         hook_log_path: bridge_dir.join("hooks.jsonl"),
         message_delta_log_path: bridge_dir.join("message_display.jsonl"),
         identity_path: bridge_dir.join("identity.env"),
+        statusline_path: bridge_dir.join("statusline.json"),
         bridge_dir: bridge_dir.clone(),
     };
     let repo = ClaudeRuntimeStateRepo::new(&store);
@@ -1877,5 +2043,352 @@ async fn real_bridge_copy_forwards_from_its_persisted_cursors() {
     assert_ne!(
         after.claude_session_id, before.claude_session_id,
         "moved to the forked session"
+    );
+}
+
+#[tokio::test]
+async fn forwarder_deduplicates_duplicate_tool_starts_and_results_within_pass() {
+    let (store, session, paths, sink) = setup("dedup-tool-within-pass").await;
+    let tool_sink = CaptureToolSink::default();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    // Mirrors captured-evidence.json events 7555-7562: Bash + SendMessage start/complete,
+    // followed by duplicate start/complete rows for the exact same tool_use_ids.
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_01Ez4vaodZeeKj8C56oVE4qE","name":"Bash","input":{"command":"echo hi","description":"say hi"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Ez4vaodZeeKj8C56oVE4qE","content":"hi"}]}}"#,
+            r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_018DYoMcXiKaKJf3PtuufzWV","name":"SendMessage","input":{"to":"a1","summary":"hi","message":"hello","type":"message","recipient":"a1"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_018DYoMcXiKaKJf3PtuufzWV","content":"queued"}]}}"#,
+            r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_01Ez4vaodZeeKj8C56oVE4qE","name":"Bash","input":{"command":"echo hi","description":"say hi"}}]}}"#,
+            r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_018DYoMcXiKaKJf3PtuufzWV","name":"SendMessage","input":{"to":"a1","summary":"hi","message":"hello"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Ez4vaodZeeKj8C56oVE4qE","content":"hi"}]}}"#,
+            r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_018DYoMcXiKaKJf3PtuufzWV","content":"queued"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let stats = forward_once_with_tool_observations(
+        store,
+        session,
+        paths,
+        Arc::new(sink.clone()),
+        Some(Arc::new(tool_sink.clone())),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        stats.tool_call_events, 4,
+        "duplicate (tool_use_id, phase) rows in the same pass must be suppressed"
+    );
+    let events = sink.events.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_tool_call_update(
+        &events[0],
+        json!({
+            "id": "toolu_01Ez4vaodZeeKj8C56oVE4qE",
+            "tool": "Bash",
+            "title": "Bash",
+            "status": "in_progress",
+            "input": { "command": "echo hi", "description": "say hi" },
+        }),
+    );
+    assert_tool_call_update(
+        &events[1],
+        json!({
+            "id": "toolu_01Ez4vaodZeeKj8C56oVE4qE",
+            "status": "completed",
+            "content": "hi",
+        }),
+    );
+    assert_tool_call_update(
+        &events[2],
+        json!({
+            "id": "toolu_018DYoMcXiKaKJf3PtuufzWV",
+            "tool": "SendMessage",
+            "title": "SendMessage",
+            "status": "in_progress",
+            "input": { "to": "a1", "summary": "hi", "message": "hello", "type": "message", "recipient": "a1" },
+        }),
+    );
+    assert_tool_call_update(
+        &events[3],
+        json!({
+            "id": "toolu_018DYoMcXiKaKJf3PtuufzWV",
+            "status": "completed",
+            "content": "queued",
+        }),
+    );
+    assert_eq!(
+        tool_sink.observations.lock().unwrap().len(),
+        4,
+        "duplicate transcript tool phases must not re-publish observations"
+    );
+}
+
+#[tokio::test]
+async fn forwarder_deduplicates_tool_phases_across_passes_and_preserves_distinct_and_failed() {
+    let (store, session, paths, sink) = setup("dedup-tool-across-passes").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":"true"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"ok","is_error":false}]}}"#,
+            r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"true"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"boom","is_error":true}]}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let pass1 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pass1.tool_call_events, 4,
+        "distinct tool_use_ids and Started->Completed/Failed transitions must all emit"
+    );
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            [
+                r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":"true"}}]}}"#,
+                r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"ok","is_error":false}]}}"#,
+                r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"true"}}]}}"#,
+                r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"boom","is_error":true}]}}"#,
+                r#"{"type":"assistant","sessionId":"claude-real","message":{"id":"msg_2","role":"assistant","content":[{"type":"tool_use","id":"toolu_c","name":"Read","input":{"file_path":"Cargo.toml"}}]}}"#,
+                r#"{"type":"user","sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_c","content":"[workspace]"}]}}"#,
+            ]
+            .join("\n")
+        )
+        .unwrap();
+    }
+
+    let pass2 = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        pass2.tool_call_events, 2,
+        "cross-pass duplicates for toolu_a/toolu_b must be suppressed while distinct toolu_c emits"
+    );
+
+    let events = sink.events.lock().unwrap();
+    assert_eq!(events.len(), 6);
+    assert_tool_call_update(
+        &events[0],
+        json!({
+            "id": "toolu_a",
+            "tool": "Bash",
+            "title": "Bash",
+            "status": "in_progress",
+            "input": { "command": "true" },
+        }),
+    );
+    assert_tool_call_update(
+        &events[1],
+        json!({
+            "id": "toolu_a",
+            "status": "completed",
+            "content": "ok",
+        }),
+    );
+    assert_tool_call_update(
+        &events[2],
+        json!({
+            "id": "toolu_b",
+            "tool": "Bash",
+            "title": "Bash",
+            "status": "in_progress",
+            "input": { "command": "true" },
+        }),
+    );
+    assert_tool_call_update(
+        &events[3],
+        json!({
+            "id": "toolu_b",
+            "status": "failed",
+            "content": "boom",
+        }),
+    );
+    assert_tool_call_update(
+        &events[4],
+        json!({
+            "id": "toolu_c",
+            "tool": "Read",
+            "title": "Read",
+            "status": "in_progress",
+            "input": { "file_path": "Cargo.toml" },
+        }),
+    );
+    assert_tool_call_update(
+        &events[5],
+        json!({
+            "id": "toolu_c",
+            "status": "completed",
+            "content": "[workspace]",
+        }),
+    );
+}
+
+#[tokio::test]
+async fn forwarder_resets_tool_phase_dedupe_on_transcript_rebound() {
+    let (store, session, paths, sink) = setup("dedup-tool-rebound").await;
+    let old_transcript = paths.bridge_dir.join("old-dedup.jsonl");
+    let new_transcript = paths.bridge_dir.join("new-dedup.jsonl");
+    std::fs::write(
+        &old_transcript,
+        [
+            r#"{"type":"assistant","sessionId":"claude-old","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_reused","name":"Read","input":{"file_path":"a.rs"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-old","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_reused","content":"a"}]}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let repo = ClaudeRuntimeStateRepo::new(&store);
+    repo.set_claude_session(&session, "claude-old", Some(old_transcript.clone()))
+        .await
+        .unwrap();
+    repo.set_transcript_path_and_cursor(&session, old_transcript.clone(), 0)
+        .await
+        .unwrap();
+
+    let first = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.tool_call_events, 2);
+
+    // Rebind to a new Claude session and empty transcript file.
+    std::fs::write(&new_transcript, "").unwrap();
+    std::fs::write(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": "claude-new",
+                "transcript_path": new_transcript
+            }
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let rebound_pass = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rebound_pass.tool_call_events, 0);
+
+    // Append the same tool_use_id on the rebound transcript; it must not be suppressed.
+    std::fs::write(
+        &new_transcript,
+        [
+            r#"{"type":"assistant","sessionId":"claude-new","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_reused","name":"Read","input":{"file_path":"b.rs"}}]}}"#,
+            r#"{"type":"user","sessionId":"claude-new","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_reused","content":"b"}]}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let after_rebound = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        after_rebound.tool_call_events, 2,
+        "transcript_rebound must reset tool-phase dedupe state"
+    );
+}
+
+#[tokio::test]
+async fn forwarder_bounds_tool_phase_dedupe_cache() {
+    let (store, session, paths, sink) = setup("dedup-tool-bounded").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    let mut lines = Vec::with_capacity(1025);
+    for idx in 0..1025 {
+        lines.push(format!(
+            r#"{{"type":"assistant","sessionId":"claude-real","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_{idx}","name":"Read","input":{{"i":{idx}}}}}]}}}}"#
+        ));
+    }
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+    // Forward in bounded passes until all 1025 records are consumed.
+    let mut total = 0usize;
+    for _ in 0..10 {
+        let stats = forward_once(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+        )
+        .await
+        .unwrap();
+        total += stats.tool_call_events;
+        if stats.tool_call_events == 0 {
+            break;
+        }
+    }
+    assert_eq!(total, 1025);
+
+    // Append a duplicate of the most recent id (still retained -> suppressed)
+    // and a duplicate of the oldest id (evicted past the 1024 cap -> emitted).
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"assistant","sessionId":"claude-real","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_1024","name":"Read","input":{{"i":1024}}}}]}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"assistant","sessionId":"claude-real","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_0","name":"Read","input":{{"i":0}}}}]}}}}"#
+        )
+        .unwrap();
+    }
+
+    let check = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        check.tool_call_events, 1,
+        "most recent tool_use_id must remain deduped while oldest entry beyond cap is evicted"
+    );
+    let events = sink.events.lock().unwrap();
+    assert_tool_call_update(
+        events.last().unwrap(),
+        json!({
+            "id": "toolu_0",
+            "tool": "Read",
+            "title": "Read",
+            "status": "in_progress",
+            "input": { "i": 0 },
+        }),
     );
 }

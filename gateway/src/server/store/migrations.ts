@@ -2,6 +2,7 @@ import type { Client, InStatement } from "@libsql/client";
 
 import { GATEWAY_CANONICAL_TABLES } from "./schema";
 import { readStoredModelReport } from "../projection/modelReport";
+import { readStoredSupervisionReport } from "../projection/supervisionReport";
 
 const GATEWAY_V1_SCHEMA_VERSION = 1;
 const GATEWAY_V1_SCHEMA_NAME = "v0.1.0_baseline";
@@ -17,12 +18,216 @@ const GATEWAY_V6_SCHEMA_VERSION = 6;
 const GATEWAY_V6_SCHEMA_NAME = "v0.1.6_principals_and_transport_bindings";
 const GATEWAY_V7_SCHEMA_VERSION = 7;
 const GATEWAY_V7_SCHEMA_NAME = "v0.1.6_transport_host";
-export const CURRENT_GATEWAY_SCHEMA_VERSION = 8;
-export const CURRENT_GATEWAY_SCHEMA_NAME = "v0.1.6_runtime_model_reports";
+const GATEWAY_V8_SCHEMA_VERSION = 8;
+const GATEWAY_V8_SCHEMA_NAME = "v0.1.6_runtime_model_reports";
+const GATEWAY_V9_SCHEMA_VERSION = 9;
+const GATEWAY_V9_SCHEMA_NAME = "local_processing_state_v1";
+const GATEWAY_V10_SCHEMA_VERSION = 10;
+const GATEWAY_V10_SCHEMA_NAME = "hotcache_cursors_v1";
+const GATEWAY_V11_SCHEMA_VERSION = 11;
+const GATEWAY_V11_SCHEMA_NAME = "hook_verdicts_v1";
+export const CURRENT_GATEWAY_SCHEMA_VERSION = 12;
+export const CURRENT_GATEWAY_SCHEMA_NAME = "runtime_supervision_reports_v1";
+
+const HOOK_VERDICTS_COLUMNS = [
+  ["id", "INTEGER", false, true],
+  ["lane_key", "TEXT", true, false],
+  ["seq", "INTEGER", true, false],
+  ["invocation_id", "TEXT", true, false],
+  ["hook_id", "TEXT", true, false],
+  ["verdict", "TEXT", true, false],
+  ["reason", "TEXT", false, false],
+  ["timed_out", "INTEGER", true, false],
+  ["duration_ms", "INTEGER", true, false],
+  ["raw_sha256", "TEXT", true, false],
+  ["modified_sha256", "TEXT", false, false],
+  ["diff_summary_json", "TEXT", false, false],
+  ["created_ms", "INTEGER", true, false],
+] as const;
+
+const PEER_LINK_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS peer_links (
+    node_name TEXT PRIMARY KEY,
+    url TEXT,
+    direction TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'talk',
+    approval_state TEXT NOT NULL DEFAULT 'approved',
+    owner_name TEXT,
+    fingerprint TEXT,
+    generation INTEGER NOT NULL DEFAULT 1,
+    token_hash TEXT NOT NULL,
+    token_secret TEXT,
+    status TEXT NOT NULL DEFAULT 'disconnected',
+    roster_synced INTEGER NOT NULL DEFAULT 0,
+    roster_revision INTEGER NOT NULL DEFAULT 0,
+    last_connected_at INTEGER,
+    last_disconnected_at INTEGER,
+    last_error TEXT,
+    remote_node_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_remote_agents (
+    node_name TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    remote_name TEXT NOT NULL,
+    session_id TEXT,
+    runtime_id TEXT,
+    harness TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    transport TEXT,
+    cwd TEXT,
+    tier TEXT,
+    presence TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    current_work TEXT,
+    model_report_revision INTEGER,
+    model_report_json TEXT,
+    started_at INTEGER NOT NULL,
+    stopped_at INTEGER,
+    last_heartbeat INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (node_name, agent_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_peer_remote_agents_agent_id
+    ON peer_remote_agents(agent_id)`,
+  `CREATE TABLE IF NOT EXISTS peer_shared_threads (
+    thread_name TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    thread_id TEXT,
+    remote_thread_id TEXT,
+    unshared_at INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_name, node_name)
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_thread_deliveries (
+    peer_node TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    thread_name TEXT NOT NULL,
+    origin_thread_id TEXT NOT NULL,
+    remote_thread_id TEXT NOT NULL,
+    remote_message_id TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (peer_node, message_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_dm_deliveries (
+    origin_node TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    caller_key TEXT NOT NULL,
+    peer_node TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    target_agent_id TEXT,
+    remote_message_id TEXT,
+    local_message_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (origin_node, delivery_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_grants (
+    node_name TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    thread_id TEXT,
+    capabilities_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    PRIMARY KEY (node_name, subject_kind, subject_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_invites (
+    invite_id TEXT PRIMARY KEY,
+    node_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'talk',
+    owner_name TEXT,
+    token_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER,
+    revoked_at INTEGER,
+    grants_json TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_relay_members (
+    member_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_relay_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    slot_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+];
+
+const HOOK_VERDICTS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS hook_verdicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane_key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    invocation_id TEXT NOT NULL,
+    hook_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    reason TEXT,
+    timed_out INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    raw_sha256 TEXT NOT NULL,
+    modified_sha256 TEXT,
+    diff_summary_json TEXT,
+    created_ms INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_hook_verdicts_lane_seq ON hook_verdicts(lane_key, seq, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_hook_verdicts_hook_created ON hook_verdicts(hook_id, created_ms)`,
+];
+
+const HOTCACHE_CURSOR_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS hotcache_cursors (
+    consumer_id TEXT PRIMARY KEY,
+    epoch TEXT NOT NULL,
+    chunk_id TEXT NOT NULL,
+    last_seq INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS hotcache_gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    consumer_id TEXT NOT NULL,
+    from_seq INTEGER NOT NULL,
+    to_seq INTEGER NOT NULL,
+    missed_count INTEGER NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL,
+    reason TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_hotcache_gaps_consumer ON hotcache_gaps(consumer_id, id)`,
+];
+
+const PROCESSING_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS processing_jobs (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    invocation_id TEXT NOT NULL UNIQUE,
+    lane TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    record_digest TEXT NOT NULL,
+    byte_count INTEGER NOT NULL CHECK(byte_count > 0)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_processing_jobs_lane ON processing_jobs(lane, sequence)`,
+  `CREATE TABLE IF NOT EXISTS processing_handoffs (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    handoff_id TEXT NOT NULL UNIQUE,
+    lane TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    record_digest TEXT NOT NULL,
+    byte_count INTEGER NOT NULL CHECK(byte_count > 0)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_processing_handoffs_lane ON processing_handoffs(lane, sequence)`,
+];
 
 const MODEL_REPORT_COLUMNS = [
   "ALTER TABLE runtime_descriptors ADD COLUMN model_report_revision INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE runtime_descriptors ADD COLUMN model_report_json TEXT",
+];
+
+const SUPERVISION_REPORT_COLUMNS = [
+  "ALTER TABLE runtime_descriptors ADD COLUMN supervision_revision INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE runtime_descriptors ADD COLUMN supervision_report_json TEXT",
 ];
 
 const INITIAL_SCHEMA: InStatement[] = [
@@ -226,6 +431,33 @@ const PROJECTION_QUARANTINE_SCHEMA: InStatement[] = [
   )`,
 ];
 
+const PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS projection_after_commit_obligations (
+    event_id TEXT PRIMARY KEY,
+    daemon_epoch TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    message_id TEXT,
+    event_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_projection_after_commit_obligations_state
+    ON projection_after_commit_obligations(state, created_at, seq, event_id)`,
+];
+
+const AGENT_METADATA_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS agent_metadata (
+    agent_id      TEXT PRIMARY KEY,
+    metadata_json TEXT NOT NULL,
+    revision      INTEGER NOT NULL DEFAULT 0,
+    updated_at    INTEGER NOT NULL
+  )`,
+];
+
 const HOOK_AUDIT_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS hook_pipeline_evaluations (
     evaluation_id TEXT PRIMARY KEY,
@@ -264,7 +496,8 @@ const HOOK_AUDIT_SCHEMA: InStatement[] = [
     executed_by_json TEXT,
     merge_acked_at INTEGER,
     last_error TEXT,
-    attempts INTEGER NOT NULL DEFAULT 0
+    attempts INTEGER NOT NULL DEFAULT 0,
+    merge_attempts INTEGER NOT NULL DEFAULT 0
   )`,
 ];
 
@@ -281,6 +514,7 @@ const V2_RECEIPT_UPGRADE_SCHEMA: InStatement[] = [
   "ALTER TABLE hook_receipt_completion ADD COLUMN merge_acked_at INTEGER",
   "ALTER TABLE hook_receipt_completion ADD COLUMN last_error TEXT",
   "ALTER TABLE hook_receipt_completion ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE hook_receipt_completion ADD COLUMN merge_attempts INTEGER NOT NULL DEFAULT 0",
 ];
 
 const RESUMABLE_HOOK_UPGRADE_SCHEMA: InStatement[] = [
@@ -414,7 +648,9 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
           applied_at INTEGER NOT NULL
         )`,
         ...INITIAL_SCHEMA,
+        ...AGENT_METADATA_SCHEMA,
         ...PROJECTION_QUARANTINE_SCHEMA,
+        ...PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA,
         ...HOOK_AUDIT_SCHEMA,
         ...MESSAGE_HOOK_PROJECTION_SCHEMA,
         ...BEARER_AUTHORITY_UPGRADE_SCHEMA,
@@ -422,6 +658,11 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...V016_PRINCIPAL_TRANSPORT_SCHEMA,
         ...V016_TRANSPORT_HOST_SCHEMA,
         ...MODEL_REPORT_COLUMNS,
+        ...SUPERVISION_REPORT_COLUMNS,
+        ...PROCESSING_SCHEMA,
+        ...HOTCACHE_CURSOR_SCHEMA,
+        ...HOOK_VERDICTS_SCHEMA,
+        ...PEER_LINK_SCHEMA,
         {
           sql: `INSERT INTO gateway_schema_migrations (version, name, applied_at)
                 VALUES (?, ?, ?)`,
@@ -438,8 +679,17 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
     await upgradeOrValidateBaseline(db);
   }
 
+  await ensureProjectionAfterCommitObligationsTable(db);
+  await ensureAgentMetadataTable(db);
+  await ensurePeerLinkTables(db);
   await validateRequiredObjects(db);
+  await ensureHookReceiptMergeAttemptsColumn(db);
+  await ensureHumanSessionLocalityColumn(db);
   await validateModelReportColumns(db);
+  await validateProcessingColumns(db);
+  await validateHotCacheColumns(db);
+  await validateHookVerdictsColumns(db);
+  await validateSupervisionReportColumns(db);
 }
 
 async function upgradeOrValidateBaseline(db: Client): Promise<void> {
@@ -454,6 +704,18 @@ async function upgradeOrValidateBaseline(db: Client): Promise<void> {
   const name = String(marker.name);
   if (version === CURRENT_GATEWAY_SCHEMA_VERSION && name === CURRENT_GATEWAY_SCHEMA_NAME) {
     return;
+  }
+  if (version === GATEWAY_V11_SCHEMA_VERSION && name === GATEWAY_V11_SCHEMA_NAME) {
+    return upgradeSupervisionReports(db);
+  }
+  if (version === GATEWAY_V10_SCHEMA_VERSION && name === GATEWAY_V10_SCHEMA_NAME) {
+    return upgradeHookVerdicts(db);
+  }
+  if (version === GATEWAY_V9_SCHEMA_VERSION && name === GATEWAY_V9_SCHEMA_NAME) {
+    return upgradeHotCacheCursors(db);
+  }
+  if (version === GATEWAY_V8_SCHEMA_VERSION && name === GATEWAY_V8_SCHEMA_NAME) {
+    return upgradeProcessing(db);
   }
   if (version === GATEWAY_V7_SCHEMA_VERSION && name === GATEWAY_V7_SCHEMA_NAME) {
     return upgradeModelReports(db);
@@ -612,20 +874,222 @@ async function upgradeTransportHost(db: Client): Promise<void> {
 }
 
 async function upgradeModelReports(db: Client): Promise<void> {
-  await validateRequiredObjects(db);
+  await validateRequiredObjects(db, true);
   // Keep the existing batch transaction convention, including anonymous-memory compatibility.
   // The temporary CHECK makes post-marker validation part of that SAME transaction: ignored
   // marker writes cannot commit columns under the old version. All existing rows start 0/NULL.
   await db.batch([
     ...MODEL_REPORT_COLUMNS,
-    migrationMarkerUpdate(GATEWAY_V7_SCHEMA_VERSION, GATEWAY_V7_SCHEMA_NAME),
+    migrationMarkerUpdate(GATEWAY_V7_SCHEMA_VERSION, GATEWAY_V7_SCHEMA_NAME, GATEWAY_V8_SCHEMA_VERSION, GATEWAY_V8_SCHEMA_NAME),
     "CREATE TEMP TABLE model_report_migration_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
     { sql: `INSERT INTO model_report_migration_guard VALUES (
         (SELECT COUNT(*) = 1 FROM gateway_schema_migrations WHERE version = ? AND name = ?)
         AND NOT EXISTS (SELECT 1 FROM runtime_descriptors WHERE model_report_revision != 0 OR model_report_json IS NOT NULL))`,
-      args: [CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME] },
+      args: [GATEWAY_V8_SCHEMA_VERSION, GATEWAY_V8_SCHEMA_NAME] },
     "DROP TABLE model_report_migration_guard",
   ], "write");
+  await upgradeProcessing(db);
+}
+
+async function upgradeProcessing(db: Client): Promise<void> {
+  await validateRequiredObjects(db, true);
+  await validateModelReportColumns(db);
+  await db.batch([
+    ...PROCESSING_SCHEMA,
+    migrationMarkerUpdate(
+      GATEWAY_V8_SCHEMA_VERSION,
+      GATEWAY_V8_SCHEMA_NAME,
+      GATEWAY_V9_SCHEMA_VERSION,
+      GATEWAY_V9_SCHEMA_NAME,
+    ),
+    "CREATE TEMP TABLE processing_migration_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO processing_migration_guard VALUES (
+      (SELECT COUNT(*) = 1 FROM gateway_schema_migrations WHERE version = ? AND name = ?))`,
+      args: [GATEWAY_V9_SCHEMA_VERSION, GATEWAY_V9_SCHEMA_NAME] },
+    "DROP TABLE processing_migration_guard",
+  ], "write");
+  await upgradeHotCacheCursors(db);
+}
+
+async function upgradeHotCacheCursors(db: Client): Promise<void> {
+  await validateRequiredObjects(db, false, true);
+  await validateModelReportColumns(db);
+  await validateProcessingColumns(db);
+  await db.batch([
+    ...HOTCACHE_CURSOR_SCHEMA,
+    migrationMarkerUpdate(
+      GATEWAY_V9_SCHEMA_VERSION,
+      GATEWAY_V9_SCHEMA_NAME,
+      GATEWAY_V10_SCHEMA_VERSION,
+      GATEWAY_V10_SCHEMA_NAME,
+    ),
+    "CREATE TEMP TABLE hotcache_migration_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO hotcache_migration_guard VALUES (
+      (SELECT COUNT(*) = 1 FROM gateway_schema_migrations WHERE version = ? AND name = ?))`,
+      args: [GATEWAY_V10_SCHEMA_VERSION, GATEWAY_V10_SCHEMA_NAME] },
+    "DROP TABLE hotcache_migration_guard",
+  ], "write");
+  await upgradeHookVerdicts(db);
+}
+
+async function upgradeHookVerdicts(db: Client): Promise<void> {
+  await validateRequiredObjects(db, false, false, true);
+  await validateModelReportColumns(db);
+  await validateProcessingColumns(db);
+  await validateHotCacheColumns(db);
+  // SQL guards keep schema inspection, DDL and marker advancement in the same
+  // batch transaction (including anonymous in-memory clients). IF NOT EXISTS
+  // alone must never bless a conflicting pre-existing v11 table or index.
+  const expectedColumns = HOOK_VERDICTS_COLUMNS.map(([name, type, notnull, pk]) =>
+    `('${name}', '${type}', ${Number(notnull)}, ${Number(pk)})`,
+  ).join(", ");
+  await db.batch([
+    ...HOOK_VERDICTS_SCHEMA,
+    "CREATE TEMP TABLE hook_verdicts_schema_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    `WITH expected(name, type, required, pk) AS (VALUES ${expectedColumns})
+      INSERT INTO hook_verdicts_schema_guard SELECT
+        NOT EXISTS (
+          SELECT 1 FROM expected AS e WHERE NOT EXISTS (
+            SELECT 1 FROM pragma_table_info('hook_verdicts') AS actual
+            WHERE actual.name = e.name AND actual.type = e.type
+              AND actual."notnull" = e.required AND actual.pk = e.pk
+          )
+        )
+        AND (SELECT COUNT(*) FROM pragma_index_list('hook_verdicts')
+          WHERE name IN ('idx_hook_verdicts_lane_seq', 'idx_hook_verdicts_hook_created')
+            AND partial = 0) = 2
+        AND (SELECT group_concat(name, ',') FROM (
+          SELECT name FROM pragma_index_info('idx_hook_verdicts_lane_seq') ORDER BY seqno
+        )) = 'lane_key,seq,id'
+        AND (SELECT group_concat(name, ',') FROM (
+          SELECT name FROM pragma_index_info('idx_hook_verdicts_hook_created') ORDER BY seqno
+        )) = 'hook_id,created_ms'`,
+    "DROP TABLE hook_verdicts_schema_guard",
+    migrationMarkerUpdate(
+      GATEWAY_V10_SCHEMA_VERSION,
+      GATEWAY_V10_SCHEMA_NAME,
+      GATEWAY_V11_SCHEMA_VERSION,
+      GATEWAY_V11_SCHEMA_NAME,
+    ),
+    "CREATE TEMP TABLE hook_verdicts_migration_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO hook_verdicts_migration_guard VALUES (
+      (SELECT COUNT(*) = 1 FROM gateway_schema_migrations WHERE version = ? AND name = ?))`,
+      args: [GATEWAY_V11_SCHEMA_VERSION, GATEWAY_V11_SCHEMA_NAME] },
+    "DROP TABLE hook_verdicts_migration_guard",
+  ], "write");
+  await upgradeSupervisionReports(db);
+}
+
+async function upgradeSupervisionReports(db: Client): Promise<void> {
+  // Older supported baselines may receive the additive after-commit table in
+  // migrateGatewayStore after the versioned ladder has completed.
+  await validateRequiredObjects(db, false, false, true);
+  await validateModelReportColumns(db);
+  await validateProcessingColumns(db);
+  await validateHotCacheColumns(db);
+  await validateHookVerdictsColumns(db);
+  const columns = (await db.execute("PRAGMA table_info(runtime_descriptors)")).rows;
+  const preexisting = columns.some(row => row.name === "supervision_revision" || row.name === "supervision_report_json");
+  // Refuse malformed partial collisions before mutation. Compatible pre-existing
+  // pairs are checked again inside the marker transaction below.
+  if (preexisting) await validateSupervisionReportColumns(db);
+  await db.batch([
+    ...(preexisting ? [] : SUPERVISION_REPORT_COLUMNS),
+    "CREATE TEMP TABLE supervision_schema_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    `INSERT INTO supervision_schema_guard SELECT
+      EXISTS (SELECT 1 FROM pragma_table_info('runtime_descriptors')
+        WHERE name = 'supervision_revision' AND type = 'INTEGER' AND "notnull" = 1 AND dflt_value = '0' AND pk = 0)
+      AND EXISTS (SELECT 1 FROM pragma_table_info('runtime_descriptors')
+        WHERE name = 'supervision_report_json' AND type = 'TEXT' AND "notnull" = 0 AND pk = 0)`,
+    "DROP TABLE supervision_schema_guard",
+    migrationMarkerUpdate(
+      GATEWAY_V11_SCHEMA_VERSION, GATEWAY_V11_SCHEMA_NAME,
+      CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME,
+    ),
+    "CREATE TEMP TABLE supervision_marker_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO supervision_marker_guard SELECT COUNT(*) = 1
+        FROM gateway_schema_migrations WHERE version = ? AND name = ?`,
+      args: [CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME] },
+    "DROP TABLE supervision_marker_guard",
+  ], "write");
+}
+
+async function validateSupervisionReportColumns(db: Pick<Client, "execute">): Promise<void> {
+  const columns = (await db.execute("PRAGMA table_info(runtime_descriptors)")).rows;
+  if (!columns.some(row => row.name === "supervision_revision" && row.type === "INTEGER"
+    && row.notnull === 1 && row.dflt_value === "0" && row.pk === 0)) {
+    throw new Error("invalid runtime supervision schema column supervision_revision");
+  }
+  if (!columns.some(row => row.name === "supervision_report_json" && row.type === "TEXT"
+    && row.notnull === 0 && row.pk === 0)) {
+    throw new Error("invalid runtime supervision schema column supervision_report_json");
+  }
+  const rows = await db.execute("SELECT supervision_revision, supervision_report_json FROM runtime_descriptors");
+  for (const row of rows.rows) readStoredSupervisionReport(row.supervision_revision, row.supervision_report_json);
+}
+
+async function validateHookVerdictsColumns(db: Pick<Client, "execute">): Promise<void> {
+  for (const [index, expectedCols] of [
+    ["idx_hook_verdicts_lane_seq", "lane_key,seq,id"],
+    ["idx_hook_verdicts_hook_created", "hook_id,created_ms"],
+  ] as const) {
+    if (!(await objectExists(db, "index", index))) {
+      throw new Error(`invalid hook_verdicts schema index ${index}`);
+    }
+    const cols = (await db.execute(`PRAGMA index_info(${index})`)).rows.map(row => row.name);
+    if (cols.join(",") !== expectedCols) {
+      throw new Error(`invalid hook_verdicts schema index ${index}`);
+    }
+  }
+  const info = await db.execute("PRAGMA table_info(hook_verdicts)");
+  for (const [name, type, notnull, pk] of HOOK_VERDICTS_COLUMNS) {
+    const found = info.rows.some(row =>
+      row.name === name
+      && row.type === type
+      && row.notnull === Number(notnull)
+      && row.pk === Number(pk),
+    );
+    if (!found) throw new Error(`invalid hook_verdicts schema column hook_verdicts.${name}`);
+  }
+}
+
+async function validateHotCacheColumns(db: Pick<Client, "execute">): Promise<void> {
+  if (!(await objectExists(db, "index", "idx_hotcache_gaps_consumer"))) {
+    throw new Error("invalid hotcache schema index idx_hotcache_gaps_consumer");
+  }
+  const indexCols = (await db.execute("PRAGMA index_info(idx_hotcache_gaps_consumer)")).rows.map(row => row.name);
+  if (indexCols.join(",") !== "consumer_id,id") {
+    throw new Error("invalid hotcache schema index idx_hotcache_gaps_consumer");
+  }
+  const cursorInfo = await db.execute("PRAGMA table_info(hotcache_cursors)");
+  for (const [name, type, pk] of [
+    ["consumer_id", "TEXT", true],
+    ["epoch", "TEXT", false],
+    ["chunk_id", "TEXT", false],
+    ["last_seq", "INTEGER", false],
+    ["updated_ms", "INTEGER", false],
+  ] as const) {
+    const found = cursorInfo.rows.some(row =>
+      row.name === name && row.type === type && (pk ? row.pk === 1 : row.notnull === 1),
+    );
+    if (!found) throw new Error(`invalid hotcache schema column hotcache_cursors.${name}`);
+  }
+  const gapInfo = await db.execute("PRAGMA table_info(hotcache_gaps)");
+  for (const [name, type, pk] of [
+    ["id", "INTEGER", true],
+    ["consumer_id", "TEXT", false],
+    ["from_seq", "INTEGER", false],
+    ["to_seq", "INTEGER", false],
+    ["missed_count", "INTEGER", false],
+    ["from_ms", "INTEGER", false],
+    ["to_ms", "INTEGER", false],
+    ["reason", "TEXT", false],
+  ] as const) {
+    const found = gapInfo.rows.some(row =>
+      row.name === name && row.type === type && (pk ? row.pk === 1 : row.notnull === 1),
+    );
+    if (!found) throw new Error(`invalid hotcache schema column hotcache_gaps.${name}`);
+  }
 }
 
 async function validateModelReportColumns(db: Pick<Client, "execute">): Promise<void> {
@@ -639,6 +1103,228 @@ async function validateModelReportColumns(db: Pick<Client, "execute">): Promise<
   for (const row of rows.rows) readStoredModelReport(row.model_report_revision, row.model_report_json);
 }
 
+async function validateProcessingColumns(db: Pick<Client, "execute">): Promise<void> {
+  for (const [table, identity, index] of [["processing_jobs", "invocation_id", "idx_processing_jobs_lane"],
+    ["processing_handoffs", "handoff_id", "idx_processing_handoffs_lane"]]) {
+    if (!(await objectExists(db, "index", index!))) throw new Error(`invalid processing schema index ${index}`);
+    const info = await db.execute(`PRAGMA table_info(${table})`);
+    for (const [name, type] of [["sequence", "INTEGER"], [identity, "TEXT"], ["lane", "TEXT"], ["record_json", "TEXT"], ["record_digest", "TEXT"], ["byte_count", "INTEGER"]]) {
+      if (!info.rows.some(row => row.name === name && row.type === type
+        && (name === "sequence" ? row.pk === 1 : row.notnull === 1))) throw new Error(`invalid processing schema column ${table}.${name}`);
+    }
+    const columns = (await db.execute(`PRAGMA index_info(${index})`)).rows.map(row => row.name);
+    if (columns.join(",") !== "lane,sequence") throw new Error(`invalid processing schema index ${index}`);
+    const indexes = await db.execute(`PRAGMA index_list(${table})`); let unique = false;
+    for (const row of indexes.rows) {
+      if (row.unique !== 1 || typeof row.name !== "string") continue;
+      const escaped = row.name.replaceAll('"', '""');
+      const fields = (await db.execute(`PRAGMA index_info("${escaped}")`)).rows;
+      if (fields.length === 1 && fields[0]?.name === identity) unique = true;
+    }
+    if (!unique) throw new Error(`invalid processing schema identity ${table}.${identity}`);
+  }
+}
+
+async function ensureProjectionAfterCommitObligationsTable(db: Client): Promise<void> {
+  for (const statement of PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const index = "idx_projection_after_commit_obligations_state";
+  if (!(await objectExists(db, "index", index))) {
+    throw new Error(`invalid projection after-commit schema index ${index}`);
+  }
+  const indexColumns = (await db.execute(`PRAGMA index_info(${index})`)).rows.map((row) => row.name);
+  if (indexColumns.join(",") !== "state,created_at,seq,event_id") {
+    throw new Error(`invalid projection after-commit schema index ${index}`);
+  }
+  const info = await db.execute("PRAGMA table_info(projection_after_commit_obligations)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["event_id", "TEXT", false, true],
+    ["daemon_epoch", "TEXT", true, false],
+    ["seq", "INTEGER", true, false],
+    ["kind", "TEXT", true, false],
+    ["message_id", "TEXT", false, false],
+    ["event_json", "TEXT", true, false],
+    ["state", "TEXT", true, false],
+    ["attempts", "INTEGER", true, false],
+    ["last_error", "TEXT", false, false],
+    ["created_at", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(
+        `invalid projection after-commit schema column projection_after_commit_obligations.${name}`,
+      );
+    }
+  }
+}
+
+async function ensureAgentMetadataTable(db: Client): Promise<void> {
+  for (const statement of AGENT_METADATA_SCHEMA) {
+    await db.execute(statement);
+  }
+  const info = await db.execute("PRAGMA table_info(agent_metadata)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["agent_id", "TEXT", false, true],
+    ["metadata_json", "TEXT", true, false],
+    ["revision", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid agent_metadata schema column agent_metadata.${name}`);
+    }
+  }
+}
+
+async function ensurePeerLinkTables(db: Client): Promise<void> {
+  for (const statement of PEER_LINK_SCHEMA) {
+    await db.execute(statement);
+  }
+  const additiveColumns: ReadonlyArray<readonly [string, string, string]> = [
+    ["peer_links", "mode", "TEXT NOT NULL DEFAULT 'talk'"],
+    ["peer_links", "approval_state", "TEXT NOT NULL DEFAULT 'approved'"],
+    ["peer_links", "owner_name", "TEXT"],
+    ["peer_links", "fingerprint", "TEXT"],
+    ["peer_links", "generation", "INTEGER NOT NULL DEFAULT 1"],
+    ["peer_links", "roster_synced", "INTEGER NOT NULL DEFAULT 0"],
+    ["peer_links", "roster_revision", "INTEGER NOT NULL DEFAULT 0"],
+    ["peer_remote_agents", "model_report_revision", "INTEGER"],
+    ["peer_shared_threads", "thread_id", "TEXT"],
+    ["peer_shared_threads", "remote_thread_id", "TEXT"],
+    ["peer_shared_threads", "unshared_at", "INTEGER"],
+    ["peer_grants", "thread_id", "TEXT"],
+    ["peer_invites", "owner_name", "TEXT"],
+  ];
+  for (const [table, column, ddl] of additiveColumns) {
+    if (!(await columnExists(db, table, column))) {
+      await db.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    }
+  }
+  const requiredTables: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
+    [
+      "peer_links",
+      [
+        "node_name",
+        "direction",
+        "mode",
+        "approval_state",
+        "owner_name",
+        "fingerprint",
+        "generation",
+        "token_hash",
+        "status",
+        "roster_synced",
+        "roster_revision",
+        "created_at",
+        "updated_at",
+      ],
+    ],
+    [
+      "peer_remote_agents",
+      [
+        "node_name",
+        "agent_id",
+        "remote_name",
+        "harness",
+        "mode",
+        "presence",
+        "active",
+        "model_report_revision",
+        "started_at",
+        "updated_at",
+      ],
+    ],
+    ["peer_shared_threads", ["thread_name", "node_name", "thread_id", "remote_thread_id", "unshared_at", "created_at"]],
+    [
+      "peer_thread_deliveries",
+      [
+        "peer_node",
+        "message_id",
+        "thread_name",
+        "origin_thread_id",
+        "remote_thread_id",
+        "remote_message_id",
+        "created_at",
+      ],
+    ],
+    [
+      "peer_dm_deliveries",
+      [
+        "origin_node",
+        "delivery_id",
+        "caller_key",
+        "peer_node",
+        "target_name",
+        "target_agent_id",
+        "remote_message_id",
+        "local_message_id",
+        "created_at",
+      ],
+    ],
+    ["peer_grants", ["node_name", "subject_kind", "subject_id", "thread_id", "capabilities_json", "created_at"]],
+    ["peer_invites", ["invite_id", "node_name", "mode", "token_hash", "expires_at", "created_at"]],
+    ["peer_relay_members", ["member_id", "label", "token_hash", "created_at", "revoked_at"]],
+    ["peer_relay_state", ["id", "slot_id", "created_at"]],
+  ];
+  for (const [table, columns] of requiredTables) {
+    const info = await db.execute(`PRAGMA table_info(${table})`);
+    for (const column of columns) {
+      if (!info.rows.some((row) => row.name === column)) {
+        throw new Error(`invalid ${table} schema column ${table}.${column}`);
+      }
+    }
+  }
+  if (!(await objectExists(db, "index", "idx_peer_remote_agents_agent_id"))) {
+    throw new Error("invalid peer_remote_agents schema index idx_peer_remote_agents_agent_id");
+  }
+}
+
+async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {
+  if (!(await columnExists(db, "hook_receipt_completion", "merge_attempts"))) {
+    await db.execute(
+      "ALTER TABLE hook_receipt_completion ADD COLUMN merge_attempts INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  const info = await db.execute("PRAGMA table_info(hook_receipt_completion)");
+  const column = info.rows.find(
+    (row) => row.name === "merge_attempts" && row.type === "INTEGER" && row.notnull === 1,
+  );
+  if (!column) {
+    throw new Error("invalid hook receipt schema column hook_receipt_completion.merge_attempts");
+  }
+}
+
+async function ensureHumanSessionLocalityColumn(db: Client): Promise<void> {
+  if (!(await columnExists(db, "human_session", "session_locality"))) {
+    await db.execute(
+      "ALTER TABLE human_session ADD COLUMN session_locality TEXT NOT NULL DEFAULT 'remote'",
+    );
+  }
+  const info = await db.execute("PRAGMA table_info(human_session)");
+  const column = info.rows.find(
+    (row) => row.name === "session_locality" && row.type === "TEXT" && row.notnull === 1,
+  );
+  if (!column) {
+    throw new Error("invalid human session schema column human_session.session_locality");
+  }
+}
+
 async function columnExists(
   db: Client,
   table: string,
@@ -650,6 +1336,8 @@ async function columnExists(
 
 async function validateV1Objects(db: Client): Promise<void> {
   for (const table of GATEWAY_CANONICAL_TABLES) {
+    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table.startsWith("peer_")) continue;
+    if (table === "projection_after_commit_obligations" || table === "agent_metadata") continue;
     if (V016_TABLES.has(table)) continue;
     if (table.startsWith("hook_")) continue;
     if (!(await objectExists(db, "table", table))) {
@@ -665,6 +1353,8 @@ async function validateV1Objects(db: Client): Promise<void> {
 
 async function validateV2Objects(db: Client): Promise<void> {
   for (const table of GATEWAY_CANONICAL_TABLES) {
+    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table.startsWith("peer_") || table === "hook_verdicts") continue;
+    if (table === "projection_after_commit_obligations" || table === "agent_metadata") continue;
     if (V016_TABLES.has(table)) continue;
     if (!(await objectExists(db, "table", table))) {
       throw new Error(`incomplete v0.1.5 Gateway hook schema: missing table ${table}`);
@@ -679,6 +1369,8 @@ async function validateV2Objects(db: Client): Promise<void> {
 
 async function validateV6Objects(db: Client): Promise<void> {
   for (const table of GATEWAY_CANONICAL_TABLES) {
+    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table.startsWith("peer_") || table === "hook_verdicts") continue;
+    if (table === "projection_after_commit_obligations" || table === "agent_metadata") continue;
     if (table === "transport_ingress" || table === "transport_outbox") continue;
     if (!(await objectExists(db, "table", table))) {
       throw new Error(`incomplete v0.1.6 Gateway principal schema: missing table ${table}`);
@@ -691,8 +1383,28 @@ async function validateV6Objects(db: Client): Promise<void> {
   }
 }
 
-async function validateRequiredObjects(db: Pick<Client, "execute">): Promise<void> {
+async function validateRequiredObjects(
+  db: Pick<Client, "execute">,
+  beforeProcessing = false,
+  beforeHotCache = false,
+  beforeHookVerdicts = false,
+): Promise<void> {
   for (const table of GATEWAY_CANONICAL_TABLES) {
+    if (beforeProcessing && (table.startsWith("processing_") || table.startsWith("hotcache_")
+      || table === "hook_verdicts" || table === "projection_after_commit_obligations"
+      || table === "agent_metadata" || table.startsWith("peer_"))) {
+      continue;
+    }
+    if (beforeHotCache && (table.startsWith("hotcache_") || table === "hook_verdicts"
+      || table === "projection_after_commit_obligations" || table === "agent_metadata"
+      || table.startsWith("peer_"))) {
+      continue;
+    }
+    if (beforeHookVerdicts && (table === "hook_verdicts"
+      || table === "projection_after_commit_obligations" || table === "agent_metadata"
+      || table.startsWith("peer_"))) {
+      continue;
+    }
     if (!(await objectExists(db, "table", table))) {
       throw new Error(`incomplete v0.1.0 Gateway schema: missing table ${table}`);
     }

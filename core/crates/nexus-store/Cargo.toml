@@ -13,6 +13,7 @@ description = "Nexus durable libSQL store — schema/migrations (sole writer) + 
 nexus-contracts = { workspace = true }
 nexus-common = { workspace = true }
 libsql = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

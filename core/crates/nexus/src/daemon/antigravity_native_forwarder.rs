@@ -1,0 +1,2427 @@
+//! Daemon-owned live loop for headed Antigravity native bridge output.
+//!
+//! `nexus-harness-antigravity` owns hook/transcript parsing and cursor persistence through
+//! `nexus_harness_antigravity::native::forwarder::forward_once_with_observations`. The daemon owns
+//! lifecycle: after a headed Antigravity runtime is launched, revived, or adopted on daemon boot,
+//! this module polls `hooks.jsonl` and `transcript_full.jsonl` into the shared [`EventSink`],
+//! updates turn-completion state, and feeds [`NativeModelReporting`].
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nexus_common::input_receipt::{
+    carries_expected_ids, exact_normalized_match, matches_input_with_kind, normalize_line_endings,
+    queue_carries_expected_ids, queue_preview_prefix, record_ids, row_is_fresh_for_pending,
+    sha256_hex_parts, unique_queue_prefix, InputReceiptKind, RowIdentityFence, RowTimestamp,
+};
+use nexus_common::NexusError;
+use nexus_contracts::ids::SessionId;
+use nexus_contracts::ports::EventSink;
+use nexus_contracts::{RuntimeSubagentKind, RuntimeSubagentSummary};
+use nexus_dispatch::Bell;
+use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+use nexus_harness_antigravity::native::forwarder::{
+    file_identity, forward_once_with_observations, AntigravityForwarderStats,
+    AntigravityHookObservationSink, AntigravityToolObservationSink,
+    AntigravityTranscriptUserInputRow,
+};
+use nexus_harness_antigravity::native::model_reporting::{
+    capture_response_source, capture_response_source_in_brain_root, AntigravityResponseModel,
+    AntigravityTranscriptCheckpoint, AntigravityTranscriptRead, CapturedAntigravityResponseSource,
+};
+use nexus_harness_antigravity::native::transcript::{
+    prompt_matches_hook_record, AntigravityHookRecord,
+};
+use nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo;
+use nexus_pty::TurnAcceptanceObserver;
+use nexus_store::Store;
+use nexus_transcript::ToolCallObservation;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::adopted_idle::{AdoptedIdleProof, Boundary};
+
+use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
+use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::transcript_archive::archive_antigravity_once;
+
+/// Default polling cadence for launch-local Antigravity hook & transcript JSONL files.
+pub const DEFAULT_ANTIGRAVITY_NATIVE_FORWARDER_POLL_MS: u64 = 250;
+/// Fast polling cadence while an active prompt delivery awaits its receipt confirmation.
+const FAST_RECEIPT_POLL: Duration = Duration::from_millis(25);
+
+/// Operator prompts agy has queued natively and whose receipt is still owed, per binding. Beyond
+/// this a new queued admission is refused before any write; admitted ones are never evicted.
+pub(crate) const MAX_RETAINED_NATIVE_QUEUE_INPUTS: usize = 16;
+pub(crate) const ANTIGRAVITY_NATIVE_QUEUE_FULL: &str =
+    "Antigravity native queue receipt capacity reached; input was not submitted";
+/// An input accepted from agy's transcript stays registered this long so the same submit's late
+/// `PreInvocation` hook is absorbed instead of echoed a second time.
+const TRANSCRIPT_ACCEPTED_RETENTION: Duration = Duration::from_secs(60);
+/// A retained queue receipt whose input no longer shows in agy's native queue while no turn is
+/// open is an orphan once this long has passed: agy takes a queued input at its next invocation
+/// or turn and its `PreInvocation` can take several seconds, so a shorter grace could drop a live
+/// one. Orphans come from the operator editing or clearing the queue, agy merging queued inputs,
+/// or a receipt that never arrives.
+#[cfg(not(test))]
+const RETAINED_QUEUE_ORPHAN_GRACE: Duration = Duration::from_secs(30);
+
+/// While agy's turn state is not known idle (a turn open, adopted, or hooks unread), a retained
+/// queue receipt whose input has shown in no native queue row for this long is an orphan too:
+/// a queued input shows its row until it is taken, so this long without one means it was taken
+/// (and its record missed) or removed. Resolved as outcome unknown, never replayed, so the row
+/// never stays in limbo.
+#[cfg(not(test))]
+const RETAINED_QUEUE_UNKNOWN_TURN_GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// How often a queued-input settlement rechecks for orphans between notifications.
+#[cfg(not(test))]
+const QUEUED_SETTLEMENT_RECHECK: Duration = Duration::from_secs(5);
+#[cfg(all(test))]
+#[path = "../../tests/unit/antigravity_native_forwarder_timings.rs"]
+mod test_timings;
+#[cfg(all(test))]
+use test_timings::{
+    QUEUED_SETTLEMENT_RECHECK, RETAINED_QUEUE_ORPHAN_GRACE, RETAINED_QUEUE_UNKNOWN_TURN_GRACE,
+};
+
+/// Binding-owned native activity, prompt-acceptance, and model-reporting state for headed
+/// Antigravity runtimes.
+pub struct AntigravityTurnCompletion {
+    owner: uuid::Uuid,
+    /// Owned guards: a delivery that holds after its paste keeps the lane while it settles.
+    input_lane: Arc<tokio::sync::Mutex<()>>,
+    pub(super) raw_write_lane: Mutex<()>,
+    adopting: bool,
+    resume_root: Option<String>,
+    hook_log: Mutex<Option<PathBuf>>,
+    /// Live `transcript.jsonl` `(path, file_id, file_len)` updated on every forwarder pass.
+    transcript_source: Mutex<Option<(PathBuf, Option<String>, u64)>>,
+    transcript_row_fence: Mutex<RowIdentityFence>,
+    activity: Mutex<AntigravityActivity>,
+    generation: AtomicU64,
+    notify: tokio::sync::Notify,
+    submission_generation: AtomicU64,
+    submission_notify: tokio::sync::Notify,
+    receipt_poll_wake: tokio::sync::Notify,
+    next_accepted_input_id: AtomicU64,
+    accepted_inputs: Mutex<VecDeque<PendingAcceptedInput>>,
+    /// Operator prompts waiting for the input lane. Bus input that has not pasted yet yields.
+    operator_waiting: std::sync::atomic::AtomicUsize,
+    operator_notify: tokio::sync::Notify,
+    /// Open native question or permission request for this session (hook-decision broker).
+    question_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Whether agy's native queue shows any row above its composer; `None` when unknown.
+    queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>>>,
+    /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
+    /// (see the Claude counterpart).
+    operator_retry_until: Mutex<Option<std::time::Instant>>,
+    /// Counts held bus deliveries that ended with their paste taken back and released the input
+    /// lane after their batch was put back for retry. A bus input that waited for the lane across
+    /// one defers, so the put-back batch keeps its place.
+    bus_lane_putbacks: Arc<AtomicU64>,
+    /// Optional daemon setup-screen monitor kick triggered on `SessionStart`.
+    setup_kick: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    subagents: Mutex<Option<AntigravitySubagentTracker>>,
+}
+
+#[derive(Clone)]
+struct AntigravitySubagentTracker {
+    runtime_id: String,
+    agent_id: Option<String>,
+    registry: Arc<RuntimeSubagentRegistry>,
+}
+
+struct AntigravityActivity {
+    revision: u64,
+    valid_owner: bool,
+    native_session: Option<String>,
+    offset: u64,
+    unknown: bool,
+    ambiguous: bool,
+    open: Option<AntigravityHookRecord>,
+    /// Prompt identity of the latest `PreInvocation`: a later invocation of the same turn that
+    /// names a different input is agy draining its native queue into the running turn.
+    last_invocation_prompt: Option<(Option<String>, Option<String>)>,
+    adopted_idle: Option<AdoptedIdleProof>,
+    degraded_compaction_reason: Option<String>,
+    model_reporting_attached: bool,
+    model_reporting: Option<AntigravityModelReporter>,
+}
+
+pub(crate) enum AntigravityModelSource {
+    Ready(CapturedAntigravityResponseSource),
+    Pending {
+        hook_path: PathBuf,
+        after_offset: u64,
+        root: Option<String>,
+        stored: Option<(String, PathBuf)>,
+    },
+}
+
+struct AntigravityModelReporter {
+    reporting: nexus_agent::adapter::NativeModelReporting,
+    source: Option<AntigravityTranscriptCheckpoint>,
+    pending: Option<AntigravityModelSource>,
+    offset: u64,
+    messages: HashSet<String>,
+    message_bytes: usize,
+    usage_messages: HashSet<String>,
+    usage_message_bytes: usize,
+}
+
+impl Drop for AntigravityModelReporter {
+    fn drop(&mut self) {
+        self.reporting.sink().revoke();
+    }
+}
+
+struct PendingAcceptedInput {
+    id: u64,
+    text: String,
+    receipt_kind: InputReceiptKind,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+    accepted: Arc<AtomicBool>,
+    owner: uuid::Uuid,
+    after_offset: u64,
+    transcript_after_offset: u64,
+    transcript_file_id: Option<String>,
+    receipt: Option<AntigravityHookRecord>,
+    accepting: bool,
+    terminal: Arc<AtomicBool>,
+    /// The `PreInvocation` hook of this input was already suppressed from display echo.
+    hook_absorbed: bool,
+    /// agy's transcript recorded this input (`USER_INPUT`) strictly after the pre-paste snapshot.
+    transcript_credited: bool,
+    /// Kept after its admission returned `NativeQueued`; removed once accepted, or once it is an
+    /// orphan (see [`RETAINED_QUEUE_ORPHAN_GRACE`]).
+    retained_after_queue_admission: bool,
+    accepted_at: Option<std::time::Instant>,
+    /// First time a retained, unaccepted queue receipt was seen with no native queue row and no
+    /// open turn.
+    orphan_since: Option<std::time::Instant>,
+    /// Our paste is in agy's composer and our own Enter has not submitted it yet: no receipt
+    /// (hook or transcript) may bind, unless a human key landed after the paste. `Some` (with a probe of whether a human key landed after the paste) while it waits.
+    awaiting_enter: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Wall-clock time (Unix nanoseconds) from which agy's transcript rows may credit this
+    /// input (registration, moved up to our first Enter).
+    registered_at_ns: i128,
+    /// Retained as a bus input's queue receipt (bus backlog has its own capacity).
+    bus_queue: bool,
+}
+
+impl PendingAcceptedInput {
+    /// Our paste waits for our own Enter and no human key landed after it: no receipt binds.
+    fn awaits_our_enter(&self) -> bool {
+        self.awaiting_enter.as_ref().is_some_and(|keyed| !keyed())
+    }
+}
+
+/// A prompt identity for native turn boundaries.
+type PromptIdentity = (Option<String>, Option<String>);
+
+fn prompt_identity_of(record: &AntigravityHookRecord) -> Option<PromptIdentity> {
+    record.has_prompt_identity().then(|| {
+        (
+            record.last_user_input.clone().filter(|_| !record.truncated),
+            record.last_user_input_sha256.clone(),
+        )
+    })
+}
+
+/// Both identities are known and name different inputs (digest when both carry one, otherwise
+/// the text). Anything that cannot be told apart is the same input.
+fn different_inputs(a: &PromptIdentity, b: &PromptIdentity) -> bool {
+    match (&a.1, &b.1) {
+        (Some(a), Some(b)) => a != b,
+        _ => match (&a.0, &b.0) {
+            (Some(a), Some(b)) => !exact_normalized_match(a, b),
+            _ => false,
+        },
+    }
+}
+
+/// A fully-idle `stop` that names another input than the open turn's and than agy's latest
+/// invocation: it was logged after the next turn's `PreInvocation` (separate hook processes
+/// append out of order), so the turn that is open is still running.
+fn stop_for_an_earlier_turn(
+    stop: &AntigravityHookRecord,
+    open: &AntigravityHookRecord,
+    latest: Option<&PromptIdentity>,
+) -> bool {
+    let (Some(stop), Some(open)) = (prompt_identity_of(stop), prompt_identity_of(open)) else {
+        return false;
+    };
+    different_inputs(&stop, &open) && latest.is_none_or(|latest| different_inputs(&stop, latest))
+}
+
+/// RAII ownership for one programmatic input awaiting its native `PreInvocation` receipt and
+/// foreground `Stop` completion.
+pub struct AntigravityAcceptedInputRegistration {
+    remove_on_drop: bool,
+    completion: Arc<AntigravityTurnCompletion>,
+    id: u64,
+    accepted: Arc<AtomicBool>,
+    terminal: Arc<AtomicBool>,
+}
+
+impl AntigravityAcceptedInputRegistration {
+    /// Exact caller-bound native receipt, visible before its asynchronous acceptance callback.
+    /// A different input's submission generation cannot satisfy this probe.
+    pub(crate) fn receipt_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let completion = self.completion.clone();
+        let accepted = self.accepted.clone();
+        let id = self.id;
+        let owner = completion.owner_id();
+        Arc::new(move || {
+            accepted.load(Ordering::SeqCst)
+                || completion
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| {
+                        pending.id == id
+                            && pending.owner == owner
+                            && (pending.receipt.is_some() || pending.transcript_credited)
+                    })
+        })
+    }
+
+    pub fn was_accepted(&self) -> bool {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// See [`AntigravityTurnCompletion::reserve_operator_retry`].
+    pub(crate) fn reserve_operator_retry(&self, hold: Duration) {
+        self.completion.reserve_operator_retry(hold);
+    }
+
+    /// Settlement for a natively queued input: resolves once agy's own receipt (hook or
+    /// transcript) accepted it, or with outcome unknown once that can no longer happen (binding
+    /// replaced, or the input left agy's queue without a receipt). Never bounded by a caller's
+    /// completion timeout and never replayed. Take it before
+    /// [`retain_after_queue_admission`](Self::retain_after_queue_admission).
+    pub(crate) fn queued_settlement(&self) -> nexus_contracts::NativeQueueSettlement {
+        let completion = self.completion.clone();
+        let accepted = self.accepted.clone();
+        let id = self.id;
+        Box::pin(async move {
+            loop {
+                let changed = completion.notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if accepted.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if !completion.is_current() {
+                    return Err(nexus_pty::headed_delivery_uncertain_error(
+                        "native binding was replaced while the input was queued; delivery outcome unknown",
+                    ));
+                }
+                completion.sweep_retained_queue_receipts();
+                let present = completion
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| pending.id == id);
+                if !present {
+                    return if accepted.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(nexus_pty::headed_delivery_uncertain_error(
+                            "the queued input left agy's native queue without a receipt; delivery outcome unknown",
+                        ))
+                    };
+                }
+                tokio::select! {
+                    () = &mut changed => {}
+                    () = tokio::time::sleep(QUEUED_SETTLEMENT_RECHECK) => {}
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn wait_accepted(&self, timeout: Duration) -> Result<(), String> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let changed = self.completion.notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !self.completion.is_current() {
+                    return Err("native binding was replaced".into());
+                }
+                if self.was_accepted() {
+                    return Ok(());
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| "native input receipt timed out; submission outcome is unknown".to_string())?
+    }
+
+    pub async fn wait(&self, timeout: Duration) -> Result<(), String> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let changed = self.completion.notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !self.completion.is_current() {
+                    return Err("native binding was replaced".into());
+                }
+                if self.was_accepted() && self.terminal.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| "native receipt/terminal completion timed out".to_string())?
+    }
+}
+
+impl AntigravityAcceptedInputRegistration {
+    /// Keep this input registered after its admission returned `NativeQueued`: agy holds it in
+    /// its own queue and its receipt (hook or transcript) still settles it. Capacity was checked
+    /// before the write. Returns `false` when agy already accepted it (nothing is retained; the
+    /// registration is released as usual).
+    pub(crate) fn retain_after_queue_admission(self) -> bool {
+        self.retain_queued(false)
+    }
+
+    /// [`retain_after_queue_admission`](Self::retain_after_queue_admission) for bus input: it
+    /// counts against the bus capacity, never an operator prompt's.
+    pub(crate) fn retain_bus_after_queue_admission(self) -> bool {
+        self.retain_queued(true)
+    }
+
+    fn retain_queued(mut self, bus: bool) -> bool {
+        let retained = {
+            // Acceptance stores its flag under this lock, so the check cannot race it.
+            let mut inputs = self.completion.accepted_inputs.lock().unwrap();
+            match inputs.iter_mut().find(|pending| pending.id == self.id) {
+                Some(pending) if !self.accepted.load(Ordering::SeqCst) => {
+                    pending.retained_after_queue_admission = true;
+                    pending.bus_queue = bus;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if retained {
+            self.remove_on_drop = false;
+        }
+        retained
+    }
+}
+
+impl Drop for AntigravityAcceptedInputRegistration {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            self.completion.remove_accepted_input(self.id);
+        }
+    }
+}
+
+impl Default for AntigravityTurnCompletion {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
+    let record = nexus_harness_antigravity::native::transcript::parse_hook_record(value, 0);
+    if !record.valid || record.conversation_id.as_deref() != Some(root) {
+        return Boundary::Uncertain;
+    }
+    let prompt_identity = || {
+        record
+            .has_prompt_identity()
+            .then(|| {
+                if record.truncated {
+                    record.last_user_input_sha256.clone()
+                } else {
+                    record
+                        .last_user_input
+                        .as_ref()
+                        .map(|text| format!("{:x}", Sha256::digest(text.as_bytes())))
+                }
+            })
+            .flatten()
+    };
+    match record.event.as_deref() {
+        Some("PreInvocation") if record.is_turn_start() => match prompt_identity() {
+            Some(prompt) => Boundary::Start(Some(prompt)),
+            None => Boundary::Uncertain,
+        },
+        Some("Stop") if record.is_terminal_stop() => match prompt_identity() {
+            Some(prompt) => Boundary::Stop(Some(prompt)),
+            None => Boundary::Uncertain,
+        },
+        Some("Stop") if record.fully_idle == Some(false) => Boundary::Activity,
+        Some("PreInvocation") if record.invocation_num.is_some_and(|n| n > 0) => Boundary::Activity,
+        Some("PreToolUse" | "PostToolUse" | "PostInvocation") => Boundary::Activity,
+        Some("SessionStart") => Boundary::Resume,
+        _ => Boundary::Uncertain,
+    }
+}
+
+impl AntigravityTurnCompletion {
+    pub fn new(native_session: Option<String>, hook_log: Option<PathBuf>) -> Self {
+        let offset = hook_log
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        Self {
+            owner: uuid::Uuid::new_v4(),
+            input_lane: Arc::new(tokio::sync::Mutex::new(())),
+            raw_write_lane: Mutex::new(()),
+            adopting: false,
+            resume_root: None,
+            hook_log: Mutex::new(hook_log),
+            transcript_source: Mutex::new(None),
+            transcript_row_fence: Mutex::new(RowIdentityFence::default()),
+            activity: Mutex::new(AntigravityActivity {
+                revision: 0,
+                valid_owner: true,
+                native_session,
+                offset,
+                unknown: true,
+                ambiguous: false,
+                open: None,
+                last_invocation_prompt: None,
+                adopted_idle: None,
+                degraded_compaction_reason: None,
+                model_reporting_attached: false,
+                model_reporting: None,
+            }),
+            generation: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+            submission_generation: AtomicU64::new(0),
+            submission_notify: tokio::sync::Notify::new(),
+            receipt_poll_wake: tokio::sync::Notify::new(),
+            next_accepted_input_id: AtomicU64::new(0),
+            accepted_inputs: Mutex::new(VecDeque::new()),
+            operator_waiting: std::sync::atomic::AtomicUsize::new(0),
+            operator_notify: tokio::sync::Notify::new(),
+            question_probe: Mutex::new(None),
+            queue_probe: Mutex::new(None),
+            operator_retry_until: Mutex::new(None),
+            bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
+            setup_kick: Mutex::new(None),
+            subagents: Mutex::new(None),
+        }
+    }
+
+    /// Attach a setup-screen monitor kick notified whenever a `SessionStart` hook arrives.
+    pub(crate) fn set_setup_kick(&self, kick: Arc<tokio::sync::Notify>) {
+        *self.setup_kick.lock().unwrap() = Some(kick);
+    }
+
+    fn kick_setup_monitor(&self) {
+        if let Some(kick) = self.setup_kick.lock().unwrap().clone() {
+            kick.notify_one();
+        }
+    }
+
+    pub(crate) fn for_resume(native_session: Option<String>, hook_log: Option<PathBuf>) -> Self {
+        Self {
+            resume_root: native_session.clone(),
+            ..Self::new(native_session, hook_log)
+        }
+    }
+
+    pub(crate) fn for_adoption(hook_log: Option<PathBuf>) -> Self {
+        let mut instance = Self::new(None, hook_log);
+        instance.adopting = true;
+        instance.activity.lock().unwrap().unknown = true;
+        instance
+    }
+
+    pub fn owner_id(&self) -> uuid::Uuid {
+        self.owner
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.activity.lock().unwrap().valid_owner
+    }
+
+    pub(crate) async fn lock_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.input_lane.clone().lock_owned().await
+    }
+
+    /// See the `bus_lane_putbacks` field.
+    pub(crate) fn bus_lane_putbacks(&self) -> Arc<AtomicU64> {
+        self.bus_lane_putbacks.clone()
+    }
+
+    /// Operator input (Stop, send now, compact) takes the input lane ahead of bus input that
+    /// has not pasted yet; a retried Lens prompt's reserved place is kept (see the Claude
+    /// counterpart).
+    pub(crate) async fn lock_operator_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_operator_lane(false).await
+    }
+
+    /// A Lens prompt takes the input lane; a retried prompt's reserved place ends.
+    pub(crate) async fn lock_operator_prompt_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_operator_lane(true).await
+    }
+
+    async fn lock_operator_lane(&self, prompt: bool) -> tokio::sync::OwnedMutexGuard<()> {
+        struct Ticket<'a>(&'a AntigravityTurnCompletion);
+        impl Drop for Ticket<'_> {
+            fn drop(&mut self) {
+                self.0.operator_waiting.fetch_sub(1, Ordering::SeqCst);
+                self.0.operator_notify.notify_waiters();
+            }
+        }
+        self.operator_waiting.fetch_add(1, Ordering::SeqCst);
+        let ticket = Ticket(self);
+        let lane = self.input_lane.clone().lock_owned().await;
+        if prompt {
+            self.operator_retry_until.lock().unwrap().take();
+        }
+        drop(ticket);
+        lane
+    }
+
+    /// Keep the next operator prompt's place ahead of bus input for `hold` (a retried Lens
+    /// prompt; see the Claude counterpart). Ends when a Lens prompt takes the lane; never
+    /// shortened by a shorter hold.
+    pub(crate) fn reserve_operator_retry(&self, hold: Duration) {
+        crate::daemon::claude_native_forwarder::extend_reserve(&self.operator_retry_until, hold);
+        self.operator_notify.notify_waiters();
+    }
+
+    fn operator_retry_remaining(&self) -> Option<Duration> {
+        let mut reserved = self.operator_retry_until.lock().unwrap();
+        let left = reserved
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+            .filter(|left| !left.is_zero());
+        if left.is_none() {
+            *reserved = None;
+        }
+        left
+    }
+
+    /// Bus input lane: yields to every waiting operator prompt (or a retried one's reserved
+    /// place), before and after it acquires the lane. Never held while waiting for agy to
+    /// become idle.
+    pub(crate) async fn lock_bus_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        loop {
+            loop {
+                let released = self.operator_notify.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                let reserved = self.operator_retry_remaining();
+                if self.operator_waiting.load(Ordering::SeqCst) == 0 && reserved.is_none() {
+                    break;
+                }
+                match reserved {
+                    Some(left) => {
+                        tokio::select! {
+                            () = released => {}
+                            () = tokio::time::sleep(left) => {}
+                        }
+                    }
+                    None => released.await,
+                }
+            }
+            let lane = self.input_lane.clone().lock_owned().await;
+            if !self.operator_waiting() {
+                return lane;
+            }
+        }
+    }
+
+    pub(crate) fn set_question_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.question_probe.lock().unwrap() = Some(probe);
+    }
+
+    /// agy is asking a question or permission for this session.
+    pub(crate) fn question_open(&self) -> bool {
+        let probe = self.question_probe.lock().unwrap().clone();
+        probe.is_some_and(|probe| probe())
+    }
+
+    /// An operator prompt is waiting for the input lane and has not been written yet.
+    pub(crate) fn operator_waiting(&self) -> bool {
+        self.operator_waiting.load(Ordering::SeqCst) > 0
+            || self.operator_retry_remaining().is_some()
+    }
+
+    pub(crate) fn set_queue_rows_probe(
+        &self,
+        probe: Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>,
+    ) {
+        *self.queue_probe.lock().unwrap() = Some(probe);
+    }
+
+    fn native_queue_rows(&self) -> Option<Vec<String>> {
+        let probe = self.queue_probe.lock().unwrap().clone();
+        probe.and_then(|probe| probe())
+    }
+
+    pub(crate) fn has_unique_queue_prefix(&self, written: &str, prefix: &str) -> bool {
+        let inputs = self.accepted_inputs.lock().unwrap();
+        let pending = inputs.iter().filter(|pending| {
+            pending.owner == self.owner
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.transcript_credited
+        });
+        unique_queue_prefix(
+            written,
+            prefix,
+            pending.map(|pending| pending.text.as_str()),
+        )
+    }
+
+    /// Drop retained queue receipts whose input can no longer be in agy's native queue: no queue
+    /// row is visible and no turn is open, for [`RETAINED_QUEUE_ORPHAN_GRACE`]. An input agy has
+    /// already given a receipt (awaiting its acceptance callback) is never dropped. Their
+    /// settlements resolve as outcome unknown, never replayed. Returns whether any was dropped.
+    pub(crate) fn sweep_retained_queue_receipts(&self) -> bool {
+        // Known idle: the short grace. An unknown or adopted turn may still hold the queue.
+        // Unknown or busy, the grace is far longer: see [`RETAINED_QUEUE_UNKNOWN_TURN_GRACE`].
+        // No time counts while a question or permission is open or the composer and its queue
+        // cannot be read: the input may still be queued behind it.
+        let rows = if self.question_open() {
+            None
+        } else {
+            self.native_queue_rows()
+        };
+        let queue_keeps = |kind: &InputReceiptKind, text: &str| {
+            rows.as_ref().is_none_or(|rows| match kind {
+                InputReceiptKind::BusEnvelope { expected_ids } if !expected_ids.is_empty() => {
+                    // Keep an admitted receipt while its preview may still be present. A
+                    // subsequent registration with the same prefix can make the row ambiguous.
+                    rows.iter().any(|row| {
+                        queue_carries_expected_ids(expected_ids, row)
+                            || queue_preview_prefix(text, row).is_some()
+                    })
+                }
+                InputReceiptKind::BusEnvelope { .. } | InputReceiptKind::ExactPrompt => {
+                    !rows.is_empty()
+                }
+            })
+        };
+        let grace = if self.bus_idle() {
+            RETAINED_QUEUE_ORPHAN_GRACE
+        } else {
+            RETAINED_QUEUE_UNKNOWN_TURN_GRACE
+        };
+        let now = std::time::Instant::now();
+        let removed = {
+            let mut inputs = self.accepted_inputs.lock().unwrap();
+            let before = inputs.len();
+            inputs.retain_mut(|pending| {
+                if pending.owner != self.owner
+                    || !pending.retained_after_queue_admission
+                    || pending.accepting
+                    || pending.accepted.load(Ordering::SeqCst)
+                    || pending.receipt.is_some()
+                    || pending.transcript_credited
+                {
+                    return true;
+                }
+                if queue_keeps(&pending.receipt_kind, &pending.text) {
+                    pending.orphan_since = None;
+                    return true;
+                }
+                let since = *pending.orphan_since.get_or_insert(now);
+                now.duration_since(since) < grace
+            });
+            inputs.len() < before
+        };
+        if removed {
+            self.notify.notify_waiters();
+        }
+        removed
+    }
+
+    /// Check before any native write while holding the input lane used for queue admission.
+    /// The cap counts only while agy shows a native queue row (or the screen is unknown):
+    /// receipts for inputs no longer queued expire instead of refusing every later prompt.
+    /// Operator prompts count only operator receipts: bus backlog never refuses a Lens prompt.
+    pub(crate) fn native_queue_is_full(&self) -> bool {
+        self.queue_capacity_reached(false)
+    }
+
+    /// The bus input's own capacity ([`native_queue_is_full`](Self::native_queue_is_full)).
+    pub(crate) fn bus_native_queue_is_full(&self) -> bool {
+        self.queue_capacity_reached(true)
+    }
+
+    fn queue_capacity_reached(&self, bus: bool) -> bool {
+        self.sweep_retained_queue_receipts();
+        if self.native_queue_rows().is_some_and(|rows| rows.is_empty()) {
+            return false;
+        }
+        self.accepted_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|pending| {
+                pending.owner == self.owner
+                    && pending.retained_after_queue_admission
+                    && pending.bus_queue == bus
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .count()
+            >= MAX_RETAINED_NATIVE_QUEUE_INPUTS
+    }
+
+    pub(super) fn model_binding(&self) -> Option<String> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner || state.ambiguous {
+            return None;
+        }
+        state.native_session.clone()
+    }
+
+    pub fn has_open_turn(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner && state.open.is_some()
+    }
+
+    /// First degraded oversized-hook compaction reason observed on this native binding, if any
+    /// (for example `"no_helper"` or `"capture_ceiling_exceeded"`).
+    pub fn degraded_compaction_reason(&self) -> Option<String> {
+        let state = self.activity.lock().unwrap();
+        state
+            .valid_owner
+            .then(|| state.degraded_compaction_reason.clone())
+            .flatten()
+    }
+
+    pub fn observe_turn(&self) -> nexus_contracts::TurnObservation {
+        use nexus_contracts::{TurnObservation, TurnObservationStamp, TurnState};
+        let state = self.activity.lock().unwrap();
+        TurnObservation {
+            state: if !state.valid_owner {
+                TurnState::Unavailable
+            } else if state.unknown {
+                TurnState::Unknown
+            } else if state.open.is_some() {
+                TurnState::NativeOpen
+            } else {
+                TurnState::VerifiedIdle
+            },
+            stamp: Some(TurnObservationStamp {
+                owner: self.owner.to_string(),
+                revision: state.revision,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn attach_subagent_registry(
+        &self,
+        runtime_id: impl Into<String>,
+        agent_id: Option<String>,
+        registry: Arc<RuntimeSubagentRegistry>,
+    ) {
+        let runtime_id = runtime_id.into();
+        if let Some(aid) = agent_id.as_deref() {
+            registry.bind_agent(&runtime_id, aid);
+        }
+        *self.subagents.lock().unwrap() = Some(AntigravitySubagentTracker {
+            runtime_id,
+            agent_id,
+            registry,
+        });
+    }
+
+    pub fn clear_tracked_subagents(&self) {
+        if let Some(tracker) = self.subagents.lock().unwrap().clone() {
+            tracker
+                .registry
+                .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::AgySubagent);
+        }
+    }
+
+    pub fn invalidate(&self) {
+        let _raw_write = self.raw_write_lane.lock().unwrap();
+        let mut state = self.activity.lock().unwrap();
+        if state.valid_owner {
+            state.valid_owner = false;
+            state.revision += 1;
+        }
+        state.model_reporting.take();
+        drop(state);
+        self.clear_tracked_subagents();
+        self.notify.notify_waiters();
+        self.submission_notify.notify_waiters();
+        self.receipt_poll_wake.notify_waiters();
+    }
+
+    pub(crate) fn attach_resume_identity(&self, native_session: Option<String>) {
+        let mut state = self.activity.lock().unwrap();
+        if self.adopting && state.valid_owner && state.native_session.is_none() {
+            state.revision += u64::from(native_session.is_some());
+            state.native_session = native_session;
+        }
+    }
+
+    /// Use the completed baseline of the pane this binding adopted for bus admission only.
+    /// Historical events must not signal live completion or authorize model changes.
+    pub(crate) fn seed_adopted_idle(&self, path: &Path) {
+        self.capture_adopted_idle(path, None);
+    }
+
+    fn capture_adopted_idle(&self, path: &Path, observed_len: Option<u64>) {
+        let (root, revision, len) = {
+            let state = self.activity.lock().unwrap();
+            let Some(root) = state.native_session.as_ref() else {
+                return;
+            };
+            if (!self.adopting && self.resume_root.as_ref() != Some(root))
+                || !state.valid_owner
+                || !state.unknown
+                || state.open.is_some()
+                || state.ambiguous
+            {
+                return;
+            }
+            (
+                root.clone(),
+                state.revision,
+                observed_len.unwrap_or(state.offset),
+            )
+        };
+        let Some(proof) =
+            AdoptedIdleProof::capture(path, len, |event| classify_adopted_hook(event, &root))
+        else {
+            return;
+        };
+        let mut state = self.activity.lock().unwrap();
+        if state.valid_owner
+            && state.revision == revision
+            && self.hook_log.lock().unwrap().as_deref() == Some(path)
+            && proof.is_current()
+        {
+            state.adopted_idle = Some(proof);
+        }
+    }
+
+    pub(super) fn bus_idle(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && state.open.is_none()
+            && !state.ambiguous
+            && (!state.unknown
+                || state
+                    .adopted_idle
+                    .as_ref()
+                    .is_some_and(AdoptedIdleProof::is_current))
+    }
+
+    pub(crate) fn attach_hook_source(&self, path: PathBuf) {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let mut source = self.hook_log.lock().unwrap();
+        if source.as_ref() != Some(&path) {
+            state.adopted_idle = None;
+            state.revision += 1;
+            state.offset =
+                std::fs::metadata(&path).map_or(state.offset, |m| m.len().max(state.offset));
+            *source = Some(path);
+        }
+    }
+
+    pub(crate) fn attach_model_reporting(
+        &self,
+        reporting: nexus_agent::adapter::NativeModelReporting,
+        source: AntigravityModelSource,
+    ) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || state.model_reporting_attached
+            || !reporting
+                .sink()
+                .accepts_profile(reporting.profile().identity())
+        {
+            return false;
+        }
+        state.model_reporting_attached = true;
+        state.model_reporting = Some(AntigravityModelReporter {
+            reporting,
+            offset: 0,
+            source: None,
+            pending: Some(source),
+            messages: HashSet::new(),
+            message_bytes: 0,
+            usage_messages: HashSet::new(),
+            usage_message_bytes: 0,
+        });
+        self.resolve_ready_model_source(&mut state);
+        true
+    }
+
+    pub(crate) async fn capture_stored_model_source(
+        &self,
+        store: &Store,
+        runtime: &SessionId,
+        paths: &AntigravityNativeBridgePaths,
+    ) -> Result<AntigravityModelSource, NexusError> {
+        let native = AntigravityRuntimeStateRepo::new(store)
+            .find_by_runtime_id(runtime)
+            .await?;
+        let stored = native.as_ref().and_then(|state| {
+            state
+                .antigravity_session_id
+                .as_deref()
+                .zip(state.transcript_path.as_deref())
+                .filter(|(_, p)| p.exists())
+        });
+        let (root, offset) = {
+            let state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                return Err(NexusError::Internal(
+                    "captured native owner was replaced".into(),
+                ));
+            }
+            (state.native_session.clone(), state.offset)
+        };
+        let hook_log_path = paths.hook_log_path.clone();
+        let root_clone = root.clone();
+        let stored_owned = stored.map(|(r, p)| (r.to_string(), p.to_path_buf()));
+        let stored_for_blocking = stored_owned.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            capture_response_source(
+                &hook_log_path,
+                offset,
+                root_clone.as_deref(),
+                stored_for_blocking
+                    .as_ref()
+                    .map(|(r, p)| (r.as_str(), p.as_path())),
+            )
+        })
+        .await
+        .map_err(|error| {
+            NexusError::Internal(format!("capture response source task failed: {error}"))
+        })?
+        .map_err(|error| {
+            NexusError::Internal(format!("capture Antigravity response source: {error}"))
+        })?;
+        Ok(match selected {
+            Some(source) => AntigravityModelSource::Ready(source),
+            None => AntigravityModelSource::Pending {
+                hook_path: paths.hook_log_path.clone(),
+                after_offset: offset,
+                root,
+                stored: stored_owned,
+            },
+        })
+    }
+
+    pub(crate) fn close_model_reporting(&self) {
+        let mut state = self.activity.lock().unwrap();
+        state.model_reporting.take();
+    }
+
+    pub(crate) fn has_live_model_reporting(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && state.model_reporting.as_ref().is_some_and(|reporter| {
+                reporter
+                    .reporting
+                    .sink()
+                    .accepts_profile(reporter.reporting.profile().identity())
+            })
+    }
+
+    pub(crate) fn prepare_model_reporting_reattach(&self) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return false;
+        }
+        let still_live = state.model_reporting.as_ref().is_some_and(|reporter| {
+            reporter
+                .reporting
+                .sink()
+                .accepts_profile(reporter.reporting.profile().identity())
+        });
+        if still_live {
+            return false;
+        }
+        state.model_reporting.take();
+        state.model_reporting_attached = false;
+        true
+    }
+
+    fn resolve_ready_model_source(&self, state: &mut AntigravityActivity) {
+        let Some(reporter) = state.model_reporting.as_mut() else {
+            return;
+        };
+        if !matches!(reporter.pending, Some(AntigravityModelSource::Ready(_))) {
+            return;
+        }
+        let Some(AntigravityModelSource::Ready(source)) = reporter.pending.take() else {
+            return;
+        };
+        if !reporter
+            .reporting
+            .sink()
+            .accepts_profile(reporter.reporting.profile().identity())
+        {
+            state.model_reporting.take();
+            return;
+        }
+        Self::publish_discovered_model_source(state, source);
+    }
+
+    fn publish_discovered_model_source(
+        state: &mut AntigravityActivity,
+        source: CapturedAntigravityResponseSource,
+    ) {
+        let Some(reporter) = state.model_reporting.as_mut() else {
+            return;
+        };
+        if state
+            .native_session
+            .as_deref()
+            .is_none_or(|root| root == source.root())
+            && reporter.reporting.sink().bind_native_root(source.root())
+        {
+            if state.native_session.is_none() {
+                state.native_session = Some(source.root().into());
+                state.revision += 1;
+            }
+            let checkpoint = source.into_checkpoint();
+            reporter.offset = checkpoint.byte_floor();
+            reporter.source = Some(checkpoint);
+            reporter.pending = None;
+        } else {
+            state.model_reporting.take();
+        }
+    }
+
+    /// Resolve a deferred `Pending` model source off the activity mutex via `spawn_blocking`,
+    /// publishing the discovered checkpoint only if this owner is still current and still pending.
+    pub(crate) async fn resolve_pending_model_source_off_mutex(&self, brain_root: Option<&Path>) {
+        let pending_params = {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                return;
+            }
+            self.resolve_ready_model_source(&mut state);
+            let Some(reporter) = state.model_reporting.as_mut() else {
+                return;
+            };
+            if reporter.source.is_some() {
+                return;
+            }
+            if !reporter
+                .reporting
+                .sink()
+                .accepts_profile(reporter.reporting.profile().identity())
+            {
+                state.model_reporting.take();
+                return;
+            }
+            match reporter.pending.as_ref() {
+                Some(AntigravityModelSource::Pending {
+                    hook_path,
+                    after_offset,
+                    root,
+                    stored,
+                }) => Some((
+                    hook_path.clone(),
+                    *after_offset,
+                    root.clone(),
+                    stored.clone(),
+                )),
+                _ => None,
+            }
+        };
+
+        let Some((hook_path, after_offset, root, stored)) = pending_params else {
+            return;
+        };
+        let brain_root_owned = brain_root.map(Path::to_path_buf);
+        let result = tokio::task::spawn_blocking(move || {
+            let stored_ref = stored.as_ref().map(|(r, p)| (r.as_str(), p.as_path()));
+            match brain_root_owned.as_deref() {
+                Some(brain) => capture_response_source_in_brain_root(
+                    &hook_path,
+                    after_offset,
+                    root.as_deref(),
+                    stored_ref,
+                    Some(brain),
+                ),
+                None => {
+                    capture_response_source(&hook_path, after_offset, root.as_deref(), stored_ref)
+                }
+            }
+        })
+        .await;
+
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let Some(reporter) = state.model_reporting.as_mut() else {
+            return;
+        };
+        if reporter.source.is_some()
+            || !matches!(
+                reporter.pending,
+                Some(AntigravityModelSource::Pending { .. })
+            )
+        {
+            return;
+        }
+        if !reporter
+            .reporting
+            .sink()
+            .accepts_profile(reporter.reporting.profile().identity())
+        {
+            state.model_reporting.take();
+            return;
+        }
+        match result {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(source))) => Self::publish_discovered_model_source(&mut state, source),
+            Ok(Err(_)) | Err(_) => {
+                state.model_reporting.take();
+            }
+        }
+    }
+
+    pub async fn wait_for_idle(&self) {
+        loop {
+            let changed = self.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.has_open_turn() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub fn snapshot(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn signal(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn wait_after(&self, observed: u64, timeout: Duration) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_current() {
+                return Err("native binding was replaced".into());
+            }
+            if self.snapshot() > observed {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("Antigravity native turn completion timed out".to_string());
+            }
+            tokio::time::timeout(remaining, notified)
+                .await
+                .map_err(|_| "Antigravity native turn completion timed out".to_string())?;
+        }
+    }
+
+    pub fn submission_snapshot(&self) -> u64 {
+        self.submission_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn signal_submission(&self) {
+        self.submission_generation.fetch_add(1, Ordering::SeqCst);
+        self.submission_notify.notify_waiters();
+    }
+
+    pub(crate) fn submission_notify_handle(&self) -> &tokio::sync::Notify {
+        &self.submission_notify
+    }
+
+    pub(crate) fn has_in_flight_receipt_wait(&self) -> bool {
+        self.accepted_inputs.lock().unwrap().iter().any(|pending| {
+            !pending.retained_after_queue_admission
+                && !pending.awaits_our_enter()
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.terminal.load(Ordering::SeqCst)
+        })
+    }
+
+    fn receipt_poll_wake(&self) -> &tokio::sync::Notify {
+        &self.receipt_poll_wake
+    }
+
+    pub fn register_accepted_input(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> AntigravityAcceptedInputRegistration {
+        self.register_accepted_input_with_kind(text, observer, InputReceiptKind::exact_prompt())
+    }
+
+    pub fn register_bus_accepted_input(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> AntigravityAcceptedInputRegistration {
+        let text = text.into();
+        let kind = InputReceiptKind::bus_from_envelope(&text);
+        self.register_accepted_input_with_kind(text, observer, kind)
+    }
+
+    pub fn register_accepted_input_with_kind(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        receipt_kind: InputReceiptKind,
+    ) -> AntigravityAcceptedInputRegistration {
+        let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(AtomicBool::new(false));
+        let registered_at_ns = nexus_common::time::now_ns();
+        let (transcript_after_offset, transcript_file_id) = {
+            let source = self.transcript_source.lock().unwrap().clone();
+            match source {
+                Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        (meta.len(), Some(file_identity(&meta)))
+                    }
+                    Ok(_) => (cached_len, cached_id),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+                    Err(_) => (cached_len, cached_id),
+                },
+                None => (0, None),
+            }
+        };
+        let state = self.activity.lock().unwrap();
+        let after_offset = self
+            .hook_log
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(state.offset, |m| m.len().max(state.offset));
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        prune_accepted_retention(&mut inputs);
+        inputs.push_back(PendingAcceptedInput {
+            id,
+            text: text.into(),
+            receipt_kind,
+            observer,
+            accepted: accepted.clone(),
+            owner: self.owner,
+            after_offset,
+            transcript_after_offset,
+            transcript_file_id,
+            receipt: None,
+            accepting: false,
+            terminal: terminal.clone(),
+            hook_absorbed: false,
+            transcript_credited: false,
+            retained_after_queue_admission: false,
+            accepted_at: None,
+            orphan_since: None,
+            awaiting_enter: None,
+            registered_at_ns,
+            bus_queue: false,
+        });
+        drop(inputs);
+        drop(state);
+        self.receipt_poll_wake.notify_waiters();
+        AntigravityAcceptedInputRegistration {
+            remove_on_drop: true,
+            completion: self.clone(),
+            id,
+            accepted,
+            terminal,
+        }
+    }
+
+    /// The composer driver is about to paste `written`: no receipt binds to its registration
+    /// until [`release_receipts_after_enter`](Self::release_receipts_after_enter).
+    pub(crate) fn hold_receipts_until_enter(
+        &self,
+        written: &str,
+        keyed: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.with_driven_input(written, |pending| pending.awaiting_enter = Some(keyed));
+    }
+
+    /// The composer driver is about to press its first Enter for `written`: from now on a
+    /// receipt recorded after this moment may bind (hook log offset and transcript time move up
+    /// to now), never an identical submit that was already under way.
+    pub(crate) fn release_receipts_after_enter(&self, written: &str) {
+        let state = self.activity.lock().unwrap();
+        let offset = self
+            .hook_log
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(state.offset, |m| m.len().max(state.offset));
+        let now_ns = nexus_common::time::now_ns();
+        drop(state);
+        self.with_driven_input(written, |pending| {
+            if pending.awaiting_enter.take().is_some() {
+                pending.after_offset = pending.after_offset.max(offset);
+                pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
+            }
+        });
+        self.receipt_poll_wake.notify_waiters();
+    }
+
+    /// The newest pending registration the composer driver is delivering as `written` (not yet
+    /// receipted, not a retained queue receipt).
+    fn with_driven_input(&self, written: &str, change: impl FnOnce(&mut PendingAcceptedInput)) {
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if let Some(pending) = inputs.iter_mut().rev().find(|pending| {
+            pending.owner == self.owner
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.transcript_credited
+                && !pending.retained_after_queue_admission
+                && !pending.accepted.load(Ordering::SeqCst)
+                && exact_normalized_match(&pending.text, written)
+        }) {
+            change(pending);
+        }
+    }
+
+    fn remove_accepted_input(&self, id: u64) {
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        // An input accepted from the transcript before its hook stays briefly, so the hook of
+        // that same submit is absorbed rather than echoed as a second input.
+        inputs.retain(|pending| {
+            pending.id != id
+                || (pending.transcript_credited
+                    && pending.receipt.is_none()
+                    && pending.accepted_at.is_some())
+        });
+        prune_accepted_retention(&mut inputs);
+    }
+
+    pub async fn accept_native_user_input(&self, record: &AntigravityHookRecord) -> bool {
+        // PreInvocation hooks track turn lifecycle and suppress duplicate UserInput display echoes,
+        // but never confirm prompt delivery; only `transcript.jsonl` `USER_INPUT` confirms delivery.
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return false;
+        }
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let mut any = false;
+        let mut index = 0;
+        while index < inputs.len() {
+            let pending = &mut inputs[index];
+            if pending.owner == self.owner
+                && pending.receipt.as_ref() == Some(record)
+                && !pending.hook_absorbed
+            {
+                pending.hook_absorbed = true;
+                any = true;
+                if pending.transcript_credited && pending.accepted.load(Ordering::SeqCst) {
+                    inputs.remove(index);
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        any
+    }
+
+    fn finish_acceptance(&self, id: u64, accepted: &AtomicBool) {
+        {
+            let mut inputs = self.accepted_inputs.lock().unwrap();
+            accepted.store(true, Ordering::SeqCst);
+            if let Some(index) = inputs.iter().position(|pending| pending.id == id) {
+                let pending = &mut inputs[index];
+                pending.accepted_at = Some(std::time::Instant::now());
+                if pending.retained_after_queue_admission
+                    && !(pending.transcript_credited && pending.receipt.is_none())
+                {
+                    inputs.remove(index);
+                }
+            }
+        }
+        self.notify.notify_waiters();
+        self.submission_notify.notify_waiters();
+    }
+
+    /// Credit agy's transcript `USER_INPUT` records to the inputs they match (synthetic test helper).
+    pub fn credit_transcript_user_inputs(&self, prompts: &[String]) {
+        static SYNTHETIC_SEQ: AtomicU64 = AtomicU64::new(1);
+        let rows: Vec<AntigravityTranscriptUserInputRow> = prompts
+            .iter()
+            .map(|prompt| {
+                let seq = SYNTHETIC_SEQ.fetch_add(1, Ordering::Relaxed);
+                let ts_ns = nexus_common::time::now_ns() + i128::from(seq);
+                AntigravityTranscriptUserInputRow {
+                    prompt: prompt.clone(),
+                    step_index: None,
+                    raw_timestamp: Some(nexus_common::time::format_rfc3339_ns(ts_ns)),
+                    timestamp: Some(RowTimestamp::from_unix_ns(ts_ns, true)),
+                    end_offset: 0,
+                }
+            })
+            .collect();
+        self.credit_transcript_user_input_entries(&rows);
+    }
+
+    /// [`credit_transcript_user_inputs`](Self::credit_transcript_user_inputs) with each row's
+    /// `created_at` (synthetic fallback when `end_offset == 0`).
+    pub(crate) fn credit_transcript_user_input_rows(&self, rows: &[(String, Option<u64>)]) {
+        let rows: Vec<(String, Option<u64>, u64)> = rows
+            .iter()
+            .map(|(prompt, at_ms)| (prompt.clone(), *at_ms, 0))
+            .collect();
+        self.credit_transcript_user_input_rows_with_offsets(&rows);
+    }
+
+    /// Credit `transcript.jsonl` `USER_INPUT` rows written strictly after the pre-paste byte
+    /// offset snapshot.
+    pub(crate) fn credit_transcript_user_input_rows_with_offsets(
+        &self,
+        rows: &[(String, Option<u64>, u64)],
+    ) {
+        let converted: Vec<AntigravityTranscriptUserInputRow> = rows
+            .iter()
+            .map(|(prompt, at_ms, end_offset)| {
+                let raw_timestamp = at_ms
+                    .and_then(|ms| i128::try_from(ms).ok())
+                    .map(|ms| nexus_common::time::format_rfc3339_ns(ms * 1_000_000));
+                let timestamp = at_ms.map(RowTimestamp::from_millis);
+                AntigravityTranscriptUserInputRow {
+                    prompt: prompt.clone(),
+                    step_index: None,
+                    raw_timestamp,
+                    timestamp,
+                    end_offset: *end_offset,
+                }
+            })
+            .collect();
+        self.credit_transcript_user_input_entries(&converted);
+    }
+
+    /// Credit `transcript_full.jsonl` `USER_INPUT` entries using native step/timestamp freshness
+    /// and a bounded persistent row-identity fence across rotations and replays.
+    pub(crate) fn credit_transcript_user_input_entries(
+        &self,
+        rows: &[AntigravityTranscriptUserInputRow],
+    ) {
+        let current_file_id = self
+            .transcript_source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, fid, _)| fid.clone());
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        for row in rows {
+            let ids = record_ids(&row.prompt);
+            let row_identity = agy_row_identity(row, current_file_id.as_deref());
+            let (exact_consumed_before, bus_consumed_before) = {
+                let fence = self.transcript_row_fence.lock().unwrap();
+                (
+                    fence.is_exact_consumed(&row_identity),
+                    fence.is_bus_consumed(&row_identity),
+                )
+            };
+            let mut exact_claimed = false;
+            let mut bus_claimed = false;
+            for has_hook in [true, false] {
+                for pending in inputs.iter_mut() {
+                    if pending.owner != self.owner
+                        || pending.awaits_our_enter()
+                        || pending.receipt.is_some() != has_hook
+                        || pending.transcript_credited
+                        || pending.accepting
+                    {
+                        continue;
+                    }
+                    if !row_is_fresh_for_pending(
+                        pending.transcript_file_id.as_deref(),
+                        pending.transcript_after_offset,
+                        pending.registered_at_ns,
+                        current_file_id.as_deref(),
+                        row.end_offset,
+                        row.timestamp,
+                    ) {
+                        continue;
+                    }
+                    let (entry_is_bus, expected_ids) = match &pending.receipt_kind {
+                        InputReceiptKind::BusEnvelope { expected_ids }
+                            if !expected_ids.is_empty() =>
+                        {
+                            (true, Some(expected_ids.as_slice()))
+                        }
+                        _ => (false, None),
+                    };
+                    let blocked_by_fence = if entry_is_bus {
+                        bus_consumed_before
+                    } else {
+                        exact_consumed_before || exact_claimed
+                    };
+                    if blocked_by_fence {
+                        continue;
+                    }
+                    let matched = if let Some(expected_ids) = expected_ids {
+                        carries_expected_ids(expected_ids, &ids)
+                    } else {
+                        exact_normalized_match(&pending.text, &row.prompt)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if entry_is_bus {
+                        bus_claimed = true;
+                    } else {
+                        exact_claimed = true;
+                    }
+                    pending.transcript_credited = true;
+                }
+            }
+            if exact_claimed || bus_claimed {
+                let mut fence = self.transcript_row_fence.lock().unwrap();
+                if exact_claimed {
+                    fence.record_exact(row_identity.clone());
+                }
+                if bus_claimed {
+                    fence.record_bus(row_identity);
+                }
+            }
+        }
+        drop(inputs);
+        drop(state);
+        self.notify.notify_waiters();
+        self.submission_notify.notify_waiters();
+    }
+
+    /// Accept any transcript-credited pending inputs matching `prompt` synchronously inside the
+    /// forwarder pass. When `before_stop_offset` is `Some(stop_offset)`, only pending inputs
+    /// registered strictly before `stop_offset` may be accepted before that `Stop` emits
+    /// `TurnEnd`. Only entries already credited by `credit_transcript_user_input_entries`
+    /// (preserving native-only freshness and row fences) can settle here.
+    pub(crate) async fn accept_transcript_user_input_matching(
+        &self,
+        prompt: &str,
+        before_stop_offset: Option<u64>,
+    ) {
+        loop {
+            let claimed = {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return;
+                }
+                let mut inputs = self.accepted_inputs.lock().unwrap();
+                inputs
+                    .iter_mut()
+                    .find(|pending| {
+                        pending.owner == self.owner
+                            && !pending.accepting
+                            && !pending.accepted.load(Ordering::SeqCst)
+                            && pending.transcript_credited
+                            && before_stop_offset
+                                .is_none_or(|stop_offset| pending.after_offset < stop_offset)
+                            && matches_input_with_kind(&pending.receipt_kind, &pending.text, prompt)
+                    })
+                    .map(|pending| {
+                        pending.accepting = true;
+                        (
+                            pending.id,
+                            pending.observer.clone(),
+                            pending.accepted.clone(),
+                        )
+                    })
+            };
+            let Some((id, observer, accepted)) = claimed else {
+                return;
+            };
+            observer.accepted().await;
+            if !self.is_current() {
+                return;
+            }
+            self.signal_submission();
+            self.finish_acceptance(id, &accepted);
+        }
+    }
+
+    /// Accept inputs confirmed by agy's `transcript.jsonl` `USER_INPUT` record. Run after each
+    /// forwarder pass.
+    pub async fn accept_drained_inputs(&self) {
+        loop {
+            let claimed = {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return;
+                }
+                let mut inputs = self.accepted_inputs.lock().unwrap();
+                inputs
+                    .iter_mut()
+                    .find(|pending| {
+                        pending.owner == self.owner
+                            && !pending.accepting
+                            && !pending.accepted.load(Ordering::SeqCst)
+                            && pending.transcript_credited
+                    })
+                    .map(|pending| {
+                        pending.accepting = true;
+                        (
+                            pending.id,
+                            pending.observer.clone(),
+                            pending.accepted.clone(),
+                        )
+                    })
+            };
+            let Some((id, observer, accepted)) = claimed else {
+                return;
+            };
+            observer.accepted().await;
+            if !self.is_current() {
+                return;
+            }
+            self.signal_submission();
+            self.finish_acceptance(id, &accepted);
+        }
+    }
+}
+
+/// Drop transcript-accepted inputs once their hook is no longer expected.
+fn prune_accepted_retention(inputs: &mut VecDeque<PendingAcceptedInput>) {
+    inputs.retain(|pending| {
+        !(pending.transcript_credited
+            && pending.receipt.is_none()
+            && pending
+                .accepted_at
+                .is_some_and(|at| at.elapsed() >= TRANSCRIPT_ACCEPTED_RETENTION))
+    });
+}
+
+fn record_degraded_once(state: &mut AntigravityActivity, record: &AntigravityHookRecord) {
+    if record.degraded && state.degraded_compaction_reason.is_none() {
+        let reason = record
+            .degraded_reason
+            .clone()
+            .unwrap_or_else(|| "degraded".to_string());
+        tracing::warn!(
+            native_session = ?state.native_session,
+            event = ?record.event,
+            degraded_reason = %reason,
+            "oversized hook compaction degraded"
+        );
+        state.degraded_compaction_reason = Some(reason);
+    }
+}
+
+#[async_trait]
+impl AntigravityHookObservationSink for AntigravityTurnCompletion {
+    fn model_byte_floor(&self, path: &Path) -> Option<u64> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        state
+            .model_reporting
+            .as_ref()
+            .filter(|reporter| {
+                reporter
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.matches_path(path))
+            })
+            .map(|reporter| reporter.offset)
+    }
+
+    fn observe_models(
+        &self,
+        path: &Path,
+        records: &[(AntigravityResponseModel, u64)],
+        source: Option<&AntigravityTranscriptRead>,
+        _complete: bool,
+    ) {
+        use nexus_contracts::model_report::ModelEvidenceValue;
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        self.resolve_ready_model_source(&mut state);
+        let root = state.native_session.clone();
+        let Some(reporter) = state.model_reporting.as_mut() else {
+            return;
+        };
+        let Some(checkpoint) = reporter.source.as_ref() else {
+            return;
+        };
+        if source.is_none() && checkpoint.is_missing() && checkpoint.matches_path(path) {
+            return;
+        }
+        let Some(source) = source.filter(|s| s.continues(checkpoint)) else {
+            state.model_reporting.take();
+            return;
+        };
+        let mut revoke = false;
+        for (record, offset) in records {
+            if *offset <= reporter.offset {
+                continue;
+            }
+            if *offset > source.len() {
+                revoke = true;
+                break;
+            }
+            reporter.offset = *offset;
+            if root.as_deref() != Some(&record.native_session_id) {
+                continue;
+            }
+            if let Some(usage) = record.usage.as_ref().filter(|_| {
+                !reporter.usage_messages.contains(&record.native_message_id)
+                    && reporter
+                        .reporting
+                        .profile()
+                        .telemetry()
+                        .is_some_and(|profile| {
+                            profile.usage().capability()
+                                == nexus_contracts::ModelEvidenceCapability::Supported
+                        })
+            }) {
+                if reporter.usage_messages.len() >= 4096
+                    || record.native_message_id.len()
+                        > 262_144usize.saturating_sub(reporter.usage_message_bytes)
+                    || !reporter
+                        .reporting
+                        .sink()
+                        .bind_native_root(&record.native_session_id)
+                {
+                    revoke = true;
+                    break;
+                }
+                let observed_at = nexus_common::now();
+                let update = usage.update(&record.native_session_id, observed_at);
+                let observed = matches!(
+                    &update,
+                    nexus_contracts::telemetry::NativeTelemetryUpdate::Usage {
+                        value: nexus_contracts::telemetry::NativeTelemetryValue::Observed(_),
+                        ..
+                    }
+                );
+                if !reporter.reporting.sink().observe_telemetry(update) {
+                    revoke = true;
+                    break;
+                }
+                if reporter
+                    .reporting
+                    .profile()
+                    .telemetry()
+                    .is_some_and(|profile| {
+                        profile.context().capability()
+                            == nexus_contracts::ModelEvidenceCapability::Supported
+                    })
+                {
+                    if let Some(context_update) =
+                        usage.context_update(&record.native_session_id, observed_at)
+                    {
+                        if !reporter.reporting.sink().observe_telemetry(context_update) {
+                            revoke = true;
+                            break;
+                        }
+                    }
+                }
+                if observed {
+                    reporter.usage_message_bytes += record.native_message_id.len();
+                    reporter
+                        .usage_messages
+                        .insert(record.native_message_id.clone());
+                }
+            }
+            if reporter.messages.contains(&record.native_message_id) {
+                continue;
+            }
+            if reporter.messages.len() >= 4096
+                || record.native_message_id.len()
+                    > 262_144usize.saturating_sub(reporter.message_bytes)
+            {
+                revoke = true;
+                break;
+            }
+            if !reporter
+                .reporting
+                .sink()
+                .bind_native_root(&record.native_session_id)
+            {
+                revoke = true;
+                break;
+            }
+            let update = record.update(nexus_common::now());
+            let observed = matches!(update.value, ModelEvidenceValue::Observed(_));
+            if !reporter.reporting.sink().observe(update) {
+                revoke = true;
+                break;
+            }
+            if observed {
+                reporter.message_bytes += record.native_message_id.len();
+                reporter.messages.insert(record.native_message_id.clone());
+            }
+        }
+        reporter.source = Some(source.checkpoint_continuing(checkpoint));
+        if revoke {
+            state.model_reporting.take();
+        }
+    }
+
+    fn observe_hooks(
+        &self,
+        records: &[AntigravityHookRecord],
+        file_len: Option<u64>,
+        complete: bool,
+    ) {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        self.resolve_ready_model_source(&mut state);
+        if let Some(len) = file_len {
+            if len < state.offset {
+                state.revision += 1;
+                state.unknown = true;
+                state.ambiguous |= state.open.is_some();
+                return;
+            }
+        }
+        let mut subagent_actions: Vec<AgySubagentHookAction> = Vec::new();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        for record in records {
+            if record.end_offset <= state.offset {
+                continue;
+            }
+            state.revision += 1;
+            state.adopted_idle = None;
+            state.offset = record.end_offset;
+            if !record.valid {
+                state.unknown = true;
+                state.ambiguous = true;
+                continue;
+            }
+            // Pin the first observed conversation id once. A foreign or missing conversation id
+            // must never overwrite the bound session, clear open work, or settle receipts.
+            if state.native_session.is_none() {
+                if let Some(conv_id) = record.conversation_id.as_ref() {
+                    state.native_session = Some(conv_id.clone());
+                } else {
+                    record_degraded_once(&mut state, record);
+                    state.unknown = true;
+                    state.ambiguous = true;
+                    continue;
+                }
+            }
+            if state.native_session != record.conversation_id {
+                if let Some(conv_id) = record.conversation_id.as_deref() {
+                    if let Some(action) = subagent_action_for_foreign_hook(conv_id, record) {
+                        subagent_actions.push(action);
+                    }
+                } else {
+                    record_degraded_once(&mut state, record);
+                }
+                state.unknown = true;
+                state.ambiguous |= state.open.is_some();
+                continue;
+            }
+            record_degraded_once(&mut state, record);
+            match record.event.as_deref() {
+                Some("SessionStart") => {
+                    if state.open.is_some() {
+                        state.unknown = true;
+                        state.ambiguous = true;
+                    } else if !state.ambiguous {
+                        state.unknown = false;
+                    }
+                    self.kick_setup_monitor();
+                }
+                Some("PreInvocation") => {
+                    let identity = (
+                        record.last_user_input.clone(),
+                        record.last_user_input_sha256.clone(),
+                    );
+                    let changed_input = state
+                        .last_invocation_prompt
+                        .as_ref()
+                        .is_none_or(|previous| previous != &identity);
+                    if record.has_prompt_identity() {
+                        state.last_invocation_prompt = Some(identity);
+                    }
+                    let starting = record.is_turn_start();
+                    let draining = record.invocation_num.is_some_and(|n| n > 0)
+                        && record.has_prompt_identity()
+                        && changed_input;
+                    if starting {
+                        state.ambiguous |= state.open.is_some();
+                        state.open = Some(record.clone());
+                        state.unknown = state.ambiguous;
+                        self.signal_submission();
+                    } else if record.invocation_num.is_none() {
+                        state.unknown = true;
+                        state.ambiguous |= state.open.is_some();
+                    }
+                    if starting || draining {
+                        let ids = record.receipt_ids();
+                        for pending in inputs.iter_mut().filter(|p| {
+                            p.owner == self.owner
+                                && p.after_offset < record.end_offset
+                                && p.receipt.is_none()
+                                && !p.hook_absorbed
+                                && !p.awaits_our_enter()
+                        }) {
+                            let (entry_is_bus, matched) = match &pending.receipt_kind {
+                                InputReceiptKind::BusEnvelope { expected_ids }
+                                    if !expected_ids.is_empty() =>
+                                {
+                                    (true, carries_expected_ids(expected_ids, &ids))
+                                }
+                                InputReceiptKind::BusEnvelope { .. }
+                                | InputReceiptKind::ExactPrompt => {
+                                    (false, prompt_matches_hook_record(&pending.text, record))
+                                }
+                            };
+                            if matched {
+                                pending.receipt = Some(record.clone());
+                                if !entry_is_bus {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("Stop") => {
+                    if record.is_turn_stop() {
+                        let singleton = (!state.ambiguous)
+                            .then(|| state.open.as_ref().map(|open| open.end_offset))
+                            .flatten();
+                        let matches = |submit: &AntigravityHookRecord| {
+                            submit.end_offset < record.end_offset
+                                && submit.conversation_id == record.conversation_id
+                                && singleton == Some(submit.end_offset)
+                                && !stop_for_an_earlier_turn(
+                                    record,
+                                    submit,
+                                    state.last_invocation_prompt.as_ref(),
+                                )
+                        };
+                        for pending in inputs.iter_mut() {
+                            if pending.receipt.as_ref().is_some_and(matches) {
+                                pending.terminal.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        if state.open.as_ref().is_some_and(matches) {
+                            state.open = None;
+                            // `Stop(fullyIdle=false)` ends the foreground turn while background
+                            // subagents/tasks remain active: clear `open` so Lens/delivery do not
+                            // treat the foreground turn as open and the next `PreInvocation(0)`
+                            // does not poison ambiguity, but keep `unknown` true so
+                            // `observe_turn()` never promotes it to `VerifiedIdle`.
+                            state.unknown = !record.is_terminal_stop();
+                            state.ambiguous = false;
+                            self.signal();
+                        } else {
+                            // An overlap (a submit that started while an earlier turn's Stop
+                            // was missing or arrived out of order) or an unmatched Stop: which
+                            // turn ended stays unknown, so no receipt is settled by it and the
+                            // state stays Unknown. Unless the Stop names an earlier turn than
+                            // the currently open one (separate hook processes appending out of
+                            // order), no foreground turn is open now: the overlap ends here
+                            // instead of lasting forever, and the next turn is tracked cleanly
+                            // again.
+                            let other_turn = state.open.as_ref().is_some_and(|open| {
+                                stop_for_an_earlier_turn(
+                                    record,
+                                    open,
+                                    state.last_invocation_prompt.as_ref(),
+                                )
+                            });
+                            state.unknown = true;
+                            if other_turn {
+                                state.ambiguous = true;
+                            } else {
+                                state.open = None;
+                                state.ambiguous = false;
+                            }
+                        }
+                    } else if record.fully_idle.is_none() {
+                        state.unknown = true;
+                        state.ambiguous |= state.open.is_some();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !complete {
+            state.revision += u64::from(!state.unknown);
+            state.unknown = true;
+        }
+        self.resolve_ready_model_source(&mut state);
+        drop(inputs);
+        drop(state);
+        if !subagent_actions.is_empty() {
+            if let Some(tracker) = self.subagents.lock().unwrap().clone() {
+                apply_agy_subagent_actions(&tracker, subagent_actions);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn accept_input(&self, record: &AntigravityHookRecord) -> bool {
+        self.accept_native_user_input(record).await
+    }
+
+    fn observe_transcript_source(&self, path: &Path, file_id: Option<&str>, file_len: u64) {
+        *self.transcript_source.lock().unwrap() =
+            Some((path.to_path_buf(), file_id.map(str::to_owned), file_len));
+    }
+
+    async fn accept_transcript_user_input(&self, prompt: &str, before_stop_offset: Option<u64>) {
+        self.accept_transcript_user_input_matching(prompt, before_stop_offset)
+            .await;
+    }
+
+    fn observe_transcript_user_inputs(&self, prompts: &[String]) {
+        self.credit_transcript_user_inputs(prompts);
+    }
+
+    fn observe_transcript_user_input_rows(&self, rows: &[(String, Option<u64>)]) {
+        self.credit_transcript_user_input_rows(rows);
+    }
+
+    fn observe_transcript_user_input_rows_with_offsets(&self, rows: &[(String, Option<u64>, u64)]) {
+        self.credit_transcript_user_input_rows_with_offsets(rows);
+    }
+
+    fn observe_transcript_user_input_entries(&self, rows: &[AntigravityTranscriptUserInputRow]) {
+        self.credit_transcript_user_input_entries(rows);
+    }
+
+    async fn resolve_pending_model_source(&self, brain_root: Option<&Path>) {
+        self.resolve_pending_model_source_off_mutex(brain_root)
+            .await;
+    }
+}
+
+fn agy_row_identity(row: &AntigravityTranscriptUserInputRow, file_id: Option<&str>) -> String {
+    if row.step_index.is_some() || row.raw_timestamp.is_some() {
+        let step = row.step_index.map(|s| s.to_string()).unwrap_or_default();
+        sha256_hex_parts(&[
+            "agy-row",
+            &step,
+            row.raw_timestamp.as_deref().unwrap_or(""),
+            normalize_line_endings(&row.prompt).as_ref(),
+        ])
+    } else {
+        sha256_hex_parts(&[
+            "agy-pos",
+            file_id.unwrap_or("none"),
+            &row.end_offset.to_string(),
+            normalize_line_endings(&row.prompt).as_ref(),
+        ])
+    }
+}
+
+/// Resolve the bridge paths for a runtime from Antigravity-owned sidecar state, falling back to
+/// `<state_root>/antigravity-sessions/<runtime>/bridge`.
+pub async fn antigravity_native_paths_for_runtime(
+    store: &Store,
+    session: &SessionId,
+) -> Result<AntigravityNativeBridgePaths, NexusError> {
+    let state = AntigravityRuntimeStateRepo::new(store)
+        .find_by_runtime_id(session)
+        .await?;
+    if let Some(bridge_dir) = state.and_then(|row| row.bridge_dir) {
+        return Ok(AntigravityNativeBridgePaths::from_bridge_dir(bridge_dir));
+    }
+    Ok(AntigravityNativeBridgePaths::new(
+        &default_nexus_state_dir(),
+        session,
+    ))
+}
+
+/// Spawn a poll loop that forwards Antigravity hook and transcript records into `events`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_antigravity_native_forwarder_with_tool_events(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: AntigravityNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    bell: Bell,
+    poll_ms: u64,
+    tool_events: Option<Arc<dyn AntigravityToolObservationSink>>,
+    completion: Option<Arc<AntigravityTurnCompletion>>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_antigravity_native_forwarder_with_approval_tracker(
+        store,
+        session,
+        paths,
+        events,
+        bell,
+        poll_ms,
+        tool_events,
+        completion,
+        None,
+    )
+}
+
+/// Spawn a poll loop that forwards native hook/transcript records and optionally tracks
+/// live headed approval prompts via [`crate::daemon::hook_decisions::ScreenApprovalTracker`].
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: AntigravityNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    bell: Bell,
+    poll_ms: u64,
+    tool_events: Option<Arc<dyn AntigravityToolObservationSink>>,
+    completion: Option<Arc<AntigravityTurnCompletion>>,
+    mut approval_tracker: Option<crate::daemon::hook_decisions::ScreenApprovalTracker>,
+) -> tokio::task::JoinHandle<()> {
+    struct ModelLifetime(Option<Arc<AntigravityTurnCompletion>>);
+    impl Drop for ModelLifetime {
+        fn drop(&mut self) {
+            if let Some(owner) = &self.0 {
+                owner.close_model_reporting();
+                owner.clear_tracked_subagents();
+            }
+        }
+    }
+    let model_lifetime = ModelLifetime(completion.clone());
+    tokio::spawn(async move {
+        let _model_lifetime = model_lifetime;
+        let delay = Duration::from_millis(poll_ms.max(1));
+        loop {
+            if completion.as_ref().is_some_and(|c| !c.is_current()) {
+                break;
+            }
+            match forward_once_with_observations(
+                store.clone(),
+                session.clone(),
+                paths.clone(),
+                events.clone(),
+                tool_events.clone(),
+                completion
+                    .clone()
+                    .map(|c| c as Arc<dyn AntigravityHookObservationSink>),
+            )
+            .await
+            {
+                Ok(stats) => {
+                    if let Some(completion) = completion.as_ref() {
+                        completion.accept_drained_inputs().await;
+                    }
+                    spawn_archive_for_lifecycle_stats(store.clone(), session.clone(), stats);
+                    if should_ring_delivery_for_stats(stats) {
+                        bell.ring(&session);
+                    }
+                    if let Some(tracker) = approval_tracker.as_mut() {
+                        if stats.turn_end_events > 0 || stats.tool_completion_events > 0 {
+                            tracker.notify_tui_progress();
+                        }
+                    }
+                    if stats.text_events > 0
+                        || stats.tool_call_events > 0
+                        || stats.turn_end_events > 0
+                    {
+                        tracing::debug!(
+                            target: "nexus::antigravity_native_forwarder",
+                            session = %session,
+                            text_events = stats.text_events,
+                            tool_call_events = stats.tool_call_events,
+                            turn_end_events = stats.turn_end_events,
+                            "forwarded Antigravity native bridge records"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::antigravity_native_forwarder",
+                        session = %session,
+                        error = %error,
+                        "Antigravity native bridge forward pass failed"
+                    );
+                }
+            }
+            if let Some(tracker) = approval_tracker.as_mut() {
+                tracker.poll_once().await;
+            }
+            if let Some(owner) = completion.as_ref() {
+                if owner.has_in_flight_receipt_wait() {
+                    tokio::time::sleep(delay.min(FAST_RECEIPT_POLL)).await;
+                } else {
+                    let wake = owner.receipt_poll_wake().notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if !owner.has_in_flight_receipt_wait() && owner.is_current() {
+                        let _ = tokio::time::timeout(delay, wake).await;
+                    }
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    })
+}
+
+/// Gateway-backed, observation-only sink for Antigravity native tool-call phases.
+pub(crate) struct GatewayAntigravityToolObservationSink {
+    publisher: GatewayStreamPublisher,
+    agent_name: String,
+}
+
+impl GatewayAntigravityToolObservationSink {
+    pub(crate) fn new(publisher: GatewayStreamPublisher, agent_name: String) -> Self {
+        Self {
+            publisher,
+            agent_name,
+        }
+    }
+}
+
+impl AntigravityToolObservationSink for GatewayAntigravityToolObservationSink {
+    fn publish_tool_call(&self, session: &SessionId, observation: ToolCallObservation) {
+        self.publisher
+            .publish_tool_call_observation(session, &self.agent_name, observation);
+    }
+}
+
+fn spawn_archive_for_lifecycle_stats(
+    store: Arc<Store>,
+    session: SessionId,
+    stats: AntigravityForwarderStats,
+) {
+    if store.has_split_authority() {
+        return;
+    }
+    let last_event = if stats.turn_end_events > 0 {
+        Some("Stop".to_string())
+    } else if stats.session_start_events > 0 {
+        Some("SessionStart".to_string())
+    } else {
+        None
+    };
+    let Some(last_event) = last_event else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Err(error) = archive_antigravity_once(store, &session, Some(last_event)).await {
+            tracing::warn!(
+                target: "nexus::transcript_archive",
+                session = %session,
+                error = %error,
+                "Antigravity transcript archive lifecycle pass failed"
+            );
+        }
+    });
+}
+
+fn should_ring_delivery_for_stats(stats: AntigravityForwarderStats) -> bool {
+    stats.session_start_events > 0 || stats.turn_end_events > 0 || stats.user_input_events > 0
+}
+
+fn default_nexus_state_dir() -> PathBuf {
+    nexus_common::resolve_nexus_home()
+}
+
+enum AgySubagentHookAction {
+    Upsert(RuntimeSubagentSummary),
+    Remove(String),
+}
+
+fn subagent_action_for_foreign_hook(
+    conv_id: &str,
+    record: &AntigravityHookRecord,
+) -> Option<AgySubagentHookAction> {
+    let id = format!("subagent-{conv_id}");
+    match record.event.as_deref() {
+        Some("SessionStart") => Some(AgySubagentHookAction::Upsert(RuntimeSubagentSummary {
+            id,
+            who: "subagent".to_string(),
+            kind: RuntimeSubagentKind::AgySubagent,
+            task: None,
+            started_at: record
+                .hook_at_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .unwrap_or_else(nexus_common::now),
+            model: record.model_name.clone(),
+            live: true,
+        })),
+        Some("PreInvocation") => {
+            let task = (!record.truncated)
+                .then(|| {
+                    record
+                        .last_user_input
+                        .as_deref()
+                        .and_then(bound_subagent_task)
+                })
+                .flatten();
+            Some(AgySubagentHookAction::Upsert(RuntimeSubagentSummary {
+                id,
+                who: "subagent".to_string(),
+                kind: RuntimeSubagentKind::AgySubagent,
+                task,
+                started_at: record
+                    .hook_at_ms
+                    .and_then(|ms| i64::try_from(ms).ok())
+                    .unwrap_or_else(nexus_common::now),
+                model: record.model_name.clone(),
+                live: true,
+            }))
+        }
+        Some("Stop") if record.is_terminal_stop() => Some(AgySubagentHookAction::Remove(id)),
+        _ => None,
+    }
+}
+
+fn apply_agy_subagent_actions(
+    tracker: &AntigravitySubagentTracker,
+    actions: Vec<AgySubagentHookAction>,
+) {
+    for action in actions {
+        match action {
+            AgySubagentHookAction::Upsert(summary) => {
+                tracker.registry.upsert_with_source(
+                    &tracker.runtime_id,
+                    tracker.agent_id.as_deref(),
+                    "hook",
+                    summary,
+                );
+            }
+            AgySubagentHookAction::Remove(id) => {
+                tracker.registry.remove(&tracker.runtime_id, &id);
+            }
+        }
+    }
+}
+
+fn bound_subagent_task(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= 160 {
+        return Some(collapsed);
+    }
+    let mut s: String = collapsed.chars().take(159).collect();
+    s.push('…');
+    Some(s)
+}

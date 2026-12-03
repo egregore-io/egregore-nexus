@@ -60,7 +60,7 @@ pub enum Command {
     /// Rename yourself on the bus (`nexus rename <new>`).
     Rename(commands::lifecycle::RenameArgs),
     // interactive attach
-    /// Bring a headed runtime back using its stored native resume id, without attaching.
+    /// Bring a stopped runtime back (headed or headless ACP) using its stored transport, mode, and native resume id, without attaching.
     Resume(commands::resume::ResumeArgs),
     Attach(commands::attach::AttachArgs),
     /// Attach the terminal (raw mode) to a daemon-owned PTY session (`nexus pty-attach <session>`),

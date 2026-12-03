@@ -1,0 +1,142 @@
+/** Exact-session native ACP configuration over the Nexus Gateway.
+ * No model inventory, credential bootstrap, alternate agent or mutation replay.
+ */
+import { randomUUID } from 'node:crypto';
+import { AcpChannel } from './acp-channel.mjs';
+export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
+export { JsonNumber, AcpProtocolError, parseAcpJson, parseAcpMessage, stringifyAcpJson } from './acp-json.mjs';
+
+export class GatewayError extends Error {
+  constructor(statusCode) { super(`Gateway returned HTTP ${statusCode}; not retried`); this.name = 'GatewayError'; this.statusCode = statusCode; }
+}
+export class ProtocolError extends Error { constructor(message) { super(message); this.name = 'ProtocolError'; } }
+export class AcpError extends Error {
+  constructor(code, message, data) { super(`ACP returned error ${code}: ${message}`); this.name = 'AcpError'; this.code = code; this.data = data; }
+}
+const MAX_BYTES = 8 * 1024 * 1024;
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function identifier(value, name) {
+  if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value, 'utf8') > 4096 || /[\u0000-\u001f]/u.test(value)) throw new TypeError(`${name} must be a nonempty bounded identifier`);
+  return value;
+}
+
+export class Client {
+  #gateway; #token; #fetch; #closed = false; #active = new Set(); #duplex = new Set(); #closing;
+  constructor(gateway, token, { fetch: fetchImpl = globalThis.fetch } = {}) {
+    const url = new URL(gateway);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || gateway.includes('?') || gateway.includes('#')) throw new TypeError('Gateway requires HTTP(S) without credentials, query or fragment');
+    if (typeof token !== 'string' || !token || /[\r\n]/u.test(token)) throw new TypeError('a nonempty bearer token is required');
+    if (typeof fetchImpl !== 'function') throw new TypeError('fetch is required');
+    this.#gateway = gateway.replace(/\/+$/u, ''); this.#token = token; this.#fetch = fetchImpl;
+    this.sessions = Object.freeze({ bind: (agentId, sessionId) => {
+      identifier(agentId, 'agentId'); identifier(sessionId, 'sessionId');
+      return Object.freeze({ acp: new SessionAcp(this, agentId, sessionId) });
+    } });
+    this.agents = Object.freeze({ bind: (agentId, sessionId) => {
+      identifier(agentId, 'agentId'); identifier(sessionId, 'expectedSessionId');
+      return Object.freeze({ acp: Object.freeze({ connect: options => this.#connect(agentId, sessionId, options) }) });
+    } });
+  }
+  async #connect(agentId, sessionId, options = {}) {
+    if (this.#closed) throw new Error('client is closed');
+    const controller = new AbortController();
+    let finish, external;
+    const abort = () => controller.abort();
+    const owned = { controller, done: new Promise(resolve => { finish = resolve; }) };
+    // Register cleanup before reading any caller-owned options/getters: reentrant close must
+    // fence this acquisition and include it in its join snapshot, even before a socket exists.
+    this.#duplex.add(owned);
+    void owned.done.then(() => {
+      try { external?.removeEventListener('abort', abort); } finally { this.#duplex.delete(owned); }
+    }).catch(() => {});
+    try {
+      external = options.signal;
+      external?.addEventListener('abort', abort, { once: true }); if (external?.aborted) abort();
+      const opening = AcpChannel.connect(this.#gateway, this.#token, agentId, sessionId, { ...options, signal: controller.signal });
+      void opening.then(channel => channel.closed).then(finish, finish);
+      return await opening;
+    } catch (error) { finish(); throw error; }
+  }
+  close() {
+    this.#closed = true; for (const request of this.#active) request.abort();
+    for (const channel of this.#duplex) channel.controller.abort();
+    return this.#closing ??= Promise.allSettled([...this.#duplex].map(channel => channel.done)).then(() => undefined);
+  }
+  async exchange(agentId, sessionId, route, body, signal) {
+    if (this.#closed) throw new Error('client is closed');
+    const controller = new AbortController(); this.#active.add(controller);
+    const timeout = setTimeout(() => controller.abort(), 35_000); timeout.unref?.();
+    const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const url = new URL(`${this.#gateway}/api/v1/sessions/${encodeURIComponent(sessionId)}/${route}`);
+    url.searchParams.set('agentId', agentId); url.searchParams.set('expectedSessionId', sessionId);
+    let reader;
+    try {
+      const response = await this.#fetch(url, { method: body === undefined ? 'GET' : 'POST', credentials: 'omit', redirect: 'manual', signal: combined,
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      if (![200, 204].includes(response.status)) { await response.body?.cancel(); throw new GatewayError(response.status); }
+      if (response.headers.get('x-nexus-agent-id') !== agentId || response.headers.get('x-nexus-session-id') !== sessionId) {
+        await response.body?.cancel(); throw new ProtocolError('ACP exact binding headers mismatch');
+      }
+      if (response.status === 204) {
+        if (body?.method !== 'session/cancel' || Object.hasOwn(body, 'id')) throw new ProtocolError('unexpected ACP notification response');
+        return undefined;
+      }
+      if (!response.body) throw new ProtocolError('missing ACP response');
+      reader = response.body.getReader(); const chunks = []; let bytes = 0;
+      for (;;) {
+        const { done, value } = await reader.read(); if (done) break;
+        bytes += value.byteLength; if (bytes > MAX_BYTES) throw new ProtocolError('ACP response exceeds byte limit');
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(bytes); let offset = 0;
+      for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+      try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(merged)); }
+      catch { throw new ProtocolError('invalid ACP JSON response'); }
+    } finally {
+      if (reader) { try { await reader.cancel(); } finally { reader.releaseLock(); } }
+      clearTimeout(timeout); this.#active.delete(controller);
+    }
+  }
+}
+
+export class SessionAcp {
+  #client; #agentId; #sessionId;
+  constructor(client, agentId, sessionId) { this.#client = client; this.#agentId = agentId; this.#sessionId = sessionId; }
+  #bound(value) {
+    if (!object(value) || value.version !== 1 || !object(value.binding) || value.binding.agentId !== this.#agentId || value.binding.sessionId !== this.#sessionId ||
+        typeof value.binding.runtimeId !== 'string' || !value.binding.runtimeId) throw new ProtocolError('ACP state source binding mismatch');
+    return value;
+  }
+  async state({ signal } = {}) {
+    const value = this.#bound(await this.#client.exchange(this.#agentId, this.#sessionId, 'config', undefined, signal));
+    if (!['acp', 'headed', 'unsupported'].includes(value.backend) || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+        !Array.isArray(value.methods) || value.methods.some(method => typeof method !== 'string') ||
+        !(value.initialize === null || object(value.initialize)) ||
+        !(value.session === null || (object(value.session) && typeof value.session.sessionId === 'string' && value.session.sessionId))) throw new ProtocolError('invalid ACP configuration envelope');
+    return value;
+  }
+  async models({ signal } = {}) { return this.#bound(await this.#client.exchange(this.#agentId, this.#sessionId, 'models', undefined, signal)); }
+  async #call(method, params, { signal, notification = false } = {}) {
+    const request = { jsonrpc: '2.0', ...(notification ? {} : { id: `sdk_${randomUUID()}` }), method, params };
+    const value = await this.#client.exchange(this.#agentId, this.#sessionId, 'acp', request, signal);
+    if (notification && value === undefined) return;
+    if (!object(value) || value.jsonrpc !== '2.0' || value.id !== (notification ? null : request.id) || Object.hasOwn(value, 'result') === Object.hasOwn(value, 'error')) throw new ProtocolError('ACP result envelope mismatch');
+    if (Object.hasOwn(value, 'error')) {
+      const error = value.error;
+      if (!object(error) || !Number.isSafeInteger(error.code) || typeof error.message !== 'string') throw new ProtocolError('invalid ACP error');
+      throw new AcpError(error.code, error.message, error.data);
+    }
+    if (notification) throw new ProtocolError('ACP notification unexpectedly returned a result');
+    return value.result;
+  }
+  async initialize(options) { return this.#call('initialize', { protocolVersion: 1, clientCapabilities: {} }, options); }
+  async setConfigOption(configId, value, options) {
+    const result = await this.#call('session/set_config_option', { sessionId: this.#sessionId, configId: identifier(configId, 'configId'),
+      ...(typeof value === 'boolean' ? { type: 'boolean', value } : { value: identifier(value, 'value') }) }, options);
+    if (!object(result) || !Array.isArray(result.configOptions)) throw new ProtocolError('ACP setter did not return complete configOptions');
+    return result;
+  }
+  async setMode(modeId, options) { return this.#call('session/set_mode', { sessionId: this.#sessionId, modeId: identifier(modeId, 'modeId') }, options); }
+  async cancel(options = {}) { await this.#call('session/cancel', { sessionId: this.#sessionId }, { ...options, notification: true }); }
+}

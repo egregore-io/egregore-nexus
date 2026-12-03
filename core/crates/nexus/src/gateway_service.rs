@@ -1,6 +1,7 @@
 //! Native per-user Gateway service lifecycle.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,6 +76,7 @@ pub(crate) fn launchd_command(args: &[&str]) -> Result<(), (Option<i32>, String)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayServiceSpec {
     pub executable: PathBuf,
+    pub args: Vec<OsString>,
     pub home: PathBuf,
     pub log: PathBuf,
 }
@@ -331,6 +333,7 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
         let installation = resolve_installed_gateway().map_err(|error| error.to_string())?;
         Ok(GatewayServiceSpec {
             executable: installation.executable,
+            args: installation.args,
             home: self.paths.home.clone(),
             log: self.paths.log.clone(),
         })
@@ -486,9 +489,17 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
 }
 
 pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
+    let exec_start = std::iter::once(systemd_quote(&spec.executable))
+        .chain(
+            spec.args
+                .iter()
+                .map(|arg| systemd_quote_value(&arg.to_string_lossy())),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\nRestart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
-        systemd_quote(&spec.executable),
+        exec_start,
         systemd_quote_value(&format!("NEXUS_HOME={}", spec.home.display())),
         systemd_quote_value(&format!("append:{}", spec.log.display())),
         systemd_quote_value(&format!("append:{}", spec.log.display())),
@@ -496,10 +507,18 @@ pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
 }
 
 pub fn launchd_plist(spec: &GatewayServiceSpec) -> String {
+    let program_arguments = std::iter::once(spec.executable.to_string_lossy().into_owned())
+        .chain(
+            spec.args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        )
+        .map(|arg| format!("<string>{}</string>", xml_escape(&arg)))
+        .collect::<String>();
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array><string>{}</string></array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
         LAUNCHD_LABEL,
-        xml_escape(&spec.executable.to_string_lossy()),
+        program_arguments,
         xml_escape(&spec.home.to_string_lossy()),
         xml_escape(&spec.log.to_string_lossy()),
         xml_escape(&spec.log.to_string_lossy()),
@@ -522,10 +541,15 @@ pub fn windows_registration_script(spec: &GatewayServiceSpec) -> String {
 /// required hand-quoting the path, and PowerShell passes those quotes through literally, so `/S`
 /// stripped them back off and any installation path containing a space was split.
 pub fn windows_runner_script(spec: &GatewayServiceSpec) -> String {
-    let invocation = format!(
-        "& {}",
-        powershell_literal(&spec.executable.to_string_lossy())
-    );
+    let command_parts = std::iter::once(powershell_literal(&spec.executable.to_string_lossy()))
+        .chain(
+            spec.args
+                .iter()
+                .map(|arg| powershell_literal(&arg.to_string_lossy())),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+    let invocation = format!("& {command_parts}");
     format!(
         "$env:NEXUS_HOME = {}\n$env:NEXUS_GATEWAY_DISCOVERY = 'write'\n{}\nexit $LASTEXITCODE\n",
         powershell_literal(&spec.home.to_string_lossy()),

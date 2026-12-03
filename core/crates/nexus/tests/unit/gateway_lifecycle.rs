@@ -235,6 +235,7 @@ impl GatewayBackend for FakeBackend {
         }
         Ok(GatewayInstallation {
             executable: PathBuf::from("nexus-gateway"),
+            args: Vec::new(),
         })
     }
 
@@ -449,6 +450,158 @@ fn stop_requires_force_before_signalling_a_degraded_discovery_pid() {
 
     assert!(error.message().contains("--force"));
     assert_eq!(backend.operations(), ["resolve", "status"]);
+}
+
+#[test]
+fn repo_checkout_fallback_resolves_mjs_launcher_with_absolute_node_path() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    let script = repo.join("gateway/scripts/nexus-gateway.mjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "// gateway").unwrap();
+
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let node = bin_dir.join("node");
+    fs::write(&node, "#!/bin/sh\n").unwrap();
+    make_executable(&node);
+
+    for profile in ["release", "debug"] {
+        let exe = repo.join(format!("core/target/{profile}/nexus"));
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "binary").unwrap();
+
+        let installation = resolve_gateway_installation_with_exe(
+            None,
+            Some(std::env::join_paths([&bin_dir]).unwrap()),
+            Some(&exe),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(installation.executable, node);
+        assert!(installation.executable.is_absolute());
+        assert_eq!(installation.args, vec![script.clone().into_os_string()]);
+
+        let command = gateway_command(&installation);
+        assert_eq!(command.get_program(), node.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![script.as_os_str()]
+        );
+    }
+}
+
+#[test]
+fn gateway_resolution_order_prefers_env_then_path_then_repo_checkout() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    let script = repo.join("gateway/scripts/nexus-gateway.mjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "// gateway").unwrap();
+
+    let exe = repo.join("core/target/debug/nexus");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, "binary").unwrap();
+
+    let node_dir = temp.path().join("node-bin");
+    fs::create_dir_all(&node_dir).unwrap();
+    let node = node_dir.join("node");
+    fs::write(&node, "#!/bin/sh\n").unwrap();
+    make_executable(&node);
+
+    let path_dir = temp.path().join("path-bin");
+    fs::create_dir_all(&path_dir).unwrap();
+    let path_gateway = path_dir.join("nexus-gateway");
+    fs::write(&path_gateway, "fake").unwrap();
+    make_executable(&path_gateway);
+
+    let explicit_gateway = temp.path().join("explicit-gateway");
+    fs::write(&explicit_gateway, "fake").unwrap();
+    make_executable(&explicit_gateway);
+
+    let full_path = std::env::join_paths([&path_dir, &node_dir]).unwrap();
+    let env_wins = resolve_gateway_installation_with_exe(
+        Some(explicit_gateway.clone().into_os_string()),
+        Some(full_path.clone()),
+        Some(&exe),
+        false,
+    )
+    .unwrap();
+    assert_eq!(env_wins.executable, explicit_gateway);
+    assert!(env_wins.args.is_empty());
+
+    let path_wins =
+        resolve_gateway_installation_with_exe(None, Some(full_path), Some(&exe), false).unwrap();
+    assert_eq!(path_wins.executable, path_gateway);
+    assert!(path_wins.args.is_empty());
+
+    let repo_wins = resolve_gateway_installation_with_exe(
+        None,
+        Some(std::env::join_paths([&node_dir]).unwrap()),
+        Some(&exe),
+        false,
+    )
+    .unwrap();
+    assert_eq!(repo_wins.executable, node);
+    assert_eq!(repo_wins.args, vec![script.into_os_string()]);
+}
+
+#[test]
+fn missing_gateway_error_lists_exact_searched_locations() {
+    let temp = TempDir::new().unwrap();
+    let missing_explicit = temp.path().join("absent-gateway");
+    let explicit_err = resolve_gateway_installation_with_exe(
+        Some(missing_explicit.clone().into_os_string()),
+        None,
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert!(explicit_err.message().contains("NEXUS_GATEWAY_BIN="));
+    assert!(explicit_err
+        .message()
+        .contains(&missing_explicit.display().to_string()));
+
+    let repo = temp.path().join("repo");
+    let script = repo.join("gateway/scripts/nexus-gateway.mjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "// gateway").unwrap();
+    let exe = repo.join("core/target/release/nexus");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, "binary").unwrap();
+
+    let empty_bin = temp.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let missing_node_err = resolve_gateway_installation_with_exe(
+        None,
+        Some(std::env::join_paths([&empty_bin]).unwrap()),
+        Some(&exe),
+        false,
+    )
+    .unwrap_err();
+    assert!(missing_node_err
+        .message()
+        .contains("NEXUS_GATEWAY_BIN (unset)"));
+    assert!(missing_node_err
+        .message()
+        .contains(&empty_bin.display().to_string()));
+    assert!(missing_node_err
+        .message()
+        .contains(&script.display().to_string()));
+    assert!(missing_node_err.message().contains("node on PATH"));
+
+    let outside_exe = temp.path().join("usr/local/bin/nexus");
+    let outside_err = resolve_gateway_installation_with_exe(
+        None,
+        Some(std::env::join_paths([&empty_bin]).unwrap()),
+        Some(&outside_exe),
+        false,
+    )
+    .unwrap_err();
+    assert!(outside_err
+        .message()
+        .contains(&outside_exe.display().to_string()));
 }
 
 #[cfg(unix)]

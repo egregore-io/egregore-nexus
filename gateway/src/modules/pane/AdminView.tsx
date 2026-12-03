@@ -10,11 +10,13 @@ import { cn } from "@shared/ui";
 
 import { PaneHead } from "./PaneHead";
 import type { AdminRow } from "./liveData";
+import { MEMBER_NAME_CLASS, NodeBadge, unreachableReason } from "./remoteMember";
 
 const dotColor: Record<string, string> = {
   online: "bg-online",
   busy: "bg-busy",
   offline: "bg-offline",
+  unreachable: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
 };
 
 const AGENT_KINDS = ["codex", "claude"] as const;
@@ -247,12 +249,16 @@ export function AdminView({
                     <td className={cn(cell, !last && "border-b border-border-subtle")}>
                       <span className="flex items-center gap-2.5 font-semibold text-text-normal">
                         <span
+                          {...(a.presence === "unreachable"
+                            ? { role: "img", "aria-label": "Unreachable", title: unreachableReason(a.name, a.node) }
+                            : {})}
                           className={cn(
                             "h-[7px] w-[7px] rounded-full",
                             dotColor[String(a.presence)] ?? "bg-offline",
                           )}
                         />
-                        {a.name}
+                        <span data-member-name="" title={a.name} className={MEMBER_NAME_CLASS}>{a.name}</span>
+                        {a.node && <NodeBadge node={a.node} fullName={a.name} />}
                       </span>
                     </td>
                     <td className={cn(cell, !last && "border-b border-border-subtle")}>{a.harness}</td>
@@ -271,7 +277,11 @@ export function AdminView({
                         !last && "border-b border-border-subtle",
                       )}
                     >
-                      {confirming ? (
+                      {a.node ? (
+                        // Lifecycle and tier belong to the agent's home Gateway; this Gateway
+                        // only holds a projection of it.
+                        <span className="text-[12px] text-text-faint">managed on {a.node}</span>
+                      ) : confirming ? (
                         <span className="flex items-center gap-2">
                           <span className="text-[11px] text-text-muted">
                             {confirming === "delete" ? "Delete forever?" : "Kill?"}

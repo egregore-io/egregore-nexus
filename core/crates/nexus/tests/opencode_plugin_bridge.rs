@@ -257,7 +257,7 @@ globalThis.fetch = async (url, init) => {
   if (String(url).endsWith('/turn/next')) return new Promise(() => {});
   if (String(url).endsWith('/config/providers')) {
     if (holdCapacity) {capacityEntered(); await held;}
-    return new Response(JSON.stringify({providers:[{id:'native-provider',models:{'selected-opaque':{limit:{context:200000}}}}]}), {status:200});
+    return new Response(JSON.stringify({providers:[{id:'native-provider',models:{'selected-opaque':{limit:{context:200000}},'second-opaque':{limit:{context:200000}}}}]}), {status:200});
   }
   if (holdCapacity && String(url).endsWith('/model') && JSON.parse(init.body)?.telemetry && JSON.parse(init.body)?.info?.id?.startsWith('z')) overtaken++;
   if (String(url).startsWith('http://native.invalid/')) return new Response(JSON.stringify({id:'ses_exact'}), {status:200});
@@ -271,7 +271,8 @@ await hooks.event({event:{type:'message.updated',properties:{info:{sessionID:'se
 await hooks.event({event:{type:'message.updated',properties:{info:{sessionID:'ses_exact',id:'m_real',role:'assistant',modelID:'selected-opaque',providerID:'native-provider',time:{created:123}}}}});
 await hooks.event({event:{type:'message.updated',properties:{info:{sessionID:'ses_exact',id:'m_real',role:'assistant',modelID:'selected-opaque',providerID:'native-provider',time:{created:123},finish:'stop',tokens:{input:40000,output:1000,reasoning:100,cache:{read:800,write:100}}}}}});
 holdCapacity = true;
-const pending = [hooks.event({event:{type:'message.updated',properties:{info:{sessionID:'ses_exact',id:'m_aaa',role:'assistant',modelID:'selected-opaque',providerID:'native-provider',finish:'stop',tokens:{input:40000,output:1000,reasoning:100,cache:{read:800,write:100}}}}}})];
+// Use an uncached model so the queue is held at a real provider lookup.
+const pending = [hooks.event({event:{type:'message.updated',properties:{info:{sessionID:'ses_exact',id:'m_aaa',role:'assistant',modelID:'second-opaque',providerID:'native-provider',finish:'stop',tokens:{input:40000,output:1000,reasoning:100,cache:{read:800,write:100}}}}}})];
 await Promise.race([entered, new Promise((_,reject)=>setTimeout(()=>reject(new Error('root telemetry unavailable after foreign callback')),1000))]);
 for (let i=0;i<100;i++) pending.push(hooks.event({event:{type:'message.updated',properties:{info:{sessionID:'ses_exact',id:`z${String(i).padStart(3,'0')}`,role:'user'}}}}));
 pending.push(hooks.event({event:{type:'message.removed',properties:{sessionID:'ses_exact',messageID:'z099'}}}));
@@ -666,7 +667,16 @@ async fn pending_canonical_echo_cannot_be_bypassed_by_duplicate_or_completion() 
     });
     let input = bridge.input();
     let captured = observer.clone();
-    let pending = tokio::spawn(async move { input.send_turn_observed("held", captured).await });
+    let pending = tokio::spawn(async move {
+        let context = nexus_pty::bus_paste::BusTurnContext::new(
+            SessionId("s_receipt_held".into()),
+            Vec::new(),
+            None,
+        );
+        input
+            .send_bus_turn_observed("<nexus id=\"m_held\">held</nexus>", captured, &context)
+            .await
+    });
     let (_, turn) = bridge
         .http_json("GET", "/turn/next", None, bridge.endpoint().token())
         .await;
@@ -684,6 +694,26 @@ async fn pending_canonical_echo_cannot_be_bypassed_by_duplicate_or_completion() 
             .0,
         204
     );
+    let (_, turn_id) = (turn["text"].as_str().unwrap(), turn["id"].as_str().unwrap());
+    for text in ["held", "<nexus id=\"m_foreign\">held</nexus>"] {
+        assert_eq!(
+            bridge
+                .http_json(
+                    "POST",
+                    &format!("/turn/{turn_id}/accepted"),
+                    Some(json!({"sessionID":"ses_root", "messageID":"msg_held", "text":text})),
+                    bridge.endpoint().token(),
+                )
+                .await
+                .0,
+            409,
+        );
+    }
+    assert!(!pending.is_finished());
+    let binding = json!({
+        "sessionID":"ses_root", "messageID":"msg_held",
+        "text":"edited <nexus id=\"m_held\">held</nexus> <nexus id=\"m_second\">other</nexus> and human text"
+    });
     let first_bridge = bridge.clone();
     let first_path = path.clone();
     let first_binding = binding.clone();
@@ -771,7 +801,7 @@ async fn observed_input_receipt_precedes_completion_and_is_exact_once() {
     let count = Arc::new(AcceptedCount::default());
     let observer = count.clone();
     let pending =
-        tokio::spawn(async move { input.send_turn_observed("same text", observer).await });
+        tokio::spawn(async move { input.send_turn_observed("same\ntext", observer).await });
     let (_, turn) = bridge
         .http_json("GET", "/turn/next", None, bridge.endpoint().token())
         .await;
@@ -790,8 +820,10 @@ async fn observed_input_receipt_precedes_completion_and_is_exact_once() {
         "native identity is bound before prompt submission"
     );
     for bad in [
-        json!({"sessionID":"ses_foreign", "messageID":"msg_exact"}),
-        json!({"sessionID":"ses_root", "messageID":"msg_other"}),
+        json!({"sessionID":"ses_foreign", "messageID":"msg_exact", "text":"same\ntext"}),
+        json!({"sessionID":"ses_root", "messageID":"msg_other", "text":"same\ntext"}),
+        json!({"sessionID":"ses_root", "messageID":"msg_exact"}),
+        json!({"sessionID":"ses_root", "messageID":"msg_exact", "text":"different text"}),
     ] {
         let (status, _) = bridge
             .http_json(
@@ -803,12 +835,14 @@ async fn observed_input_receipt_precedes_completion_and_is_exact_once() {
             .await;
         assert_eq!(status, 409);
     }
+    let accepted_body =
+        json!({"sessionID":"ses_root", "messageID":"msg_exact", "text":"same\r\ntext"});
     for _ in 0..2 {
         let (status, receipt) = bridge
             .http_json(
                 "POST",
                 &format!("{path}/accepted"),
-                Some(binding.clone()),
+                Some(accepted_body.clone()),
                 bridge.endpoint().token(),
             )
             .await;
@@ -816,7 +850,17 @@ async fn observed_input_receipt_precedes_completion_and_is_exact_once() {
         assert_eq!(receipt["canonicalEcho"], true);
     }
     assert_eq!(count.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(!pending.is_finished(), "admission is not turn completion");
+    // T-539: an observed input settles at OpenCode's own persisted-user callback, never at turn
+    // completion (which can outlast dispatch's completion bound).
+    tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("admission settles the input before turn completion")
+        .unwrap()
+        .unwrap();
+    assert!(
+        bridge.input().has_observed_open_turn(),
+        "the accepted turn still runs and keeps its busy evidence"
+    );
     let (status, _) = bridge
         .http_json(
             "POST",
@@ -826,7 +870,7 @@ async fn observed_input_receipt_precedes_completion_and_is_exact_once() {
         )
         .await;
     assert_eq!(status, 204);
-    pending.await.unwrap().unwrap();
+    assert!(!bridge.input().has_observed_open_turn());
     assert_eq!(
         count.0.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -1325,6 +1369,9 @@ assert.equal(prompts[0].parts[0].text, "opening while setup is busy");
 await hooks.event({event:{type:"message.updated",properties:{info:{
  sessionID:"oc-session",id:prompts[0].messageID,role:"user"
 }}}});
+await hooks.event({event:{type:"message.part.updated",properties:{part:{
+ sessionID:"oc-session",id:"prt-open-1",messageID:prompts[0].messageID,type:"text",text:"opening while setup is busy"
+}}}});
 
 await hooks.event({
   event: {
@@ -1406,6 +1453,7 @@ localBusy=false;await event('session.idle',{sessionID:'ses_exact'});
 await wait(()=>prompts.some(p=>p.parts[0].text==='B'));
 const b=prompts.find(p=>p.parts[0].text==='B');
 await event('message.updated',{info:{sessionID:'ses_exact',id:b.messageID,role:'user'}});
+await event('message.part.updated',{part:{sessionID:'ses_exact',id:'prt_B',messageID:b.messageID,type:'text',text:'B'}});
 await event('session.idle',{sessionID:'ses_exact'});
 assert.equal(prompts.filter(p=>p.parts[0].text==='B').length,1);
 assert.deepEqual(errors,['http://bridge/turn/A/error']);
@@ -1479,6 +1527,9 @@ await event('session.idle',{sessionID:'ses_exact'});
 assert.deepEqual(completions,[],'an idle before exact persistence cannot settle submitted A');
 await event('message.updated',{info:{sessionID:'ses_exact',id:prompts[0].messageID,role:'user'}});
 await event('session.idle',{sessionID:'ses_exact'});
+assert.deepEqual(completions,[],'message.updated without persisted text part cannot settle submitted A');
+await event('message.part.updated',{part:{sessionID:'ses_exact',id:'prt_A',messageID:prompts[0].messageID,type:'text',text:'retained once'}});
+await event('session.idle',{sessionID:'ses_exact'});
 assert.deepEqual(completions,['http://bridge/turn/A/complete']);
 assert.deepEqual(errors,[]);assert.equal(prompts.length,1);
 process.exit(0);
@@ -1535,7 +1586,8 @@ const hooks=await(await import(pathToFileURL(process.argv[1]).href)).nexus();
 const wait=async p=>{for(let i=0;i<400&&!p();i++) await new Promise(r=>setTimeout(r,5));assert.ok(p());};
 const event=(type,properties)=>hooks.event({event:{type,properties}});
 await wait(()=>poll); let p=poll;poll=undefined;p(json({id:'A',text:'A'}));await wait(()=>prompts.length===1);
-const receipt=event('message.updated',{info:{sessionID:'ses_exact',id:prompts[0].messageID,role:'user'}}).catch(()=>{});
+await event('message.updated',{info:{sessionID:'ses_exact',id:prompts[0].messageID,role:'user'}});
+const receipt=event('message.part.updated',{part:{sessionID:'ses_exact',id:'prt_A_late',messageID:prompts[0].messageID,type:'text',text:'A'}}).catch(()=>{});
 if(mode==='lost') {
  await receipt;
  await event('message.updated',{info:{sessionID:'ses_exact',id:'msg_native',role:'assistant'}});
@@ -1557,6 +1609,7 @@ if(mode==='lost') {
  assert.deepEqual(errors,['http://bridge/turn/A/error'],'late A cannot fail B');
  assert.deepEqual(completions,[],'late A cannot clear B or declare completion');
  await event('message.updated',{info:{sessionID:'ses_exact',id:prompts[1].messageID,role:'user'}});
+ await event('message.part.updated',{part:{sessionID:'ses_exact',id:'prt_B_late',messageID:prompts[1].messageID,type:'text',text:'B'}});
  await event('session.idle',{sessionID:'ses_exact'});
  assert.deepEqual(completions,['http://bridge/turn/B/complete']);
 }
@@ -1581,7 +1634,7 @@ process.exit(0);
 }
 
 #[test]
-fn generated_plugin_correlates_persisted_user_identity_not_equal_text() {
+fn generated_plugin_reads_tagged_receipts_from_the_persisted_native_text_part() {
     if !node_available() {
         return;
     }
@@ -1605,7 +1658,14 @@ globalThis.fetch = async (input, init={}) => {
   if (url.endsWith('/config')) return json({default_agent:'build'});
   if (url.endsWith('/bind')) { bound=body; calls.push('bound'); return empty(); }
   if (url.endsWith('/prompt_async')) { prompts.push(body); calls.push('submitted'); return empty(); }
-  if (url.endsWith('/accepted')) { assert.deepEqual(body,bound); calls.push('accepted'); return json({canonicalEcho:true}); }
+  if (url.endsWith('/accepted')) {
+    const {text, ...binding} = body;
+    assert.deepEqual(binding,bound);
+    if (prompts.at(-1).parts[0].text.includes('id="m_two"') &&
+        !text?.includes('id="m_two"')) return new Response(null, {status:409});
+    calls.push('accepted');
+    return json({canonicalEcho:true});
+  }
   if (url.endsWith('/event')) { emitted.push(body); return empty(); }
   if (url.endsWith('/model') || url.endsWith('/complete')) return empty();
   throw Error(`unexpected ${url}`);
@@ -1617,7 +1677,8 @@ const event = async (type,properties) => hooks.event({event:{type,properties}});
 const ids=[];
 for (let n=1;n<=2;n++) {
   const next=poll; poll=undefined;
-  next(json({id:`turn-${n}`,text:'same intentional text'}));
+  const bus = n === 2;
+  next(json({id:`turn-${n}`,text:bus ? '<nexus id="m_two">same intentional text</nexus>' : 'same intentional text'}));
   await wait(()=>prompts.length===n);
   const id=prompts[n-1].messageID; ids.push(id);
   assert.match(id,/^msg_[0-9a-f]{12}[A-Za-z0-9]{14}$/);
@@ -1629,7 +1690,15 @@ for (let n=1;n<=2;n++) {
   assert.equal(calls.filter(x=>x==='accepted').length,n-1);
   await event('message.updated',{info:{sessionID:'ses_exact',id,role:'user'}});
   await event('message.updated',{info:{sessionID:'ses_exact',id,role:'user'}});
-  await event('message.part.updated',{part:{sessionID:'ses_exact',id:`prt_${n}`,messageID:id,type:'text',text:'same intentional text'}});
+  assert.equal(calls.filter(x=>x==='accepted').length,n-1,'message.updated without persisted text part never confirms');
+  const part = text => event('message.part.updated',{part:{sessionID:'ses_exact',id:`prt_${n}`,messageID:id,type:'text',text}});
+  if (bus) {
+    await part('<nexus id="m_foreign">same intentional text</nexus>');
+    assert.equal(calls.filter(x=>x==='accepted').length,n-1,'foreign id does not credit the write');
+  }
+  const nativeText = bus ? 'edited <nexus id="m_two">same intentional text</nexus> and my note' : 'same intentional text';
+  await part(nativeText);
+  await part(nativeText);
   assert.equal(calls.filter(x=>x==='accepted').length,n);
   assert.equal(emitted.filter(x=>x.kind==='user_input').length,0,'owned echo replaced by canonical admission only');
   await event('session.idle',{sessionID:'ses_exact'});
@@ -2439,4 +2508,187 @@ await hooks.dispose();
     assert_eq!(parent_tools.len(), 5);
     assert_eq!(parent_tools[0]["id"], "123");
     assert_eq!(parent_tools[3]["id"], "é".repeat(200));
+}
+
+#[tokio::test]
+async fn t539_lens_prompt_goes_ahead_of_bus_input_the_plugin_has_not_taken() {
+    let bridge = OpenCodePluginBridge::start(
+        SessionId("s_opencode_lens_first".into()),
+        Arc::new(CaptureSink::default()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let input = bridge.input();
+    let bus = tokio::spawn(async move { input.send_turn("bus input").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let input = bridge.input();
+    let operator = tokio::spawn(nexus::daemon::input_priority::as_operator_prompt(
+        async move { input.send_turn("lens prompt").await },
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, first) = bridge
+        .http_json("GET", "/turn/next", None, bridge.endpoint().token())
+        .await;
+    assert_eq!(first["text"], "lens prompt");
+    let (_, second) = bridge
+        .http_json("GET", "/turn/next", None, bridge.endpoint().token())
+        .await;
+    assert_eq!(second["text"], "bus input");
+    for turn in [&first, &second] {
+        assert_eq!(
+            bridge
+                .http_json(
+                    "POST",
+                    &format!("/turn/{}/complete", turn["id"].as_str().unwrap()),
+                    Some(json!({})),
+                    bridge.endpoint().token()
+                )
+                .await
+                .0,
+            204
+        );
+    }
+    operator.await.unwrap().unwrap();
+    bus.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn opencode_exact_prompt_rejects_quoted_nexus_with_edited_body_and_preserves_whitespace() {
+    let bridge = Arc::new(
+        OpenCodePluginBridge::start(
+            SessionId("s_opencode_r2_r3".into()),
+            Arc::new(CaptureSink::default()),
+            Default::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let observer = Arc::new(AcceptedCount::default());
+
+    // R2: non-Bus send_turn_observed quoting <nexus id="..."> requires exact body match.
+    let quoted = "<nexus id=\"m_example\">ORIGINAL</nexus>";
+    let input = bridge.input();
+    let obs = observer.clone();
+    let pending = tokio::spawn(async move { input.send_turn_observed(quoted, obs).await });
+    let (_, turn) = bridge
+        .http_json("GET", "/turn/next", None, bridge.endpoint().token())
+        .await;
+    let id = turn["id"].as_str().unwrap().to_string();
+    let binding = json!({"sessionID":"ses_r2", "messageID":"msg_r2a"});
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/bind"),
+                Some(binding),
+                bridge.endpoint().token()
+            )
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/accepted"),
+                Some(json!({
+                    "sessionID": "ses_r2",
+                    "messageID": "msg_r2a",
+                    "text": "<nexus id=\"m_example\">CHANGED</nexus>"
+                })),
+                bridge.endpoint().token(),
+            )
+            .await
+            .0,
+        409
+    );
+    assert!(!pending.is_finished());
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/accepted"),
+                Some(json!({
+                    "sessionID": "ses_r2",
+                    "messageID": "msg_r2a",
+                    "text": quoted
+                })),
+                bridge.endpoint().token(),
+            )
+            .await
+            .0,
+        200
+    );
+    pending.await.unwrap().unwrap();
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/complete"),
+                Some(json!({})),
+                bridge.endpoint().token(),
+            )
+            .await
+            .0,
+        204
+    );
+
+    // R3: non-Bus exact matching preserves leading/trailing whitespace without .trim().
+    let padded = "  keep spaces  ";
+    let input = bridge.input();
+    let obs = observer.clone();
+    let pending = tokio::spawn(async move { input.send_turn_observed(padded, obs).await });
+    let (_, turn) = bridge
+        .http_json("GET", "/turn/next", None, bridge.endpoint().token())
+        .await;
+    let id = turn["id"].as_str().unwrap().to_string();
+    let binding = json!({"sessionID":"ses_r2", "messageID":"msg_r3a"});
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/bind"),
+                Some(binding),
+                bridge.endpoint().token()
+            )
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/accepted"),
+                Some(json!({
+                    "sessionID": "ses_r2",
+                    "messageID": "msg_r3a",
+                    "text": "keep spaces"
+                })),
+                bridge.endpoint().token(),
+            )
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        bridge
+            .http_json(
+                "POST",
+                &format!("/turn/{id}/accepted"),
+                Some(json!({
+                    "sessionID": "ses_r2",
+                    "messageID": "msg_r3a",
+                    "text": "  keep spaces  "
+                })),
+                bridge.endpoint().token(),
+            )
+            .await
+            .0,
+        200
+    );
+    pending.await.unwrap().unwrap();
+    assert_eq!(observer.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

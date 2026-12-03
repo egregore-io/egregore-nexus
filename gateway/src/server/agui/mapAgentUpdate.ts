@@ -19,46 +19,108 @@ import type { WsEvent } from "@shared/types";
 export type AgentUpdateEvent = Extract<WsEvent, { type: "agent.update" }>;
 
 // Internal projection metadata, not a property accepted from native wire data.
-// The materialized relay passes these objects directly to the mapper; object
-// spreads preserve the symbol, while serializing a raw wire event cannot forge it.
+// The materialized relay passes these objects directly to the mapper and observer;
+// object spreads preserve symbols, while serializing a raw wire event cannot forge them.
 const materializedBlock = Symbol("nexus.materializedBlock");
-type MaterializedUpdate = AgentUpdateEvent & { [materializedBlock]?: string };
+const materializedTurn = Symbol("nexus.materializedTurn");
+
+/** Turn-level provenance attached by the materialized relay, kept separate from block source IDs. */
+export interface MaterializedTurnProvenance {
+  turnId?: string;
+  firstStreamEventId?: number;
+}
+
+type MaterializedUpdate = AgentUpdateEvent & {
+  [materializedBlock]?: string;
+  [materializedTurn]?: MaterializedTurnProvenance;
+};
+
 export function withMaterializedBlock(ev: AgentUpdateEvent, rowId: string, index: number): AgentUpdateEvent {
   return { ...ev, [materializedBlock]: JSON.stringify([ev.sessionId, rowId, index]) } as MaterializedUpdate;
 }
 
+export function withMaterializedTurn(
+  ev: AgentUpdateEvent,
+  provenance: MaterializedTurnProvenance,
+): AgentUpdateEvent {
+  const turnId = typeof provenance.turnId === "string" && provenance.turnId.length > 0 ? provenance.turnId : undefined;
+  const firstStreamEventId =
+    typeof provenance.firstStreamEventId === "number" &&
+    Number.isFinite(provenance.firstStreamEventId) &&
+    provenance.firstStreamEventId > 0
+      ? provenance.firstStreamEventId
+      : undefined;
+  if (turnId === undefined && firstStreamEventId === undefined) return ev;
+  return {
+    ...ev,
+    [materializedTurn]: {
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(firstStreamEventId !== undefined ? { firstStreamEventId } : {}),
+    },
+  } as MaterializedUpdate;
+}
+
+export function materializedTurnProvenance(ev: AgentUpdateEvent): MaterializedTurnProvenance | undefined {
+  return (ev as MaterializedUpdate)[materializedTurn];
+}
+
 /** CUSTOM event name carrying a harness's advertised slash commands. */
 export const NEXUS_COMMANDS_EVENT = "nexus.commands";
+/** T-395: keyed compaction lifecycle (Lens `observe.py` `_parse_compaction_value`). */
+export const NEXUS_COMPACTION_EVENT = "nexus.compaction";
+const COMPACTION_FIELDS = [
+  "operationId", "phase", "source", "trigger", "startedAt", "endedAt", "durationMs", "preTokens", "postTokens",
+  "detail",
+] as const;
+
+/** CUSTOM event name carrying a content-free unresolved equal-text pairing record. */
+export const NEXUS_UNRESOLVED_TEXT_PAIRING_EVENT = "nexus.unresolved_text_pairing";
 
 // --- bracket state ----------------------------------------------------------
 
 /** Which streaming message channel is currently open (at most one). */
 type OpenChannel = "text" | "reasoning" | null;
 
-interface GeneratedMessageOrigin {
-  kind: "generated";
-  sessionId: string;
-  sourceEventId: number;
-  channel: "text" | "reasoning" | "user";
-  materializedBlock?: string;
+const MAX_SEEN_TOOL_STREAM_IDS = 64;
+
+/** Per-tool-call state within a single run bracket. */
+export interface ToolCallBracketState {
+  /** Terminal status already observed for this tool call (sticky once closed). */
+  terminalStatus?: string;
+  /** Bounded set of defined `streamEventId`s already emitted for this tool call's results. */
+  seenResultStreamEventIds?: Set<number>;
+  /** Bounded set of defined `streamEventId`s already emitted for this tool call's args. */
+  seenArgsStreamEventIds?: Set<number>;
+}
+
+function rememberBoundedId(set: Set<number> | undefined, id: number): Set<number> {
+  const next = set ?? new Set<number>();
+  if (!next.has(id) && next.size >= MAX_SEEN_TOOL_STREAM_IDS) {
+    const oldest = next.values().next().value;
+    if (oldest !== undefined) next.delete(oldest);
+  }
+  next.add(id);
+  return next;
 }
 
 /**
  * Per-run bracketing state. `messageId` is the id of the currently-open text /
  * reasoning message (AG-UI brackets a message by a stable id across its
  * START/CONTENT/END). `openToolIds` tracks tool-call ids already STARTed so a
- * later update for the same id merges (ARGS/RESULT) instead of re-opening.
+ * later update for the same id merges (ARGS/RESULT) instead of re-opening, and
+ * `toolStates` tracks terminal status and last emitted patches so exact replays
+ * are suppressed while genuine delayed content/args patches still merge cleanly.
  */
 export interface AguiBracket {
   openChannel: OpenChannel;
   messageId: string | null;
   /** Native harness item id for the open message, when the stream supplies one. */
   messageItemId: string | null;
-  messageOrigin: GeneratedMessageOrigin | null;
   messageBlockId: string | null;
   openToolIds: Set<string>;
+  toolStates: Map<string, ToolCallBracketState>;
   userInputEchoes: Map<string, string | null>;
-  /** Monotonic counter so each new message block gets a fresh id. */
+  /** Monotonic counter for legacy rows missing a producer-stamped id. */
   seq: number;
 }
 
@@ -68,9 +130,9 @@ export function newBracket(): AguiBracket {
     openChannel: null,
     messageId: null,
     messageItemId: null,
-    messageOrigin: null,
     messageBlockId: null,
     openToolIds: new Set(),
+    toolStates: new Map(),
     userInputEchoes: new Map(),
     seq: 0,
   };
@@ -162,37 +224,30 @@ function withStreamEventId(events: BaseEvent[], data: Record<string, unknown>): 
   return events.map((ev) => ({ ...(ev as Record<string, unknown>), streamEventId: id }) as unknown as BaseEvent);
 }
 
-function generatedMessageId(
+/** Non-crashing guard id for pre-cutover rows that predate producer-stamped IDs. */
+function missingIdGuard(
   sessionId: string,
-  data: Record<string, unknown>,
   kind: "msg" | "user",
   seq: number,
   blockId?: string,
 ): string {
-  if (blockId !== undefined) return `nexus-materialized:${encodeURIComponent(blockId)}:${kind}`;
-  const id = streamEventId(data);
-  const scope = id === undefined ? sessionId : `${sessionId}:stream:${id}`;
-  // A retained source event opens at most one block of a given kind. Its identity
-  // must not depend on how many earlier blocks this particular replay observed.
-  // Epoch/authority remain carried by the enclosing exact-source stream.
-  return `${scope}:${kind}:${id === undefined ? seq : 1}`;
+  if (blockId !== undefined) return `legacy-block:${encodeURIComponent(blockId)}:${kind}`;
+  return `legacy:${sessionId}:${kind}:${seq}`;
 }
 
-function generatedOrigin(
-  sessionId: string,
-  data: Record<string, unknown>,
-  channel: GeneratedMessageOrigin["channel"],
-  blockId?: string,
-): GeneratedMessageOrigin | null {
-  const sourceEventId = streamEventId(data);
-  return sourceEventId === undefined ? null : {
-    kind: "generated", sessionId, sourceEventId, channel,
-    ...(blockId !== undefined ? {materializedBlock: blockId} : {}),
-  };
-}
+/** Terminal tool-call statuses that close an open tool call even without output text. */
+const TERMINAL_TOOL_STATUSES = new Set([
+  "completed",
+  "done",
+  "success",
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+]);
 
-function withOrigin(event: BaseEvent, origin: GeneratedMessageOrigin | null): BaseEvent {
-  return origin ? { ...event, nexusMessageOrigin: origin } as BaseEvent : event;
+function isTerminalToolStatus(status: string | undefined): boolean {
+  return status !== undefined && TERMINAL_TOOL_STATUSES.has(status.trim().toLowerCase());
 }
 
 /** Convert tool output payloads into displayable text without dropping structured JSON. */
@@ -208,13 +263,12 @@ function toolContent(v: unknown): string | undefined {
 
 /** Close whatever message channel is open, appending its END event. */
 function endOpenChannel(b: AguiBracket, out: BaseEvent[]): void {
-  if (b.openChannel === "text" && b.messageId) out.push(withOrigin(textEnd(b.messageId), b.messageOrigin));
+  if (b.openChannel === "text" && b.messageId) out.push(textEnd(b.messageId));
   else if (b.openChannel === "reasoning" && b.messageId)
-    out.push(withOrigin(reasoningEnd(b.messageId), b.messageOrigin));
+    out.push(reasoningEnd(b.messageId));
   b.openChannel = null;
   b.messageId = null;
   b.messageItemId = null;
-  b.messageOrigin = null;
   b.messageBlockId = null;
 }
 
@@ -223,10 +277,10 @@ function endOpenChannel(b: AguiBracket, out: BaseEvent[]): void {
 /**
  * Map one `agent.update` → AG-UI events, threading the bracket. Opens a block on
  * a channel transition, CONTENT on each delta, and ENDs the previous block on a
- * channel change. A tool call closes legacy unkeyed messages, but a text message
- * carrying a stable native `data.itemId` stays bracketed across interleaved tool
- * events. Tool calls merge by `data.id` — START once, then ARGS / RESULT on later
- * updates for that id.
+ * channel change. Producer-stamped `data.itemId` / `data.clientMessageId` pass
+ * through verbatim without Gateway-side synthesis; pre-cutover rows missing an ID
+ * are guarded so AG-UI SSE never crashes. Tool calls merge by `data.id` — START
+ * once, then ARGS / RESULT on later updates for that id.
  *
  * Returns the events to emit + the advanced bracket (caller threads it forward).
  */
@@ -239,9 +293,22 @@ export function acpToAguiEvents(
     openChannel: bracket.openChannel,
     messageId: bracket.messageId,
     messageItemId: bracket.messageItemId,
-    messageOrigin: bracket.messageOrigin,
     messageBlockId: bracket.messageBlockId,
     openToolIds: new Set(bracket.openToolIds),
+    toolStates: new Map(
+      Array.from(bracket.toolStates, ([toolId, state]) => [
+        toolId,
+        {
+          terminalStatus: state.terminalStatus,
+          seenResultStreamEventIds: state.seenResultStreamEventIds
+            ? new Set(state.seenResultStreamEventIds)
+            : undefined,
+          seenArgsStreamEventIds: state.seenArgsStreamEventIds
+            ? new Set(state.seenArgsStreamEventIds)
+            : undefined,
+        },
+      ]),
+    ),
     userInputEchoes: new Map(bracket.userInputEchoes),
     seq: bracket.seq,
   };
@@ -252,65 +319,131 @@ export function acpToAguiEvents(
   switch (ev.kind) {
     case "text":
     case "thinking": {
+      if (ev.kind === "thinking" && str(data.status) === "compaction") {
+        // Legacy Claude codec.rs compaction status marker (`kind: "thinking", status: "compaction",
+        // text: ""`, no `itemId`): never emit reasoning brackets or `messageId: undefined`, and
+        // never cut an open streaming text/reasoning block.
+        break;
+      }
       const channel: OpenChannel = ev.kind === "text" ? "text" : "reasoning";
-      const itemId = str(data.itemId) ?? str(data.item_id) ?? null;
+      const rawItemId = str(data.itemId) ?? str(data.item_id);
+      const itemId = rawItemId && rawItemId.trim().length > 0 ? rawItemId.trim() : null;
       // A channel switch closes the previous message block first.
       if (b.openChannel && b.openChannel !== channel) endOpenChannel(b, out);
       // Native item ids distinguish adjacent messages even when their AG-UI channel is the same.
       if (b.openChannel === channel && b.messageItemId !== itemId) endOpenChannel(b, out);
       if (b.openChannel === channel && itemId === null && b.messageBlockId !== (blockId ?? null)) endOpenChannel(b, out);
       if (b.openChannel !== channel) {
-        const messageId = itemId ?? generatedMessageId(ev.sessionId, data, "msg", ++b.seq, blockId);
+        const messageId = itemId ?? missingIdGuard(ev.sessionId, "msg", ++b.seq, blockId);
         b.openChannel = channel;
         b.messageId = messageId;
         b.messageItemId = itemId;
         b.messageBlockId = itemId === null ? blockId ?? null : null;
-        b.messageOrigin = itemId === null ? generatedOrigin(ev.sessionId, data, channel, blockId) : null;
-        out.push(withOrigin(channel === "text" ? textStart(messageId) : reasoningStart(messageId), b.messageOrigin));
+        out.push(channel === "text" ? textStart(messageId) : reasoningStart(messageId));
       }
       const delta = str(data.text) ?? "";
       const messageId = b.messageId as string;
       out.push(
-        withOrigin(channel === "text"
+        channel === "text"
           ? textContent(messageId, delta)
-          : reasoningContent(messageId, delta), b.messageOrigin),
+          : reasoningContent(messageId, delta),
       );
       break;
     }
 
     case "tool_call": {
-      // Stable native text items may contain tool activity between deltas. Keep that message open
-      // so the tool events retain their temporal position without splitting one assistant item
-      // into multiple bubbles. Legacy/unkeyed text and reasoning retain their prior semantics.
-      if (b.openChannel && !(b.openChannel === "text" && b.messageItemId)) {
-        endOpenChannel(b, out);
-      }
       const id = str(data.id) ?? str(data.toolCallId);
       if (!id) break; // can't key a tool call without an id — drop defensively
-      if (!b.openToolIds.has(id)) {
+      const existing = b.toolStates.get(id);
+      const state: ToolCallBracketState = existing
+        ? {
+            terminalStatus: existing.terminalStatus,
+            seenResultStreamEventIds: existing.seenResultStreamEventIds
+              ? new Set(existing.seenResultStreamEventIds)
+              : undefined,
+            seenArgsStreamEventIds: existing.seenArgsStreamEventIds
+              ? new Set(existing.seenArgsStreamEventIds)
+              : undefined,
+          }
+        : {};
+      const isNewTool = !b.openToolIds.has(id);
+      const sourceId = streamEventId(data);
+
+      if (isNewTool) {
+        // Stable native text items may contain tool activity between deltas. Keep that message open
+        // so the tool events retain their temporal position without splitting one assistant item
+        // into multiple bubbles. Legacy/unkeyed text and reasoning close only when a brand-new tool
+        // starts — merging later args/result patches onto an existing tool must not split open text.
+        if (b.openChannel && !(b.openChannel === "text" && b.messageItemId)) {
+          endOpenChannel(b, out);
+        }
         // C-TOOL v1: `tool` is the canonical machine name; `title` is display-only
         // (for ACP harnesses it is the whole command line) and only a fallback here.
         const name = str(data.tool) ?? str(data.title) ?? str(data.kind) ?? "tool";
         b.openToolIds.add(id);
         out.push(toolStart(id, name));
       }
+
       // Structured args (`input`, an object) → ARGS, stringified exactly ONCE — the
       // consumer must get JSON that parses back to the original object.
+      // Suppress ONLY exact same-occurrence replays identified by a defined streamEventId.
       if (has(data, "input") && data.input !== null) {
-        out.push(toolArgs(id, JSON.stringify(data.input)));
+        const isExactArgsReplay =
+          sourceId !== undefined && state.seenArgsStreamEventIds?.has(sourceId) === true;
+        if (!isExactArgsReplay) {
+          if (sourceId !== undefined) {
+            state.seenArgsStreamEventIds = rememberBoundedId(state.seenArgsStreamEventIds, sourceId);
+          }
+          out.push(toolArgs(id, JSON.stringify(data.input)));
+        }
       }
+
       const outputSource = has(data, "content")
         ? data.content
         : has(data, "output")
           ? data.output
           : undefined;
       const content = toolContent(outputSource);
+      const rawStatus = str(data.status);
+      const rawTerminal = isTerminalToolStatus(rawStatus);
+      // Sticky terminal status: once closed, never revert back to running/in_progress on late updates.
+      const effectiveStatus = rawTerminal ? rawStatus : state.terminalStatus ?? rawStatus;
+      const effectiveTerminal = isTerminalToolStatus(effectiveStatus);
+
       if (content !== undefined) {
-        const status = str(data.status);
-        const append = status === "in_progress" && !has(data, "content");
-        // RESULT requires a messageId; tie it to the tool-call id deterministically.
-        out.push(toolResult(id, content, `${id}:result`, status, append));
+        // Pass through the native delta-vs-snapshot operation unchanged from rawStatus.
+        // Suppress ONLY exact same-occurrence replays identified by a defined streamEventId.
+        const isExactResultReplay =
+          sourceId !== undefined && state.seenResultStreamEventIds?.has(sourceId) === true;
+        if (!isExactResultReplay) {
+          const append = rawStatus === "in_progress" && !has(data, "content");
+          if (sourceId !== undefined) {
+            state.seenResultStreamEventIds = rememberBoundedId(state.seenResultStreamEventIds, sourceId);
+          }
+          // RESULT requires a messageId; tie it to the tool-call id deterministically.
+          out.push(toolResult(id, content, `${id}:result`, effectiveStatus, append));
+        }
+      } else if (rawTerminal && rawStatus !== undefined) {
+        // Status-only terminal completion: close with empty append-mode result so consumers
+        // preserve previously streamed bytes while closing the call. Skip redundant second
+        // status-only closure for the same terminal status or same streamEventId.
+        const isExactStatusReplay =
+          sourceId !== undefined && state.seenResultStreamEventIds?.has(sourceId) === true;
+        const isSameTerminalStatus =
+          state.terminalStatus !== undefined &&
+          state.terminalStatus.trim().toLowerCase() === rawStatus.trim().toLowerCase();
+        if (!isExactStatusReplay && !isSameTerminalStatus) {
+          if (sourceId !== undefined) {
+            state.seenResultStreamEventIds = rememberBoundedId(state.seenResultStreamEventIds, sourceId);
+          }
+          out.push(toolResult(id, "", `${id}:result`, effectiveStatus, true));
+        }
       }
+
+      if (effectiveTerminal && effectiveStatus !== undefined) {
+        state.terminalStatus = effectiveStatus;
+      }
+      b.toolStates.set(id, state);
       break;
     }
 
@@ -323,7 +456,23 @@ export function acpToAguiEvents(
     }
 
     case "commands": {
-      // Out of the core render path → a CUSTOM fact (reader ignores unknown names).
+      // Out of the core render path → a CUSTOM fact (reader ignores unknown names) without
+      // closing any open text/reasoning message block.
+      if (str(data.status) === "unresolved_text_pairing") {
+        const resolution = str(data.resolution);
+        const candidateOrigins = Array.isArray(data.candidateOrigins)
+          ? data.candidateOrigins
+          : undefined;
+        out.push(
+          customEvent(NEXUS_UNRESOLVED_TEXT_PAIRING_EVENT, {
+            sessionId: ev.sessionId,
+            status: "unresolved_text_pairing",
+            ...(resolution ? { resolution } : {}),
+            ...(candidateOrigins ? { candidateOrigins } : {}),
+          }),
+        );
+        break;
+      }
       const commands = Array.isArray(data.commands) ? data.commands : [];
       out.push(customEvent(NEXUS_COMMANDS_EVENT, { sessionId: ev.sessionId, commands }));
       break;
@@ -336,10 +485,11 @@ export function acpToAguiEvents(
       // and the `nexus attach` TUI mirror each other: it rides the same session stream.
       if (b.openChannel) endOpenChannel(b, out);
       const text = str(data.text) ?? "";
+      const rawClientMessageId = str(data.clientMessageId) ?? str(data.client_message_id);
       const explicitMessageId =
-        str(data.clientMessageId) ?? str(data.client_message_id) ?? null;
+        rawClientMessageId && rawClientMessageId.trim().length > 0 ? rawClientMessageId.trim() : null;
       const scopedMessageId = explicitMessageId ?? (blockId === undefined ? null
-        : generatedMessageId(ev.sessionId, data, "user", 0, blockId));
+        : missingIdGuard(ev.sessionId, "user", 0, blockId));
       const seenMessageId = b.userInputEchoes.get(text);
       if (
         seenMessageId !== undefined &&
@@ -351,15 +501,24 @@ export function acpToAguiEvents(
         break;
       }
       const messageId =
-        scopedMessageId ?? generatedMessageId(ev.sessionId, data, "user", ++b.seq);
+        scopedMessageId ?? missingIdGuard(ev.sessionId, "user", ++b.seq);
       b.userInputEchoes.set(text, messageId);
       const metadata = userInputMetadata(data);
-      const origin = explicitMessageId === null ? generatedOrigin(ev.sessionId, data, "user", blockId) : null;
       out.push(
-        withOrigin({ ...(userStart(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent, origin),
-        withOrigin({ ...(textContent(messageId, text) as Record<string, unknown>), ...metadata } as unknown as BaseEvent, origin),
-        withOrigin({ ...(textEnd(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent, origin),
+        { ...(userStart(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
+        { ...(textContent(messageId, text) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
+        { ...(textEnd(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
       );
+      break;
+    }
+
+    case "compaction": {
+      // T-395: a keyed compaction lifecycle fact → CUSTOM nexus.compaction. It sits outside any
+      // text/reasoning block, so an open streaming message is not cut. Only known fields cross,
+      // and the session is the stream's own (clients check the binding).
+      const value: Record<string, unknown> = { sessionId: ev.sessionId };
+      for (const key of COMPACTION_FIELDS) if (has(data, key)) value[key] = data[key];
+      out.push(customEvent(NEXUS_COMPACTION_EVENT, value));
       break;
     }
 
@@ -384,8 +543,8 @@ export function acpToAguiEvents(
 export function closeRun(bracket: AguiBracket): BaseEvent[] {
   const out: BaseEvent[] = [];
   if (bracket.openChannel === "text" && bracket.messageId)
-    out.push(withOrigin(textEnd(bracket.messageId), bracket.messageOrigin));
+    out.push(textEnd(bracket.messageId));
   else if (bracket.openChannel === "reasoning" && bracket.messageId)
-    out.push(withOrigin(reasoningEnd(bracket.messageId), bracket.messageOrigin));
+    out.push(reasoningEnd(bracket.messageId));
   return out;
 }

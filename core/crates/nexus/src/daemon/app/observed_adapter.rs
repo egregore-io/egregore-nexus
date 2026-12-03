@@ -24,6 +24,19 @@ impl Drop for AdapterObservation {
 }
 
 impl AdapterObservation {
+    pub(super) fn activate_deferred(
+        &mut self,
+        reporting: &ModelReporting,
+        root: &str,
+    ) -> Result<(), ContractError> {
+        if !self.handle.bind_native_root(root) || !reporting.activate(&self.handle, root) {
+            return Err(invalid(
+                "original native observer was retired before activation",
+            ));
+        }
+        self.armed = false;
+        Ok(())
+    }
     pub(super) fn sink(&self) -> Arc<dyn ModelObservationSink> {
         self.handle.clone()
     }
@@ -52,6 +65,18 @@ impl AdapterObservation {
         ids
     }
 
+    pub(super) fn owns_runtime_observer(
+        &self,
+        runtime: &nexus_store::types::AgentRuntimeRow,
+    ) -> bool {
+        runtime.runtime_id == self.runtime.0
+            && runtime.agent_id == self.agent
+            && runtime
+                .model_observer_token
+                .as_deref()
+                .is_some_and(|token| self.handle.owns_durable_token(token))
+    }
+
     pub(super) async fn activate(
         &mut self,
         state: &AppState,
@@ -59,8 +84,19 @@ impl AdapterObservation {
     ) -> Result<(), nexus_contracts::ContractError> {
         let receipt = self
             .opened
-            .as_ref()
+            .take()
             .ok_or_else(|| invalid("no captured adapter open receipt"))?;
+        let result = self.activate_receipt(state, agent, &receipt).await;
+        self.opened = Some(receipt);
+        result
+    }
+
+    pub(super) async fn activate_receipt(
+        &mut self,
+        state: &AppState,
+        agent: &nexus_agent::Agent,
+        receipt: &OpenedSession,
+    ) -> Result<(), nexus_contracts::ContractError> {
         let root = receipt
             .native_root()
             .ok_or_else(|| invalid("opened adapter supplied no native root for model reporting"))?;
@@ -113,13 +149,19 @@ impl AppState {
         agent: &str,
         runtime: &SessionId,
         profile: Option<&AdapterModelReportingProfile>,
+        restoring_configured_model: bool,
     ) -> Result<Option<AdapterObservation>, nexus_contracts::ContractError> {
         let Some(profile) = profile else {
             return Ok(None);
         };
         let handle = self
             .model_reporting
-            .reserve_adapter(AgentId(agent.into()), runtime.clone(), profile)
+            .reserve_adapter_for_resume(
+                AgentId(agent.into()),
+                runtime.clone(),
+                profile,
+                restoring_configured_model,
+            )
             .map_err(|e| e.to_contract_error())?;
         Ok(Some(AdapterObservation {
             handle: Arc::new(handle),

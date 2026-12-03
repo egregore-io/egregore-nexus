@@ -71,3 +71,58 @@ pub fn headed_cli_args_with_identity(
     .to_string();
     vec!["--mcp-config".into(), mcp]
 }
+
+fn valid_cli_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn flag_value_from_tail(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut found: Option<String> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            if let Some(value) = iter.next() {
+                if valid_cli_token(value) {
+                    found = Some(value.clone());
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix(&prefix) {
+            if valid_cli_token(value) {
+                found = Some(value.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Extract the last valid `--model` value from a headed Claude launch tail, if any.
+pub fn model_flag_from_tail(args: &[String]) -> Option<String> {
+    flag_value_from_tail(args, "--model")
+}
+
+/// Extract the last valid `--effort` value from a headed Claude launch tail, if any.
+pub fn effort_flag_from_tail(args: &[String]) -> Option<String> {
+    flag_value_from_tail(args, "--effort")
+}
+
+/// Build the headed Claude revive argv tail (`--resume <native_id>`, plus optional per-agent
+/// `--model <id>` and `--effort <level>` flags). Never sets `CLAUDE_CODE_EFFORT_LEVEL`.
+pub fn build_revive_tail(
+    native_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Vec<String> {
+    let mut tail = vec!["--resume".to_string(), native_id.to_string()];
+    if let Some(model) = model.filter(|v| valid_cli_token(v)) {
+        tail.push("--model".to_string());
+        tail.push(model.to_string());
+    }
+    if let Some(effort) = effort.filter(|v| valid_cli_token(v)) {
+        tail.push("--effort".to_string());
+        tail.push(effort.to_string());
+    }
+    tail
+}

@@ -14,6 +14,152 @@ import { GATEWAY_CANONICAL_TABLES } from "./schema";
 import { currentHuman } from "../identity/human";
 
 describe("Gateway v0.1.0 store baseline", () => {
+  it("validates processing indexes and columns instead of trusting a v9 marker alone", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db); await db.execute("DROP INDEX idx_processing_jobs_lane");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("idx_processing_jobs_lane");
+      await db.execute("CREATE INDEX idx_processing_jobs_lane ON processing_jobs(lane,sequence)");
+      await db.execute("ALTER TABLE processing_handoffs DROP COLUMN byte_count");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("byte_count");
+    } finally { db.close(); }
+  });
+  it("upgrades v8 durable processing additively and rolls back an ignored marker", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.execute("INSERT INTO logs(ts,level,scope,message) VALUES(1,'info','test','retain')");
+      await db.execute("DROP TABLE IF EXISTS processing_jobs");
+      await db.execute("DROP TABLE IF EXISTS processing_handoffs");
+      await db.execute("DROP TABLE IF EXISTS hotcache_cursors");
+      await db.execute("DROP TABLE IF EXISTS hotcache_gaps");
+      await db.execute("DROP TABLE IF EXISTS hook_verdicts");
+      await db.execute("UPDATE gateway_schema_migrations SET version=8,name='v0.1.6_runtime_model_reports'");
+      await db.execute("CREATE TRIGGER ignore_processing_marker BEFORE UPDATE ON gateway_schema_migrations BEGIN SELECT RAISE(IGNORE); END");
+      await expect(migrateGatewayStore(db)).rejects.toThrow();
+      expect(await tableExists(db, "processing_jobs")).toBe(false);
+      expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows[0]?.version).toBe(8);
+      await db.execute("DROP TRIGGER ignore_processing_marker");
+      await migrateGatewayStore(db);
+      expect(await tableExists(db, "processing_jobs")).toBe(true);
+      expect(await tableExists(db, "processing_handoffs")).toBe(true);
+      expect(await tableExists(db, "hotcache_cursors")).toBe(true);
+      expect(await tableExists(db, "hotcache_gaps")).toBe(true);
+      expect(await tableExists(db, "hook_verdicts")).toBe(true);
+      expect(await singleText(db, "SELECT message FROM logs")).toBe("retain");
+    } finally { db.close(); }
+  });
+  it("upgrades v9 stores additively to v10 hotcache_cursors/hotcache_gaps and v11 hook_verdicts, rolling back an ignored marker", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.execute("INSERT INTO logs(ts,level,scope,message) VALUES(1,'info','test','retain-v9')");
+      await db.execute("DROP TABLE IF EXISTS hotcache_cursors");
+      await db.execute("DROP TABLE IF EXISTS hotcache_gaps");
+      await db.execute("DROP TABLE IF EXISTS hook_verdicts");
+      await db.execute("UPDATE gateway_schema_migrations SET version=9,name='local_processing_state_v1'");
+      await db.execute("CREATE TRIGGER ignore_hotcache_marker BEFORE UPDATE ON gateway_schema_migrations BEGIN SELECT RAISE(IGNORE); END");
+      await expect(migrateGatewayStore(db)).rejects.toThrow();
+      expect(await tableExists(db, "hotcache_cursors")).toBe(false);
+      expect(await tableExists(db, "hotcache_gaps")).toBe(false);
+      expect(await tableExists(db, "hook_verdicts")).toBe(false);
+      expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows[0]?.version).toBe(9);
+      await db.execute("DROP TRIGGER ignore_hotcache_marker");
+      await migrateGatewayStore(db);
+      expect(await tableExists(db, "hotcache_cursors")).toBe(true);
+      expect(await tableExists(db, "hotcache_gaps")).toBe(true);
+      expect(await tableExists(db, "hook_verdicts")).toBe(true);
+      expect((await db.execute("SELECT version, name FROM gateway_schema_migrations")).rows[0]).toMatchObject({
+        version: CURRENT_GATEWAY_SCHEMA_VERSION,
+        name: CURRENT_GATEWAY_SCHEMA_NAME,
+      });
+      expect(await singleText(db, "SELECT message FROM logs")).toBe("retain-v9");
+      // Fail closed if hotcache_gaps index is dropped on a current store.
+      await db.execute("DROP INDEX idx_hotcache_gaps_consumer");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("idx_hotcache_gaps_consumer");
+    } finally { db.close(); }
+  });
+  it("upgrades v10 stores additively to v11 hook_verdicts, rolls back an ignored marker, and fails closed on missing index/column", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.execute("INSERT INTO logs(ts,level,scope,message) VALUES(1,'info','test','retain-v10')");
+      await db.execute("DROP TABLE IF EXISTS hook_verdicts");
+      await db.execute("UPDATE gateway_schema_migrations SET version=10,name='hotcache_cursors_v1'");
+      await db.execute("CREATE TRIGGER ignore_verdicts_marker BEFORE UPDATE ON gateway_schema_migrations BEGIN SELECT RAISE(IGNORE); END");
+      await expect(migrateGatewayStore(db)).rejects.toThrow();
+      expect(await tableExists(db, "hook_verdicts")).toBe(false);
+      expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows[0]?.version).toBe(10);
+      await db.execute("DROP TRIGGER ignore_verdicts_marker");
+      await migrateGatewayStore(db);
+      expect(await tableExists(db, "hook_verdicts")).toBe(true);
+      expect((await db.execute("SELECT version, name FROM gateway_schema_migrations")).rows[0]).toMatchObject({
+        version: CURRENT_GATEWAY_SCHEMA_VERSION,
+        name: CURRENT_GATEWAY_SCHEMA_NAME,
+      });
+      expect(await singleText(db, "SELECT message FROM logs")).toBe("retain-v10");
+      await db.execute("DROP INDEX idx_hook_verdicts_lane_seq");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("idx_hook_verdicts_lane_seq");
+      await db.execute("CREATE INDEX idx_hook_verdicts_lane_seq ON hook_verdicts(lane_key, seq, id)");
+      await db.execute("ALTER TABLE hook_verdicts DROP COLUMN diff_summary_json");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("hook_verdicts.diff_summary_json");
+    } finally { db.close(); }
+  });
+  it.each(["reason", "diff_summary_json"])(
+    "refuses an incompatible pre-existing v11 %s column without advancing v10 or mutating data/schema",
+    async (column) => {
+      const db = createClient({ url: ":memory:" });
+      try {
+        await migrateGatewayStore(db);
+        const tableSql = await singleText(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='hook_verdicts'");
+        await db.execute("DROP TABLE hook_verdicts");
+        await db.execute(tableSql.replace(`${column} TEXT`, `${column} INTEGER`));
+        // One index predates the upgrade; the other would be added by it. Both
+        // indexed field sets remain intact, isolating the unindexed collision.
+        await db.execute("CREATE INDEX idx_hook_verdicts_lane_seq ON hook_verdicts(lane_key, seq, id)");
+        await db.execute("INSERT INTO hook_verdicts(lane_key,seq,invocation_id,hook_id,verdict,reason,timed_out,duration_ms,raw_sha256,diff_summary_json,created_ms) VALUES('lane',1,'inv','hook','block',7,0,1,'digest',9,1)");
+        await db.execute("INSERT INTO logs(ts,level,scope,message) VALUES(1,'info','test','preserve-partial-v11')");
+        await db.execute("UPDATE gateway_schema_migrations SET version=10,name='hotcache_cursors_v1'");
+        const schemaBefore = (await db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY name")).rows;
+        const markerBefore = (await db.execute("SELECT * FROM gateway_schema_migrations")).rows;
+        const dataBefore = (await db.execute("SELECT * FROM hook_verdicts")).rows;
+        const logsBefore = (await db.execute("SELECT * FROM logs")).rows;
+
+        await expect(migrateGatewayStore(db)).rejects.toThrow();
+        expect((await db.execute("SELECT * FROM gateway_schema_migrations")).rows).toEqual(markerBefore);
+        expect((await db.execute("SELECT * FROM hook_verdicts")).rows).toEqual(dataBefore);
+        expect((await db.execute("SELECT * FROM logs")).rows).toEqual(logsBefore);
+        expect((await db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY name")).rows).toEqual(schemaBefore);
+        expect((await db.execute("SELECT name FROM sqlite_temp_master WHERE name LIKE 'hook_verdicts_%guard'")).rows).toEqual([]);
+      } finally { db.close(); }
+    },
+  );
+
+  it("completes a compatible pre-existing v11 table and preserves it on ignored v10 marker writes", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.execute("INSERT INTO hook_verdicts(lane_key,seq,invocation_id,hook_id,verdict,timed_out,duration_ms,raw_sha256,created_ms) VALUES('lane',1,'inv','hook','allow',0,1,'digest',1)");
+      await db.execute("DROP INDEX idx_hook_verdicts_hook_created");
+      await db.execute("UPDATE gateway_schema_migrations SET version=10,name='hotcache_cursors_v1'");
+      await db.execute("CREATE TRIGGER ignore_partial_verdicts_marker BEFORE UPDATE ON gateway_schema_migrations BEGIN SELECT RAISE(IGNORE); END");
+      const rowsBefore = (await db.execute("SELECT * FROM hook_verdicts")).rows;
+      const markerBefore = (await db.execute("SELECT * FROM gateway_schema_migrations")).rows;
+      await expect(migrateGatewayStore(db)).rejects.toThrow();
+      expect((await db.execute("SELECT * FROM gateway_schema_migrations")).rows).toEqual(markerBefore);
+      expect((await db.execute("SELECT * FROM hook_verdicts")).rows).toEqual(rowsBefore);
+      expect((await db.execute("SELECT name FROM sqlite_master WHERE name='idx_hook_verdicts_hook_created'")).rows).toEqual([]);
+      await db.execute("DROP TRIGGER ignore_partial_verdicts_marker");
+      await migrateGatewayStore(db);
+      await migrateGatewayStore(db);
+      expect((await db.execute("SELECT version,name FROM gateway_schema_migrations")).rows).toEqual([
+        expect.objectContaining({ version: CURRENT_GATEWAY_SCHEMA_VERSION, name: CURRENT_GATEWAY_SCHEMA_NAME }),
+      ]);
+      expect((await db.execute("SELECT * FROM hook_verdicts")).rows).toEqual(rowsBefore);
+      expect((await db.execute("PRAGMA index_info(idx_hook_verdicts_hook_created)")).rows.map(row => row.name)).toEqual(["hook_id", "created_ms"]);
+    } finally { db.close(); }
+  });
+
   it("rolls back model columns when marker validation fails after an ignored write", async () => {
     const db = createClient({ url: ":memory:" });
     try {
@@ -304,6 +450,98 @@ describe("Gateway v0.1.0 store baseline", () => {
       /incomplete v0\.1\.0 Gateway schema.*bus_messages/i,
     );
     db.close();
+  });
+
+  it("adds hook_receipt_completion.merge_attempts idempotently to an existing v9 store with zero data loss", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.execute("ALTER TABLE hook_receipt_completion DROP COLUMN merge_attempts");
+      await db.execute({
+        sql: `INSERT INTO hook_receipt_completion
+              (message_id, invocation_id, state, claimed_at, completed_at, metadata_patch_json, executed_by_json, last_error, attempts)
+              VALUES ('m_legacy_v9', 'hr_legacy_v9', 'merge_pending', 100, 101, '{"ok":true}', '[]', 'transient', 2)`,
+        args: [],
+      });
+      expect(await columnNames(db, "hook_receipt_completion")).not.toContain("merge_attempts");
+
+      await migrateGatewayStore(db);
+      await migrateGatewayStore(db);
+
+      expect(await columnNames(db, "hook_receipt_completion")).toContain("merge_attempts");
+      const row = (await db.execute(
+        "SELECT message_id, state, attempts, merge_attempts, last_error FROM hook_receipt_completion WHERE message_id = 'm_legacy_v9'",
+      )).rows[0];
+      expect(row).toMatchObject({
+        message_id: "m_legacy_v9",
+        state: "merge_pending",
+        attempts: 2,
+        merge_attempts: 0,
+        last_error: "transient",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("adds projection_after_commit_obligations idempotently to an existing v9 store with zero data loss and validates its schema", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      await db.execute("INSERT INTO logs (ts, level, scope, message) VALUES (1, 'info', 'test', 'retain_r3')");
+      await db.execute("DROP TABLE projection_after_commit_obligations");
+      expect(await tableExists(db, "projection_after_commit_obligations")).toBe(false);
+
+      await migrateGatewayStore(db);
+      await migrateGatewayStore(db);
+
+      expect(await tableExists(db, "projection_after_commit_obligations")).toBe(true);
+      expect(await columnNames(db, "projection_after_commit_obligations")).toEqual(
+        expect.arrayContaining([
+          "event_id",
+          "daemon_epoch",
+          "seq",
+          "kind",
+          "message_id",
+          "event_json",
+          "state",
+          "attempts",
+          "last_error",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(await singleText(db, "SELECT message FROM logs")).toBe("retain_r3");
+
+      // Fail closed if a required column is dropped on an existing table.
+      await db.execute("ALTER TABLE projection_after_commit_obligations DROP COLUMN event_json");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("projection_after_commit_obligations.event_json");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("creates and validates agent_metadata on fresh and existing v12 stores", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      expect(await tableExists(db, "agent_metadata")).toBe(true);
+      expect(await columnNames(db, "agent_metadata")).toEqual([
+        "agent_id",
+        "metadata_json",
+        "revision",
+        "updated_at",
+      ]);
+
+      await db.execute("DROP TABLE agent_metadata");
+      await migrateGatewayStore(db);
+      expect(await tableExists(db, "agent_metadata")).toBe(true);
+
+      await db.execute("ALTER TABLE agent_metadata DROP COLUMN revision");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("agent_metadata.revision");
+    } finally {
+      db.close();
+    }
   });
 });
 

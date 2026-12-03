@@ -1,7 +1,7 @@
 //! The single canonical home for presence/staleness logic.
 //!
-//! Presence is persisted as a lowercase string (`sessions.presence`,
-//! `agent_runtimes.presence`) matching the `#[serde(rename_all = "lowercase")]` on
+//! Presence is persisted as a snake_case string (`sessions.presence`,
+//! `agent_runtimes.presence`) matching the `#[serde(rename_all = "snake_case")]` on
 //! [`Presence`]. Heartbeat staleness is a wall-clock TTL comparison. Every crate
 //! (daemon, CLI, store, identity) calls the helpers here rather than re-deriving them, so the
 //! rule lives in exactly one place.
@@ -28,22 +28,27 @@ pub fn is_stale(last_heartbeat: Option<i64>, now: i64, ttl_ms: i64) -> bool {
     }
 }
 
-/// The lowercase wire/store token for a [`Presence`] (matches its `serde` lowercase rename).
+/// The snake_case wire/store token for a [`Presence`] (matches its `serde` snake_case rename).
 pub fn presence_token(p: Presence) -> &'static str {
     match p {
         Presence::Online => "online",
         Presence::Busy => "busy",
         Presence::Offline => "offline",
+        Presence::NeedsSetup => "needs_setup",
+        Presence::NotResponding => "not_responding",
     }
 }
 
 /// Parse a stored presence token back into [`Presence`]. `Some("online")` → `Online`,
-/// `Some("busy")` → `Busy`; any other value, including `None` and unknown tokens, → `Offline`
-/// (the safe default for a row with no/unrecognized presence written).
+/// `Some("busy")` → `Busy`, `Some("needs_setup")` → `NeedsSetup`,
+/// `Some("not_responding")` → `NotResponding`; any other value, including `None` and unknown
+/// tokens, → `Offline` (the safe default for a row with no/unrecognized presence written).
 pub fn presence_from_token(s: Option<&str>) -> Presence {
     match s {
         Some("online") => Presence::Online,
         Some("busy") => Presence::Busy,
+        Some("needs_setup") => Presence::NeedsSetup,
+        Some("not_responding") => Presence::NotResponding,
         _ => Presence::Offline,
     }
 }
@@ -78,11 +83,19 @@ mod tests {
         assert_eq!(presence_token(Presence::Online), "online");
         assert_eq!(presence_token(Presence::Busy), "busy");
         assert_eq!(presence_token(Presence::Offline), "offline");
+        assert_eq!(presence_token(Presence::NeedsSetup), "needs_setup");
+        assert_eq!(presence_token(Presence::NotResponding), "not_responding");
     }
 
     #[test]
     fn presence_roundtrips_through_token() {
-        for p in [Presence::Online, Presence::Busy, Presence::Offline] {
+        for p in [
+            Presence::Online,
+            Presence::Busy,
+            Presence::Offline,
+            Presence::NeedsSetup,
+            Presence::NotResponding,
+        ] {
             assert_eq!(presence_from_token(Some(presence_token(p))), p);
         }
     }

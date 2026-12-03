@@ -132,6 +132,73 @@ fn error_frame(id: &Value, message: &str, data: Option<Value>) -> String {
     .unwrap()
 }
 
+fn input_parts_text(parts: Option<&Value>) -> String {
+    let Some(items) = parts.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}
+
+fn append_rollout_user_message(thread_id: &str, message: &str) {
+    if std::env::var_os("FAKE_CODEX_NO_ROLLOUT").is_some() || message.is_empty() {
+        return;
+    }
+    let Ok(codex_home) = std::env::var("CODEX_HOME") else {
+        return;
+    };
+    let sessions_dir = std::path::Path::new(&codex_home).join("sessions");
+    if std::fs::create_dir_all(&sessions_dir).is_err() {
+        return;
+    }
+    let safe_id: String = thread_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let rollout_path = sessions_dir.join(format!("rollout-{safe_id}.jsonl"));
+    use std::io::Write as _;
+    let needs_meta = !rollout_path.exists();
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rollout_path)
+    else {
+        return;
+    };
+    let now = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns());
+    if needs_meta {
+        let meta = json!({
+            "timestamp": now,
+            "type": "session_meta",
+            "payload": { "id": thread_id }
+        });
+        let _ = writeln!(file, "{meta}");
+    }
+    let entry = json!({
+        "timestamp": now,
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": message
+        }
+    });
+    let _ = writeln!(file, "{entry}");
+    let _ = file.flush();
+}
+
 #[path = "../../../tests/support/fake_steer_gate.rs"]
 mod steer_gate;
 use steer_gate::{steer_gate_action, SteerGateAction};
@@ -433,6 +500,16 @@ where
                                 }
                             }
                         }
+                        if m == "item/completed"
+                            && p.get("item")
+                                .and_then(|item| item.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("userMessage")
+                        {
+                            let msg =
+                                input_parts_text(p.get("item").and_then(|i| i.get("content")));
+                            append_rollout_user_message(&thread_id, &msg);
+                        }
                         let frame = notification_frame(m, &p);
                         for sub in &subs {
                             let _ = sub.tx.send(frame.clone());
@@ -528,6 +605,10 @@ where
                                     }),
                                 )
                             } else {
+                                let msg = input_parts_text(
+                                    req.get("params").and_then(|p| p.get("input")),
+                                );
+                                append_rollout_user_message(thread_id, &msg);
                                 notification_frame(
                                     "item/completed",
                                     &json!({

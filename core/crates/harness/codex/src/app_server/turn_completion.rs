@@ -8,8 +8,14 @@
 //! turn ids keep the daemon's durable prompt boundary queue held until completion. Explicit steer
 //! requests use the same runtime ids through a separate control path.
 
+use nexus_common::input_receipt::{
+    exact_normalized_match, matches_input_with_kind, normalize_line_endings,
+    row_is_fresh_for_pending, sha256_hex_parts, InputReceiptKind, RowIdentityFence, RowTimestamp,
+};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -30,12 +36,63 @@ const ACCEPTED_ECHO_LIMIT: usize = 128;
 const ACCEPTED_INPUT_RECEIPT_LIMIT: usize = 128;
 
 type TurnKey = (String, String);
-type AcceptedInputKey = (String, String, String);
+type AcceptedInputKey = (String, String, InputKey);
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum InputKey {
+    Bus(Vec<String>),
+    Exact(String),
+}
+
+impl InputKey {
+    fn new(kind: &InputReceiptKind, text: &str) -> Self {
+        match kind {
+            InputReceiptKind::BusEnvelope { expected_ids } if !expected_ids.is_empty() => {
+                Self::Bus(expected_ids.clone())
+            }
+            InputReceiptKind::BusEnvelope { .. } | InputReceiptKind::ExactPrompt => {
+                Self::Exact(normalize_line_endings(text).into_owned())
+            }
+        }
+    }
+}
+
+/// One `event_msg` `user_message` entry read from Codex's rollout `.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RolloutUserMessageRow {
+    pub id: Option<String>,
+    pub text: String,
+    pub raw_timestamp: Option<String>,
+    pub timestamp: Option<RowTimestamp>,
+    pub end_offset: u64,
+    pub file_id: Option<String>,
+}
+
+impl RolloutUserMessageRow {
+    fn row_identity(&self) -> String {
+        if self.id.is_some() || self.raw_timestamp.is_some() {
+            sha256_hex_parts(&[
+                "codex-row",
+                self.id.as_deref().unwrap_or(""),
+                self.raw_timestamp.as_deref().unwrap_or(""),
+                normalize_line_endings(&self.text).as_ref(),
+            ])
+        } else {
+            sha256_hex_parts(&[
+                "codex-pos",
+                self.file_id.as_deref().unwrap_or("none"),
+                &self.end_offset.to_string(),
+                normalize_line_endings(&self.text).as_ref(),
+            ])
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inner {
     phase: OwnerPhase,
     telemetry: super::telemetry::State,
+    model_switch: super::model_switch::State,
     account_telemetry: super::account_telemetry::State,
     native_revision: u64,
     fact_revision: u64,
@@ -62,12 +119,24 @@ struct Inner {
     accepted_events: HashMap<String, VecDeque<AcceptedEvent>>,
     accepted_user_input_echo_queue: HashMap<String, VecDeque<PendingAcceptedUserInputEcho>>,
     accepted_user_input_echoes: HashMap<String, VecDeque<AcceptedUserInputEcho>>,
-    cancelled_user_input_echo_queue: HashMap<String, VecDeque<String>>,
-    cancelled_user_input_echoes: HashMap<String, VecDeque<AcceptedUserInputEcho>>,
+    cancelled_user_input_echo_queue: HashMap<String, VecDeque<CancelledQueuedUserInputEcho>>,
+    cancelled_user_input_echoes: HashMap<String, VecDeque<CancelledUserInputEcho>>,
+    rollout_sources: HashMap<String, (Option<PathBuf>, Option<PathBuf>)>,
+    rollout_row_fences: HashMap<String, RowIdentityFence>,
+    rollout_wake: Arc<tokio::sync::Notify>,
     next_accepted_input_receipt_waiter_id: u64,
     accepted_input_receipt_waiters: HashMap<AcceptedInputKey, Vec<AcceptedInputReceiptWaiter>>,
     accepted_input_receipts: HashMap<AcceptedInputKey, ()>,
     accepted_input_receipt_order: VecDeque<AcceptedInputKey>,
+    model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(reporting) = self.model_reporting.take() {
+            reporting.sink().revoke();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +153,7 @@ struct Registry {
     legacy: Inner,
     next_owner: u64,
     owners: HashMap<u64, Inner>,
+    on_account_updated: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 struct OwnerLease {
@@ -91,19 +161,13 @@ struct OwnerLease {
     observation_id: String,
     registry: Weak<Mutex<Registry>>,
     revoked: CancellationToken,
-    model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
 }
 
 impl Drop for OwnerLease {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
             let mut registry = registry.lock().unwrap();
-            if let Some(reporting) = &self.model_reporting {
-                reporting.sink().revoke();
-            }
             registry.owners.remove(&self.id);
-        } else if let Some(reporting) = &self.model_reporting {
-            reporting.sink().revoke();
         }
     }
 }
@@ -137,6 +201,7 @@ struct AcceptedEvent {
     events: Arc<dyn EventSink>,
     event: WsEvent,
     boundary: AcceptedEventBoundary,
+    input: Option<InputKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,11 +213,34 @@ enum AcceptedEventBoundary {
 struct AcceptedUserInputEcho {
     turn_id: String,
     text: String,
+    receipt_kind: InputReceiptKind,
+    rollout_after_offset: u64,
+    rollout_file_id: Option<String>,
+    registered_at_ns: i128,
+    rollout_confirmed: bool,
+    notification_suppressed: bool,
+}
+
+struct CancelledUserInputEcho {
+    turn_id: String,
+    text: String,
+    receipt_kind: InputReceiptKind,
+}
+
+struct CancelledQueuedUserInputEcho {
+    text: String,
+    receipt_kind: InputReceiptKind,
 }
 
 struct PendingAcceptedUserInputEcho {
     id: u64,
     text: String,
+    receipt_kind: InputReceiptKind,
+    rollout_after_offset: u64,
+    rollout_file_id: Option<String>,
+    registered_at_ns: i128,
+    rollout_confirmed: bool,
+    notification_suppressed: bool,
 }
 
 struct AcceptedInputReceiptWaiter {
@@ -280,13 +368,10 @@ impl CodexTurnTracker {
         let mut registry = self.inner.lock().unwrap();
         registry.next_owner += 1;
         let id = registry.next_owner;
-        registry.owners.insert(
-            id,
-            Inner {
-                phase: OwnerPhase::Provisional(thread),
-                ..Inner::default()
-            },
-        );
+        let mut inner = Inner::default();
+        inner.phase = OwnerPhase::Provisional(thread);
+        inner.model_reporting = model_reporting;
+        registry.owners.insert(id, inner);
         Self {
             inner: self.inner.clone(),
             owner: Some(Arc::new(OwnerLease {
@@ -294,7 +379,6 @@ impl CodexTurnTracker {
                 observation_id: nexus_common::new_binding_id(),
                 registry: Arc::downgrade(&self.inner),
                 revoked: CancellationToken::new(),
-                model_reporting,
             })),
         }
     }
@@ -316,11 +400,7 @@ impl CodexTurnTracker {
                 if expected.as_deref().is_none_or(|id| id == thread) => {}
             _ => return false,
         }
-        if let Some(reporting) = self
-            .owner
-            .as_ref()
-            .and_then(|owner| owner.model_reporting.as_ref())
-        {
+        if let Some(reporting) = inner.model_reporting.as_ref() {
             if !reporting.sink().bind_native_root(thread) {
                 return false;
             }
@@ -342,7 +422,7 @@ impl CodexTurnTracker {
                 inner.fact_revision += 1;
             }
             owner.revoked.cancel();
-            if let Some(reporting) = &owner.model_reporting {
+            if let Some(reporting) = &inner.model_reporting {
                 reporting.sink().revoke();
             }
         }
@@ -355,11 +435,11 @@ impl CodexTurnTracker {
         reporting: &nexus_agent::adapter::NativeModelReporting,
         f: impl FnOnce(&str) -> T,
     ) -> Option<T> {
-        let owner = self.owner.as_ref()?;
-        if !owner.model_reporting.as_ref()?.same_owner(reporting) {
+        let _owner = self.owner.as_ref()?;
+        let inner = self.lock(thread);
+        if !inner.model_reporting.as_ref()?.same_owner(reporting) {
             return None;
         }
-        let inner = self.lock(thread);
         if inner.disconnected
             || !matches!(&inner.phase, OwnerPhase::Published(current) if current == thread)
         {
@@ -374,23 +454,60 @@ impl CodexTurnTracker {
         Some(f(thread))
     }
 
+    /// Re-attach a fresh model observer to a still-live published Codex thread ONLY when its prior
+    /// observer is absent or closed. Never replaces an already-active observer.
+    pub(super) fn reattach_model_reporting(
+        &self,
+        thread: &str,
+        reporting: nexus_agent::adapter::NativeModelReporting,
+    ) -> bool {
+        if self.owner.is_none() {
+            return false;
+        }
+        let mut inner = self.lock(thread);
+        if inner.disconnected
+            || !matches!(&inner.phase, OwnerPhase::Published(current) if current == thread)
+        {
+            return false;
+        }
+        if inner.model_reporting.as_ref().is_some_and(|existing| {
+            existing
+                .sink()
+                .accepts_profile(existing.profile().identity())
+        }) {
+            return false;
+        }
+        if !reporting.sink().bind_native_root(thread) {
+            return false;
+        }
+        inner.model_reporting = Some(reporting);
+        true
+    }
+
     /// A setup response belongs only to the provisional connection that submitted it.
     pub(super) fn observe_setup_model(&self, thread: &str, result: &Value) -> bool {
-        let Some(reporting) = self
-            .owner
-            .as_ref()
-            .and_then(|owner| owner.model_reporting.as_ref())
-        else {
-            return true;
-        };
-        let inner = self.lock(thread);
+        let mut inner = self.lock(thread);
         if inner.disconnected
             || !matches!(&inner.phase, OwnerPhase::Provisional(expected) if expected.as_deref().is_none_or(|id| id == thread))
         {
             return false;
         }
+        if result.pointer("/thread/id").and_then(Value::as_str) == Some(thread) {
+            inner.model_switch.model_provider = result["modelProvider"]
+                .as_str()
+                .filter(|provider| !provider.trim().is_empty())
+                .map(str::to_owned);
+        }
         let Some(value) = super::model_reporting::decode_configured(result, thread) else {
-            return false;
+            return inner.model_reporting.is_none();
+        };
+        if let nexus_contracts::model_report::ModelEvidenceValue::Observed(observation) = &value {
+            inner
+                .model_switch
+                .observe(observation, result["reasoningEffort"].as_str());
+        }
+        let Some(reporting) = inner.model_reporting.as_ref() else {
+            return true;
         };
         reporting.sink().bind_native_root(thread)
             && reporting
@@ -438,6 +555,94 @@ impl CodexTurnTracker {
         submit()
     }
 
+    pub(super) fn with_switch_state<T>(
+        &self,
+        thread: &str,
+        f: impl FnOnce(&mut super::model_switch::State) -> T,
+    ) -> Option<T> {
+        Some(f(&mut self.published_state(thread)?.model_switch))
+    }
+
+    fn published_state(&self, thread: &str) -> Option<TrackerGuard<'_>> {
+        let inner = self.lock(thread);
+        if inner.disconnected
+            || !matches!(&inner.phase,OwnerPhase::Published(root) if root == thread)
+        {
+            return None;
+        }
+        Some(inner)
+    }
+
+    pub(super) fn admit_queued_start(
+        &self,
+        thread: &str,
+        params: Value,
+        submit: &mut dyn FnMut(&Value) -> Result<(), CodexRpcError>,
+    ) -> Result<Option<super::model_switch::Request>, CodexRpcError> {
+        let mut inner = self.published_state(thread).ok_or(CodexRpcError::Closed)?;
+        // A TUI can open a native turn after the initial boundary check while our writer waits.
+        let active = inner.active_turn_ids.contains_key(thread);
+        inner.model_switch.admit_start(params, active, submit)
+    }
+
+    pub(super) fn capture_configured_readback(
+        &self,
+        thread: &str,
+        request: &super::model_switch::Request,
+        native_turn: &str,
+    ) -> Option<super::model_switch::ConfiguredReadback> {
+        self.published_state(thread)?
+            .model_switch
+            .capture_configured_readback(request, native_turn)
+    }
+
+    pub(super) fn admit_configured_readback(
+        &self,
+        thread: &str,
+        snapshot: &super::model_switch::ConfiguredReadback,
+        submit: &mut dyn FnMut() -> Result<(), CodexRpcError>,
+    ) -> Result<(), CodexRpcError> {
+        let inner = self.published_state(thread).ok_or(CodexRpcError::Closed)?;
+        if !inner.model_switch.readback_is_current(snapshot) {
+            return Err(CodexRpcError::Closed);
+        }
+        submit()
+    }
+
+    pub(super) fn finish_configured_readback(
+        &self,
+        thread: &str,
+        snapshot: &super::model_switch::ConfiguredReadback,
+        result: Option<&Value>,
+    ) {
+        let decoded = result
+            .and_then(|value| super::model_reporting::decode_configured_readback(value, thread));
+        let Some(mut inner) = self.published_state(thread) else {
+            return;
+        };
+        let Some((observation, effort)) = decoded else {
+            inner.model_switch.retire_configured_readback(snapshot);
+            return;
+        };
+        if !inner.model_switch.observe_configured_readback(
+            snapshot,
+            &observation,
+            effort.as_deref(),
+        ) {
+            inner.model_switch.retire_configured_readback(snapshot);
+            return;
+        }
+        if let Some(reporting) = inner.model_reporting.as_ref() {
+            reporting
+                .sink()
+                .observe(nexus_contracts::model_report::NativeModelUpdate {
+                    native_session_id: thread.into(),
+                    field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                    value: nexus_contracts::model_report::ModelEvidenceValue::Observed(observation),
+                });
+        }
+    }
+
     pub(super) fn native_revision(&self) -> u64 {
         self.lock("").native_revision
     }
@@ -480,11 +685,7 @@ impl CodexTurnTracker {
             inner.disconnected = true;
             inner.fact_revision += 1;
         }
-        if let Some(reporting) = self
-            .owner
-            .as_ref()
-            .and_then(|owner| owner.model_reporting.as_ref())
-        {
+        if let Some(reporting) = &inner.model_reporting {
             reporting.sink().revoke();
         }
     }
@@ -552,6 +753,10 @@ impl CodexTurnTracker {
         }
     }
 
+    pub fn set_account_updated_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.inner.lock().unwrap().on_account_updated = Some(hook);
+    }
+
     pub(super) fn ingest_native(&self, note: &Notification) {
         if note.id.is_some() {
             return;
@@ -570,12 +775,17 @@ impl CodexTurnTracker {
                 OwnerPhase::Published(root) if !inner.disconnected => root.clone(),
                 _ => return,
             };
-            if let Some(reporting) = self
-                .owner
-                .as_ref()
-                .and_then(|owner| owner.model_reporting.as_ref())
-            {
-                inner.account_telemetry.ingest(note, &root, reporting);
+            let mut account_hook = None;
+            if note.method == "account/updated" {
+                inner.model_switch.account_updated();
+                account_hook = inner.registry.on_account_updated.clone();
+            }
+            if let Some(reporting) = inner.model_reporting.clone() {
+                inner.account_telemetry.ingest(note, &root, &reporting);
+            }
+            drop(inner);
+            if let Some(hook) = account_hook {
+                hook(&root);
             }
             return;
         }
@@ -592,12 +802,38 @@ impl CodexTurnTracker {
         if matches!(&inner.phase, OwnerPhase::Published(expected) if expected == thread)
             && !inner.disconnected
         {
-            if let Some(reporting) = self
-                .owner
-                .as_ref()
-                .and_then(|owner| owner.model_reporting.as_ref())
-            {
-                inner.telemetry.ingest(note, thread, reporting);
+            match note.method.as_str() {
+                "thread/settings/updated" => {
+                    if let Some(observation) = super::model_switch::State::settings(note, thread) {
+                        inner.model_switch.observe(
+                            &observation,
+                            note.params
+                                .pointer("/threadSettings/effort")
+                                .and_then(Value::as_str),
+                        );
+                        if let Some(reporting) = inner.model_reporting.as_ref() {
+                            reporting
+                                .sink()
+                                .observe(nexus_contracts::model_report::NativeModelUpdate {
+                                native_session_id: thread.into(),
+                                field:
+                                    nexus_contracts::model_report::ModelEvidenceField::Configured,
+                                value: nexus_contracts::model_report::ModelEvidenceValue::Observed(
+                                    observation,
+                                ),
+                            });
+                        }
+                    }
+                    return;
+                }
+                "model/rerouted" => {
+                    inner.model_switch.reroute(note);
+                    return;
+                }
+                _ => {}
+            }
+            if let Some(reporting) = inner.model_reporting.clone() {
+                inner.telemetry.ingest(note, thread, &reporting);
             }
         }
         // Token metadata is not native turn-start/status authority, including legacy owners.
@@ -612,6 +848,18 @@ impl CodexTurnTracker {
         else {
             return;
         };
+        if matches!(&inner.phase,OwnerPhase::Published(root) if root == thread)
+            && !inner.disconnected
+            && super::provider_limit::model_not_found(note)
+        {
+            let error = if note.method == "turn/completed" {
+                &note.params["turn"]
+            } else {
+                &note.params
+            };
+            let model = super::provider_limit::refusal_model(error);
+            inner.model_switch.model_error(turn, model.as_deref());
+        }
         // Fresh setup retains compact per-thread summaries until thread/start identifies its owner.
         if !inner.active_turn_ids.contains_key(thread)
             && inner.active_turn_ids.len() >= RECENT_COMPLETIONS_LIMIT
@@ -714,6 +962,7 @@ impl CodexTurnTracker {
             events,
             event,
             AcceptedEventBoundary::AnyTurnNotification,
+            None,
         )
     }
 
@@ -725,12 +974,31 @@ impl CodexTurnTracker {
         thread_id: &str,
         events: Arc<dyn EventSink>,
         event: WsEvent,
+        text: &str,
+    ) -> QueuedAcceptedEvent {
+        self.queue_accepted_event_on_native_user_input_with_kind(
+            thread_id,
+            events,
+            event,
+            &InputReceiptKind::exact_prompt(),
+            text,
+        )
+    }
+
+    pub fn queue_accepted_event_on_native_user_input_with_kind(
+        &self,
+        thread_id: &str,
+        events: Arc<dyn EventSink>,
+        event: WsEvent,
+        receipt_kind: &InputReceiptKind,
+        text: &str,
     ) -> QueuedAcceptedEvent {
         self.queue_accepted_event_at_boundary(
             thread_id,
             events,
             event,
             AcceptedEventBoundary::NativeUserInput,
+            Some(InputKey::new(receipt_kind, text)),
         )
     }
 
@@ -740,6 +1008,7 @@ impl CodexTurnTracker {
         events: Arc<dyn EventSink>,
         event: WsEvent,
         boundary: AcceptedEventBoundary,
+        input: Option<InputKey>,
     ) -> QueuedAcceptedEvent {
         let mut inner = self.lock(thread_id);
         let id = inner.next_accepted_id;
@@ -753,6 +1022,7 @@ impl CodexTurnTracker {
                 events,
                 event,
                 boundary,
+                input,
             });
         QueuedAcceptedEvent {
             thread_id: thread_id.to_string(),
@@ -760,23 +1030,160 @@ impl CodexTurnTracker {
         }
     }
 
+    /// Record the Codex rollout location (`CODEX_HOME/sessions` and optional rollout file path)
+    /// used to snapshot pre-paste byte offsets and read committed `user_message` entries.
+    pub fn set_rollout_source(
+        &self,
+        thread_id: &str,
+        rollout_root: Option<PathBuf>,
+        rollout_path: Option<PathBuf>,
+    ) {
+        let wake = {
+            let mut inner = self.lock(thread_id);
+            let entry = inner
+                .rollout_sources
+                .entry(thread_id.to_string())
+                .or_default();
+            if rollout_root.is_some() {
+                entry.0 = rollout_root;
+            }
+            if rollout_path.is_some() {
+                entry.1 = rollout_path;
+            }
+            inner.rollout_wake.clone()
+        };
+        wake.notify_one();
+    }
+
+    pub(super) fn rollout_source(&self, thread_id: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+        self.lock(thread_id)
+            .rollout_sources
+            .get(thread_id)
+            .cloned()
+            .unwrap_or((None, None))
+    }
+
+    pub(super) fn rollout_wake(&self, thread_id: &str) -> Arc<tokio::sync::Notify> {
+        self.lock(thread_id).rollout_wake.clone()
+    }
+
+    pub(super) fn has_pending_rollout_receipt(&self, thread_id: &str) -> bool {
+        let inner = self.lock(thread_id);
+        inner
+            .accepted_user_input_echo_queue
+            .get(thread_id)
+            .is_some_and(|queue| queue.iter().any(|echo| !echo.rollout_confirmed))
+            || inner
+                .accepted_user_input_echoes
+                .get(thread_id)
+                .is_some_and(|queue| queue.iter().any(|echo| !echo.rollout_confirmed))
+    }
+
+    pub(super) fn min_pending_rollout_snapshot(
+        &self,
+        thread_id: &str,
+    ) -> Option<(u64, Option<String>)> {
+        let inner = self.lock(thread_id);
+        let pending = inner
+            .accepted_user_input_echo_queue
+            .get(thread_id)
+            .into_iter()
+            .flat_map(|queue| queue.iter())
+            .filter(|echo| !echo.rollout_confirmed)
+            .map(|echo| (echo.rollout_after_offset, echo.rollout_file_id.as_deref()));
+        let bound = inner
+            .accepted_user_input_echoes
+            .get(thread_id)
+            .into_iter()
+            .flat_map(|queue| queue.iter())
+            .filter(|echo| !echo.rollout_confirmed)
+            .map(|echo| (echo.rollout_after_offset, echo.rollout_file_id.as_deref()));
+        pending
+            .chain(bound)
+            .min_by_key(|(offset, _)| *offset)
+            .map(|(offset, file_id)| (offset, file_id.map(str::to_owned)))
+    }
+
+    fn snapshot_rollout_position(&self, thread_id: &str) -> (u64, Option<String>) {
+        let (root, path) = self.rollout_source(thread_id);
+        let resolved_path = path.or_else(|| {
+            let found = root
+                .as_deref()
+                .and_then(|r| super::bridge::rollout_with_thread_id(r, thread_id));
+            if let Some(ref p) = found {
+                self.set_rollout_source(thread_id, None, Some(p.clone()));
+            }
+            found
+        });
+        let Some(path) = resolved_path else {
+            return (0, None);
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return (0, None);
+        };
+        if !meta.file_type().is_file() {
+            return (0, None);
+        }
+        (
+            meta.len(),
+            Some(super::bridge::rollout_file_identity(&meta)),
+        )
+    }
+
     /// Queue a direct-prompt accepted input marker for the next Codex turn on `thread_id`.
     ///
-    /// Dispatch already emitted the visible `user_input` row before calling transport prompt, so
-    /// this queue only exists to suppress Codex's later `item/completed userMessage` echo.
+    /// Snapshots the live rollout byte offset and file identity strictly before `turn/start` or
+    /// `turn/steer` so only rollout `user_message` entries written after submission can confirm it.
     pub fn queue_accepted_user_input_echo(
         &self,
         thread_id: &str,
         text: String,
     ) -> QueuedAcceptedUserInputEcho {
-        let mut inner = self.lock(thread_id);
-        let id = inner.next_accepted_id;
-        inner.next_accepted_id += 1;
-        inner
-            .accepted_user_input_echo_queue
-            .entry(thread_id.to_string())
-            .or_default()
-            .push_back(PendingAcceptedUserInputEcho { id, text });
+        self.queue_accepted_user_input_echo_with_kind(
+            thread_id,
+            text,
+            InputReceiptKind::exact_prompt(),
+        )
+    }
+
+    pub fn queue_bus_accepted_user_input_echo(
+        &self,
+        thread_id: &str,
+        text: String,
+    ) -> QueuedAcceptedUserInputEcho {
+        let kind = InputReceiptKind::bus_from_envelope(&text);
+        self.queue_accepted_user_input_echo_with_kind(thread_id, text, kind)
+    }
+
+    pub fn queue_accepted_user_input_echo_with_kind(
+        &self,
+        thread_id: &str,
+        text: String,
+        receipt_kind: InputReceiptKind,
+    ) -> QueuedAcceptedUserInputEcho {
+        let (rollout_after_offset, rollout_file_id) = self.snapshot_rollout_position(thread_id);
+        let registered_at_ns = nexus_common::time::now_ns();
+        let (id, wake) = {
+            let mut inner = self.lock(thread_id);
+            let id = inner.next_accepted_id;
+            inner.next_accepted_id += 1;
+            inner
+                .accepted_user_input_echo_queue
+                .entry(thread_id.to_string())
+                .or_default()
+                .push_back(PendingAcceptedUserInputEcho {
+                    id,
+                    text,
+                    receipt_kind,
+                    rollout_after_offset,
+                    rollout_file_id,
+                    registered_at_ns,
+                    rollout_confirmed: false,
+                    notification_suppressed: false,
+                });
+            (id, inner.rollout_wake.clone())
+        };
+        wake.notify_one();
         QueuedAcceptedUserInputEcho {
             thread_id: thread_id.to_string(),
             id,
@@ -790,9 +1197,10 @@ impl CodexTurnTracker {
         queued: &QueuedAcceptedEvent,
         turn_id: Option<&str>,
     ) -> bool {
-        let Some(accepted) = self.take_accepted_event(&queued.thread_id, Some(queued.id)) else {
+        let Some(mut accepted) = self.take_accepted_event(&queued.thread_id, Some(queued.id)) else {
             return false;
         };
+        ensure_accepted_user_input_id(&mut accepted.event);
         let accepted_text = accepted_user_input_text(&accepted.event).map(str::to_string);
         accepted.events.emit(accepted.event).await;
         if let (Some(turn_id), Some(text)) = (turn_id, accepted_text) {
@@ -808,13 +1216,14 @@ impl CodexTurnTracker {
         thread_id: &str,
         turn_id: Option<&str>,
     ) -> bool {
-        let Some(accepted) = self.take_next_accepted_event(
+        let Some(mut accepted) = self.take_next_accepted_event(
             thread_id,
             AcceptedEventBoundary::AnyTurnNotification,
             None,
         ) else {
             return false;
         };
+        ensure_accepted_user_input_id(&mut accepted.event);
         let accepted_text = accepted_user_input_text(&accepted.event).map(str::to_string);
         accepted.events.emit(accepted.event).await;
         if let (Some(turn_id), Some(text)) = (turn_id, accepted_text) {
@@ -827,16 +1236,33 @@ impl CodexTurnTracker {
     pub async fn emit_native_user_input_accepted_event(
         &self,
         thread_id: &str,
-        _turn_id: &str,
+        turn_id: &str,
         text: &str,
     ) -> bool {
-        let Some(accepted) = self.take_next_accepted_event(
+        self.emit_native_user_input_accepted_event_with_kind(
+            thread_id,
+            turn_id,
+            &InputReceiptKind::exact_prompt(),
+            text,
+        )
+        .await
+    }
+
+    pub async fn emit_native_user_input_accepted_event_with_kind(
+        &self,
+        thread_id: &str,
+        _turn_id: &str,
+        receipt_kind: &InputReceiptKind,
+        text: &str,
+    ) -> bool {
+        let Some(mut accepted) = self.take_next_accepted_event(
             thread_id,
             AcceptedEventBoundary::NativeUserInput,
-            Some(text),
+            Some((receipt_kind, text)),
         ) else {
             return false;
         };
+        ensure_accepted_user_input_id(&mut accepted.event);
         accepted.events.emit(accepted.event).await;
         true
     }
@@ -865,7 +1291,7 @@ impl CodexTurnTracker {
         text: &str,
     ) -> bool {
         let mut inner = self.lock(&queued.thread_id);
-        let mut removed = false;
+        let mut removed_kind: Option<InputReceiptKind> = None;
 
         if let Some(turn_id) = turn_id {
             let mut remove_queue = false;
@@ -874,8 +1300,7 @@ impl CodexTurnTracker {
                     .iter()
                     .position(|echo| echo.turn_id == turn_id && echo.text == text)
                 {
-                    queue.remove(pos);
-                    removed = true;
+                    removed_kind = queue.remove(pos).map(|echo| echo.receipt_kind);
                 }
                 remove_queue = queue.is_empty();
             }
@@ -884,15 +1309,14 @@ impl CodexTurnTracker {
             }
         }
 
-        if !removed {
+        if removed_kind.is_none() {
             let mut remove_queue = false;
             if let Some(queue) = inner
                 .accepted_user_input_echo_queue
                 .get_mut(&queued.thread_id)
             {
                 if let Some(pos) = queue.iter().position(|echo| echo.id == queued.id) {
-                    queue.remove(pos);
-                    removed = true;
+                    removed_kind = queue.remove(pos).map(|echo| echo.receipt_kind);
                 }
                 remove_queue = queue.is_empty();
             }
@@ -903,17 +1327,18 @@ impl CodexTurnTracker {
             }
         }
 
-        if !removed {
+        let Some(receipt_kind) = removed_kind else {
             return false;
-        }
+        };
         if let Some(turn_id) = turn_id {
             let queue = inner
                 .cancelled_user_input_echoes
                 .entry(queued.thread_id.clone())
                 .or_default();
-            queue.push_back(AcceptedUserInputEcho {
+            queue.push_back(CancelledUserInputEcho {
                 turn_id: turn_id.to_string(),
                 text: text.to_string(),
+                receipt_kind,
             });
             while queue.len() > ACCEPTED_ECHO_LIMIT {
                 queue.pop_front();
@@ -923,7 +1348,10 @@ impl CodexTurnTracker {
                 .cancelled_user_input_echo_queue
                 .entry(queued.thread_id.clone())
                 .or_default();
-            queue.push_back(text.to_string());
+            queue.push_back(CancelledQueuedUserInputEcho {
+                text: text.to_string(),
+                receipt_kind,
+            });
             while queue.len() > ACCEPTED_ECHO_LIMIT {
                 queue.pop_front();
             }
@@ -943,10 +1371,10 @@ impl CodexTurnTracker {
         let mut matched = false;
         let mut remove_bound_queue = false;
         if let Some(queue) = inner.cancelled_user_input_echoes.get_mut(thread_id) {
-            if let Some(pos) = queue
-                .iter()
-                .position(|echo| echo.turn_id == turn_id && echo.text == text)
-            {
+            if let Some(pos) = queue.iter().position(|echo| {
+                echo.turn_id == turn_id
+                    && matches_input_with_kind(&echo.receipt_kind, &echo.text, text)
+            }) {
                 queue.remove(pos);
                 matched = true;
             }
@@ -961,7 +1389,9 @@ impl CodexTurnTracker {
 
         let mut remove_pending_queue = false;
         if let Some(queue) = inner.cancelled_user_input_echo_queue.get_mut(thread_id) {
-            if let Some(pos) = queue.iter().position(|pending| pending == text) {
+            if let Some(pos) = queue.iter().position(|pending| {
+                matches_input_with_kind(&pending.receipt_kind, &pending.text, text)
+            }) {
                 queue.remove(pos);
                 matched = true;
             }
@@ -993,14 +1423,14 @@ impl CodexTurnTracker {
         &self,
         thread_id: &str,
         boundary: AcceptedEventBoundary,
-        text: Option<&str>,
+        expected: Option<(&InputReceiptKind, &str)>,
     ) -> Option<AcceptedEvent> {
         let mut inner = self.lock(thread_id);
         let queue = inner.accepted_events.get_mut(thread_id)?;
         let pos = queue.iter().position(|accepted| {
             accepted.boundary == boundary
-                && text.is_none_or(|expected| {
-                    accepted_user_input_text(&accepted.event) == Some(expected)
+                && expected.is_none_or(|(kind, text)| {
+                    accepted.input.as_ref() == Some(&InputKey::new(kind, text))
                 })
         })?;
         let accepted = queue.remove(pos)?;
@@ -1015,95 +1445,334 @@ impl CodexTurnTracker {
         thread_id: &str,
         id: Option<u64>,
     ) -> Option<PendingAcceptedUserInputEcho> {
-        let mut inner = self.lock(thread_id);
-        let queue = inner.accepted_user_input_echo_queue.get_mut(thread_id)?;
-        let pending = match id {
-            Some(id) => {
-                let pos = queue.iter().position(|echo| echo.id == id)?;
-                queue.remove(pos)
-            }
-            None => queue.pop_front(),
-        };
-        if queue.is_empty() {
-            inner.accepted_user_input_echo_queue.remove(thread_id);
-        }
-        pending
+        take_pending_echo(&mut self.lock(thread_id), thread_id, id)
     }
 
     /// Record the queued direct-prompt echo marker once a `turn/start` response returns a turn id.
     ///
     /// If the notification forwarder won the race and already claimed the marker, this is a no-op.
+    /// The pending-to-bound move holds one tracker lock: the forwarder can match the native echo
+    /// on another worker at any moment, and a marker absent from both queues would lose the
+    /// prompt's context receipt.
     pub fn record_accepted_user_input_echo_for_queued(
         &self,
         queued: &QueuedAcceptedUserInputEcho,
         turn_id: &str,
     ) -> bool {
-        let Some(pending) = self.take_queued_user_input_echo(&queued.thread_id, Some(queued.id))
-        else {
-            return false;
+        let preconfirmed = {
+            let mut inner = self.lock(&queued.thread_id);
+            let Some(pending) = take_pending_echo(&mut inner, &queued.thread_id, Some(queued.id))
+            else {
+                return false;
+            };
+            let preconfirmed = pending
+                .rollout_confirmed
+                .then(|| (pending.receipt_kind.clone(), pending.text.clone()));
+            if !(pending.rollout_confirmed && pending.notification_suppressed) {
+                bind_accepted_echo_entry(
+                    &mut inner,
+                    &queued.thread_id,
+                    AcceptedUserInputEcho {
+                        turn_id: turn_id.to_string(),
+                        text: pending.text,
+                        receipt_kind: pending.receipt_kind,
+                        rollout_after_offset: pending.rollout_after_offset,
+                        rollout_file_id: pending.rollout_file_id,
+                        registered_at_ns: pending.registered_at_ns,
+                        rollout_confirmed: pending.rollout_confirmed,
+                        notification_suppressed: pending.notification_suppressed,
+                    },
+                );
+            }
+            preconfirmed
         };
-        self.record_accepted_user_input_echo(&queued.thread_id, turn_id, pending.text);
+        if let Some((receipt_kind, text)) = preconfirmed {
+            self.observe_accepted_user_input_echo_with_kind(
+                &queued.thread_id,
+                turn_id,
+                &receipt_kind,
+                &text,
+            );
+        }
         true
     }
 
     fn record_accepted_user_input_echo(&self, thread_id: &str, turn_id: &str, text: String) {
-        let mut inner = self.lock(thread_id);
-        let queue = inner
-            .accepted_user_input_echoes
-            .entry(thread_id.to_string())
-            .or_default();
-        queue.push_back(AcceptedUserInputEcho {
-            turn_id: turn_id.to_string(),
-            text,
-        });
-        while queue.len() > ACCEPTED_ECHO_LIMIT {
-            queue.pop_front();
-        }
+        bind_accepted_echo_entry(
+            &mut self.lock(thread_id),
+            thread_id,
+            AcceptedUserInputEcho {
+                turn_id: turn_id.to_string(),
+                text,
+                receipt_kind: InputReceiptKind::exact_prompt(),
+                rollout_after_offset: 0,
+                rollout_file_id: None,
+                registered_at_ns: nexus_common::time::now_ns(),
+                rollout_confirmed: false,
+                notification_suppressed: false,
+            },
+        );
     }
 
-    /// Claim one Nexus-owned user-input echo for this exact native turn and text.
-    ///
-    /// The turn/start response and native notification may arrive in either order. Match a marker
-    /// already bound by the response first, then an exact-text pending marker. Unrelated resumed
-    /// turn notifications can therefore never steal a newly queued prompt.
+    /// Match a post-paste `event_msg` `user_message` entry from Codex's rollout `.jsonl` against
+    /// pending/bound inputs, confirming delivery without suppressing the later display echo unless
+    /// the app-server notification already suppressed it.
+    pub(super) fn take_rollout_user_message(
+        &self,
+        thread_id: &str,
+        text: &str,
+        end_offset: u64,
+        file_id: Option<&str>,
+    ) -> Vec<(Option<String>, String)> {
+        self.take_rollout_user_message_row(
+            thread_id,
+            &RolloutUserMessageRow {
+                id: None,
+                text: text.to_string(),
+                raw_timestamp: None,
+                timestamp: None,
+                end_offset,
+                file_id: file_id.map(str::to_owned),
+            },
+        )
+        .into_iter()
+        .map(|(turn_id, _, submitted)| (turn_id, submitted))
+        .collect()
+    }
+
+    pub(super) fn take_rollout_user_message_row(
+        &self,
+        thread_id: &str,
+        row: &RolloutUserMessageRow,
+    ) -> Vec<(Option<String>, InputReceiptKind, String)> {
+        let row_identity = row.row_identity();
+        let mut inner = self.lock(thread_id);
+        let (exact_consumed_before, bus_consumed_before) = {
+            let fence = inner.rollout_row_fences.get(thread_id);
+            (
+                fence.is_some_and(|f| f.is_exact_consumed(&row_identity)),
+                fence.is_some_and(|f| f.is_bus_consumed(&row_identity)),
+            )
+        };
+        let mut confirmed: Vec<(Option<String>, InputReceiptKind, String)> = Vec::new();
+        let mut exact_claimed = false;
+        let mut bus_claimed = false;
+
+        if let Some(queue) = inner.accepted_user_input_echoes.get_mut(thread_id) {
+            let mut idx = 0;
+            while idx < queue.len() {
+                let entry_is_bus = queue[idx].receipt_kind.is_bus();
+                let blocked_by_fence = if entry_is_bus {
+                    bus_consumed_before
+                } else {
+                    exact_consumed_before || exact_claimed
+                };
+                let matches = !queue[idx].rollout_confirmed
+                    && !blocked_by_fence
+                    && row_is_fresh_for_pending(
+                        queue[idx].rollout_file_id.as_deref(),
+                        queue[idx].rollout_after_offset,
+                        queue[idx].registered_at_ns,
+                        row.file_id.as_deref(),
+                        row.end_offset,
+                        row.timestamp,
+                    )
+                    && matches_input_with_kind(
+                        &queue[idx].receipt_kind,
+                        &queue[idx].text,
+                        &row.text,
+                    );
+                if matches {
+                    queue[idx].rollout_confirmed = true;
+                    if entry_is_bus {
+                        bus_claimed = true;
+                    } else {
+                        exact_claimed = true;
+                    }
+                    confirmed.push((
+                        Some(queue[idx].turn_id.clone()),
+                        queue[idx].receipt_kind.clone(),
+                        queue[idx].text.clone(),
+                    ));
+                    if queue[idx].notification_suppressed {
+                        queue.remove(idx);
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+            if queue.is_empty() {
+                inner.accepted_user_input_echoes.remove(thread_id);
+            }
+        }
+
+        if let Some(queue) = inner.accepted_user_input_echo_queue.get_mut(thread_id) {
+            for pending in queue.iter_mut() {
+                let entry_is_bus = pending.receipt_kind.is_bus();
+                let blocked_by_fence = if entry_is_bus {
+                    bus_consumed_before
+                } else {
+                    exact_consumed_before || exact_claimed
+                };
+                let matches = !pending.rollout_confirmed
+                    && !blocked_by_fence
+                    && row_is_fresh_for_pending(
+                        pending.rollout_file_id.as_deref(),
+                        pending.rollout_after_offset,
+                        pending.registered_at_ns,
+                        row.file_id.as_deref(),
+                        row.end_offset,
+                        row.timestamp,
+                    )
+                    && matches_input_with_kind(&pending.receipt_kind, &pending.text, &row.text);
+                if matches {
+                    pending.rollout_confirmed = true;
+                    if entry_is_bus {
+                        bus_claimed = true;
+                    } else {
+                        exact_claimed = true;
+                    }
+                    confirmed.push((None, pending.receipt_kind.clone(), pending.text.clone()));
+                }
+            }
+        }
+
+        if exact_claimed || bus_claimed {
+            let fence = inner
+                .rollout_row_fences
+                .entry(thread_id.to_string())
+                .or_default();
+            if exact_claimed {
+                fence.record_exact(row_identity.clone());
+            }
+            if bus_claimed {
+                fence.record_bus(row_identity);
+            }
+        }
+
+        confirmed
+    }
+
+    /// Suppress the duplicate `item/completed userMessage` notification for a Nexus-submitted
+    /// input. Display suppression only — never confirms delivery.
+    pub(super) fn suppress_user_message_notification(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+    ) -> bool {
+        if self.take_cancelled_user_input_echo(thread_id, turn_id, text) {
+            return true;
+        }
+        let mut inner = self.lock(thread_id);
+        let mut suppressed_any = false;
+        let mut exact_suppressed = false;
+        if let Some(queue) = inner.accepted_user_input_echoes.get_mut(thread_id) {
+            let mut idx = 0;
+            while idx < queue.len() {
+                let entry_is_bus = queue[idx].receipt_kind.is_bus();
+                let matches = !queue[idx].notification_suppressed
+                    && (entry_is_bus || !exact_suppressed)
+                    && queue[idx].turn_id == turn_id
+                    && matches_input_with_kind(&queue[idx].receipt_kind, &queue[idx].text, text);
+                if matches {
+                    queue[idx].notification_suppressed = true;
+                    suppressed_any = true;
+                    if !entry_is_bus {
+                        exact_suppressed = true;
+                    }
+                    if queue[idx].rollout_confirmed {
+                        queue.remove(idx);
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+            if queue.is_empty() {
+                inner.accepted_user_input_echoes.remove(thread_id);
+            }
+        }
+        if let Some(queue) = inner.accepted_user_input_echo_queue.get_mut(thread_id) {
+            for pending in queue.iter_mut() {
+                let entry_is_bus = pending.receipt_kind.is_bus();
+                let matches = !pending.notification_suppressed
+                    && (entry_is_bus || !exact_suppressed)
+                    && matches_input_with_kind(&pending.receipt_kind, &pending.text, text);
+                if matches {
+                    pending.notification_suppressed = true;
+                    suppressed_any = true;
+                    if !entry_is_bus {
+                        exact_suppressed = true;
+                    }
+                }
+            }
+        }
+        suppressed_any
+    }
+
+    /// Claim every Nexus-owned echo carried by this native user-message record.
+    pub fn take_accepted_user_input_echoes(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+    ) -> Vec<String> {
+        let mut inner = self.lock(thread_id);
+        let mut matched = Vec::new();
+        let mut exact_matched = false;
+        if let Some(queue) = inner.accepted_user_input_echoes.get_mut(thread_id) {
+            queue.retain(|echo| {
+                let entry_is_bus = echo.receipt_kind.is_bus();
+                if (entry_is_bus || !exact_matched)
+                    && echo.turn_id == turn_id
+                    && matches_input_with_kind(&echo.receipt_kind, &echo.text, text)
+                {
+                    matched.push(echo.text.clone());
+                    if !entry_is_bus {
+                        exact_matched = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if queue.is_empty() {
+                inner.accepted_user_input_echoes.remove(thread_id);
+            }
+        }
+        // A notification may arrive before the turn/start response has bound the marker.
+        if let Some(queue) = inner.accepted_user_input_echo_queue.get_mut(thread_id) {
+            queue.retain(|echo| {
+                let entry_is_bus = echo.receipt_kind.is_bus();
+                if (entry_is_bus || !exact_matched)
+                    && matches_input_with_kind(&echo.receipt_kind, &echo.text, text)
+                {
+                    matched.push(echo.text.clone());
+                    if !entry_is_bus {
+                        exact_matched = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if queue.is_empty() {
+                inner.accepted_user_input_echo_queue.remove(thread_id);
+            }
+        }
+        matched
+    }
+
+    /// Claim an echo for callers that only need to know whether one was present.
     pub fn take_accepted_user_input_echo(
         &self,
         thread_id: &str,
         turn_id: &str,
         text: &str,
     ) -> bool {
-        let mut inner = self.lock(thread_id);
-        let mut matched = false;
-        let mut remove_bound_queue = false;
-        if let Some(queue) = inner.accepted_user_input_echoes.get_mut(thread_id) {
-            if let Some(pos) = queue
-                .iter()
-                .position(|echo| echo.turn_id == turn_id && echo.text == text)
-            {
-                queue.remove(pos);
-                matched = true;
-            }
-            remove_bound_queue = queue.is_empty();
-        }
-        if remove_bound_queue {
-            inner.accepted_user_input_echoes.remove(thread_id);
-        }
-        if matched {
-            return true;
-        }
-
-        let mut remove_pending_queue = false;
-        if let Some(queue) = inner.accepted_user_input_echo_queue.get_mut(thread_id) {
-            if let Some(pos) = queue.iter().position(|echo| echo.text == text) {
-                queue.remove(pos);
-                matched = true;
-            }
-            remove_pending_queue = queue.is_empty();
-        }
-        if remove_pending_queue {
-            inner.accepted_user_input_echo_queue.remove(thread_id);
-        }
-        matched
+        !self
+            .take_accepted_user_input_echoes(thread_id, turn_id, text)
+            .is_empty()
     }
 
     /// Record the exact native `item/completed userMessage` echo for one Nexus-accepted input.
@@ -1112,7 +1781,26 @@ impl CodexTurnTracker {
     /// before Codex records the steered user message. The forwarder calls this only after matching
     /// the native echo against a Nexus-owned accepted-input marker.
     pub fn observe_accepted_user_input_echo(&self, thread_id: &str, turn_id: &str, text: &str) {
-        let key = (thread_id.to_string(), turn_id.to_string(), text.to_string());
+        self.observe_accepted_user_input_echo_with_kind(
+            thread_id,
+            turn_id,
+            &InputReceiptKind::exact_prompt(),
+            text,
+        );
+    }
+
+    pub fn observe_accepted_user_input_echo_with_kind(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        receipt_kind: &InputReceiptKind,
+        text: &str,
+    ) {
+        let key = (
+            thread_id.to_string(),
+            turn_id.to_string(),
+            InputKey::new(receipt_kind, text),
+        );
         let waiters = {
             let mut inner = self.lock(thread_id);
             if let Some(waiters) = inner.accepted_input_receipt_waiters.remove(&key) {
@@ -1159,7 +1847,29 @@ impl CodexTurnTracker {
         text: &str,
         timeout: Duration,
     ) -> Result<(), CodexTurnWaitError> {
-        let key = (thread_id.to_string(), turn_id.to_string(), text.to_string());
+        self.wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            turn_id,
+            &InputReceiptKind::exact_prompt(),
+            text,
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn wait_for_accepted_user_input_echo_with_kind(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        receipt_kind: &InputReceiptKind,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<(), CodexTurnWaitError> {
+        let key = (
+            thread_id.to_string(),
+            turn_id.to_string(),
+            InputKey::new(receipt_kind, text),
+        );
         let registration = {
             let mut inner = self.lock(thread_id);
             if inner.accepted_input_receipts.remove(&key).is_some() {
@@ -1216,6 +1926,21 @@ impl CodexTurnTracker {
         queue.retain(|echo| echo.turn_id != turn_id);
         if queue.is_empty() {
             inner.accepted_user_input_echoes.remove(thread_id);
+        }
+    }
+
+    pub(super) fn terminal_failure(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<CodexTurnFailure> {
+        match self
+            .lock(thread_id)
+            .completed
+            .get(&(thread_id.to_owned(), turn_id.to_owned()))
+        {
+            Some(CodexTurnCompletion::Failed(failure)) => Some(failure.clone()),
+            _ => None,
         }
     }
 
@@ -1456,6 +2181,36 @@ fn record_active(inner: &mut Inner, thread: &str, turn: &str) {
     }
 }
 
+fn take_pending_echo(
+    inner: &mut Inner,
+    thread_id: &str,
+    id: Option<u64>,
+) -> Option<PendingAcceptedUserInputEcho> {
+    let queue = inner.accepted_user_input_echo_queue.get_mut(thread_id)?;
+    let pending = match id {
+        Some(id) => {
+            let pos = queue.iter().position(|echo| echo.id == id)?;
+            queue.remove(pos)
+        }
+        None => queue.pop_front(),
+    };
+    if queue.is_empty() {
+        inner.accepted_user_input_echo_queue.remove(thread_id);
+    }
+    pending
+}
+
+fn bind_accepted_echo_entry(inner: &mut Inner, thread_id: &str, echo: AcceptedUserInputEcho) {
+    let queue = inner
+        .accepted_user_input_echoes
+        .entry(thread_id.to_string())
+        .or_default();
+    queue.push_back(echo);
+    while queue.len() > ACCEPTED_ECHO_LIMIT {
+        queue.pop_front();
+    }
+}
+
 fn clear_authority(inner: &mut Inner, thread: &str) {
     let active = inner.active_turn_ids.remove(thread).is_some();
     let idle = inner.idle_threads.remove(thread);
@@ -1472,6 +2227,29 @@ fn accepted_user_input_text(event: &WsEvent) -> Option<&str> {
             ..
         } => data.get("text").and_then(serde_json::Value::as_str),
         _ => None,
+    }
+}
+
+fn ensure_accepted_user_input_id(event: &mut WsEvent) {
+    let WsEvent::AgentUpdate {
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::Value::Object(obj),
+        ..
+    } = event
+    else {
+        return;
+    };
+    let has_id = obj
+        .get("clientMessageId")
+        .or_else(|| obj.get("client_message_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty());
+    if !has_id {
+        obj.insert(
+            "clientMessageId".into(),
+            serde_json::Value::String(format!("codex_user_{}", uuid::Uuid::new_v4().simple())),
+        );
     }
 }
 

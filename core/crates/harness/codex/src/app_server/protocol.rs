@@ -50,10 +50,13 @@
 
 use serde_json::{json, Value};
 
+use super::policy::CodexPolicy;
+
 /// Method-name constants pinned from the codex app-server schema.
 pub mod method {
     // client → server requests (ClientRequest.json)
     pub const INITIALIZE: &str = "initialize";
+    pub const MODEL_LIST: &str = "model/list";
     pub const THREAD_START: &str = "thread/start";
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const THREAD_READ: &str = "thread/read";
@@ -92,6 +95,10 @@ pub mod method {
     pub const FILE_REQUEST_APPROVAL: &str = "item/fileChange/requestApproval";
     pub const PERMISSIONS_REQUEST_APPROVAL: &str = "item/permissions/requestApproval";
     pub const TOOL_REQUEST_USER_INPUT: &str = "item/tool/requestUserInput";
+
+    // server → client notification: a pending server request was answered or closed elsewhere
+    // (e.g. by the attached TUI). Schema: `ServerRequestResolvedNotification { requestId, threadId }`.
+    pub const SERVER_REQUEST_RESOLVED: &str = "serverRequest/resolved";
 }
 
 /// Build params for the `initialize` request.
@@ -107,41 +114,70 @@ pub fn initialize_params(client_name: &str) -> Value {
     })
 }
 
-/// Build params for `thread/start`.
+/// Build params for `thread/start` for an autonomous (no explicit user policy) launch.
 ///
 /// Schema (ClientRequest.json, ThreadStartParams line 3868):
 ///   No required fields. Optional fields include `cwd`, `approvalPolicy`, and `sandbox`.
 pub fn thread_start_params(cwd: Option<&str>) -> Value {
-    // The bridge thread is an autonomous bus agent: it must run tool calls (incl. the nexus-bus
-    // MCP `reply`/`dm`) WITHOUT a human clicking "approve" in the TUI. Without this, codex defaults
-    // to asking for approval and the call is rejected in a headless/detached turn ("user rejected
-    // MCP tool call"). `approvalPolicy: never` + `sandbox: danger-full-access` mirrors the prior
-    // headed-codex `--dangerously-bypass-approvals-and-sandbox`. The human TUI resumes this same
-    // thread and inherits the policy.
-    let mut params = json!({
-        "approvalPolicy": "never",
-        "sandbox": "danger-full-access"
-    });
+    thread_start_params_for(cwd, CodexPolicy::Autonomous)
+}
+
+/// Build params for `thread/start` under `policy`.
+///
+/// [`CodexPolicy::Autonomous`]: the bridge thread is an autonomous bus agent and must run tool
+/// calls (incl. the nexus-bus MCP `reply`/`dm`) without a human clicking "approve";
+/// `approvalPolicy: never` + `sandbox: danger-full-access` mirrors headed Codex's
+/// `--dangerously-bypass-approvals-and-sandbox`, the same default as Claude's
+/// `bypassPermissions`. [`CodexPolicy::UserOwned`] (T-473): the user explicitly chose a policy,
+/// so only the values the user gave on the launch are sent (none when it lives in their Codex
+/// config) and Nexus never widens it; approvals it raises reach the operator.
+pub fn thread_start_params_for(cwd: Option<&str>, policy: CodexPolicy) -> Value {
+    let mut params = json!({});
+    apply_policy(&mut params, policy);
     if let Some(cwd) = cwd {
         params["cwd"] = Value::String(cwd.to_string());
     }
     params
 }
 
-/// Build params for `thread/resume`.
+/// Build params for `thread/resume` for an autonomous launch.
 ///
 /// Schema (ClientRequest.json, ThreadResumeParams line 3692):
 ///   required: ["threadId"]; optional fields include `cwd`, `approvalPolicy`, and `sandbox`.
 pub fn thread_resume_params(thread_id: &str, cwd: Option<&str>) -> Value {
-    let mut params = json!({
-        "threadId": thread_id,
-        "approvalPolicy": "never",
-        "sandbox": "danger-full-access"
-    });
+    thread_resume_params_for(thread_id, cwd, CodexPolicy::Autonomous)
+}
+
+/// Build params for `thread/resume` under `policy`; resume, adopt and revive carry the same
+/// policy as a fresh start.
+pub fn thread_resume_params_for(thread_id: &str, cwd: Option<&str>, policy: CodexPolicy) -> Value {
+    let mut params = json!({ "threadId": thread_id });
+    apply_policy(&mut params, policy);
     if let Some(cwd) = cwd {
         params["cwd"] = Value::String(cwd.to_string());
     }
     params
+}
+
+fn apply_policy(params: &mut Value, policy: CodexPolicy) {
+    let (approval, sandbox, granular) = match policy {
+        CodexPolicy::Autonomous => (Some("never"), Some("danger-full-access"), None),
+        CodexPolicy::UserOwned {
+            approval,
+            sandbox,
+            granular,
+        } => (approval, sandbox, granular),
+        // Never reaches a thread request: the bridge refuses the launch first.
+        CodexPolicy::Unsupported { .. } => (None, None, None),
+    };
+    if let Some(granular) = granular {
+        params["approvalPolicy"] = granular.to_json();
+    } else if let Some(approval) = approval {
+        params["approvalPolicy"] = Value::String(approval.into());
+    }
+    if let Some(sandbox) = sandbox {
+        params["sandbox"] = Value::String(sandbox.into());
+    }
 }
 
 /// Read persisted history rather than an in-memory metadata-only snapshot. This request does

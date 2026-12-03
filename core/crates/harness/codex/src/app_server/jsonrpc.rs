@@ -36,7 +36,7 @@ use tokio_tungstenite::WebSocketStream;
 // as codex-rs/app-server-client/src/remote.rs UDS_WEBSOCKET_HANDSHAKE_URL).
 const UDS_WEBSOCKET_HANDSHAKE_URL: &str = "ws://localhost/rpc";
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Mirror of codex-rs `REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE` (128 MiB).
 const MAX_WS_MESSAGE_SIZE: usize = 128 << 20;
@@ -59,6 +59,8 @@ pub struct Notification {
 /// Errors returned by [`JsonRpc`] operations.
 #[derive(Debug)]
 pub enum CodexRpcError {
+    /// The local owner declined a write before any frame was admitted.
+    NotAdmitted(&'static str),
     /// Failed to connect or upgrade to WebSocket.
     Connect(String),
     /// The connection was closed before the operation could complete.
@@ -78,6 +80,7 @@ pub enum CodexRpcError {
 impl std::fmt::Display for CodexRpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotAdmitted(reason) => write!(f, "request not admitted: {reason}"),
             Self::Connect(msg) => write!(f, "connect error: {msg}"),
             Self::Closed => write!(f, "connection closed"),
             Self::Rpc { code, message, .. } => write!(f, "RPC error {code}: {message}"),
@@ -144,21 +147,43 @@ pub(super) type NativeIngress = Arc<dyn Fn(&Notification) + Send + Sync>;
 
 type CloseObserver = Arc<dyn Fn() + Send + Sync>;
 
+/// Optional synchronous observation of original inbound text and connection
+/// closure. Callbacks must be bounded/nonblocking; neither claims notifications
+/// nor changes generic routing. No production client installs this by default.
+#[derive(Clone)]
+pub struct RawObserver {
+    frame: Arc<dyn Fn(&str) + Send + Sync>,
+    closed: CloseObserver,
+}
+
+impl RawObserver {
+    pub fn new(
+        frame: Arc<dyn Fn(&str) + Send + Sync>,
+        closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self { frame, closed }
+    }
+}
+
 #[derive(Default)]
 struct CloseObservation {
     closed: bool,
     observer: Option<CloseObserver>,
+    raw: Option<RawObserver>,
 }
 
 fn observe_closed(state: &std::sync::Mutex<CloseObservation>) {
-    let observer = {
+    let (observer, raw) = {
         let mut state = state.lock().unwrap();
         if state.closed {
             return;
         }
         state.closed = true;
-        state.observer.clone()
+        (state.observer.clone(), state.raw.clone())
     };
+    if let Some(raw) = raw {
+        (raw.closed)();
+    }
     if let Some(observer) = observer {
         observer();
     }
@@ -175,7 +200,7 @@ impl Drop for PendingRequest {
     }
 }
 
-trait WebSocketIo: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(super) trait WebSocketIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T> WebSocketIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
@@ -190,7 +215,7 @@ type LocalWebSocket = WebSocketStream<BoxedWebSocketIo>;
 /// everything else (server notifications / server→client requests) to the
 /// `notifications` unbounded-receiver.
 pub struct JsonRpc {
-    writer: Arc<Mutex<futures::stream::SplitSink<LocalWebSocket, Message>>>,
+    pub(super) writer: Arc<Mutex<futures::stream::SplitSink<LocalWebSocket, Message>>>,
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
     /// Held so the channel stays open even when no receiver has been taken yet.
@@ -199,16 +224,36 @@ pub struct JsonRpc {
     ingress: Arc<std::sync::Mutex<Option<NativeIngress>>>,
     reader: tokio::task::AbortHandle,
     close_observation: Arc<std::sync::Mutex<CloseObservation>>,
+    pub(super) raw_lane: super::raw_requests::SharedRawLane,
 }
 
 impl Drop for JsonRpc {
     fn drop(&mut self) {
         observe_closed(&self.close_observation);
+        super::raw_requests::RawRequestLane::close(&self.raw_lane);
         self.reader.abort();
     }
 }
 
 impl JsonRpc {
+    /// Install once. This is opt-in and independent of the legacy close/ingress
+    /// observers. Installation after EOF reports closure immediately; no frames
+    /// are replayed and replacing another owner's observer is not permitted.
+    pub fn install_raw_observer(&self, observer: RawObserver) -> Result<(), CodexRpcError> {
+        let mut state = self.close_observation.lock().unwrap();
+        if state.closed {
+            drop(state);
+            (observer.closed)();
+            return Err(CodexRpcError::Closed);
+        }
+        if state.raw.is_some() {
+            return Err(CodexRpcError::Decode(
+                "raw observer already installed".into(),
+            ));
+        }
+        state.raw = Some(observer);
+        Ok(())
+    }
     /// Connect to a local Codex app-server endpoint descriptor.
     ///
     /// Unix paths use WebSocket-over-UDS. `ws://` descriptors are accepted only
@@ -297,6 +342,9 @@ impl JsonRpc {
         let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let ingress = Arc::new(std::sync::Mutex::new(ingress));
         let close_observation = Arc::new(std::sync::Mutex::new(CloseObservation::default()));
+        let raw_lane = Arc::new(std::sync::Mutex::new(
+            super::raw_requests::RawLaneSlot::default(),
+        ));
         let (notif_tx, notif_rx) = mpsc::unbounded_channel();
 
         // Spawn the reader task.
@@ -305,8 +353,18 @@ impl JsonRpc {
             let notif_tx = notif_tx.clone();
             let ingress = ingress.clone();
             let closed = close_observation.clone();
+            let raw_lane = raw_lane.clone();
             tokio::spawn(async move {
-                reader_task(stream, pending, notif_tx, ingress).await;
+                reader_task(
+                    stream,
+                    pending,
+                    notif_tx,
+                    ingress,
+                    closed.clone(),
+                    raw_lane.clone(),
+                )
+                .await;
+                super::raw_requests::RawRequestLane::close(&raw_lane);
                 observe_closed(&closed);
             })
             .abort_handle()
@@ -321,12 +379,24 @@ impl JsonRpc {
             ingress,
             reader,
             close_observation,
+            raw_lane,
         })
     }
 
     /// Send a request and await the correlated response (30 s timeout).
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, CodexRpcError> {
-        self.request_with_admission(method, params, |submit| submit())
+        self.request_with_timeout(method, params, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Send a request and await the correlated response with an explicit timeout.
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CodexRpcError> {
+        self.request_with_admission_timeout(method, params, timeout, |submit| submit())
             .await
     }
 
@@ -358,7 +428,45 @@ impl JsonRpc {
         params: Value,
         admit: impl FnOnce(&mut dyn FnMut() -> Result<(), CodexRpcError>) -> Result<(), CodexRpcError>,
     ) -> Result<Value, CodexRpcError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_with_admission_timeout(method, params, REQUEST_TIMEOUT, admit)
+            .await
+    }
+
+    pub(super) async fn request_with_admission_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        admit: impl FnOnce(&mut dyn FnMut() -> Result<(), CodexRpcError>) -> Result<(), CodexRpcError>,
+    ) -> Result<Value, CodexRpcError> {
+        self.request_prepared_with_timeout(method, timeout, |submit| {
+            admit(&mut || submit(&params))
+        })
+        .await
+    }
+
+    /// Wait for the writer before choosing the payload. The owner can stage and admit the
+    /// exact parameters under one synchronous fence, even if the request waited for capacity.
+    pub(super) async fn request_prepared(
+        &self,
+        method: &str,
+        admit: impl FnOnce(
+            &mut dyn FnMut(&Value) -> Result<(), CodexRpcError>,
+        ) -> Result<(), CodexRpcError>,
+    ) -> Result<Value, CodexRpcError> {
+        self.request_prepared_with_timeout(method, REQUEST_TIMEOUT, admit)
+            .await
+    }
+
+    pub(super) async fn request_prepared_with_timeout(
+        &self,
+        method: &str,
+        timeout: Duration,
+        admit: impl FnOnce(
+            &mut dyn FnMut(&Value) -> Result<(), CodexRpcError>,
+        ) -> Result<(), CodexRpcError>,
+    ) -> Result<Value, CodexRpcError> {
+        let id = self.allocate_id()?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let _pending = PendingRequest {
@@ -366,23 +474,21 @@ impl JsonRpc {
             id,
         };
 
-        let msg = serde_json::to_string(&WireRequest {
-            jsonrpc: "2.0",
-            id,
-            method,
-            params: &params,
-        })
-        .map_err(|e| CodexRpcError::Decode(e.to_string()))?;
-
         {
             let mut writer = self.writer.lock().await;
             futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *writer).poll_ready(cx))
                 .await
                 .map_err(|_| CodexRpcError::Closed)?;
-            let mut frame = Some(Message::Text(msg.into()));
-            admit(&mut || {
+            admit(&mut |params| {
+                let msg = serde_json::to_string(&WireRequest {
+                    jsonrpc: "2.0",
+                    id,
+                    method,
+                    params,
+                })
+                .map_err(|error| CodexRpcError::Decode(error.to_string()))?;
                 std::pin::Pin::new(&mut *writer)
-                    .start_send(frame.take().expect("one local admission"))
+                    .start_send(Message::Text(msg.into()))
                     .map_err(|_| CodexRpcError::Closed)
             })?;
             // Local admission cannot be retracted by cancellation. Keep writer ownership through
@@ -390,7 +496,7 @@ impl JsonRpc {
             writer.flush().await.map_err(|_| CodexRpcError::Closed)?;
         }
 
-        tokio::time::timeout(REQUEST_TIMEOUT, rx)
+        tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| CodexRpcError::Timeout)?
             .map_err(|_| CodexRpcError::Closed)?
@@ -415,6 +521,17 @@ impl JsonRpc {
 
     /// Send a response to a server→client request (identified by `id`).
     pub async fn respond(&self, id: Value, result: Value) -> Result<(), CodexRpcError> {
+        self.respond_with_admission(id, result, |submit| submit())
+            .await
+    }
+
+    /// Let the offer owner veto the response after any wait on the writer.
+    pub(super) async fn respond_with_admission(
+        &self,
+        id: Value,
+        result: Value,
+        admit: impl FnOnce(&mut dyn FnMut() -> Result<(), CodexRpcError>) -> Result<(), CodexRpcError>,
+    ) -> Result<(), CodexRpcError> {
         let msg = serde_json::to_string(&WireResponse {
             jsonrpc: "2.0",
             id: &id,
@@ -422,12 +539,20 @@ impl JsonRpc {
         })
         .map_err(|e| CodexRpcError::Decode(e.to_string()))?;
 
-        self.writer
-            .lock()
+        let mut writer = self.writer.lock().await;
+        futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *writer).poll_ready(cx))
             .await
-            .send(Message::Text(msg.into()))
-            .await
-            .map_err(|_| CodexRpcError::Closed)
+            .map_err(|_| CodexRpcError::Closed)?;
+        let mut message = Some(Message::Text(msg.into()));
+        admit(&mut || {
+            let message = message
+                .take()
+                .ok_or(CodexRpcError::NotAdmitted("response already admitted"))?;
+            std::pin::Pin::new(&mut *writer)
+                .start_send(message)
+                .map_err(|_| CodexRpcError::Closed)
+        })?;
+        writer.flush().await.map_err(|_| CodexRpcError::Closed)
     }
 
     /// Consume the `UnboundedReceiver` for incoming server notifications and
@@ -441,6 +566,11 @@ impl JsonRpc {
             .take()
             .expect("notifications() called more than once")
     }
+    pub(super) fn allocate_id(&self) -> Result<u64, CodexRpcError> {
+        self.next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| CodexRpcError::Closed)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +582,8 @@ async fn reader_task(
     pending: PendingMap,
     notif_tx: mpsc::UnboundedSender<Notification>,
     ingress: Arc<std::sync::Mutex<Option<NativeIngress>>>,
+    observation: Arc<std::sync::Mutex<CloseObservation>>,
+    raw_lane: super::raw_requests::SharedRawLane,
 ) {
     while let Some(msg_result) = stream.next().await {
         let text = match msg_result {
@@ -459,6 +591,12 @@ async fn reader_task(
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => continue, // Ping/Pong/Binary/Frame — ignore
         };
+
+        let raw = observation.lock().unwrap().raw.clone();
+        if let Some(raw) = raw {
+            (raw.frame)(&text);
+        }
+        super::raw_requests::RawRequestLane::observe(&raw_lane, &text);
 
         let wire: WireMessage = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -510,6 +648,19 @@ async fn reader_task(
     let mut map = pending.lock().unwrap();
     for (_, tx) in map.drain() {
         let _ = tx.send(Err(CodexRpcError::Closed));
+    }
+}
+
+#[cfg(any(test, feature = "test-stream"))]
+impl JsonRpc {
+    pub(in crate::app_server) async fn from_test_stream(stream: tokio::io::DuplexStream) -> Self {
+        Self::connect_stream(UDS_WEBSOCKET_HANDSHAKE_URL, Box::new(stream), None)
+            .await
+            .unwrap()
+    }
+
+    pub(in crate::app_server) async fn hold_writer(&self) -> impl Drop + '_ {
+        self.writer.lock().await
     }
 }
 

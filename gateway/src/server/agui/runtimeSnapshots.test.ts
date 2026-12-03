@@ -120,4 +120,70 @@ describe("canonical runtime snapshot source", () => {
       expect(current[0]).toMatchObject({subscriptionId:"new",sequence:1,runtimes:[row()]});
     } finally {source.close();}
   });
+
+  it.each(["not_responding", "needs_setup"] as const)(
+    "accepts canonical degraded presence %s through Zod validation",
+    async (presence) => {
+      const degradedRow = { ...row("s_degraded"), presence };
+      const source = createRuntimeSnapshotSource({
+        changeBus: new GatewayChangeBus(),
+        fetchHandler: async () => response([degradedRow]),
+      });
+      const frames: any[] = [];
+      try {
+        await source.subscribe(request, `sub-${presence}`, "a_current", (frame) => {
+          frames.push(frame);
+        }).ready;
+        expect(frames).toEqual([
+          {
+            t: "runtime.snapshot",
+            subscriptionId: `sub-${presence}`,
+            agentId: "a_current",
+            sequence: 1,
+            runtimes: [degradedRow],
+          },
+        ]);
+      } finally {
+        source.close();
+      }
+    },
+  );
+
+  it("preserves live subagents on active runtimes and strips subagents on inactive runtimes", async () => {
+    const activeRow = {
+      ...row("s_live"),
+      subagents: [
+        {
+          id: "codex-exec-123-456",
+          who: "codex exec",
+          kind: "codex_exec",
+          task: "audit parser",
+          startedAt: 1795947816000,
+          model: "gpt-5.4",
+          live: true,
+        },
+      ],
+    };
+    const stoppedRow = {
+      ...row("s_stopped"),
+      presence: "offline",
+      active: false,
+      subagents: activeRow.subagents,
+    };
+    const source = createRuntimeSnapshotSource({
+      changeBus: new GatewayChangeBus(),
+      fetchHandler: async () => response([activeRow, stoppedRow]),
+    });
+    const frames: any[] = [];
+    try {
+      await source.subscribe(request, "subagents", "a_current", (frame) => {
+        frames.push(frame);
+      }).ready;
+      expect(frames).toHaveLength(1);
+      expect(frames[0].runtimes[0].subagents).toEqual(activeRow.subagents);
+      expect(frames[0].runtimes[1].subagents).toBeUndefined();
+    } finally {
+      source.close();
+    }
+  });
 });

@@ -5,7 +5,11 @@ import type {
   PrincipalScope,
 } from "@server/api/http";
 
+/** Launch an agent (POST /api/v1/agents). */
+export const AGENT_LAUNCH_SCOPE: PrincipalScope = "agent:launch";
 export const AGENT_ATTACH_SCOPE: PrincipalScope = "agent:attach";
+/** Kill, evict or delete one agent (DELETE /api/v1/agents/:id). */
+export const AGENT_LIFECYCLE_SCOPE: PrincipalScope = "agent:lifecycle";
 
 export const HUMAN_ADMIN_SCOPES: PrincipalScope[] = [
   "message:read",
@@ -13,9 +17,11 @@ export const HUMAN_ADMIN_SCOPES: PrincipalScope[] = [
   "thread:read",
   "thread:write",
   "agent:read",
+  "agent:configure",
   AGENT_ATTACH_SCOPE,
-  "agent:launch",
+  AGENT_LAUNCH_SCOPE,
   "agent:admin",
+  AGENT_LIFECYCLE_SCOPE,
   "runtime:register",
   "source:manage",
   "source:push",

@@ -1,5 +1,8 @@
 //! OpenCode-owned native launch and resurrection policy.
 
+pub mod model_selection;
+pub mod plugin_bridge;
+pub mod plugin_files;
 pub mod storage;
 /// Self-contained native serve/attach launcher; bytes copied into each captured runtime.
 pub const SERVE_SOURCE: &str = include_str!("serve.mjs");
@@ -129,6 +132,16 @@ impl Harness for OpenCodeHarness {
             }
         }
         Ok(selected)
+    }
+
+    fn is_resume_or_reuse_tail(&self, args: &[String]) -> bool {
+        args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--session" | "-s" | "--continue" | "-c" | "continue"
+            ) || arg.starts_with("--session=")
+                || arg.starts_with("-s=")
+        })
     }
 }
 

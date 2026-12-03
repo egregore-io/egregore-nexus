@@ -43,14 +43,30 @@ import {
   type HookReceiptRecord,
 } from "./store";
 import type { HookManifest, HookRegistryReload } from "./types";
-import { setGatewayHookDiagnostics } from "./diagnostics";
+import {
+  setGatewayBlockingGateStatus,
+  setGatewayHookDiagnostics,
+  type GatewayHookServiceStatus,
+} from "./diagnostics";
 import { HOOK_EVENTS } from "./events";
+import { AgentEventHook, agentHookConfig } from "./agentEventHook";
+import type { PersistentProcessRunnerOptions } from "./persistentProcessRunner";
+import type { HotCacheStore } from "../recording/hotCacheSqlite";
+import { getGatewayHotCache } from "../recording/hotCacheRuntime";
+import type { BlockingOutboundGate } from "./blockingOutboundGate";
+import { configureGatewayOutboundGate } from "./outboundConfig";
+import { sessionFanout, type SessionFanoutHub } from "../stream/sessionFanout";
+import {
+  GatewayHookVerdictRepo,
+  type HookVerdictStore,
+} from "../store/repos/hookVerdicts";
 
 const SUPPORTED_EVENTS = new Set<string>(HOOK_EVENTS);
 
 export interface GatewayHookConnection extends BridgeConnection {
   ready: Promise<void>;
   close(): void;
+  registerAgentHook?: DaemonPushConnection["registerAgentHook"];
 }
 
 export interface GatewayHookServiceOptions {
@@ -61,13 +77,29 @@ export interface GatewayHookServiceOptions {
   runner?: HookRunner;
   mergeDaemon?: ConstructorParameters<typeof AfterReceiptProcessor>[1]["mergeDaemon"];
   now?: () => number;
+  agentOutput?: PersistentProcessRunnerOptions;
+  /** Initial backoff delay in ms for runtime pending-receipt retries. Default: 250. */
+  retryInitialDelayMs?: number;
+  /** Capped maximum backoff delay in ms for runtime pending-receipt retries. Default: 15000. */
+  retryMaxDelayMs?: number;
+  /** Maximum transient daemon-merge attempts before marking a receipt abandoned. Default: 20. */
+  maxMergeAttempts?: number;
+  /** Optional HotCacheStore for raw-first non-blocking after-receipt consumption. */
+  hotCache?: HotCacheStore;
+  /** Optional per-lane blocking outbound gate attached to HotCacheStore. */
+  blockingGate?: BlockingOutboundGate;
+  /** Optional durable verdict store (defaults to GatewayHookVerdictRepo(db)). */
+  verdictStore?: HookVerdictStore;
 }
 
 export class GatewayHookService {
   #closeBridge?: () => void;
   #closeRegistryListener?: () => void;
   #closed = false;
+  #closeAgentHook?: () => void;
   #receiptRetry: Promise<number> = Promise.resolve(0);
+  #outboundFanout?: SessionFanoutHub;
+  #outboundStart?: Promise<void>;
 
   constructor(
     readonly registry: HookRegistry,
@@ -76,9 +108,21 @@ export class GatewayHookService {
     readonly engine: HookEngine,
     readonly receiptProcessor: AfterReceiptProcessor,
     private readonly connection?: GatewayHookConnection,
+    private readonly agentOutput?: AgentEventHook,
+    readonly blockingGate?: BlockingOutboundGate,
+    readonly verdictStore?: HookVerdictStore,
   ) {}
 
   async start(): Promise<void> {
+    await this.receiptProcessor.start();
+    if (this.blockingGate) {
+      await this.blockingGate.start();
+    }
+    if (this.agentOutput) {
+      if (!this.connection?.registerAgentHook) throw new Error("agent_hook_transport_unavailable");
+      this.#closeAgentHook = this.connection.registerAgentHook(event => this.agentOutput!.handle(event),
+        () => { process.stderr.write("[gateway:agent-hook] invocation unavailable\n"); });
+    }
     this.#closeRegistryListener = this.registry.onReload((reload) => {
       if (reload.activated) this.#registerBridge();
     });
@@ -89,6 +133,23 @@ export class GatewayHookService {
       process.stderr.write(`Gateway hook receipt retry failed: ${String(error)}\n`);
       return 0;
     });
+  }
+
+  /** Own the shared production gate and nonblocking outbound consumer for this service lifetime. */
+  startOutboundFanout(options: {
+    db: Client;
+    store: HotCacheStore;
+    fanout: SessionFanoutHub;
+    env?: NodeJS.ProcessEnv;
+  }): Promise<void> {
+    if (this.#closed) return Promise.reject(new Error("outbound_gate_unavailable"));
+    this.#outboundStart ??= (async () => {
+      if (!this.verdictStore) throw new Error("outbound_gate_verdict_store_unavailable");
+      this.#outboundFanout = options.fanout;
+      await configureGatewayOutboundGate({ ...options, verdictStore: this.verdictStore });
+      await options.fanout.attachHotCache(options.store);
+    })();
+    return this.#outboundStart;
   }
 
   generation(): string {
@@ -105,6 +166,24 @@ export class GatewayHookService {
 
   afterReceipt(event: CanonicalProjectionEvent): Promise<unknown> {
     return this.receiptProcessor.accept(event);
+  }
+
+  /** Read-only sanitized health/resilience status for this hook service. */
+  status(): GatewayHookServiceStatus {
+    const receipts = this.receiptProcessor.status();
+    const blockingGate = this.#outboundFanout?.outboundGateStatus() ?? this.blockingGate?.status();
+    return {
+      status:
+        receipts.status === "degraded" || blockingGate?.status === "degraded"
+          ? "degraded"
+          : "ok",
+      lastError: receipts.lastError,
+      since: receipts.since,
+      consecutiveFailures: receipts.consecutiveFailures,
+      pendingReceipts: receipts.pendingCount,
+      abandonedReceipts: receipts.abandonedCount,
+      ...(blockingGate ? { blockingGate } : {}),
+    };
   }
 
   async list(includePrivate: boolean): Promise<Record<string, unknown>> {
@@ -141,6 +220,9 @@ export class GatewayHookService {
       const { result: _privateResult, ...redacted } = view;
       return redacted;
     });
+    const verdicts = this.verdictStore
+      ? await this.verdictStore.listRecent(normalizedLimit(limit))
+      : [];
     return {
       keyId: this.signer.keyId,
       limit: normalizedLimit(limit),
@@ -149,21 +231,33 @@ export class GatewayHookService {
       pendingReceipts: includePrivate
         ? await this.auditStore.pendingReceipts()
         : (await this.auditStore.pendingReceipts()).map(publicReceiptView),
+      verdicts,
     };
   }
 
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#closeBridge?.();
-    this.#closeBridge = undefined;
-    this.#closeRegistryListener?.();
-    this.#closeRegistryListener = undefined;
-    this.registry.close();
-    await this.registry.settled();
-    await this.engine.settled();
-    await this.#receiptRetry;
-    await this.receiptProcessor.settled();
+    const failures: unknown[] = [];
+    const attempt = async (run: () => unknown | Promise<unknown>) => {
+      try { await run(); } catch (error) { failures.push(error); }
+    };
+    // Both launchers quiesce intake first. Keep configured policy reserved even if drain/close fails.
+    await attempt(() => this.#outboundStart);
+    await attempt(() => this.#outboundFanout?.stopIntake());
+    await attempt(() => this.#outboundFanout?.detachOutboundGate());
+    await attempt(() => this.#outboundFanout?.detachHotCache());
+    await attempt(() => this.blockingGate?.close());
+    await attempt(() => { this.#closeAgentHook?.(); this.#closeAgentHook = undefined; });
+    await attempt(() => this.agentOutput?.close());
+    await attempt(() => { this.#closeBridge?.(); this.#closeBridge = undefined; });
+    await attempt(() => { this.#closeRegistryListener?.(); this.#closeRegistryListener = undefined; });
+    await attempt(() => this.registry.close());
+    await attempt(() => this.registry.settled());
+    await attempt(() => this.engine.settled());
+    await attempt(() => this.#receiptRetry);
+    await attempt(() => this.receiptProcessor.close());
+    if (failures.length > 0) throw new AggregateError(failures, "gateway_hook_service_close_failed");
   }
 
   #registerBridge(): void {
@@ -210,7 +304,12 @@ export async function createGatewayHookService(
     }),
     generation: () => registry.snapshot().generation,
     now,
+    ...(options.retryInitialDelayMs !== undefined ? { retryInitialDelayMs: options.retryInitialDelayMs } : {}),
+    ...(options.retryMaxDelayMs !== undefined ? { retryMaxDelayMs: options.retryMaxDelayMs } : {}),
+    ...(options.maxMergeAttempts !== undefined ? { maxMergeAttempts: options.maxMergeAttempts } : {}),
+    ...(options.hotCache ? { hotCache: options.hotCache } : {}),
   });
+  const verdictStore = options.verdictStore ?? new GatewayHookVerdictRepo(options.db);
   const service = new GatewayHookService(
     registry,
     signer,
@@ -218,9 +317,17 @@ export async function createGatewayHookService(
     engine,
     receiptProcessor,
     options.connection,
+    options.agentOutput ? new AgentEventHook(options.agentOutput) : undefined,
+    options.blockingGate,
+    verdictStore,
   );
-  await service.start();
-  return service;
+  try {
+    await service.start();
+    return service;
+  } catch (error) {
+    await service.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 class AttestedHookRunner implements HookRunner {
@@ -455,16 +562,47 @@ export async function stopGatewayHookService(): Promise<void> {
   const pending = processService;
   processService = undefined;
   setGatewayHookDiagnostics(undefined);
+  setGatewayBlockingGateStatus(undefined);
   await (await pending)?.close();
 }
 
+/** Both production launchers use this idempotent helper before releasing the pruning barrier. */
+export async function startGatewayOutboundFanout(
+  service: GatewayHookService,
+  store: HotCacheStore,
+  options: { db?: Client; fanout?: SessionFanoutHub; env?: NodeJS.ProcessEnv } = {},
+): Promise<void> {
+  await service.startOutboundFanout({
+    db: options.db ?? await getGatewayStore(),
+    store,
+    fanout: options.fanout ?? sessionFanout,
+    ...(options.env ? { env: options.env } : {}),
+  });
+}
+
 async function startProcessHookService(): Promise<GatewayHookService> {
+  if (process.env.NEXUS_OUTBOUND_HOOKS !== undefined) sessionFanout.requireOutboundGate();
   const connection = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
+  const agentOutput = agentHookConfig();
+  const hotCache = getGatewayHotCache();
+  const db = await getGatewayStore();
   const service = await createGatewayHookService({
-    db: await getGatewayStore(),
+    db,
     nexusHome: resolveNexusHome(),
+    ...(hotCache ? { hotCache } : {}),
+    ...(agentOutput ? { agentOutput } : {}),
     ...(connection?.registerHooks ? { connection: connection as GatewayHookConnection } : {}),
   });
-  setGatewayHookDiagnostics(service);
-  return service;
+  try {
+    if (process.env.NEXUS_OUTBOUND_HOOKS !== undefined && !hotCache) {
+      sessionFanout.requireOutboundGate();
+      throw new Error("outbound_gate_hotcache_unavailable");
+    }
+    if (hotCache) await startGatewayOutboundFanout(service, hotCache, { db });
+    setGatewayHookDiagnostics(service, () => service.status());
+    return service;
+  } catch (error) {
+    await service.close().catch(() => undefined);
+    throw error;
+  }
 }

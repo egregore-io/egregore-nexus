@@ -17,6 +17,7 @@ pub(crate) fn spec(recipient: &[Recipient]) -> WriteSpec<'_> {
         thread_name: None,
         topic_name: None,
         project: None,
+        expected_thread_id: None,
         recipients: recipient,
     }
 }
@@ -35,6 +36,7 @@ pub(crate) fn local_operator_spec<'a>(
         thread_name: None,
         topic_name: None,
         project: None,
+        expected_thread_id: None,
         recipients,
     }
 }
@@ -50,6 +52,7 @@ pub(crate) fn group_spec(group: String, recipients: &[Recipient]) -> WriteSpec<'
         thread_name: None,
         topic_name: None,
         project: None,
+        expected_thread_id: None,
         recipients,
     }
 }

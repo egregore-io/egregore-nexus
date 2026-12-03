@@ -11,6 +11,7 @@ use nexus_contracts::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 struct Identity(bool);
 #[async_trait]
@@ -124,6 +125,13 @@ struct Native {
     news: AtomicUsize,
     kills: AtomicUsize,
     root: Mutex<Option<String>>,
+    park_root: AtomicBool,
+    root_entered: Notify,
+    root_release: Semaphore,
+    park_kill: AtomicBool,
+    kill_entered: Notify,
+    kill_release: Semaphore,
+    injected_turns: AtomicUsize,
 }
 #[async_trait]
 impl Adapter for Native {
@@ -139,8 +147,15 @@ impl Adapter for Native {
             Ok(())
         }
     }
-    async fn resume(&self, _: &str) -> Result<(), NexusError> {
+    async fn resume(&self, key: &str) -> Result<(), NexusError> {
         self.resumes.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        if self.park.load(Ordering::SeqCst) {
+            self.release.acquire().await.unwrap().forget();
+        }
+        if key == "invalid-model" {
+            return Err(NexusError::Invalid("model missing from catalog".into()));
+        }
         if self.resume_fail.load(Ordering::SeqCst) {
             Err(NexusError::Adapter("load cause".into()))
         } else {
@@ -152,12 +167,17 @@ impl Adapter for Native {
         Ok(())
     }
     async fn inject(&self, _: String) -> Result<(), AdapterInjectError> {
+        self.injected_turns.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn stream_updates(&self) -> Result<Vec<StreamEvent>, NexusError> {
         Ok(vec![])
     }
     async fn acp_session_id(&self) -> Option<String> {
+        self.root_entered.notify_one();
+        if self.park_root.load(Ordering::SeqCst) {
+            self.root_release.acquire().await.unwrap().forget();
+        }
         self.root.lock().unwrap().clone()
     }
     fn runtime_process_ids(&self) -> Option<nexus_common::RuntimeProcessIds> {
@@ -168,6 +188,10 @@ impl Adapter for Native {
     }
     async fn kill(&self) {
         assert!(self.sink.closed(), "observer closes before native kill");
+        self.kill_entered.notify_one();
+        if self.park_kill.load(Ordering::SeqCst) {
+            self.kill_release.acquire().await.unwrap().forget();
+        }
         self.kills.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -216,6 +240,13 @@ fn fixture(resolves: bool, panic_factory: bool) -> Fixture {
         news: AtomicUsize::new(0),
         kills: AtomicUsize::new(0),
         root: Mutex::new(Some("actual-native-root".into())),
+        park_root: AtomicBool::new(false),
+        root_entered: Notify::new(),
+        root_release: Semaphore::new(0),
+        park_kill: AtomicBool::new(false),
+        kill_entered: Notify::new(),
+        kill_release: Semaphore::new(0),
+        injected_turns: AtomicUsize::new(0),
     });
     let calls = Arc::new(AtomicUsize::new(0));
     let injected = Arc::new(AtomicBool::new(false));
@@ -255,6 +286,230 @@ async fn open(f: &Fixture, resume: Option<&str>) -> Result<OpenedSession, Contra
         )
         .await
 }
+
+fn spawn_cancellable_open(
+    f: &Fixture,
+    resume: bool,
+    shutdown: CancellationToken,
+    attempt: CancellationToken,
+) -> tokio::task::JoinHandle<Result<nexus_agent::service::UnpublishedAcpSession, ContractError>> {
+    let agent = f.agent.clone();
+    let sink = f.sink.clone();
+    tokio::spawn(async move {
+        agent
+            .spawn_unpublished_session_with_resume_policy_cancellable(
+                sid(),
+                "agent",
+                "default",
+                agent.prepare_adapter(&kind()).unwrap(),
+                None,
+                vec![],
+                resume.then_some("actual-native-root"),
+                Some(sink),
+                None,
+                nexus_agent::service::AcpResumeFallback::RefuseFreshSession,
+                shutdown,
+                attempt,
+            )
+            .await
+    })
+}
+
+#[tokio::test]
+async fn cancellable_unpublished_open_revokes_and_awaits_exact_native_cleanup() {
+    for shutdown_wins in [false, true] {
+        for resume in [false, true] {
+            let f = fixture(false, false);
+            f.native.park.store(true, Ordering::SeqCst);
+            f.native.park_kill.store(true, Ordering::SeqCst);
+            let shutdown = CancellationToken::new();
+            let attempt = CancellationToken::new();
+            let opening = spawn_cancellable_open(&f, resume, shutdown.clone(), attempt.clone());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                f.native.entered.notified(),
+            )
+            .await
+            .expect("native open entered");
+            if shutdown_wins {
+                shutdown.cancel();
+            } else {
+                attempt.cancel();
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                f.native.kill_entered.notified(),
+            )
+            .await
+            .expect("cancelled adapter must be explicitly disposed");
+            assert!(f.sink.closed());
+            assert!(
+                !opening.is_finished(),
+                "cancellation must await native cleanup"
+            );
+            assert!(!f.agent.has_session(&sid()));
+            assert!(f.events.events.lock().unwrap().is_empty());
+            f.native.kill_release.add_permits(1);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), opening)
+                .await
+                .expect("cleanup settles")
+                .expect("open task joins");
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("cancelled open must never become publishable"),
+            };
+            assert_eq!(error.code, codes::INTERNAL_ERROR);
+            assert_eq!(
+                error.message,
+                if shutdown_wins {
+                    "daemon is shutting down"
+                } else {
+                    "runtime was stopped by operator"
+                }
+            );
+            assert_eq!(f.native.kills.load(Ordering::SeqCst), 1);
+            assert_eq!(f.native.opens.load(Ordering::SeqCst), usize::from(!resume));
+            assert_eq!(f.native.resumes.load(Ordering::SeqCst), usize::from(resume));
+            assert_eq!(f.native.news.load(Ordering::SeqCst), 0);
+            assert_eq!(f.native.injected_turns.load(Ordering::SeqCst), 0);
+            assert!(!f.agent.has_session(&sid()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_native_id_read_disposes_old_adapter_without_killing_successor() {
+    for shutdown_wins in [false, true] {
+        let old = fixture(false, false);
+        old.native.park_root.store(true, Ordering::SeqCst);
+        let shutdown = CancellationToken::new();
+        let attempt = CancellationToken::new();
+        let opening = spawn_cancellable_open(&old, false, shutdown.clone(), attempt.clone());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            old.native.root_entered.notified(),
+        )
+        .await
+        .expect("native id acquisition entered");
+        let new = fixture(false, false);
+        let current = old
+            .agent
+            .open_session_for_observed(
+                sid(),
+                "replacement",
+                "default",
+                new.agent.prepare_adapter(&kind()).unwrap(),
+                None,
+                vec![],
+                None,
+                new.sink.clone(),
+            )
+            .await
+            .unwrap();
+        let prior_events = old.events.events.lock().unwrap().len();
+        if shutdown_wins {
+            shutdown.cancel();
+        } else {
+            attempt.cancel();
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), opening)
+            .await
+            .expect("cancellation must not wait for native id acquisition")
+            .expect("open task joins");
+        assert!(result.is_err());
+        assert!(old.sink.closed());
+        assert_eq!(old.native.kills.load(Ordering::SeqCst), 1);
+        assert_eq!(new.native.kills.load(Ordering::SeqCst), 0);
+        assert!(!new.sink.closed());
+        assert_eq!(
+            old.agent.with_current_binding(&current, || true),
+            Some(true)
+        );
+        assert_eq!(old.events.events.lock().unwrap().len(), prior_events);
+        assert_eq!(old.native.injected_turns.load(Ordering::SeqCst), 0);
+        assert_eq!(new.native.injected_turns.load(Ordering::SeqCst), 0);
+        old.agent.detach_opened_session(&current, true).await;
+    }
+}
+
+#[tokio::test]
+async fn unpublished_native_cleanup_timeout_is_reported_without_publication() {
+    for failed_open in [false, true] {
+        let f = fixture(false, false);
+        f.native.park.store(!failed_open, Ordering::SeqCst);
+        f.native.fail.store(failed_open, Ordering::SeqCst);
+        f.native.park_kill.store(true, Ordering::SeqCst);
+        let attempt = CancellationToken::new();
+        let opening = spawn_cancellable_open(&f, false, CancellationToken::new(), attempt.clone());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            f.native.entered.notified(),
+        )
+        .await
+        .expect("native open entered");
+        if !failed_open {
+            attempt.cancel();
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            f.native.kill_entered.notified(),
+        )
+        .await
+        .expect("exact adapter cleanup entered");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(7), opening)
+            .await
+            .expect("cleanup deadline bounds return")
+            .expect("open task joins");
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("uncertain cleanup cannot publish"),
+        };
+        assert_eq!(
+            error.message,
+            "unpublished ACP cancellation cleanup timed out"
+        );
+        assert_eq!(
+            f.native.kills.load(Ordering::SeqCst),
+            0,
+            "no completed cleanup is claimed"
+        );
+        assert!(f.sink.closed());
+        assert!(!f.agent.has_session(&sid()));
+        assert!(f.events.events.lock().unwrap().is_empty());
+        assert_eq!(f.native.injected_turns.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn uncancelled_unpublished_open_retains_native_root_and_publishes_normally() {
+    let f = fixture(false, false);
+    let unpublished =
+        spawn_cancellable_open(&f, true, CancellationToken::new(), CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(unpublished.native_root(), Some("actual-native-root"));
+    assert!(!unpublished.used_fresh_fallback());
+    assert!(!f.agent.has_session(&sid()));
+    assert!(!f.sink.closed());
+    assert_eq!(f.native.kills.load(Ordering::SeqCst), 0);
+    let fence = f.agent.capture_session_publication(&unpublished);
+    let current = match f
+        .agent
+        .publish_session_after_identity_commit(unpublished, &fence)
+        .await
+    {
+        Ok(current) => current,
+        Err(_) => panic!("uncontested open must publish"),
+    };
+    assert_eq!(f.agent.with_current_binding(&current, || true), Some(true));
+    assert!(!f.sink.closed());
+    assert_eq!(f.native.resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.native.news.load(Ordering::SeqCst), 0);
+    assert_eq!(f.native.injected_turns.load(Ordering::SeqCst), 0);
+    f.agent.detach_opened_session(&current, true).await;
+}
+
 fn spawn_open(f: &Fixture) -> tokio::task::JoinHandle<Result<OpenedSession, ContractError>> {
     let agent = f.agent.clone();
     let sink = f.sink.clone();
@@ -405,6 +660,17 @@ async fn resume_fallback_keeps_captured_adapter_and_actual_new_root() {
 }
 
 #[tokio::test]
+async fn invalid_resume_configuration_never_falls_back_to_a_fresh_session() {
+    let f = fixture(false, false);
+    let Err(error) = open(&f, Some("invalid-model")).await else {
+        panic!("invalid model must fail the launch");
+    };
+    assert!(error.message.contains("model missing from catalog"));
+    assert_eq!(f.native.news.load(Ordering::SeqCst), 0);
+    assert!(!f.agent.is_live(&sid()));
+}
+
+#[tokio::test]
 async fn detach_closes_before_optional_kill() {
     for kill in [false, true] {
         let f = fixture(false, false);
@@ -498,6 +764,266 @@ async fn cancel_old_after_observed_replacement_preserves_new_sink_and_binding() 
     assert!(new.sink.closed());
     assert_eq!(new.native.kills.load(Ordering::SeqCst), 1);
     assert_eq!(old.native.kills.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn exact_receipt_detach_closes_and_kills_only_its_current_binding() {
+    let old = fixture(false, false);
+    let stale = open(&old, None).await.unwrap();
+    let new = fixture(false, false);
+    let current = old
+        .agent
+        .open_session_for_observed(
+            sid(),
+            "agent",
+            "default",
+            new.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            None,
+            new.sink.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(old.sink.closed());
+    assert!(!old.agent.detach_opened_session(&stale, true).await);
+    assert!(old.agent.is_live(&sid()));
+    assert!(!new.sink.closed());
+    assert_eq!(
+        old.agent.with_current_binding(&current, || true),
+        Some(true)
+    );
+    assert_eq!(old.native.kills.load(Ordering::SeqCst), 0);
+    assert_eq!(new.native.kills.load(Ordering::SeqCst), 0);
+    assert!(old.agent.detach_opened_session(&current, true).await);
+    assert!(!old.agent.has_session(&sid()));
+    assert!(new.sink.closed());
+    assert_eq!(new.native.kills.load(Ordering::SeqCst), 1);
+    assert!(!old.agent.detach_opened_session(&current, true).await);
+    assert_eq!(new.native.kills.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn staged_native_open_is_not_bound_or_announced_when_identity_is_refused() {
+    let f = fixture(false, false);
+    let unpublished = f
+        .agent
+        .spawn_unpublished_session(
+            sid(),
+            "agent",
+            "default",
+            f.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            None,
+            Some(f.sink.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unpublished.native_root(), Some("actual-native-root"));
+    assert_eq!(unpublished.session_id(), &sid());
+    assert!(!f.agent.has_session(&sid()));
+    assert!(!f
+        .events
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, WsEvent::AgentSpawned { .. })));
+    unpublished.dispose_loser().await;
+    assert!(f.sink.closed());
+    assert_eq!(f.native.kills.load(Ordering::SeqCst), 1);
+    assert!(!f.agent.has_session(&sid()));
+}
+
+#[tokio::test]
+async fn staged_publication_cannot_replace_a_newer_binding_after_identity_await() {
+    let old = fixture(false, false);
+    let unpublished = old
+        .agent
+        .spawn_unpublished_session(
+            sid(),
+            "agent",
+            "default",
+            old.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            None,
+            Some(old.sink.clone()),
+        )
+        .await
+        .unwrap();
+    let fence = old.agent.capture_session_publication(&unpublished);
+    let new = fixture(false, false);
+    let current = old
+        .agent
+        .open_session_for_observed(
+            sid(),
+            "replacement",
+            "default",
+            new.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            None,
+            new.sink.clone(),
+        )
+        .await
+        .unwrap();
+    let prior_events = old.events.events.lock().unwrap().len();
+    let refused = match old
+        .agent
+        .publish_session_after_identity_commit(unpublished, &fence)
+        .await
+    {
+        Err(unpublished) => unpublished,
+        Ok(_) => panic!("stale staged entry must not publish"),
+    };
+    refused.dispose_loser().await;
+    assert_eq!(old.events.events.lock().unwrap().len(), prior_events);
+    assert_eq!(
+        old.agent.with_current_binding(&current, || true),
+        Some(true)
+    );
+    assert!(!new.sink.closed());
+    assert_eq!(old.native.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(new.native.kills.load(Ordering::SeqCst), 0);
+    // This service-only test has no durable identity writer; the AppState fixture
+    // separately audits roots on transaction refusal and prior-root replacement.
+    old.agent.detach_opened_session(&current, true).await;
+}
+
+#[tokio::test]
+async fn unpublished_fresh_fallback_requires_own_failed_no_hint_resume() {
+    let f = fixture(false, false);
+    f.native.resume_fail.store(true, Ordering::SeqCst);
+    let unpublished = f
+        .agent
+        .spawn_unpublished_session(
+            sid(),
+            "agent",
+            "default",
+            f.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            Some("old-native-root"),
+            Some(f.sink.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(unpublished.used_fresh_fallback());
+    assert_eq!(f.native.resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.native.news.load(Ordering::SeqCst), 1);
+    assert!(!f.agent.has_session(&sid()));
+    unpublished.dispose_loser().await;
+    let f = fixture(false, false);
+    let unpublished = f
+        .agent
+        .spawn_unpublished_session(
+            sid(),
+            "agent",
+            "default",
+            f.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            Some("old-native-root"),
+            Some(f.sink.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !unpublished.used_fresh_fallback(),
+        "changed native root alone is not fallback proof"
+    );
+    assert_eq!(f.native.news.load(Ordering::SeqCst), 0);
+    unpublished.dispose_loser().await;
+    let f = fixture(false, false);
+    f.native.resume_fail.store(true, Ordering::SeqCst);
+    let rejected = f
+        .agent
+        .spawn_unpublished_session_with_resume_model(
+            sid(),
+            "agent",
+            "default",
+            f.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            Some("old-native-root"),
+            Some(f.sink.clone()),
+            Some(
+                nexus_agent::adapter::ResumeConfiguredModel::new(
+                    "old-native-root".into(),
+                    "native-model".into(),
+                )
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "a configured-model hint may never fall back on an adapter error"
+    );
+    assert_eq!(f.native.news.load(Ordering::SeqCst), 0);
+    assert_eq!(f.native.kills.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t158_explicit_resume_refuses_fresh_session_fallback_on_transient_adapter_error() {
+    use nexus_agent::service::AcpResumeFallback;
+
+    let f = fixture(false, false);
+    f.native.resume_fail.store(true, Ordering::SeqCst);
+    let rejected = f
+        .agent
+        .spawn_unpublished_session_with_resume_policy(
+            sid(),
+            "agent",
+            "default",
+            f.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            Some("old-native-root"),
+            Some(f.sink.clone()),
+            None,
+            AcpResumeFallback::RefuseFreshSession,
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "T-158: explicit ACP resume must fail closed instead of falling back to session/new"
+    );
+    assert_eq!(f.native.resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.native.news.load(Ordering::SeqCst),
+        0,
+        "explicit ACP resume must never call new_session_only on transient resume failure"
+    );
+    assert_eq!(f.native.kills.load(Ordering::SeqCst), 1);
+    assert!(f.sink.closed());
+    assert!(!f.agent.has_session(&sid()));
+
+    // Positive control: when adapter.resume succeeds, RefuseFreshSession returns the resumed session.
+    let f = fixture(false, false);
+    let unpublished = f
+        .agent
+        .spawn_unpublished_session_with_resume_policy(
+            sid(),
+            "agent",
+            "default",
+            f.agent.prepare_adapter(&kind()).unwrap(),
+            None,
+            vec![],
+            Some("actual-native-root"),
+            Some(f.sink.clone()),
+            None,
+            AcpResumeFallback::RefuseFreshSession,
+        )
+        .await
+        .unwrap();
+    assert!(!unpublished.used_fresh_fallback());
+    assert_eq!(unpublished.native_root(), Some("actual-native-root"));
+    assert_eq!(f.native.resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(f.native.news.load(Ordering::SeqCst), 0);
+    unpublished.dispose_loser().await;
 }
 
 #[tokio::test]

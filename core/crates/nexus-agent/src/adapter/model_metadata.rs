@@ -140,12 +140,14 @@ pub(crate) fn decode_context(
 pub(crate) enum OpenRequest {
     New,
     Load(String),
+    Resume(String),
 }
 impl OpenRequest {
     fn method(&self) -> &'static str {
         match self {
             Self::New => "session/new",
             Self::Load(_) => "session/load",
+            Self::Resume(_) => "session/resume",
         }
     }
 }
@@ -179,6 +181,30 @@ impl ModelMetadataCollector {
         self.root = None;
         self.quota = Default::default();
     }
+    /// Only the engine's validated, same-connection original-launch receipt may call this.
+    /// No pending RPC or caller-provided root is fabricated; the actual new payload is used.
+    pub(crate) fn adopt_initial_launch(&mut self, owner: &str, payload: &Value) {
+        if self.connection.as_deref() != Some(owner) || self.reporting.is_none() {
+            return;
+        }
+        let Some(root) = payload
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|root| !root.trim().is_empty())
+        else {
+            return;
+        };
+        if self
+            .reporting
+            .as_ref()
+            .unwrap()
+            .sink()
+            .bind_native_root(root)
+        {
+            self.root = Some(root.into());
+            self.publish(payload, root, SnapshotKind::SessionResult);
+        }
+    }
     pub(crate) fn register(&mut self, owner: &str, id: Value, request: OpenRequest) {
         if self.connection.as_deref() == Some(owner) {
             self.pending_prompt = None;
@@ -202,6 +228,24 @@ impl ModelMetadataCollector {
                 .is_some_and(|(_, pending_root)| pending_root == root)
         {
             self.pending_prompt = None;
+        }
+    }
+    /// A setter response already correlated and accepted by NativeSessionState, in native
+    /// receive order. This is configured metadata, not prompt selection or response use.
+    pub(crate) fn configured_response(&self, owner: &str, root: &str, payload: &Value) {
+        if self.connection.as_deref() != Some(owner)
+            || self.root.as_deref() != Some(root)
+            || self.pending.is_some()
+        {
+            return;
+        }
+        // A successful unrelated setter, absent metadata, or malformed/ambiguous model
+        // options cannot turn the request's value (or an effort selector) into model proof.
+        if matches!(
+            payload.get("configOptions").map(config_selection),
+            Some(Ok(Some(_)))
+        ) {
+            self.publish(payload, root, SnapshotKind::ConfigReplacement);
         }
     }
     fn forget(&mut self, owner: &str, id: &Value) {
@@ -308,7 +352,7 @@ impl ModelMetadataCollector {
                         };
                         root.to_owned()
                     }
-                    OpenRequest::Load(root) => {
+                    OpenRequest::Load(root) | OpenRequest::Resume(root) => {
                         if root.trim().is_empty()
                             || payload
                                 .get("sessionId")

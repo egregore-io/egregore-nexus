@@ -1,0 +1,401 @@
+# Nexus Python SDK
+
+Python 3.11+; dependency: `httpx>=0.28.1,<0.29`. Distribution name:
+`egregore-nexus-sdk`; import name: `egregore_nexus`.
+This repository-local package is Apache-2.0 licensed; no published PyPI release
+is implied.
+
+## Automatic local agent hook
+
+Install this SDK into the Python environment selected by Gateway and configure
+`NEXUS_AGENT_OUTPUT_HOOK` with an absolute interpreter and script:
+
+```json
+{"python":"/absolute/venv/bin/python","script":"/absolute/observe.py"}
+```
+
+The complete script can be:
+
+```python
+from egregore_nexus.hooks import output_hook
+
+@output_hook
+def observe(event):
+    print(event.binding["agentId"], event.document["kind"])
+    return event.continue_()
+```
+
+Gateway invokes the installed callback directly in a persistent isolated Python
+process. Each invocation carries the existing exact agent/runtime/session binding
+and original parent-agent update, including source-observed user input. There is
+no `Client`, subscription, roster discovery, bearer token, cursor, or resume call.
+Gateway reconnects the private hook connection when Core restarts. Configured
+Gateway startup attaches it again; Lens need not be open.
+
+This attachment is observational: return `continue_()`. It does not attach input
+transforms or apply replacement results. Existing input/control operations and
+legacy logical-bus hooks retain their own semantics. Child-agent updates are
+separate and are not included. Core admits an observation before the existing
+volatile append; it does not wait for the callback or assert the append succeeded.
+
+Nexus does not persist or replay hook calls. The transport is bounded (one pending
+Core frame, at most 8 MiB per frame; Gateway at most 16 pending calls/16 MiB), so
+overload or disconnect can drop observations. Failures are reported and ordinary
+agent execution continues. Applications own persistence and recovery; a callback
+return is not a Core or PACT receipt. New calls can proceed after transient failure,
+but that is not recovery of dropped calls. The optional PACT integration is
+configured separately and owns this single hook instead of the custom script.
+
+## Native ACP session configuration
+
+```python
+async with Client(gateway_url, bearer_token) as client:
+    acp = client.sessions.bind(agent_id, session_id).acp
+    state = await acp.state()
+    # Render session.configOptions without changing option/value IDs or groups.
+    if "session/set_config_option" in state["methods"]:
+        result = await acp.set_config_option(selected_config_id, selected_value_id)
+        # result.configOptions is the full new state, including dependent options.
+```
+
+The Gateway uses the existing running session's native ACP adapter. Reads never
+launch another agent, send a prompt, or change configuration. `state()` preserves
+the pinned ACP initialize capabilities/auth metadata and raw native session JSON,
+option order, groups, optional categories,
+current values and metadata. `models()` is an optional model-category projection;
+the generic configuration remains authoritative. A configured model is not proof
+of the model used for a response.
+
+Read authority requires `agent:read`; setters and `cancel()` require
+`agent:configure` plus exact-session control authority. `set_mode()` uses the
+native mode ID. Unsupported headed backends report no offered methods and no
+invented provider catalog. Legacy native model lists are read-only: this slice
+does not offer `session/set_model`.
+
+This is a bound ACP configuration façade, not a complete external ACP connection.
+`initialize()` advertises `configOnly: true`; new/load/prompt, filesystem,
+terminal, permission and authentication roundtrips are not exposed here.
+`AcpError` preserves the native code/message/data. Requests reject redirects,
+verify exact binding headers and bound state, and cap replies at 8 MiB. Every
+setter is sent once; timeout/cancellation can leave its outcome unknown. Read
+authoritative state afterward instead of automatically replaying a setter.
+
+## Owned raw ACP channel (optional extra)
+
+Install `egregore-nexus-sdk[acp]` in your application's environment. This extra pins
+`websockets==17.2` (BSD-3-Clause); the base package remains Python 3.11+ with only
+httpx. WebSocket support is imported lazily. There is no local runtime discovery,
+credential lookup, daemon IPC, token creation, proxy inheritance, redirect,
+reconnection, or mutation replay in this client.
+
+For an ACP-only owner, including an explicitly supplied human session:
+
+```python
+from egregore_nexus import AcpAuth, AcpClient
+
+auth = AcpAuth(human_cookie=human_session_value, csrf=matching_csrf_value)
+# Alternatively: AcpAuth(bearer=bearer_token).
+async with AcpClient(gateway_url, auth=auth) as owner:
+    async with owner.agents.bind(agent_id, expected_session_id).acp.connect() as channel:
+        initialization = await channel.initialize()
+        # Explicitly supply permission/resource handlers when your application owns them.
+```
+
+`AcpAuth` is immutable and redacted in repr/str. `None` means absent; at least one
+complete family is required. Empty, malformed, or partial explicitly supplied
+families are rejected before connection, even beside another valid family. Each
+credential is limited to 8192 ASCII characters. Bearer uses token68 syntax;
+cookies reject separators, whitespace, controls and non-cookie octets; CSRF must
+also be a WebSocket subprotocol token. A complete mixed value sends both explicit
+families for the Gateway's existing identity precedence. No dummy bearer is used.
+
+The owner accepts only canonical lowercase root HTTP(S) origins (an optional final
+slash is removed), with canonical ASCII/IDNA hosts or bracketed IPv6, and canonical
+non-default ports. Omit default ports. Userinfo, base paths, even empty query or
+fragment delimiters, whitespace, escapes and ambiguous numeric hosts are rejected.
+The WebSocket handshake sends the matching derived `Origin`, only `nexus_human`
+and `nexus_csrf` cookies when supplied, and the optional explicit bearer. It offers
+`nexus-acp-v1` plus `nexus-csrf.VALUE` for human auth and requires selection of
+`nexus-acp-v1`. Dependency client logging is disabled for this authenticated path;
+the owner never discovers/refreshes credentials, reads a browser cookie jar,
+inherits proxies, follows redirects, or negotiates compression.
+
+`AcpClient` uses the same bounded channel/connector below but constructs no HTTP
+client and imports neither httpx nor websockets until the relevant API needs them
+(websockets is needed only for connect). It has no HTTP configuration/history/read
+API or socket-injection argument. Existing `Client(gateway, token)` and its HTTP
+methods remain bearer-only; its legacy ACP connector remains compatible.
+
+`owner.revoke()` is synchronous and idempotent. Before acquisition it needs no
+event loop; after acquisition use the owner on its one event loop, not across
+threads. It fences new acquisition, writes, callback answers and future queued
+disclosure, and starts owned shutdown. Data already returned and application
+handler code already running cannot be revoked. Applications such as Lens own the
+exact auth/source/target generation: revoke on known logout, identity/source or
+binding changes and construct a replacement owner rather than changing identity.
+An already-started network write or native operation can have unknown outcome;
+revoke does not resend, cancel the agent, or kill it.
+
+`await owner.close()` joins acquisitions, late/failed ready-socket cleanup and
+network work, then cooperatively joins handlers with the existing configured
+timeout. A caller cancelling close cannot cancel its registered cleanup. Incomplete
+handlers remain owned and raise `AcpIncompleteCloseError` (or `AcpCloseError` for
+multiple cleanup errors); release them and retry close or `await owner.wait_closed()`.
+The latter can wait indefinitely for noncooperating application code and does not
+claim that such code was forcibly stopped. Handler admission is shared across all
+of one owner's channels (16 total); byte/frame bounds below remain per channel.
+
+The existing bearer/HTTP owner also provides the channel:
+
+```python
+from egregore_nexus import Client
+
+async def permission(request, context):
+    # Explicitly decide from request.value["params"]["options"]. This example denies.
+    return {"outcome": {"outcome": "cancelled"}}
+
+async with Client(gateway_url, bearer_token) as client:
+    async with client.agents.bind(agent_id, expected_session_id).acp.connect(
+        on_permission=permission,
+    ) as channel:
+        initialization = await channel.initialize()
+        session = channel.attach_existing()  # Local "primary" view, no RPC or launch.
+        result = await session.prompt([{"type": "text", "text": "Hello"}])
+        print(result["stopReason"])  # Actual native result, including "cancelled".
+```
+
+Connect only opens the exact Gateway WebSocket. Initialize is explicit; on the
+current native-primary backend it returns the effective cached launch negotiation,
+not a second native handshake. Supported convenience operations are initialize,
+primary prompt, and explicit `await session.cancel()` notification. This does not
+claim new/load/resume or headed media support. Method schema admission is not a
+claim that the selected backend offers execution. Existing
+`client.sessions.bind(...).acp` HTTP configuration methods retain their select behavior.
+
+For an explicitly trusted, retained authentication-required initial launch, use
+`acp.connect(intent="initial-launch-authentication")`. Omission keeps the primary path;
+other values (including explicit `None`) fail before network acquisition. Both `Client`
+bearer connections and the ACP-only `AcpClient` owner use this same option. The channel's
+read-only `intent` records the choice; `attach_existing()` then refuses locally without
+sending a frame because no primary exists yet. Initialize explicitly, inspect eligible
+offered authentication methods, and use `channel.request("authenticate", native_params)`.
+After actual native success, explicitly call
+`channel.request("_nexus/resume_initial_launch", {})`. Only
+`{"nativeSessionCreated": True, "agentPromoted": True}` certifies promotion; then close and
+open a fresh ordinary channel. No helper authenticates, creates, retries or upgrades a
+bootstrap handle automatically. See the [server authority and lifecycle limits](../../docs/rest-api.md#explicit-initial-launch-authentication-isolated-branch).
+
+Omitting `client_capabilities` defaults to the implemented public boolean-config
+opt-in, `{"session":{"configOptions":{"boolean":{}}}}`. Explicit `None` or `{}`
+remains an empty opt-out; nested null opt-outs are preserved. This never upgrades
+native initialization. The first accepted scope opt-in is fixed; changing it needs
+a new channel. Unopted scopes reject mutations with predictably boolean-bearing
+full results and close visibly on unsolicited boolean config, never filter full state.
+The HTTP `set_config_option` helper accepts a string ID or a real `bool` (not numeric
+0/1); only booleans send `type: "boolean"`. Core certifies native opt-in and the
+actually offered option before mutation.
+
+`await channel.request_raw(raw_json)` returns an immutable `AcpFrame` containing
+the exact `raw` text, immutable decoded `value`, `kind`, and exact normalized
+`id_key`. Native error envelopes remain envelopes. `request(method, params)` is
+a convenience that generates a string ID and raises sanitized `AcpRemoteError`
+on native error; inspect its `response`, `code`, `message`, and `data` explicitly.
+`send_raw` sends once without awaiting a native result. Responses must match an
+outstanding exact callback ticket. All decoded numbers, including error codes,
+are `JsonNumber(token)` values; use explicit numeric tokens rather than Python
+floats when constructing payloads. Raw text retains original whitespace,
+extensions, numeric spellings, null and absent fields. Decoded duplicates,
+non-UTF-8/surrogate strings, invalid envelopes, and nesting deeper than 128 are
+rejected. Generic parsing does not replace Core's method/capability validation.
+
+`channel.updates()` has one async consumer and yields raw/lossless notification
+frames. These are live ACP notifications, not recorder `events.open()` history.
+Advance or close the iterator to release its held delivery. The independent
+receive loop dispatches callbacks while a prompt or a socket write is pending.
+
+`callbacks={"method/name": async_handler}` registers other callbacks; a handler
+receives `(request_frame, context)` and returns the result value.
+`callbacks={"method/name": None}` instead selects explicit pull tickets from
+`channel.callbacks()`. A ticket's `answer(result)` / `answer_raw(raw_response)` is
+one-shot and scope-bound. Permission selections must exactly match an offered
+option ID. Missing, throwing, self-cancelled, or invalid permission handlers
+answer cancelled, never approval. Unregistered non-permission requests receive
+an unsupported-method error, not fabricated success. No client resource capability
+is automatically advertised; callers must not advertise handlers they do not own.
+
+The SDK admits at most 16 MiB per message, and at most 32 MiB encoded retained
+bytes / 16 retained messages in each direction. One full 16 MiB and two slots are
+reserved for control traffic inside each budget. Queued and active writes, held
+updates, callback originals and pending request originals remain charged. Limits
+are fail-closed; an oversized control response is not split, retried, or silently
+dropped. Live iterators report protocol/capacity failure rather than implying a
+complete stream. These are encoded admission bounds, **not RSS bounds**. Separately,
+the pinned adapter caps dependency staging at 32 MiB / 16 messages / 1024 fragments,
+plus one partially parsed frame up to 16 MiB. Parser batches are 64 KiB. The single
+writer can additionally stage one encoded WebSocket message up to 16 MiB plus
+framing overhead; OS/TLS buffers and decoded Python objects are separate.
+
+No prompt deadline is imposed. Cancelling a caller's request wait does not prove
+native rejection or emit native cancel. Its admitted correlation remains charged
+until response/close, so its ID cannot be reused early. Close immediately fences
+new writes and tickets, closes the socket, settles waiters, and joins network tasks;
+it does not cancel/kill the agent's already emitted work. Borrowed httpx clients
+remain caller-owned.
+
+Async handlers are genuinely SDK-owned Tasks and **must cooperate with cancellation
+and yield to the event loop**. They receive `context.aborted` as well as Task
+cancellation. Close waits a configurable `handler_shutdown_timeout` (default one
+second) after transport cleanup. A handler that suppresses cancellation produces
+`AcpIncompleteCloseError`; it is not detached or reported joined. Its channel and
+join handles remain registered, with a client-wide ceiling of 16 handler Tasks.
+Release the handler, then `await channel.wait_closed()` or retry `close()` to join
+it. Explicit `wait_closed()` can wait indefinitely for noncooperating application
+code. No late handler result can write after revocation. `client.close()` also
+reports incomplete handler cleanup while still closing its other owned resources.
+
+These tests establish synthetic local WebSocket behavior, not shipping
+Core/Gateway/provider integration, official standardized WebSocket transport,
+or local deployment. Nexus's WebSocket route is a custom ACP transport.
+
+## Optional network session reader
+
+```python
+import os
+from egregore_nexus import Client, StreamGap
+
+async def observe():
+    async with Client("https://gateway.example", os.environ["NEXUS_TOKEN"]) as client:
+        binding = client.sessions.bind("a_stable", "s_exact")
+        try:
+            async with binding.events.open() as stream:
+                async for delivery in stream:
+                    await consume(delivery.event)
+                    delivery.ack()
+                    # Persist only after consuming the contiguous delivered prefix.
+                    save_checkpoint(stream.confirmed_cursor)
+        except StreamGap as gap:
+            report_gap(gap.reason)
+```
+
+`consume`, `save_checkpoint`, and `report_gap` above are application functions.
+Resume with `binding.events.open(after=checkpoint)` only when the application
+has already confirmed that checkpoint. Cursors are opaque strings; the reader
+verifies the v1/v2 encodings for occurrence consistency but never invents,
+rewrites, or upgrades a cursor.
+
+## Contract and delivery semantics
+
+The streaming network operation is an authenticated Gateway `GET` to
+`/api/v1/agent-sessions/:sessionId/events`, with `view=nexus`, `replay=retained`,
+`agentId`, `expectedSessionId`, and optional `after`. Tokens appear only in the
+Bearer header. Gateway URLs cannot contain userinfo, query strings, or fragments.
+All redirects are rejected, including when an injected HTTP client normally
+follows them.
+
+Both binding response headers must exactly match before parsing data. Every
+connection must prove its source descriptor and exact session before any
+canonical event is delivered. Version 2 `durable-agent` sources identify a stable
+`streamId`; a new daemon boot with that same stream identity reconnects from the
+confirmed anchor. The occurrence envelope's `epoch` is the stable stream identity,
+while `source.daemon_boot_id` reports the current transport boot. Global sequence
+numbers need not be numerically adjacent within a session. Version 1
+`retained-agent` sources remain explicitly legacy and boot-bound; the reader never
+casts their checkpoint into a version 2 checkpoint.
+Supported kinds are `text`, `thinking`, `tool_call`, `plan`, `commands`,
+`user_input`, and `turn_end`. Nested canonical fields are copied losslessly,
+including empty tool outputs. This is retained live agent-update data, not a
+finalized-turn history or raw provider/native-transcript API.
+
+Public `StreamSource` and `Delivery` dataclasses expose source metadata and the
+original parsed descriptor/event/envelope. `Delivery.ack()` is synchronous local
+confirmation of a contiguous **delivered** prefix. It is neither a server
+acknowledgement, a native-source receipt, nor an exactly-once/durability promise.
+Receiving or advancing the iterator does not advance the checkpoint. Later
+acknowledgements cannot skip earlier unacknowledged occurrences; duplicates are
+harmless. A received duplicate unacknowledged occurrence is redelivered, while
+changed canonical payload for that occurrence raises `ProtocolError`. Equal text
+with different occurrence IDs is never deduplicated.
+
+If an acknowledgement advances the prefix during an already-started replay,
+queued newly confirmed occurrences are suppressed only after matching retained
+exact occurrence/payload proof. That proof shares the item/byte bounds below and
+is released when consumed or when the connection is disposed. Changed payload
+still fails explicitly; unconfirmed occurrences are still redelivered.
+
+EOF, HTTP transport failures and availability responses (408, 429, 502, 503,
+504) reconnect using only `confirmed_cursor` (or the explicit initial checkpoint).
+The default `RetryPolicy(max_attempts=None, delay=0.25)` keeps the same subscription
+open until cancellation. Consecutive failures use exponential backoff capped at
+30 seconds; genuinely new canonical occurrences reset that backoff. Source-only
+responses or duplicate replays do not reset it. Unacknowledged payload proof stays
+in the same bounded ledger across reconnects.
+
+An explicit `RetryPolicy(max_attempts=3, delay=0.25)` selects the legacy finite
+total reconnect budget with a fixed delay. Allowed finite limits are 0–100 attempts
+and 0–60 seconds delay. Configure the policy in `Client(..., retry_policy=...)`;
+a custom async `sleep` callable can be injected for deterministic retry tests.
+
+`StreamGap` preserves the gap envelope and reason, even if the gap precedes the
+source descriptor. Non-availability HTTP errors, redirects, `stream.error` (`StreamRemoteError`),
+unknown schema, binding/source/epoch mismatches, and gaps are fatal and never
+silently restart at the tail. Exhausted reconnects raise `TransportError`.
+
+## Bounds and lifecycle
+
+`StreamLimits` defaults to a 1 MiB SSE frame, 256 unacknowledged identities, and
+1 MiB of serialized canonical unacknowledged envelopes. The incremental parser
+supports fragmented UTF-8, multi-line data, LF/CRLF/CR, and comments. Malformed,
+truncated, and oversized frames raise `ProtocolError`.
+
+Iteration is demand-driven: no background prefetch queue. At the item limit,
+further intake waits for an acknowledgement. An event that would exceed the byte
+limit raises `BufferLimitError`; no identity is evicted. HTTP transport buffers
+and copies held by the application are outside this ledger budget.
+
+Use both client and stream async context managers. `await stream.close()` or
+`await stream.abort()` cancels a pending connection, read, capacity wait, or retry
+and releases response resources. External task cancellation does the same. Only
+one pending `anext()` per stream is allowed. `await client.close()` closes all
+its streams and its owned HTTP client. An injected `http_client=httpx.AsyncClient(...)`
+remains caller-owned; alternatively inject `transport=...`, but not both.
+
+The network reader has no daemon IPC, SQLite/native database, recorder, Lens, PACT, provider
+file, wake, input, or write dependency. Cross-boot replay requires a Gateway that
+actually serves the durable version 2 source. Legacy retention remains boot-bound;
+persisting a checkpoint or retrying cannot recover an interval the server never
+retained. Retention and capture acknowledgement belong to Nexus, not to local
+`Delivery.ack()`.
+
+## Exact-session stored history and recorder health
+
+```python
+binding = client.sessions.bind("a_stable", "s_exact")
+page = await binding.history.page(limit=80, direction="before")
+status = await binding.recording.status()
+if page["has_before"]:
+    older = await binding.history.page(cursor=page["before"], limit=80)
+```
+
+These are authenticated, read-only Gateway `GET` requests to the same exact
+session's `/history` and `/recording` resources. They never start a writer, warm
+an agent, send input, or open a local recording. The Gateway's optional recording
+integration must be configured separately. Disabled/unavailable recording raises
+`GatewayError`; absence of a recording returns an empty history page.
+
+The SDK validates both response binding headers and the versioned body binding,
+including the exact configured Gateway URL. It rejects redirects and responses
+larger than 8 MiB. History limits are 1–200 records; page cursors are opaque,
+source/file-bound strings, not event-stream checkpoints. Stored records remain
+opaque JSON to this package. Their interpretation and durable-commit guarantees
+belong to the recording integration, not to the transport SDK.
+
+## Offline verification
+
+```sh
+PYTHONPATH=sdk/python/src python3.11 -m unittest discover -s sdk/python/tests -v
+```
+
+Tests use controllable `httpx.AsyncByteStream` transports to reproduce fragmented
+frames, transport EOF/errors, pending reads, and cancellation deterministically.
+They also consume `sdk/fixtures/session-events.v1.json`. No running Nexus home,
+runtime, provider, package install, or real bearer credential is needed.

@@ -29,6 +29,7 @@ export const nexus = async () => {
   let sessionID;
   let busy = false;
   let nativeBusy = false;
+  let nativeBusyEpoch = 0;
   let activeTurn;
   let deferredTurn;
   let pollStarted = false;
@@ -38,12 +39,16 @@ export const nexus = async () => {
   let messageClock = 0n;
   let turnEndEmitted = false;
   let promptContext;
+  let modelSelectionAvailable = false;
+  let acpPromptContext;
   let telemetrySequence = 0;
   let telemetryTail = Promise.resolve();
   let telemetryPending = 0;
   let telemetryBytes = 0;
   let telemetryStopped = false;
   let telemetryRoot;
+  const providerLimitsCache = new Map();
+  const MAX_PROVIDER_LIMITS_CACHE = 256;
   // Child sessions. Ancestry comes only from native `session.created` parentID links (never
   // from names, text or timing) and is bounded; task refs come from the root's own task parts.
   // Every child event carries a source ref within this plugin instance's generation.
@@ -102,6 +107,88 @@ export const nexus = async () => {
     return await res.json();
   }
 
+  // ACP-owned native reads never enter the permissive legacy JSON/cache path.
+  // Check declared and streamed bytes before joining/decoding/parsing. The same
+  // cap also covers the final synchronous message body without lexical rewriting.
+  async function readAcpNativeBody(response, label) {
+    const limit = 128 * 1024;
+    const declared = response.headers.get("content-length");
+    if (declared !== null && (declared.length > 20 || !/^\d+$/.test(declared) || BigInt(declared) > BigInt(limit))) {
+      await response.body?.cancel();
+      throw new Error(`OpenCode ACP ${label} exceeds 128 KiB or has invalid content length`);
+    }
+    // One fixed byte reservation, not a retained array of arbitrarily many
+    // tiny stream-chunk objects. Decode only the initialized prefix on success.
+    const buffer = Buffer.allocUnsafe(limit);
+    let bytes = 0;
+    const reader = response.body?.getReader();
+    if (reader) {
+      try {
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          if (value.byteLength > limit - bytes) throw new Error(`OpenCode ACP ${label} exceeds 128 KiB`);
+          buffer.set(value, bytes);
+          bytes += value.byteLength;
+        }
+      } catch (error) {
+        try { await reader.cancel(); } catch { /* Preserve the original read failure. */ }
+        throw error;
+      } finally { reader.releaseLock(); }
+    }
+    try { return new TextDecoder("utf-8", {fatal:true}).decode(buffer.subarray(0, bytes)); }
+    catch { throw new Error(`OpenCode ACP ${label} has invalid UTF-8`); }
+  }
+
+  async function acpConfiguration(path) {
+    const response = await fetch(`${serverUrl}${path}`, {
+      redirect: "error", signal: AbortSignal.timeout(10_000),
+      headers: {authorization:serverAuth, "content-type":"application/json"},
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      throw new Error(`OpenCode ACP configuration HTTP ${response.status}`);
+    }
+    const raw = await readAcpNativeBody(response, "configuration");
+    try { return JSON.parse(raw); }
+    catch { throw new Error("OpenCode ACP invalid configuration JSON"); }
+  }
+
+  async function resolveAcpPromptContext() {
+    if (acpPromptContext) return acpPromptContext;
+    // Only this bounded strict lookup can populate ACP's cache. A prior legacy
+    // lookup (including a failed or oversized permissive lookup) grants no proof.
+    acpPromptContext = (async () => {
+      const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+      const string = value => typeof value === "string" && value.trim().length > 0;
+      const invalid = () => { throw new Error("OpenCode ACP invalid configuration basis"); };
+      const cfg = await acpConfiguration("/config");
+      if (!object(cfg) || (cfg.default_agent !== undefined && !string(cfg.default_agent)) ||
+          (cfg.model !== undefined && !string(cfg.model))) invalid();
+      const selected = configuredPromptModel ?? cfg.model;
+      let model = parseModelRef(selected);
+      if (selected !== undefined && !model) invalid();
+      if (!model) {
+        const result = await acpConfiguration("/config/providers");
+        if (!object(result) || !Array.isArray(result.providers) ||
+            (result.default !== undefined && !object(result.default))) invalid();
+        if (result.default && Object.values(result.default).some(value => !string(value))) invalid();
+        for (const provider of result.providers) {
+          if (!object(provider) || !string(provider.id) || !object(provider.models)) invalid();
+          if (Object.values(provider.models).some(value => !string(value) &&
+              (!object(value) || (value.id !== undefined && !string(value.id))))) invalid();
+        }
+        for (const provider of result.providers) {
+          const modelID = result.default?.[provider.id] ?? firstProviderModel(provider);
+          if (modelID) { model = {providerID:provider.id, modelID}; break; }
+        }
+        if (!model || !string(model.providerID) || !string(model.modelID)) invalid();
+      }
+      return {agent:configuredPromptAgent || cfg.default_agent || "build", model};
+    })();
+    return acpPromptContext;
+  }
+
   function parseModelRef(value) {
     if (!value || !value.includes("/")) return undefined;
     const [providerID, ...rest] = value.split("/");
@@ -151,6 +238,84 @@ export const nexus = async () => {
       };
     })();
     return promptContext;
+  }
+
+  async function publishModelCatalog() {
+    const session = await ensureSession();
+    if (!session) return;
+    try {
+      const catalog = await opencode("/provider", {}, 5_000);
+      if (!Array.isArray(catalog?.all) || !Array.isArray(catalog?.connected)) return;
+      const connected = new Set(catalog.connected);
+      const options = catalog.all.flatMap(provider => {
+        if (!connected.has(provider?.id)) return [];
+        return Object.entries(provider.models ?? {}).flatMap(([model, descriptor]) => {
+          if (!descriptor || descriptor.status === "deprecated" || descriptor.disabled === true) return [];
+          const efforts = Object.entries(descriptor.variants ?? {})
+            .filter(([, value]) => value && value.disabled !== true)
+            .map(([effort]) => effort);
+          return [{provider: provider.id, model, name: descriptor.name || model, efforts}];
+        });
+      });
+      if (options.length === 0 || options.length > 512) return;
+      const body = JSON.stringify({sessionId: session, options});
+      // Native discovery can finish before Nexus binds the plugin's ready-handshake root.
+      for (let attempt = 0; attempt < 12; ++attempt) {
+        try {
+          await bridge("/model-catalog", {method: "POST", body}, 1_000);
+          modelSelectionAvailable = true;
+          return;
+        } catch (error) {
+          if (!error.message.includes("HTTP 409")) throw error;
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      }
+    } catch (error) {
+      log(`model catalog unavailable: ${error.message}`);
+    }
+  }
+
+  let lastReportedBusy;
+  async function reportBusy(isBusy) {
+    const next = Boolean(isBusy);
+    if (lastReportedBusy === next) return;
+    lastReportedBusy = next;
+    try {
+      await bridge("/status", { method: "POST", body: JSON.stringify({ busy: next }) }, 5_000);
+    } catch (error) {
+      log(`status bridge failed: ${error.message}`);
+    }
+  }
+
+  let interruptPollStopped = false;
+  async function pollInterrupts() {
+    while (!interruptPollStopped) {
+      try {
+        const req = await bridge("/interrupt/next", {}, 35_000);
+        if (!req?.id) continue;
+        let ok = false;
+        let error;
+        try {
+          const id = await ensureSession();
+          if (!id) throw new Error("OpenCode session is not ready");
+          await opencode(`/session/${encodeURIComponent(id)}/abort`, { method: "POST", body: "{}" }, 10_000);
+          ok = true;
+        } catch (err) {
+          error = err?.message || String(err);
+          log(`session abort failed: ${error}`);
+        }
+        try {
+          await bridge(`/interrupt/${encodeURIComponent(req.id)}/ack`, {
+            method: "POST",
+            body: JSON.stringify(ok ? { ok: true } : { ok: false, error }),
+          }, 10_000);
+        } catch (ackErr) {
+          log(`interrupt ack failed: ${ackErr.message}`);
+        }
+      } catch {
+        if (!interruptPollStopped) await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
+    }
   }
 
   async function emit(kind, data = {}) {
@@ -329,8 +494,10 @@ export const nexus = async () => {
       if (partID ?? messageID) data.itemId = partID ?? messageID;
       if (messageID) data.nativeMessageId = messageID;
       if (type === "reasoning") await send("thinking", data);
-      else if (role === "user") await send("user_input", data);
-      else await send("text", role === "assistant" ? data : { ...data, role: "unknown" });
+      else if (role === "user") {
+        if (messageID ?? partID) data.clientMessageId = messageID ?? partID;
+        await send("user_input", data);
+      } else await send("text", role === "assistant" ? data : { ...data, role: "unknown" });
       return;
     }
     if (type === "tool") {
@@ -393,15 +560,36 @@ export const nexus = async () => {
       const root = await sessionReady;
       if (telemetryStopped || !root || info.sessionID !== root) return;
       let contextCapacity = null;
+      let outputReserve = null;
       if (!removed && info.role === "assistant" && info.tokens?.output > 0 && typeof info.providerID === "string" && typeof info.modelID === "string") {
-        try {
-          const result = await opencode("/config/providers", {}, 1_000);
-          const provider = result?.providers?.find((provider) => provider?.id === info.providerID);
-          contextCapacity = provider?.models?.[info.modelID]?.limit?.context ?? null;
-        } catch (error) { log(`context capacity unavailable: ${error.message}`); }
+        const limitKey = JSON.stringify([info.providerID, info.modelID]);
+        let limits = providerLimitsCache.get(limitKey);
+        if (limits === undefined) {
+          try {
+            const result = await opencode("/config/providers", {}, 1_000);
+            const provider = Array.isArray(result?.providers)
+              ? result.providers.find((entry) => entry?.id === info.providerID)
+              : undefined;
+            const descriptor = provider?.models?.[info.modelID];
+            if (descriptor && typeof descriptor === "object") {
+              limits = {
+                context: descriptor.limit?.context ?? null,
+                output: descriptor.limit?.output ?? null,
+              };
+              remember(providerLimitsCache, limitKey, limits, MAX_PROVIDER_LIMITS_CACHE);
+            } else {
+              limits = { context: null, output: null };
+            }
+          } catch (error) {
+            log(`context capacity unavailable: ${error.message}`);
+            limits = { context: null, output: null };
+          }
+        }
+        contextCapacity = limits.context ?? null;
+        outputReserve = limits.output ?? null;
       }
       if (telemetryStopped) return;
-      await bridge("/model", {method:"POST", body:JSON.stringify({info,telemetry:{sequence,contextCapacity,removed}})}, 1_000);
+      await bridge("/model", {method:"POST", body:JSON.stringify({info,telemetry:{sequence,contextCapacity,outputReserve,removed}})}, 1_000);
     }).catch(async (error) => {
       log(`telemetry unavailable: ${error.message}`);
       await stopTelemetry();
@@ -422,14 +610,16 @@ export const nexus = async () => {
     return `msg_${messageClock.toString(16).padStart(12, "0").slice(-12)}${randomBytes(7).toString("hex")}`;
   }
 
-  function observeUserReceipt(info) {
+  function observeUserReceipt(info, text) {
     const turn = activeTurn;
     if (turn?.phase !== "submitted" || !turn.nativeBinding || info.role !== "user" ||
         info.sessionID !== turn.nativeBinding.sessionID || info.id !== turn.nativeBinding.messageID) return;
+    if (typeof text !== "string") return;
+    turn.nativeInputObserved = true;
     if (!turn.receipt) {
-      // message.updated is post-persistence; chat.message is deliberately not used.
+      // message.part.updated (persisted text part) is post-persistence; chat.message is deliberately not used.
       turn.receipt = bridge(`/turn/${encodeURIComponent(turn.id)}/accepted`, {
-        method: "POST", body: JSON.stringify(turn.nativeBinding),
+        method: "POST", body: JSON.stringify({...turn.nativeBinding, text}),
       }, 10_000).then(result => result?.canonicalEcho === true);
       canonicalInputs.set(info.id, turn.receipt);
       while (canonicalInputs.size > 1024) canonicalInputs.delete(canonicalInputs.keys().next().value);
@@ -442,6 +632,9 @@ export const nexus = async () => {
   async function completeActiveTurn() {
     if (!busy && !activeTurn) return;
     const turn = activeTurn;
+    // ACP owns synchronous /message completion, not receipt/idle. In particular
+    // a delayed native idle must never clear its immutable callback occurrence.
+    if (turn?.acp && turn.phase === "submitted") return;
     if (turn && turn.phase !== "submitted") {
       // Local activity may end while our claimed command is still resolving
       // configuration/binding. That lifecycle does not belong to the command.
@@ -452,7 +645,7 @@ export const nexus = async () => {
     }
     // A delayed idle from prior local work is not this prompt's completion.
     // Post-persistence identity is the first eligible native turn evidence.
-    if (turn && !turn.receipt) return;
+    if (turn && !turn.receipt && !turn.nativeInputObserved) return;
     if (turn?.receipt) {
       try { await turn.receipt; }
       catch (error) { await failActiveTurn(error, undefined, turn); return; }
@@ -460,6 +653,7 @@ export const nexus = async () => {
     if (activeTurn !== turn) return;
     activeTurn = undefined;
     busy = false;
+    void reportBusy(false);
     await emitTurnEnd();
     if (turn) {
       try {
@@ -479,8 +673,9 @@ export const nexus = async () => {
     if (turn) {
       try {
         const payload = { error: error.message || String(error) };
+        if (turn.acp) payload.binding = turn.nativeBinding ?? {sessionID:turn.acp.sessionID,messageID:turn.acp.messageID};
         if (providerError) payload.providerError = providerError;
-        await bridge(`/turn/${encodeURIComponent(turn.id)}/error`, {
+        await bridge(`/turn/${encodeURIComponent(turn.id)}/${turn.acp ? "acp-error" : "error"}`, {
           method: "POST",
           body: JSON.stringify(payload),
         }, 10_000);
@@ -508,14 +703,18 @@ export const nexus = async () => {
       const id = await ensureSession();
       if (activeTurn !== captured) return;
       if (!id) throw new Error("OpenCode session is not ready");
-      const prompt = await resolvePromptContext();
+      const prompt = await (turn.acp ? resolveAcpPromptContext() : resolvePromptContext());
       if (activeTurn !== captured) return;
       const nativeBinding = {sessionID: id, messageID: nextMessageId()};
+      if (turn.acp) {
+        if (id !== turn.acp.sessionID) throw new Error("OpenCode ACP launch root mismatch");
+        nativeBinding.messageID = turn.acp.messageID;
+      }
       captured.nativeBinding = nativeBinding;
       const body = {
         messageID: nativeBinding.messageID,
         agent: prompt.agent,
-        parts: [{ type: "text", text: turn.text }],
+        parts: turn.acp ? turn.acp.parts : [{ type: "text", text: turn.text }],
       };
       if (prompt.model) body.model = prompt.model;
       await bridge(`/turn/${encodeURIComponent(turn.id)}/bind`, {
@@ -533,12 +732,61 @@ export const nexus = async () => {
 
   async function submitPreparedTurn(turn) {
     if (activeTurn !== turn || turn.phase !== "ready" || nativeBusy) return;
-    // Mark before the request so concurrent idle notifications cannot submit
-    // the same immutable prepared prompt twice. No post-attempt retry exists.
-    turn.phase = "submitted";
-    busy = true;
-    turnEndEmitted = false;
     try {
+      if (turn.acp) {
+        // Mark before dispatch so concurrent idle events cannot submit it again.
+        turn.phase = "submitted";
+        busy = true;
+        turnEndEmitted = false;
+        // Smaller explicit adapter cap, never raising HTTP/body host limits. The
+        // actual UTF-8 encoding (including escapes/agent/model) is checked before
+        // fetch. No deprecated tools field: native UI/policy keeps approvals.
+        const body = JSON.stringify(turn.body);
+        const limit = 128 * 1024;
+        if (Buffer.byteLength(body) > limit) throw new Error("OpenCode ACP encoded prompt exceeds 128 KiB");
+        const response = await fetch(`${serverUrl}/session/${encodeURIComponent(turn.nativeBinding.sessionID)}/message`, {
+          method: "POST", body, redirect: "error",
+          signal: AbortSignal.timeout(Math.max(1, turn.acp.timeoutMs)),
+          headers: {authorization: serverAuth, "content-type": "application/json"},
+        });
+        // Never use response.json(): retain the complete HTTP body token stream.
+        // A streaming byte bound prevents an unbounded whole-body allocation.
+        const rawHttpBody = await readAcpNativeBody(response, "native response; outcome unknown");
+        await bridge(`/turn/${encodeURIComponent(turn.id)}/acp-result`, {
+          method: "POST", body: JSON.stringify({binding:turn.nativeBinding, status:response.status, rawHttpBody}),
+        }, 10_000);
+        if (activeTurn !== turn) return;
+        activeTurn = undefined;
+        busy = nativeBusy;
+        if (!busy) queueMicrotask(() => void pollTurns());
+        return;
+      }
+      if (modelSelectionAvailable && (!turn.selectionLoaded || turn.recheckSelection)) {
+        // A newer native turn can start during selection. Re-certify the
+        // retained choice when resuming and dispatch only from native idle.
+        turn.phase = "selecting";
+        const busyEpoch = nativeBusyEpoch;
+        const choice = await bridge(`/turn/${encodeURIComponent(turn.id)}/model-selection`, {
+          method: "POST", body: JSON.stringify(turn.nativeBinding),
+        }, 2_000);
+        if (activeTurn !== turn) return;
+        turn.selection = choice;
+        turn.selectionLoaded = true;
+        turn.phase = "ready";
+        if (nativeBusy || (choice && busyEpoch !== nativeBusyEpoch)) {
+          turn.recheckSelection = Boolean(choice);
+          if (!nativeBusy) queueMicrotask(() => void submitPreparedTurn(turn));
+          return;
+        }
+      }
+      if (turn.selection) {
+        turn.body.model = turn.selection.model;
+        if (turn.selection.variant) turn.body.variant = turn.selection.variant;
+      }
+      // Mark before dispatch so concurrent idle events cannot submit it again.
+      turn.phase = "submitted";
+      busy = true;
+      turnEndEmitted = false;
       await opencode(`/session/${encodeURIComponent(turn.nativeBinding.sessionID)}/prompt_async`, {
         method: "POST", body: JSON.stringify(turn.body),
       }, 10_000);
@@ -579,6 +827,20 @@ export const nexus = async () => {
       const identity = partSession ? undefined : rawSession == null ? "missing" : "malformed";
       await observeChildPart(partSession, part, identity);
       return;
+    }
+    const messageId = part.messageID ?? part.messageId;
+    const bound = activeTurn?.nativeBinding;
+    if (part.type === "text" &&
+        bound?.sessionID === partSession && bound?.messageID === messageId &&
+        typeof part.text === "string") {
+      try {
+        await observeUserReceipt({sessionID: partSession, id: messageId, role: "user"}, part.text);
+      } catch {
+        // A later update to this same persisted part may carry the complete id.
+        const turn = activeTurn;
+        if (turn?.nativeBinding === bound) turn.receipt = undefined;
+        return;
+      }
     }
     // A revoked/uncertain command receipt does not revoke this root's native
     // display. Preserve ordering when available, then continue actual output.
@@ -676,7 +938,9 @@ export const nexus = async () => {
       if (!ours(input.sessionID)) return;
       busy = true;
       nativeBusy = true;
+      nativeBusyEpoch += 1;
       turnEndEmitted = false;
+      void reportBusy(true);
     },
     event: async ({ event }) => {
       switch (event.type) {
@@ -728,11 +992,14 @@ export const nexus = async () => {
           if (event.properties?.status?.type === "busy") {
             busy = true;
             nativeBusy = true;
+            nativeBusyEpoch += 1;
+            void reportBusy(true);
           } else if (event.properties?.status?.type === "idle") {
             nativeBusy = false;
             if (activeTurn) await completeActiveTurn();
             else {
               busy = false;
+              void reportBusy(false);
               queueMicrotask(() => void pollTurns());
             }
           }
@@ -744,12 +1011,17 @@ export const nexus = async () => {
           }
           nativeBusy = false;
           await completeActiveTurn();
+          void reportBusy(false);
           break;
         case "session.error":
           if (event.properties?.sessionID && !ours(event.properties.sessionID)) return;
           nativeBusy = false;
+          // Generic session events can belong to manual activity. The exact
+          // synchronous response alone decides this ACP occurrence's outcome.
+          if (activeTurn?.acp) break;
           if (activeTurn && activeTurn.phase !== "submitted") {
             busy = false;
+            void reportBusy(false);
             await submitPreparedTurn(activeTurn);
             break;
           }
@@ -757,6 +1029,7 @@ export const nexus = async () => {
             new Error(eventErrorMessage(event.properties)),
             eventProviderError(event.properties),
           );
+          void reportBusy(false);
           break;
       }
     },
@@ -766,16 +1039,20 @@ export const nexus = async () => {
       // is not model reasoning and must not fabricate an assistant text row.
     },
     dispose: async () => {
+      interruptPollStopped = true;
       await stopTelemetry();
       busy = false;
       nativeBusy = false;
       activeTurn = undefined;
       deferredTurn = undefined;
+      void reportBusy(false);
     },
   };
 
   guard.hooks = hooks;
+  void publishModelCatalog();
   void pollTurns();
+  void pollInterrupts();
   log(`ready for ${project}:${name}`);
   return hooks;
 };

@@ -29,6 +29,7 @@ function makeCommandMock(): CommandIntentSender {
 
 import { makeLoginHandler, makeGetLoginHandler } from "./login";
 import { currentHuman, registerHuman } from "@server/identity/human";
+import { runWithSocketLocality } from "@server/auth/requestIdentity";
 
 describe("POST /api/login", () => {
   let db: Client;
@@ -204,6 +205,257 @@ describe("POST /api/login", () => {
 
     const res = await handler(req);
     expect(res.status).toBe(400);
+  });
+
+  it("refuses unknown-name signup remotely in remote-human mode with 403 signup_disabled and matches wrong-password response", async () => {
+    let idSeq = 0;
+    await registerHuman(
+      { name: "existing-admin", password: "secret" },
+      { db, commands, genId: () => `seed_${++idSeq}`, now: () => 1_000_000 },
+    );
+    const handler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: {},
+      remoteAddress: "203.0.113.10",
+    });
+
+    const unknownRes = await handler(new Request("https://node.egregorelabs.io/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "stranger", password: "pw" }),
+    }));
+    expect(unknownRes.status).toBe(403);
+    expect(unknownRes.headers.get("set-cookie")).toBeNull();
+    const unknownBody = (await unknownRes.json()) as { error: string; code?: string };
+    expect(unknownBody.code).toBe("signup_disabled");
+
+    const wrongPwRes = await handler(new Request("https://node.egregorelabs.io/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "existing-admin", password: "wrong" }),
+    }));
+    expect(wrongPwRes.status).toBe(403);
+    expect(wrongPwRes.headers.get("set-cookie")).toBeNull();
+    const wrongPwBody = (await wrongPwRes.json()) as { error: string; code?: string };
+    expect(wrongPwBody).toEqual(unknownBody);
+
+    const users = await db.execute("SELECT name_key FROM human_user");
+    expect(users.rows.map((r) => String(r.name_key))).toEqual(["existing-admin"]);
+  });
+
+  it("allows unknown-name signup on direct loopback without forwarded headers in remote-human mode and marks session_locality local", async () => {
+    let idSeq = 0;
+    const handler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: {},
+    });
+
+    const res = await runWithSocketLocality(
+      { remoteAddress: "127.0.0.1", forwarded: false },
+      () =>
+        handler(new Request("http://127.0.0.1:4100/api/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "loopback-admin", password: "pw" }),
+        })),
+    );
+    expect(res.status).toBe(200);
+    const setCookies = res.headers.getSetCookie();
+    const token = setCookies
+      .find((c) => c.startsWith("nexus_human="))!
+      .split(";")[0]!
+      .slice("nexus_human=".length);
+    const identity = await currentHuman(token, { db });
+    expect(identity).toMatchObject({
+      name: "loopback-admin",
+      sessionLocality: "local",
+    });
+  });
+
+  it("refuses unknown-name signup on loopback when forwarded proxy headers are present", async () => {
+    let idSeq = 0;
+    const handler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: {},
+    });
+
+    for (const proxyHeader of ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-port", "forwarded"]) {
+      const res = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: true },
+        () =>
+          handler(new Request("http://127.0.0.1:4100/api/login", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              [proxyHeader]: proxyHeader === "x-forwarded-proto" ? "https" : "203.0.113.9",
+            },
+            body: JSON.stringify({ name: `proxied-${proxyHeader}`, password: "pw" }),
+          })),
+      );
+      expect(res.status).toBe(403);
+      expect((await res.json()) as { code?: string }).toMatchObject({ code: "signup_disabled" });
+    }
+  });
+
+  it("allows unknown-name signup remotely when NEXUS_ALLOW_REMOTE_SIGNUP=1 is set", async () => {
+    let idSeq = 0;
+    const handler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: { NEXUS_ALLOW_REMOTE_SIGNUP: "1" },
+      remoteAddress: "203.0.113.10",
+    });
+
+    const res = await handler(new Request("https://node.egregorelabs.io/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "remote-allowed", password: "pw" }),
+    }));
+    expect(res.status).toBe(200);
+  });
+
+  it("allows existing user login remotely with correct password while keeping session_locality remote", async () => {
+    let idSeq = 0;
+    await registerHuman(
+      { name: "earl", password: "pw" },
+      { db, commands, genId: () => `seed_${++idSeq}`, now: () => 1_000_000 },
+    );
+    const handler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: { NEXUS_PUBLIC_URL: "https://node.egregorelabs.io" },
+    });
+
+    const res = await runWithSocketLocality(
+      { remoteAddress: "127.0.0.1", forwarded: true },
+      () =>
+        handler(new Request("http://127.0.0.1:4100/api/login", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "203.0.113.42",
+            "x-forwarded-proto": "https",
+          },
+          body: JSON.stringify({ name: "earl", password: "pw" }),
+        })),
+    );
+    expect(res.status).toBe(200);
+    const token = res.headers
+      .getSetCookie()
+      .find((c) => c.startsWith("nexus_human="))!
+      .split(";")[0]!
+      .slice("nexus_human=".length);
+    const identity = await currentHuman(token, { db });
+    expect(identity).toMatchObject({
+      name: "earl",
+      sessionLocality: "remote",
+    });
+  });
+
+  it("sets Secure on nexus_human and nexus_csrf cookies only when the request itself is https", async () => {
+    let idSeq = 0;
+    await registerHuman(
+      { name: "earl", password: "pw" },
+      { db, commands, genId: () => `seed_${++idSeq}`, now: () => 1_000_000 },
+    );
+
+    const viaProxy = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `proxy_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: {},
+      remoteAddress: "127.0.0.1",
+    });
+    const proxyRes = await viaProxy(new Request("http://127.0.0.1:4100/api/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-proto": "https",
+      },
+      body: JSON.stringify({ name: "earl", password: "pw" }),
+    }));
+    expect(proxyRes.status).toBe(200);
+    const proxyCookies = proxyRes.headers.getSetCookie();
+    expect(proxyCookies).toHaveLength(2);
+    for (const c of proxyCookies) expect(c).toMatch(/;\s*Secure\b/i);
+
+    const forwardedProtoRes = await viaProxy(new Request("http://127.0.0.1:4100/api/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        forwarded: "for=203.0.113.5;proto=https",
+      },
+      body: JSON.stringify({ name: "earl", password: "pw" }),
+    }));
+    expect(forwardedProtoRes.status).toBe(200);
+    for (const c of forwardedProtoRes.headers.getSetCookie()) expect(c).toMatch(/;\s*Secure\b/i);
+
+    const directHttpsRes = await viaProxy(new Request("https://node.egregorelabs.io/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "earl", password: "pw" }),
+    }));
+    expect(directHttpsRes.status).toBe(200);
+    for (const c of directHttpsRes.headers.getSetCookie()) expect(c).toMatch(/;\s*Secure\b/i);
+
+    const loopbackHttpWithPublicHttps = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `lb_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: { NEXUS_PUBLIC_URL: "https://node.egregorelabs.io" },
+      remoteAddress: "127.0.0.1",
+    });
+    const loopbackHttpRes = await loopbackHttpWithPublicHttps(
+      new Request("http://127.0.0.1:4100/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "earl", password: "pw" }),
+      }),
+    );
+    expect(loopbackHttpRes.status).toBe(200);
+    for (const c of loopbackHttpRes.headers.getSetCookie()) expect(c).not.toMatch(/;\s*Secure\b/i);
+
+    const spoofedHttp = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `http_${++idSeq}`,
+      now: () => 1_000_000,
+      authMode: "remote-human",
+      env: {},
+      remoteAddress: "198.51.100.7",
+    });
+    const spoofedRes = await spoofedHttp(new Request("http://127.0.0.1:4100/api/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-proto": "https",
+      },
+      body: JSON.stringify({ name: "earl", password: "pw" }),
+    }));
+    expect(spoofedRes.status).toBe(200);
+    for (const c of spoofedRes.headers.getSetCookie()) expect(c).not.toMatch(/;\s*Secure\b/i);
   });
 });
 

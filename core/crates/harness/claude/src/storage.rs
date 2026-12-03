@@ -26,6 +26,17 @@ pub struct ClaudeRuntimeLaunch {
     pub hook_pids_json: Option<String>,
 }
 
+/// Initial cursor and file-identity seeds applied atomically on first row insertion.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeRuntimeInitialCursors {
+    pub hook_cursor: i64,
+    pub hook_file_id: Option<String>,
+    pub transcript_cursor: i64,
+    pub transcript_file_id: Option<String>,
+    pub message_delta_cursor: i64,
+    pub message_delta_file_id: Option<String>,
+}
+
 /// One row from `claude_runtime_state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeRuntimeState {
@@ -41,6 +52,9 @@ pub struct ClaudeRuntimeState {
     pub hook_cursor: i64,
     pub transcript_cursor: i64,
     pub message_delta_cursor: i64,
+    pub hook_file_id: Option<String>,
+    pub transcript_file_id: Option<String>,
+    pub message_delta_file_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -92,6 +106,9 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
                     hook_cursor INTEGER NOT NULL DEFAULT 0,
                     transcript_cursor INTEGER NOT NULL DEFAULT 0,
                     message_delta_cursor INTEGER NOT NULL DEFAULT 0,
+                    hook_file_id TEXT,
+                    transcript_file_id TEXT,
+                    message_delta_file_id TEXT,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 )",
@@ -103,6 +120,16 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
             .await?;
         self.ensure_column("claude_runtime_state", "hook_pids_json", "TEXT")
             .await?;
+        self.ensure_column("claude_runtime_state", "hook_file_id", "TEXT")
+            .await?;
+        self.ensure_column("claude_runtime_state", "transcript_file_id", "TEXT")
+            .await?;
+        self.ensure_column("claude_runtime_state", "message_delta_file_id", "TEXT")
+            .await?;
+        self.ensure_column("claude_runtime_state", "configured_model", "TEXT")
+            .await?;
+        self.ensure_column("claude_runtime_state", "configured_effort", "TEXT")
+            .await?;
         Ok(())
     }
 
@@ -110,6 +137,18 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
     /// does not erase revive progress. When a launch already has an exact native `--resume` id,
     /// persist it immediately as that Nexus runtime's opaque provider correlation hint.
     pub async fn upsert_launch(&self, launch: ClaudeRuntimeLaunch) -> Result<(), NexusError> {
+        self.upsert_launch_with_initial_cursors(launch, ClaudeRuntimeInitialCursors::default())
+            .await
+    }
+
+    /// Atomically insert a new launch row with its initial EOF cursors and file identities, or
+    /// refresh launch metadata on conflict without overwriting existing cursors or file identities.
+    /// A failed first-attach seed leaves no zero-cursor row behind.
+    pub async fn upsert_launch_with_initial_cursors(
+        &self,
+        launch: ClaudeRuntimeLaunch,
+        initial: ClaudeRuntimeInitialCursors,
+    ) -> Result<(), NexusError> {
         self.ensure_schema().await?;
         let ts = now();
         self.store
@@ -117,11 +156,14 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
             .execute(
                 "INSERT INTO claude_runtime_state (
                     runtime_id, bridge_dir, claude_session_id, transcript_path, launch_cwd,
-                    tmux_socket, tmux_session, bridge_pid, hook_pids_json, hook_cursor,
-                    transcript_cursor, message_delta_cursor, created_at, updated_at
-                ) VALUES (?1, ?2, NULL, ?3, ?4, NULL, NULL, ?5, ?6, 0, 0, 0, ?7, ?7)
+                    tmux_socket, tmux_session, bridge_pid, hook_pids_json,
+                    hook_cursor, transcript_cursor, message_delta_cursor,
+                    hook_file_id, transcript_file_id, message_delta_file_id,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
                 ON CONFLICT(runtime_id) DO UPDATE SET
                     bridge_dir = excluded.bridge_dir,
+                    claude_session_id = COALESCE(excluded.claude_session_id, claude_session_id),
                     transcript_path = COALESCE(excluded.transcript_path, transcript_path),
                     launch_cwd = excluded.launch_cwd,
                     bridge_pid = excluded.bridge_pid,
@@ -130,22 +172,28 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
                 params![
                     launch.runtime_id.0.clone(),
                     path_to_text(&launch.bridge_dir),
+                    launch.claude_session_id.clone(),
                     launch.transcript_path.as_deref().map(path_to_text),
                     path_to_text(&launch.launch_cwd),
                     launch.bridge_pid.map(i64::from),
                     launch.hook_pids_json,
+                    initial.hook_cursor.max(0),
+                    initial.transcript_cursor.max(0),
+                    initial.message_delta_cursor.max(0),
+                    initial.hook_file_id,
+                    initial.transcript_file_id,
+                    initial.message_delta_file_id,
                     ts,
                 ],
             )
             .await
             .map_err(store_err)?;
         if let Some(claude_session_id) = launch.claude_session_id.as_deref() {
-            self.set_claude_session(
-                &launch.runtime_id,
-                claude_session_id,
-                launch.transcript_path.clone(),
-            )
-            .await?;
+            if self.store.has_split_authority() {
+                IdentitySessions::new(self.store)
+                    .set_native_resume_key(&launch.runtime_id.0, claude_session_id)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -365,6 +413,37 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
         transcript_cursor: Option<i64>,
         message_delta_cursor: Option<i64>,
     ) -> Result<(), NexusError> {
+        self.set_cursors_with_tracking(
+            runtime_id,
+            hook_cursor,
+            false,
+            None,
+            transcript_cursor,
+            false,
+            None,
+            message_delta_cursor,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// Persist cursors together with file identities. When `reset_*` is `true` (explicit file
+    /// truncation or inode replacement), the cursor may move backwards to the new offset.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_cursors_with_tracking(
+        &self,
+        runtime_id: &SessionId,
+        hook_cursor: Option<i64>,
+        reset_hook: bool,
+        hook_file_id: Option<&str>,
+        transcript_cursor: Option<i64>,
+        reset_transcript: bool,
+        transcript_file_id: Option<&str>,
+        message_delta_cursor: Option<i64>,
+        reset_message_delta: bool,
+        message_delta_file_id: Option<&str>,
+    ) -> Result<(), NexusError> {
         self.ensure_schema().await?;
         self.store
             .conn
@@ -372,26 +451,35 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
                 "UPDATE claude_runtime_state
                  SET hook_cursor = CASE
                          WHEN ?2 IS NULL THEN hook_cursor
-                         WHEN ?2 > hook_cursor THEN ?2
+                         WHEN ?3 != 0 OR ?2 > hook_cursor THEN ?2
                          ELSE hook_cursor
                      END,
+                     hook_file_id = COALESCE(?4, hook_file_id),
                      transcript_cursor = CASE
-                         WHEN ?3 IS NULL THEN transcript_cursor
-                         WHEN ?3 > transcript_cursor THEN ?3
+                         WHEN ?5 IS NULL THEN transcript_cursor
+                         WHEN ?6 != 0 OR ?5 > transcript_cursor THEN ?5
                          ELSE transcript_cursor
                      END,
+                     transcript_file_id = COALESCE(?7, transcript_file_id),
                      message_delta_cursor = CASE
-                         WHEN ?4 IS NULL THEN message_delta_cursor
-                         WHEN ?4 > message_delta_cursor THEN ?4
+                         WHEN ?8 IS NULL THEN message_delta_cursor
+                         WHEN ?9 != 0 OR ?8 > message_delta_cursor THEN ?8
                          ELSE message_delta_cursor
                      END,
-                     updated_at = ?5
+                     message_delta_file_id = COALESCE(?10, message_delta_file_id),
+                     updated_at = ?11
                  WHERE runtime_id = ?1",
                 params![
                     runtime_id.0.clone(),
                     hook_cursor,
+                    if reset_hook { 1i64 } else { 0i64 },
+                    hook_file_id,
                     transcript_cursor,
+                    if reset_transcript { 1i64 } else { 0i64 },
+                    transcript_file_id,
                     message_delta_cursor,
+                    if reset_message_delta { 1i64 } else { 0i64 },
+                    message_delta_file_id,
                     now(),
                 ],
             )
@@ -412,7 +500,9 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
             .query(
                 "SELECT runtime_id, bridge_dir, claude_session_id, transcript_path, launch_cwd,
                     tmux_socket, tmux_session, bridge_pid, hook_pids_json, hook_cursor,
-                    transcript_cursor, message_delta_cursor, created_at, updated_at
+                    transcript_cursor, message_delta_cursor,
+                    hook_file_id, transcript_file_id, message_delta_file_id,
+                    created_at, updated_at
                  FROM claude_runtime_state
                  WHERE runtime_id = ?1",
                 params![runtime_id.0.clone()],
@@ -437,13 +527,16 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
         if !self.table_exists().await? {
             return Ok(Vec::new());
         }
+        self.ensure_schema().await?;
         let mut rows = self
             .store
             .conn
             .query(
                 "SELECT runtime_id, bridge_dir, claude_session_id, transcript_path, launch_cwd,
                     tmux_socket, tmux_session, bridge_pid, hook_pids_json, hook_cursor,
-                    transcript_cursor, message_delta_cursor, created_at, updated_at
+                    transcript_cursor, message_delta_cursor,
+                    hook_file_id, transcript_file_id, message_delta_file_id,
+                    created_at, updated_at
                  FROM claude_runtime_state
                  WHERE claude_session_id IS NULL OR claude_session_id = ''
                  ORDER BY created_at, runtime_id",
@@ -505,7 +598,9 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
             .query(
                 "SELECT runtime_id, bridge_dir, claude_session_id, transcript_path, launch_cwd,
                     tmux_socket, tmux_session, bridge_pid, hook_pids_json, hook_cursor,
-                    transcript_cursor, message_delta_cursor, created_at, updated_at
+                    transcript_cursor, message_delta_cursor,
+                    hook_file_id, transcript_file_id, message_delta_file_id,
+                    created_at, updated_at
                  FROM claude_runtime_state
                  WHERE claude_session_id = ?1
                  ORDER BY created_at",
@@ -518,6 +613,64 @@ impl<'a> ClaudeRuntimeStateRepo<'a> {
             out.push(row_to_state(&row)?);
         }
         Ok(out)
+    }
+
+    /// Persist per-agent configured `--model` and/or `--effort` flags for headed Claude revive.
+    /// When `replace_effort` is `false`, a `None` effort preserves any existing persisted effort;
+    /// when `true`, `effort` replaces the persisted value (clearing it if `None`).
+    pub async fn set_configured_model_effort(
+        &self,
+        runtime_id: &SessionId,
+        model: Option<&str>,
+        effort: Option<&str>,
+        replace_effort: bool,
+    ) -> Result<(), NexusError> {
+        self.ensure_schema().await?;
+        self.store
+            .conn
+            .execute(
+                "UPDATE claude_runtime_state
+                 SET configured_model = COALESCE(?2, configured_model),
+                     configured_effort = CASE
+                         WHEN ?4 != 0 THEN ?3
+                         ELSE COALESCE(?3, configured_effort)
+                     END,
+                     updated_at = ?5
+                 WHERE runtime_id = ?1",
+                params![
+                    runtime_id.0.clone(),
+                    model,
+                    effort,
+                    if replace_effort { 1i64 } else { 0i64 },
+                    now(),
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Read persisted per-agent `(configured_model, configured_effort)` for headed Claude revive.
+    pub async fn find_configured_model_effort(
+        &self,
+        runtime_id: &SessionId,
+    ) -> Result<(Option<String>, Option<String>), NexusError> {
+        self.ensure_schema().await?;
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT configured_model, configured_effort
+                 FROM claude_runtime_state
+                 WHERE runtime_id = ?1",
+                params![runtime_id.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok((None, None));
+        };
+        Ok((get_opt_text(&row, 0)?, get_opt_text(&row, 1)?))
     }
 
     /// Delete the Claude sidecar state for a runtime id.
@@ -589,8 +742,11 @@ fn row_to_state(row: &libsql::Row) -> Result<ClaudeRuntimeState, NexusError> {
         hook_cursor: get_opt_int(row, 9)?.unwrap_or(0),
         transcript_cursor: get_opt_int(row, 10)?.unwrap_or(0),
         message_delta_cursor: get_opt_int(row, 11)?.unwrap_or(0),
-        created_at: get_opt_int(row, 12)?.unwrap_or(0),
-        updated_at: get_opt_int(row, 13)?.unwrap_or(0),
+        hook_file_id: get_opt_text(row, 12)?,
+        transcript_file_id: get_opt_text(row, 13)?,
+        message_delta_file_id: get_opt_text(row, 14)?,
+        created_at: get_opt_int(row, 15)?.unwrap_or(0),
+        updated_at: get_opt_int(row, 16)?.unwrap_or(0),
     })
 }
 

@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::TranscriptEvent;
+use crate::{sanitize_tool_value, TranscriptEvent};
 
 /// Parse one line of a claude session JSONL transcript into zero or more `TranscriptEvent`s, each
 /// carrying an `AgentUpdateKind` wire string + `data` payload identical to the ACP `translate`
@@ -30,7 +30,7 @@ pub fn parse_claude_line(line: &str) -> Vec<TranscriptEvent> {
                         "status": if failed { "failed" } else { "completed" },
                     });
                     if let Some(content) = item.get("content") {
-                        data["output"] = sanitized(content.clone());
+                        data["output"] = sanitize_tool_value(content.clone());
                     }
                     out.push(TranscriptEvent {
                         kind: "tool_call".into(),
@@ -78,7 +78,7 @@ pub fn parse_claude_line(line: &str) -> Vec<TranscriptEvent> {
                                 "status": "in_progress",
                             });
                             if let Some(input) = item.get("input") {
-                                data["input"] = sanitized(input.clone());
+                                data["input"] = sanitize_tool_value(input.clone());
                             }
                             out.push(TranscriptEvent {
                                 kind: "tool_call".into(),
@@ -103,32 +103,6 @@ pub fn parse_claude_line(line: &str) -> Vec<TranscriptEvent> {
         _ => {}
     }
     out
-}
-
-/// Byte ceiling above which a string field is replaced with [`OMITTED`] — mirrors
-/// `nexus-acp-stream`'s cutoff so a multi-MB Write payload never reaches the event sink.
-const MAX_FIELD_BYTES: usize = 8 * 1024;
-
-/// Placeholder substituted for an oversized / base64 string field.
-const OMITTED: &str = "[omitted]";
-
-/// Recursively replace oversized or `data:…;base64,` string fields with [`OMITTED`]
-/// (same semantics as `nexus-acp-stream::sanitized`).
-fn sanitized(v: Value) -> Value {
-    match v {
-        Value::String(s) => {
-            if s.len() > MAX_FIELD_BYTES || s.starts_with("data:") && s.contains(";base64,") {
-                Value::String(OMITTED.into())
-            } else {
-                Value::String(s)
-            }
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(sanitized).collect()),
-        Value::Object(obj) => {
-            Value::Object(obj.into_iter().map(|(k, v)| (k, sanitized(v))).collect())
-        }
-        other => other,
-    }
 }
 
 /// First text chunk from a message's `content` array (used for user lines).

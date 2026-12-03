@@ -1,0 +1,1549 @@
+import { createServer, type Server } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { AddressInfo } from "node:net";
+import type { Client } from "@libsql/client";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import { handle } from "@server/api/router";
+import { GatewayError, type CommandIntentSender, type GatewayCallerIdentity } from "@server/api/http";
+import { COMMAND_KINDS } from "@server/command/ingress";
+import { applyCanonicalProjection, type CanonicalProjectionEvent } from "@server/projection/apply";
+import {
+  canonicalDmHistory,
+  canonicalThreadHeader,
+  canonicalThreadHistory,
+  canonicalThreadMembers,
+} from "@server/read/canonical";
+import { GatewayChangeBus } from "@server/store/changeBus";
+import { createGatewayStore } from "@server/store/client";
+import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
+import { PeerBusBridge } from "./busBridge";
+import { PeerLinkManager } from "./manager";
+import { PEER_WS_PATH } from "./protocol";
+
+interface LocalThreadState {
+  threadId: string;
+  name: string;
+  members: Set<string>;
+}
+
+interface BusNodeHarness {
+  name: string;
+  operatorName: string;
+  db: Client;
+  bus: GatewayChangeBus;
+  manager: PeerLinkManager;
+  bridge: PeerBusBridge;
+  commands: CommandIntentSender;
+  threads: Map<string, LocalThreadState>;
+  receivedDms: Array<{
+    to: string;
+    toAgentId?: string;
+    from: string;
+    body: string;
+    caller?: GatewayCallerIdentity;
+    metadata?: Record<string, unknown>;
+  }>;
+  threadCommandCallers: Array<{
+    kind: string;
+    thread: string;
+    caller?: GatewayCallerIdentity;
+  }>;
+  server: Server;
+  url: string;
+  port: number;
+  startServer: (port?: number) => Promise<void>;
+  stopServer: () => Promise<void>;
+  close: () => Promise<void>;
+}
+
+const harnesses: BusNodeHarness[] = [];
+
+afterEach(async () => {
+  while (harnesses.length > 0) {
+    const h = harnesses.pop()!;
+    await h.close().catch(() => undefined);
+  }
+});
+
+async function createBusNode(
+  name: string,
+  operatorName: string,
+  options: { allowTalkMode?: boolean } = {},
+): Promise<BusNodeHarness> {
+  const folder = await mkdtemp(join(tmpdir(), `nexus-peer-bus-${name}-`));
+  const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  const bus = new GatewayChangeBus();
+  const threads = new Map<string, LocalThreadState>();
+  const receivedDms: BusNodeHarness["receivedDms"] = [];
+  const threadCommandCallers: BusNodeHarness["threadCommandCallers"] = [];
+  const seenIdempotencyKeys = new Map<string, string>();
+  let seq = 0;
+  let msgSeq = 0;
+
+  const manager = new PeerLinkManager({
+    db: () => db,
+    localNodeName: name,
+    ...(options.allowTalkMode !== undefined ? { allowTalkMode: options.allowTalkMode } : {}),
+    changeBus: bus,
+    reconnectInitialMs: 60,
+    reconnectMaxMs: 150,
+    pingIntervalMs: 5_000,
+    rosterDebounceMs: 15,
+  });
+  await manager.start();
+
+  // Simulated local daemon command worker that commits canonical projection events
+  // and runs `bridge.onLocalMessageAccepted` inside `afterReceipt`, matching headless.ts.
+  let bridge!: PeerBusBridge;
+  const projectEvent = async (
+    kind: CanonicalProjectionEvent["kind"],
+    payload: Record<string, unknown>,
+  ): Promise<void> => {
+    seq += 1;
+    const event: CanonicalProjectionEvent = {
+      version: 1,
+      daemonEpoch: `epoch_${name}`,
+      seq,
+      eventId: `ev_${name}_${seq}`,
+      occurredAt: Date.now(),
+      kind,
+      payload,
+    };
+    const applied = await applyCanonicalProjection(db, event);
+    if (applied === "applied" && kind === "message.accepted") {
+      await bridge.onLocalMessageAccepted(event);
+    }
+  };
+
+  const commands: CommandIntentSender = {
+    async submit<T = unknown>(
+      kind: string,
+      req: unknown,
+      caller?: GatewayCallerIdentity,
+      opts?: { idempotencyKey?: string },
+    ): Promise<T> {
+      const p = (req ?? {}) as Record<string, unknown>;
+      if (kind === COMMAND_KINDS.threadCreate) {
+        const threadName = String(p.name ?? "");
+        threadCommandCallers.push({ kind, thread: threadName, caller });
+        if (threads.has(threadName)) {
+          throw new GatewayError(409, `thread already exists: ${threadName}`);
+        }
+        const threadId = `th_${name}_${threadName}`;
+        const members = new Set<string>();
+        if (caller?.name) members.add(caller.name);
+        for (const m of Array.isArray(p.members) ? p.members : []) {
+          if (typeof m === "string" && m.trim()) members.add(m.trim());
+        }
+        threads.set(threadName, { threadId, name: threadName, members });
+        await projectEvent("thread.declared", { threadId, name: threadName, createdAt: Date.now() });
+        await projectEvent("thread.membership.changed", {
+          threadId,
+          name: threadName,
+          members: [...members],
+        });
+        return null as T;
+      }
+
+      if (kind === COMMAND_KINDS.threadAddMember) {
+        const threadName = String(p.name ?? "");
+        const member = String(p.member ?? "");
+        threadCommandCallers.push({ kind, thread: threadName, caller });
+        const row = threads.get(threadName);
+        if (!row) throw new GatewayError(404, `thread not found: ${threadName}`);
+        if (typeof p.expectedThreadId === "string" && p.expectedThreadId !== row.threadId) {
+          throw new GatewayError(409, `expectedThreadId mismatch: ${p.expectedThreadId}`);
+        }
+        row.members.add(member);
+        await projectEvent("thread.membership.changed", {
+          threadId: row.threadId,
+          name: threadName,
+          members: [...row.members],
+        });
+        return null as T;
+      }
+
+      if (kind === COMMAND_KINDS.threadRemoveMember) {
+        const threadName = String(p.name ?? "");
+        const member = String(p.member ?? "");
+        threadCommandCallers.push({ kind, thread: threadName, caller });
+        const row = threads.get(threadName);
+        if (!row) throw new GatewayError(404, `thread not found: ${threadName}`);
+        if (typeof p.expectedThreadId === "string" && p.expectedThreadId !== row.threadId) {
+          throw new GatewayError(409, `expectedThreadId mismatch: ${p.expectedThreadId}`);
+        }
+        row.members.delete(member);
+        await projectEvent("thread.membership.changed", {
+          threadId: row.threadId,
+          name: threadName,
+          members: [...row.members],
+        });
+        return null as T;
+      }
+
+      if (kind === COMMAND_KINDS.messagePostSend) {
+        const sendReq = req as SendRequest & { expectedThreadId?: string };
+        const idemKey = opts?.idempotencyKey ?? sendReq.idempotencyKey;
+        if (idemKey && seenIdempotencyKeys.has(idemKey)) {
+          return { messageId: seenIdempotencyKeys.get(idemKey)! } as T;
+        }
+        msgSeq += 1;
+        const messageId = `m_${name}_${msgSeq}`;
+        const fromName = caller?.name ?? operatorName;
+        const createdAt = Date.now();
+
+        if (sendReq.to.verb === "post") {
+          const row = threads.get(sendReq.to.thread);
+          if (!row) throw new GatewayError(404, `thread not found: ${sendReq.to.thread}`);
+          if (sendReq.expectedThreadId && sendReq.expectedThreadId !== row.threadId) {
+            throw new GatewayError(409, `expectedThreadId mismatch: ${sendReq.expectedThreadId}`);
+          }
+          if (idemKey) seenIdempotencyKeys.set(idemKey, messageId);
+          await projectEvent("message.accepted", {
+            messageId,
+            scope: "thread",
+            fromName,
+            fromAgentId: caller?.agentId,
+            toName: row.name,
+            threadId: row.threadId,
+            summary: sendReq.summary,
+            body: sendReq.body,
+            mention: sendReq.mention ?? [],
+            metadata: sendReq.metadata ?? {},
+            provenance: {
+              from: fromName,
+              kind: caller?.kind ?? Kind.Human,
+              locality: caller?.locality ?? Locality.Local,
+              thread: row.name,
+            },
+            createdAt,
+          });
+          return { messageId } as T;
+        }
+
+        if (sendReq.to.verb === "dm") {
+          const targetAgentId = sendReq.to.agentId;
+          const targetName = sendReq.to.name;
+          // Resolve local identity if present; otherwise accept qualified remote `name@node`
+          // (matching `nexus-bus` router.rs) or reject with 404.
+          let resolvedName = targetName;
+          let resolvedAgentId = targetAgentId;
+          if (targetAgentId) {
+            const byId = await db.execute({
+              sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+              args: [targetAgentId],
+            });
+            if (byId.rows[0]) {
+              resolvedAgentId = String(byId.rows[0].agent_id);
+              resolvedName = String(byId.rows[0].name);
+            } else {
+              throw new GatewayError(404, `agent not found: ${targetAgentId}`);
+            }
+          } else if (targetName) {
+            const byName = await db.execute({
+              sql: "SELECT agent_id, name FROM identities WHERE name = ? LIMIT 1",
+              args: [targetName],
+            });
+            if (byName.rows[0]) {
+              resolvedAgentId = String(byName.rows[0].agent_id);
+              resolvedName = String(byName.rows[0].name);
+            } else if (!targetName.includes("@") && targetName !== "operator") {
+              throw new GatewayError(404, `member not found: ${targetName}`);
+            }
+          }
+          if (idemKey) seenIdempotencyKeys.set(idemKey, messageId);
+          receivedDms.push({
+            to: resolvedName ?? resolvedAgentId ?? "unknown",
+            toAgentId: sendReq.to.agentId,
+            from: fromName,
+            body: sendReq.body,
+            caller,
+            metadata: sendReq.metadata,
+          });
+          await projectEvent("message.accepted", {
+            messageId,
+            scope: "dm",
+            fromName,
+            fromAgentId: caller?.agentId,
+            toName: resolvedName,
+            toAgentId: resolvedAgentId,
+            summary: sendReq.summary,
+            body: sendReq.body,
+            mention: sendReq.mention ?? [],
+            metadata: sendReq.metadata ?? {},
+            provenance: {
+              from: fromName,
+              kind: caller?.kind ?? Kind.Agent,
+              locality: caller?.locality ?? Locality.Local,
+            },
+            createdAt,
+          });
+          return { messageId } as T;
+        }
+      }
+
+      throw new GatewayError(500, `unhandled test command: ${kind}`);
+    },
+  };
+
+  bridge = new PeerBusBridge({
+    manager,
+    db: () => db,
+    commands,
+    changeBus: bus,
+    localOperatorName: () => operatorName,
+  });
+  bridge.register();
+
+  const makeServer = () => {
+    const srv = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    srv.on("upgrade", (req, socket, head) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (pathname === PEER_WS_PATH) {
+        void manager.handleUpgrade(req, socket, head);
+        return;
+      }
+      socket.destroy();
+    });
+    return srv;
+  };
+
+  const harness: BusNodeHarness = {
+    name,
+    operatorName,
+    db,
+    bus,
+    manager,
+    bridge,
+    commands,
+    threads,
+    receivedDms,
+    threadCommandCallers,
+    server: makeServer(),
+    url: "",
+    port: 0,
+    async startServer(port = 0) {
+      if (harness.server.listening) return;
+      harness.server = makeServer();
+      await new Promise<void>((resolve, reject) => {
+        harness.server.once("error", reject);
+        harness.server.listen(port, "127.0.0.1", () => {
+          harness.server.removeListener("error", reject);
+          resolve();
+        });
+      });
+      const addr = harness.server.address() as AddressInfo;
+      harness.port = addr.port;
+      harness.url = `http://127.0.0.1:${addr.port}`;
+    },
+    async stopServer() {
+      if (!harness.server.listening) return;
+      await new Promise<void>((resolve) => harness.server.close(() => resolve()));
+    },
+    async close() {
+      await manager.stop();
+      await harness.stopServer();
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    },
+  };
+  await harness.startServer();
+  harnesses.push(harness);
+  return harness;
+}
+
+async function seedLocalAgent(
+  db: Client,
+  agent: { agentId: string; name: string; harness?: string; status?: string },
+): Promise<void> {
+  const now = Date.now();
+  await db.execute({
+    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+          VALUES (?, ?, ?, 'agent', 'agent', ?, ?)`,
+    args: [
+      agent.agentId,
+      agent.name,
+      "earl",
+      JSON.stringify({ kind: "local.agent", defaultHarness: agent.harness ?? "claude" }),
+      now,
+    ],
+  });
+  await db.execute({
+    sql: `INSERT INTO runtime_descriptors
+          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
+          VALUES (?, ?, ?, ?, 'headless', 'acp', '/workspace', ?, ?)`,
+    args: [
+      `rt_${agent.agentId}`,
+      agent.agentId,
+      `s_${agent.agentId}`,
+      agent.harness ?? "claude",
+      agent.status ?? "online",
+      now,
+    ],
+  });
+}
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`condition not met within ${timeoutMs}ms`);
+}
+
+function routerDepsFor(node: BusNodeHarness) {
+  return {
+    db: async () => {
+      throw new Error("legacy read DB should not be queried");
+    },
+    canonicalDb: () => node.db,
+    commands: node.commands,
+    peerLinks: () => node.manager,
+    peerBus: () => node.bridge,
+  };
+}
+
+function humanCaller(name: string): GatewayCallerIdentity {
+  return {
+    id: `human:${name}`,
+    name,
+    project: "default",
+    kind: Kind.Human,
+    locality: Locality.Local,
+    tier: Tier.Admin,
+    sessionId: "local-operator",
+    runtimeId: "local-operator",
+    credentialFacet: "local",
+  };
+}
+
+async function connectPair(
+  desk: BusNodeHarness,
+  box2: BusNodeHarness,
+  mode: "owner" | "talk" = "owner",
+): Promise<void> {
+  const inbound = await box2.manager.createInboundLink("desk", undefined, mode);
+  await desk.manager.addOutboundLink("box2", box2.url, inbound.token, mode);
+  await waitFor(() => desk.manager.isPeerConnected("box2") && box2.manager.isPeerConnected("desk"));
+  await box2.manager.syncLocalRosterNow(true);
+  await desk.manager.syncLocalRosterNow(true);
+}
+
+describe("PeerBusBridge (two-node shared channels, membership sync, and name@node DMs)", () => {
+  it("auto-shares a thread when adding a remote agent, mirrors posts bidirectionally without loops, and syncs member removal", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2);
+
+    await waitFor(async () => {
+      const members = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      return members.rows.length === 1;
+    });
+
+    // 1. Create #remote locally on desk, then add remote agent `claude@box2` via REST.
+    const createRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { name: "remote" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(createRes.status).toBe(201);
+
+    const addMemberRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/threads/remote/members",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { member: "claude@box2" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(addMemberRes.status).toBe(201);
+
+    // Desk thread lists `claude@box2` with remote presence; box2 auto-created #remote and added `claude`.
+    const deskMembers = await canonicalThreadMembers(desk.db, "remote");
+    expect(deskMembers?.members).toContain("claude@box2");
+    const deskHeader = await canonicalThreadHeader(desk.db, "remote");
+    const remoteHeaderMember = deskHeader?.members.find((m) => m.name === "claude@box2");
+    expect(remoteHeaderMember).toMatchObject({
+      name: "claude@box2",
+      kind: "trusted.agent",
+      agent: "claude",
+      presence: "online",
+    });
+
+    const box2Members = await canonicalThreadMembers(box2.db, "remote");
+    expect(box2Members?.members).toContain("claude");
+
+    const sharedList = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/links/box2/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+      },
+      routerDepsFor(desk),
+    );
+    expect(sharedList.status).toBe(200);
+    expect((sharedList.body as { threads: Array<{ threadName: string }> }).threads.map((t) => t.threadName)).toEqual([
+      "remote",
+    ]);
+
+    // 2. Earl posts in #remote on desk -> mirrors to box2 as `earl@desk` and NEVER loops back.
+    const postRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread: "remote" }, body: "hello from desk" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(postRes.status).toBe(201);
+
+    await waitFor(async () => {
+      const page = await canonicalThreadHistory(box2.db, "remote", { limit: 20 });
+      return page.rows.some((r) => r.body === "hello from desk");
+    });
+
+    // Give any buggy echo ample time to arrive and confirm exact single copy on each side.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const box2AfterDeskPost = await canonicalThreadHistory(box2.db, "remote", { limit: 20 });
+    expect(box2AfterDeskPost.rows).toHaveLength(1);
+    expect(box2AfterDeskPost.rows[0]).toMatchObject({
+      from: "earl@desk",
+      body: "hello from desk",
+    });
+    const deskAfterDeskPost = await canonicalThreadHistory(desk.db, "remote", { limit: 20 });
+    expect(deskAfterDeskPost.rows).toHaveLength(1);
+
+    // 3. Claude replies in #remote on box2 via proved REST post -> mirrors back to desk as `claude@box2`, zero loop.
+    const replyRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: {
+          id: "agent:a_box2_claude",
+          name: "claude",
+          agentId: "a_box2_claude",
+          project: "default",
+          kind: Kind.Agent,
+          locality: Locality.Local,
+          tier: Tier.Agent,
+        },
+        body: { to: { verb: "post", thread: "remote" }, body: "reply from box2 claude" },
+      },
+      routerDepsFor(box2),
+    );
+    expect(replyRes.status).toBe(201);
+
+    await waitFor(async () => {
+      const page = await canonicalThreadHistory(desk.db, "remote", { limit: 20 });
+      return page.rows.some((r) => r.body === "reply from box2 claude");
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const deskAfterReply = await canonicalThreadHistory(desk.db, "remote", { limit: 20 });
+    expect(deskAfterReply.rows).toHaveLength(2);
+    expect(deskAfterReply.rows[1]).toMatchObject({
+      from: "claude@box2",
+      body: "reply from box2 claude",
+    });
+    const box2AfterReply = await canonicalThreadHistory(box2.db, "remote", { limit: 20 });
+    expect(box2AfterReply.rows).toHaveLength(2);
+
+    // 4. Legacy `bus.deliver` thread frames are refused even on a shared thread, and duplicate
+    //    scoped `bus.thread.deliver` RPC calls with the same `deliveryId` are idempotently ignored.
+    const deskRemoteThreadId = desk.threads.get("remote")!.threadId;
+    const box2RemoteThreadId = box2.threads.get("remote")!.threadId;
+    desk.manager.sendBusDeliver("box2", {
+      deliveryId: "legacy_thread_bypass_1",
+      kind: "thread",
+      originNode: "desk",
+      via: ["desk"],
+      payload: {
+        thread: "remote",
+        from: "earl",
+        fromQualified: "earl@desk",
+        body: "legacy-bypass-must-not-deliver",
+        createdAt: Date.now(),
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const box2AfterLegacy = await canonicalThreadHistory(box2.db, "remote", { limit: 20 });
+    expect(box2AfterLegacy.rows.some((r) => r.body === "legacy-bypass-must-not-deliver")).toBe(false);
+
+    // Missing `expectedRemoteThreadId` or `originThreadId` on `bus.thread.deliver` must fail closed (409).
+    await expect(
+      desk.manager.callRpc("box2", "bus.thread.deliver", {
+        deliveryId: "missing_ids_1",
+        originNode: "desk",
+        via: ["desk"],
+        thread: "remote",
+        from: "earl",
+        body: "missing-ids-must-fail",
+      }),
+    ).rejects.toMatchObject({ code: "thread_identity_mismatch", status: 409 });
+
+    const dupPayload = {
+      deliveryId: "dup_delivery_1",
+      originNode: "desk",
+      via: ["desk"],
+      thread: "remote",
+      originThreadId: deskRemoteThreadId,
+      expectedRemoteThreadId: box2RemoteThreadId,
+      from: "earl",
+      fromQualified: "earl@desk",
+      body: "dedupe-check",
+      createdAt: Date.now(),
+    };
+    const firstDup = await desk.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "box2",
+      "bus.thread.deliver",
+      dupPayload,
+    );
+    const secondDup = await desk.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "box2",
+      "bus.thread.deliver",
+      dupPayload,
+    );
+    expect(firstDup.messageId).toBe(secondDup.messageId);
+    const box2AfterDup = await canonicalThreadHistory(box2.db, "remote", { limit: 20 });
+    expect(box2AfterDup.rows.filter((r) => r.body === "dedupe-check")).toHaveLength(1);
+
+    // 5. Removing `claude@box2` from #remote on desk syncs removal to box2.
+    const removeRes = await handle(
+      {
+        method: "DELETE",
+        path: "/api/v1/threads/remote/members/claude@box2",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+      },
+      routerDepsFor(desk),
+    );
+    expect(removeRes.status).toBe(200);
+    expect((await canonicalThreadMembers(desk.db, "remote"))?.members).not.toContain("claude@box2");
+    expect((await canonicalThreadMembers(box2.db, "remote"))?.members).not.toContain("claude");
+  });
+
+  it("enforces border isolation: unshared local threads never mirror and reject forged inbound frames", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await connectPair(desk, box2);
+
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "private" },
+      humanCaller("earl"),
+    );
+    await box2.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "private" },
+      humanCaller("operator"),
+    );
+
+    // Outbound post in unshared #private must NOT cross the link.
+    await desk.commands.submit(
+      COMMAND_KINDS.messagePostSend,
+      { to: { verb: "post", thread: "private" }, body: "local-only secret" },
+      humanCaller("earl"),
+    );
+
+    // Forged inbound `bus.deliver` targeting unshared #private on box2 must be dropped.
+    desk.manager.sendBusDeliver("box2", {
+      deliveryId: "forged_private_1",
+      kind: "thread",
+      originNode: "desk",
+      via: ["desk"],
+      payload: {
+        thread: "private",
+        from: "earl",
+        fromQualified: "earl@desk",
+        body: "forged injection",
+        createdAt: Date.now(),
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const box2Private = await canonicalThreadHistory(box2.db, "private", { limit: 20 });
+    expect(box2Private.rows).toHaveLength(0);
+
+    // Attempting to share `"private"` when box2 ALREADY has an unshared local `"private"` thread
+    // MUST be rejected (409 unapproved_thread_collision) — never enroll a colliding local name!
+    const collideShare = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/box2/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { thread: "private" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(collideShare.status).toBe(409);
+
+    // Explicit share & unshare on a fresh non-colliding thread succeeds and pins immutable thread_id.
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "team-sync" },
+      humanCaller("earl"),
+    );
+    const shareRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/box2/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { thread: "team-sync" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(shareRes.status).toBe(201);
+
+    // Deleting & recreating `team-sync` on box2 with a new immutable thread_id breaks the old share!
+    await box2.db.execute("UPDATE threads SET thread_id = 'th_box2_recreated' WHERE name = 'team-sync'");
+    await expect(
+      desk.manager.callRpc("box2", "bus.thread.deliver", {
+        deliveryId: "post_after_recreate",
+        originNode: "desk",
+        via: ["desk"],
+        thread: "team-sync",
+        from: "earl",
+        body: "must not attach to recreated thread",
+      }),
+    ).rejects.toMatchObject({ code: "thread_identity_mismatch", status: 409 });
+
+    const unshareRes = await handle(
+      {
+        method: "DELETE",
+        path: "/api/v1/links/box2/threads/team-sync",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+      },
+      routerDepsFor(desk),
+    );
+    expect(unshareRes.status).toBe(200);
+  });
+
+  it("routes name@node DMs bidirectionally (including remote agentId lookup) and fails closed with 503 when disconnected", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2);
+
+    await waitFor(async () => {
+      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      return rows.rows.length === 1;
+    });
+
+    // 1. Unknown peer node fails closed with 404.
+    const unknownRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "dm", name: "claude@unknown" }, body: "should fail" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(unknownRes.status).toBe(404);
+
+    // 2. Earl sends DM to `claude@box2` via REST -> delivered to `claude` on box2 as `earl@desk`.
+    const dmOutRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "dm", name: "claude@box2" }, body: "ping claude" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(dmOutRes.status).toBe(201);
+    expect(box2.receivedDms).toHaveLength(1);
+    expect(box2.receivedDms[0]).toMatchObject({
+      to: "claude",
+      from: "earl@desk",
+      body: "ping claude",
+    });
+    // Inbound cross-node DM MUST carry delegated non-admin identity — NEVER local-operator!
+    expect(isLocalOperatorCaller(box2.receivedDms[0]?.caller)).toBe(false);
+    expect(box2.receivedDms[0]?.caller?.tier).toBe(Tier.Agent);
+    expect(box2.receivedDms[0]?.caller?.locality).toBe(Locality.Trusted);
+
+    // 3. Claude on box2 replies via Gateway REST DM to `earl@desk` -> synchronous end-to-end
+    //    delivery back to desk's local operator `earl`.
+    const replyRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: {
+          id: "agent:a_box2_claude",
+          name: "claude",
+          agentId: "a_box2_claude",
+          project: "default",
+          kind: Kind.Agent,
+          locality: Locality.Local,
+          tier: Tier.Agent,
+        },
+        body: { to: { verb: "dm", name: "earl@desk" }, body: "pong earl" },
+      },
+      routerDepsFor(box2),
+    );
+    expect(replyRes.status).toBe(201);
+
+    await waitFor(async () => {
+      const page = await canonicalDmHistory(desk.db, "claude@box2", "earl", { limit: 20 });
+      return page.rows.some((r) => r.body === "pong earl");
+    });
+
+    // Verify both qualified name AND home-minted `agentId` read the full 2-way DM history cleanly.
+    const byName = await canonicalDmHistory(desk.db, "claude@box2", "earl", { limit: 20 });
+    expect(byName.rows.map((r) => ({ from: r.from, body: r.body }))).toEqual([
+      { from: "earl", body: "ping claude" },
+      { from: "claude@box2", body: "pong earl" },
+    ]);
+    const byAgentId = await canonicalDmHistory(desk.db, "a_box2_claude", "earl", { limit: 20 });
+    expect(byAgentId.rows).toHaveLength(2);
+
+    // Verify no loop back to box2.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(box2.receivedDms).toHaveLength(1); // 1 inbound from earl@desk (outbound went synchronously to desk)
+
+    // 4. Disconnect peer link -> DM and thread member add fail closed with 503 `peer_unreachable`.
+    await box2.manager.stop();
+    await box2.stopServer();
+    await waitFor(() => !desk.manager.isPeerConnected("box2"));
+
+    const downDmRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "dm", name: "claude@box2" }, body: "while down" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(downDmRes.status).toBe(503);
+
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "offline-check" },
+      humanCaller("earl"),
+    );
+    const downMemberRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/threads/offline-check/members",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { member: "claude@box2" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(downMemberRes.status).toBe(503);
+  });
+
+  it("enforces owner-only link mode, rejects null-threadId shares, never falls back an exact agent DM to a human operator, and only compensates local membership changes it actually made", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "earl", { allowTalkMode: true });
+    // Seed an agent on box2 whose display name matches the local operator name (`earl`) to prove
+    // exact agent DM not-found NEVER falls into human/operator insertion!
+    await seedLocalAgent(box2.db, { agentId: "a_earl_bot", name: "earl", harness: "claude" });
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+
+    // 1. Talk-only invite creation rejects owner-only `session.hitl` and `thread.manage` (403).
+    await expect(
+      box2.manager.createInvite({
+        node: "desk",
+        mode: "talk",
+        publicUrl: box2.url,
+        grants: [{ subjectKind: "agent", subjectId: "a_box2_claude", capabilities: ["session.hitl"] }],
+      }),
+    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
+
+    await connectPair(desk, box2, "owner");
+
+    // 2. Incomplete share row (`thread_id IS NULL`) MUST NOT act as consent (409 thread_identity_mismatch).
+    await box2.commands.submit(COMMAND_KINDS.threadCreate, { name: "null-share" }, humanCaller("earl"));
+    await box2.db.execute({
+      sql: "INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, created_at) VALUES ('null-share', 'desk', NULL, ?)",
+      args: [Date.now()],
+    });
+    await expect(
+      desk.manager.callRpc("box2", "bus.thread.deliver", {
+        deliveryId: "null_share_post_1",
+        originNode: "desk",
+        via: ["desk"],
+        thread: "null-share",
+        from: "earl",
+        body: "must reject incomplete share row",
+      }),
+    ).rejects.toMatchObject({ code: "thread_identity_mismatch", status: 409 });
+
+    // 3. Exact agent DM whose authoritative submission throws 404 MUST return 404 and NEVER
+    //    fall back into inserting a human/operator DM (even when agent display name == operator name!).
+    const origSubmit = box2.commands.submit.bind(box2.commands);
+    box2.commands.submit = async <T = unknown>(
+      kind: string,
+      req: unknown,
+      caller?: GatewayCallerIdentity,
+      opts?: { idempotencyKey?: string },
+    ): Promise<T> => {
+      if (kind === COMMAND_KINDS.messagePostSend) {
+        throw new GatewayError(404, "agent runtime vanished before delivery");
+      }
+      return origSubmit<T>(kind, req, caller, opts);
+    };
+    await expect(
+      desk.manager.callRpc("box2", "bus.dm.send", {
+        deliveryId: "exact_agent_no_human_fallback",
+        originNode: "desk",
+        via: ["desk"],
+        to: "earl",
+        toAgentId: "a_earl_bot",
+        from: "earl",
+        body: "must not become human DM",
+        createdAt: Date.now(),
+      }),
+    ).rejects.toMatchObject({ code: "dm_target_not_found", status: 404 });
+    const box2Msgs = await box2.db.execute("SELECT 1 FROM bus_messages WHERE body = 'must not become human DM'");
+    expect(box2Msgs.rows).toHaveLength(0);
+    box2.commands.submit = origSubmit;
+
+    // 4. Conditional compensation: if `claude@box2` was ALREADY in local `#preexisting`,
+    //    a failed remote sync (e.g. colliding unshared `#preexisting` on box2) MUST NOT remove it locally!
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "preexisting", members: ["claude@box2"] },
+      humanCaller("earl"),
+    );
+    await box2.commands.submit(COMMAND_KINDS.threadCreate, { name: "preexisting" }, humanCaller("earl"));
+    const duplicateAdd = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/threads/preexisting/members",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { member: "claude@box2" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(duplicateAdd.status).toBe(409);
+    // Pre-existing membership MUST remain intact (compensation only undoes changes made by this request).
+    expect((await canonicalThreadMembers(desk.db, "preexisting"))?.members).toContain("claude@box2");
+  });
+
+  it("shares in-flight inbound delivery promises (propagating real failures, never fabricating pending success) and submits owner-mode thread mutations as delegated peer caller (never local admin)", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2, "owner");
+
+    // 1. Owner-mode remote thread member sync NEVER uses `local-operator` / `Tier.Admin` on box2!
+    await desk.commands.submit(COMMAND_KINDS.threadCreate, { name: "delegated-ops" }, humanCaller("earl"));
+    const addRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/threads/delegated-ops/members",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { member: "claude@box2" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(addRes.status).toBe(201);
+    const box2ThreadOps = box2.threadCommandCallers.filter((c) => c.thread === "delegated-ops");
+    expect(box2ThreadOps.length).toBeGreaterThanOrEqual(1);
+    for (const op of box2ThreadOps) {
+      expect(isLocalOperatorCaller(op.caller)).toBe(false);
+      expect(op.caller?.tier).toBe(Tier.Agent);
+      expect(op.caller?.locality).toBe(Locality.Trusted);
+      expect(op.caller?.access).toBe("peer");
+    }
+
+    // 2. Concurrent in-flight duplicate deliveries await the exact same Promise:
+    //    when the first fails, BOTH reject (never returning fabricated `{ ok: true, messageId: "pending" }`)!
+    let releaseFirst!: () => void;
+    let shouldFail = true;
+    let submitCount = 0;
+    const origSubmit = box2.commands.submit.bind(box2.commands);
+    box2.commands.submit = async <T = unknown>(
+      kind: string,
+      req: unknown,
+      caller?: GatewayCallerIdentity,
+      opts?: { idempotencyKey?: string },
+    ): Promise<T> => {
+      if (kind === COMMAND_KINDS.messagePostSend) {
+        submitCount += 1;
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        if (shouldFail) {
+          throw new GatewayError(500, "simulated transient write failure");
+        }
+      }
+      return origSubmit<T>(kind, req, caller, opts);
+    };
+
+    const payload = {
+      deliveryId: "dup_flight_1",
+      originNode: "desk",
+      via: ["desk"],
+      to: "claude",
+      toAgentId: "a_box2_claude",
+      from: "earl",
+      body: "concurrent test",
+      createdAt: Date.now(),
+    };
+    const p1 = desk.manager.callRpc("box2", "bus.dm.send", payload);
+    const p2 = desk.manager.callRpc("box2", "bus.dm.send", payload);
+    await waitFor(() => submitCount === 1);
+    releaseFirst();
+    await expect(p1).rejects.toMatchObject({ status: 500 });
+    await expect(p2).rejects.toMatchObject({ status: 500 });
+    expect(submitCount).toBe(1);
+
+    // Retry with same `deliveryId` once healthy succeeds with real durable messageId (and dedupes cleanly).
+    shouldFail = false;
+    const p3 = desk.manager.callRpc<{ ok: boolean; messageId: string }>("box2", "bus.dm.send", payload);
+    const p4 = desk.manager.callRpc<{ ok: boolean; messageId: string }>("box2", "bus.dm.send", payload);
+    await waitFor(() => submitCount === 2);
+    releaseFirst();
+    const [r3, r4] = await Promise.all([p3, p4]);
+    expect(r3.ok).toBe(true);
+    expect(r3.messageId).toMatch(/^m_box2_/);
+    expect(r4.messageId).toBe(r3.messageId);
+    expect(submitCount).toBe(2);
+  });
+
+  it("fails honestly with 503 (not delivered) when posting to a shared thread or sending a DM while the peer is unreachable", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2, "owner");
+
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "ops-shared" },
+      humanCaller("earl"),
+    );
+    const shareRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/box2/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { thread: "ops-shared" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(shareRes.status).toBe(201);
+
+    // Disconnect box2 -> both DM and shared-thread post fail honestly with 503 ("not delivered").
+    await box2.manager.stop();
+    await box2.stopServer();
+    await waitFor(() => !desk.manager.isPeerConnected("box2"));
+
+    const offlineDmRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "dm", name: "claude@box2" }, body: "dm while offline" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(offlineDmRes.status).toBe(503);
+    expect(JSON.stringify(offlineDmRes.body)).toContain("not delivered");
+
+    const offlinePostRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread: "ops-shared" }, body: "post while offline" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(offlinePostRes.status).toBe(503);
+    expect(JSON.stringify(offlinePostRes.body)).toContain("not delivered");
+    const deskHistory = await canonicalThreadHistory(desk.db, "ops-shared", { limit: 20 });
+    expect(deskHistory.rows).toHaveLength(0);
+  });
+
+  it("does not re-mirror an idempotent REST receipt to a freshly approved same-name thread", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await connectPair(desk, box2, "owner");
+    const thread = "review-incarnation";
+    await desk.commands.submit(COMMAND_KINDS.threadCreate, { name: thread }, humanCaller("earl"));
+    await desk.bridge.shareThread("box2", thread, "earl");
+    const request = {
+      method: "POST" as const,
+      path: "/api/v1/messages",
+      query: {},
+      headers: { "idempotency-key": "original-post" },
+      caller: humanCaller("earl"),
+      body: { to: { verb: "post", thread }, body: "belongs to the original thread only" },
+    };
+    const first = await handle(request, routerDepsFor(desk));
+    expect(first.status).toBe(201);
+
+    // Substitute the authoritative projections of two re-created, newly approved seats.
+    // The local command worker still returns its previously committed idempotent receipt.
+    for (const node of [desk, box2]) {
+      const newId = `th_${node.name}_replacement`;
+      await node.db.execute({
+        sql: "UPDATE threads SET thread_id = ? WHERE name = ?",
+        args: [newId, thread],
+      });
+      await node.db.execute({
+        sql: "UPDATE peer_shared_threads SET thread_id = ? WHERE thread_name = ?",
+        args: [newId, thread],
+      });
+      node.threads.get(thread)!.threadId = newId;
+    }
+    const retry = await handle(request, routerDepsFor(desk));
+    expect(retry.status).toBe(409);
+    const after = await canonicalThreadHistory(box2.db, thread, { limit: 20 });
+    expect(after.rows).toHaveLength(0);
+  });
+
+  it("does not re-mirror an original REST receipt after only the recipient replaces its thread and the origin restarts", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await connectPair(desk, box2, "owner");
+    const thread = "remote-incarnation";
+    await desk.commands.submit(COMMAND_KINDS.threadCreate, { name: thread }, humanCaller("earl"));
+    await desk.bridge.shareThread("box2", thread, "earl");
+    const request = {
+      method: "POST" as const,
+      path: "/api/v1/messages",
+      query: {},
+      headers: { "idempotency-key": "original-thread-receipt" },
+      caller: humanCaller("earl"),
+      body: { to: { verb: "post", thread }, body: "for the original remote thread only" },
+    };
+    expect((await handle(request, routerDepsFor(desk))).status).toBe(201);
+
+    const replacement = "th_box2_replacement";
+    await box2.db.execute({
+      sql: "UPDATE threads SET thread_id = ? WHERE name = ?",
+      args: [replacement, thread],
+    });
+    box2.threads.get(thread)!.threadId = replacement;
+    // Even if share metadata were manually tampered to point at the replacement, the persisted
+    // delivery receipt and peerTargets on A still refuse re-mirroring after bridge restart.
+    await desk.db.execute({
+      sql: "UPDATE peer_shared_threads SET remote_thread_id = ? WHERE thread_name = ? AND node_name = 'box2'",
+      args: [replacement, thread],
+    });
+    await box2.db.execute({
+      sql: "UPDATE peer_shared_threads SET thread_id = ? WHERE thread_name = ? AND node_name = 'desk'",
+      args: [replacement, thread],
+    });
+    expect((await canonicalThreadHistory(box2.db, thread, { limit: 20 })).rows).toHaveLength(0);
+
+    // Same persisted routing/receipt data on A; only its in-memory bridge was replaced.
+    const restarted = new PeerBusBridge({
+      manager: desk.manager,
+      db: () => desk.db,
+      commands: desk.commands,
+      changeBus: desk.bus,
+    });
+    const retryRes = await handle(request, { ...routerDepsFor(desk), peerBus: () => restarted });
+    expect(retryRes.status).toBe(409);
+    expect((await canonicalThreadHistory(box2.db, thread, { limit: 20 })).rows).toHaveLength(0);
+
+    // A brand-new post admitted against the current active share mirrors cleanly after restart.
+    const freshRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "fresh-post-after-restart" },
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread }, body: "new message for replacement thread" },
+      },
+      { ...routerDepsFor(desk), peerBus: () => restarted },
+    );
+    expect(freshRes.status).toBe(201);
+    const box2AfterFresh = await canonicalThreadHistory(box2.db, thread, { limit: 20 });
+    expect(box2AfterFresh.rows.map((r) => r.body)).toEqual(["new message for replacement thread"]);
+  });
+
+  it("does not mirror a committed local-only REST post when its projection runs after the first share", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await connectPair(desk, box2, "owner");
+    const thread = "share-after-commit";
+    await desk.commands.submit(COMMAND_KINDS.threadCreate, { name: thread }, humanCaller("earl"));
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const deliver = desk.bridge.onLocalMessageAccepted.bind(desk.bridge);
+    desk.bridge.onLocalMessageAccepted = async (event) => {
+      entered = true;
+      await gate;
+      await deliver(event);
+    };
+    const posting = handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "private-before-share" },
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread }, body: "local-only note" },
+      },
+      routerDepsFor(desk),
+    );
+    try {
+      await waitFor(() => entered);
+      await desk.bridge.shareThread("box2", thread, "earl");
+    } finally {
+      release();
+    }
+    const postRes = await posting;
+    expect(postRes.status).toBe(201);
+    expect((await canonicalThreadHistory(box2.db, thread, { limit: 20 })).rows).toHaveLength(0);
+
+    // Retrying that same pre-share idempotency key after sharing MUST also refuse (409) with 0 remote rows.
+    const retryRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "private-before-share" },
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread }, body: "local-only note" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(retryRes.status).toBe(409);
+    expect((await canonicalThreadHistory(box2.db, thread, { limit: 20 })).rows).toHaveLength(0);
+  });
+
+  it("does not acknowledge a one-sided explicit re-share while retaining its old local thread ID", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await connectPair(desk, box2, "owner");
+    const thread = "replace-before-reshare";
+    await desk.commands.submit(COMMAND_KINDS.threadCreate, { name: thread }, humanCaller("earl"));
+    await desk.bridge.shareThread("box2", thread, "earl");
+    const before = (await desk.bridge.listSharedThreads("box2")).threads[0]!;
+    const replacement = "th_box2_new_local";
+    // A normal thread replacement does not delete the separate peer-share row.
+    await box2.db.execute({
+      sql: "UPDATE threads SET thread_id = ? WHERE name = ?",
+      args: [replacement, thread],
+    });
+    box2.threads.get(thread)!.threadId = replacement;
+    const res = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/desk/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { thread },
+      },
+      routerDepsFor(box2),
+    );
+    expect(res.status).toBe(409);
+    expect(JSON.stringify(res.body)).toContain("share a new thread instead");
+    expect(JSON.stringify(res.body)).not.toContain("unshare before sharing");
+    expect((await desk.bridge.listSharedThreads("box2")).threads[0]?.remoteThreadId).toBe(
+      before.remoteThreadId,
+    );
+
+    // Once unshared on a link, a thread can NEVER be re-shared under the same name from either side
+    // (local revocation can never be undone by an inbound Share).
+    const unshared = await handle(
+      {
+        method: "DELETE",
+        path: `/api/v1/links/box2/threads/${thread}`,
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+      },
+      routerDepsFor(desk),
+    );
+    expect(unshared.status).toBe(200);
+    expect((await box2.bridge.listSharedThreads("desk")).threads).toHaveLength(0);
+    expect((await desk.bridge.listSharedThreads("box2")).threads).toHaveLength(0);
+
+    // Peer attempting to re-share the unshared name is refused 409 thread_unshared (cannot undo local Unshare).
+    const peerReshare = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/desk/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { thread },
+      },
+      routerDepsFor(box2),
+    );
+    expect(peerReshare.status).toBe(409);
+    expect(JSON.stringify(peerReshare.body)).toContain("thread_unshared");
+    expect(JSON.stringify(peerReshare.body)).toContain("share a new thread instead");
+
+    // Local side attempting to re-share the same unshared name is also refused 409 thread_unshared.
+    const localReshare = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/box2/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { thread },
+      },
+      routerDepsFor(desk),
+    );
+    expect(localReshare.status).toBe(409);
+    expect(JSON.stringify(localReshare.body)).toContain("thread_unshared");
+    expect((await desk.bridge.listSharedThreads("box2")).threads).toHaveLength(0);
+
+    // Sharing a brand-new thread works cleanly and mirrors proved REST posts.
+    const freshThread = `${thread}-v2`;
+    await box2.commands.submit(COMMAND_KINDS.threadCreate, { name: freshThread }, humanCaller("operator"));
+    const shareFresh = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/desk/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { thread: freshThread },
+      },
+      routerDepsFor(box2),
+    );
+    expect(shareFresh.status).toBe(201);
+    const postFresh = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { to: { verb: "post", thread: freshThread }, body: "clean new thread" },
+      },
+      routerDepsFor(box2),
+    );
+    expect(postFresh.status).toBe(201);
+    expect((await canonicalThreadHistory(desk.db, freshThread, { limit: 20 })).rows.map((r) => r.body)).toEqual([
+      "clean new thread",
+    ]);
+
+    // Privacy guard preserved: DELETE + POST can NEVER adopt a never-shared private local thread.
+    const privateThread = "never-shared-private";
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: privateThread },
+      humanCaller("earl"),
+    );
+    await box2.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: privateThread },
+      humanCaller("operator"),
+    );
+    await handle(
+      {
+        method: "DELETE",
+        path: `/api/v1/links/desk/threads/${privateThread}`,
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+      },
+      routerDepsFor(box2),
+    );
+    const collidePrivate = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/desk/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { thread: privateThread },
+      },
+      routerDepsFor(box2),
+    );
+    expect(collidePrivate.status).toBe(409);
+  });
+
+  it("refuses 409 share_revoked instead of 201 if a share is revoked after REST admission and before remote delivery", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await connectPair(desk, box2, "owner");
+    const thread = "mid-flight-revoke";
+    await desk.commands.submit(COMMAND_KINDS.threadCreate, { name: thread }, humanCaller("earl"));
+    await desk.bridge.shareThread("box2", thread, "earl");
+
+    const baseDeps = routerDepsFor(desk);
+    let revokedDuringSend = false;
+    const res = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread }, body: "revoked mid-flight" },
+      },
+      {
+        ...baseDeps,
+        commands: {
+          async submit<T>(kind: string, params: unknown, caller?: GatewayCallerIdentity, opts?: { idempotencyKey?: string }) {
+            const ack = await desk.commands.submit<T>(kind, params, caller, opts);
+            if (!revokedDuringSend && kind === COMMAND_KINDS.messagePostSend) {
+              revokedDuringSend = true;
+              await desk.bridge.unshareThread("box2", thread);
+            }
+            return ack;
+          },
+        },
+      },
+    );
+    expect(res.status).toBe(409);
+    expect((await canonicalThreadHistory(box2.db, thread, { limit: 20 })).rows).toHaveLength(0);
+  });
+
+  it("refuses a stale explicit remote agentId without falling back to qualified name, and enforces synchronous remote receipt on shared-thread REST posts while surfacing offline native mirror failures", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2, "owner");
+
+    await waitFor(async () => {
+      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      return rows.rows.length === 1;
+    });
+
+    // 1. Stale explicit remote agentId with a matching live qualified name MUST fail with 404
+    //    and NEVER fall back to delivering to the same-name replacement (`a_box2_claude`).
+    const staleRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: {
+          to: { verb: "dm", agentId: "a_box2_stale_deleted", name: "claude@box2" },
+          body: "must not retarget to replacement",
+        },
+      },
+      routerDepsFor(desk),
+    );
+    expect(staleRes.status).toBe(404);
+    expect(box2.receivedDms).toHaveLength(0);
+
+    // 2. Shared-thread REST post delivers synchronously to box2 before returning 201 (and does
+    //    not double-deliver when the async projection event runs).
+    await desk.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "sync-thread" },
+      humanCaller("earl"),
+    );
+    const shareRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/box2/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { thread: "sync-thread" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(shareRes.status).toBe(201);
+
+    const postRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread: "sync-thread" }, body: "sync thread hello" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(postRes.status).toBe(201);
+    const box2History = await canonicalThreadHistory(box2.db, "sync-thread", { limit: 20 });
+    expect(box2History.rows.map((r) => r.body)).toEqual(["sync thread hello"]);
+
+    // 3. Unstamped native/MCP thread posts stay strictly local-only in MVP (never cross even
+    //    when connected or after peer disconnect/reconnect).
+    await desk.commands.submit(
+      COMMAND_KINDS.messagePostSend,
+      { to: { verb: "post", thread: "sync-thread" }, body: "unstamped native post stays local" },
+      humanCaller("earl"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const box2AfterNative = await canonicalThreadHistory(box2.db, "sync-thread", { limit: 20 });
+    expect(box2AfterNative.rows.map((r) => r.body)).toEqual(["sync thread hello"]);
+
+    await box2.manager.stop();
+    await box2.stopServer();
+    await waitFor(() => !desk.manager.isPeerConnected("box2"));
+
+    const offlineRestRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("earl"),
+        body: { to: { verb: "post", thread: "sync-thread" }, body: "rest post while peer offline" },
+      },
+      routerDepsFor(desk),
+    );
+    expect(offlineRestRes.status).toBe(503);
+  });
+});

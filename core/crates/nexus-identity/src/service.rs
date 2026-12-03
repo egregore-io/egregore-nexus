@@ -1076,7 +1076,7 @@ impl Identity {
             .store
             .conn
             .query(
-                "SELECT 1 FROM sessions WHERE agent_id = ?1 AND presence = 'online' LIMIT 1",
+                "SELECT 1 FROM sessions WHERE agent_id = ?1 AND presence IN ('online', 'busy') LIMIT 1",
                 libsql::params![agent_id],
             )
             .await
@@ -1740,11 +1740,13 @@ impl IdentityPort for Identity {
                     ts,
                     self.heartbeat_ttl_ms,
                 );
-                let presence = if stale {
-                    Presence::Offline
-                } else {
-                    presence_from_str(row.presence.as_deref())
-                };
+                let stored_presence = presence_from_str(row.presence.as_deref());
+                let presence =
+                    if stale && matches!(stored_presence, Presence::Online | Presence::Busy) {
+                        Presence::Offline
+                    } else {
+                        stored_presence
+                    };
                 if presence == Presence::Offline && !include_offline {
                     continue;
                 }
@@ -1781,6 +1783,7 @@ impl IdentityPort for Identity {
                     current_work: row.current_work,
                     lifecycle_state,
                     dead_reason,
+                    subagents: Vec::new(),
                 });
             }
             Ok(MemberListResponse { members })

@@ -1,0 +1,2242 @@
+//! Per-runtime bridge directory and launch-local Antigravity plugin/settings files.
+//!
+//! Headed Antigravity (`agy`) discovers workspace plugins under `<cwd>/.agents/plugins/<name>/`
+//! containing `plugin.json`, `hooks.json`, `mcp_config.json`, and optional `skills/<name>/SKILL.md`.
+//! Passing `--settings <bridge_dir>/settings.json` supplies `trustedWorkspaces` for this session
+//! only, skipping the interactive trust dialog without mutating `~/.gemini/antigravity-cli/settings.json`.
+
+use std::path::{Path, PathBuf};
+
+use nexus_contracts::SessionId;
+use serde_json::{json, Value};
+
+/// The `nexus-bus` skill bundled inside the launch-local Antigravity plugin.
+pub const SKILL_MD: &str = include_str!("../skill.md");
+
+/// Plugin folder name under `<cwd>/.agents/plugins/`.
+pub const PLUGIN_NAME: &str = "nexus-bridge";
+
+/// Append-only JSON object stream for Antigravity lifecycle and tool hook records.
+pub const HOOK_LOG_FILE: &str = "hooks.jsonl";
+
+/// Hook helper script written inside the per-runtime bridge directory.
+pub const HOOK_SCRIPT_FILE: &str = "hook.sh";
+
+/// Session-only Antigravity settings file passed via `--settings`.
+pub const SETTINGS_FILE: &str = "settings.json";
+
+/// Launch-local Nexus identity stamped into the bridge directory.
+pub const BRIDGE_IDENTITY_FILE: &str = "identity.env";
+
+/// Static allowlist of `nexus-bus` MCP tools auto-allowed for THIS session's launch-local bridge.
+///
+/// Must stay in exact sync with `core/crates/nexus/src/cli/commands/mcp/tools.rs::registry()`.
+pub const NEXUS_BUS_ALLOWED_TOOLS: &[&str] = &[
+    "dm", "post", "reply", "publish", "members", "rename", "threads", "history", "read", "search",
+    "inbox",
+];
+
+/// Defensive upper bound (2 MiB) when read-only loading user `settings.json` for permission merging.
+const MAX_USER_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Flat (non-matcher) Antigravity hook events captured by the native bridge.
+pub const FLAT_HOOK_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
+
+/// Tool-matcher Antigravity hook events captured by the native bridge.
+pub const TOOL_HOOK_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
+
+/// File layout for one Antigravity native bridge runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityNativeBridgePaths {
+    pub bridge_dir: PathBuf,
+    pub settings_path: PathBuf,
+    pub hook_log_path: PathBuf,
+    pub hook_script_path: PathBuf,
+    pub identity_path: PathBuf,
+}
+
+impl AntigravityNativeBridgePaths {
+    /// Construct deterministic paths under the Nexus state root for `runtime_id`.
+    pub fn new(state_root: &Path, runtime_id: &SessionId) -> Self {
+        let bridge_dir = bridge_dir(state_root, runtime_id);
+        Self::from_bridge_dir(bridge_dir)
+    }
+
+    /// Reconstruct bridge paths from a persisted `bridge_dir`.
+    pub fn from_bridge_dir(bridge_dir: PathBuf) -> Self {
+        Self {
+            settings_path: bridge_dir.join(SETTINGS_FILE),
+            hook_log_path: bridge_dir.join(HOOK_LOG_FILE),
+            hook_script_path: bridge_dir.join(HOOK_SCRIPT_FILE),
+            identity_path: bridge_dir.join(BRIDGE_IDENTITY_FILE),
+            bridge_dir,
+        }
+    }
+}
+
+/// Deterministic bridge directory for a headed Antigravity runtime.
+pub fn bridge_dir(state_root: &Path, runtime_id: &SessionId) -> PathBuf {
+    state_root
+        .join("antigravity-sessions")
+        .join(runtime_id.0.as_str())
+        .join("bridge")
+}
+
+/// Plugin folder name under `<cwd>/.agents/plugins/` for a specific runtime session.
+///
+/// Using a per-session unique plugin name (`nexus-bridge-<session_id>`) prevents a stale
+/// `nexus-bridge` plugin discovered by `agy` in `$HOME/.agents/plugins/` or an `--add-dir`
+/// ancestor directory from shadowing this session's MCP config or hooks.
+pub fn plugin_name_for_session(session_id: Option<&SessionId>) -> String {
+    match session_id {
+        Some(sid) if !sid.0.trim().is_empty() => {
+            let safe: String = sid
+                .0
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("{PLUGIN_NAME}-{safe}")
+        }
+        _ => PLUGIN_NAME.to_string(),
+    }
+}
+
+/// Plugin directory path inside a runtime's launch `cwd` for `session_id`.
+pub fn plugin_dir_for_session(cwd: &Path, session_id: Option<&SessionId>) -> PathBuf {
+    cwd.join(".agents")
+        .join("plugins")
+        .join(plugin_name_for_session(session_id))
+}
+
+/// Default plugin directory path inside a runtime's launch `cwd` (when no session id is bound).
+pub fn plugin_dir(cwd: &Path) -> PathBuf {
+    plugin_dir_for_session(cwd, None)
+}
+
+/// MCP server identifier registered by Antigravity for a launch-local plugin's `nexus-bus` server.
+///
+/// Antigravity namespaces plugin MCP servers as `<plugin_name>_<server_key>` (verified on
+/// `agy 1.5.20`: `nexus-bridge-<session_id>_nexus-bus`).
+pub fn mcp_server_name_for_session(session_id: &str) -> String {
+    let sid = SessionId(session_id.to_string());
+    format!("{}_nexus-bus", plugin_name_for_session(Some(&sid)))
+}
+
+/// Validate an Antigravity `conversationId` as a single safe path component.
+///
+/// Rejects empty strings, `.`, `..`, embedded `..`, path separators (`/`, `\`), NUL, whitespace,
+/// and control characters.
+pub fn validate_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Expected Antigravity provider brain directory under `$HOME` (`$HOME/.gemini/antigravity-cli/brain`).
+pub fn default_brain_root() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+    })
+}
+
+/// Expected user Antigravity CLI settings path under `$HOME`
+/// (`$HOME/.gemini/antigravity-cli/settings.json`).
+pub fn default_user_settings_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(SETTINGS_FILE)
+    })
+}
+
+/// Default transcript location under `$HOME/.gemini/antigravity-cli/brain/<conv_id>/...` for a
+/// validated conversation id, used to seed a pre-launch cursor when resuming an existing
+/// conversation. Returns `None` if `conversation_id` fails [`validate_conversation_id`].
+pub fn default_transcript_path_for_conversation(
+    home: &Path,
+    conversation_id: &str,
+) -> Option<PathBuf> {
+    if !validate_conversation_id(conversation_id) {
+        return None;
+    }
+    Some(
+        home.join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(conversation_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl"),
+    )
+}
+
+/// Validate that `candidate` is an owned, non-symlink regular file located strictly inside
+/// `<brain_root>/<conversation_id>/...` with no traversal (`..`) or symlink components inside the
+/// conversation directory.
+pub fn validate_transcript_path_under_brain_root(
+    brain_root: &Path,
+    conversation_id: &str,
+    candidate: &Path,
+) -> Option<PathBuf> {
+    if !validate_conversation_id(conversation_id) || !candidate.is_absolute() {
+        return None;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let conv_dir = brain_root.join(conversation_id);
+    let rel = candidate.strip_prefix(&conv_dir).ok()?;
+    let rel_comps: Vec<_> = rel.components().collect();
+    if rel_comps.is_empty()
+        || !rel_comps
+            .iter()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+
+    // Refuse symlinks at `<brain_root>/<conversation_id>` and every descendant down to the leaf.
+    let mut cur = conv_dir.clone();
+    match std::fs::symlink_metadata(&cur) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    for (idx, comp) in rel_comps.iter().enumerate() {
+        cur.push(comp);
+        let is_leaf = idx + 1 == rel_comps.len();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                if is_leaf {
+                    if !meta.file_type().is_file() {
+                        return None;
+                    }
+                } else if !meta.file_type().is_dir() {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+
+    // When both conv_dir and candidate exist, verify canonical containment as well.
+    if let (Ok(canon_conv), Ok(canon_file)) = (
+        std::fs::canonicalize(&conv_dir),
+        std::fs::canonicalize(candidate),
+    ) {
+        if !canon_file.starts_with(&canon_conv) {
+            return None;
+        }
+    }
+
+    Some(candidate.to_path_buf())
+}
+
+/// Validate `candidate` against `$HOME/.gemini/antigravity-cli/brain/<conversation_id>/...`.
+pub fn validate_transcript_path_for_default_brain(
+    conversation_id: &str,
+    candidate: &Path,
+) -> Option<PathBuf> {
+    let brain_root = default_brain_root()?;
+    validate_transcript_path_under_brain_root(&brain_root, conversation_id, candidate)
+}
+
+/// Build the session-only `--settings` JSON pre-trusting only the daemon-owned private session
+/// directory `cwd`.
+///
+/// Arbitrary user `--add-dir` workspaces are intentionally NOT added to `trustedWorkspaces`:
+/// empirical `agy 1.5.14` captures (`tests/fixtures/agy-1.5.14/headed_hooks_approved.jsonl`)
+/// verify that `--add-dir` works while trusting only the private session directory, preserving
+/// the operator's workspace trust policy for user repositories.
+pub fn session_settings(cwd: &str, _extra_trusted_dirs: &[String]) -> Value {
+    let mut trusted = Vec::new();
+    if !cwd.trim().is_empty() {
+        trusted.push(cwd.to_string());
+    }
+    json!({
+        "trustedWorkspaces": trusted,
+        "showFeedbackSurvey": false
+    })
+}
+
+/// Build the session-only `--settings` JSON pre-trusting `cwd` and, when `session_id` is
+/// non-empty, union-merging the operator's read-only `permissions` from `user_settings_path`
+/// with explicit `mcp(<server>/<tool>)` allow entries for THIS session's 11 `nexus-bus` tools.
+///
+/// Empirical `agy 1.5.20` captures verify that `--settings` replaces the user `permissions`
+/// object rather than unioning it, while `PreToolUse` hooks cannot bypass `McpTool`
+/// confirmation. Read-only union-merging preserves all user `allow`, `deny`, `ask`, and any
+/// unknown future keys under `permissions` without mutating the operator's `settings.json`.
+///
+/// Fail-closed invariants:
+/// - Explicit operator `deny` or `ask` rules (including wildcards/globs such as `*`, `mcp`,
+///   `mcp(*)`, `mcp(*/*)`, `mcp(<server>)`, `mcp(<server>/*)`, `mcp(nexus-bridge-*/*)`,
+///   `mcp(*_nexus-bus/*)`, `mcp(*/dm)`, or `mcp(<server>/<tool>)`) take precedence and prevent
+///   injecting any matching tool into `permissions.allow`.
+/// - If `user_settings_path` exists on disk but cannot be safely opened, read, or parsed
+///   (symlink, FIFO, directory, permission denied, > 2 MiB, malformed JSON, non-object root, or
+///   unrecognized `permissions` shape), this function fails closed by omitting `"permissions"`
+///   from the session settings so Antigravity keeps the operator's policy intact.
+/// - When `session_id` is `None` or blank, `permissions` is omitted (matching [`session_settings`]).
+pub fn session_settings_with_mcp_permissions(
+    cwd: &str,
+    extra_trusted_dirs: &[String],
+    user_settings_path: Option<&Path>,
+    session_id: Option<&str>,
+) -> Value {
+    let mut settings = session_settings(cwd, extra_trusted_dirs);
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return settings;
+    };
+
+    let mut perms = match load_user_permissions(user_settings_path) {
+        UserPermissionsLoad::Empty => serde_json::Map::new(),
+        UserPermissionsLoad::Loaded(perms) => perms,
+        UserPermissionsLoad::UnsafeFailClosed => return settings,
+    };
+
+    let server = mcp_server_name_for_session(sid);
+    let extract_rules = |key: &str| -> Vec<String> {
+        perms
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let deny_rules = extract_rules("deny");
+    let ask_rules = extract_rules("ask");
+
+    let mut allow_list = perms
+        .get("allow")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    for tool in NEXUS_BUS_ALLOWED_TOOLS {
+        let entry = format!("mcp({server}/{tool})");
+        let already_allowed = allow_list
+            .iter()
+            .any(|v| v.as_str() == Some(entry.as_str()));
+        let blocked = deny_rules
+            .iter()
+            .chain(ask_rules.iter())
+            .any(|rule| operator_rule_blocks_mcp_tool(rule, &server, tool));
+        if !already_allowed && !blocked {
+            allow_list.push(Value::String(entry));
+        }
+    }
+
+    perms.insert("allow".to_string(), Value::Array(allow_list));
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert("permissions".to_string(), Value::Object(perms));
+    }
+    settings
+}
+
+enum UserPermissionsLoad {
+    Empty,
+    Loaded(serde_json::Map<String, Value>),
+    UnsafeFailClosed,
+}
+
+fn load_user_permissions(user_settings_path: Option<&Path>) -> UserPermissionsLoad {
+    use std::io::Read;
+
+    let Some(path) = user_settings_path else {
+        return UserPermissionsLoad::Empty;
+    };
+
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = match open.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return UserPermissionsLoad::Empty;
+        }
+        Err(_) => return UserPermissionsLoad::UnsafeFailClosed,
+    };
+
+    let Ok(meta) = file.metadata() else {
+        return UserPermissionsLoad::UnsafeFailClosed;
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_USER_SETTINGS_BYTES {
+        return UserPermissionsLoad::UnsafeFailClosed;
+    }
+
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_USER_SETTINGS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || (buf.len() as u64) > MAX_USER_SETTINGS_BYTES
+    {
+        return UserPermissionsLoad::UnsafeFailClosed;
+    }
+
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&buf) else {
+        return UserPermissionsLoad::UnsafeFailClosed;
+    };
+
+    let perms = match root.get("permissions") {
+        None | Some(Value::Null) => return UserPermissionsLoad::Empty,
+        Some(Value::Object(perms)) => perms.clone(),
+        Some(_) => return UserPermissionsLoad::UnsafeFailClosed,
+    };
+
+    // Fail closed if `deny`, `ask`, or `allow` has an unrecognized non-array shape (or if `deny`
+    // / `ask` contains non-string entries whose semantics we cannot safely evaluate).
+    for key in ["deny", "ask"] {
+        match perms.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => {}
+            Some(_) => return UserPermissionsLoad::UnsafeFailClosed,
+        }
+    }
+    match perms.get("allow") {
+        None | Some(Value::Null) | Some(Value::Array(_)) => {}
+        Some(_) => return UserPermissionsLoad::UnsafeFailClosed,
+    }
+
+    UserPermissionsLoad::Loaded(perms)
+}
+
+/// Return `true` if an operator `deny` or `ask` permission rule covers `mcp(<server>/<tool>)`.
+///
+/// Handles exact matches as well as broad/glob rules (`*`, `mcp`, `mcp(*)`, `mcp(*/*)`,
+/// `mcp(<server>)`, `mcp(<server>/*)`, `mcp(nexus-bridge-*/*)`, `mcp(*_nexus-bus/*)`,
+/// `mcp(*/<tool>)`, and arbitrary `*`-globs).
+fn operator_rule_blocks_mcp_tool(rule: &str, server: &str, tool: &str) -> bool {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return false;
+    }
+    if matches!(rule, "*" | "mcp") {
+        return true;
+    }
+    if let Some(inner) = rule.strip_prefix("mcp(").and_then(|s| s.strip_suffix(')')) {
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return false;
+        }
+        return match inner.split_once('/') {
+            Some((server_pat, tool_pat)) => {
+                glob_match(server_pat.trim(), server) && glob_match(tool_pat.trim(), tool)
+            }
+            None => glob_match(inner, server),
+        };
+    }
+    if rule.contains('*') {
+        let canonical = format!("mcp({server}/{tool})");
+        return glob_match(rule, &canonical);
+    }
+    false
+}
+
+/// Linear-time glob matcher where `*` matches zero or more bytes.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Build the plugin `hooks.json` object following Antigravity's native hook schema under the
+/// default [`PLUGIN_NAME`] key.
+pub fn plugin_hooks_json(hook_script_path: &Path) -> Value {
+    plugin_hooks_json_named(PLUGIN_NAME, hook_script_path)
+}
+
+/// Build the plugin `hooks.json` object following Antigravity's native hook schema under
+/// `plugin_name`.
+///
+/// Flat events (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) take handler lists
+/// directly; tool events (`PreToolUse`, `PostToolUse`) wrap handlers in a `{matcher, hooks}` group.
+pub fn plugin_hooks_json_named(plugin_name: &str, hook_script_path: &Path) -> Value {
+    let script = path_to_text(hook_script_path);
+    let mut spec = serde_json::Map::new();
+    for event in FLAT_HOOK_EVENTS {
+        spec.insert(
+            (*event).to_string(),
+            json!([
+                {
+                    "type": "command",
+                    "command": format!("{} {}", shell_quote(&script), event),
+                }
+            ]),
+        );
+    }
+    for event in TOOL_HOOK_EVENTS {
+        spec.insert(
+            (*event).to_string(),
+            json!([
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": format!("{} {}", shell_quote(&script), event),
+                        }
+                    ]
+                }
+            ]),
+        );
+    }
+    json!({
+        plugin_name: Value::Object(spec)
+    })
+}
+
+/// Build the plugin `mcp_config.json` wiring `nexus-bus` for this runtime identity.
+pub fn plugin_mcp_config(
+    name: &str,
+    project: &str,
+    nexus_exe: &str,
+    client_key: &str,
+    agent: &str,
+    env_passthrough: &[(String, String)],
+) -> Value {
+    let mut mcp_args = vec![
+        "mcp".to_string(),
+        "--as".to_string(),
+        name.to_string(),
+        "--project".to_string(),
+        project.to_string(),
+    ];
+    if !client_key.is_empty() {
+        mcp_args.push("--client-key".to_string());
+        mcp_args.push(client_key.to_string());
+    }
+    if !agent.is_empty() {
+        mcp_args.push("--agent".to_string());
+        mcp_args.push(agent.to_string());
+    }
+    let mut server = serde_json::Map::new();
+    server.insert("command".to_string(), Value::String(nexus_exe.to_string()));
+    server.insert(
+        "args".to_string(),
+        Value::Array(mcp_args.into_iter().map(Value::String).collect()),
+    );
+    if !env_passthrough.is_empty() {
+        let mut env_obj = serde_json::Map::new();
+        for (k, v) in env_passthrough {
+            env_obj.insert(k.clone(), Value::String(v.clone()));
+        }
+        server.insert("env".to_string(), Value::Object(env_obj));
+    }
+    json!({
+        "mcpServers": {
+            "nexus-bus": Value::Object(server)
+        }
+    })
+}
+
+const HOOK_COMPACT_PY: &str = r#"import hashlib, json, math, re, sys, time
+
+WS_RE = re.compile(rb'[ \t\r\n]+')
+SAFE_RE = re.compile(rb'[^"\\\x00-\x1f]+')
+SKIP_RE = re.compile(rb'["\\\x00-\x1f]')
+NUM_RE = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
+HEX4_RE = re.compile(rb'^[0-9a-fA-F]{4}$')
+NUM_CH = set(b'0123456789-+eE.')
+ESC_MAP = {34: '"', 92: '\\', 47: '/', 98: '\b', 102: '\f', 110: '\n', 114: '\r', 116: '\t'}
+WS_STR = '\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'
+CAP_BYTES = 16777216
+CHUNK = 65536
+MAX_LINE = 3800
+MAX_TF = 16
+CANON_MAP = {
+    "conversation_id": "conversationId",
+    "hook_event_name": "hookEventName",
+    "model_name": "modelName",
+    "termination_reason": "terminationReason",
+    "transcript_path": "transcriptPath",
+    "invocation_num": "invocationNum",
+    "fully_idle": "fullyIdle",
+    "step_idx": "stepIdx",
+    "last_user_input": "lastUserInput",
+}
+STR_256 = ("hookEventName", "modelName", "terminationReason")
+SCALAR_KEYS = ("invocationNum", "fullyIdle", "stepIdx")
+
+class BadJson(Exception):
+    pass
+
+def _bad_const(_):
+    raise BadJson()
+
+def finite_ok(v):
+    if isinstance(v, float):
+        return math.isfinite(v)
+    if isinstance(v, dict):
+        return all(finite_ok(x) for x in v.values())
+    if isinstance(v, list):
+        return all(finite_ok(x) for x in v)
+    return True
+
+def holdback(b, end, eof):
+    if eof or end == 0 or b[end - 1] < 0x80:
+        return 0
+    i = end - 1
+    lim = max(0, end - 4)
+    while i > lim and (b[i] & 0xC0) == 0x80:
+        i -= 1
+    lead = b[i]
+    if lead < 0xC0:
+        return 0
+    exp = 2 if lead < 0xE0 else (3 if lead < 0xF0 else (4 if lead < 0xF8 else 0))
+    have = end - i
+    return have if exp and have < exp else 0
+
+def bound_ascii_str(s, max_b):
+    if len(json.dumps(s, ensure_ascii=True)) - 2 <= max_b:
+        return s, False
+    lo, hi = 0, len(s)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(s[:mid], ensure_ascii=True)) - 2 <= max_b:
+            lo = mid
+        else:
+            hi = mid - 1
+    return s[:lo], True
+
+def shrink_non_empty_err(s, max_b):
+    v, t = bound_ascii_str(s, max_b)
+    if not v.strip(WS_STR):
+        return "[truncated]", True
+    return v, t
+
+class TrimHasher:
+    def __init__(self):
+        self.h = hashlib.sha256()
+        self.started = False
+        self.nbytes = 0
+        self.pend = []
+        self.pend_len = 0
+
+    def _add_pend(self, b):
+        if not b:
+            return
+        if self.pend and self.pend[-1][0] == b:
+            self.pend[-1] = (b, self.pend[-1][1] + 1)
+        elif len(b) > 1 and b == b[:1] * len(b):
+            ch = b[:1]
+            if self.pend and self.pend[-1][0] == ch:
+                self.pend[-1] = (ch, self.pend[-1][1] + len(b))
+            else:
+                self.pend.append((ch, len(b)))
+        else:
+            self.pend.append((b, 1))
+        self.pend_len += len(b)
+
+    def _flush_pend(self):
+        for seg, cnt in self.pend:
+            if cnt == 1:
+                self.h.update(seg)
+            else:
+                step = max(1, 65536 // len(seg))
+                unit = seg * min(cnt, step)
+                rem = cnt
+                while rem >= step:
+                    self.h.update(unit)
+                    rem -= step
+                if rem:
+                    self.h.update(seg * rem)
+        self.nbytes += self.pend_len
+        self.pend.clear()
+        self.pend_len = 0
+
+    def feed(self, txt):
+        if not txt:
+            return
+        if not self.started:
+            txt = txt.lstrip(WS_STR)
+            if not txt:
+                return
+            self.started = True
+        core = txt.rstrip(WS_STR)
+        if core:
+            if self.pend:
+                self._flush_pend()
+            cb = core.encode('utf-8')
+            self.h.update(cb)
+            self.nbytes += len(cb)
+            tail = txt[len(core):]
+            if tail:
+                self._add_pend(tail.encode('utf-8'))
+        else:
+            self._add_pend(txt.encode('utf-8'))
+
+    def finish(self):
+        return self.h.hexdigest(), self.nbytes
+
+class Stream:
+    def __init__(self, f):
+        self.f = f
+        self.buf = b''
+        self.pos = 0
+        self.eof = False
+        self.cap = None
+        self.cap_lim = 0
+        self.cap_over = False
+
+    def fill(self, need=1):
+        while len(self.buf) - self.pos < need and not self.eof:
+            if self.pos:
+                self.buf = self.buf[self.pos:]
+                self.pos = 0
+            d = self.f.read(CHUNK)
+            if not d:
+                self.eof = True
+            else:
+                self.buf += d
+
+    def adv(self, n):
+        if self.cap is not None and not self.cap_over:
+            if len(self.cap) + n > self.cap_lim:
+                self.cap_over = True
+            else:
+                self.cap.extend(self.buf[self.pos:self.pos + n])
+        self.pos += n
+
+    def peek_ws(self):
+        while True:
+            if self.pos >= len(self.buf):
+                self.fill(1)
+                if self.pos >= len(self.buf):
+                    return None
+            m = WS_RE.match(self.buf, self.pos)
+            if m:
+                self.adv(m.end() - self.pos)
+                continue
+            return self.buf[self.pos]
+
+    def expect(self, lit):
+        n = len(lit)
+        self.fill(n)
+        if self.buf[self.pos:self.pos + n] != lit:
+            raise BadJson()
+        self.adv(n)
+
+    def _decode_esc(self, strict_surr):
+        self.fill(12)
+        if self.pos + 2 > len(self.buf):
+            raise BadJson()
+        nx = self.buf[self.pos + 1]
+        if nx in ESC_MAP:
+            self.adv(2)
+            return ESC_MAP[nx]
+        if nx == 117:
+            if self.pos + 6 > len(self.buf):
+                raise BadJson()
+            h1 = self.buf[self.pos + 2:self.pos + 6]
+            if not HEX4_RE.match(h1):
+                raise BadJson()
+            cp = int(h1, 16)
+            if 0xD800 <= cp <= 0xDBFF and self.pos + 12 <= len(self.buf) and self.buf[self.pos + 6:self.pos + 8] == b'\\u':
+                h2 = self.buf[self.pos + 8:self.pos + 12]
+                if not HEX4_RE.match(h2):
+                    raise BadJson()
+                cp2 = int(h2, 16)
+                if 0xDC00 <= cp2 <= 0xDFFF:
+                    self.adv(12)
+                    return chr(0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00))
+            if strict_surr and 0xD800 <= cp <= 0xDFFF:
+                raise BadJson()
+            self.adv(6)
+            return chr(cp)
+        raise BadJson()
+
+    def read_str(self, max_chars=None, hasher=None, non_ws=None):
+        self.fill(1)
+        if self.pos >= len(self.buf) or self.buf[self.pos] != 34:
+            raise BadJson()
+        self.adv(1)
+        parts = [] if max_chars is not None else None
+        nchars = 0
+        trunc = False
+        need_txt = hasher is not None or non_ws is not None
+        while True:
+            if self.pos >= len(self.buf):
+                self.fill(1)
+                if self.pos >= len(self.buf):
+                    raise BadJson()
+            if parts is not None and nchars < max_chars:
+                m = SAFE_RE.match(self.buf, self.pos)
+                if m:
+                    end = m.end()
+                    hb = holdback(self.buf, end, self.eof) if end == len(self.buf) else 0
+                    if end - hb == self.pos:
+                        prev = len(self.buf) - self.pos
+                        self.fill(4)
+                        if len(self.buf) - self.pos > prev:
+                            continue
+                        hb = 0
+                    seg = self.buf[self.pos:end - hb]
+                    try:
+                        txt = seg.decode('utf-8')
+                    except UnicodeDecodeError:
+                        raise BadJson()
+                    self.adv(len(seg))
+                    if hasher is not None:
+                        hasher.feed(txt)
+                    if non_ws is not None and not non_ws[0] and txt.strip(WS_STR):
+                        non_ws[0] = True
+                    rem = max_chars - nchars
+                    if len(txt) <= rem:
+                        parts.append(txt)
+                        nchars += len(txt)
+                    else:
+                        parts.append(txt[:rem])
+                        nchars = max_chars
+                        trunc = True
+                    continue
+                b = self.buf[self.pos]
+                if b == 34:
+                    self.adv(1)
+                    return ''.join(parts), trunc
+                if b < 0x20:
+                    raise BadJson()
+                if b == 92:
+                    ch = self._decode_esc(hasher is not None)
+                    if hasher is not None:
+                        hasher.feed(ch)
+                    if non_ws is not None and not non_ws[0] and ch not in WS_STR:
+                        non_ws[0] = True
+                    parts.append(ch)
+                    nchars += 1
+                    continue
+                raise BadJson()
+            else:
+                m = SKIP_RE.search(self.buf, self.pos)
+                end = m.start() if m else len(self.buf)
+                if end > self.pos:
+                    if parts is not None:
+                        trunc = True
+                    hb = holdback(self.buf, end, self.eof) if (not m and end == len(self.buf)) else 0
+                    if end - hb == self.pos:
+                        prev = len(self.buf) - self.pos
+                        self.fill(4)
+                        if len(self.buf) - self.pos > prev:
+                            continue
+                        hb = 0
+                    seg = self.buf[self.pos:end - hb]
+                    try:
+                        txt = seg.decode('utf-8')
+                    except UnicodeDecodeError:
+                        raise BadJson()
+                    self.adv(len(seg))
+                    if hasher is not None:
+                        hasher.feed(txt)
+                    if non_ws is not None and not non_ws[0] and txt.strip(WS_STR):
+                        non_ws[0] = True
+                    continue
+                if not m:
+                    self.fill(1)
+                    if self.pos >= len(self.buf):
+                        raise BadJson()
+                    continue
+                b = self.buf[self.pos]
+                if b == 34:
+                    self.adv(1)
+                    return (''.join(parts), trunc) if parts is not None else (None, False)
+                if b < 0x20:
+                    raise BadJson()
+                if b == 92:
+                    if parts is not None:
+                        trunc = True
+                    if need_txt:
+                        ch = self._decode_esc(hasher is not None)
+                        if hasher is not None:
+                            hasher.feed(ch)
+                        if non_ws is not None and not non_ws[0] and ch not in WS_STR:
+                            non_ws[0] = True
+                    else:
+                        self.fill(6)
+                        if self.pos + 2 > len(self.buf):
+                            raise BadJson()
+                        nx = self.buf[self.pos + 1]
+                        if nx in ESC_MAP:
+                            self.adv(2)
+                        elif nx == 117:
+                            if self.pos + 6 > len(self.buf):
+                                raise BadJson()
+                            if not HEX4_RE.match(self.buf[self.pos + 2:self.pos + 6]):
+                                raise BadJson()
+                            self.adv(6)
+                        else:
+                            raise BadJson()
+                    continue
+                raise BadJson()
+
+    def skip_num(self):
+        raw = bytearray()
+        while True:
+            if self.pos >= len(self.buf):
+                self.fill(1)
+                if self.pos >= len(self.buf):
+                    break
+            b = self.buf[self.pos]
+            if b in NUM_CH:
+                if len(raw) < 1024:
+                    raw.append(b)
+                self.adv(1)
+            else:
+                break
+        if not raw or (len(raw) < 1024 and not NUM_RE.fullmatch(bytes(raw))):
+            raise BadJson()
+
+    def skip_value(self):
+        stk = []
+        while True:
+            b = self.peek_ws()
+            if b is None:
+                raise BadJson()
+            if b == 123:
+                self.adv(1)
+                b = self.peek_ws()
+                if b == 125:
+                    self.adv(1)
+                else:
+                    if len(stk) > 512 or b != 34:
+                        raise BadJson()
+                    stk.append(125)
+                    self.read_str(None)
+                    if self.peek_ws() != 58:
+                        raise BadJson()
+                    self.adv(1)
+                    continue
+            elif b == 91:
+                self.adv(1)
+                b = self.peek_ws()
+                if b == 93:
+                    self.adv(1)
+                else:
+                    if len(stk) > 512:
+                        raise BadJson()
+                    stk.append(93)
+                    continue
+            elif b == 34:
+                self.read_str(None)
+            elif b == 116:
+                self.expect(b'true')
+            elif b == 102:
+                self.expect(b'false')
+            elif b == 110:
+                self.expect(b'null')
+            elif b == 45 or (48 <= b <= 57):
+                self.skip_num()
+            else:
+                raise BadJson()
+            while stk:
+                b = self.peek_ws()
+                if b is None:
+                    raise BadJson()
+                if b == stk[-1]:
+                    self.adv(1)
+                    stk.pop()
+                elif b == 44:
+                    self.adv(1)
+                    if stk[-1] == 125:
+                        if self.peek_ws() != 34:
+                            raise BadJson()
+                        self.read_str(None)
+                        if self.peek_ws() != 58:
+                            raise BadJson()
+                        self.adv(1)
+                    break
+                else:
+                    raise BadJson()
+            else:
+                return
+
+    def capture_value(self, lim):
+        self.peek_ws()
+        self.cap = bytearray()
+        self.cap_lim = lim
+        self.cap_over = False
+        try:
+            self.skip_value()
+            raw = bytes(self.cap)
+            over = self.cap_over
+        finally:
+            self.cap = None
+        if over:
+            return None, True
+        try:
+            val = json.loads(raw.decode('utf-8'), parse_constant=_bad_const)
+        except Exception:
+            raise BadJson()
+        if not finite_ok(val):
+            raise BadJson()
+        return val, False
+
+def main():
+    event, _ = bound_ascii_str(sys.argv[1], 128)
+    path = sys.argv[2]
+    total_bytes = int(sys.argv[3])
+    out = {}
+    tfields = []
+    seen_tf = set()
+    exact_keys = set()
+    malformed = False
+    has_top_err = False
+    has_tc_err = False
+
+    def mark(name):
+        short = name[:64]
+        if short not in seen_tf and len(tfields) < MAX_TF:
+            seen_tf.add(short)
+            tfields.append(short)
+
+    def unmark(name):
+        short = name[:64]
+        if short in seen_tf:
+            seen_tf.remove(short)
+            if short in tfields:
+                tfields.remove(short)
+
+    def read_tc(st):
+        nonlocal has_tc_err
+        st.adv(1)
+        tc = {}
+        exact_args = False
+        b = st.peek_ws()
+        if b == 125:
+            st.adv(1)
+            return tc
+        while True:
+            if b != 34:
+                raise BadJson()
+            sk, sk_trunc = st.read_str(256)
+            if st.peek_ws() != 58:
+                raise BadJson()
+            st.adv(1)
+            vb = st.peek_ws()
+            if sk_trunc:
+                st.skip_value()
+                mark("toolCall." + sk)
+            elif sk in ("id", "name"):
+                if vb == 34:
+                    v, t = st.read_str(256)
+                    v, t2 = bound_ascii_str(v, 256)
+                    tc[sk] = v
+                    if t or t2:
+                        mark("toolCall." + sk)
+                else:
+                    v, over = st.capture_value(128)
+                    if not over and (v is None or isinstance(v, (bool, int, float))):
+                        tc[sk] = v
+                    else:
+                        tc.pop(sk, None)
+                        mark("toolCall." + sk)
+            elif sk == "status":
+                if vb == 34:
+                    v, t = st.read_str(128)
+                    v, t2 = bound_ascii_str(v, 128)
+                    tc[sk] = v
+                    if t or t2:
+                        mark("toolCall.status")
+                else:
+                    v, over = st.capture_value(128)
+                    if not over and (v is None or isinstance(v, (bool, int, float))):
+                        tc[sk] = v
+                    else:
+                        tc.pop(sk, None)
+                        mark("toolCall.status")
+            elif sk == "error":
+                has_tc_err = False
+                if vb == 34:
+                    nws = [False]
+                    v, t = st.read_str(512, non_ws=nws)
+                    v, t2 = bound_ascii_str(v, 768)
+                    if nws[0]:
+                        has_tc_err = True
+                        if not v.strip(WS_STR):
+                            v = "[truncated]"
+                            t2 = True
+                    tc[sk] = v
+                    if t or t2:
+                        mark("toolCall.error")
+                else:
+                    v, over = st.capture_value(256)
+                    if not over and (v is None or isinstance(v, (bool, int, float))):
+                        tc[sk] = v
+                    else:
+                        tc[sk] = "[truncated]"
+                        has_tc_err = True
+                        mark("toolCall.error")
+            elif sk in ("args", "arguments"):
+                if sk == "arguments" and exact_args:
+                    st.skip_value()
+                else:
+                    if sk == "args":
+                        exact_args = True
+                        unmark("toolCall.args")
+                        tc.pop("args", None)
+                    v, over = st.capture_value(8192)
+                    if not over and len(json.dumps(v, separators=(",", ":"), ensure_ascii=True)) <= 512:
+                        tc["args"] = v
+                    else:
+                        tc["args"] = {"_truncated": True}
+                        mark("toolCall.args")
+            else:
+                st.skip_value()
+                mark("toolCall." + sk)
+            sep = st.peek_ws()
+            if sep == 125:
+                st.adv(1)
+                return tc
+            if sep == 44:
+                st.adv(1)
+                b = st.peek_ws()
+                continue
+            raise BadJson()
+
+    try:
+        with open(path, 'rb') as f:
+            st = Stream(f)
+            if st.peek_ws() != 123:
+                raise BadJson()
+            st.adv(1)
+            b = st.peek_ws()
+            if b == 125:
+                st.adv(1)
+            else:
+                while True:
+                    if b != 34:
+                        raise BadJson()
+                    k, k_trunc = st.read_str(256)
+                    if st.peek_ws() != 58:
+                        raise BadJson()
+                    st.adv(1)
+                    vb = st.peek_ws()
+                    ck = CANON_MAP.get(k, k)
+                    is_alias = k in CANON_MAP
+                    if k_trunc:
+                        st.skip_value()
+                        mark(k)
+                    elif is_alias and ck in exact_keys:
+                        st.skip_value()
+                    elif ck == "conversationId":
+                        if not is_alias:
+                            exact_keys.add(ck)
+                            unmark(ck)
+                            out.pop(ck, None)
+                        if vb == 34:
+                            v, t = st.read_str(256)
+                            if t or len(v) > 128 or len(json.dumps(v, ensure_ascii=True)) - 2 > 128:
+                                out[ck] = {"_truncated": True}
+                                mark(ck)
+                            else:
+                                out[ck] = v
+                        else:
+                            v, over = st.capture_value(128)
+                            if not over and (v is None or isinstance(v, (bool, int, float))):
+                                out[ck] = v
+                            else:
+                                out[ck] = {"_truncated": True}
+                                mark(ck)
+                    elif ck in STR_256:
+                        if not is_alias:
+                            exact_keys.add(ck)
+                            unmark(ck)
+                            out[ck] = None
+                        if vb == 34:
+                            v, t = st.read_str(256)
+                            v, t2 = bound_ascii_str(v, 256)
+                            out[ck] = v
+                            if t or t2:
+                                mark(ck)
+                        else:
+                            v, over = st.capture_value(128)
+                            if not over and (v is None or isinstance(v, (bool, int, float))):
+                                out[ck] = v
+                            else:
+                                out[ck] = None
+                                mark(ck)
+                    elif ck == "transcriptPath":
+                        if not is_alias:
+                            exact_keys.add(ck)
+                            unmark(ck)
+                            out.pop(ck, None)
+                        if vb == 34:
+                            v, t = st.read_str(1024)
+                            v, t2 = bound_ascii_str(v, 1024)
+                            out[ck] = v
+                            if t or t2:
+                                mark(ck)
+                        else:
+                            out.pop(ck, None)
+                            st.skip_value()
+                            mark(ck)
+                    elif ck in SCALAR_KEYS:
+                        if not is_alias:
+                            exact_keys.add(ck)
+                            unmark(ck)
+                            out.pop(ck, None)
+                        v, over = st.capture_value(256)
+                        if not over and (v is None or isinstance(v, (bool, int, float, str))):
+                            if isinstance(v, str):
+                                v, t = bound_ascii_str(v, 128)
+                                if t:
+                                    mark(ck)
+                            out[ck] = v
+                        else:
+                            out[ck] = {"_truncated": True}
+                            mark(ck)
+                    elif ck == "lastUserInput":
+                        if not is_alias:
+                            exact_keys.add(ck)
+                            unmark(ck)
+                            out.pop("lastUserInput", None)
+                            out.pop("lastUserInputSha256", None)
+                            out.pop("lastUserInputLen", None)
+                        if vb == 34:
+                            th = TrimHasher()
+                            v, t = st.read_str(512, hasher=th)
+                            v, t2 = bound_ascii_str(v, 768)
+                            digest, tlen = th.finish()
+                            out[ck] = v
+                            out["lastUserInputSha256"] = digest
+                            out["lastUserInputLen"] = tlen
+                            if t or t2:
+                                mark("lastUserInput")
+                        else:
+                            out.pop("lastUserInput", None)
+                            out.pop("lastUserInputSha256", None)
+                            out.pop("lastUserInputLen", None)
+                            st.skip_value()
+                            mark("lastUserInput")
+                    elif k == "error":
+                        has_top_err = False
+                        if vb == 34:
+                            nws = [False]
+                            v, t = st.read_str(512, non_ws=nws)
+                            v, t2 = bound_ascii_str(v, 768)
+                            if nws[0]:
+                                has_top_err = True
+                                if not v.strip(WS_STR):
+                                    v = "[truncated]"
+                                    t2 = True
+                            out[k] = v
+                            if t or t2:
+                                mark("error")
+                        else:
+                            v, over = st.capture_value(256)
+                            if not over and (v is None or isinstance(v, (bool, int, float))):
+                                out[k] = v
+                            else:
+                                out[k] = "[truncated]"
+                                has_top_err = True
+                                mark("error")
+                    elif k == "toolCall":
+                        has_tc_err = False
+                        if vb == 123:
+                            out["toolCall"] = read_tc(st)
+                        else:
+                            out.pop("toolCall", None)
+                            st.skip_value()
+                            mark("toolCall")
+                    else:
+                        st.skip_value()
+                        mark(k)
+                    sep = st.peek_ws()
+                    if sep == 125:
+                        st.adv(1)
+                        break
+                    if sep == 44:
+                        st.adv(1)
+                        b = st.peek_ws()
+                        continue
+                    raise BadJson()
+            if st.peek_ws() is not None:
+                malformed = True
+    except BadJson:
+        malformed = True
+    except Exception:
+        malformed = True
+
+    out["truncated"] = True
+    out["bytes"] = total_bytes
+    out["truncatedFields"] = tfields
+    if total_bytes > CAP_BYTES:
+        out["inputCapped"] = True
+        out["degraded"] = True
+        out["degradedReason"] = "capture_ceiling_exceeded"
+    if malformed:
+        out["malformed"] = True
+
+    def enc():
+        return json.dumps({"event": event, "at": int(time.time() * 1000), "payload": out}, separators=(",", ":"), ensure_ascii=True)
+
+    line = enc()
+    if len(line) >= MAX_LINE:
+        if "lastUserInput" in out and len(line) >= MAX_LINE:
+            if isinstance(out["lastUserInput"], str):
+                v, t = bound_ascii_str(out["lastUserInput"], 128)
+                if t:
+                    out["lastUserInput"] = v
+                    mark("lastUserInput")
+                    line = enc()
+            if len(line) >= MAX_LINE:
+                del out["lastUserInput"]
+                mark("lastUserInput")
+                line = enc()
+        tc = out.get("toolCall")
+        if isinstance(tc, dict) and len(line) >= MAX_LINE:
+            if "args" in tc and tc["args"] is not None and tc["args"] != {"_truncated": True}:
+                tc["args"] = {"_truncated": True}
+                mark("toolCall.args")
+                line = enc()
+            if "status" in tc and len(line) >= MAX_LINE:
+                del tc["status"]
+                mark("toolCall.status")
+                line = enc()
+            if "error" in tc and isinstance(tc["error"], str) and len(line) >= MAX_LINE:
+                if has_tc_err:
+                    for lim in (128, 48):
+                        if len(line) >= MAX_LINE:
+                            v, t = shrink_non_empty_err(tc["error"], lim)
+                            if t:
+                                tc["error"] = v
+                                mark("toolCall.error")
+                                line = enc()
+                else:
+                    del tc["error"]
+                    line = enc()
+        if "error" in out and isinstance(out["error"], str) and len(line) >= MAX_LINE:
+            if has_top_err:
+                for lim in (128, 48):
+                    if len(line) >= MAX_LINE:
+                        v, t = shrink_non_empty_err(out["error"], lim)
+                        if t:
+                            out["error"] = v
+                            mark("error")
+                            line = enc()
+            else:
+                del out["error"]
+                line = enc()
+        while out.get("truncatedFields") and len(line) >= MAX_LINE:
+            out["truncatedFields"].pop()
+            line = enc()
+        if len(line) >= MAX_LINE:
+            for sk in SCALAR_KEYS:
+                if sk in out and isinstance(out[sk], str) and len(line) >= MAX_LINE:
+                    v, t = bound_ascii_str(out[sk], 32)
+                    if t:
+                        out[sk] = v
+                        line = enc()
+            for fk in STR_256:
+                if fk in out and isinstance(out[fk], str) and len(line) >= MAX_LINE:
+                    v, t = bound_ascii_str(out[fk], 64)
+                    if t:
+                        out[fk] = v
+                        line = enc()
+            if isinstance(tc, dict):
+                for tk in ("id", "name"):
+                    if tk in tc and isinstance(tc[tk], str) and len(line) >= MAX_LINE:
+                        v, t = bound_ascii_str(tc[tk], 64)
+                        if t:
+                            tc[tk] = v
+                            line = enc()
+                if has_tc_err and isinstance(tc.get("error"), str) and len(line) >= MAX_LINE:
+                    tc["error"] = "[truncated]"
+                    line = enc()
+            if has_top_err and isinstance(out.get("error"), str) and len(line) >= MAX_LINE:
+                out["error"] = "[truncated]"
+                line = enc()
+            if "transcriptPath" in out and isinstance(out["transcriptPath"], str) and len(line) >= MAX_LINE:
+                for lim in (512, 256, 128):
+                    if len(line) >= MAX_LINE:
+                        v, t = bound_ascii_str(out["transcriptPath"], lim)
+                        if t:
+                            out["transcriptPath"] = v
+                            line = enc()
+    sys.stdout.write(line)
+
+if __name__ == "__main__":
+    main()
+"#;
+
+const HOOK_COMPACT_JS: &str = r#"const fs = require('fs');
+const crypto = require('crypto');
+const CAP = 16777216;
+const MAX_LINE = 3800;
+const MAX_TF = 16;
+const WS_TRIM = /^[\t\n\x0b\x0c\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\x0b\x0c\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+const CANON = {
+  conversation_id: 'conversationId',
+  hook_event_name: 'hookEventName',
+  model_name: 'modelName',
+  termination_reason: 'terminationReason',
+  transcript_path: 'transcriptPath',
+  invocation_num: 'invocationNum',
+  fully_idle: 'fullyIdle',
+  step_idx: 'stepIdx',
+  last_user_input: 'lastUserInput',
+};
+const STR_256 = new Set(['hookEventName', 'modelName', 'terminationReason']);
+const SCALAR_KEYS = new Set(['invocationNum', 'fullyIdle', 'stepIdx']);
+
+function toAscii(v) {
+  return JSON.stringify(v).replace(/[^\x20-\x7e]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+function takeChars(str, maxC) {
+  if (str.length <= maxC) return [str, false];
+  let outS = '';
+  let n = 0;
+  for (const ch of str) {
+    if (n >= maxC) return [outS, true];
+    outS += ch;
+    n += 1;
+  }
+  return [outS, false];
+}
+
+function boundAscii(str, maxB) {
+  if (toAscii(str).length - 2 <= maxB) return [str, false];
+  const arr = Array.from(str);
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (toAscii(arr.slice(0, mid).join('')).length - 2 <= maxB) lo = mid;
+    else hi = mid - 1;
+  }
+  return [arr.slice(0, lo).join(''), true];
+}
+
+function shrinkNonEmptyErr(str, maxB) {
+  const [v, t] = boundAscii(str, maxB);
+  if (v.replace(WS_TRIM, '').length === 0) return ['[truncated]', true];
+  return [v, t];
+}
+
+function isScalar(v) {
+  return v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+}
+
+const ev = boundAscii(String(process.argv[1] || 'Unknown'), 128)[0];
+const path = process.argv[2];
+const total = Number(process.argv[3]) || 0;
+const out = {};
+const tfields = [];
+const seen = new Set();
+const exactKeys = new Set();
+let malformed = false;
+let hasTopErr = false;
+let hasTcErr = false;
+
+function mark(k) {
+  const s = String(k).slice(0, 64);
+  if (!seen.has(s) && tfields.length < MAX_TF) {
+    seen.add(s);
+    tfields.push(s);
+  }
+}
+
+function unmark(k) {
+  const s = String(k).slice(0, 64);
+  if (seen.has(s)) {
+    seen.delete(s);
+    const idx = tfields.indexOf(s);
+    if (idx !== -1) tfields.splice(idx, 1);
+  }
+}
+
+try {
+  const raw = fs.readFileSync(path);
+  const txt = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  const obj = JSON.parse(txt);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    malformed = true;
+  } else {
+    for (const [k, v] of Object.entries(obj)) {
+      const isAlias = Object.prototype.hasOwnProperty.call(CANON, k);
+      const ck = isAlias ? CANON[k] : k;
+      if (isAlias && (exactKeys.has(ck) || Object.prototype.hasOwnProperty.call(obj, ck))) continue;
+      if (ck === 'conversationId') {
+        if (!isAlias) {
+          exactKeys.add(ck);
+          unmark(ck);
+          delete out[ck];
+        }
+        if (typeof v === 'string') {
+          if (v.length > 128 || toAscii(v).length - 2 > 128) {
+            out[ck] = { _truncated: true };
+            mark(ck);
+          } else {
+            out[ck] = v;
+          }
+        } else if (isScalar(v)) {
+          out[ck] = v;
+        } else {
+          out[ck] = { _truncated: true };
+          mark(ck);
+        }
+      } else if (STR_256.has(ck)) {
+        if (!isAlias) {
+          exactKeys.add(ck);
+          unmark(ck);
+          out[ck] = null;
+        }
+        if (typeof v === 'string') {
+          const [s, t1] = takeChars(v, 256);
+          const [s2, t2] = boundAscii(s, 256);
+          out[ck] = s2;
+          if (t1 || t2) mark(ck);
+        } else if (isScalar(v)) {
+          out[ck] = v;
+        } else {
+          out[ck] = null;
+          mark(ck);
+        }
+      } else if (ck === 'transcriptPath') {
+        if (!isAlias) {
+          exactKeys.add(ck);
+          unmark(ck);
+          delete out[ck];
+        }
+        if (typeof v === 'string') {
+          const [s, t1] = takeChars(v, 1024);
+          const [s2, t2] = boundAscii(s, 1024);
+          out[ck] = s2;
+          if (t1 || t2) mark(ck);
+        } else {
+          delete out[ck];
+          mark(ck);
+        }
+      } else if (SCALAR_KEYS.has(ck)) {
+        if (!isAlias) {
+          exactKeys.add(ck);
+          unmark(ck);
+          delete out[ck];
+        }
+        if (isScalar(v)) {
+          out[ck] = v;
+        } else if (typeof v === 'string') {
+          const [s, t] = boundAscii(v, 128);
+          out[ck] = s;
+          if (t) mark(ck);
+        } else {
+          out[ck] = { _truncated: true };
+          mark(ck);
+        }
+      } else if (ck === 'lastUserInput') {
+        if (!isAlias) {
+          exactKeys.add(ck);
+          unmark(ck);
+          delete out.lastUserInput;
+          delete out.lastUserInputSha256;
+          delete out.lastUserInputLen;
+        }
+        if (typeof v === 'string') {
+          const [s, t1] = takeChars(v, 512);
+          const [s2, t2] = boundAscii(s, 768);
+          const trimmed = v.replace(WS_TRIM, '');
+          const buf = Buffer.from(trimmed, 'utf8');
+          out[ck] = s2;
+          out.lastUserInputSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+          out.lastUserInputLen = buf.length;
+          if (t1 || t2) mark('lastUserInput');
+        } else {
+          delete out.lastUserInput;
+          delete out.lastUserInputSha256;
+          delete out.lastUserInputLen;
+          mark('lastUserInput');
+        }
+      } else if (k === 'error') {
+        hasTopErr = false;
+        if (typeof v === 'string') {
+          const nonWs = v.replace(WS_TRIM, '').length > 0;
+          const [s, t1] = takeChars(v, 512);
+          let [s2, t2] = boundAscii(s, 768);
+          if (nonWs) {
+            hasTopErr = true;
+            if (s2.replace(WS_TRIM, '').length === 0) {
+              s2 = '[truncated]';
+              t2 = true;
+            }
+          }
+          out[k] = s2;
+          if (t1 || t2) mark('error');
+        } else if (isScalar(v)) {
+          out[k] = v;
+        } else {
+          out[k] = '[truncated]';
+          hasTopErr = true;
+          mark('error');
+        }
+      } else if (k === 'toolCall') {
+        hasTcErr = false;
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const tc = {};
+          let exactArgs = false;
+          for (const [sk, sv] of Object.entries(v)) {
+            if (sk === 'id' || sk === 'name') {
+              if (typeof sv === 'string') {
+                const [s, t1] = takeChars(sv, 256);
+                const [s2, t2] = boundAscii(s, 256);
+                tc[sk] = s2;
+                if (t1 || t2) mark('toolCall.' + sk);
+              } else if (isScalar(sv)) {
+                tc[sk] = sv;
+              } else {
+                delete tc[sk];
+                mark('toolCall.' + sk);
+              }
+            } else if (sk === 'status') {
+              if (typeof sv === 'string') {
+                const [s, t1] = takeChars(sv, 128);
+                const [s2, t2] = boundAscii(s, 128);
+                tc[sk] = s2;
+                if (t1 || t2) mark('toolCall.status');
+              } else if (isScalar(sv)) {
+                tc[sk] = sv;
+              } else {
+                delete tc[sk];
+                mark('toolCall.status');
+              }
+            } else if (sk === 'error') {
+              hasTcErr = false;
+              if (typeof sv === 'string') {
+                const nonWs = sv.replace(WS_TRIM, '').length > 0;
+                const [s, t1] = takeChars(sv, 512);
+                let [s2, t2] = boundAscii(s, 768);
+                if (nonWs) {
+                  hasTcErr = true;
+                  if (s2.replace(WS_TRIM, '').length === 0) {
+                    s2 = '[truncated]';
+                    t2 = true;
+                  }
+                }
+                tc[sk] = s2;
+                if (t1 || t2) mark('toolCall.error');
+              } else if (isScalar(sv)) {
+                tc[sk] = sv;
+              } else {
+                tc[sk] = '[truncated]';
+                hasTcErr = true;
+                mark('toolCall.error');
+              }
+            } else if (sk === 'args' || sk === 'arguments') {
+              if (sk === 'arguments' && (exactArgs || Object.prototype.hasOwnProperty.call(v, 'args'))) continue;
+              if (sk === 'args') {
+                exactArgs = true;
+                unmark('toolCall.args');
+                delete tc.args;
+              }
+              const rawSer = JSON.stringify(sv);
+              const ser = rawSer !== undefined && rawSer.length <= 512 ? toAscii(sv) : undefined;
+              if (ser !== undefined && ser.length <= 512) {
+                tc.args = sv;
+              } else {
+                tc.args = { _truncated: true };
+                mark('toolCall.args');
+              }
+            } else {
+              mark('toolCall.' + sk);
+            }
+          }
+          out.toolCall = tc;
+        } else {
+          delete out.toolCall;
+          mark('toolCall');
+        }
+      } else {
+        mark(k);
+      }
+    }
+  }
+} catch (_) {
+  malformed = true;
+}
+
+out.truncated = true;
+out.bytes = total;
+out.truncatedFields = tfields;
+if (total > CAP) {
+  out.inputCapped = true;
+  out.degraded = true;
+  out.degradedReason = 'capture_ceiling_exceeded';
+}
+if (malformed) out.malformed = true;
+
+function enc() {
+  return toAscii({ event: ev, at: Date.now(), payload: out });
+}
+
+let line = enc();
+if (line.length >= MAX_LINE) {
+  if ('lastUserInput' in out && line.length >= MAX_LINE) {
+    if (typeof out.lastUserInput === 'string') {
+      const [s, t] = boundAscii(out.lastUserInput, 128);
+      if (t) {
+        out.lastUserInput = s;
+        mark('lastUserInput');
+        line = enc();
+      }
+    }
+    if (line.length >= MAX_LINE) {
+      delete out.lastUserInput;
+      mark('lastUserInput');
+      line = enc();
+    }
+  }
+  const tc = out.toolCall;
+  if (tc && typeof tc === 'object' && line.length >= MAX_LINE) {
+    if ('args' in tc && tc.args !== null && line.length >= MAX_LINE) {
+      tc.args = { _truncated: true };
+      mark('toolCall.args');
+      line = enc();
+    }
+    if ('status' in tc && line.length >= MAX_LINE) {
+      delete tc.status;
+      mark('toolCall.status');
+      line = enc();
+    }
+    if ('error' in tc && typeof tc.error === 'string' && line.length >= MAX_LINE) {
+      if (hasTcErr) {
+        for (const lim of [128, 48]) {
+          if (line.length >= MAX_LINE) {
+            const [s, t] = shrinkNonEmptyErr(tc.error, lim);
+            if (t) {
+              tc.error = s;
+              mark('toolCall.error');
+              line = enc();
+            }
+          }
+        }
+      } else {
+        delete tc.error;
+        line = enc();
+      }
+    }
+  }
+  if ('error' in out && typeof out.error === 'string' && line.length >= MAX_LINE) {
+    if (hasTopErr) {
+      for (const lim of [128, 48]) {
+        if (line.length >= MAX_LINE) {
+          const [s, t] = shrinkNonEmptyErr(out.error, lim);
+          if (t) {
+            out.error = s;
+            mark('error');
+            line = enc();
+          }
+        }
+      }
+    } else {
+      delete out.error;
+      line = enc();
+    }
+  }
+  while (out.truncatedFields.length > 0 && line.length >= MAX_LINE) {
+    out.truncatedFields.pop();
+    line = enc();
+  }
+  if (line.length >= MAX_LINE) {
+    for (const sk of SCALAR_KEYS) {
+      if (sk in out && typeof out[sk] === 'string' && line.length >= MAX_LINE) {
+        const [s, t] = boundAscii(out[sk], 32);
+        if (t) {
+          out[sk] = s;
+          line = enc();
+        }
+      }
+    }
+    for (const fk of STR_256) {
+      if (fk in out && typeof out[fk] === 'string' && line.length >= MAX_LINE) {
+        const [s, t] = boundAscii(out[fk], 64);
+        if (t) {
+          out[fk] = s;
+          line = enc();
+        }
+      }
+    }
+    if (tc && typeof tc === 'object') {
+      for (const tk of ['id', 'name']) {
+        if (tk in tc && typeof tc[tk] === 'string' && line.length >= MAX_LINE) {
+          const [s, t] = boundAscii(tc[tk], 64);
+          if (t) {
+            tc[tk] = s;
+            line = enc();
+          }
+        }
+      }
+      if (hasTcErr && typeof tc.error === 'string' && line.length >= MAX_LINE) {
+        tc.error = '[truncated]';
+        line = enc();
+      }
+    }
+    if (hasTopErr && typeof out.error === 'string' && line.length >= MAX_LINE) {
+      out.error = '[truncated]';
+      line = enc();
+    }
+    if ('transcriptPath' in out && typeof out.transcriptPath === 'string' && line.length >= MAX_LINE) {
+      for (const lim of [512, 256, 128]) {
+        if (line.length >= MAX_LINE) {
+          const [s, t] = boundAscii(out.transcriptPath, lim);
+          if (t) {
+            out.transcriptPath = s;
+            line = enc();
+          }
+        }
+      }
+    }
+  }
+}
+process.stdout.write(line);
+"#;
+
+/// Render the shell hook helper script written to `<bridge_dir>/hook.sh`.
+///
+/// Serializes concurrent hook writes with `flock` on `hooks.jsonl.lock` and appends one JSON
+/// envelope `{"event":"<Event>","payload":<stdin>}\n`.
+///
+/// Supported-environment boundary (also documented in `docs/adding-a-harness.md`):
+/// - Payloads up to 256 KiB take the zero-helper POSIX fast path and are logged verbatim.
+/// - Oversized payloads (>256 KiB, up to the 16 MiB capture ceiling) are compacted outside `flock`
+///   by `python3` (streaming) or `node` (present on every supported npm install; no other runtime
+///   prerequisite). Both emit a bounded full-content SHA-256 prompt witness (`lastUserInputSha256`
+///   and `lastUserInputLen`), preserve failure presence (`error` / `toolCall.error`) independently
+///   of excerpt length, canonicalize snake_case aliases, and enforce a hard `< 3800`-byte ASCII
+///   output ceiling (strictly `< 4096` bytes).
+/// - Outside that boundary, when neither `python3` nor `node` is available, the Tier 3 POSIX
+///   fallback does NOT scrape stdin JSON (avoiding false root/completion fabrication from nested
+///   fields). Instead it records only the authoritative argv `event` plus explicit markers
+///   `"truncated":true,"degraded":true,"degradedReason":"no_helper","identityUnavailable":true`.
+///   Hooks exceeding 16 MiB record `"inputCapped":true,"degraded":true,"degradedReason":"capture_ceiling_exceeded"`.
+///   All paths exit `0` so `agy` is never blocked.
+///
+/// For `PreToolUse`, emits **empty stdout** and exits `0` (verified on `agy 1.5.14` in
+/// `tests/fixtures/agy-1.5.14/headed_hooks_approved.jsonl` and `headed_hooks_denied.jsonl`):
+/// - `{"decision":"allow"}` would bypass `--mode plan` and operator policy;
+/// - `{}` is parsed as an empty decision and denies every tool call;
+/// - empty stdout with exit `0` acts as a neutral observer that preserves both normal tool
+///   execution and operator `PreToolUse` deny hooks.
+pub fn render_hook_script(paths: &AntigravityNativeBridgePaths) -> String {
+    let bridge_dir = shell_quote(&path_to_text(&paths.bridge_dir));
+    let hook_log = shell_quote(&path_to_text(&paths.hook_log_path));
+    let compact_py = shell_quote(HOOK_COMPACT_PY);
+    let compact_js = shell_quote(HOOK_COMPACT_JS);
+    format!(
+        r#"#!/usr/bin/env sh
+set -eu
+EVENT="${{1:-Unknown}}"
+BRIDGE_DIR={bridge_dir}
+HOOK_LOG={hook_log}
+if [ -f "$BRIDGE_DIR/identity.env" ]; then
+  . "$BRIDGE_DIR/identity.env"
+  NEXUS_ENV_IDENTITY="${{NEXUS_NAME:-${{NEXUS_AGENT_ID:-}}}}"
+  if [ "${{NEXUS_BRIDGE_NAME:-}}" != "$NEXUS_ENV_IDENTITY" ] || [ "${{NEXUS_BRIDGE_SESSION_ID:-}}" != "${{NEXUS_SESSION_ID:-}}" ]; then
+    echo "Nexus Antigravity hook identity mismatch" >&2
+    echo "bridge identity: name=${{NEXUS_BRIDGE_NAME:-<missing>}} session=${{NEXUS_BRIDGE_SESSION_ID:-<missing>}}" >&2
+    echo "environment identity: name=${{NEXUS_NAME:-<missing>}} agent_id=${{NEXUS_AGENT_ID:-<missing>}} session=${{NEXUS_SESSION_ID:-<missing>}}" >&2
+    exit 64
+  fi
+fi
+mkdir -p "$BRIDGE_DIR"
+TMP_PAYLOAD="$BRIDGE_DIR/.hook_payload.$$"
+trap 'rm -f "$TMP_PAYLOAD"' EXIT HUP INT TERM
+head -c 16777217 > "$TMP_PAYLOAD" || true
+BYTES="$(wc -c < "$TMP_PAYLOAD" | tr -d '[:space:]')"
+if [ "${{BYTES:-0}}" -gt 262144 ]; then
+  COMPACT=""
+  PY_BIN="$(command -v python3 2>/dev/null || true)"
+  if [ -n "$PY_BIN" ]; then
+    COMPACT="$("$PY_BIN" -c {compact_py} "$EVENT" "$TMP_PAYLOAD" "$BYTES" 2>/dev/null || true)"
+    case "$COMPACT" in
+      \{{*\}}) ;;
+      *) COMPACT="" ;;
+    esac
+  fi
+  if [ -z "$COMPACT" ]; then
+    NODE_BIN="$(command -v node 2>/dev/null || true)"
+    if [ -n "$NODE_BIN" ]; then
+      COMPACT="$("$NODE_BIN" -e {compact_js} "$EVENT" "$TMP_PAYLOAD" "$BYTES" 2>/dev/null || true)"
+      case "$COMPACT" in
+        \{{*\}}) ;;
+        *) COMPACT="" ;;
+      esac
+    fi
+  fi
+  if [ -z "$COMPACT" ]; then
+    SAFE_EVENT="$(printf '%s' "$EVENT" | tr -d '"\\\r\n' | head -c 128)"
+    P_EXTRA=""
+    if [ "${{BYTES:-0}}" -gt 16777216 ]; then
+      P_EXTRA=",\"inputCapped\":true"
+    fi
+    AT_MS="$(date +%s%3N 2>/dev/null || true)"
+    case "$AT_MS" in ''|*[!0-9]*) AT_MS=null;; esac
+    COMPACT="$(printf '{{"event":"%s","at":%s,"payload":{{"truncated":true,"bytes":%s,"degraded":true,"degradedReason":"no_helper","identityUnavailable":true%s}}}}' "$SAFE_EVENT" "$AT_MS" "$BYTES" "$P_EXTRA")"
+  fi
+  (
+    flock 9
+    printf '%s\n' "$COMPACT" >> "$HOOK_LOG"
+  ) 9>>"$HOOK_LOG.lock"
+else
+  AT_MS="$(date +%s%3N 2>/dev/null || true)"
+  case "$AT_MS" in ''|*[!0-9]*) AT_MS=null;; esac
+  (
+    flock 9
+    if [ "${{BYTES:-0}}" -eq 0 ]; then
+      printf '{{"event":"%s","at":%s,"payload":{{}}}}\n' "$EVENT" "$AT_MS" >> "$HOOK_LOG"
+    else
+      printf '{{"event":"%s","at":%s,"payload":' "$EVENT" "$AT_MS" >> "$HOOK_LOG"
+      tr '\r\n' '  ' < "$TMP_PAYLOAD" >> "$HOOK_LOG"
+      printf '}}\n' >> "$HOOK_LOG"
+    fi
+  ) 9>>"$HOOK_LOG.lock"
+fi
+case "$EVENT" in
+  PreToolUse)
+    :
+    ;;
+  *)
+    printf '{{}}\n'
+    ;;
+esac
+"#
+    )
+}
+
+/// Prepare the per-runtime bridge directory, session settings, hook script, and launch-local
+/// `.agents/plugins/nexus-bridge/` plugin inside `cwd`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_launch_bridge(
+    paths: &AntigravityNativeBridgePaths,
+    cwd: &Path,
+    extra_trusted_dirs: &[String],
+    name: &str,
+    session_id: Option<&SessionId>,
+    project: &str,
+    nexus_exe: &str,
+    client_key: &str,
+    agent: &str,
+) -> std::io::Result<Value> {
+    let user_settings_path = default_user_settings_path();
+    write_launch_bridge_with_user_settings(
+        paths,
+        cwd,
+        extra_trusted_dirs,
+        user_settings_path.as_deref(),
+        name,
+        session_id,
+        project,
+        nexus_exe,
+        client_key,
+        agent,
+    )
+}
+
+/// Hermetic variant of [`write_launch_bridge`] taking an explicit read-only `user_settings_path`
+/// instead of resolving `$HOME/.gemini/antigravity-cli/settings.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_launch_bridge_with_user_settings(
+    paths: &AntigravityNativeBridgePaths,
+    cwd: &Path,
+    extra_trusted_dirs: &[String],
+    user_settings_path: Option<&Path>,
+    name: &str,
+    session_id: Option<&SessionId>,
+    project: &str,
+    nexus_exe: &str,
+    client_key: &str,
+    agent: &str,
+) -> std::io::Result<Value> {
+    ensure_owned_dir_no_symlink(&paths.bridge_dir, 0o700)?;
+    if let Some(session_id) = session_id {
+        write_bridge_identity(paths, name, session_id)?;
+    }
+
+    let settings = session_settings_with_mcp_permissions(
+        &path_to_text(cwd),
+        extra_trusted_dirs,
+        user_settings_path,
+        session_id.map(|s| s.0.as_str()),
+    );
+    write_file_atomic_no_symlink(
+        &paths.settings_path,
+        &serde_json::to_vec_pretty(&settings)?,
+        0o600,
+    )?;
+
+    let hook_script = render_hook_script(paths);
+    write_file_atomic_no_symlink(&paths.hook_script_path, hook_script.as_bytes(), 0o700)?;
+
+    let plugin_name = plugin_name_for_session(session_id);
+    let pdir = ensure_chain_no_symlink(cwd, &[".agents", "plugins", &plugin_name], 0o700)?;
+    write_file_atomic_no_symlink(
+        &pdir.join("plugin.json"),
+        &serde_json::to_vec_pretty(&json!({ "name": plugin_name }))?,
+        0o600,
+    )?;
+    write_file_atomic_no_symlink(
+        &pdir.join("hooks.json"),
+        &serde_json::to_vec_pretty(&plugin_hooks_json_named(
+            &plugin_name,
+            &paths.hook_script_path,
+        ))?,
+        0o600,
+    )?;
+
+    let env_passthrough = collect_nexus_env_passthrough();
+    let mcp = plugin_mcp_config(
+        name,
+        project,
+        nexus_exe,
+        client_key,
+        agent,
+        &env_passthrough,
+    );
+    write_file_atomic_no_symlink(
+        &pdir.join("mcp_config.json"),
+        &serde_json::to_vec_pretty(&mcp)?,
+        0o600,
+    )?;
+
+    install_plugin_bus_skill(&pdir)?;
+
+    Ok(settings)
+}
+
+/// Write the bridge-local identity manifest (`0o600`, no symlinks) enforced by `hook.sh`.
+pub fn write_bridge_identity(
+    paths: &AntigravityNativeBridgePaths,
+    name: &str,
+    session_id: &SessionId,
+) -> std::io::Result<()> {
+    ensure_owned_dir_no_symlink(&paths.bridge_dir, 0o700)?;
+    let body = format!(
+        "NEXUS_BRIDGE_NAME={}\nNEXUS_BRIDGE_SESSION_ID={}\n",
+        shell_quote(name),
+        shell_quote(&session_id.0)
+    );
+    write_file_atomic_no_symlink(&paths.identity_path, body.as_bytes(), 0o600)
+}
+
+fn install_plugin_bus_skill(plugin_root: &Path) -> std::io::Result<()> {
+    if env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL") || env_flag("NEXUS_SKIP_AGENT_SKILL_INSTALL")
+    {
+        return Ok(());
+    }
+    let skill_dir = ensure_chain_no_symlink(plugin_root, &["skills", "nexus-bus"], 0o700)?;
+    write_file_atomic_no_symlink(&skill_dir.join("SKILL.md"), SKILL_MD.as_bytes(), 0o600)
+}
+
+fn collect_nexus_env_passthrough() -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for key in ["NEXUS_HOME", "NEXUS_DB_PATH", "NEXUS_URL"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                env.push((key.to_string(), val));
+            }
+        }
+    }
+    env
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).ok().as_deref() == Some("1")
+}
+
+fn ensure_owned_dir_no_symlink(dir: &Path, mode: u32) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing non-directory or symlink at {}", dir.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+        }
+        Err(err) => return Err(err),
+    }
+    set_mode(dir, mode)
+}
+
+fn ensure_chain_no_symlink(
+    base: &Path,
+    segments: &[&str],
+    leaf_mode: u32,
+) -> std::io::Result<PathBuf> {
+    if let Ok(meta) = std::fs::symlink_metadata(base) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing non-directory or symlink base {}", base.display()),
+            ));
+        }
+    }
+    let mut cur = base.to_path_buf();
+    for (idx, segment) in segments.iter().enumerate() {
+        cur.push(segment);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing non-directory or symlink at {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(err),
+        }
+        if idx + 1 == segments.len() {
+            set_mode(&cur, leaf_mode)?;
+        }
+    }
+    Ok(cur)
+}
+
+pub(crate) fn write_file_atomic_no_symlink(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("missing parent directory for {}", path.display()),
+        )
+    })?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlinked parent directory {}", parent.display()),
+        ));
+    }
+    reject_existing_symlink(path)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bridge");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = open.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        set_mode(&tmp_path, mode)?;
+        reject_existing_symlink(path)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn reject_existing_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-regular file at {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn path_to_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}

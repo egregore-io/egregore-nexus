@@ -169,6 +169,82 @@ async fn exact_test_agent(state: &AppState) {
 }
 
 #[tokio::test]
+async fn retained_model_controls_cannot_reach_headed_harness_but_headless_steer_remains_text() {
+    let exec = Arc::new(ExactDispatchSpy::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_model"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_model").await;
+    let repo = CommandIntents::new(&state.store);
+    for (id, kind, headless) in [
+        ("retained", command_kinds::harness::PROMPT, false),
+        ("promoted", command_kinds::harness::STEER, false),
+        ("unbound-name", command_kinds::harness::STEER, false),
+        ("headless", command_kinds::harness::STEER, true),
+        ("stopped-id", command_kinds::harness::STEER, false),
+    ] {
+        if headless {
+            Sessions::new(&state.store)
+                .set_transport(&SessionId("s_model".into()), "acp")
+                .await
+                .unwrap();
+        }
+        let mut row = prompt_intent(id, &operator, "operator", "ck_model", "/model new", 1);
+        row.kind = kind.into();
+        row.request_json = serde_json::json!({"name":"target", "agentId":"a_exact",
+            "expectedSessionId":"s_model", "text":"/model new"})
+        .to_string();
+        if id == "unbound-name" {
+            row.request_json =
+                serde_json::json!({"name":"target s_model", "text":"/model new"}).to_string();
+        }
+        if id == "stopped-id" {
+            // The ordinary revive path rejects an unnamed PTY before looking for a supervisor.
+            // The control route must reject the text instead, without reaching that path.
+            state
+                .store
+                .conn
+                .execute(
+                    "UPDATE sessions SET name=NULL, transport='pty' WHERE session_id='s_model'",
+                    (),
+                )
+                .await
+                .unwrap();
+            nexus_store::repos::AgentRuntimes::new(&state.store)
+                .stop("s_model")
+                .await
+                .unwrap();
+            row.request_json =
+                serde_json::json!({"name":"ignored", "agentId":"a_exact", "text":"/model new"})
+                    .to_string();
+        }
+        repo.insert_pending(row).await.unwrap();
+        assert!(process_next(&state).await.unwrap());
+        let row = repo.get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, if headless { "done" } else { "error" });
+        if !headless {
+            assert_eq!(
+                exec.probes.load(Ordering::SeqCst),
+                0,
+                "model control must never probe or revive a headed target"
+            );
+            assert!(row
+                .error_json
+                .unwrap()
+                .contains("exact session configuration"));
+        }
+    }
+    assert_eq!(
+        *exec.calls.lock().unwrap(),
+        vec![("steer".into(), SessionId("s_model".into()))]
+    );
+}
+
+#[tokio::test]
 async fn exact_durable_dispatch_rejects_original_session_after_real_same_agent_rebind() {
     for (method, kind) in [
         ("prompt", command_kinds::harness::PROMPT),
@@ -1393,8 +1469,9 @@ async fn shutdown_preserves_pending_and_preflight_steers_without_reclaim_spin() 
             })
             .await
             .expect("real steer worker must arm before its blocked caller preflight");
-            begin_shutdown(&state).await;
+            state.arm_command_worker_shutdown();
             drop(preflight);
+            begin_shutdown(&state).await;
             worker
         } else {
             begin_shutdown(&state).await;
@@ -2032,6 +2109,56 @@ async fn prompt_adapter_error_is_uncertain_even_when_it_looks_like_validation_or
             serde_json::from_str::<Value>(row.error_json.as_deref().unwrap()).unwrap()["code"],
             codes::DELIVERY_UNCERTAIN
         );
+    }
+}
+
+/// T-539 review finding 7: after adapter entry, an error that proves nothing was admitted
+/// (question hold, pending model switch, a paste that never showed, a composer that kept the
+/// paste through every Enter) returns the prompt to pending for retry, never uncertain.
+#[tokio::test]
+async fn prompt_known_not_admitted_after_entry_returns_to_pending_for_retry() {
+    for reason in [
+        "model switch pending: waiting_for_idle; input was not submitted".to_string(),
+        nexus_pty::WAITING_ON_A_QUESTION.to_string(),
+        "headed raw PTY paste did not appear in the composer; nothing was submitted".into(),
+        "headed raw PTY composer kept the paste through 4 Enter presses; it was removed and \
+         nothing was submitted"
+            .into(),
+    ] {
+        let exec = Arc::new(ExactDispatchSpy {
+            prompt_error: Some(ContractError {
+                code: -32004,
+                message: nexus_pty::headed_pre_entry_deferred_error(&reason),
+            }),
+            ..Default::default()
+        });
+        let state = test_state_with_turn_exec(exec.clone()).await;
+        let caller = state
+            .identity
+            .register(human_register("Alex Morgan", "ck_held_operator"))
+            .await
+            .unwrap();
+        state
+            .identity
+            .register(human_register("Target Human", "ck_held_target"))
+            .await
+            .unwrap();
+        let repo = CommandIntents::new(&state.store);
+        repo.insert_pending(prompt_intent(
+            "held",
+            &caller,
+            "Alex Morgan",
+            "ck_held_operator",
+            "hello",
+            1,
+        ))
+        .await
+        .unwrap();
+        process_next(&state).await.unwrap();
+        assert_eq!(exec.calls.lock().unwrap().len(), 1);
+        let row = repo.get("held").await.unwrap().unwrap();
+        assert_eq!(row.status, "pending", "{reason}");
+        assert!(row.error_json.is_none(), "{reason}");
     }
 }
 
@@ -2706,4 +2833,2356 @@ async fn managed_retention_maintenance_rejects_shutdown_after_prior_table_effect
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
+}
+
+#[tokio::test]
+async fn acceptance_timer_wins_keeps_delivery_uncertain_immutable_after_late_receipt() {
+    use nexus_contracts::ports::{
+        PromptAcceptanceFence, PromptAcceptanceOutcome, PromptAcceptanceReceipt,
+        PromptFenceDecision, PromptTransportReceipt,
+    };
+    use nexus_contracts::{EventSink, WsEvent};
+    use tokio::sync::oneshot;
+
+    struct DelayedReceipt(oneshot::Receiver<PromptTransportReceipt>);
+
+    #[async_trait::async_trait]
+    impl PromptAcceptanceReceipt for DelayedReceipt {
+        async fn wait(self: Box<Self>) -> PromptTransportReceipt {
+            self.0.await.unwrap()
+        }
+    }
+
+    struct DelayedAcceptanceExec {
+        receipt_rx: Mutex<Option<oneshot::Receiver<PromptTransportReceipt>>>,
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for DelayedAcceptanceExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            unimplemented!()
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn submit_prompt_for_acceptance(
+            &self,
+            _: &SessionId,
+            _: String,
+            _: Arc<dyn EventSink>,
+            _: WsEvent,
+            fence: Arc<dyn PromptAcceptanceFence>,
+        ) -> PromptAcceptanceOutcome {
+            match fence.acquire_before_shutdown().await {
+                PromptFenceDecision::DeferredForShutdown => {
+                    PromptAcceptanceOutcome::DeferredForShutdown
+                }
+                PromptFenceDecision::Armed(guard) => {
+                    assert!(guard.try_enter(), "attempt must enter before timer fires");
+                    drop(guard);
+                    self.entered.notify_one();
+                    let rx = self.receipt_rx.lock().unwrap().take().unwrap();
+                    PromptAcceptanceOutcome::Submitted(Box::new(DelayedReceipt(rx)))
+                }
+            }
+        }
+    }
+
+    let (receipt_tx, receipt_rx) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    let exec = Arc::new(DelayedAcceptanceExec {
+        receipt_rx: Mutex::new(Some(receipt_rx)),
+        entered: entered.clone(),
+    });
+    let state = test_state_with_turn_exec(exec).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_tw_unit"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_tw_acp").await;
+    Sessions::new(&state.store)
+        .set_transport(&SessionId("s_tw_acp".into()), "acp")
+        .await
+        .unwrap();
+
+    let repo = CommandIntents::new(&state.store);
+    let mut row = prompt_intent("cmd_tw_real", &operator, "operator", "ck_tw_unit", "hi", 1);
+    row.request_json = serde_json::json!({
+        "name": "target",
+        "agentId": "a_exact",
+        "expectedSessionId": "s_tw_acp",
+        "text": "hi",
+        "clientMessageId": "cm_tw_real"
+    })
+    .to_string();
+    repo.insert_pending(row).await.unwrap();
+
+    // Run real command_worker::process_next: 250ms test budget expires while receipt_rx is held!
+    assert!(process_next(&state).await.unwrap());
+    let settled = repo.get("cmd_tw_real").await.unwrap().unwrap();
+    assert_eq!(settled.status, "error");
+    let err: Value = serde_json::from_str(settled.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err["code"], codes::DELIVERY_UNCERTAIN);
+
+    // Late write confirmation arrives AFTER timer won -> row MUST stay -32011 immutable!
+    let _ = receipt_tx.send(PromptTransportReceipt::AcceptedWritten);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(repo.get("cmd_tw_real").await.unwrap().unwrap(), settled);
+    // And -32011 must never be re-claimed/replayed!
+    assert!(!process_next(&state).await.unwrap());
+}
+
+#[tokio::test]
+async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_delivery_obligation(
+) {
+    struct IdleNativeQueueExec {
+        native_session: SessionId,
+        prompted: Mutex<Vec<(SessionId, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for IdleNativeQueueExec {
+        fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+            recipient == &self.native_session
+        }
+        fn active_turn_sessions(&self) -> Vec<SessionId> {
+            // Explicitly idle: no active turn in flight.
+            Vec::new()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        async fn prompt(&self, recipient: &SessionId, text: String) -> PortResult<()> {
+            self.prompted
+                .lock()
+                .unwrap()
+                .push((recipient.clone(), text));
+            Ok(())
+        }
+        async fn prompt_observed(
+            &self,
+            recipient: &SessionId,
+            text: String,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> PortResult<()> {
+            self.prompt(recipient, text).await
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "nexus-t368-idle-native-queue-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let daemon_store = nexus_store::DaemonStore::open(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let native_session = SessionId("s_trisha_idle".into());
+    let non_native_session = SessionId("s_legacy_idle".into());
+    let exec = Arc::new(IdleNativeQueueExec {
+        native_session: native_session.clone(),
+        prompted: Mutex::new(Vec::new()),
+    });
+    let state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), exec.clone());
+
+    let operator = state
+        .identity
+        .register(human_register("earl", "ck_earl_t368"))
+        .await
+        .unwrap();
+
+    for (session_id, name, agent_id) in [
+        ("s_trisha_idle", "trisha", "a_trisha_idle"),
+        ("s_legacy_idle", "legacy", "a_legacy_idle"),
+    ] {
+        Sessions::new(&state.store)
+            .create(NewSession {
+                session_id: SessionId(session_id.into()),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some(format!("hs_{session_id}")),
+                client_key: Some(format!("ck_{session_id}")),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE sessions SET agent_id = ?2 WHERE session_id = ?1",
+                libsql::params![session_id, agent_id],
+            )
+            .await
+            .unwrap();
+        nexus_store::repos::delivery_obligations::DeliveryObligations::new(&state.store)
+            .insert(
+                nexus_store::repos::delivery_obligations::NewDeliveryObligation {
+                    message_id: format!("m_stalled_{name}"),
+                    recipient_agent_id: agent_id.into(),
+                    recipient_runtime_id: Some(session_id.into()),
+                    payload_json: "{}".into(),
+                    dedupe_key: format!("m_stalled_{name}:{agent_id}"),
+                    attempt: 0,
+                    state: "pending".into(),
+                    created_at: 10,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let repo = CommandIntents::new(&state.store);
+    let mut legacy_cmd = prompt_intent(
+        "cmd_legacy_blocked",
+        &operator,
+        "earl",
+        "ck_earl_t368",
+        "hello legacy",
+        20,
+    );
+    legacy_cmd.request_json = serde_json::json!({
+        "name": "legacy",
+        "text": "hello legacy",
+        "clientMessageId": "cm_legacy_blocked"
+    })
+    .to_string();
+    repo.insert_pending(legacy_cmd).await.unwrap();
+
+    let mut trisha_cmd = prompt_intent(
+        "cmd_trisha_immediate",
+        &operator,
+        "earl",
+        "ck_earl_t368",
+        "hello trisha",
+        21,
+    );
+    trisha_cmd.request_json = serde_json::json!({
+        "name": "trisha",
+        "text": "hello trisha",
+        "clientMessageId": "cm_trisha_immediate"
+    })
+    .to_string();
+    repo.insert_pending(trisha_cmd).await.unwrap();
+
+    assert!(
+        process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap(),
+        "idle native-queue session must claim and dispatch operator prompt despite older pending delivery_obligation"
+    );
+    let trisha_row = repo.get("cmd_trisha_immediate").await.unwrap().unwrap();
+    assert_eq!(trisha_row.status, "done");
+    assert_eq!(
+        exec.prompted.lock().unwrap().as_slice(),
+        &[(native_session, "hello trisha".to_string())]
+    );
+
+    // Non-native-queue session must still wait behind its older unsettled delivery obligation.
+    assert!(!process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
+    let legacy_row = repo.get("cmd_legacy_blocked").await.unwrap().unwrap();
+    assert_eq!(legacy_row.status, "pending");
+    assert!(
+        exec.prompted
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(sid, _)| sid != &non_native_session),
+        "non-native-queue session must not bypass older unsettled delivery"
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn busy_presence_agent_is_not_held_offline_on_dm_and_still_holds_truly_offline_agent() {
+    struct RecordingExec {
+        delivered: Mutex<Vec<SessionId>>,
+        notified: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for RecordingExec {
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn inject_turn(&self, recipient: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            self.delivered.lock().unwrap().push(recipient.clone());
+            self.notified.notify_waiters();
+            Ok(())
+        }
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            _: &NexusBatch,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> nexus_contracts::InjectResult<()> {
+            self.delivered.lock().unwrap().push(recipient.clone());
+            self.notified.notify_waiters();
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+    }
+
+    let exec = Arc::new(RecordingExec {
+        delivered: Mutex::new(Vec::new()),
+        notified: Notify::new(),
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let busy_session = SessionId("s_trisha_busy".into());
+    let offline_session = SessionId("s_cold_offline".into());
+
+    for (session_id, name, presence) in [
+        ("s_trisha_busy", "trisha", "busy"),
+        ("s_cold_offline", "cold", "offline"),
+    ] {
+        Sessions::new(&state.store)
+            .create(NewSession {
+                session_id: SessionId(session_id.into()),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some(format!("hs_{session_id}")),
+                client_key: Some(format!("ck_{session_id}")),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        state.ensure_agent_loop("default", name).await;
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE sessions SET presence = ?2 WHERE session_id = ?1",
+                libsql::params![session_id, presence],
+            )
+            .await
+            .unwrap();
+    }
+
+    state.hold_cold_dm_target(Some("trisha"), None).await;
+    state.hold_cold_dm_target(Some("cold"), None).await;
+
+    for (msg_id, session, body) in [
+        ("m_busy_dm", &busy_session, "hello busy trisha"),
+        ("m_offline_dm", &offline_session, "hello cold agent"),
+    ] {
+        nexus_store::repos::Messages::new(&state.store)
+            .insert(&nexus_contracts::Message {
+                id: nexus_contracts::MessageId(msg_id.into()),
+                project: nexus_contracts::ProjectId("default".into()),
+                from: "earl".into(),
+                scope: nexus_contracts::Scope::Dm,
+                thread: None,
+                topic: None,
+                body: body.into(),
+                summary: None,
+                provenance: nexus_contracts::Provenance {
+                    from: "earl".into(),
+                    kind: nexus_contracts::Kind::Human,
+                    locality: Default::default(),
+                    access: None,
+                    thread: None,
+                    topic: None,
+                    stamp: None,
+                },
+                created_at: 100,
+            })
+            .await
+            .unwrap();
+        state
+            .realtime
+            .enqueue(session, &nexus_contracts::MessageId(msg_id.into()))
+            .await
+            .unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !exec.delivered.lock().unwrap().contains(&busy_session)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        exec.delivered.lock().unwrap().contains(&busy_session),
+        "nexus status busy must NOT be treated as durably_offline by hold_cold_dm_target"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !exec.delivered.lock().unwrap().contains(&offline_session),
+        "truly offline agent must still be held Offline by hold_cold_dm_target"
+    );
+}
+
+#[test]
+fn is_presence_durably_offline_only_treats_none_and_offline_as_cold() {
+    use crate::daemon::app::is_presence_durably_offline;
+
+    assert!(is_presence_durably_offline(None));
+    assert!(is_presence_durably_offline(Some("offline")));
+    assert!(!is_presence_durably_offline(Some("online")));
+    assert!(!is_presence_durably_offline(Some("busy")));
+}
+
+#[tokio::test]
+async fn status_busy_rpc_followed_by_dm_send_rpc_injects_within_two_seconds() {
+    struct LivePtyExec {
+        delivered: Mutex<Vec<(SessionId, Vec<String>)>>,
+        notified: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for LivePtyExec {
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn inject_turn(&self, recipient: &SessionId, batch: &NexusBatch) -> PortResult<()> {
+            self.delivered.lock().unwrap().push((
+                recipient.clone(),
+                batch.message_ids.iter().map(|id| id.0.clone()).collect(),
+            ));
+            self.notified.notify_waiters();
+            Ok(())
+        }
+        async fn inject_turn_observed(
+            &self,
+            recipient: &SessionId,
+            batch: &NexusBatch,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> nexus_contracts::InjectResult<()> {
+            self.delivered.lock().unwrap().push((
+                recipient.clone(),
+                batch.message_ids.iter().map(|id| id.0.clone()).collect(),
+            ));
+            self.notified.notify_waiters();
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+    }
+
+    let exec = Arc::new(LivePtyExec {
+        delivered: Mutex::new(Vec::new()),
+        notified: Notify::new(),
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+
+    // 1. Create a live headed PTY agent and a sender.
+    let agent_session = SessionId("s_trisha_rpc".into());
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: agent_session.clone(),
+            name: Some("trisha".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("hs_trisha_rpc".into()),
+            client_key: Some("ck_trisha_rpc".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    state.ensure_agent_loop("default", "trisha").await;
+
+    let sender_reg = state
+        .identity
+        .register(human_register("paul", "ck_paul_rpc"))
+        .await
+        .unwrap();
+
+    let agent_caller = Caller {
+        session: agent_session.clone(),
+        agent_id: None,
+        name: "trisha".into(),
+        project: "default".into(),
+        tier: Tier::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let sender_caller = Caller {
+        session: sender_reg.session_id.clone(),
+        agent_id: None,
+        name: "paul".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+
+    // 2. Agent calls `status` RPC with `state: "busy"`.
+    let status_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(agent_caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "status".into(),
+            params: Some(serde_json::json!({ "state": "busy", "work": "working on lens" })),
+        },
+    )
+    .await;
+    let status_out = status_resp.result.expect("status RPC must succeed");
+    assert_eq!(status_out["presence"], "busy");
+
+    // 3. Sender sends a DM through the `send` RPC (which runs `hold_cold_dm_target` before fan-out).
+    let send_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(sender_caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "send".into(),
+            params: Some(
+                serde_json::to_value(nexus_contracts::SendRequest {
+                    to: nexus_contracts::SendTarget::Dm {
+                        name: Some("trisha".into()),
+                        agent_id: None,
+                    },
+                    summary: None,
+                    body: "ping while busy".into(),
+                    mention: Vec::new(),
+                    metadata: None,
+                    idempotency_key: None,
+                })
+                .unwrap(),
+            ),
+        },
+    )
+    .await;
+    let send_out = send_resp.result.expect("send RPC must succeed");
+    let send_parsed: nexus_contracts::send::Ack = serde_json::from_value(send_out).unwrap();
+    let msg_id = send_parsed.message_id.0;
+
+    // 4. The live headed PTY agent MUST receive the injected batch within 2 seconds.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if exec
+            .delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sid, ids)| sid == &agent_session && ids.contains(&msg_id))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "busy PTY agent did not receive DM {msg_id} within 2s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn pty_already_live_ensure_harness_live_resets_offline_hold_to_wakeable() {
+    struct FakeLiveHarnessInput {
+        received: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nexus_pty::HarnessInput for FakeLiveHarnessInput {
+        async fn send_turn(&self, text: &str) -> Result<(), String> {
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn send_turn_observed(
+            &self,
+            text: &str,
+            observer: Arc<dyn nexus_pty::TurnAcceptanceObserver>,
+        ) -> Result<(), String> {
+            observer.accepted().await;
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn turn_completion_evidence(&self) -> nexus_pty::TurnCompletionEvidence {
+            nexus_pty::TurnCompletionEvidence::Terminal
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store.clone(), &Config::default());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let session = SessionId("s_pty_already_live".into());
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: session.clone(),
+            name: Some("trisha-pty".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("hs_pty_already_live".into()),
+            client_key: Some("ck_pty_already_live".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+
+    let fake_input = Arc::new(FakeLiveHarnessInput {
+        received: Mutex::new(Vec::new()),
+    });
+    state
+        .pty_supervisor()
+        .expect("wire_pty installs pty supervisor")
+        .transport()
+        .bind(session.clone(), fake_input.clone());
+
+    // Place the session behind an Offline hold in AgentRegistry, then restore durable presence to
+    // online so ensure_harness_live takes the AlreadyLive PTY branch.
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE sessions SET presence = 'offline' WHERE session_id = ?1",
+            libsql::params![session.0.as_str()],
+        )
+        .await
+        .unwrap();
+    state.hold_cold_dm_target(Some("trisha-pty"), None).await;
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE sessions SET presence = 'online' WHERE session_id = ?1",
+            libsql::params![session.0.as_str()],
+        )
+        .await
+        .unwrap();
+
+    nexus_store::repos::Messages::new(&state.store)
+        .insert(&nexus_contracts::Message {
+            id: nexus_contracts::MessageId("m_pty_wake".into()),
+            project: nexus_contracts::ProjectId("default".into()),
+            from: "paul".into(),
+            scope: nexus_contracts::Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "wake already-live pty".into(),
+            summary: None,
+            provenance: nexus_contracts::Provenance {
+                from: "paul".into(),
+                kind: nexus_contracts::Kind::Human,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 200,
+        })
+        .await
+        .unwrap();
+    state
+        .realtime
+        .enqueue(&session, &nexus_contracts::MessageId("m_pty_wake".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        fake_input.received.lock().unwrap().is_empty(),
+        "held Offline session must not deliver before ensure_harness_live"
+    );
+
+    // Calling ensure_harness_live on the already-live PTY must call make_live_agent_wakeable,
+    // clearing the stale Offline hold and draining the queued message.
+    let ensured = state
+        .ensure_harness_live("trisha-pty", "default")
+        .await
+        .unwrap();
+    assert_eq!(ensured, session);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while fake_input.received.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !fake_input.received.lock().unwrap().is_empty(),
+        "PTY AlreadyLive path must call make_live_agent_wakeable and drain queued mail"
+    );
+}
+
+#[tokio::test]
+async fn pty_already_live_stale_row_after_completed_pause_preserves_paused_and_never_injects() {
+    struct NoInjectPtyInput {
+        received: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nexus_pty::HarnessInput for NoInjectPtyInput {
+        async fn send_turn(&self, text: &str) -> Result<(), String> {
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn send_turn_observed(
+            &self,
+            text: &str,
+            observer: Arc<dyn nexus_pty::TurnAcceptanceObserver>,
+        ) -> Result<(), String> {
+            observer.accepted().await;
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn turn_completion_evidence(&self) -> nexus_pty::TurnCompletionEvidence {
+            nexus_pty::TurnCompletionEvidence::Terminal
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store.clone(), &Config::default());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let session = SessionId("s_pty_stale_pause".into());
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: session.clone(),
+            name: Some("trisha-stale-pause".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("hs_pty_stale_pause".into()),
+            client_key: Some("ck_pty_stale_pause".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+
+    let fake_input = Arc::new(NoInjectPtyInput {
+        received: Mutex::new(Vec::new()),
+    });
+    state
+        .pty_supervisor()
+        .expect("wire_pty installs pty supervisor")
+        .transport()
+        .bind(session.clone(), fake_input.clone());
+    state
+        .ensure_agent_loop("default", "trisha-stale-pause")
+        .await;
+
+    // Capture a stale unpaused SessionRow BEFORE the agent pauses itself.
+    let stale_row = Sessions::new(&state.store)
+        .find_by_session_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stale_row.paused);
+
+    // Complete a real `status paused` RPC so durable `paused=true` and registry `Paused` are set.
+    let agent_caller = Caller {
+        session: session.clone(),
+        agent_id: None,
+        name: "trisha-stale-pause".into(),
+        project: "default".into(),
+        tier: Tier::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let status_resp = crate::daemon::routing::route_request(
+        &state,
+        Some(agent_caller),
+        nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "status".into(),
+            params: Some(serde_json::json!({ "state": "paused" })),
+        },
+    )
+    .await;
+    assert!(status_resp.result.is_some());
+    let registry = state.wake_registry().expect("wake registry");
+    assert_eq!(registry.get(&session), nexus_dispatch::AgentState::Paused);
+
+    // Enqueue a pending bus message while paused.
+    nexus_store::repos::Messages::new(&state.store)
+        .insert(&nexus_contracts::Message {
+            id: nexus_contracts::MessageId("m_paused_no_inject".into()),
+            project: nexus_contracts::ProjectId("default".into()),
+            from: "paul".into(),
+            scope: nexus_contracts::Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "must not inject while paused".into(),
+            summary: None,
+            provenance: nexus_contracts::Provenance {
+                from: "paul".into(),
+                kind: nexus_contracts::Kind::Human,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 300,
+        })
+        .await
+        .unwrap();
+    state
+        .realtime
+        .enqueue(
+            &session,
+            &nexus_contracts::MessageId("m_paused_no_inject".into()),
+        )
+        .await
+        .unwrap();
+
+    // Drive the real `ensure_harness_live_row` path with the stale unpaused row.
+    let ensured = state.ensure_harness_live_row(stale_row).await.unwrap();
+    assert_eq!(ensured, session);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        registry.get(&session),
+        nexus_dispatch::AgentState::Paused,
+        "AlreadyLive repair with stale unpaused row must preserve Paused state"
+    );
+    assert!(
+        fake_input.received.lock().unwrap().is_empty(),
+        "AlreadyLive repair after completed pause must inject ZERO messages"
+    );
+}
+
+#[tokio::test]
+async fn pty_already_live_preserves_provider_limited_and_active_busy_states() {
+    struct StaticPtyInput {
+        received: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nexus_pty::HarnessInput for StaticPtyInput {
+        async fn send_turn(&self, text: &str) -> Result<(), String> {
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn send_turn_observed(
+            &self,
+            text: &str,
+            observer: Arc<dyn nexus_pty::TurnAcceptanceObserver>,
+        ) -> Result<(), String> {
+            observer.accepted().await;
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn turn_completion_evidence(&self) -> nexus_pty::TurnCompletionEvidence {
+            nexus_pty::TurnCompletionEvidence::Terminal
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store.clone(), &Config::default());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let registry = state.wake_registry().expect("wake registry");
+
+    for (session_id, name, initial_state) in [
+        (
+            "s_pty_provider_limited",
+            "trisha-pl",
+            nexus_dispatch::AgentState::ProviderLimited,
+        ),
+        (
+            "s_pty_active_busy",
+            "trisha-busy-reg",
+            nexus_dispatch::AgentState::Busy,
+        ),
+    ] {
+        let session = SessionId(session_id.into());
+        Sessions::new(&state.store)
+            .create(NewSession {
+                session_id: session.clone(),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some(format!("hs_{session_id}")),
+                client_key: Some(format!("ck_{session_id}")),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        let fake_input = Arc::new(StaticPtyInput {
+            received: Mutex::new(Vec::new()),
+        });
+        state
+            .pty_supervisor()
+            .expect("wire_pty installs pty supervisor")
+            .transport()
+            .bind(session.clone(), fake_input.clone());
+        registry.set(&session, initial_state);
+
+        let ensured = state.ensure_harness_live(name, "default").await.unwrap();
+        assert_eq!(ensured, session);
+        assert_eq!(
+            registry.get(&session),
+            initial_state,
+            "AlreadyLive repair must not overwrite {initial_state:?} with Idle"
+        );
+        assert!(fake_input.received.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pty_already_live_raced_against_stop_does_not_overwrite_offline_or_wake() {
+    struct StopRacePtyInput {
+        alive: AtomicBool,
+        received: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nexus_pty::HarnessInput for StopRacePtyInput {
+        async fn send_turn(&self, text: &str) -> Result<(), String> {
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        async fn send_turn_observed(
+            &self,
+            text: &str,
+            observer: Arc<dyn nexus_pty::TurnAcceptanceObserver>,
+        ) -> Result<(), String> {
+            observer.accepted().await;
+            self.received.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn turn_completion_evidence(&self) -> nexus_pty::TurnCompletionEvidence {
+            nexus_pty::TurnCompletionEvidence::Terminal
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store.clone(), &Config::default());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let session = SessionId("s_pty_stop_race".into());
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: session.clone(),
+            name: Some("trisha-stop-race".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("hs_pty_stop_race".into()),
+            client_key: Some("ck_pty_stop_race".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+
+    let fake_input = Arc::new(StopRacePtyInput {
+        alive: AtomicBool::new(true),
+        received: Mutex::new(Vec::new()),
+    });
+    state
+        .pty_supervisor()
+        .expect("wire_pty installs pty supervisor")
+        .transport()
+        .bind(session.clone(), fake_input.clone());
+
+    let registry = state.wake_registry().expect("wake registry");
+    registry.set(&session, nexus_dispatch::AgentState::Offline);
+
+    // Enqueue a pending message that must NOT be delivered if stop wins before repair.
+    nexus_store::repos::Messages::new(&state.store)
+        .insert(&nexus_contracts::Message {
+            id: nexus_contracts::MessageId("m_stop_race".into()),
+            project: nexus_contracts::ProjectId("default".into()),
+            from: "paul".into(),
+            scope: nexus_contracts::Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "must not wake stopped agent".into(),
+            summary: None,
+            provenance: nexus_contracts::Provenance {
+                from: "paul".into(),
+                kind: nexus_contracts::Kind::Human,
+                locality: Default::default(),
+                access: None,
+                thread: None,
+                topic: None,
+                stamp: None,
+            },
+            created_at: 400,
+        })
+        .await
+        .unwrap();
+    state
+        .realtime
+        .enqueue(&session, &nexus_contracts::MessageId("m_stop_race".into()))
+        .await
+        .unwrap();
+
+    // Hold the presence_transition lock so `ensure_harness_live` completes `ensure_via_two_stage`
+    // (`AlreadyLive`) and parks right before the conditional repair.
+    let gate = state.store.lock_presence_transition().await;
+    let ensure_task = tokio::spawn({
+        let state = state.clone();
+        async move {
+            state
+                .ensure_harness_live("trisha-stop-race", "default")
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // While `ensure_harness_live` is parked before repair, a stop wins: durable presence becomes
+    // offline, the PTY binding is torn down, and registry stays Offline.
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE sessions SET presence = 'offline' WHERE session_id = ?1",
+            libsql::params![session.0.as_str()],
+        )
+        .await
+        .unwrap();
+    fake_input.alive.store(false, Ordering::SeqCst);
+    registry.set(&session, nexus_dispatch::AgentState::Offline);
+    drop(gate);
+
+    let ensured = ensure_task.await.unwrap().unwrap();
+    assert_eq!(ensured, session);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(
+        registry.get(&session),
+        nexus_dispatch::AgentState::Offline,
+        "stop winning before AlreadyLive repair must keep registry Offline"
+    );
+    assert!(
+        fake_input.received.lock().unwrap().is_empty(),
+        "stop winning before AlreadyLive repair must not wake or inject mail"
+    );
+}
+
+/// T-539 round 4 (N-P1-2): a Lens prompt reported natively queued while its delivery kept
+/// running in the background, which later ends with nothing submitted, goes back to pending
+/// (retried), never lost; the harness sees the attempt's own deadline.
+#[tokio::test]
+async fn native_queued_prompt_that_later_ends_unsubmitted_returns_to_pending() {
+    #[derive(Default)]
+    struct LateUnsubmitted {
+        calls: AtomicUsize,
+        deadline_ahead: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for LateUnsubmitted {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            _: &SessionId,
+            _: String,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let attempt = crate::daemon::input_priority::operator_attempt()
+                .expect("a Lens prompt attempt is visible to the harness");
+            self.deadline_ahead.store(
+                attempt.deadline > std::time::Instant::now(),
+                Ordering::SeqCst,
+            );
+            // Still delivering: reported queued; later its paste is taken back unsubmitted.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                (attempt.requeue)();
+            });
+            Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+        }
+    }
+
+    let exec = Arc::new(LateUnsubmitted::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let caller = state
+        .identity
+        .register(human_register("Alex Morgan", "ck_late_operator"))
+        .await
+        .unwrap();
+    state
+        .identity
+        .register(human_register("Target Human", "ck_late_target"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(prompt_intent(
+        "late",
+        &caller,
+        "Alex Morgan",
+        "ck_late_operator",
+        "hello",
+        1,
+    ))
+    .await
+    .unwrap();
+    process_next(&state).await.unwrap();
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+    assert!(exec.deadline_ahead.load(Ordering::SeqCst));
+    let row = repo.get("late").await.unwrap().unwrap();
+    assert_eq!(row.status, "done");
+    assert!(row
+        .result_json
+        .as_deref()
+        .is_some_and(|result| result.contains("native_queued")));
+    let mut status = row.status;
+    for _ in 0..200 {
+        status = repo.get("late").await.unwrap().unwrap().status;
+        if status == "pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, "pending", "returned to pending for retry");
+    let row = repo.get("late").await.unwrap().unwrap();
+    assert!(row.result_json.is_none() && row.error_json.is_none());
+    // Retried: the next claim runs it again.
+    process_next(&state).await.unwrap();
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+}
+
+/// T-539 round 5 (R4-P2-1) / round 6 (R5-P2-4): a held Lens prompt that ends "nothing
+/// submitted" is pending again at once (a daemon restart never strands it "queued"), but the
+/// prompt worker claims it only after a backoff that grows with its attempts, never re-pasting
+/// it at once. A restart (which forgets the backoff) retries it at once.
+#[tokio::test]
+async fn late_unsubmitted_prompt_requeue_is_pending_at_once_and_claimed_after_its_backoff() {
+    #[derive(Default)]
+    struct LateUnsubmitted {
+        calls: AtomicUsize,
+        backoff_ms: std::sync::Mutex<Vec<u128>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for LateUnsubmitted {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            _: &SessionId,
+            _: String,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let attempt = crate::daemon::input_priority::operator_attempt().expect("attempt");
+            let backoff = (attempt.requeue)();
+            self.backoff_ms.lock().unwrap().push(backoff.as_millis());
+            Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+        }
+    }
+
+    let exec = Arc::new(LateUnsubmitted::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let caller = state
+        .identity
+        .register(human_register("Alex Morgan", "ck_backoff_operator"))
+        .await
+        .unwrap();
+    state
+        .identity
+        .register(human_register("Target Human", "ck_backoff_target"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(prompt_intent(
+        "backoff",
+        &caller,
+        "Alex Morgan",
+        "ck_backoff_operator",
+        "hello",
+        1,
+    ))
+    .await
+    .unwrap();
+    let pending_soon = || async {
+        for _ in 0..100 {
+            if repo.get("backoff").await.unwrap().unwrap().status == "pending" {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    };
+    let started = std::time::Instant::now();
+    process_next(&state).await.unwrap();
+    assert!(pending_soon().await, "pending again at once, durable");
+    // The prompt lane honours the backoff: nothing is claimed within it.
+    assert!(
+        claim_next_for_lane(&state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap()
+            .is_none(),
+        "claimed within the backoff"
+    );
+    let row = loop {
+        if let Some(row) = claim_next_for_lane(&state, WorkerLane::HarnessPrompt)
+            .await
+            .unwrap()
+        {
+            break row;
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "never claimed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    complete_claimed_row(&state, row, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap();
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+    let backoffs = exec.backoff_ms.lock().unwrap().clone();
+    assert_eq!(backoffs.len(), 2);
+    assert!(backoffs[0] >= 300, "{backoffs:?}");
+    assert!(
+        backoffs[1] > backoffs[0],
+        "grows with attempts: {backoffs:?}"
+    );
+    // A daemon restart forgets the backoff; the pending row is retried at once.
+    assert!(pending_soon().await);
+    state.prompt_retry_not_before.lock().unwrap().clear();
+    assert!(claim_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn tagged_prompt_missing_receipt_is_audited_and_stays_written_in_lens() {
+    struct MissingReceipt;
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for MissingReceipt {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            _: &SessionId,
+            text: String,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            event: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            assert_eq!(text, "hello");
+            assert!(!text.contains("[nexus:"));
+            let nexus_contracts::WsEvent::AgentUpdate { data, .. } = event else {
+                panic!("expected the accepted-input event");
+            };
+            assert_eq!(data["text"], "hello");
+            Err(ContractError {
+                code: nexus_contracts::codes::DELIVERY_UNCERTAIN,
+                message: "no matching native input id".into(),
+            })
+        }
+    }
+    let state = test_state_with_turn_exec(Arc::new(MissingReceipt)).await;
+    let caller = state
+        .identity
+        .register(human_register("Alex Morgan", "ck_audit_operator"))
+        .await
+        .unwrap();
+    let target = state
+        .identity
+        .register(human_register("Target Human", "ck_audit_target"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    let mut intent = prompt_intent(
+        "audit",
+        &caller,
+        "Alex Morgan",
+        "ck_audit_operator",
+        "hello",
+        1,
+    );
+    let mut request: PromptRequest = serde_json::from_str(&intent.request_json).unwrap();
+    request.client_message_id = Some("cm_missing".into());
+    intent.request_json = serde_json::to_string(&request).unwrap();
+    repo.insert_pending(intent).await.unwrap();
+    process_next(&state).await.unwrap();
+
+    let settled = repo.get("audit").await.unwrap().unwrap();
+    assert_eq!(settled.status, "done");
+    assert!(settled.error_json.is_none());
+    let result: serde_json::Value =
+        serde_json::from_str(settled.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["receipt"], "transport_written");
+    assert_eq!(result["delivered"], false);
+    let mut rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT value FROM daemon_state WHERE key LIKE 'delivery_unknown:%'",
+            (),
+        )
+        .await
+        .unwrap();
+    let value: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    let audit: serde_json::Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(audit["messageId"], "cm_missing");
+    assert_eq!(audit["session"], target.session_id.0);
+    assert_eq!(audit["reason"], "no matching native input id");
+    assert!(!process_next(&state).await.unwrap());
+}
+
+#[tokio::test]
+async fn restarted_prompt_receipt_stays_written_and_cannot_be_reclaimed() {
+    use nexus_store::repos::daemon_state::{recover_prompt_receipts, PendingPromptReceipt};
+
+    let state = test_state().await;
+    let caller = state
+        .identity
+        .register(human_register("Alex Morgan", "ck_restart_receipt"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(prompt_intent(
+        "receipt_restart",
+        &caller,
+        "Alex Morgan",
+        "ck_restart_receipt",
+        "hello",
+        1,
+    ))
+    .await
+    .unwrap();
+    let claim = repo.claim_next(100, 30).await.unwrap().unwrap();
+    assert!(repo
+        .mark_prompt_started_for_claim(&claim, 101)
+        .await
+        .unwrap());
+    PendingPromptReceipt {
+        command_id: claim.command_id.clone(),
+        attempt: claim.attempts,
+        message_id: "cm_restart".into(),
+        session: "s_target".into(),
+        harness: "claude".into(),
+    }
+    .arm(&state.store)
+    .await
+    .unwrap();
+
+    recover_prompt_receipts(&state.store).await.unwrap();
+    recover_prompt_receipts(&state.store).await.unwrap();
+    let row = repo.get("receipt_restart").await.unwrap().unwrap();
+    assert_eq!(row.status, "done");
+    assert!(row.error_json.is_none());
+    assert!(repo.claim_next(500, 30).await.unwrap().is_none());
+    let mut rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT value FROM daemon_state WHERE key LIKE 'delivery_unknown:%'",
+            (),
+        )
+        .await
+        .unwrap();
+    let value: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    let audit: serde_json::Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(audit["messageId"], "cm_restart");
+    assert_eq!(audit["harness"], "claude");
+    assert!(rows.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn two_callers_sharing_client_message_id_get_distinct_command_tags_and_keep_public_client_id()
+{
+    struct RecordingPromptExec {
+        delivered: Mutex<Vec<(SessionId, String, nexus_contracts::WsEvent)>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for RecordingPromptExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn prompt_observed(
+            &self,
+            recipient: &SessionId,
+            text: String,
+            events: Arc<dyn nexus_contracts::EventSink>,
+            accepted_event: nexus_contracts::WsEvent,
+        ) -> PortResult<()> {
+            self.delivered
+                .lock()
+                .unwrap()
+                .push((recipient.clone(), text, accepted_event.clone()));
+            events.emit(accepted_event).await;
+            Ok(())
+        }
+    }
+
+    let exec = Arc::new(RecordingPromptExec {
+        delivered: Mutex::new(Vec::new()),
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_two_callers", 1)
+        .await
+        .unwrap();
+    let caller_a = state
+        .identity
+        .register(human_register("caller-a", "ck_caller_a"))
+        .await
+        .unwrap();
+    let caller_b = state
+        .identity
+        .register(human_register("caller-b", "ck_caller_b"))
+        .await
+        .unwrap();
+    let target_agent = nexus_contracts::AgentId("a_shared_t549".into());
+    let target_session = SessionId("s_shared_t549".into());
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: target_agent.0.clone(),
+            project: "default".into(),
+            name: Some("Target Agent".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: target_session.clone(),
+            name: Some("Target Agent".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: None,
+            cwd: None,
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_agent_id(&target_session, &target_agent.0)
+        .await
+        .unwrap();
+    nexus_store::repos::AgentRuntimes::new(&state.store)
+        .create(nexus_store::repos::NewAgentRuntime {
+            runtime_id: target_session.0.clone(),
+            agent_id: target_agent.0.clone(),
+            harness: "claude".into(),
+            cwd: None,
+            transport: Some("pty".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+
+    let mut intent_a = prompt_intent(
+        "cmd_caller_a",
+        &caller_a,
+        "caller-a",
+        "ck_caller_a",
+        "body A",
+        10,
+    );
+    intent_a.idempotency_key = Some("cm_shared".into());
+    intent_a.request_json = serde_json::to_string(&PromptRequest {
+        expected_session_id: Some(target_session.clone()),
+        agent_id: Some(target_agent.clone()),
+        name: "Target Agent".into(),
+        text: "body A".into(),
+        client_message_id: Some("cm_shared".into()),
+    })
+    .unwrap();
+
+    let mut intent_b = prompt_intent(
+        "cmd_caller_b",
+        &caller_b,
+        "caller-b",
+        "ck_caller_b",
+        "body B",
+        11,
+    );
+    intent_b.idempotency_key = Some("cm_shared".into());
+    intent_b.request_json = serde_json::to_string(&PromptRequest {
+        expected_session_id: Some(target_session.clone()),
+        agent_id: Some(target_agent.clone()),
+        name: "Target Agent".into(),
+        text: "body B".into(),
+        client_message_id: Some("cm_shared".into()),
+    })
+    .unwrap();
+
+    let resumed_a = repo
+        .insert_pending_or_resume_with_validated_caller(intent_a.clone(), "boot_two_callers")
+        .await
+        .unwrap();
+    let resumed_b = repo
+        .insert_pending_or_resume_with_validated_caller(intent_b, "boot_two_callers")
+        .await
+        .unwrap();
+    assert_eq!(resumed_a, "cmd_caller_a");
+    assert_eq!(resumed_b, "cmd_caller_b");
+    assert_ne!(resumed_a, resumed_b);
+
+    assert!(process_next(&state).await.unwrap());
+    assert!(process_next(&state).await.unwrap());
+    assert!(!process_next(&state).await.unwrap());
+
+    // Retrying caller A with the same clientMessageId resumes cmd_caller_a and does not resend.
+    let mut retry_a = intent_a;
+    retry_a.command_id = "cmd_caller_a_retry".into();
+    let retry_resumed = repo
+        .insert_pending_or_resume_with_validated_caller(retry_a, "boot_two_callers")
+        .await
+        .unwrap();
+    assert_eq!(retry_resumed, "cmd_caller_a");
+    assert!(!process_next(&state).await.unwrap());
+
+    let delivered = exec.delivered.lock().unwrap();
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0].0, target_session);
+    assert_eq!(delivered[1].0, target_session);
+    assert_eq!(delivered[0].1, "body A");
+    assert_eq!(delivered[1].1, "body B");
+    assert!(!delivered[0].1.contains("[nexus:"));
+    assert!(!delivered[1].1.contains("[nexus:"));
+
+    for (expected_name, expected_body, (_, _, event)) in [
+        ("caller-a", "body A", &delivered[0]),
+        ("caller-b", "body B", &delivered[1]),
+    ] {
+        let nexus_contracts::WsEvent::AgentUpdate {
+            session_id,
+            kind,
+            data,
+        } = event
+        else {
+            panic!("expected UserInput AgentUpdate");
+        };
+        assert_eq!(session_id, &target_session);
+        assert_eq!(*kind, nexus_contracts::AgentUpdateKind::UserInput);
+        assert_eq!(data["text"], expected_body);
+        assert_eq!(data["clientMessageId"], "cm_shared");
+        assert_eq!(data["name"], expected_name);
+    }
+}
+
+#[tokio::test]
+async fn t632_busy_deferred_backoff_grows_past_tight_loop_and_idle_retry_hold_stays_none() {
+    let state = test_state().await;
+    assert_eq!(
+        state.next_prompt_retry_hold_remaining(),
+        None,
+        "idle worker must not shorten POLL_INTERVAL when no retry holds are active"
+    );
+
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_busy_backoff"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(prompt_intent(
+        "cmd_busy_backoff",
+        &operator,
+        "operator",
+        "ck_busy_backoff",
+        "hello",
+        1,
+    ))
+    .await
+    .unwrap();
+    let mut row = repo.get("cmd_busy_backoff").await.unwrap().unwrap();
+    for (attempts, expected_ms) in [
+        (1, 50), (2, 100), (3, 200), (4, 400), (5, 800),
+        (6, 1600), (7, 3200), (8, 5000), (10, 5000), (i64::MAX, 5000),
+    ] {
+        row.attempts = attempts;
+        assert_eq!(
+            busy_deferred_backoff(&row),
+            Duration::from_millis(expected_ms),
+            "attempts={attempts}"
+        );
+    }
+
+    // Active hold clamps prompt lane sleep to remaining duration (<= 60ms).
+    state.hold_prompt_retry(
+        "s_retry_active".into(),
+        std::time::Instant::now() + Duration::from_millis(60),
+    );
+    let remaining = state
+        .next_prompt_retry_hold_remaining()
+        .expect("active hold must report remaining duration");
+    assert!(
+        remaining > Duration::ZERO && remaining <= Duration::from_millis(60),
+        "unexpected remaining duration: {remaining:?}"
+    );
+    state.prompt_retry_not_before.lock().unwrap().clear();
+
+    // A recorded hold that expired right before sleep returns Some(ZERO) once so the worker
+    // retries immediately, then cleans up and returns None on the next idle pass.
+    state.hold_prompt_retry(
+        "s_retry_expired".into(),
+        std::time::Instant::now()
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or_else(std::time::Instant::now),
+    );
+    assert_eq!(
+        state.next_prompt_retry_hold_remaining(),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(state.next_prompt_retry_hold_remaining(), None);
+}
+
+#[tokio::test]
+async fn native_queued_prompt_closes_on_later_harness_confirmation_for_all_harnesses() {
+    struct NativeQueueExec {
+        captured: Mutex<Vec<(Arc<dyn nexus_contracts::EventSink>, nexus_contracts::WsEvent)>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for NativeQueueExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            _: &SessionId,
+            _: String,
+            events: Arc<dyn nexus_contracts::EventSink>,
+            accepted_event: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            self.captured
+                .lock()
+                .unwrap()
+                .push((events, accepted_event));
+            Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+        }
+    }
+
+    for (harness, transport) in [
+        ("claude", "pty"),
+        ("antigravity", "pty"),
+        ("codex", "codex-appserver"),
+    ] {
+        let exec = Arc::new(NativeQueueExec {
+            captured: Mutex::new(Vec::new()),
+        });
+        let state = test_state_with_turn_exec(exec.clone()).await;
+        DaemonState::new(&state.store)
+            .set_boot_epoch("boot_t591", 1)
+            .await
+            .unwrap();
+        let operator = state
+            .identity
+            .register(human_register("operator", "ck_t591"))
+            .await
+            .unwrap();
+        let agent_id = nexus_contracts::AgentId(format!("a_{harness}"));
+        let session_id = SessionId(format!("s_{harness}"));
+        state.presence.registry().attach(
+            &session_id,
+            crate::daemon::services::presence::TransportHandle::EventLoop,
+        );
+        Agents::new(&state.store)
+            .create(NewAgent {
+                agent_id: agent_id.0.clone(),
+                project: "default".into(),
+                name: Some(harness.into()),
+                default_harness: Some(harness.into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&state.store)
+            .create(NewSession {
+                session_id: session_id.clone(),
+                name: Some(harness.into()),
+                agent: Some(harness.into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: None,
+                cwd: None,
+                project: "default".into(),
+                transport: Some(transport.into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&state.store)
+            .set_agent_id(&session_id, &agent_id.0)
+            .await
+            .unwrap();
+        nexus_store::repos::AgentRuntimes::new(&state.store)
+            .create(nexus_store::repos::NewAgentRuntime {
+                runtime_id: session_id.0.clone(),
+                agent_id: agent_id.0.clone(),
+                harness: harness.into(),
+                cwd: None,
+                transport: Some(transport.into()),
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+
+        let repo = CommandIntents::new(&state.store);
+        let command_id = format!("cmd_{harness}_nq");
+        let mut intent = prompt_intent(
+            &command_id,
+            &operator,
+            "operator",
+            "ck_t591",
+            "follow up",
+            10,
+        );
+        intent.idempotency_key = Some(format!("cm_{harness}"));
+        intent.request_json = serde_json::to_string(&PromptRequest {
+            expected_session_id: Some(session_id.clone()),
+            agent_id: Some(agent_id.clone()),
+            name: harness.into(),
+            text: "follow up".into(),
+            client_message_id: Some(format!("cm_{harness}")),
+        })
+        .unwrap();
+        repo.insert_pending_or_resume_with_validated_caller(intent, "boot_t591")
+            .await
+            .unwrap();
+
+        assert!(process_next(&state).await.unwrap());
+
+        let queue = nexus_store::repos::CommandQueue::new(&state.store);
+        let queued = queue
+            .snapshot_with_active_sessions(None, Some(&agent_id), &[])
+            .await
+            .unwrap();
+        assert_eq!(queued.commands.len(), 1, "harness={harness}");
+        assert_eq!(queued.commands[0].native_queued, Some(true), "harness={harness}");
+        let seq_before = queued.seq;
+
+        // Harness later confirms delivery from its native JSON record.
+        let (sink, event) = exec.captured.lock().unwrap().pop().unwrap();
+        sink.emit(event).await;
+
+        let closed = queue
+            .snapshot_with_active_sessions(None, Some(&agent_id), &[])
+            .await
+            .unwrap();
+        assert_eq!(closed.commands.len(), 1, "harness={harness}");
+        assert_eq!(
+            closed.commands[0].state,
+            nexus_contracts::CommandQueueState::Completed,
+            "harness={harness}"
+        );
+        assert_eq!(closed.commands[0].native_queued, None, "harness={harness}");
+        assert!(closed.seq > seq_before, "harness={harness}");
+
+        let page = queue.events_after(seq_before).await.unwrap();
+        assert_eq!(page.events.len(), 1, "harness={harness}");
+        assert_eq!(page.events[0].command_id, command_id, "harness={harness}");
+        assert_eq!(page.events[0].native_queued, None, "harness={harness}");
+
+        let row = repo.get(&command_id).await.unwrap().unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(result["delivered"], true, "harness={harness}");
+        assert!(result.get("receipt").is_none(), "harness={harness}");
+    }
+}
+
+#[tokio::test]
+async fn native_queued_prompt_closes_when_confirmed_during_admission_and_stays_open_on_unknown() {
+    struct FastOrUnknownExec {
+        emit_before_return: bool,
+        unknown_on_confirm: bool,
+        captured: Mutex<Vec<Arc<dyn nexus_contracts::EventSink>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for FastOrUnknownExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            _: &SessionId,
+            _: String,
+            events: Arc<dyn nexus_contracts::EventSink>,
+            accepted_event: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            if self.emit_before_return {
+                events.emit(accepted_event).await;
+            } else if self.unknown_on_confirm {
+                self.captured.lock().unwrap().push(events);
+            }
+            Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+        }
+    }
+
+    // Case 1: harness confirms delivery before admit_operator_prompt returns NativeQueued.
+    {
+        let exec = Arc::new(FastOrUnknownExec {
+            emit_before_return: true,
+            unknown_on_confirm: false,
+            captured: Mutex::new(Vec::new()),
+        });
+        let state = test_state_with_turn_exec(exec).await;
+        state.presence.registry().attach(
+            &SessionId("s_fast".into()),
+            crate::daemon::services::presence::TransportHandle::EventLoop,
+        );
+        DaemonState::new(&state.store)
+            .set_boot_epoch("boot_fast", 1)
+            .await
+            .unwrap();
+        let operator = state
+            .identity
+            .register(human_register("operator", "ck_fast"))
+            .await
+            .unwrap();
+        exact_test_agent(&state).await;
+        bind_exact_test_runtime(&state, "s_fast").await;
+        let repo = CommandIntents::new(&state.store);
+        let mut intent = prompt_intent("cmd_fast", &operator, "operator", "ck_fast", "hi", 10);
+        intent.idempotency_key = Some("cm_fast".into());
+        intent.request_json = serde_json::to_string(&PromptRequest {
+            expected_session_id: Some(SessionId("s_fast".into())),
+            agent_id: Some(nexus_contracts::AgentId("a_exact".into())),
+            name: "exact target".into(),
+            text: "hi".into(),
+            client_message_id: Some("cm_fast".into()),
+        })
+        .unwrap();
+        repo.insert_pending_or_resume_with_validated_caller(intent, "boot_fast")
+            .await
+            .unwrap();
+        assert!(process_next(&state).await.unwrap());
+
+        let snapshot = nexus_store::repos::CommandQueue::new(&state.store)
+            .snapshot_with_active_sessions(
+                None,
+                Some(&nexus_contracts::AgentId("a_exact".into())),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.commands.len(), 1);
+        assert_eq!(snapshot.commands[0].native_queued, None);
+    }
+
+    // Case 2: harness reports delivery unknown -> must NOT falsely mark delivered:true.
+    {
+        let exec = Arc::new(FastOrUnknownExec {
+            emit_before_return: false,
+            unknown_on_confirm: true,
+            captured: Mutex::new(Vec::new()),
+        });
+        let state = test_state_with_turn_exec(exec.clone()).await;
+        state.presence.registry().attach(
+            &SessionId("s_unk".into()),
+            crate::daemon::services::presence::TransportHandle::EventLoop,
+        );
+        DaemonState::new(&state.store)
+            .set_boot_epoch("boot_unk", 1)
+            .await
+            .unwrap();
+        let operator = state
+            .identity
+            .register(human_register("operator", "ck_unk"))
+            .await
+            .unwrap();
+        exact_test_agent(&state).await;
+        bind_exact_test_runtime(&state, "s_unk").await;
+        let repo = CommandIntents::new(&state.store);
+        let mut intent = prompt_intent("cmd_unk", &operator, "operator", "ck_unk", "hi", 10);
+        intent.idempotency_key = Some("cm_unk".into());
+        intent.request_json = serde_json::to_string(&PromptRequest {
+            expected_session_id: Some(SessionId("s_unk".into())),
+            agent_id: Some(nexus_contracts::AgentId("a_exact".into())),
+            name: "exact target".into(),
+            text: "hi".into(),
+            client_message_id: Some("cm_unk".into()),
+        })
+        .unwrap();
+        repo.insert_pending_or_resume_with_validated_caller(intent, "boot_unk")
+            .await
+            .unwrap();
+        assert!(process_next(&state).await.unwrap());
+
+        let sink = exec.captured.lock().unwrap().pop().unwrap();
+        sink.input_delivery_unknown("disappeared from native queue")
+            .await;
+
+        let row = repo.get("cmd_unk").await.unwrap().unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(result["delivered"], false);
+        assert_eq!(result["receipt"], "native_queued");
+    }
+}
+
+#[tokio::test]
+async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_mutating_started_at() {
+    struct AlwaysNativeQueueExec;
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for AlwaysNativeQueueExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            _: &SessionId,
+            _: String,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+        }
+    }
+
+    let state = test_state_with_turn_exec(Arc::new(AlwaysNativeQueueExec)).await;
+    state.presence.registry().attach(
+        &SessionId("s_same".into()),
+        crate::daemon::services::presence::TransportHandle::EventLoop,
+    );
+    let daemon_state = DaemonState::new(&state.store);
+    let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
+    let repo = CommandIntents::new(&state.store);
+    let queue = nexus_store::repos::CommandQueue::new(&state.store);
+
+    daemon_state.set_boot_epoch("boot_before", 100).await.unwrap();
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_restart"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_same").await;
+    let initial_started_at = runtimes
+        .find_by_runtime_id("s_same")
+        .await
+        .unwrap()
+        .unwrap()
+        .started_at;
+
+    let enqueue = |cmd_id: &str, cm_id: &str, created_at: i64| {
+        let mut intent = prompt_intent(cmd_id, &operator, "operator", "ck_restart", "follow up", created_at);
+        intent.idempotency_key = Some(cm_id.into());
+        intent.request_json = serde_json::to_string(&PromptRequest {
+            expected_session_id: Some(SessionId("s_same".into())),
+            agent_id: Some(nexus_contracts::AgentId("a_exact".into())),
+            name: "exact target".into(),
+            text: "follow up".into(),
+            client_message_id: Some(cm_id.into()),
+        })
+        .unwrap();
+        intent
+    };
+
+    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_pre", "cm_pre", 200), "boot_before")
+        .await
+        .unwrap();
+    assert!(process_next(&state).await.unwrap());
+
+    // Current-owner positive before restart.
+    let snap1 = queue
+        .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
+        .await
+        .unwrap();
+    assert_eq!(snap1.commands[0].native_queued, Some(true));
+
+    // Daemon restarts into boot_after and adopts the same runtime ID with started_at retained.
+    daemon_state.set_boot_epoch("boot_after", 500).await.unwrap();
+    runtimes.mark_live("s_same").await.unwrap();
+    assert_eq!(
+        runtimes.find_by_runtime_id("s_same").await.unwrap().unwrap().started_at,
+        initial_started_at
+    );
+
+    let snap2 = queue
+        .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
+        .await
+        .unwrap();
+    assert_eq!(snap2.commands[0].native_queued, None);
+    let events2 = queue.events_after(0).await.unwrap().events;
+    assert_eq!(
+        events2
+            .iter()
+            .find(|e| e.command_id == "cmd_pre" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        None
+    );
+    // Persisted result keeps delivered=false (no fabricated delivery).
+    let pre_result: serde_json::Value =
+        serde_json::from_str(repo.get("cmd_pre").await.unwrap().unwrap().result_json.as_deref().unwrap())
+            .unwrap();
+    assert_eq!(pre_result["delivered"], false);
+    assert_eq!(pre_result["receipt"], "native_queued");
+
+    // New prompt under boot_after surfaces native_queued=Some(true).
+    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_post", "cm_post", 600), "boot_after")
+        .await
+        .unwrap();
+    assert!(process_next(&state).await.unwrap());
+    let snap3 = queue
+        .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap3.commands.iter().find(|c| c.command_id == "cmd_pre").unwrap().native_queued,
+        None
+    );
+    assert_eq!(
+        snap3.commands.iter().find(|c| c.command_id == "cmd_post").unwrap().native_queued,
+        Some(true)
+    );
+
+    // Same-boot stop + same-ID reactivation retains started_at but fences cmd_post.
+    runtimes.stop("s_same").await.unwrap();
+    runtimes.set_active("s_same", true).await.unwrap();
+    assert_eq!(
+        runtimes.find_by_runtime_id("s_same").await.unwrap().unwrap().started_at,
+        initial_started_at
+    );
+    let snap4 = queue
+        .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap4.commands.iter().find(|c| c.command_id == "cmd_post").unwrap().native_queued,
+        None
+    );
+}
+
+#[tokio::test]
+async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_successor() {
+    struct MidAdmissionRebindExec {
+        store: Arc<Store>,
+        rebind_once: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for MidAdmissionRebindExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            panic!("no bus delivery")
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!()
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!()
+        }
+        fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
+            Some(true)
+        }
+        async fn admit_operator_prompt(
+            &self,
+            session: &SessionId,
+            _: String,
+            _: Arc<dyn nexus_contracts::EventSink>,
+            _: nexus_contracts::WsEvent,
+        ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+            if self.rebind_once.swap(false, Ordering::SeqCst) {
+                let runtimes = nexus_store::repos::AgentRuntimes::new(&self.store);
+                runtimes.stop(&session.0).await.unwrap();
+                let activated = runtimes
+                    .activate_selected(&session.0, "a_exact", &[])
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    activated,
+                    nexus_store::repos::agent_runtimes::SelectedRuntimeActivation::Applied(_)
+                ));
+            }
+            Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let exec = Arc::new(MidAdmissionRebindExec {
+        store: store.clone(),
+        rebind_once: AtomicBool::new(true),
+    });
+    let state = AppState::wire_with_turn_exec(store, &Config::default(), exec);
+    state.presence.registry().attach(
+        &SessionId("s_mid".into()),
+        crate::daemon::services::presence::TransportHandle::EventLoop,
+    );
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_mid", 100)
+        .await
+        .unwrap();
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_mid"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_mid").await;
+
+    let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
+    let repo = CommandIntents::new(&state.store);
+    let queue = nexus_store::repos::CommandQueue::new(&state.store);
+    let initial_started_at = runtimes
+        .find_by_runtime_id("s_mid")
+        .await
+        .unwrap()
+        .unwrap()
+        .started_at;
+
+    let enqueue = |cmd_id: &str, cm_id: &str, created_at: i64| {
+        let mut intent = prompt_intent(cmd_id, &operator, "operator", "ck_mid", "follow up", created_at);
+        intent.idempotency_key = Some(cm_id.into());
+        intent.request_json = serde_json::to_string(&PromptRequest {
+            expected_session_id: Some(SessionId("s_mid".into())),
+            agent_id: Some(nexus_contracts::AgentId("a_exact".into())),
+            name: "exact target".into(),
+            text: "follow up".into(),
+            client_message_id: Some(cm_id.into()),
+        })
+        .unwrap();
+        intent
+    };
+
+    // Prompt 1: runtime stops and reactivates (same ID, started_at retained) MID-admission.
+    // Pre-admission ownership capture must fence it under the successor binding.
+    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_mid_old", "cm_mid_old", 200), "boot_mid")
+        .await
+        .unwrap();
+    assert!(process_next(&state).await.unwrap());
+    assert_eq!(
+        runtimes.find_by_runtime_id("s_mid").await.unwrap().unwrap().started_at,
+        initial_started_at
+    );
+
+    let snap_after_old = queue
+        .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_after_old
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_mid_old")
+            .unwrap()
+            .native_queued,
+        None
+    );
+    let events_after_old = queue.events_after(0).await.unwrap().events;
+    assert_eq!(
+        events_after_old
+            .iter()
+            .find(|e| e.command_id == "cmd_mid_old" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        None
+    );
+    let old_result: serde_json::Value = serde_json::from_str(
+        repo.get("cmd_mid_old")
+            .await
+            .unwrap()
+            .unwrap()
+            .result_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(old_result["delivered"], false);
+    assert_eq!(old_result["receipt"], "native_queued");
+
+    // Prompt 2: admitted cleanly under the successor binding -> exposes native_queued=Some(true)
+    // in both snapshot and transitions.
+    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_mid_new", "cm_mid_new", 300), "boot_mid")
+        .await
+        .unwrap();
+    assert!(process_next(&state).await.unwrap());
+
+    let snap_after_new = queue
+        .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_after_new
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_mid_old")
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        snap_after_new
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_mid_new")
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+    let events_after_new = queue.events_after(0).await.unwrap().events;
+    assert_eq!(
+        events_after_new
+            .iter()
+            .find(|e| e.command_id == "cmd_mid_old" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        events_after_new
+            .iter()
+            .find(|e| e.command_id == "cmd_mid_new" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
 }

@@ -39,10 +39,17 @@ function restoreNexusEnv(snapshot: EnvSnapshot): void {
 const inheritedNexusEnv = snapshotNexusEnv();
 clearNexusEnv();
 
-// Tests must never observe the operator's live ~/.nexus. Anything that resolves
-// NEXUS_HOME (daemon push manifest, gateway discovery, …) gets an empty sandbox.
-// A live push-endpoint manifest must not change the transport lane under test.
-process.env.NEXUS_HOME = mkdtempSync(join(tmpdir(), "nexus-vitest-home-"));
+// Tests must never observe or mutate the operator's live ~/.nexus. Anything that
+// resolves NEXUS_HOME or NEXUS_GATEWAY_DB (daemon push manifest, gateway discovery,
+// canonical gateway.db, …) gets an empty per-worker sandbox.
+const vitestNexusHome = mkdtempSync(join(tmpdir(), "nexus-vitest-home-"));
+process.env.NEXUS_HOME = vitestNexusHome;
+process.env.NEXUS_GATEWAY_DB = `file:${join(vitestNexusHome, "gateway.db")}`;
+// Preserve explicit fixture tool paths while leaving daemon paths and identities isolated.
+for (const key of ["NEXUS_TEST_UV", "NEXUS_TEST_PYTHON"]) {
+  const value = inheritedNexusEnv.get(key);
+  if (value !== undefined) process.env[key] = value;
+}
 const testNexusEnv = snapshotNexusEnv();
 
 beforeEach(() => {

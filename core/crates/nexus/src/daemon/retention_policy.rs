@@ -443,6 +443,8 @@ async fn reap_operational_tables_with_presence(
             delete_sidecar_for_stopped_runtimes(store, "opencode_runtime_state", cutoff).await?;
         sweep.runtime_sidecars +=
             delete_sidecar_for_stopped_runtimes(store, "hermes_runtime_state", cutoff).await?;
+        sweep.runtime_sidecars +=
+            delete_sidecar_for_stopped_runtimes(store, "antigravity_runtime_state", cutoff).await?;
     }
 
     sweep.producer_identities = store

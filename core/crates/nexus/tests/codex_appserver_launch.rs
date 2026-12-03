@@ -240,7 +240,7 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 serde_json::json!({"thread":{"id":"fake-thread","path":"/fixture/rollout.jsonl","ephemeral":true,"turns":[{"id":"t1","items":[]}]}}),
             ] {
                 let before = std::fs::read_to_string(&requests).unwrap().matches("thread/read").count();
-                std::fs::write(&saved, invalid.to_string()).unwrap();
+                replace_atomically(&saved, &invalid.to_string());
                 tokio::time::timeout(std::time::Duration::from_secs(3), async {
                     while std::fs::read_to_string(&requests).unwrap().matches("thread/read").count() < before + 2 {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -248,7 +248,7 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 }).await.unwrap();
                 assert!(!viewer.exists(), "invalid saved history must not unlock attach: {invalid}");
             }
-            std::fs::write(&saved, valid.to_string()).unwrap();
+            replace_atomically(&saved, &valid.to_string());
             let spawned = launch.await.unwrap().unwrap();
             assert_eq!(spawned.session_id, row.session_id);
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -322,6 +322,17 @@ impl EventSink for RecSink {
     async fn emit(&self, event: WsEvent) {
         self.0.lock().await.push(event);
     }
+}
+
+/// Replace a file the fake app-server may be reading at the same moment. `std::fs::write`
+/// truncates before writing, so a concurrent `thread/read` could parse an empty or partial
+/// file and the fake would stop serving that connection. A same-directory rename swaps in the
+/// complete contents in one step.
+#[cfg(unix)]
+fn replace_atomically(path: &std::path::Path, contents: &str) {
+    let staged = path.with_extension("json.staged");
+    std::fs::write(&staged, contents).unwrap();
+    std::fs::rename(&staged, path).unwrap();
 }
 
 fn tempdir(tag: &str) -> std::path::PathBuf {
@@ -540,7 +551,7 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
         let backend = owner.0.pty_backend_kind(&session);
         drop(owner);
         launched.expect("actual headed Codex production launch with hermetic fake");
-        assert_eq!(backend, Some("raw"));
+        assert_eq!(backend, Some("mux"));
         assert_eq!(
             parent_mode, 0o775,
             "preexisting parent must remain unchanged"
@@ -554,39 +565,74 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule() {
-    let root = std::env::temp_dir().join(format!(
-        "nx-cap-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos()
-    ));
-    let fake_bin_dir = root.join("bin");
-    let work = root.join("work");
-    let home = root.join("home");
-    std::fs::create_dir_all(&fake_bin_dir).expect("create fake bin dir");
-    std::fs::create_dir_all(&work).expect("create work dir");
-    std::fs::create_dir_all(&home).expect("create home dir");
-    let fake_command = write_fake_codex_command(&fake_bin_dir);
-    // Replay captured setup metadata through the actual native client, not requested argv.
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/model_reporting/native.json")).unwrap();
-    let native = fixture["rows"]["codex.headed"]["events"][0]["payload"].clone();
-    let native_root = native["thread"]["id"].as_str().unwrap();
-    let script = std::fs::read_to_string(&fake_command).unwrap();
-    std::fs::write(&fake_command, script.replacen("#!/bin/sh\n", &format!(
-        "#!/bin/sh\nexport FAKE_CODEX_START_RESPONSE='{}'\nexport FAKE_CODEX_RESUME_RESPONSE='{}'\n", native, native), 1)).unwrap();
+#[test]
+fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule() {
+    const FIXTURE: &str = "NEXUS_CODEX_CAP_FIXTURE";
+    let Some(root) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+        let root = tempfile::Builder::new()
+            .prefix("nx-cap-")
+            .tempdir()
+            .expect("create isolated fixture root");
+        // Run in an isolated child with a short scratch NEXUS_HOME so inherited env (such as
+        // nightly's long NEXUS_HOME under ~/.cache/nexus-nightly-scratch/nexus, which pushes
+        // app-server.sock past Unix SUN_LEN, or a live ~/.nexus) and parallel tests never collide.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path().join("h"))
+        .env("CODEX_HOME", root.path().join("h/.codex"))
+        .env("NEXUS_HOME", root.path().join("nx"))
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .env(FIXTURE, root.path());
+        for passthrough in [
+            "NEXUS_MODEL_PROJECTION_FIXTURE_DIR",
+            "NEXUS_MODEL_PROJECTION_RUN_ID",
+        ] {
+            if let Some(value) = std::env::var_os(passthrough) {
+                cmd.env(passthrough, value);
+            }
+        }
+        let output = cmd.output().expect("run isolated codex capsule test");
+        assert!(
+            output.status.success(),
+            "isolated fresh headed Codex launch failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    };
 
-    let path = format!(
-        "{}:{}",
-        fake_bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let _path = EnvGuard::set("PATH", path);
-    let _home = EnvGuard::set("HOME", &home);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async move {
+        let fake_bin_dir = root.join("bin");
+        let work = root.join("work");
+        let home = root.join("h");
+        std::fs::create_dir_all(&fake_bin_dir).expect("create fake bin dir");
+        std::fs::create_dir_all(&work).expect("create work dir");
+        std::fs::create_dir_all(&home).expect("create home dir");
+        let fake_command = write_fake_codex_command(&fake_bin_dir);
+        // Replay captured setup metadata through the actual native client, not requested argv.
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/model_reporting/native.json")).unwrap();
+        let native = fixture["rows"]["codex.headed"]["events"][0]["payload"].clone();
+        let native_root = native["thread"]["id"].as_str().unwrap();
+        let script = std::fs::read_to_string(&fake_command).unwrap();
+        std::fs::write(&fake_command, script.replacen("#!/bin/sh\n", &format!(
+            "#!/bin/sh\nexport FAKE_CODEX_START_RESPONSE='{}'\nexport FAKE_CODEX_RESUME_RESPONSE='{}'\n", native, native), 1)).unwrap();
+
+        let path = format!(
+            "{}:{}",
+            fake_bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path = EnvGuard::set("PATH", path);
+        let _home = EnvGuard::set("HOME", &home);
     let mut usage: serde_json::Value = serde_json::from_str(include_str!(
         "../../harness/codex/tests/fixtures/codex-token-usage.json"
     ))
@@ -961,6 +1007,7 @@ async fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_ca
         &resumed,
         &stopped_frame.expect("actual offline projection after resumed native owner"),
     );
+    });
 }
 
 #[cfg(unix)]
@@ -989,9 +1036,10 @@ async fn codex_remote_viewer_runs_in_daemon_owned_raw_pty() {
             },
             &[],
         )
-        .expect("raw Codex viewer should spawn");
+        .await
+        .expect("mux Codex viewer should spawn");
 
-    assert_eq!(supervisor.pty_backend_kind(&session), Some("raw"));
+    assert_eq!(supervisor.pty_backend_kind(&session), Some("mux"));
     assert!(
         supervisor.terminal_endpoint(&session).is_some(),
         "raw Codex viewer should expose the local terminal socket"

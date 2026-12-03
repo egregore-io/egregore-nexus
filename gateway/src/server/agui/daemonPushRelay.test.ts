@@ -796,4 +796,242 @@ describe("daemon push relay", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("r9: does not emit unhandledRejection when registerHooks or registerAgentHook triggers re-hello before ready arrives", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-rehello-preready-"));
+    const socketPath = fixtureSocketPath(dir, "rehello-preready");
+    const manifest = join(dir, "gateway-stream-endpoint.json");
+    const previousHome = process.env.NEXUS_HOME;
+    const hellos: Array<Record<string, unknown>> = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    let fixture: Awaited<ReturnType<typeof startPushFixture>> | undefined;
+    let unregisterHooks = () => {};
+    let unregisterAgentHook = () => {};
+    const agentHookErrors: unknown[] = [];
+    let agentHookReady = false;
+
+    try {
+      process.env.NEXUS_HOME = dir;
+      fixture = await startPushFixture(socketPath, (frame, socket) => {
+        if (frame.t !== "hello") return;
+        hellos.push(frame);
+        // Intentionally hold the first socket BEFORE sending "ready" so registerAgentHook()
+        // and registerHooks() destroy the in-flight socket to re-negotiate capabilities.
+        if (hellos.length >= 2) {
+          writeFramedJson(socket, {
+            t: "ready",
+            version: 1,
+            daemonBootId: "boot-rehello",
+            resume: "store",
+          });
+          writeFramedJson(socket, {
+            t: "agent.hook.ready",
+            protocol: "nexus.agent-hook/v1",
+          });
+        }
+      });
+      await writeFile(
+        manifest,
+        JSON.stringify({ path: socketPath, token: "token", daemonBootId: "boot-rehello" }),
+      );
+      resetSharedDaemonPushConnectorForTests();
+      const connection = sharedDaemonPushConnector()!;
+      // Wait until the first TCP connection sent its initial hello (connected, but NOT ready yet).
+      await waitFor(() => hellos.length === 1, 1_000);
+
+      // Register both agent hook and message hooks BEFORE "ready" arrives, mirroring Gateway startup.
+      unregisterAgentHook = connection.registerAgentHook!(
+        () => {},
+        (error) => { agentHookErrors.push(error); },
+        () => { agentHookReady = true; },
+      );
+      unregisterHooks = connection.registerHooks!(
+        {
+          protocolVersion: 1,
+          generation: "sha256:pre-ready",
+          events: ["before_send"],
+        },
+        async (request) => {
+          if (request.event !== "before_send") throw new Error("unsupported event");
+          return {
+            event: "before_send",
+            result: {
+              evaluationId: request.request.evaluationId,
+              message: request.request.message,
+              executedBy: [],
+            },
+          };
+        },
+      );
+
+      await connection.ready;
+      await waitFor(() => agentHookReady, 1_000);
+      // Give Node a macrotask tick to surface any unhandledRejection events.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(unhandled).toEqual([]);
+      expect(hellos.length).toBeGreaterThanOrEqual(2);
+      expect(hellos.at(-1)).toMatchObject({
+        hooks: {
+          protocolVersion: 1,
+          generation: "sha256:pre-ready",
+          events: expect.arrayContaining(["before_send", "agent.output"]),
+        },
+      });
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      unregisterHooks();
+      unregisterAgentHook();
+      resetSharedDaemonPushConnectorForTests();
+      await fixture?.close();
+      if (previousHome === undefined) delete process.env.NEXUS_HOME;
+      else process.env.NEXUS_HOME = previousHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("r9: still rejects ready, broadcasts error, and reconnects on a genuine unexpected pre-ready disconnect", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-unexpected-preready-"));
+    const socketPath = fixtureSocketPath(dir, "unexpected-preready");
+    const manifest = join(dir, "gateway-stream-endpoint.json");
+    const previousHome = process.env.NEXUS_HOME;
+    const hellos: Array<Record<string, unknown>> = [];
+    const projectionErrors: unknown[] = [];
+    const projectionFrames: unknown[] = [];
+    let fixture: Awaited<ReturnType<typeof startPushFixture>> | undefined;
+
+    try {
+      process.env.NEXUS_HOME = dir;
+      fixture = await startPushFixture(socketPath, (frame, socket) => {
+        if (frame.t !== "hello") return;
+        hellos.push(frame);
+        if (hellos.length === 1) {
+          // Genuine unexpected disconnect from daemon before sending "ready".
+          socket.destroy();
+          return;
+        }
+        writeFramedJson(socket, {
+          t: "ready",
+          version: 1,
+          daemonBootId: "boot-recovered",
+          resume: "store",
+        });
+        writeFramedJson(socket, {
+          t: "projection",
+          event: { eventId: "ev_1", daemonEpoch: "boot-recovered", seq: 1 },
+        });
+      });
+      await writeFile(
+        manifest,
+        JSON.stringify({ path: socketPath, token: "token", daemonBootId: "boot-recovered" }),
+      );
+      resetSharedDaemonPushConnectorForTests();
+      const connection = sharedDaemonPushConnector()!;
+      const unsub = connection.subscribeProjections!({
+        onFrame(frame) { projectionFrames.push(frame); },
+        onError(error) { projectionErrors.push(error); },
+      });
+
+      await expect(connection.ready).rejects.toThrow(/daemon push closed before ready/);
+      expect(projectionErrors.length).toBeGreaterThanOrEqual(1);
+      await waitFor(() => projectionFrames.length === 1, 2_000);
+      expect(hellos).toHaveLength(2);
+      unsub();
+    } finally {
+      resetSharedDaemonPushConnectorForTests();
+      await fixture?.close();
+      if (previousHome === undefined) delete process.env.NEXUS_HOME;
+      else process.env.NEXUS_HOME = previousHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("r9-r2 (R3): agent-hook-only intentional pre-ready re-hello keeps connection.ready pending until replacement socket receives ready", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-agent-only-rehello-"));
+    const socketPath = fixtureSocketPath(dir, "agent-only-rehello");
+    const manifest = join(dir, "gateway-stream-endpoint.json");
+    const previousHome = process.env.NEXUS_HOME;
+    const hellos: Array<{ frame: Record<string, unknown>; socket: Socket }> = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    let fixture: Awaited<ReturnType<typeof startPushFixture>> | undefined;
+    let unregisterAgentHook = () => {};
+
+    try {
+      process.env.NEXUS_HOME = dir;
+      fixture = await startPushFixture(socketPath, (frame, socket) => {
+        if (frame.t !== "hello") return;
+        // Hold BOTH handshakes initially so we can observe connection.ready BEFORE 2nd ready arrives.
+        hellos.push({ frame, socket });
+      });
+      await writeFile(
+        manifest,
+        JSON.stringify({ path: socketPath, token: "token", daemonBootId: "boot-agent-only" }),
+      );
+      resetSharedDaemonPushConnectorForTests();
+      const connection = sharedDaemonPushConnector()!;
+      let readyResolved = false;
+      const readyPromise = connection.ready.then(() => {
+        readyResolved = true;
+      });
+      void readyPromise.catch(() => {});
+
+      await waitFor(() => hellos.length === 1, 1_500);
+      let hookReady = false;
+      unregisterAgentHook = connection.registerAgentHook!(
+        () => {},
+        () => {},
+        () => { hookReady = true; },
+      );
+
+      // Wait for replacement socket to send hello #2 (still NO "ready" sent by server!).
+      await waitFor(() => hellos.length === 2, 2_000);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(hellos).toHaveLength(2);
+      expect(readyResolved).toBe(false);
+      expect(hookReady).toBe(false);
+      expect(unhandled).toEqual([]);
+      expect(hellos[1]!.frame).toMatchObject({
+        hooks: {
+          protocolVersion: 1,
+          events: expect.arrayContaining(["agent.output"]),
+        },
+      });
+
+      // Now send genuine "ready" + "agent.hook.ready" on replacement socket.
+      writeFramedJson(hellos[1]!.socket, {
+        t: "ready",
+        version: 1,
+        daemonBootId: "boot-agent-only",
+        resume: "store",
+      });
+      writeFramedJson(hellos[1]!.socket, {
+        t: "agent.hook.ready",
+        protocol: "nexus.agent-hook/v1",
+      });
+
+      await readyPromise;
+      await waitFor(() => hookReady, 1_500);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(readyResolved).toBe(true);
+      expect(hookReady).toBe(true);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      unregisterAgentHook();
+      resetSharedDaemonPushConnectorForTests();
+      await fixture?.close();
+      if (previousHome === undefined) delete process.env.NEXUS_HOME;
+      else process.env.NEXUS_HOME = previousHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -74,12 +74,99 @@ export interface RunDeps {
 
 // --- run-lifecycle event constructors (widened to BaseEvent) ----------------
 
-export const runStarted = (threadId: string, runId: string): BaseEvent =>
-  ({ type: EventType.RUN_STARTED, threadId, runId }) as BaseEvent;
-export const runFinished = (threadId: string, runId: string): BaseEvent =>
-  ({ type: EventType.RUN_FINISHED, threadId, runId }) as BaseEvent;
-export const runError = (message: string): BaseEvent =>
-  ({ type: EventType.RUN_ERROR, message }) as BaseEvent;
+export interface RunLifecycleMeta {
+  streamEventId?: number;
+}
+
+export interface RunErrorMeta {
+  threadId?: string;
+  runId?: string;
+  streamEventId?: number;
+  code?: string | number;
+}
+
+export interface TurnEndError {
+  message: string;
+  reason?: string;
+  code?: string | number;
+  streamEventId?: number;
+}
+
+export const runStarted = (
+  threadId: string,
+  runId: string,
+  meta?: RunLifecycleMeta,
+): BaseEvent =>
+  ({
+    type: EventType.RUN_STARTED,
+    threadId,
+    runId,
+    ...(meta?.streamEventId !== undefined ? { streamEventId: meta.streamEventId } : {}),
+  }) as BaseEvent;
+export const runFinished = (
+  threadId: string,
+  runId: string,
+  meta?: RunLifecycleMeta,
+): BaseEvent =>
+  ({
+    type: EventType.RUN_FINISHED,
+    threadId,
+    runId,
+    ...(meta?.streamEventId !== undefined ? { streamEventId: meta.streamEventId } : {}),
+  }) as BaseEvent;
+export const runError = (message: string, meta?: RunErrorMeta): BaseEvent =>
+  ({
+    type: EventType.RUN_ERROR,
+    message,
+    ...(meta?.code !== undefined ? { code: meta.code } : {}),
+    ...(meta?.threadId !== undefined ? { threadId: meta.threadId } : {}),
+    ...(meta?.runId !== undefined ? { runId: meta.runId } : {}),
+    ...(meta?.streamEventId !== undefined ? { streamEventId: meta.streamEventId } : {}),
+  }) as BaseEvent;
+
+/** Extract a positive finite `streamEventId` (or `stream_event_id`) from an event payload. */
+export function extractStreamEventId(data: unknown): number | undefined {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const obj = data as Record<string, unknown>;
+  const raw = obj.streamEventId ?? obj.stream_event_id;
+  const parsed =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.length > 0
+        ? Number(raw)
+        : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/** Remember a key in a bounded FIFO set so duplicate-terminal guards stay O(1) memory. */
+export function rememberBoundedKey<T>(set: Set<T>, key: T, maxSize = 512): void {
+  if (!set.has(key) && set.size >= maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(key);
+}
+
+/** Parse structured error metadata carried by an `agent.update` `turn_end` error frame. */
+export function extractTurnEndError(data: unknown): TurnEndError | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const obj = data as Record<string, unknown>;
+  if (obj.outcome !== "error") return null;
+  const reason = typeof obj.reason === "string" && obj.reason.length > 0 ? obj.reason : undefined;
+  const message =
+    typeof obj.message === "string" && obj.message.length > 0
+      ? obj.message
+      : reason ?? "Agent turn failed";
+  const code =
+    typeof obj.code === "number" || typeof obj.code === "string" ? obj.code : undefined;
+  const streamEventId = extractStreamEventId(obj);
+  return {
+    message,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(streamEventId !== undefined ? { streamEventId } : {}),
+  };
+}
 
 /** Derive a stable thread id label from the send target (for RUN_* ids). */
 export function targetThreadId(target: SendTarget): string {

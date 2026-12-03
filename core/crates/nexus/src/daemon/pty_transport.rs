@@ -6,7 +6,7 @@
 //! bracketed-paste block followed by a carriage return — instead of an ACP `session/prompt`. The
 //! drain / `in_flight` machinery is unchanged; this is how DMs/threads/operator-sends reach a native
 //! harness. Prompt-readiness misses from a headed tmux pane are retried with short backoff so a
-//! transient Claude compaction redraw does not permanently strand a pending bus row. PTY launch is
+//! transient TUI compaction redraw does not permanently strand a pending bus row. PTY launch is
 //! `PtySupervisor`'s job, so [`launch`](PtyTransport::launch) returns an error here.
 
 use std::collections::HashMap;
@@ -14,21 +14,20 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use nexus_agent::adapter::opencode::classify_opencode_provider_error_payload;
 use nexus_agent::ActiveTurnTracker;
-use nexus_common::render_injected_turn_for;
+use nexus_common::render_identified_input_for;
 use nexus_contracts::batch::NexusBatch;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::{
-    AgentTurnExecutionPort, ContractError, EventSink, InjectError, InjectResult, PortResult,
+    AgentTurnExecutionPort, ContractError, EventSink, InjectError, InjectResult, InputHealth,
+    PortResult,
 };
 use nexus_contracts::{
     RemoveRequest, RemoveResponse, SpawnRequest, SpawnResponse, SteerCapability, WsEvent,
 };
+use nexus_pty::bus_paste::{BusPasteRecovery, BusTurnContext};
 use nexus_pty::{HarnessInput, TurnAcceptanceObserver, TurnCompletionEvidence};
 use serde_json::Value;
-
-use super::opencode_plugin_bridge::OPENCODE_PROVIDER_ERROR_PREFIX;
 
 const PROMPT_READY_RETRY_DELAYS: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(250),
@@ -38,22 +37,234 @@ const PROMPT_READY_RETRY_DELAYS: [std::time::Duration; 3] = [
 
 /// Delivers a drained batch to a native-harness agent by handing the rendered `<nexus-batch>` to its
 /// bound [`HarnessInput`] backend (a raw [`PtySession`](nexus_pty::PtySession) for the cat-based
-/// tests, or a [`TmuxHarness`](nexus_pty::TmuxHarness) in production), instead of an ACP
+/// tests, or a [`MuxHarness`](nexus_pty::MuxHarness) in production), instead of an ACP
 /// `session/prompt`. This is the ONE swap vs. the ACP path; the drain/`in_flight`/`render_batch`
-/// machinery is unchanged. Prompt-readiness errors are retried because Claude compaction can redraw
+/// machinery is unchanged. Prompt-readiness errors are retried because TUI compaction can redraw
 /// the pane long enough for the first readiness wait to miss.
 #[derive(Default, Clone)]
 pub struct PtyTransport {
-    sessions: Arc<Mutex<HashMap<SessionId, Arc<dyn HarnessInput>>>>,
+    sessions: Arc<Mutex<HashMap<SessionId, Arc<HeadedBinding>>>>,
     active_turns: ActiveTurnTracker,
+    paste_recovery: Arc<Mutex<Option<Arc<dyn BusPasteRecovery>>>>,
+}
+
+/// Identity is this registration occurrence, not the input Arc (which may be re-registered).
+struct HeadedBinding {
+    input: Arc<dyn HarnessInput>,
+    live: Mutex<HeadedBindingState>,
+}
+
+struct HeadedBindingState {
+    current: bool,
+    // One ephemeral attachment owner per binding; never a durable queue or history.
+    sender: Option<nexus_contracts::AcpSender>,
+}
+
+impl std::ops::Deref for HeadedBinding {
+    type Target = dyn HarnessInput;
+    fn deref(&self) -> &Self::Target {
+        self.input.as_ref()
+    }
+}
+
+impl HeadedBinding {
+    fn retire(&self) {
+        let mut live = self.live.lock().unwrap();
+        if !live.current {
+            return;
+        }
+        live.current = false;
+        if let Some(sender) = live.sender.take() {
+            sender.revoke();
+        }
+        self.input.invalidate_observation_owner();
+    }
+}
+
+impl Drop for HeadedBinding {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+/// A private captured registration. No method re-resolves the session after an await.
+pub(crate) struct CapturedHarnessInput(Arc<HeadedBinding>);
+
+/// The headed ACP bridge's view of one captured registration: the same operator-prompt path
+/// and active-turn accounting as `PtyTransport::admit_operator_prompt`, never re-resolved.
+struct CapturedHeadedTurns {
+    binding: Arc<HeadedBinding>,
+    active_turns: ActiveTurnTracker,
+    session: SessionId,
+}
+
+impl CapturedHeadedTurns {
+    fn check(&self) -> Result<(), String> {
+        if self.binding.live.lock().unwrap().current {
+            Ok(())
+        } else {
+            Err("captured headed binding was replaced".into())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
+    fn is_current(&self) -> bool {
+        self.binding.live.lock().unwrap().current
+    }
+
+    async fn admit_prompt(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        self.check()?;
+        let input = self.binding.input.clone();
+        let _active_turn = self.active_turns.begin(&self.session);
+        if !input.accepts_prompt_while_busy() {
+            crate::daemon::input_priority::as_operator_prompt(
+                send_turn_observed_with_prompt_retries(input, text, observer, None),
+            )
+            .await?;
+            return Ok(nexus_contracts::OperatorPromptAdmission::Submitted);
+        }
+        input.admit_operator_prompt(text, observer).await
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        self.check()?;
+        self.binding.input.interrupt_active_turn().await
+    }
+
+    async fn send_queued_now(&self) -> Result<bool, String> {
+        self.check()?;
+        self.binding.input.send_queued_now().await
+    }
+
+    fn supports_background_active_task(&self) -> bool {
+        self.binding.input.supports_background_active_task()
+    }
+
+    async fn background_active_task(&self) -> Result<bool, String> {
+        self.check()?;
+        self.binding.input.background_active_task().await
+    }
+}
+
+pub(crate) fn configuration_outcome_unknown() -> ContractError {
+    ContractError {
+        code: nexus_contracts::codes::INTERNAL_ERROR,
+        message: "ACP configuration route changed after dispatch; outcome unknown; do not retry automatically".into(),
+    }
+}
+
+impl CapturedHarnessInput {
+    fn check(&self) -> PortResult<()> {
+        if self.0.live.lock().unwrap().current {
+            Ok(())
+        } else {
+            Err(ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: "captured headed binding was replaced".into(),
+            })
+        }
+    }
+
+    pub(crate) async fn acp_state(&self) -> PortResult<Value> {
+        self.check()?;
+        let result = self.0.input.acp_state().await;
+        self.check()?;
+        result
+    }
+
+    pub(crate) async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.check()
+            .map_err(|_| nexus_contracts::AcpPortError::StaleBinding)?;
+        let attachment = self.0.input.attach_acp(target).await?;
+        self.own_attachment(&attachment);
+        Ok(attachment)
+    }
+
+    /// Bind an acquired attachment to this registration: retirement revokes it, and a newer
+    /// attachment replaces the previous one. Never awaits cleanup.
+    pub(crate) fn own_attachment(&self, attachment: &nexus_contracts::AcpAttachment) {
+        let mut live = self.0.live.lock().unwrap();
+        if !live.current {
+            attachment.revoke();
+        } else if !attachment.is_revoked() {
+            if let Some(old) = live.sender.replace(attachment.sender()) {
+                old.revoke();
+            }
+        }
+    }
+
+    pub(crate) async fn acp_call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, nexus_contracts::RpcError> {
+        self.check()?;
+        if !self.0.input.acp_config_methods().contains(method) {
+            return Err(ContractError {
+                code: nexus_contracts::codes::METHOD_NOT_FOUND,
+                message: "headed ACP configuration method is unsupported".into(),
+            }
+            .into());
+        }
+        let result = self.0.input.acp_call(method, params).await;
+        if self.check().is_err() {
+            return Err(configuration_outcome_unknown().into());
+        }
+        result
+    }
 }
 
 impl PtyTransport {
+    pub(crate) fn set_paste_recovery(&self, reporter: Arc<dyn BusPasteRecovery>) {
+        *self.paste_recovery.lock().unwrap() = Some(reporter);
+    }
+
+    fn bus_context(&self, recipient: &SessionId, batch: &NexusBatch) -> BusTurnContext {
+        BusTurnContext::new(
+            recipient.clone(),
+            batch.message_ids.clone(),
+            self.paste_recovery.lock().unwrap().clone(),
+        )
+    }
+
+    pub(crate) async fn flush_paste_notices(&self) {
+        let reporter = self.paste_recovery.lock().unwrap().clone();
+        if let Some(reporter) = reporter {
+            reporter.flush_notices().await;
+        }
+    }
+
     /// Bind a recipient session to the harness backend that should receive its injected turns. The
-    /// backend is any [`HarnessInput`]: a raw `PtySession` (tests) or a `TmuxHarness` (production).
+    /// backend is any [`HarnessInput`]: a raw `PtySession` (tests) or a `MuxHarness` (production).
     pub fn bind(&self, session: SessionId, input: Arc<dyn HarnessInput>) {
-        if let Some(old) = self.sessions.lock().unwrap().insert(session, input) {
-            old.invalidate_observation_owner();
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(old) = sessions.remove(&session) {
+            old.retire();
+        }
+        sessions.insert(
+            session,
+            Arc::new(HeadedBinding {
+                input,
+                live: Mutex::new(HeadedBindingState {
+                    current: true,
+                    sender: None,
+                }),
+            }),
+        );
+    }
+
+    pub(crate) fn unbind(&self, session: &SessionId) {
+        if let Some(binding) = self.sessions.lock().unwrap().remove(session) {
+            binding.retire();
         }
     }
 
@@ -68,14 +279,39 @@ impl PtyTransport {
     /// [`inject_turn`](AgentTurnExecutionPort::inject_turn) (drained bus batch) and
     /// [`prompt`](AgentTurnExecutionPort::prompt) (raw operator text) — both deliver to the SAME
     /// bound `HarnessInput`; only the payload differs.
-    fn harness_for(&self, recipient: &SessionId) -> PortResult<Arc<dyn HarnessInput>> {
+    pub(crate) fn harness_for(&self, recipient: &SessionId) -> PortResult<Arc<dyn HarnessInput>> {
         let input = {
             let map = self.sessions.lock().unwrap();
-            map.get(recipient).cloned()
+            map.get(recipient).map(|binding| binding.input.clone())
         };
         input.ok_or_else(|| ContractError {
             code: -32004,
             message: format!("no harness bound for session {}", recipient.0),
+        })
+    }
+
+    pub(crate) fn capture_acp_input(&self, recipient: &SessionId) -> Option<CapturedHarnessInput> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(recipient)
+            .cloned()
+            .map(CapturedHarnessInput)
+    }
+
+    /// Capture this exact registration for the harness-neutral headed ACP bridge, only when the
+    /// bound input opted in. Every operation is fenced on this registration staying current.
+    pub(crate) fn capture_headed_turns(
+        &self,
+        recipient: &SessionId,
+    ) -> Option<Arc<dyn super::headed_acp::HeadedTurnPort>> {
+        let binding = self.sessions.lock().unwrap().get(recipient).cloned()?;
+        binding.input.headed_acp_turns().then(|| {
+            Arc::new(CapturedHeadedTurns {
+                binding,
+                active_turns: self.active_turns.clone(),
+                session: recipient.clone(),
+            }) as Arc<dyn super::headed_acp::HeadedTurnPort>
         })
     }
 
@@ -87,12 +323,20 @@ impl PtyTransport {
     ) -> PortResult<()> {
         let input = self.harness_for(recipient)?;
         let _active_turn = self.active_turns.begin(recipient);
-        send_turn_with_prompt_retries(input, &render_injected_turn_for(batch, &recipient.0))
-            .await
-            .map_err(|e| ContractError {
-                code: -32004,
-                message: e,
-            })?;
+        let context = self.bus_context(recipient, batch);
+        let result = send_turn_with_prompt_retries(
+            input,
+            &render_identified_input_for(batch, &recipient.0),
+            Some(&context),
+        )
+        .await;
+        if result.is_err() {
+            self.flush_paste_notices().await;
+        }
+        result.map_err(|e| ContractError {
+            code: -32004,
+            message: e,
+        })?;
         if let Some((events, event)) = accepted_event {
             events.emit(event).await;
         }
@@ -103,10 +347,15 @@ impl PtyTransport {
 async fn send_turn_with_prompt_retries(
     input: Arc<dyn HarnessInput>,
     text: &str,
+    bus_context: Option<&BusTurnContext>,
 ) -> Result<(), String> {
     let mut last_error = None;
     for attempt in 0..=PROMPT_READY_RETRY_DELAYS.len() {
-        match input.send_turn(text).await {
+        let result = match bus_context {
+            Some(context) => input.send_bus_turn(text, context).await,
+            None => input.send_turn(text).await,
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(error) if prompt_readiness_error(&error) => {
                 last_error = Some(error);
@@ -124,10 +373,19 @@ async fn send_turn_observed_with_prompt_retries(
     input: Arc<dyn HarnessInput>,
     text: &str,
     observer: Arc<dyn TurnAcceptanceObserver>,
+    bus_context: Option<&BusTurnContext>,
 ) -> Result<(), String> {
     let mut last_error = None;
     for attempt in 0..=PROMPT_READY_RETRY_DELAYS.len() {
-        match input.send_turn_observed(text, observer.clone()).await {
+        let result = match bus_context {
+            Some(context) => {
+                input
+                    .send_bus_turn_observed(text, observer.clone(), context)
+                    .await
+            }
+            None => input.send_turn_observed(text, observer.clone()).await,
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(error) if prompt_readiness_error(&error) => {
                 last_error = Some(error);
@@ -168,6 +426,30 @@ impl TurnAcceptanceObserver for EmitAcceptedEvent {
             events.emit(event).await;
         }
     }
+
+    async fn delivery_unknown(&self, reason: &str) {
+        let pending = self.pending.lock().unwrap().take();
+        if let Some((events, _)) = pending {
+            events.input_delivery_unknown(reason).await;
+        }
+    }
+
+    /// Additive evidence on the caller-bound `agent.update` user input: `"receipt": "text_only"`
+    /// says the native receipt confirmed only the text left after the harness extracted attachment
+    /// paths, not the attachments. Exact receipts carry no `receipt` field.
+    async fn accepted_text_only(&self) {
+        let pending = self.pending.lock().unwrap().take();
+        if let Some((events, mut event)) = pending {
+            if let WsEvent::AgentUpdate {
+                data: Value::Object(data),
+                ..
+            } = &mut event
+            {
+                data.insert("receipt".into(), Value::from("text_only"));
+            }
+            events.emit(event).await;
+        }
+    }
 }
 
 async fn compact_with_prompt_retries(input: Arc<dyn HarnessInput>) -> Result<(), String> {
@@ -187,9 +469,40 @@ async fn compact_with_prompt_retries(input: Arc<dyn HarnessInput>) -> Result<(),
     Err(last_error.unwrap_or_else(|| "prompt readiness retry exhausted".to_string()))
 }
 
+const PROMPT_NOT_READY_DEFER_RETRY_MS: u64 = 5_000;
+const OPERATOR_ACTION_HOLD_RETRY_MS: u64 = 10_000;
+
 fn prompt_readiness_error(error: &str) -> bool {
+    if nexus_pty::parse_headed_pre_entry_deferred(error).is_some()
+        || nexus_pty::parse_headed_operator_action_deferred(error).is_some()
+    {
+        return false;
+    }
     let error = error.to_ascii_lowercase();
     error.contains("input prompt never rendered") || error.contains("terminal did not become ready")
+}
+
+fn prompt_not_ready_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("input prompt never rendered") || lower.contains("terminal did not become ready")
+}
+
+/// Operator prompt errors keep their published meaning: a full native queue was refused before
+/// any write; an uncertain delivery may have reached the agent and is never retried.
+fn operator_prompt_error(error: String) -> ContractError {
+    let code = if error == super::claude_native_forwarder::CLAUDE_NATIVE_QUEUE_FULL
+        || error == super::antigravity_native_forwarder::ANTIGRAVITY_NATIVE_QUEUE_FULL
+    {
+        nexus_contracts::codes::COMMAND_QUEUE_FULL
+    } else if nexus_pty::parse_headed_delivery_uncertain(&error).is_some() {
+        nexus_contracts::codes::DELIVERY_UNCERTAIN
+    } else {
+        return contract_harness_error(error);
+    };
+    ContractError {
+        code,
+        message: error,
+    }
 }
 
 fn contract_harness_error(error: String) -> ContractError {
@@ -200,15 +513,28 @@ fn contract_harness_error(error: String) -> ContractError {
 }
 
 fn inject_harness_error(recipient: &SessionId, error: String) -> InjectError {
+    if let Some(reason) = nexus_pty::parse_headed_operator_action_deferred(&error) {
+        return InjectError::OperatorActionHold {
+            session: recipient.clone(),
+            reason: reason.to_string(),
+            retry_after_ms: Some(OPERATOR_ACTION_HOLD_RETRY_MS),
+        };
+    }
+    if let Some(reason) = nexus_pty::parse_headed_pre_entry_deferred(&error) {
+        let retry_after_ms =
+            prompt_not_ready_reason(reason).then_some(PROMPT_NOT_READY_DEFER_RETRY_MS);
+        return InjectError::Deferred {
+            session: recipient.clone(),
+            reason: reason.to_string(),
+            retry_after_ms,
+        };
+    }
     classify_structured_harness_error(recipient, &error)
         .unwrap_or_else(|| InjectError::Contract(contract_harness_error(error)))
 }
 
 fn classify_structured_harness_error(recipient: &SessionId, error: &str) -> Option<InjectError> {
-    let payload = error.strip_prefix(OPENCODE_PROVIDER_ERROR_PREFIX)?;
-    let payload: Value = serde_json::from_str(payload).ok()?;
-    classify_opencode_provider_error_payload(&payload, "opencode_plugin_bridge")
-        .map(|error| error.into_inject_error(recipient))
+    nexus_harness_opencode::plugin_bridge::classify_provider_error(recipient, error)
 }
 
 // `bracketed_paste` now lives in `nexus_pty` (shared with the `PtySession` `HarnessInput` impl).
@@ -238,13 +564,18 @@ impl AgentTurnExecutionPort for PtyTransport {
             }));
         }
         let _active_turn = self.active_turns.begin(recipient);
-        send_turn_observed_with_prompt_retries(
+        let context = self.bus_context(recipient, batch);
+        let result = send_turn_observed_with_prompt_retries(
             input,
-            &render_injected_turn_for(batch, &recipient.0),
+            &render_identified_input_for(batch, &recipient.0),
             Arc::new(EmitAcceptedEvent::new(events, accepted_event)),
+            Some(&context),
         )
-        .await
-        .map_err(|error| inject_harness_error(recipient, error))?;
+        .await;
+        if result.is_err() {
+            self.flush_paste_notices().await;
+        }
+        result.map_err(|error| inject_harness_error(recipient, error))?;
         Ok(())
     }
 
@@ -263,7 +594,7 @@ impl AgentTurnExecutionPort for PtyTransport {
                 .submit_prompt_observed(&text, Arc::new(IgnoreAcceptedEvent), false)
                 .await
         } else {
-            send_turn_with_prompt_retries(input, &text).await
+            send_turn_with_prompt_retries(input, &text, None).await
         };
         result.map_err(|e| ContractError {
             code: -32004,
@@ -285,13 +616,70 @@ impl AgentTurnExecutionPort for PtyTransport {
         let result = if input.accepts_prompt_while_busy() {
             input.submit_prompt_observed(&text, observer, false).await
         } else {
-            send_turn_observed_with_prompt_retries(input, &text, observer).await
+            send_turn_observed_with_prompt_retries(input, &text, observer, None).await
         };
         result.map_err(|e| ContractError {
             code: -32004,
             message: e,
         })?;
         Ok(())
+    }
+
+    async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::BusPromptAdmission> {
+        let input = self.harness_for(recipient)?;
+        let _active_turn = self.active_turns.begin(recipient);
+        let observer = Arc::new(EmitAcceptedEvent::new(events, accepted_event));
+        if !input.accepts_prompt_while_busy() {
+            let context = BusTurnContext::new(recipient.clone(), Vec::new(), None);
+            send_turn_observed_with_prompt_retries(input, &text, observer, Some(&context))
+                .await
+                .map_err(|e| ContractError {
+                    code: -32004,
+                    message: e,
+                })?;
+            return Ok(nexus_contracts::BusPromptAdmission::Submitted);
+        }
+        input
+            .submit_bus_prompt_observed(&text, observer)
+            .await
+            .map_err(|error| ContractError {
+                code: -32004,
+                message: error,
+            })
+    }
+
+    async fn admit_operator_prompt(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        let input = self.harness_for(recipient)?;
+        if !input.accepts_prompt_while_busy() {
+            // Lens prompts take single-lane harness inputs (those without busy-prompt queuing)
+            // ahead of bus input that has not been written.
+            crate::daemon::input_priority::as_operator_prompt(self.prompt_observed(
+                recipient,
+                text,
+                events,
+                accepted_event,
+            ))
+            .await?;
+            return Ok(nexus_contracts::OperatorPromptAdmission::Submitted);
+        }
+        let _active_turn = self.active_turns.begin(recipient);
+        let observer = Arc::new(EmitAcceptedEvent::new(events, accepted_event));
+        input
+            .admit_operator_prompt(&text, observer)
+            .await
+            .map_err(operator_prompt_error)
     }
 
     async fn steer_observed(
@@ -311,7 +699,7 @@ impl AgentTurnExecutionPort for PtyTransport {
                 .interrupt_active_turn()
                 .await
                 .map_err(contract_harness_error)?;
-            send_turn_observed_with_prompt_retries(input, &text, observer).await
+            send_turn_observed_with_prompt_retries(input, &text, observer, None).await
         }
         .map_err(contract_harness_error)?;
         Ok(nexus_contracts::SteerResponse {
@@ -322,6 +710,11 @@ impl AgentTurnExecutionPort for PtyTransport {
         })
     }
 
+    /// Headed inputs with a native input queue settle bus input at their receipt.
+    fn settles_bus_turn_at_receipt(&self, recipient: &SessionId) -> bool {
+        self.accepts_prompt_while_busy(recipient)
+    }
+
     fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
         self.sessions
             .lock()
@@ -330,11 +723,14 @@ impl AgentTurnExecutionPort for PtyTransport {
             .is_some_and(|input| input.accepts_prompt_while_busy())
     }
 
+    /// Dispatch's choice for interrupt-timed bus input while a turn runs. Only harnesses with a
+    /// native input queue keep interrupt-and-send; single-lane harnesses and plain terminals wait
+    /// for the turn boundary instead of being interrupted. An explicit operator steer still uses
+    /// `steer_observed`.
     fn steer_capability(&self, recipient: &SessionId) -> SteerCapability {
-        if self.sessions.lock().unwrap().contains_key(recipient) {
-            SteerCapability::InterruptAndSend
-        } else {
-            SteerCapability::None
+        match self.sessions.lock().unwrap().get(recipient) {
+            Some(input) if input.accepts_prompt_while_busy() => SteerCapability::InterruptAndSend,
+            _ => SteerCapability::None,
         }
     }
 
@@ -362,11 +758,22 @@ impl AgentTurnExecutionPort for PtyTransport {
         active
     }
 
+    fn shutdown_drain_turn_sessions(&self) -> Vec<SessionId> {
+        // Only drain short in-flight daemon writes on shutdown; long-running observed interactive
+        // turns stay alive inside their detached terminal process across daemon restart.
+        self.active_turns.sessions()
+    }
+
     async fn wait_for_turn_completion(&self, recipient: &SessionId) -> PortResult<()> {
         self.active_turns.wait_for_completion(recipient).await;
         if let Ok(input) = self.harness_for(recipient) {
             input.wait_for_observed_turn_completion().await;
         }
+        Ok(())
+    }
+
+    async fn wait_for_shutdown_turn_completion(&self, recipient: &SessionId) -> PortResult<()> {
+        self.active_turns.wait_for_completion(recipient).await;
         Ok(())
     }
 
@@ -381,7 +788,8 @@ impl AgentTurnExecutionPort for PtyTransport {
     }
 
     /// Native compaction for a HEADED harness: ask the bound harness input to run its compaction
-    /// command. The default command is `/compact`; Hermes overrides this to `/compress`.
+    /// command. The default command is `/compact`, though individual harnesses may override it
+    /// (for example, to `/compress`).
     async fn compact(&self, recipient: &SessionId) -> PortResult<()> {
         let input = self.harness_for(recipient)?;
         compact_with_prompt_retries(input)
@@ -393,17 +801,38 @@ impl AgentTurnExecutionPort for PtyTransport {
         Ok(())
     }
 
+    async fn send_queued_now(&self, recipient: &SessionId) -> PortResult<bool> {
+        let input = self.harness_for(recipient)?;
+        input.send_queued_now().await.map_err(|e| ContractError {
+            code: -32004,
+            message: e,
+        })
+    }
+
     fn is_harness_alive(&self, recipient: &SessionId) -> Option<bool> {
-        // The bound `HarnessInput` knows (tmux `has-session` / raw child not exited). No binding →
-        // there's no harness for this session → not alive.
-        Some(
-            self.sessions
-                .lock()
-                .unwrap()
-                .get(recipient)
-                .map(|h| h.is_alive())
-                .unwrap_or(false),
-        )
+        // Reuse this existing operational-health probe; ACP must never add one.
+        // Keep the exact registration/tombstone under the same map lock, so a
+        // false result cannot retire a successor or authorize headless fallback.
+        let sessions = self.sessions.lock().unwrap();
+        let Some(binding) = sessions.get(recipient) else {
+            return Some(false);
+        };
+        if !binding.live.lock().unwrap().current {
+            return Some(false);
+        }
+        let alive = binding.input.is_alive();
+        if !alive {
+            binding.retire();
+        }
+        Some(alive)
+    }
+
+    fn check_harness_input_health(&self, recipient: &SessionId) -> Option<InputHealth> {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        Some(match input {
+            Some(input) => input.check_input_health(),
+            None => InputHealth::Dead,
+        })
     }
 
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
@@ -421,294 +850,5 @@ impl AgentTurnExecutionPort for PtyTransport {
                 req
             ),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nexus_contracts::batch::{BatchCounts, BatchMessage, NexusBatch};
-    use nexus_contracts::ids::{MessageId, SessionId};
-    use nexus_contracts::{
-        AgentUpdateKind, HarnessId, InjectError, Kind, ProviderLimitReason, Scope,
-    };
-    use nexus_pty::bracketed_paste;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Default)]
-    struct CapturingHarness {
-        turns: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl HarnessInput for CapturingHarness {
-        async fn send_turn(&self, text: &str) -> Result<(), String> {
-            self.turns.lock().unwrap().push(text.to_string());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn is_bound_reflects_binding() {
-        let transport = PtyTransport::default();
-        let session = SessionId("s_bound".into());
-        assert!(
-            !transport.is_bound(&session),
-            "unbound session is not bound"
-        );
-        let harness = Arc::new(CapturingHarness::default());
-        transport.bind(session.clone(), harness as Arc<dyn nexus_pty::HarnessInput>);
-        assert!(transport.is_bound(&session), "bound session reports bound");
-        assert!(
-            !transport.is_bound(&SessionId("s_other".into())),
-            "other session still unbound"
-        );
-    }
-
-    #[test]
-    fn bracketed_paste_wraps_multiline_in_paste_markers() {
-        let out = bracketed_paste("a\nb");
-        let s = String::from_utf8_lossy(&out);
-        assert!(s.starts_with("\u{1b}[200~"), "starts with paste-begin");
-        assert!(s.ends_with("\u{1b}[201~"), "ends with paste-end");
-        assert!(s.contains("a\nb"), "carries the body verbatim");
-    }
-
-    #[tokio::test]
-    async fn inject_turn_sends_the_rendered_batch_to_the_bound_harness() {
-        let session = SessionId("s_pty".into());
-        let harness = Arc::new(CapturingHarness::default());
-
-        let transport = PtyTransport::default();
-        transport.bind(
-            session.clone(),
-            harness.clone() as Arc<dyn nexus_pty::HarnessInput>,
-        );
-
-        let batch = NexusBatch {
-            counts: BatchCounts {
-                dms: 1,
-                thread: 0,
-                total: 1,
-            },
-            dms: vec![BatchMessage {
-                id: MessageId("m_pty".into()),
-                from: "roman".into(),
-                kind: Kind::Agent,
-                scope: Scope::Dm,
-                thread: None,
-                topic: None,
-                body: "verify this".into(),
-                truncated: false,
-            }],
-            threads: vec![],
-            dm_message_ids: vec![MessageId("m_pty".into())],
-            thread_message_ids: vec![],
-            message_ids: vec![MessageId("m_pty".into())],
-        };
-        transport.inject_turn(&session, &batch).await.unwrap();
-
-        let injected = harness.turns.lock().unwrap()[0].clone();
-        assert!(
-            injected.contains("<nexus-batch"),
-            "the rendered <nexus-batch> must reach the PTY: {injected}"
-        );
-        assert!(
-            injected.contains("receiver=\"s_pty\""),
-            "the PTY prompt must name the receiver: {injected}"
-        );
-        assert!(
-            injected.contains("target=\"dm:s_pty\""),
-            "the PTY prompt must name the per-recipient DM target: {injected}"
-        );
-    }
-
-    #[tokio::test]
-    async fn prompt_sends_raw_operator_text_without_a_batch_envelope() {
-        let session = SessionId("s_pty".into());
-        let harness = Arc::new(CapturingHarness::default());
-
-        let transport = PtyTransport::default();
-        transport.bind(
-            session.clone(),
-            harness.clone() as Arc<dyn nexus_pty::HarnessInput>,
-        );
-
-        // The operator's verbatim text (the web `/agent` send). It must reach the harness AS-IS —
-        // no `<nexus-batch>` envelope (that wrapper is for drained agent-to-agent mail).
-        transport
-            .prompt(&session, "WEB2TUI-RAW-9931".to_string())
-            .await
-            .unwrap();
-
-        let sent = harness.turns.lock().unwrap();
-        assert_eq!(sent.as_slice(), ["WEB2TUI-RAW-9931"]);
-        assert!(
-            !sent[0].contains("nexus-batch"),
-            "an operator prompt must NOT be wrapped in a <nexus-batch> envelope"
-        );
-    }
-
-    #[derive(Default)]
-    struct CustomCompactHarness {
-        sent: std::sync::Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl HarnessInput for CustomCompactHarness {
-        async fn send_turn(&self, text: &str) -> Result<(), String> {
-            self.sent.lock().unwrap().push(format!("turn:{text}"));
-            Ok(())
-        }
-
-        async fn compact(&self) -> Result<(), String> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push("compact:/compress".to_string());
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn compact_uses_the_bound_harness_compaction_command() {
-        let session = SessionId("s_custom_compact".into());
-        let harness = Arc::new(CustomCompactHarness::default());
-        let transport = PtyTransport::default();
-        transport.bind(session.clone(), harness.clone() as Arc<dyn HarnessInput>);
-
-        transport.compact(&session).await.unwrap();
-
-        assert_eq!(
-            harness.sent.lock().unwrap().as_slice(),
-            ["compact:/compress"]
-        );
-    }
-
-    #[tokio::test]
-    async fn prompt_errors_when_no_harness_is_bound() {
-        let transport = PtyTransport::default();
-        let err = transport
-            .prompt(&SessionId("s_missing".into()), "hi".to_string())
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("no harness bound"),
-            "got: {}",
-            err.message
-        );
-    }
-
-    #[derive(Default)]
-    struct FlakyPromptHarness {
-        calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl HarnessInput for FlakyPromptHarness {
-        async fn send_turn(&self, _text: &str) -> Result<(), String> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if call == 0 {
-                Err("harness terminal did not become ready within 30s (input prompt never rendered)"
-                    .to_string())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn inject_turn_retries_transient_prompt_readiness_failures() {
-        let session = SessionId("s_retry_prompt".into());
-        let harness = Arc::new(FlakyPromptHarness::default());
-        let transport = PtyTransport::default();
-        transport.bind(session.clone(), harness.clone() as Arc<dyn HarnessInput>);
-        let batch = NexusBatch {
-            counts: BatchCounts {
-                dms: 0,
-                thread: 0,
-                total: 0,
-            },
-            dms: vec![],
-            threads: vec![],
-            dm_message_ids: vec![],
-            thread_message_ids: vec![],
-            message_ids: vec![],
-        };
-
-        transport.inject_turn(&session, &batch).await.unwrap();
-
-        assert_eq!(harness.calls.load(Ordering::SeqCst), 2);
-    }
-
-    struct StructuredProviderLimitHarness;
-
-    #[async_trait]
-    impl HarnessInput for StructuredProviderLimitHarness {
-        async fn send_turn(&self, _text: &str) -> Result<(), String> {
-            Err(
-                "__nexus_opencode_provider_error__:{\"providerError\":{\"reason\":\"rate_limit\",\"retryAfterMs\":1200,\"provider\":\"openrouter\",\"model\":\"free-model\"}}"
-                    .to_string(),
-            )
-        }
-
-        fn turn_completion_evidence(&self) -> TurnCompletionEvidence {
-            TurnCompletionEvidence::Terminal
-        }
-    }
-
-    struct NoopSink;
-
-    #[async_trait]
-    impl EventSink for NoopSink {
-        async fn emit(&self, _event: WsEvent) {}
-    }
-
-    #[tokio::test]
-    async fn inject_turn_observed_maps_opencode_bridge_provider_error_to_typed_hold() {
-        let session = SessionId("s_opencode_limit".into());
-        let transport = PtyTransport::default();
-        transport.bind(
-            session.clone(),
-            Arc::new(StructuredProviderLimitHarness) as Arc<dyn HarnessInput>,
-        );
-        let batch = NexusBatch {
-            counts: BatchCounts {
-                dms: 0,
-                thread: 0,
-                total: 0,
-            },
-            dms: vec![],
-            threads: vec![],
-            dm_message_ids: vec![],
-            thread_message_ids: vec![],
-            message_ids: vec![],
-        };
-
-        let err = transport
-            .inject_turn_observed(
-                &session,
-                &batch,
-                Arc::new(NoopSink),
-                WsEvent::AgentUpdate {
-                    session_id: session.clone(),
-                    kind: AgentUpdateKind::Text,
-                    data: serde_json::json!({ "text": "accepted" }),
-                },
-            )
-            .await
-            .expect_err("structured bridge provider errors must not collapse to ContractError");
-
-        let InjectError::ProviderLimit(limit) = err else {
-            panic!("expected ProviderLimit, got {err:?}");
-        };
-        assert_eq!(limit.harness, HarnessId::new("opencode").unwrap());
-        assert_eq!(limit.session, session);
-        assert_eq!(limit.reason, ProviderLimitReason::RateLimit);
-        assert_eq!(limit.provider.as_deref(), Some("openrouter"));
-        assert_eq!(limit.model.as_deref(), Some("free-model"));
-        assert_eq!(limit.source, "opencode_plugin_bridge");
-        assert!(limit.reset_hint.is_some());
     }
 }

@@ -256,3 +256,113 @@ fn malformed_host_global_nexus_toml_fails_loud() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn default_db_path_honors_nexus_home_and_matches_home_when_unset() {
+    let _guard = env_lock();
+    let nexus_dir = temp_config_dir("nexus-home-db");
+    let fake_home = temp_config_dir("real-home-sentinel");
+    let prev_nexus_home = std::env::var_os("NEXUS_HOME");
+    let prev_home = std::env::var_os("HOME");
+    let prev_db_path = std::env::var_os("NEXUS_DB_PATH");
+
+    std::env::set_var("HOME", &fake_home);
+    std::env::set_var("NEXUS_HOME", &nexus_dir);
+    std::env::remove_var("NEXUS_DB_PATH");
+
+    let expected_isolated = nexus_dir.join("nexus.db").to_string_lossy().into_owned();
+    assert_eq!(Config::default().db_path, expected_isolated);
+    assert_eq!(Config::try_load().unwrap().db_path, expected_isolated);
+    assert!(
+        !fake_home.join(".nexus").exists(),
+        "setting NEXUS_HOME must not create anything under real HOME/.nexus"
+    );
+
+    std::env::remove_var("NEXUS_HOME");
+    let expected_default = fake_home
+        .join(".nexus")
+        .join("nexus.db")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(Config::try_load().unwrap().db_path, expected_default);
+
+    match prev_nexus_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
+    match prev_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    match prev_db_path {
+        Some(v) => std::env::set_var("NEXUS_DB_PATH", v),
+        None => std::env::remove_var("NEXUS_DB_PATH"),
+    }
+    let _ = std::fs::remove_dir_all(&nexus_dir);
+    let _ = std::fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn startup_revive_defaults_match_spec_and_are_valid() {
+    let defaults = Config::default();
+    assert!(defaults.revive_on_startup);
+    assert_eq!(defaults.revive_max_concurrency, 4);
+    assert_eq!(defaults.revive_max_attempts, 3);
+    assert_eq!(defaults.revive_base_backoff_ms, 2_000);
+    assert_eq!(defaults.revive_max_backoff_ms, 30_000);
+    assert_eq!(defaults.revive_attempt_timeout_ms, 30_000);
+    assert_eq!(defaults.revive_crash_loop_window_ms, 15_000);
+    defaults.validate().expect("default config must be valid");
+}
+
+#[test]
+fn startup_revive_config_rejects_out_of_bounds_values_at_load() {
+    let _guard = env_lock();
+    let dir = temp_config_dir("startup-revive-bounds");
+    let previous_home = std::env::var_os("NEXUS_HOME");
+    std::env::set_var("NEXUS_HOME", &dir);
+
+    let invalid_cases = [
+        ("NEXUS_REVIVE_MAX_CONCURRENCY", "0"),
+        ("NEXUS_REVIVE_MAX_CONCURRENCY", "17"),
+        ("NEXUS_REVIVE_MAX_ATTEMPTS", "0"),
+        ("NEXUS_REVIVE_MAX_ATTEMPTS", "4"),
+        ("NEXUS_REVIVE_BASE_BACKOFF_MS", "99"),
+        ("NEXUS_REVIVE_BASE_BACKOFF_MS", "30001"),
+        ("NEXUS_REVIVE_MAX_BACKOFF_MS", "31000"),
+        ("NEXUS_REVIVE_MAX_BACKOFF_MS", "500"),
+        ("NEXUS_REVIVE_ATTEMPT_TIMEOUT_MS", "999"),
+        ("NEXUS_REVIVE_ATTEMPT_TIMEOUT_MS", "120001"),
+        ("NEXUS_REVIVE_CRASH_LOOP_WINDOW_MS", "999"),
+        ("NEXUS_REVIVE_CRASH_LOOP_WINDOW_MS", "60001"),
+    ];
+
+    for (key, value) in invalid_cases {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        let result = Config::try_load();
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        assert!(
+            result.is_err(),
+            "expected Config::try_load to reject {key}={value}"
+        );
+    }
+
+    let prev_flag = std::env::var_os("NEXUS_REVIVE_ON_STARTUP");
+    std::env::set_var("NEXUS_REVIVE_ON_STARTUP", "false");
+    let disabled = Config::try_load().expect("revive_on_startup=false must load");
+    assert!(!disabled.revive_on_startup);
+    match prev_flag {
+        Some(v) => std::env::set_var("NEXUS_REVIVE_ON_STARTUP", v),
+        None => std::env::remove_var("NEXUS_REVIVE_ON_STARTUP"),
+    }
+
+    match previous_home {
+        Some(value) => std::env::set_var("NEXUS_HOME", value),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

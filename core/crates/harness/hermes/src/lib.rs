@@ -4,6 +4,12 @@
 //! parent row decoder, and merges the generic [`ChildPassStats`] this crate returns; the child
 //! pass's concrete Hermes names, queries and locators live here.
 
+pub mod gateway_bridge;
+pub mod gateway_profile;
+
+/// Native gateway session configuration readback.
+pub const GATEWAY_MODEL_CATALOG_SOURCE: &str = "hermes.gateway.model_catalog";
+pub const GATEWAY_MODEL_CONFIG_SOURCE: &str = "hermes.gateway.session_configuration";
 use std::path::Path;
 
 use libsql::params;

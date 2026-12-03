@@ -9,8 +9,7 @@ use libsql::params;
 use nexus_common::NexusError;
 
 use crate::error::{store_err, store_msg};
-use crate::repos::sessions::{get_opt_text, get_text};
-use crate::repos::Agents;
+use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::state::Store;
 
 /// Core entities that carry a generic metadata JSON bag.
@@ -48,10 +47,41 @@ impl MetadataEntity {
 pub struct EntityMetadataRow {
     pub entity: MetadataEntity,
     pub id: String,
+    pub agent_id: Option<String>,
     pub metadata: serde_json::Value,
+    pub revision: i64,
 }
 
-/// Repository for reading and replacing core entity metadata.
+/// Apply an RFC 7396 JSON Merge Patch to `target` in place.
+///
+/// Object patches merge recursively (with `null` values deleting keys); non-object patches replace
+/// `target` wholesale.
+pub fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    match patch {
+        serde_json::Value::Object(patch_map) => {
+            if !target.is_object() {
+                *target = serde_json::Value::Object(serde_json::Map::new());
+            }
+            let target_map = target.as_object_mut().expect("target coerced to object");
+            for (key, value) in patch_map {
+                if value.is_null() {
+                    target_map.remove(key);
+                } else if let Some(existing) = target_map.get_mut(key) {
+                    json_merge_patch(existing, value);
+                } else {
+                    let mut inserted = serde_json::Value::Null;
+                    json_merge_patch(&mut inserted, value);
+                    target_map.insert(key.clone(), inserted);
+                }
+            }
+        }
+        other => {
+            *target = other.clone();
+        }
+    }
+}
+
+/// Repository for reading, merging, and replacing core entity metadata.
 pub struct Metadata<'a> {
     store: &'a Store,
 }
@@ -69,6 +99,22 @@ impl<'a> Metadata<'a> {
         entity: MetadataEntity,
         id: &str,
     ) -> Result<EntityMetadataRow, NexusError> {
+        if entity == MetadataEntity::Agent {
+            let Some((agent_id, raw, revision)) = self.select_agent_metadata(id).await? else {
+                return Err(NexusError::NotFound(format!("agent:{id}")));
+            };
+            let metadata = match raw {
+                Some(raw) => serde_json::from_str(&raw).map_err(store_msg)?,
+                None => serde_json::json!({}),
+            };
+            return Ok(EntityMetadataRow {
+                entity,
+                id: id.to_string(),
+                agent_id: Some(agent_id),
+                metadata,
+                revision,
+            });
+        }
         let Some(raw) = self.select_metadata(entity, id).await? else {
             return Err(NexusError::NotFound(format!("{}:{id}", entity.token())));
         };
@@ -79,8 +125,35 @@ impl<'a> Metadata<'a> {
         Ok(EntityMetadataRow {
             entity,
             id: id.to_string(),
+            agent_id: None,
             metadata,
+            revision: 0,
         })
+    }
+
+    /// Apply an RFC 7396 JSON Merge Patch with optional optimistic concurrency check.
+    pub async fn merge_patch(
+        &self,
+        project: &str,
+        entity: MetadataEntity,
+        id: &str,
+        patch: &serde_json::Value,
+        expected_revision: Option<i64>,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        if entity == MetadataEntity::Agent {
+            return self
+                .write_agent_metadata(id, patch, expected_revision, true)
+                .await;
+        }
+        if expected_revision.is_some() {
+            return Err(NexusError::Invalid(
+                "expectedRevision is only supported for agent metadata".into(),
+            ));
+        }
+        let current = self.get(project, entity, id).await?;
+        let mut merged = current.metadata;
+        json_merge_patch(&mut merged, patch);
+        self.set(project, entity, id, &merged).await
     }
 
     /// Replace the metadata JSON bag for one globally stable entity.
@@ -91,6 +164,9 @@ impl<'a> Metadata<'a> {
         id: &str,
         metadata: &serde_json::Value,
     ) -> Result<EntityMetadataRow, NexusError> {
+        if entity == MetadataEntity::Agent {
+            return self.write_agent_metadata(id, metadata, None, false).await;
+        }
         let raw = serde_json::to_string(metadata).map_err(store_msg)?;
         let changed = match entity {
             MetadataEntity::Message => {
@@ -120,24 +196,113 @@ impl<'a> Metadata<'a> {
                     )
                     .await
             }
-            MetadataEntity::Agent => {
-                let Some(agent_id) = self.resolve_agent_id(id).await? else {
-                    return Err(NexusError::NotFound(format!("agent:{id}")));
-                };
-                self.store
-                    .identity_conn()
-                    .execute(
-                        "UPDATE agents SET metadata_json = ?2 WHERE agent_id = ?1",
-                        params![agent_id, raw],
-                    )
-                    .await
-            }
+            MetadataEntity::Agent => unreachable!("agent metadata handled atomically above"),
         }
         .map_err(store_err)?;
         if changed == 0 {
             return Err(NexusError::NotFound(format!("{}:{id}", entity.token())));
         }
         self.get(project, entity, id).await
+    }
+
+    /// Replace the metadata JSON bag for one durable agent with optional optimistic concurrency.
+    pub async fn set_agent_with_expected_revision(
+        &self,
+        id: &str,
+        metadata: &serde_json::Value,
+        expected_revision: Option<i64>,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        self.write_agent_metadata(id, metadata, expected_revision, false)
+            .await
+    }
+
+    async fn write_agent_metadata(
+        &self,
+        id: &str,
+        value: &serde_json::Value,
+        expected_revision: Option<i64>,
+        merge: bool,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        if !value.is_object() {
+            return Err(NexusError::Invalid(
+                "agent metadata must be a JSON object".into(),
+            ));
+        }
+        if expected_revision.is_some_and(|exp| exp < 0) {
+            return Err(NexusError::Invalid(
+                "expectedRevision must be non-negative".into(),
+            ));
+        }
+        let label = if merge {
+            "agent.metadata.merge_patch"
+        } else {
+            "agent.metadata.set"
+        };
+        let txn = self.store.begin_identity_write_txn(label).await?;
+        let result = async {
+            let Some((agent_id, raw_opt, current_revision)) =
+                resolve_agent_metadata_in_txn(&txn, id).await?
+            else {
+                return Err(NexusError::NotFound(format!("agent:{id}")));
+            };
+            if let Some(exp) = expected_revision {
+                if exp != current_revision {
+                    return Err(NexusError::PreconditionFailed {
+                        message: format!(
+                            "Agent metadata revision mismatch: expected {exp}, current {current_revision}"
+                        ),
+                        current_revision: Some(current_revision),
+                    });
+                }
+            }
+            let next_metadata = if merge {
+                let mut current = match raw_opt {
+                    Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(store_msg)?,
+                    None => serde_json::json!({}),
+                };
+                if !current.is_object() {
+                    current = serde_json::json!({});
+                }
+                json_merge_patch(&mut current, value);
+                current
+            } else {
+                value.clone()
+            };
+            let next_revision = current_revision
+                .checked_add(1)
+                .ok_or_else(|| NexusError::Store("agent metadata revision exhausted".into()))?;
+            let encoded = serde_json::to_string(&next_metadata).map_err(store_msg)?;
+            let updated = txn
+                .execute(
+                    "UPDATE agents SET metadata_json = ?2, metadata_revision = ?3 \
+                     WHERE agent_id = ?1 AND metadata_revision = ?4",
+                    params![agent_id.clone(), encoded, next_revision, current_revision],
+                )
+                .await?;
+            if updated != 1 {
+                return Err(NexusError::Store(format!(
+                    "agent metadata update affected {updated} rows for {agent_id}"
+                )));
+            }
+            Ok(EntityMetadataRow {
+                entity: MetadataEntity::Agent,
+                id: id.to_string(),
+                agent_id: Some(agent_id),
+                metadata: next_metadata,
+                revision: next_revision,
+            })
+        }
+        .await;
+        match result {
+            Ok(row) => {
+                txn.commit().await?;
+                Ok(row)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     /// Recursively merge one Gateway-owned hook result into a canonical message metadata bag.
@@ -201,30 +366,55 @@ impl<'a> Metadata<'a> {
         }
     }
 
+    async fn select_agent_metadata(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query(
+                "SELECT agent_id, metadata_json, metadata_revision FROM agents WHERE agent_id = ?1 LIMIT 1",
+                params![id],
+            )
+            .await
+            .map_err(store_err)?;
+        if let Some(row) = rows.next().await.map_err(store_err)? {
+            return Ok(Some((
+                get_text(&row, 0)?,
+                get_opt_text(&row, 1)?,
+                get_opt_int(&row, 2)?.unwrap_or(0),
+            )));
+        }
+        drop(rows);
+        let mut by_name = conn
+            .query(
+                "SELECT agent_id, metadata_json, metadata_revision FROM agents WHERE name = ?1 ORDER BY created_at",
+                params![id],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut matches = Vec::new();
+        while let Some(row) = by_name.next().await.map_err(store_err)? {
+            matches.push((
+                get_text(&row, 0)?,
+                get_opt_text(&row, 1)?,
+                get_opt_int(&row, 2)?.unwrap_or(0),
+            ));
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches.remove(0))),
+            count => Err(NexusError::Ambiguous(format!(
+                "agent name {id:?} matches {count} identities; address it by stable agent id"
+            ))),
+        }
+    }
+
     async fn select_metadata(
         &self,
         entity: MetadataEntity,
         id: &str,
     ) -> Result<Option<Option<String>>, NexusError> {
-        if entity == MetadataEntity::Agent {
-            let Some(agent_id) = self.resolve_agent_id(id).await? else {
-                return Ok(None);
-            };
-            let mut rows = self
-                .store
-                .identity_conn()
-                .query(
-                    "SELECT agent_id, metadata_json FROM agents WHERE agent_id = ?1",
-                    params![agent_id],
-                )
-                .await
-                .map_err(store_err)?;
-            let Some(row) = rows.next().await.map_err(store_err)? else {
-                return Ok(None);
-            };
-            let _ = get_text(&row, 0)?;
-            return Ok(Some(get_opt_text(&row, 1)?));
-        }
         let sql = match entity {
             MetadataEntity::Message => {
                 "SELECT message_id, metadata_json FROM messages WHERE message_id = ?1"
@@ -233,33 +423,61 @@ impl<'a> Metadata<'a> {
                 "SELECT session_id, metadata_json FROM sessions WHERE session_id = ?1"
             }
             MetadataEntity::Thread => "SELECT name, metadata_json FROM threads WHERE name = ?1",
-            MetadataEntity::Agent => unreachable!("agent metadata resolves by stable id above"),
+            MetadataEntity::Agent => unreachable!("agent metadata uses select_agent_metadata"),
         };
-        let conn = match entity {
-            MetadataEntity::Agent => self.store.identity_conn(),
-            _ => self.store.conn.clone(),
-        };
-        let mut rows = conn.query(sql, params![id]).await.map_err(store_err)?;
+        let mut rows = self
+            .store
+            .conn
+            .query(sql, params![id])
+            .await
+            .map_err(store_err)?;
         let Some(row) = rows.next().await.map_err(store_err)? else {
             return Ok(None);
         };
         let _ = get_text(&row, 0)?;
         Ok(Some(get_opt_text(&row, 1)?))
     }
+}
 
-    async fn resolve_agent_id(&self, id_or_name: &str) -> Result<Option<String>, NexusError> {
-        let agents = Agents::new(self.store);
-        if let Some(agent) = agents.find_by_id(id_or_name).await? {
-            return Ok(Some(agent.agent_id));
+async fn resolve_agent_metadata_in_txn(
+    txn: &crate::state::WriteTxn,
+    id: &str,
+) -> Result<Option<(String, Option<String>, i64)>, NexusError> {
+    {
+        let mut rows = txn
+            .query(
+                "SELECT agent_id, metadata_json, metadata_revision FROM agents WHERE agent_id = ?1 LIMIT 1",
+                params![id],
+            )
+            .await?;
+        if let Some(row) = rows.next().await.map_err(store_err)? {
+            return Ok(Some((
+                get_text(&row, 0)?,
+                get_opt_text(&row, 1)?,
+                get_opt_int(&row, 2)?.unwrap_or(0),
+            )));
         }
-        let mut matches = agents.find_all_by_name(id_or_name).await?;
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(Some(matches.remove(0).agent_id)),
-            count => Err(NexusError::Ambiguous(format!(
-                "agent name {id_or_name:?} matches {count} identities; address it by stable agent id"
-            ))),
-        }
+    }
+    let mut by_name = txn
+        .query(
+            "SELECT agent_id, metadata_json, metadata_revision FROM agents WHERE name = ?1 ORDER BY created_at",
+            params![id],
+        )
+        .await?;
+    let mut matches = Vec::new();
+    while let Some(row) = by_name.next().await.map_err(store_err)? {
+        matches.push((
+            get_text(&row, 0)?,
+            get_opt_text(&row, 1)?,
+            get_opt_int(&row, 2)?.unwrap_or(0),
+        ));
+    }
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches.remove(0))),
+        count => Err(NexusError::Ambiguous(format!(
+            "agent name {id:?} matches {count} identities; address it by stable agent id"
+        ))),
     }
 }
 

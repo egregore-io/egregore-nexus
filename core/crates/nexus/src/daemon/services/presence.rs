@@ -8,6 +8,7 @@
 //! daemon transport handle.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nexus_common::presence::presence_token;
@@ -18,7 +19,7 @@ use nexus_store::repos::{
     agent_runtimes::{ExactRuntimeStop, ExpectedRuntimeBinding, SelectedRuntimeActivation},
     AgentRuntimes, Inbox, Sessions,
 };
-use nexus_store::types::SessionRow;
+use nexus_store::types::{AgentRuntimeRow, SessionRow};
 use nexus_store::Store;
 
 use crate::daemon::model_reporting::{ModelPurgeError, ModelReporting};
@@ -193,6 +194,9 @@ pub(crate) struct PresenceWriter {
     events: Arc<dyn EventSink>,
     registry: TransportRegistry,
     model_reporting: Option<Arc<ModelReporting>>,
+    /// One-way shutdown fence that blocks background dead-harness and stale-presence writers
+    /// from erasing live recovery witnesses before the shutdown revive snapshot is captured.
+    background_offline_fenced: Arc<AtomicBool>,
 }
 
 /// Short-lived admission for managed identity binding and its online projection.
@@ -209,6 +213,82 @@ enum OnlineLifecyclePolicy {
     ResumeBestEffort,
 }
 
+// Owned scalar witnesses, never reports/output or a serializable/debuggable observer payload.
+// Timestamp equality detects change (including None -> Some), not age or wall-clock ordering.
+#[derive(PartialEq)]
+struct BootSessionBinding {
+    session_id: SessionId,
+    kind: String,
+    harness: Option<String>,
+    agent_id: Option<String>,
+    client_key: Option<String>,
+    created_at: i64,
+    last_heartbeat: Option<i64>,
+    presence: Option<String>,
+    transport: Option<String>,
+    native_session_id: Option<String>,
+}
+
+impl BootSessionBinding {
+    fn from_row(row: SessionRow) -> Self {
+        Self {
+            session_id: row.session_id,
+            kind: row.kind,
+            harness: row.agent,
+            agent_id: row.agent_id,
+            client_key: row.client_key,
+            created_at: row.created_at,
+            last_heartbeat: row.last_heartbeat,
+            presence: row.presence,
+            transport: row.transport,
+            native_session_id: row.harness_session_id,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct BootRuntimeBinding {
+    runtime_id: String,
+    agent_id: String,
+    started_at: i64,
+    last_heartbeat: Option<i64>,
+    presence: Option<String>,
+    active: bool,
+    stopped_at: Option<i64>,
+    observer: Option<String>,
+}
+
+impl BootRuntimeBinding {
+    fn from_row(row: AgentRuntimeRow) -> Self {
+        Self {
+            runtime_id: row.runtime_id,
+            agent_id: row.agent_id,
+            started_at: row.started_at,
+            last_heartbeat: row.last_heartbeat,
+            presence: row.presence,
+            active: row.active,
+            stopped_at: row.stopped_at,
+            observer: row.model_observer_token,
+        }
+    }
+}
+
+pub(crate) struct BootPresumeDeadSelection {
+    candidates: Vec<(BootSessionBinding, Option<BootRuntimeBinding>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnlineRecoveryPolicy {
+    /// Passive heartbeat refresh: refresh `last_heartbeat` while preserving both
+    /// `not_responding` and `needs_setup`.
+    PassiveRefresh,
+    /// Boot transport adoption: clear `not_responding` -> `online` (adopted transport passed
+    /// health verification), while preserving `needs_setup` until setup-screen verification.
+    AdoptPreserveSetup,
+    /// Explicit recovery / launch / resume: clear both `not_responding` and `needs_setup` -> `online`.
+    ExplicitRecovery,
+}
+
 impl PresenceBindingTransition<'_> {
     pub(crate) async fn materialize_online(&self, session: &SessionId) -> Result<(), NexusError> {
         self.writer
@@ -216,6 +296,7 @@ impl PresenceBindingTransition<'_> {
                 session,
                 &self.transition,
                 OnlineLifecyclePolicy::Strict,
+                OnlineRecoveryPolicy::ExplicitRecovery,
             )
             .await
     }
@@ -272,7 +353,29 @@ impl PresenceWriter {
             events,
             registry,
             model_reporting: None,
+            background_offline_fenced: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn is_background_offline_fenced(&self) -> bool {
+        self.background_offline_fenced.load(Ordering::Acquire)
+    }
+
+    /// Synchronously publish the shutdown fence so background dead-harness and stale-presence
+    /// writers stop admitting new offline transitions even before shutdown crosses `write_lock`.
+    pub(crate) fn fence_background_offline_writers_now(&self) {
+        self.background_offline_fenced
+            .store(true, Ordering::Release);
+    }
+
+    /// Fence background dead-harness and stale-presence writers for daemon shutdown.
+    ///
+    /// Publishes the atomic fence immediately, then acquires `lock_presence_transition()` to wait
+    /// for any already-admitted managed offline or stale-reconciliation task to settle before
+    /// returning.
+    pub(crate) async fn freeze_background_offline_writers(&self) {
+        self.fence_background_offline_writers_now();
+        let _transition = self.store.lock_presence_transition().await;
     }
 
     /// Production wiring shares the boot-owned coordinator. The unmanaged constructor does not
@@ -304,6 +407,7 @@ impl PresenceWriter {
             session,
             &transition,
             OnlineLifecyclePolicy::Strict,
+            OnlineRecoveryPolicy::AdoptPreserveSetup,
         )
         .await
     }
@@ -314,6 +418,20 @@ impl PresenceWriter {
             session,
             &transition,
             OnlineLifecyclePolicy::Strict,
+            OnlineRecoveryPolicy::PassiveRefresh,
+        )
+        .await
+    }
+
+    /// Explicitly recover a session (including from `not_responding` / `needs_setup`) back to
+    /// `online` after a verified recovery/resume and input-health check.
+    pub(crate) async fn recover_online(&self, session: &SessionId) -> Result<(), NexusError> {
+        let transition = Arc::new(self.store.lock_presence_transition().await);
+        self.materialize_online_under_transition(
+            session,
+            &transition,
+            OnlineLifecyclePolicy::Strict,
+            OnlineRecoveryPolicy::ExplicitRecovery,
         )
         .await
     }
@@ -329,8 +447,40 @@ impl PresenceWriter {
             session,
             &transition,
             OnlineLifecyclePolicy::ResumeBestEffort,
+            OnlineRecoveryPolicy::ExplicitRecovery,
         )
         .await
+    }
+
+    /// Mark an agent session `not_responding` across compatibility sessions and durable runtimes,
+    /// keeping heartbeat fresh so downstream readers never collapse it to `offline`, and emit an
+    /// ordered `WsEvent::AgentStatus` transition when the state changes.
+    pub(crate) async fn materialize_not_responding(
+        &self,
+        session: &SessionId,
+    ) -> Result<(), NexusError> {
+        let _transition = self.store.lock_presence_transition().await;
+        let sessions = Sessions::new(&self.store);
+        let before = sessions.find_by_session_id(session).await?;
+        let changed = before.as_ref().is_some_and(|row| {
+            row.presence.as_deref() != Some(presence_token(Presence::NotResponding))
+        });
+        sessions.touch_heartbeat(session).await?;
+        if changed {
+            sessions
+                .set_presence(session, Presence::NotResponding)
+                .await?;
+        }
+        let runtimes = AgentRuntimes::new(&self.store);
+        if runtimes.find_by_runtime_id(&session.0).await?.is_some() {
+            runtimes
+                .set_presence(&session.0, Presence::NotResponding)
+                .await?;
+        }
+        if changed {
+            self.emit_status(session, Presence::NotResponding).await?;
+        }
+        Ok(())
     }
 
     // Every caller acquires this writer's Store guard before attachment/binding/materialization.
@@ -340,16 +490,39 @@ impl PresenceWriter {
         session: &SessionId,
         transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
         lifecycle_policy: OnlineLifecyclePolicy,
+        recovery_policy: OnlineRecoveryPolicy,
     ) -> Result<(), NexusError> {
         let sessions = Sessions::new(&self.store);
         let before = sessions.find_by_session_id(session).await?;
-        let presence = if before
-            .as_ref()
-            .is_some_and(|row| row.presence.as_deref() == Some("busy"))
-        {
-            Presence::Busy
-        } else {
-            Presence::Online
+        let preserved_degraded =
+            before
+                .as_ref()
+                .and_then(|row| match (recovery_policy, row.presence.as_deref()) {
+                    (OnlineRecoveryPolicy::PassiveRefresh, Some("not_responding")) => {
+                        Some(Presence::NotResponding)
+                    }
+                    (
+                        OnlineRecoveryPolicy::PassiveRefresh
+                        | OnlineRecoveryPolicy::AdoptPreserveSetup,
+                        Some("needs_setup"),
+                    ) => Some(Presence::NeedsSetup),
+                    _ => None,
+                });
+        if let Some(degraded) = preserved_degraded {
+            // Keep heartbeat fresh while preserving the degraded state (T-546 / T-547).
+            sessions.touch_heartbeat(session).await?;
+            let runtimes = AgentRuntimes::new(&self.store);
+            if runtimes.find_by_runtime_id(&session.0).await?.is_some() {
+                runtimes.set_presence(&session.0, degraded).await?;
+            }
+            return Ok(());
+        }
+        let presence = match (
+            &lifecycle_policy,
+            before.as_ref().and_then(|row| row.presence.as_deref()),
+        ) {
+            (OnlineLifecyclePolicy::Strict, Some("busy")) => Presence::Busy,
+            _ => Presence::Online,
         };
         sessions.touch_heartbeat(session).await?;
         if before
@@ -380,22 +553,83 @@ impl PresenceWriter {
         Ok(())
     }
 
+    /// Transition a live session and its runtime to `needs_setup` with a fresh heartbeat and
+    /// emit `WsEvent::AgentStatus` when the presence actually changes. Returns `true` if the
+    /// transition took effect (was not already `needs_setup` or `offline`).
+    pub(crate) async fn set_needs_setup(&self, session: &SessionId) -> Result<bool, NexusError> {
+        let _transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(false);
+        }
+        let sessions = Sessions::new(&self.store);
+        let Some(before) = sessions.find_by_session_id(session).await? else {
+            return Ok(false);
+        };
+        if before.presence.as_deref() == Some("offline")
+            || before.presence.as_deref() == Some("needs_setup")
+        {
+            return Ok(false);
+        }
+        sessions.touch_heartbeat(session).await?;
+        sessions.set_presence(session, Presence::NeedsSetup).await?;
+        let runtimes = AgentRuntimes::new(&self.store);
+        if runtimes.find_by_runtime_id(&session.0).await?.is_some() {
+            runtimes
+                .set_presence(&session.0, Presence::NeedsSetup)
+                .await?;
+        }
+        self.emit_status(session, Presence::NeedsSetup).await?;
+        Ok(true)
+    }
+
+    /// Clear `needs_setup -> online` with a fresh heartbeat and emit `WsEvent::AgentStatus`.
+    /// Only transitions rows currently in `needs_setup` (never clobbers `offline`, `busy`, or
+    /// `not_responding`). Returns `true` when the transition took effect.
+    pub(crate) async fn clear_needs_setup(&self, session: &SessionId) -> Result<bool, NexusError> {
+        let _transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(false);
+        }
+        let sessions = Sessions::new(&self.store);
+        let Some(before) = sessions.find_by_session_id(session).await? else {
+            return Ok(false);
+        };
+        if before.presence.as_deref() != Some("needs_setup") {
+            return Ok(false);
+        }
+        sessions.set_presence(session, Presence::Online).await?;
+        sessions.touch_heartbeat(session).await?;
+        let runtimes = AgentRuntimes::new(&self.store);
+        if runtimes.find_by_runtime_id(&session.0).await?.is_some() {
+            runtimes.set_presence(&session.0, Presence::Online).await?;
+        }
+        self.emit_status(session, Presence::Online).await?;
+        Ok(true)
+    }
+
     /// Refresh a verified caller and restore an offline, non-paused row to online.
     ///
     /// Unlike daemon-owned transport attachment, authenticated CLI/MCP activity must respect an
-    /// explicit pause. Runtime liveness is refreshed only for a non-paused caller, while a fleet
-    /// fact is emitted only when the compatibility session actually transitions back online.
+    /// explicit pause and must not silently clear `not_responding` / `needs_setup`. Runtime
+    /// liveness is refreshed only for a non-paused, non-degraded caller, while a fleet fact is
+    /// emitted only when the compatibility session actually transitions back online.
     pub(crate) async fn restore_online_on_activity(
         &self,
         session: &SessionId,
     ) -> Result<(), NexusError> {
         let transition = Arc::new(self.store.lock_presence_transition().await);
         let sessions = Sessions::new(&self.store);
+        let before = sessions.find_by_session_id(session).await?;
         sessions.touch_heartbeat(session).await?;
-        let paused = sessions
-            .find_by_session_id(session)
-            .await?
-            .is_some_and(|row| row.paused);
+        if before.as_ref().is_some_and(|row| {
+            matches!(
+                row.presence.as_deref(),
+                Some("not_responding") | Some("needs_setup")
+            )
+        }) {
+            return Ok(());
+        }
+        let paused = before.as_ref().is_some_and(|row| row.paused);
         let changed = sessions.restore_online_on_activity(session).await?;
         let runtimes = AgentRuntimes::new(&self.store);
         if !paused {
@@ -478,25 +712,110 @@ impl PresenceWriter {
         &self,
         session: &SessionId,
     ) -> Result<(), NexusError> {
+        let transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(());
+        }
         Inbox::new(&self.store)
             .mark_recipient_injecting_outcome_unknown(
                 session,
                 "delivery outcome unknown because the harness exited during injection",
             )
             .await?;
-        self.mark_transport_offline(session).await
+        if self.is_background_offline_fenced() {
+            return Ok(());
+        }
+        self.registry.detach_all(session);
+        self.materialize_offline_under_transition(session, transition)
+            .await
     }
 
     pub(crate) async fn materialize_offline(&self, session: &SessionId) -> Result<(), NexusError> {
-        let _transition = self.store.lock_presence_transition().await;
+        let transition = self.store.lock_presence_transition().await;
+        self.materialize_offline_under_transition(session, transition)
+            .await
+    }
+
+    // Only same-writer callers supply this owned guard. Managed settlement retains it on
+    // cancellation; unmanaged materialization retains it across store awaits and fact emission.
+    async fn materialize_offline_under_transition(
+        &self,
+        session: &SessionId,
+        transition: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), NexusError> {
         if let Some(reporting) = &self.model_reporting {
             return reporting
-                .materialize_offline(self.clone(), session.clone(), _transition)
+                .materialize_offline(self.clone(), session.clone(), transition)
                 .await;
         }
+        let _transition = transition;
         let changed = self.prepare_offline(session).await?;
         AgentRuntimes::new(&self.store).stop(&session.0).await?;
         self.finish_offline(session, changed).await
+    }
+
+    /// Freeze pre-ingress membership after directory reconstruction. The existing presence
+    /// guard makes managed session/runtime reads coherent; direct repository writers are not
+    /// given a new serialization contract. No guard survives into readiness publication.
+    pub(crate) async fn capture_boot_presume_dead(
+        &self,
+    ) -> Result<BootPresumeDeadSelection, NexusError> {
+        let _transition = self.store.lock_presence_transition().await;
+        let mut candidates = Vec::new();
+        for row in Sessions::new(&self.store).list_all().await? {
+            if !row.is_agent()
+                || !matches!(
+                    row.presence.as_deref(),
+                    Some("online") | Some("busy") | Some("needs_setup") | Some("not_responding")
+                )
+            {
+                continue;
+            }
+            let runtime = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&row.session_id.0)
+                .await?
+                .map(BootRuntimeBinding::from_row);
+            candidates.push((BootSessionBinding::from_row(row), runtime));
+        }
+        Ok(BootPresumeDeadSelection { candidates })
+    }
+
+    /// Revalidate each frozen candidate BEFORE offline admission, which closes observers
+    /// synchronously. Presence admission is per candidate, not a pass-wide ingress barrier.
+    pub(crate) async fn reconcile_boot_presume_dead(
+        &self,
+        selection: BootPresumeDeadSelection,
+    ) -> Result<(), NexusError> {
+        for (selected, runtime) in selection.candidates {
+            let transition = self.store.lock_presence_transition().await;
+            let Some(current) = Sessions::new(&self.store)
+                .find_by_session_id(&selected.session_id)
+                .await?
+            else {
+                continue;
+            };
+            if !current.is_agent()
+                || !matches!(
+                    current.presence.as_deref(),
+                    Some("online") | Some("busy") | Some("needs_setup") | Some("not_responding")
+                )
+                || BootSessionBinding::from_row(current) != selected
+            {
+                continue;
+            }
+            let current_runtime = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&selected.session_id.0)
+                .await?
+                .map(BootRuntimeBinding::from_row);
+            if current_runtime != runtime || self.registry.is_present(&selected.session_id) {
+                continue;
+            }
+            // No detach: the admitted registry is absent. Never call mark_transport_offline,
+            // which detaches unconditionally before acquiring its own presence guard.
+            self.materialize_offline_under_transition(&selected.session_id, transition)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Runtime-only convergence shares the attachment/offline guard. Managed settlement owns
@@ -507,6 +826,9 @@ impl PresenceWriter {
         ttl_ms: i64,
     ) -> Result<(), NexusError> {
         let transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(());
+        }
         if let Some(reporting) = &self.model_reporting {
             return reporting
                 .stop_stale_runtimes(now_ms, ttl_ms, transition)
@@ -525,6 +847,9 @@ impl PresenceWriter {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), NexusError> {
+        if self.is_background_offline_fenced() {
+            return Ok(());
+        }
         let snapshot = self.registry.snapshot();
         let sessions = Sessions::new(&self.store);
         let runtimes = AgentRuntimes::new(&self.store);
@@ -544,12 +869,18 @@ impl PresenceWriter {
             .collect();
         for (row, expected_runtime) in selected {
             let transition = self.store.lock_presence_transition().await;
+            if self.is_background_offline_fenced() {
+                return Ok(());
+            }
             if !self.registry.matches_captured(&row.session_id, &snapshot)
                 || !self
                     .stale_selection_matches(&row, expected_runtime.as_deref(), now_ms, ttl_ms)
                     .await?
             {
                 continue;
+            }
+            if self.is_background_offline_fenced() {
+                return Ok(());
             }
             if let Some(reporting) = &self.model_reporting {
                 reporting
@@ -597,6 +928,9 @@ impl PresenceWriter {
             }
         }
         let transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(());
+        }
         if let Some(reporting) = &self.model_reporting {
             reporting
                 .stop_stale_runtimes_captured(
@@ -641,7 +975,7 @@ impl PresenceWriter {
             return Ok(false);
         };
         if current.agent_id != selected.agent_id
-            || current.presence.as_deref().unwrap_or("offline") == "offline"
+            || !matches!(current.presence.as_deref(), Some("online") | Some("busy"))
             || now_ms.saturating_sub(current.last_heartbeat.unwrap_or(current.created_at)) <= ttl_ms
         {
             return Ok(false);
@@ -705,182 +1039,5 @@ impl PresenceWriter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use nexus_store::repos::{Agents, NewAgent, NewAgentRuntime, NewSession};
-
-    #[derive(Default)]
-    struct RecordingSink {
-        events: Mutex<Vec<WsEvent>>,
-    }
-
-    #[async_trait]
-    impl EventSink for RecordingSink {
-        async fn emit(&self, event: WsEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
-
-    #[test]
-    fn transport_registry_tracks_multiple_handles_per_session() {
-        let registry = TransportRegistry::new();
-        let session = SessionId("s_transport".into());
-
-        registry.attach(&session, TransportHandle::EventLoop);
-        registry.attach(&session, TransportHandle::NativeForwarder("claude".into()));
-        assert!(registry.is_present(&session));
-
-        registry.detach(&session, &TransportHandle::EventLoop);
-        assert!(registry.is_present(&session));
-
-        registry.detach(&session, &TransportHandle::NativeForwarder("claude".into()));
-        assert!(!registry.is_present(&session));
-    }
-
-    #[tokio::test]
-    async fn presence_writer_materializes_offline_projection() {
-        let store = Arc::new(Store::open(":memory:").await.unwrap());
-        store.migrate().await.unwrap();
-        let registry = TransportRegistry::new();
-        let sink = Arc::new(RecordingSink::default());
-        let writer = PresenceWriter::new(store.clone(), sink.clone(), registry.clone());
-        let session = SessionId("s_present".into());
-
-        Agents::new(&store)
-            .create(NewAgent {
-                agent_id: "a_present".into(),
-                project: "default".into(),
-                name: Some("present".into()),
-                default_harness: Some("codex".into()),
-                role: None,
-                tier: Some("agent".into()),
-                owner: None,
-            })
-            .await
-            .unwrap();
-        Sessions::new(&store)
-            .create(NewSession {
-                session_id: session.clone(),
-                name: Some("present".into()),
-                agent: Some("codex".into()),
-                kind: "agent".into(),
-                role: None,
-                tier: "agent".into(),
-                harness_session_id: None,
-                client_key: Some("ck_present".into()),
-                cwd: None,
-                project: "default".into(),
-                transport: Some("pty".into()),
-            })
-            .await
-            .unwrap();
-        AgentRuntimes::new(&store)
-            .create(NewAgentRuntime {
-                runtime_id: session.0.clone(),
-                agent_id: "a_present".into(),
-                harness: "codex".into(),
-                cwd: None,
-                transport: Some("pty".into()),
-                presence: Some("online".into()),
-                active: true,
-            })
-            .await
-            .unwrap();
-
-        writer.mark_transport_offline(&session).await.unwrap();
-
-        assert!(!registry.is_present(&session));
-        let row = Sessions::new(&store)
-            .find_by_session_id(&session)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.presence.as_deref(), Some("offline"));
-        let runtime = AgentRuntimes::new(&store)
-            .find_by_runtime_id(&session.0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!runtime.active);
-        assert_eq!(runtime.presence.as_deref(), Some("offline"));
-        assert!(runtime.stopped_at.is_some());
-        assert_eq!(
-            sink.events.lock().unwrap().as_slice(),
-            &[WsEvent::AgentStatus {
-                session_id: session.clone(),
-                presence: Presence::Offline,
-                paused: false,
-            }]
-        );
-
-        // Idempotent writes are not transitions and must not flood the ordered fleet lane.
-        writer.mark_transport_offline(&session).await.unwrap();
-        assert_eq!(sink.events.lock().unwrap().len(), 1);
-
-        writer.materialize_online(&session).await.unwrap();
-        assert_eq!(
-            sink.events.lock().unwrap().last(),
-            Some(&WsEvent::AgentStatus {
-                session_id: session.clone(),
-                presence: Presence::Online,
-                paused: false,
-            })
-        );
-
-        // Transport liveness is orthogonal to operator-authored activity state. The periodic
-        // harness keeper must refresh heartbeat/active without erasing an explicit busy status.
-        Sessions::new(&store)
-            .set_presence(&session, Presence::Busy)
-            .await
-            .unwrap();
-        AgentRuntimes::new(&store)
-            .set_presence(&session.0, Presence::Busy)
-            .await
-            .unwrap();
-        let events_before_busy_refresh = sink.events.lock().unwrap().len();
-        writer.materialize_online(&session).await.unwrap();
-        let busy = Sessions::new(&store)
-            .find_by_session_id(&session)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = AgentRuntimes::new(&store)
-            .find_by_runtime_id(&session.0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(busy.presence.as_deref(), Some("busy"));
-        assert_eq!(runtime.presence.as_deref(), Some("busy"));
-        assert!(runtime.active);
-        assert_eq!(
-            sink.events.lock().unwrap().len(),
-            events_before_busy_refresh
-        );
-
-        Sessions::new(&store)
-            .set_paused(&session, true, Some("self"))
-            .await
-            .unwrap();
-        writer.materialize_offline(&session).await.unwrap();
-        let events_before_paused_activity = sink.events.lock().unwrap().len();
-        writer.restore_online_on_activity(&session).await.unwrap();
-        let paused = Sessions::new(&store)
-            .find_by_session_id(&session)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = AgentRuntimes::new(&store)
-            .find_by_runtime_id(&session.0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(paused.presence.as_deref(), Some("offline"));
-        assert!(!runtime.active);
-        assert_eq!(runtime.presence.as_deref(), Some("offline"));
-        assert_eq!(
-            sink.events.lock().unwrap().len(),
-            events_before_paused_activity
-        );
-    }
-}
+#[path = "../../../tests/unit/presence_writer.rs"]
+mod tests;

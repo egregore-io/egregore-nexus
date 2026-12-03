@@ -1,172 +1,55 @@
 //! Headed gateway bridge.
 //!
-//! Headed Hermes is not driven by tmux keystrokes. Nexus launches `hermes gateway run` with an
-//! runtime profile under the machine root that contains the Nexus gateway platform plugin,
-//! then talks to that plugin over a launch-local socket. Delivery is one-at-a-time and acked only after the plugin
-//! surfaces the message into the gateway turn; streaming comes back as `agent_update` frames.
+//! The headed gateway runtime is not driven by tmux keystrokes. Nexus launches the external
+//! gateway runtime with a launch-local profile under the machine root that contains the Nexus
+//! gateway platform plugin, then talks to that plugin over a launch-local socket. Delivery is
+//! one-at-a-time and acked only after the plugin surfaces the message into the gateway turn;
+//! streaming comes back as `agent_update` frames.
 //! The generated profile also supplies a model-facing Nexus identity hint, so a fresh launch
 //! knows its assigned bus name/session before it has seen thread traffic.
 
-use std::fs;
+mod model_config;
+
 use std::io::{BufRead, BufReader, Write};
-#[cfg(windows)]
-use std::net::{TcpListener as BridgeListener, TcpStream as BridgeStream};
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener as BridgeListener, UnixStream as BridgeStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nexus_agent::adapter::hermes::{native, skill::install_bus_skill_in_home};
+use nexus_common::input_receipt::{matches_input_with_kind, InputReceiptKind};
 use nexus_common::NexusError;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::{AgentUpdateKind, WsEvent};
 use nexus_dispatch::Bell;
+use nexus_harness_hermes::gateway_bridge::{self, BridgeStream};
+pub use nexus_harness_hermes::gateway_profile::{
+    write_hermes_gateway_profile, HermesGatewayProfile,
+};
 use nexus_pty::TurnCompletionEvidence;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// Bound gateway startup/subscription independently from model inference.
 const ADAPTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Keep the Hermes lane closed while its provider/model turn is running. This is a lane-readiness
-/// bound, not a transport-delivery deadline: delivery settles earlier, when Hermes reports that it
-/// has admitted the message into background processing.
+const INPUT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Keep the gateway lane closed while its provider/model turn is running. This is a lane-readiness
+/// bound, not a transport-delivery deadline: delivery settles earlier, when the external gateway
+/// adapter reports that it has admitted the message into background processing.
 const TURN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Files and socket metadata for one launch-local Hermes gateway profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HermesGatewayProfile {
-    pub home: PathBuf,
-    /// Machine Hermes root used as the source for provider config and Hermes' global auth fallback.
-    pub source_home: PathBuf,
-    pub bridge_socket: PathBuf,
-    pub bridge_token: String,
-    /// Daemon-assigned bus name surfaced to Hermes in the launch-local platform prompt.
-    pub nexus_name: String,
-    /// Daemon-owned session id surfaced beside the bus name so Hermes can verify with `whoami`.
-    pub session_id: SessionId,
-}
-
-/// Write an isolated Hermes profile with the Nexus platform plugin enabled.
-pub fn write_hermes_gateway_profile(profile: &HermesGatewayProfile) -> Result<(), NexusError> {
-    let plugin_dir = profile.home.join("plugins/nexus");
-    fs::create_dir_all(&plugin_dir)
-        .map_err(|e| NexusError::Store(format!("create Hermes plugin dir: {e}")))?;
-    fs::write(
-        profile.home.join("config.yaml"),
-        hermes_config_yaml(&profile.source_home)?,
-    )
-    .map_err(|e| NexusError::Store(format!("write Hermes config.yaml: {e}")))?;
-    install_bus_skill_in_home(&profile.home)
-        .map_err(|e| NexusError::Store(format!("install Hermes nexus-bus skill: {e}")))?;
-    fs::write(plugin_dir.join("plugin.yaml"), PLUGIN_YAML)
-        .map_err(|e| NexusError::Store(format!("write Hermes plugin.yaml: {e}")))?;
-    fs::write(plugin_dir.join("__init__.py"), plugin_init(profile))
-        .map_err(|e| NexusError::Store(format!("write Hermes __init__.py: {e}")))?;
-    fs::write(plugin_dir.join("adapter.py"), PLUGIN_ADAPTER)
-        .map_err(|e| NexusError::Store(format!("write Hermes adapter.py: {e}")))?;
-    fs::write(plugin_dir.join("bridge_client.py"), PLUGIN_BRIDGE_CLIENT)
-        .map_err(|e| NexusError::Store(format!("write Hermes bridge_client.py: {e}")))?;
-    let hook = profile.home.join("hooks/nexus-model");
-    fs::create_dir_all(&hook)
-        .map_err(|e| NexusError::Store(format!("create native model hook: {e}")))?;
-    fs::write(
-        hook.join("HOOK.yaml"),
-        "name: nexus-model\nevents: [agent:start, agent:end, 'session:compress']\n",
-    )
-    .map_err(|e| NexusError::Store(format!("write native model manifest: {e}")))?;
-    fs::write(hook.join("handler.py"), native::MODEL_HOOK_SOURCE)
-        .map_err(|e| NexusError::Store(format!("write native model hook: {e}")))?;
-    Ok(())
-}
-
-fn hermes_config_yaml(source_home: &Path) -> Result<String, NexusError> {
-    let inherited = inherited_hermes_config_yaml(source_home)?;
-    Ok(format!(
-        r#"# Nexus-managed Hermes profile; regenerated on launch.
-{inherited}plugins:
-  enabled: [nexus]
-platforms:
-  nexus:
-    enabled: true
-approvals:
-  mode: off
-"#
-    ))
-}
-
-fn inherited_hermes_config_yaml(source_home: &Path) -> Result<String, NexusError> {
-    let source_config = source_home.join("config.yaml");
-    if !source_config.is_file() {
-        return Ok(String::new());
-    }
-    let raw = fs::read_to_string(&source_config)
-        .map_err(|e| NexusError::Store(format!("read Hermes source config.yaml: {e}")))?;
-    let parsed: serde_yaml::Value = serde_yaml::from_str(&raw)
-        .map_err(|e| NexusError::Store(format!("parse Hermes source config.yaml: {e}")))?;
-    let Some(mapping) = parsed.as_mapping() else {
-        return Ok(String::new());
-    };
-    let mut inherited = serde_yaml::Mapping::new();
-    for key in [
-        "model",
-        "providers",
-        "custom_providers",
-        "fallback_providers",
-        "credential_pool_strategies",
-        "provider_routing",
-    ] {
-        let yaml_key = serde_yaml::Value::String(key.to_string());
-        if let Some(value) = mapping.get(&yaml_key) {
-            inherited.insert(yaml_key, value.clone());
-        }
-    }
-    if inherited.is_empty() {
-        return Ok(String::new());
-    }
-    let rendered = serde_yaml::to_string(&inherited)
-        .map_err(|e| NexusError::Store(format!("render Hermes inherited config: {e}")))?;
-    Ok(rendered.trim_start_matches("---\n").to_string())
-}
-
-fn plugin_init(profile: &HermesGatewayProfile) -> String {
-    let hint = format!(
-        "You are {} (session {}). Never sign messages as anyone else. If unsure, use the launch-pinned Nexus CLI to run `nexus whoami`. You are connected to the local Nexus bus. Plain final responses are observation-only and are never delivered to the sender. When an inbound <nexus-batch> explicitly requests a reply, use the Nexus bus skill exactly once to reply, DM, or post to the supplied destination, then finish locally. Do not send anything for traffic that does not request a response.",
-        profile.nexus_name, profile.session_id.0
-    );
-    let hint_literal =
-        serde_json::to_string(&hint).expect("platform hint string should serialize to JSON");
-    format!(
-        r#"from .adapter import NexusAdapter
-import os
-
-def register(ctx):
-    os.environ.setdefault("NEXUS_ALLOW_ALL_USERS", "true")
-    os.environ.setdefault("NEXUS_HOME_CHANNEL", "nexus")
-    ctx.register_platform(
-        name="nexus",
-        label="Nexus",
-        adapter_factory=lambda cfg: NexusAdapter(cfg),
-        check_fn=lambda: True,
-        allow_all_env="NEXUS_ALLOW_ALL_USERS",
-        platform_hint={hint_literal},
-        emoji="◈",
-        max_message_length=8000,
-    )
-"#
-    )
-}
 
 #[derive(Default)]
 struct BridgeState {
     adapter: Option<BridgeStream>,
     awaiting_id: Option<String>,
+    awaiting_text: Option<String>,
+    awaiting_receipt_kind: Option<InputReceiptKind>,
+    native_started: bool,
     processing_started_id: Option<String>,
     delivered_id: Option<String>,
     completion_guard: Option<(String, OwnedMutexGuard<()>)>,
     model: Option<ModelCapture>,
+    config: model_config::ModelConfiguration,
     adapter_owner: Option<uuid::Uuid>,
 }
 
@@ -253,6 +136,14 @@ impl ModelCapture {
                 root,
                 nexus_contracts::telemetry::NativeTelemetryValue::Unknown,
             )?;
+            self.publish_context(
+                root,
+                nexus_contracts::telemetry::NativeTelemetryValue::Unknown,
+            )?;
+            self.publish_quota(
+                root,
+                nexus_contracts::telemetry::NativeTelemetryValue::Unknown,
+            )?;
             self.observed = false;
             return Ok(true);
         }
@@ -260,7 +151,8 @@ impl ModelCapture {
         if frame["row"]["id"] == root && !frame["row"]["ended_at"].is_null() {
             return Err(());
         }
-        let Some(update) = native::configured_model(&frame["row"], root, nexus_common::now())
+        let Some(update) =
+            gateway_bridge::configured_model(&frame["row"], root, nexus_common::now())
         else {
             return Ok(false);
         };
@@ -272,7 +164,7 @@ impl ModelCapture {
             return Err(());
         }
         if let Some(nexus_contracts::telemetry::NativeTelemetryUpdate::Usage { value, .. }) =
-            native::session_usage(&frame["row"], root, nexus_common::now())
+            gateway_bridge::session_usage(&frame["row"], root, nexus_common::now())
         {
             self.publish_usage(root, value)?;
         }
@@ -302,16 +194,113 @@ impl ModelCapture {
             .then_some(())
             .ok_or(())
     }
+
+    fn publish_context(
+        &self,
+        root: &str,
+        value: nexus_contracts::telemetry::NativeTelemetryValue<
+            nexus_contracts::telemetry::ContextObservation,
+        >,
+    ) -> Result<(), ()> {
+        let Some(capability) = self.reporting.profile().telemetry().map(|p| p.context()) else {
+            return Ok(());
+        };
+        if capability.capability() != nexus_contracts::ModelEvidenceCapability::Supported {
+            return Ok(());
+        }
+        self.reporting
+            .sink()
+            .observe_telemetry(nexus_contracts::telemetry::NativeTelemetryUpdate::Context {
+                native_session_id: root.into(),
+                value,
+            })
+            .then_some(())
+            .ok_or(())
+    }
+
+    fn publish_quota(
+        &self,
+        root: &str,
+        value: nexus_contracts::telemetry::NativeTelemetryValue<
+            nexus_contracts::telemetry::AccountQuotaObservation,
+        >,
+    ) -> Result<(), ()> {
+        let Some(capability) = self.reporting.profile().telemetry().map(|p| p.quota()) else {
+            return Ok(());
+        };
+        if capability.capability() != nexus_contracts::ModelEvidenceCapability::Supported {
+            return Ok(());
+        }
+        self.reporting
+            .sink()
+            .observe_telemetry(nexus_contracts::telemetry::NativeTelemetryUpdate::Quota {
+                native_session_id: root.into(),
+                value,
+            })
+            .then_some(())
+            .ok_or(())
+    }
+
+    /// Admit live context and quota snapshots strictly for the already-bound native root.
+    /// Never binds a new root or admits foreign/rotated session frames.
+    fn admit_telemetry(&mut self, frame: &Value) -> Result<bool, ()> {
+        if !self
+            .reporting
+            .sink()
+            .accepts_profile(self.reporting.profile().identity())
+        {
+            return Err(());
+        }
+        let Some(root) = self.root.as_deref() else {
+            return Ok(false);
+        };
+        if frame.get("sessionId").and_then(Value::as_str) != Some(root) {
+            return Ok(false);
+        }
+        let now = nexus_common::now();
+        let mut emitted = false;
+        if let Some(ctx_payload) = frame.get("context") {
+            if let Some(nexus_contracts::telemetry::NativeTelemetryUpdate::Context {
+                value, ..
+            }) = gateway_bridge::session_context(ctx_payload, root, now)
+            {
+                self.publish_context(root, value)?;
+                emitted = true;
+            }
+        }
+        if let Some(quota_payload) = frame.get("quota") {
+            if let Some(nexus_contracts::telemetry::NativeTelemetryUpdate::Quota {
+                value, ..
+            }) = gateway_bridge::session_quota(quota_payload, root, now)
+            {
+                self.publish_quota(root, value)?;
+                emitted = true;
+            }
+        }
+        Ok(emitted)
+    }
 }
 
-/// Persistent local-socket bridge used by the Hermes gateway plugin.
+/// Persistent local-socket bridge used by the external gateway adapter plugin.
 pub struct HermesGatewayBridge {
     state: Arc<(Mutex<BridgeState>, Condvar)>,
     endpoint: String,
-    /// Hermes gateway treats a new platform message as an interrupt. Keep the native lane FIFO and
-    /// allow the next bus turn onto the socket only after the previous completion callback acks.
-    delivery: Arc<AsyncMutex<()>>,
+    /// Input lane: held only while one input is written and the external gateway adapter reports
+    /// `processing_started`. Operator (Lens) prompts take it ahead of bus input that has not been
+    /// written.
+    delivery: crate::daemon::input_priority::OperatorFirstLane,
+    /// The external gateway treats a new platform message as an interrupt and has no native queue,
+    /// so the running turn is held here until its completion callback acks (or the lane-readiness
+    /// bound). New input defers while it is held; it is never interrupted.
+    turn: Arc<AsyncMutex<()>>,
 }
+
+/// An operator prompt that meets a running gateway turn waits this long for it to finish before
+/// it is deferred unwritten. Bounded inside the operator prompt execution budget.
+const OPERATOR_TURN_WAIT: Duration = Duration::from_secs(25);
+/// Reason returned when gateway input is deferred behind a running turn.
+pub(crate) const HERMES_TURN_RUNNING: &str =
+    nexus_harness_hermes::gateway_bridge::TURN_RUNNING_DEFER_REASON;
 
 impl HermesGatewayBridge {
     /// Capture model reporting separately from input and visible stream frames.
@@ -329,7 +318,7 @@ impl HermesGatewayBridge {
             sequence: 0,
             observed: false,
         };
-        if model.reporting.profile().backend().as_str() != "hermes.gateway"
+        if model.reporting.profile().backend().as_str() != gateway_bridge::MODEL_BACKEND
             || !model
                 .reporting
                 .sink()
@@ -363,7 +352,7 @@ impl HermesGatewayBridge {
         bell: Bell,
         model: Option<ModelCapture>,
     ) -> Result<Arc<Self>, NexusError> {
-        let (listener, endpoint) = bind_bridge_listener(&socket_path)?;
+        let (listener, endpoint) = gateway_bridge::bind_bridge_listener(&socket_path)?;
         let state = Arc::new((
             Mutex::new(BridgeState {
                 model,
@@ -375,10 +364,11 @@ impl HermesGatewayBridge {
         let bridge = Arc::new(Self {
             state: state.clone(),
             endpoint,
-            delivery: Arc::new(AsyncMutex::new(())),
+            delivery: Default::default(),
+            turn: Arc::new(AsyncMutex::new(())),
         });
         thread::Builder::new()
-            .name(format!("nexus-hermes-bridge-{}", session.0))
+            .name(gateway_bridge::bridge_thread_name(&session))
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let state = state.clone();
@@ -388,18 +378,18 @@ impl HermesGatewayBridge {
                     let bell = bell.clone();
                     let handle = handle.clone();
                     thread::Builder::new()
-                        .name(format!("nexus-hermes-bridge-client-{}", session.0))
+                        .name(gateway_bridge::bridge_client_thread_name(&session))
                         .spawn(move || {
                             handle_client(stream, state, token, session, events, bell, handle);
                         })
                         .ok();
                 }
             })
-            .map_err(|e| NexusError::Store(format!("spawn Hermes bridge thread: {e}")))?;
+            .map_err(gateway_bridge::spawn_thread_error)?;
         Ok(bridge)
     }
 
-    /// Connection endpoint passed to the generated Hermes plugin.
+    /// Connection endpoint passed to the generated gateway adapter plugin.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -432,31 +422,73 @@ impl HermesGatewayBridge {
         self.state.0.lock().unwrap().model.take();
     }
 
-    /// Send a rendered Nexus turn to the connected Hermes plugin and wait until it reports the turn
-    /// entered Hermes background processing. The lane remains closed until the terminal callback
-    /// (or its bounded timeout), but a provider stall after context admission is not transport loss.
+    /// Send a rendered Nexus turn to the connected external gateway adapter and wait until it
+    /// reports the turn entered background processing. The lane remains closed until the terminal
+    /// callback (or its bounded timeout), but a provider stall after context admission is not
+    /// transport loss.
     pub async fn send_rendered_turn(&self, text: &str) -> Result<(), String> {
-        let delivery = self.delivery.clone().lock_owned().await;
+        self.send_rendered_turn_with_kind(text, InputReceiptKind::exact_prompt())
+            .await
+    }
+
+    /// Trusted bus-origin variant of [`send_rendered_turn`](Self::send_rendered_turn): expects
+    /// bus message IDs carried by the submitted `<nexus-batch>` envelope rather than exact text.
+    pub async fn send_bus_rendered_turn(&self, text: &str) -> Result<(), String> {
+        self.send_rendered_turn_with_kind(text, InputReceiptKind::bus_from_envelope(text))
+            .await
+    }
+
+    async fn send_rendered_turn_with_kind(
+        &self,
+        text: &str,
+        receipt_kind: InputReceiptKind,
+    ) -> Result<(), String> {
+        let operator = crate::daemon::input_priority::is_operator_prompt();
+        let wait_until = Instant::now() + OPERATOR_TURN_WAIT;
+        let (lane, delivery) = loop {
+            if self.turn_running() {
+                // Never interrupt a running turn and never wait for it while holding the lane.
+                if !operator || Instant::now() >= wait_until {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        HERMES_TURN_RUNNING,
+                    ));
+                }
+                let _ = tokio::time::timeout(
+                    wait_until.saturating_duration_since(Instant::now()),
+                    self.wait_for_turn_idle(),
+                )
+                .await;
+                continue;
+            }
+            let lane = self.delivery.lock().await;
+            match self.turn.clone().try_lock_owned() {
+                Ok(turn) => break (lane, turn),
+                Err(_) => drop(lane),
+            }
+        };
         let text = text.to_string();
         let state = self.state.clone();
-        let id = tokio::task::spawn_blocking(move || send_blocking(state, &text))
-            .await
-            .map_err(|e| format!("Hermes bridge worker panicked: {e}"))??;
+        let (id, confirmed) =
+            tokio::task::spawn_blocking(move || send_blocking(state, &text, receipt_kind))
+                .await
+                .map_err(gateway_bridge::worker_panic_error)??;
 
         let mut delivery = Some(delivery);
         {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap();
-            if guard.delivered_id.as_deref() != Some(id.as_str()) {
+            if guard.native_started && guard.delivered_id.as_deref() != Some(id.as_str()) {
                 guard.completion_guard = Some((
                     id.clone(),
                     delivery
                         .take()
-                        .expect("Hermes delivery guard must be owned"),
+                        .expect(gateway_bridge::ERR_DELIVERY_GUARD_MISSING),
                 ));
             }
         }
         drop(delivery);
+        // The receipt wait ended. Keep an observed running turn held independently.
+        drop(lane);
 
         let state = self.state.clone();
         tokio::spawn(async move {
@@ -471,17 +503,37 @@ impl HermesGatewayBridge {
                 guard.completion_guard.take();
                 if guard.awaiting_id.as_deref() == Some(id.as_str()) {
                     guard.awaiting_id = None;
+                    guard.awaiting_text = None;
+                    guard.awaiting_receipt_kind = None;
                 }
                 cv.notify_all();
-                tracing::warn!(turn_id = %id, "Hermes provider turn exceeded lane-readiness timeout; releasing queued delivery without revoking context acceptance");
+                tracing::warn!(turn_id = %id, "{}", gateway_bridge::WARN_TURN_READINESS_TIMEOUT);
             }
         });
-        Ok(())
+        if confirmed {
+            Ok(())
+        } else {
+            Err(nexus_pty::headed_delivery_uncertain_error(
+                gateway_bridge::ERR_PROCESSING_RECEIPT_ID_MISSING,
+            ))
+        }
     }
 
-    /// The generated Hermes adapter sends `processing_started` from Hermes' lifecycle hook after
-    /// the message leaves its platform queue and enters background processing. This is stronger
-    /// than terminal input bytes, but deliberately independent from provider/model completion.
+    /// A gateway turn admitted by this bridge is still running (its completion callback has not
+    /// acked and the lane-readiness bound has not elapsed).
+    pub fn turn_running(&self) -> bool {
+        self.turn.try_lock().is_err()
+    }
+
+    /// Wait until the running gateway turn finishes.
+    pub async fn wait_for_turn_idle(&self) {
+        let _ = self.turn.lock().await;
+    }
+
+    /// The generated external gateway adapter sends `processing_started` from its lifecycle hook
+    /// after the message leaves its platform queue and enters background processing. This is
+    /// stronger than terminal input bytes, but deliberately independent from provider/model
+    /// completion.
     pub fn turn_completion_evidence(&self) -> TurnCompletionEvidence {
         TurnCompletionEvidence::ContextAccepted
     }
@@ -493,31 +545,11 @@ impl Drop for HermesGatewayBridge {
     }
 }
 
-#[cfg(unix)]
-fn bind_bridge_listener(socket_path: &Path) -> Result<(BridgeListener, String), NexusError> {
-    if socket_path.exists() {
-        let _ = fs::remove_file(socket_path);
-    }
-    if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| NexusError::Store(format!("create Hermes bridge dir: {e}")))?;
-    }
-    let listener = BridgeListener::bind(socket_path)
-        .map_err(|e| NexusError::Store(format!("bind Hermes bridge socket: {e}")))?;
-    Ok((listener, socket_path.to_string_lossy().into_owned()))
-}
-
-#[cfg(windows)]
-fn bind_bridge_listener(_socket_path: &Path) -> Result<(BridgeListener, String), NexusError> {
-    let listener = BridgeListener::bind(("127.0.0.1", 0))
-        .map_err(|e| NexusError::Store(format!("bind Hermes bridge loopback socket: {e}")))?;
-    let address = listener
-        .local_addr()
-        .map_err(|e| NexusError::Store(format!("read Hermes bridge loopback address: {e}")))?;
-    Ok((listener, format!("tcp://{address}")))
-}
-
-fn send_blocking(state: Arc<(Mutex<BridgeState>, Condvar)>, text: &str) -> Result<String, String> {
+fn send_blocking(
+    state: Arc<(Mutex<BridgeState>, Condvar)>,
+    text: &str,
+    receipt_kind: InputReceiptKind,
+) -> Result<(String, bool), String> {
     let id = format!(
         "nexus_turn_{}",
         std::time::SystemTime::now()
@@ -538,31 +570,40 @@ fn send_blocking(state: Arc<(Mutex<BridgeState>, Condvar)>, text: &str) -> Resul
         }
     }
     let Some(adapter) = guard.adapter.as_mut() else {
-        return Err("Hermes gateway bridge has no subscribed adapter".into());
+        return Err(gateway_bridge::ERR_NO_SUBSCRIBED_ADAPTER.into());
     };
     adapter
         .write_all(format!("{frame}\n").as_bytes())
-        .map_err(|e| format!("Hermes gateway bridge write failed: {e}"))?;
-    adapter
-        .flush()
-        .map_err(|e| format!("Hermes gateway bridge flush failed: {e}"))?;
+        .map_err(|error| {
+            nexus_pty::headed_delivery_uncertain_error(gateway_bridge::write_failed_error(error))
+        })?;
+    adapter.flush().map_err(|error| {
+        nexus_pty::headed_delivery_uncertain_error(gateway_bridge::flush_failed_error(error))
+    })?;
     guard.awaiting_id = Some(id.clone());
+    guard.awaiting_text = Some(text.to_owned());
+    guard.awaiting_receipt_kind = Some(receipt_kind);
+    guard.native_started = false;
     guard.processing_started_id = None;
     guard.delivered_id = None;
-    let completion_deadline = Instant::now() + TURN_COMPLETION_TIMEOUT;
+    let completion_deadline = Instant::now() + INPUT_RECEIPT_TIMEOUT;
     while Instant::now() < completion_deadline {
         let remaining = completion_deadline.saturating_duration_since(Instant::now());
         let (next, timeout) = cv.wait_timeout(guard, remaining).unwrap();
         guard = next;
         if guard.processing_started_id.as_deref() == Some(id.as_str()) {
-            return Ok(id);
+            return Ok((id, true));
         }
-        if timeout.timed_out() {
+        if timeout.timed_out() || guard.delivered_id.as_deref() == Some(id.as_str()) {
             break;
         }
     }
-    guard.awaiting_id = None;
-    Err("Hermes gateway bridge processing start timed out".into())
+    if !guard.native_started {
+        guard.awaiting_id = None;
+        guard.awaiting_receipt_kind = None;
+    }
+    guard.awaiting_text = None;
+    Ok((id, false))
 }
 
 fn handle_client(
@@ -599,11 +640,41 @@ fn handle_client(
                     let mut guard = lock.lock().unwrap();
                     if guard.adapter_owner.is_some_and(|owner| owner != connection) {
                         guard.model.take();
+                        guard.config = Default::default();
                     }
                     guard.adapter = Some(writer);
                     guard.adapter_owner = Some(connection);
                     subscribed = true;
                     cv.notify_all();
+                }
+            }
+            Some("model_catalog" | "model_binding" | "model_config_result") => {
+                let (lock, changed) = &*state;
+                let mut guard = lock.lock().unwrap();
+                if subscribed && guard.adapter_owner == Some(connection) {
+                    if frame["t"] == "model_catalog" {
+                        guard.config.register_catalog(&frame["options"]);
+                    } else if frame["t"] == "model_binding" {
+                        guard.config.bind_root(&frame["sessionId"]);
+                    } else if guard
+                        .model_root()
+                        .is_some_and(|root| frame["sessionId"] == root)
+                    {
+                        guard.config.accept_receipt(&frame);
+                    }
+                    changed.notify_all();
+                }
+            }
+            Some("telemetry") => {
+                let mut guard = state.0.lock().unwrap();
+                if subscribed && guard.adapter_owner == Some(connection) {
+                    if let Some(Err(())) = guard
+                        .model
+                        .as_mut()
+                        .map(|model| model.admit_telemetry(&frame))
+                    {
+                        guard.model.take();
+                    }
                 }
             }
             Some("model_source") => {
@@ -624,9 +695,25 @@ fn handle_client(
                 if let Some(id) = frame.get("id").and_then(Value::as_str) {
                     let (lock, cv) = &*state;
                     let mut guard = lock.lock().unwrap();
-                    if guard.awaiting_id.as_deref() == Some(id) {
-                        guard.processing_started_id = Some(id.to_string());
-                        cv.notify_all();
+                    let matches = guard.awaiting_text.as_deref().is_some_and(|expected| {
+                        let kind = guard
+                            .awaiting_receipt_kind
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or_else(InputReceiptKind::exact_prompt);
+                        match frame.get("text").and_then(Value::as_str) {
+                            Some(text) => matches_input_with_kind(&kind, expected, text),
+                            None => !kind.is_bus(),
+                        }
+                    });
+                    if guard.adapter_owner == Some(connection)
+                        && guard.awaiting_id.as_deref() == Some(id)
+                    {
+                        guard.native_started = true;
+                        if matches {
+                            guard.processing_started_id = Some(id.to_string());
+                            cv.notify_all();
+                        }
                     }
                 }
             }
@@ -634,10 +721,20 @@ fn handle_client(
                 if let Some(id) = frame.get("id").and_then(Value::as_str) {
                     let (lock, cv) = &*state;
                     let mut guard = lock.lock().unwrap();
-                    if guard.awaiting_id.as_deref() == Some(id) {
+                    if guard.adapter_owner == Some(connection)
+                        && guard.awaiting_id.as_deref() == Some(id)
+                    {
                         // Backward-compatible with an adapter generated by an older daemon: its
                         // terminal receipt is also sufficient context-acceptance evidence.
-                        guard.processing_started_id = Some(id.to_string());
+                        if !guard
+                            .awaiting_receipt_kind
+                            .as_ref()
+                            .is_some_and(InputReceiptKind::is_bus)
+                        {
+                            guard.processing_started_id = Some(id.to_string());
+                        }
+                        guard.awaiting_text = None;
+                        guard.awaiting_receipt_kind = None;
                         guard.delivered_id = Some(id.to_string());
                         if guard
                             .completion_guard
@@ -679,6 +776,8 @@ fn handle_client(
         let mut guard = state.0.lock().unwrap();
         if guard.adapter_owner == Some(connection) {
             guard.model.take();
+            guard.config = Default::default();
+            state.1.notify_all();
         }
     }
 }
@@ -693,204 +792,3 @@ fn agent_update_kind(kind: Option<&str>) -> Option<AgentUpdateKind> {
         _ => None,
     }
 }
-
-const PLUGIN_YAML: &str = r#"name: nexus
-label: Nexus
-kind: platform
-version: 0.1.0
-description: Connect Hermes gateway sessions to the local Nexus daemon.
-author: Egregore
-"#;
-
-const PLUGIN_ADAPTER: &str = r#"from __future__ import annotations
-import asyncio, uuid
-from typing import Any, Optional
-from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
-from gateway.config import Platform, PlatformConfig
-from .bridge_client import get_client
-
-class NexusAdapter(BasePlatformAdapter):
-    def __init__(self, config: PlatformConfig) -> None:
-        super().__init__(config, Platform("nexus"))
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._client = get_client()
-        self._startup_ready = asyncio.Event()
-        self._startup_task: Optional[asyncio.Task] = None
-
-    async def connect(self, is_reconnect: bool = False) -> bool:
-        self._loop = asyncio.get_running_loop()
-        self._startup_ready.clear()
-        self._client.start(self._on_incoming)
-        self._startup_task = asyncio.create_task(self._wait_for_startup_settlement())
-        self._mark_connected()
-        return True
-
-    async def disconnect(self) -> None:
-        if self._startup_task is not None:
-            self._startup_task.cancel()
-            self._startup_task = None
-        self._client.close()
-        self._mark_disconnected()
-
-    def _gateway_startup_is_busy(self) -> bool:
-        # Hermes can auto-resume an interrupted turn after its platform adapter connects. During
-        # that window BasePlatformAdapter has a one-message pending slot: feeding a Nexus turn into
-        # it can replace an earlier turn before either reaches model context. Keep the turn on the
-        # lossless Nexus bridge until startup restore and its adapter-owned processing task settle.
-        handler_owner = getattr(self._message_handler, "__self__", None)
-        restoring = bool(getattr(handler_owner, "_startup_restore_in_progress", False))
-        return restoring or bool(self._active_sessions)
-
-    async def _wait_for_startup_settlement(self) -> None:
-        while self._gateway_startup_is_busy():
-            await asyncio.sleep(0.05)
-        # Require a stable idle observation. The startup restore task and its adapter task are
-        # scheduled independently in Hermes, so a single idle sample can fall between them.
-        await asyncio.sleep(0.10)
-        while self._gateway_startup_is_busy():
-            await asyncio.sleep(0.05)
-        self._startup_ready.set()
-
-    async def send(self, chat_id: str, content: str, reply_to: Any = None, metadata: Any = None) -> SendResult:
-        self._client.agent_update("text", {"text": content})
-        return SendResult(success=True, message_id=uuid.uuid4().hex)
-
-    async def edit_message(self, chat_id: str, message_id: str, content: str, finalize: bool = False) -> SendResult:
-        self._client.agent_update("text", {"text": content, "message_id": message_id, "finalize": finalize})
-        if finalize:
-            self._client.agent_update("turn_end", {"reason": "gateway_stream_complete", "message_id": message_id})
-        return SendResult(success=True, message_id=message_id)
-
-    async def get_chat_info(self, chat_id: str) -> dict:
-        return {"name": "Nexus", "type": "dm"}
-
-    def _on_incoming(self, msg: dict) -> None:
-        loop = self._loop
-        if loop is None:
-            return
-        asyncio.run_coroutine_threadsafe(self._inject(msg), loop)
-
-    async def on_processing_start(self, event: MessageEvent) -> None:
-        # Hermes has removed this event from its platform queue and is about to
-        # build/run the agent turn. This is the transport settlement boundary.
-        if event.message_id:
-            self._client.processing_started(event.message_id)
-
-    async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
-        # BasePlatformAdapter.handle_message returns as soon as it schedules the
-        # background turn. Acking that future lets the next Nexus message interrupt
-        # Hermes while it is still generating. This hook is the real turn boundary:
-        # it runs after model processing and final platform delivery have settled.
-        if event.message_id:
-            self._client.delivered(event.message_id)
-
-    async def _inject(self, msg: dict) -> None:
-        await self._startup_ready.wait()
-        source = self.build_source(chat_id="nexus", chat_name="Nexus", chat_type="dm", user_id="nexus", user_name="Nexus")
-        await self.handle_message(MessageEvent(text=msg.get("text") or "", message_type=MessageType.TEXT, source=source, message_id=msg.get("id")))
-"#;
-
-const PLUGIN_BRIDGE_CLIENT: &str = r#"from __future__ import annotations
-import json, os, socket, threading, time
-from typing import Callable, Optional
-
-class BridgeClient:
-    def __init__(self, endpoint: str, token: str) -> None:
-        self._endpoint = endpoint
-        self._token = token
-        self._sock: Optional[socket.socket] = None
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._reader: Optional[threading.Thread] = None
-        self._on_incoming: Optional[Callable[[dict], None]] = None
-
-    def start(self, on_incoming: Callable[[dict], None]) -> None:
-        self._on_incoming = on_incoming
-        if self._reader is None:
-            self._reader = threading.Thread(target=self._run, name="nexus-bridge", daemon=True)
-            self._reader.start()
-
-    def _run(self) -> None:
-        buf = b""
-        while not self._stop.is_set():
-            if self._sock is None:
-                self._connect()
-                if self._sock is None:
-                    continue
-                self._send({"t": "subscribe"})
-            try:
-                data = self._sock.recv(65536)
-            except OSError:
-                data = b""
-            if not data:
-                with self._lock:
-                    self._sock = None
-                continue
-            buf += data
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    frame = json.loads(line)
-                except ValueError:
-                    continue
-                if frame.get("t") == "incoming" and self._on_incoming:
-                    self._on_incoming(frame)
-
-    def _connect(self) -> None:
-        while not self._stop.is_set():
-            try:
-                endpoint = self._endpoint
-                if endpoint.startswith("tcp://"):
-                    host, port = endpoint.removeprefix("tcp://").rsplit(":", 1)
-                    s = socket.create_connection((host, int(port)))
-                else:
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.connect(endpoint)
-                with self._lock:
-                    self._sock = s
-                return
-            except OSError:
-                time.sleep(1.0)
-
-    def _send(self, frame: dict) -> None:
-        frame["token"] = self._token
-        data = (json.dumps(frame) + "\n").encode()
-        with self._lock:
-            if self._sock is None:
-                return
-            try:
-                self._sock.sendall(data)
-            except OSError:
-                self._sock = None
-
-    def delivered(self, msg_id: str) -> None:
-        self._send({"t": "delivered", "id": msg_id})
-
-    def processing_started(self, msg_id: str) -> None:
-        self._send({"t": "processing_started", "id": msg_id})
-
-    def agent_update(self, kind: str, data: dict) -> None:
-        self._send({"t": "agent_update", "kind": kind, "data": data})
-
-    def close(self) -> None:
-        self._stop.set()
-        with self._lock:
-            if self._sock is not None:
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
-                self._sock = None
-
-_client: Optional[BridgeClient] = None
-
-def get_client() -> BridgeClient:
-    global _client
-    if _client is None:
-        endpoint = os.environ["NEXUS_HERMES_BRIDGE_SOCKET"]
-        token = os.environ["NEXUS_HERMES_BRIDGE_TOKEN"]
-        _client = BridgeClient(endpoint, token)
-    return _client
-"#;

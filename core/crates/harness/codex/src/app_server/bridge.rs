@@ -26,19 +26,102 @@ use std::time::{Duration, SystemTime};
 use nexus_common::RuntimeProcessIds;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
+use nexus_harness_core::HookDecisionPort;
 use nexus_store::Store;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use super::approvals::AutoApprove;
+use super::approvals::{ApprovalHandler, BrokeredApprovals};
 use super::client::CodexAppServerClient;
-use super::forwarder::{spawn_codex_forwarder_scoped, CodexThreadScope, CodexToolObservationSink};
+use super::forwarder::{
+    spawn_codex_forwarder_with_child_observer, CodexChildObserver, CodexThreadScope,
+    CodexToolObservationSink,
+};
 use super::jsonrpc::CodexRpcError;
+use super::policy::CodexPolicy;
+use super::questions::QuestionPort;
 use super::supervisor::{resolve_machine_codex_home_from_env, CodexAppServer, SupervisorOpts};
 use super::transport::CodexAppServerTransport;
 use super::turn_completion::CodexTurnTracker;
 use crate::storage::{CodexRuntimeLaunch, CodexRuntimeStateRepo};
+
+/// Base timeout floor for normal/small Codex rollouts (matches `jsonrpc::REQUEST_TIMEOUT`).
+pub const ADAPTIVE_RESUME_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard upper cap for the adaptive `thread/resume` RPC timeout.
+pub const ADAPTIVE_RESUME_MAX_TIMEOUT: Duration = Duration::from_secs(240);
+/// Startup headroom added to the outer revive attempt timeout when scaling for a large rollout,
+/// covering `codex app-server` boot + `initialize` before `thread/resume` begins.
+const ADAPTIVE_ATTEMPT_STARTUP_HEADROOM: Duration = Duration::from_secs(15);
+/// Hard upper cap for the outer adaptive startup-revive attempt timeout.
+pub const ADAPTIVE_ATTEMPT_MAX_TIMEOUT: Duration = Duration::from_secs(270);
+/// Rollouts up to 64 MiB stay on the fast base timeout without extension.
+const ADAPTIVE_RESUME_FREE_BYTES: u64 = 64 * 1024 * 1024;
+/// Extra timeout granted per 16 MiB of rollout data above `ADAPTIVE_RESUME_FREE_BYTES`.
+const ADAPTIVE_RESUME_BYTES_PER_EXTRA_SEC: u64 = 16 * 1024 * 1024;
+
+fn adaptive_extra_for_rollout_bytes(rollout_bytes: Option<u64>) -> Duration {
+    let Some(bytes) = rollout_bytes else {
+        return Duration::ZERO;
+    };
+    let excess = bytes.saturating_sub(ADAPTIVE_RESUME_FREE_BYTES);
+    if excess == 0 {
+        return Duration::ZERO;
+    }
+    let extra_secs = excess.div_ceil(ADAPTIVE_RESUME_BYTES_PER_EXTRA_SEC);
+    Duration::from_secs(extra_secs)
+}
+
+/// Compute the adaptive `thread/resume` RPC timeout for a rollout of `rollout_bytes`.
+pub fn adaptive_resume_timeout_for_rollout_bytes(
+    base: Duration,
+    rollout_bytes: Option<u64>,
+) -> Duration {
+    let extra = adaptive_extra_for_rollout_bytes(rollout_bytes);
+    if extra.is_zero() {
+        return base;
+    }
+    let cap = ADAPTIVE_RESUME_MAX_TIMEOUT.max(base);
+    base.saturating_add(extra).min(cap)
+}
+
+/// Compute the adaptive outer startup-revive attempt timeout for a rollout of `rollout_bytes`.
+///
+/// Missing or small rollouts (`<= 64 MiB`) stay at the exact `base` timeout. Larger rollouts
+/// receive the same proportional extension as `thread/resume` plus bounded app-server startup
+/// headroom, capped at [`ADAPTIVE_ATTEMPT_MAX_TIMEOUT`] (or `base` if higher).
+pub fn adaptive_revive_attempt_timeout_for_rollout_bytes(
+    base: Duration,
+    rollout_bytes: Option<u64>,
+) -> Duration {
+    let extra = adaptive_extra_for_rollout_bytes(rollout_bytes);
+    if extra.is_zero() {
+        return base;
+    }
+    let cap = ADAPTIVE_ATTEMPT_MAX_TIMEOUT.max(base);
+    base.saturating_add(extra)
+        .saturating_add(ADAPTIVE_ATTEMPT_STARTUP_HEADROOM)
+        .min(cap)
+}
+
+fn adaptive_resume_timeout_for_rollout(base: Duration, rollout_path: Option<&Path>) -> Duration {
+    let rollout_bytes = rollout_path
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len());
+    adaptive_resume_timeout_for_rollout_bytes(base, rollout_bytes)
+}
+
+async fn wait_for_owned_child_exit(server: &mut CodexAppServer) {
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        if server.owned_child_alive() == Some(false) {
+            return;
+        }
+        tick.tick().await;
+    }
+}
 
 /// Deferred persistence after successful thread discovery/binding. The bridge schedules the
 /// returned future without blocking launch-time registration and orders its writes with rebind.
@@ -48,6 +131,41 @@ pub type ThreadDiscovered = Arc<
         + Sync
         + 'static,
 >;
+
+/// Owned Codex app-server + resumed client built outside `LifecycleGate` and NOT yet published in
+/// `CodexBridge::handles` or `CodexAppServerTransport`.
+pub struct UnpublishedCodexBridge {
+    server: CodexAppServer,
+    client: Arc<CodexAppServerClient>,
+    owner: CodexTurnTracker,
+    thread_id: String,
+    rollout_root: PathBuf,
+    rollout_path: Option<PathBuf>,
+    socket: PathBuf,
+    events: Arc<dyn EventSink>,
+    tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    approvals: Option<Arc<dyn HookDecisionPort>>,
+    questions: Option<QuestionPort>,
+    child_observer: Option<Arc<dyn CodexChildObserver>>,
+    on_thread_discovered: Option<ThreadDiscovered>,
+    runtime_store: Option<Arc<Store>>,
+}
+
+impl UnpublishedCodexBridge {
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Whether this unpublished bridge adopted an existing live app-server rather than spawning a new one.
+    pub fn adopted_existing(&self) -> bool {
+        self.server.adopted_existing()
+    }
+
+    pub async fn dispose_loser(self) {
+        self.owner.revoke_owner();
+        let _ = tokio::time::timeout(Duration::from_secs(7), self.server.shutdown()).await;
+    }
+}
 
 /// Optional behavior for [`CodexBridge::launch_with_options`].
 #[derive(Clone, Default)]
@@ -82,6 +200,21 @@ pub struct BridgeLaunchOptions {
     /// The bridge passes this to the app-server forwarder. It does not alter visible
     /// `agent.update` rows or turn delivery.
     pub tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    /// Operator decision port for native approval requests (T-473): command, file-change and
+    /// permission approvals are put to the operator (Lens) through it. `None` declines every
+    /// approval fail-closed; nothing is auto-accepted.
+    pub approvals: Option<Arc<dyn HookDecisionPort>>,
+    /// Operator question port for synchronous Codex questions (T-465). `None` keeps the legacy
+    /// question response.
+    pub questions: Option<QuestionPort>,
+    /// Codex-native launch arguments (T-473). Together with the `config.toml` of the Codex home
+    /// this bridge actually uses for the session, they decide who owns the thread's approval and
+    /// sandbox policy ([`CodexPolicy::resolve`]): without an explicit user policy the thread
+    /// keeps today's never-ask overrides; a user policy is carried explicitly on start/resume and
+    /// never widened.
+    pub launch_args: Vec<String>,
+    /// Optional systemd `MemoryHigh` / `MemoryMax` scope limits applied when spawning `codex app-server`.
+    pub memory_limits: nexus_common::ScopeMemoryLimits,
 }
 
 /// Live codex app-server resources for one headed session.
@@ -168,6 +301,22 @@ impl BindingAttempt {
         }))
     }
 
+    fn for_published(
+        transport: CodexAppServerTransport,
+        session: SessionId,
+        handle: Arc<()>,
+        owner: CodexTurnTracker,
+        lifecycle: Arc<Lifecycle>,
+    ) -> Self {
+        Self(Arc::new(AttemptInner {
+            transport,
+            session,
+            owner,
+            handle,
+            lifecycle,
+        }))
+    }
+
     fn is_current(&self) -> bool {
         self.0
             .transport
@@ -199,17 +348,91 @@ impl BindingAttempt {
     }
 }
 
+fn retire_handle(mut h: Handle) {
+    if let Some(f) = h.forwarder.take() {
+        f.abort();
+    }
+    h.lifecycle.retire(h.server);
+}
+
 fn stale_binding() -> CodexRpcError {
     CodexRpcError::Connect("captured Codex binding attempt was revoked or replaced".into())
+}
+
+/// Resolve policy ownership against the `config.toml` of the Codex home the app-server uses.
+fn resolve_home_policy(home: &Path, launch_args: &[String]) -> CodexPolicy {
+    let config = std::fs::read_to_string(home.join("config.toml")).ok();
+    CodexPolicy::resolve(config.as_deref(), launch_args)
+}
+
+/// Refuse a launch whose selected policy cannot be carried faithfully, before any app-server
+/// thread is created or resumed (T-473).
+fn refuse_unsupported(policy: CodexPolicy) -> Result<CodexPolicy, CodexRpcError> {
+    match policy {
+        CodexPolicy::Unsupported { reason } => Err(CodexRpcError::Connect(format!(
+            "refusing headed Codex launch: {reason}"
+        ))),
+        other => Ok(other),
+    }
+}
+
+fn resolve_opts_codex_home(
+    opts: &SupervisorOpts,
+    known_thread_id: Option<&str>,
+    resume_homes: &[PathBuf],
+) -> Result<PathBuf, CodexRpcError> {
+    let canonical = match opts.codex_home.clone() {
+        Some(home) => home,
+        None => resolve_machine_codex_home_from_env(&opts.session_dir)
+            .map_err(CodexRpcError::Connect)?,
+    };
+    let Some(tid) = known_thread_id else {
+        return Ok(canonical);
+    };
+    resolve_resume_codex_home(&opts.session_dir, &canonical, resume_homes, tid)
+        .map_err(|e| {
+            CodexRpcError::Connect(format!("migrate codex rollout for thread {tid}: {e}"))
+        })?
+        .ok_or_else(|| {
+            CodexRpcError::Connect(format!(
+                "cannot resume codex thread {tid}: no rollout found"
+            ))
+        })
+}
+
+async fn persist_codex_launch_row(
+    store: &Store,
+    session: &SessionId,
+    thread_id: Option<&str>,
+    server: &CodexAppServer,
+    socket: &Path,
+) -> Result<(), CodexRpcError> {
+    CodexRuntimeStateRepo::new(store)
+        .upsert_launch(CodexRuntimeLaunch {
+            runtime_id: session.clone(),
+            codex_thread_id: thread_id.map(str::to_string),
+            codex_home: server.codex_home.clone(),
+            app_server_sock: socket.to_path_buf(),
+            app_server_pid: server.child.as_ref().and_then(|c| c.id()),
+            mcp_sidecar_pids_json: None,
+            app_server_adopted: server.child.is_none(),
+        })
+        .await
+        .map_err(|e| {
+            CodexRpcError::Connect(format!(
+                "persist codex runtime launch state for {session}: {e}"
+            ))
+        })
 }
 
 fn defer_thread_persistence(attempt: BindingAttempt, callback: ThreadDiscovered, thread: String) {
     tokio::spawn(async move {
         let _guard = attempt.0.lifecycle.enter().await;
-        if !attempt
-            .0
-            .transport
-            .owns_binding(&attempt.0.session, &attempt.0.owner)
+        if attempt.0.owner.is_revoked()
+            || !attempt
+                .0
+                .transport
+                .owns_binding(&attempt.0.session, &attempt.0.owner)
         {
             return;
         }
@@ -226,6 +449,22 @@ pub struct CodexBridge {
     handles: Arc<Mutex<HashMap<SessionId, Handle>>>,
     transport: CodexAppServerTransport,
     lifecycles: Arc<Mutex<HashMap<SessionId, Weak<Lifecycle>>>>,
+    /// Policy resolved for each session's latest launch against the Codex home it uses (T-473).
+    policies: Arc<Mutex<HashMap<SessionId, CodexPolicy>>>,
+    /// Optional observer notified of child-thread subagent lifecycle transitions.
+    child_observer: Arc<Mutex<Option<Arc<dyn CodexChildObserver>>>>,
+}
+
+/// The transport can inspect this bridge's exact child without keeping the bridge alive.
+#[derive(Clone, Default)]
+pub(super) struct OwnedChildren(Weak<Mutex<HashMap<SessionId, Handle>>>);
+
+impl OwnedChildren {
+    pub(super) fn alive(&self, session: &SessionId) -> Option<bool> {
+        let handles = self.0.upgrade()?;
+        let mut handles = handles.lock().unwrap();
+        handles.get_mut(session)?.server.owned_child_alive()
+    }
 }
 
 impl Default for CodexBridge {
@@ -237,11 +476,42 @@ impl Default for CodexBridge {
 impl CodexBridge {
     /// Create an empty bridge with a shared [`CodexAppServerTransport`].
     pub fn new() -> CodexBridge {
+        let handles = Arc::new(Mutex::new(HashMap::new()));
+        let transport =
+            CodexAppServerTransport::with_owned_children(OwnedChildren(Arc::downgrade(&handles)));
         CodexBridge {
-            handles: Arc::new(Mutex::new(HashMap::new())),
-            transport: CodexAppServerTransport::new(),
+            handles,
+            transport,
             lifecycles: Arc::new(Mutex::new(HashMap::new())),
+            policies: Arc::new(Mutex::new(HashMap::new())),
+            child_observer: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attach an observer for child-thread subagent lifecycle changes across every forwarder
+    /// spawned by this bridge.
+    pub fn set_child_observer(&self, observer: Arc<dyn CodexChildObserver>) {
+        *self.child_observer.lock().unwrap() = Some(observer);
+    }
+
+    /// The approval/sandbox policy the latest launch of `session` resolved (T-473), for the
+    /// headed TUI attached to the same app-server. `None` before any launch.
+    pub fn launch_policy(&self, session: &SessionId) -> Option<CodexPolicy> {
+        self.policies.lock().unwrap().get(session).copied()
+    }
+
+    fn record_policy(
+        &self,
+        session: &SessionId,
+        home: &Path,
+        launch_args: &[String],
+    ) -> CodexPolicy {
+        let policy = resolve_home_policy(home, launch_args);
+        self.policies
+            .lock()
+            .unwrap()
+            .insert(session.clone(), policy);
+        policy
     }
 
     /// Clone the inject transport so routing code can deliver turns to discovered codex threads.
@@ -265,6 +535,10 @@ impl CodexBridge {
         self.handles.lock().unwrap().contains_key(session)
     }
 
+    pub fn tracked_sessions(&self) -> Vec<SessionId> {
+        self.handles.lock().unwrap().keys().cloned().collect()
+    }
+
     /// Return the current app-server process ledger for a live handle this bridge spawned.
     pub fn process_ledger(&self, session: &SessionId) -> Option<RuntimeProcessIds> {
         self.handles
@@ -280,13 +554,32 @@ impl CodexBridge {
         let mut handles = self.handles.lock().unwrap();
         self.transport.unbind(session);
         self.transport.unmark_live(session);
-        let Some(mut handle) = handles.remove(session) else {
+        let Some(handle) = handles.remove(session) else {
             return false;
         };
-        if let Some(forwarder) = handle.forwarder.take() {
-            forwarder.abort();
+        retire_handle(handle);
+        true
+    }
+
+    /// Remove one session and await bounded shutdown/reap of its app-server subprocess so daemon
+    /// shutdown never exits while a child app-server process group is still alive.
+    pub async fn kill_and_wait(&self, session: &SessionId) -> bool {
+        let handle = {
+            let mut handles = self.handles.lock().unwrap();
+            self.transport.unbind(session);
+            self.transport.unmark_live(session);
+            handles.remove(session)
+        };
+        let Some(mut handle) = handle else {
+            return false;
+        };
+        if let Some(f) = handle.forwarder.take() {
+            f.abort();
         }
-        handle.lifecycle.retire(handle.server);
+        let done = CancellationToken::new();
+        *handle.lifecycle.retirement.lock().unwrap() = Some(done.clone());
+        let _done = RetirementDone(done);
+        let _ = tokio::time::timeout(Duration::from_secs(7), handle.server.shutdown()).await;
         true
     }
 
@@ -302,11 +595,8 @@ impl CodexBridge {
         }
         self.transport.unbind(session);
         self.transport.unmark_live(session);
-        if let Some(mut handle) = handles.remove(session) {
-            if let Some(forwarder) = handle.forwarder.take() {
-                forwarder.abort();
-            }
-            handle.lifecycle.retire(handle.server);
+        if let Some(handle) = handles.remove(session) {
+            retire_handle(handle);
         }
     }
 
@@ -316,12 +606,9 @@ impl CodexBridge {
         let mut handles = self.handles.lock().unwrap();
         let count = handles.len();
         self.transport.unbind_all();
-        for (session, mut handle) in handles.drain() {
+        for (session, handle) in handles.drain() {
             self.transport.unmark_live(&session);
-            if let Some(forwarder) = handle.forwarder.take() {
-                forwarder.abort();
-            }
-            handle.lifecycle.retire(handle.server);
+            retire_handle(handle);
         }
         count
     }
@@ -339,6 +626,252 @@ impl CodexBridge {
     ) -> Result<PathBuf, CodexRpcError> {
         self.launch_with_options(session, opts, events, BridgeLaunchOptions::default())
             .await
+    }
+
+    /// Recommend the outer revive attempt timeout for resuming `thread_id`, scaling above `base`
+    /// only when the persisted rollout exceeds the small-session threshold (64 MiB). Read-only:
+    /// never migrates or modifies rollout files on disk.
+    pub fn recommended_revive_timeout(
+        &self,
+        base: Duration,
+        state_dir: &str,
+        session: &SessionId,
+        thread_id: &str,
+        resume_codex_homes: &[PathBuf],
+    ) -> Duration {
+        let session_dir = PathBuf::from(state_dir)
+            .join("codex-sessions")
+            .join(session.0.as_str());
+        let canonical_home = resolve_machine_codex_home_from_env(&session_dir).ok();
+        recommended_revive_timeout_in(
+            base,
+            &session_dir,
+            canonical_home.as_deref(),
+            thread_id,
+            resume_codex_homes,
+        )
+    }
+
+    /// Phase 2 (outside `LifecycleGate`): start app-server, connect, and resume `known_thread_id`
+    /// without inserting into `self.handles` or `self.transport`.
+    pub async fn spawn_unpublished_revive(
+        &self,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+    ) -> Result<UnpublishedCodexBridge, CodexRpcError> {
+        self.spawn_unpublished_revive_with_timeout_base(
+            opts,
+            events,
+            options,
+            ADAPTIVE_RESUME_BASE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Phase 2 (outside `LifecycleGate`) with an explicit base timeout floor for adaptive
+    /// `thread/resume` scaling.
+    pub async fn spawn_unpublished_revive_with_timeout_base(
+        &self,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+        base_timeout: Duration,
+    ) -> Result<UnpublishedCodexBridge, CodexRpcError> {
+        self.unpublished_revive_with_timeout_base_inner(opts, events, options, base_timeout, false)
+            .await?
+            .ok_or_else(|| CodexRpcError::Connect("codex app-server failed to start".into()))
+    }
+
+    /// Phase 2 (outside `LifecycleGate`) in adopt-only mode: adopts an already-running
+    /// app-server at `opts.session_dir/codex.sock` and resumes `known_thread_id` without ever
+    /// spawning a replacement `codex app-server` subprocess.
+    ///
+    /// Returns `Ok(None)` immediately when no live upstream app-server can be adopted, before any
+    /// subprocess spawn or `thread/resume` RPC.
+    pub async fn adopt_unpublished_revive_with_timeout_base(
+        &self,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+        base_timeout: Duration,
+    ) -> Result<Option<UnpublishedCodexBridge>, CodexRpcError> {
+        self.unpublished_revive_with_timeout_base_inner(opts, events, options, base_timeout, true)
+            .await
+    }
+
+    async fn unpublished_revive_with_timeout_base_inner(
+        &self,
+        mut opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+        base_timeout: Duration,
+        adopt_only: bool,
+    ) -> Result<Option<UnpublishedCodexBridge>, CodexRpcError> {
+        let tid = options.known_thread_id.ok_or_else(|| {
+            CodexRpcError::Connect("unpublished codex revive requires known_thread_id".into())
+        })?;
+        let resume_cwd = opts
+            .cwd
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .map(str::to_owned);
+        let (home, policy, mut server) = if adopt_only {
+            let Some(mut server) = CodexAppServer::adopt_existing_only(&opts).await? else {
+                return Ok(None);
+            };
+            let home = resolve_opts_codex_home(&opts, Some(&tid), &options.resume_codex_homes)?;
+            server.codex_home = home.clone();
+            let policy = refuse_unsupported(resolve_home_policy(&home, &options.launch_args))?;
+            (home, policy, server)
+        } else {
+            let home = resolve_opts_codex_home(&opts, Some(&tid), &options.resume_codex_homes)?;
+            opts.codex_home = Some(home.clone());
+            // Validate policy before spawning any app-server subprocess.
+            let policy = refuse_unsupported(resolve_home_policy(&home, &options.launch_args))?;
+            let server = CodexAppServer::start_with_memory_limits(opts, &options.memory_limits).await?;
+            (home, policy, server)
+        };
+        let rollout_root = home.join("sessions");
+        let rollout_path = rollout_with_thread_id(&rollout_root, &tid);
+        let resume_timeout = adaptive_resume_timeout_for_rollout(
+            base_timeout.max(ADAPTIVE_RESUME_BASE_TIMEOUT),
+            rollout_path.as_deref(),
+        );
+        let socket = server.socket().to_path_buf();
+        let owner = self
+            .transport
+            .create_unpublished_owner(Some(tid.clone()), options.model_reporting);
+        let resume_fut = async {
+            let c = Arc::new(
+                CodexAppServerClient::connect_with_tracker(&socket, "nexus-bridge", owner.clone())
+                    .await?,
+            );
+            let before = owner.native_revision();
+            let resume = c
+                .thread_resume_with_policy_timeout(
+                    &tid,
+                    resume_cwd.as_deref(),
+                    policy,
+                    resume_timeout,
+                )
+                .await?;
+            seed_resumed_owner(&owner, &tid, &resume, before)?;
+            Ok::<_, CodexRpcError>(c)
+        };
+        let client = match tokio::select! {
+            biased;
+            _ = wait_for_owned_child_exit(&mut server) => {
+                Err(CodexRpcError::Connect(
+                    "Codex app-server exited during thread/resume".into(),
+                ))
+            }
+            result = resume_fut => result,
+        } {
+            Ok(c) => c,
+            Err(err) => {
+                owner.revoke_owner();
+                server.shutdown().await;
+                return Err(err);
+            }
+        };
+        Ok(Some(UnpublishedCodexBridge {
+            server,
+            client,
+            owner,
+            thread_id: tid,
+            rollout_root,
+            rollout_path,
+            socket,
+            events,
+            tool_observations: options.tool_observations,
+            approvals: options.approvals,
+            questions: options.questions.clone(),
+            child_observer: self.child_observer.lock().unwrap().clone(),
+            on_thread_discovered: options.on_thread_discovered,
+            runtime_store: options.runtime_store,
+        }))
+    }
+
+    /// Phase 3 (under `LifecycleGate`): atomically publish into `self.handles` and `self.transport`.
+    pub async fn publish_revive(
+        &self,
+        session: SessionId,
+        u: UnpublishedCodexBridge,
+    ) -> Result<(), CodexRpcError> {
+        let pid = u.server.process_ledger().map(|ids| ids.os_pid);
+        u.owner.set_rollout_source(
+            &u.thread_id,
+            Some(u.rollout_root.clone()),
+            u.rollout_path.clone(),
+        );
+        if let Some(store) = &u.runtime_store {
+            let repo = CodexRuntimeStateRepo::new(store);
+            let _ =
+                persist_codex_launch_row(store, &session, Some(&u.thread_id), &u.server, &u.socket)
+                    .await;
+            let _ = repo
+                .set_thread(&session, &u.thread_id, u.rollout_path)
+                .await;
+        }
+        let forwarder = spawn_codex_forwarder_with_child_observer(
+            session.clone(),
+            u.client.clone(),
+            u.events,
+            Arc::new(BrokeredApprovals::new(u.approvals)),
+            u.owner.clone(),
+            u.tool_observations,
+            CodexThreadScope::bound(u.thread_id.clone(), Some(u.rollout_root)),
+            u.questions.map(|q| q.config_for(&session)),
+            u.child_observer,
+        );
+        let lifecycle = self.lifecycle(&session);
+        let identity = Arc::new(());
+        let owner = u.owner.clone();
+        let old = {
+            let mut handles = self.handles.lock().unwrap();
+            match pid {
+                Some(p) => self.transport.mark_live_with_pid(session.clone(), p),
+                None => self.transport.mark_live(session.clone()),
+            }
+            if !self.transport.publish_unpublished_binding(
+                &session,
+                &owner,
+                u.client,
+                u.thread_id.clone(),
+            ) {
+                forwarder.abort();
+                drop(handles);
+                owner.revoke_owner();
+                u.server.shutdown().await;
+                return Err(stale_binding());
+            }
+            handles.insert(
+                session.clone(),
+                Handle {
+                    identity: identity.clone(),
+                    lifecycle: lifecycle.clone(),
+                    server: u.server,
+                    forwarder: Some(forwarder),
+                    thread_id: Some(u.thread_id.clone()),
+                    socket: u.socket,
+                },
+            )
+        };
+        if let Some(old) = old {
+            retire_handle(old);
+        }
+        if let Some(cb) = u.on_thread_discovered {
+            let attempt = BindingAttempt::for_published(
+                self.transport(),
+                session,
+                identity,
+                owner,
+                lifecycle,
+            );
+            defer_thread_persistence(attempt, cb, u.thread_id);
+        }
+        Ok(())
     }
 
     /// Start the app-server data plane for `session` with optional revive/persistence behavior.
@@ -362,48 +895,19 @@ impl CodexBridge {
             force_fresh_app_server,
             create_thread_if_missing,
             tool_observations,
+            approvals: approval_port,
+            questions,
+            launch_args,
+            memory_limits,
         } = options;
+        let approvals: Arc<dyn ApprovalHandler> = Arc::new(BrokeredApprovals::new(approval_port));
+        let child_observer = self.child_observer.lock().unwrap().clone();
         let await_binding = known_thread_id.is_some();
 
-        let canonical_home = match opts.codex_home.clone() {
-            Some(home) => home,
-            None => resolve_machine_codex_home_from_env(&opts.session_dir)
-                .map_err(CodexRpcError::Connect)?,
-        };
-
-        if let Some(thread_id) = known_thread_id.as_deref() {
-            let Some(home) = resolve_resume_codex_home(
-                &opts.session_dir,
-                &canonical_home,
-                &resume_codex_homes,
-                thread_id,
-            )
-            .map_err(|error| {
-                CodexRpcError::Connect(format!(
-                    "migrate codex rollout for thread {thread_id}: {error}"
-                ))
-            })?
-            else {
-                return Err(CodexRpcError::Connect(format!(
-                    "cannot resume codex thread {thread_id}: no rollout found under explicit resume homes, CODEX_HOME, ~/.codex, or Nexus codex session homes"
-                )));
-            };
-            tracing::info!(
-                target: "nexus::codex_bridge",
-                session = %session,
-                thread_id = %thread_id,
-                codex_home = %home.display(),
-                "codex bridge: resolved existing codex home for thread resume"
-            );
-            opts.codex_home = Some(home);
-        } else if opts.codex_home.is_none() {
-            opts.codex_home = Some(canonical_home);
-        }
-        let rollout_root = opts
-            .codex_home
-            .clone()
-            .unwrap_or_else(|| opts.session_dir.join("codex-home"))
-            .join("sessions");
+        let home = resolve_opts_codex_home(&opts, known_thread_id.as_deref(), &resume_codex_homes)?;
+        opts.codex_home = Some(home.clone());
+        let policy = refuse_unsupported(self.record_policy(&session, &home, &launch_args))?;
+        let rollout_root = home.join("sessions");
         let resume_cwd = opts.cwd.clone();
 
         let existing_handle = {
@@ -463,11 +967,16 @@ impl CodexBridge {
                         attempt.clone(),
                         session.clone(),
                         sock_path.clone(),
+                        rollout_root.clone(),
                         resume_cwd,
                         on_thread_discovered,
                         runtime_store,
                         events,
                         tool_observations,
+                        approvals,
+                        policy,
+                        questions.clone(),
+                        child_observer.clone(),
                     )
                     .await?;
                 } else {
@@ -485,6 +994,10 @@ impl CodexBridge {
                             runtime_store,
                             events,
                             tool_observations,
+                            approvals,
+                            policy,
+                            questions.clone(),
+                            child_observer.clone(),
                         )
                         .await?;
                     } else {
@@ -502,6 +1015,10 @@ impl CodexBridge {
                             runtime_store,
                             events,
                             tool_observations,
+                            approvals,
+                            policy,
+                            questions.clone(),
+                            child_observer.clone(),
                         );
                     }
                 }
@@ -554,7 +1071,7 @@ impl CodexBridge {
             }
         }
         let server = tokio::select! {
-            server = CodexAppServer::start(opts) => server?,
+            server = CodexAppServer::start_with_memory_limits(opts, &memory_limits) => server?,
             _ = attempt.0.owner.revoked() => return Err(stale_binding()),
         };
         if !attempt.is_current() {
@@ -569,23 +1086,17 @@ impl CodexBridge {
             "codex bridge: app-server ready"
         );
         if let Some(store) = &runtime_store {
-            let launch = CodexRuntimeLaunch {
-                runtime_id: session.clone(),
-                codex_thread_id: known_thread_id.clone(),
-                codex_home: server.codex_home.clone(),
-                app_server_sock: sock_path.clone(),
-                app_server_pid: server.child.as_ref().and_then(|child| child.id()),
-                mcp_sidecar_pids_json: None,
-                app_server_adopted: server.child.is_none(),
-            };
-            if let Err(e) = CodexRuntimeStateRepo::new(store)
-                .upsert_launch(launch)
-                .await
+            if let Err(e) = persist_codex_launch_row(
+                store,
+                &session,
+                known_thread_id.as_deref(),
+                &server,
+                &sock_path,
+            )
+            .await
             {
                 server.shutdown().await;
-                return Err(CodexRpcError::Connect(format!(
-                    "persist codex runtime launch state for {session}: {e}"
-                )));
+                return Err(e);
             }
         }
 
@@ -631,11 +1142,16 @@ impl CodexBridge {
                 attempt.clone(),
                 session.clone(),
                 sock_path.clone(),
+                rollout_root.clone(),
                 resume_cwd,
                 on_thread_discovered,
                 runtime_store,
                 events,
                 tool_observations,
+                approvals,
+                policy,
+                questions.clone(),
+                child_observer.clone(),
             )
             .await
             {
@@ -656,6 +1172,10 @@ impl CodexBridge {
                 runtime_store,
                 events,
                 tool_observations,
+                approvals,
+                policy,
+                questions.clone(),
+                child_observer.clone(),
             )
             .await
             {
@@ -677,6 +1197,10 @@ impl CodexBridge {
                 runtime_store,
                 events,
                 tool_observations,
+                approvals,
+                policy,
+                questions.clone(),
+                child_observer,
             );
         }
 
@@ -694,11 +1218,8 @@ impl CodexBridge {
         }
         self.transport.unbind(session);
         self.transport.unmark_live(session);
-        if let Some(mut handle) = handles.remove(session) {
-            if let Some(forwarder) = handle.forwarder.take() {
-                forwarder.abort();
-            }
-            handle.lifecycle.retire(handle.server);
+        if let Some(handle) = handles.remove(session) {
+            retire_handle(handle);
         }
     }
 }
@@ -710,11 +1231,16 @@ async fn create_and_bind_thread(
     attempt: BindingAttempt,
     session: SessionId,
     socket: PathBuf,
+    rollout_root: PathBuf,
     cwd: Option<PathBuf>,
     on_thread_discovered: Option<ThreadDiscovered>,
     runtime_store: Option<Arc<Store>>,
     events: Arc<dyn EventSink>,
     tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    approvals: Arc<dyn ApprovalHandler>,
+    policy: CodexPolicy,
+    questions: Option<QuestionPort>,
+    child_observer: Option<Arc<dyn CodexChildObserver>>,
 ) -> Result<String, CodexRpcError> {
     if !attempt.is_current() {
         return Err(stale_binding());
@@ -730,9 +1256,13 @@ async fn create_and_bind_thread(
     );
     let before_start = attempt.0.owner.native_revision();
     let thread_id = attempt
-        .setup(client.thread_start_in(cwd.as_deref().and_then(Path::to_str)))
+        .setup(client.thread_start_with_policy(cwd.as_deref().and_then(Path::to_str), policy))
         .await?;
     attempt.0.owner.seed_idle(&thread_id, before_start);
+    attempt
+        .0
+        .owner
+        .set_rollout_source(&thread_id, Some(rollout_root.clone()), None);
 
     if !attempt.is_current() {
         return Err(stale_binding());
@@ -748,16 +1278,16 @@ async fn create_and_bind_thread(
                 ))
             })?;
     }
-    // A freshly created thread has no rollout yet and this path knows no rollout root: foreign
-    // threads stay unresolved here, never parent.
-    let forwarder = spawn_codex_forwarder_scoped(
+    let forwarder = spawn_codex_forwarder_with_child_observer(
         session.clone(),
         client.clone(),
         events,
-        Arc::new(AutoApprove),
+        approvals,
         attempt.0.owner.clone(),
         tool_observations,
-        CodexThreadScope::bound(thread_id.clone(), None),
+        CodexThreadScope::bound(thread_id.clone(), Some(rollout_root)),
+        questions.map(|q| q.config_for(&session)),
+        child_observer,
     );
     let mut map = handles.lock().unwrap();
     let Some(handle) = map.get_mut(&session) else {
@@ -797,6 +1327,10 @@ fn spawn_binding_task(
     runtime_store: Option<Arc<Store>>,
     events: Arc<dyn EventSink>,
     tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    approvals: Arc<dyn ApprovalHandler>,
+    policy: CodexPolicy,
+    questions: Option<QuestionPort>,
+    child_observer: Option<Arc<dyn CodexChildObserver>>,
 ) {
     tokio::spawn(async move {
         let _lifecycle_guard = lifecycle_guard;
@@ -813,6 +1347,10 @@ fn spawn_binding_task(
             runtime_store,
             events,
             tool_observations,
+            approvals,
+            policy,
+            questions.clone(),
+            child_observer,
         )
         .await
         {
@@ -839,6 +1377,10 @@ async fn bind_thread(
     runtime_store: Option<Arc<Store>>,
     events: Arc<dyn EventSink>,
     tool_observations: Option<Arc<dyn CodexToolObservationSink>>,
+    approvals: Arc<dyn ApprovalHandler>,
+    policy: CodexPolicy,
+    questions: Option<QuestionPort>,
+    child_observer: Option<Arc<dyn CodexChildObserver>>,
 ) -> Result<String, CodexRpcError> {
     let (thread_id, rollout_path) = match known_thread_id {
         Some(id) => {
@@ -888,38 +1430,36 @@ async fn bind_thread(
         cwd = resume_cwd.as_deref().unwrap_or(""),
         "codex bridge: resuming thread for transport bind"
     );
+    let resume_timeout = adaptive_resume_timeout_for_rollout(
+        ADAPTIVE_RESUME_BASE_TIMEOUT,
+        rollout_path.as_deref(),
+    );
     let before_resume = attempt.0.owner.native_revision();
     let resume = attempt
-        .setup(client.thread_resume_in(&thread_id, resume_cwd.as_deref()))
+        .setup(client.thread_resume_with_policy_timeout(
+            &thread_id,
+            resume_cwd.as_deref(),
+            policy,
+            resume_timeout,
+        ))
         .await?;
     if !attempt.is_current() {
         return Err(stale_binding());
     }
-    let resumed_active_turn = resumed_active_turn_id(&resume, &thread_id)?;
-    // The legacy empty-object response is deliberately not idle authority.
-    if resumed_active_turn.is_none()
-        && resume
+    let resumed_active_turn =
+        seed_resumed_owner(&attempt.0.owner, &thread_id, &resume, before_resume)?;
+    let rollout_path = rollout_path.or_else(|| {
+        resume
             .get("thread")
-            .and_then(|thread| thread.get("turns"))
-            .and_then(Value::as_array)
-            .is_some_and(|turns| {
-                turns.iter().all(|turn| {
-                    turn.get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| !id.is_empty())
-                        && matches!(
-                            turn.get("status").and_then(Value::as_str),
-                            Some("completed" | "interrupted" | "failed")
-                        )
-                })
-            })
-    {
-        attempt.0.owner.seed_idle(&thread_id, before_resume);
-    }
-    attempt
-        .0
-        .owner
-        .seed_resume(&thread_id, resumed_active_turn.as_deref(), before_resume);
+            .and_then(|t| t.get("path"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    });
+    attempt.0.owner.set_rollout_source(
+        &thread_id,
+        Some(rollout_root.clone()),
+        rollout_path.clone(),
+    );
     if let Some(store) = &runtime_store {
         if let Err(e) = CodexRuntimeStateRepo::new(store)
             .set_thread(&discovery_session, &thread_id, rollout_path.clone())
@@ -933,14 +1473,16 @@ async fn bind_thread(
             );
         }
     }
-    let forwarder = spawn_codex_forwarder_scoped(
+    let forwarder = spawn_codex_forwarder_with_child_observer(
         discovery_session.clone(),
         client.clone(),
         events,
-        Arc::new(AutoApprove),
+        approvals,
         attempt.0.owner.clone(),
         tool_observations,
         CodexThreadScope::bound(thread_id.clone(), Some(rollout_root.clone())),
+        questions.map(|q| q.config_for(&discovery_session)),
+        child_observer,
     );
 
     let mut map = handles.lock().unwrap();
@@ -984,6 +1526,36 @@ async fn bind_thread(
     Ok(thread_id)
 }
 
+fn seed_resumed_owner(
+    owner: &CodexTurnTracker,
+    thread_id: &str,
+    resume: &Value,
+    before_resume: u64,
+) -> Result<Option<String>, CodexRpcError> {
+    let active = resumed_active_turn_id(resume, thread_id)?;
+    if active.is_none()
+        && resume
+            .get("thread")
+            .and_then(|t| t.get("turns"))
+            .and_then(Value::as_array)
+            .is_some_and(|turns| {
+                turns.iter().all(|t| {
+                    t.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                        && matches!(
+                            t.get("status").and_then(Value::as_str),
+                            Some("completed" | "interrupted" | "failed")
+                        )
+                })
+            })
+    {
+        owner.seed_idle(thread_id, before_resume);
+    }
+    owner.seed_resume(thread_id, active.as_deref(), before_resume);
+    Ok(active)
+}
+
 fn resumed_active_turn_id(
     resume: &Value,
     expected_thread_id: &str,
@@ -1025,6 +1597,67 @@ fn resumed_active_turn_id(
             active.len()
         ))),
     }
+}
+
+fn recommended_revive_timeout_in(
+    base: Duration,
+    session_dir: &Path,
+    canonical_home: Option<&Path>,
+    thread_id: &str,
+    resume_codex_homes: &[PathBuf],
+) -> Duration {
+    let rollout_path = locate_resume_rollout_readonly(
+        session_dir,
+        canonical_home,
+        resume_codex_homes,
+        thread_id,
+    );
+    let rollout_bytes = rollout_path
+        .as_deref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len());
+    adaptive_revive_attempt_timeout_for_rollout_bytes(base, rollout_bytes)
+}
+
+fn locate_resume_rollout_readonly(
+    session_dir: &Path,
+    canonical_home: Option<&Path>,
+    explicit_homes: &[PathBuf],
+    thread_id: &str,
+) -> Option<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut matching_rollout = |home: &Path| {
+        if !seen.insert(home.to_path_buf()) {
+            return None;
+        }
+        rollout_with_thread_id(&home.join("sessions"), thread_id)
+    };
+
+    if let Some(canonical) = canonical_home {
+        if let Some(path) = matching_rollout(canonical) {
+            return Some(path);
+        }
+    }
+    for home in explicit_homes {
+        if let Some(path) = matching_rollout(home) {
+            return Some(path);
+        }
+    }
+    if let Some(codex_sessions_root) = session_dir.parent() {
+        if let Ok(entries) = std::fs::read_dir(codex_sessions_root) {
+            let mut homes = entries
+                .flatten()
+                .map(|entry| entry.path().join("codex-home"))
+                .collect::<Vec<_>>();
+            homes.sort();
+            for home in homes {
+                if let Some(path) = matching_rollout(&home) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[doc(hidden)]
@@ -1417,10 +2050,22 @@ fn rollout_meta_bounded(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(first.trim_end()).ok()
 }
 
-fn rollout_with_thread_id(root: &Path, thread_id: &str) -> Option<PathBuf> {
+pub(super) fn rollout_with_thread_id(root: &Path, thread_id: &str) -> Option<PathBuf> {
     newest_rollout_matching(root, |path| {
         read_thread_id_from_rollout(path).as_deref() == Some(thread_id)
     })
+}
+
+pub(super) fn rollout_file_identity(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("unix:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("generic:{:?}", meta.created().ok())
+    }
 }
 
 fn newest_rollout_matching(root: &Path, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -1473,56 +2118,5 @@ fn newest_rollout_matching(root: &Path, matches: impl Fn(&Path) -> bool) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tempdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-codex-bridge-unit-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos(),
-            tag,
-        ));
-        std::fs::create_dir_all(&dir).expect("create tempdir");
-        dir
-    }
-
-    #[test]
-    fn read_thread_id_from_rollout_reads_first_line_payload_id() {
-        let dir = tempdir("read");
-        let rollout = dir.join("rollout-test.jsonl");
-        std::fs::write(
-            &rollout,
-            "{\"payload\":{\"id\":\"thread-123\"}}\n{\"payload\":{\"id\":\"other\"}}\n",
-        )
-        .expect("write rollout");
-
-        assert_eq!(
-            read_thread_id_from_rollout(&rollout).as_deref(),
-            Some("thread-123")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn newest_rollout_walks_recursively_and_ignores_non_rollouts() {
-        let dir = tempdir("newest");
-        let old_dir = dir.join("a");
-        let new_dir = dir.join("b").join("c");
-        std::fs::create_dir_all(&old_dir).expect("create old dir");
-        std::fs::create_dir_all(&new_dir).expect("create new dir");
-        let old = old_dir.join("rollout-old.jsonl");
-        let new = new_dir.join("rollout-new.jsonl");
-        std::fs::write(&old, "{}\n").expect("write old");
-        std::thread::sleep(Duration::from_millis(5));
-        std::fs::write(dir.join("not-rollout.jsonl"), "{}\n").expect("write ignored");
-        std::thread::sleep(Duration::from_millis(5));
-        std::fs::write(&new, "{}\n").expect("write new");
-
-        assert_eq!(newest_rollout(&dir).as_deref(), Some(new.as_path()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "../../tests/unit/app_server_bridge.rs"]
+mod tests;

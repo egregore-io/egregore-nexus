@@ -18,13 +18,16 @@ describe("public gateway package contract", () => {
     expect(manifest.engines?.node).toBe(">=20");
     expect(manifest.bin?.nexus).toBe("scripts/nexus.mjs");
     expect(manifest.bin?.["nexus-gateway"]).toBe("scripts/nexus-gateway.mjs");
+    expect(manifest.bin?.["nexus-link"]).toBe("scripts/nexus-link.mjs");
     expect(manifest.bin?.["nexus-webui"]).toBe("webconsole/bin/nexus-webui.mjs");
     expect(manifest.dependencies?.["@egregore/nexus-cli"]).toBe(version);
     expect(manifest.files).toEqual([
+      "scripts/sqlite-worker.mjs",
       "dist-gateway/headless.mjs",
       "scripts/gateway-serve-impl.mjs",
       "scripts/gateway-serve.mjs",
       "scripts/nexus-gateway.mjs",
+      "scripts/nexus-link.mjs",
       "scripts/nexus.mjs",
       "webconsole/bin/nexus-webui.mjs",
       "webconsole/lib/lifecycle.mjs",
@@ -48,12 +51,13 @@ describe("public gateway package contract", () => {
     );
     expect(serveSource).toContain("handlePackagedRequest(guardedHandler, req, res)");
     expect(serveSource).toContain(
-      "await attachHeadlessGatewayWs(server, { fetchHandler: guardedHandler })",
+      "await attachHeadlessGatewayWs(server, { fetchHandler: guardedHandler, acp: await gatewayAcpOptions() })",
     );
     expect(serveSource).not.toContain("tsx/cli");
     expect(serveSource).not.toContain("src/server");
     expect(serveSource).not.toContain("spawn(process.execPath");
     expect(serveSource).toContain("await createHeadlessGatewayServer()");
+    expect(serveSource).not.toContain("NEXUS_ACP_CONTEXT_ALIASES");
     expect(serveSource).toContain('join(FRONTEND_DIR, "dist-gateway/headless.mjs")');
     expect(serveSource).toContain('value === "local-operator"');
     expect(serveSource).toContain('value === "remote-human"');

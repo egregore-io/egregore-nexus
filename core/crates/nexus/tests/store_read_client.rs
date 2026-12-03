@@ -743,7 +743,7 @@ async fn read_client_resolves_raw_pty_descriptor_when_endpoint_manifest_exists()
         .pty_attach_descriptor_for_session(&ada.session_id)
         .await
         .unwrap();
-    assert_eq!(descriptor.backend, "raw-pty");
+    assert_eq!(descriptor.backend, "mux");
     assert_eq!(descriptor.argv[0], "nexus");
     assert_eq!(descriptor.argv[1], "terminal-client");
     assert_eq!(descriptor.argv[2], ada.session_id.0);
@@ -807,24 +807,11 @@ async fn read_client_resolves_backend_neutral_pty_attach_descriptor_from_store()
 
         assert_eq!(descriptor, by_session);
         assert_eq!(by_target_session, by_session);
-        assert_eq!(descriptor.backend, "tmux");
-        assert_eq!(descriptor.argv[0], "tmux");
-        assert_eq!(descriptor.argv[1], "-S");
-        assert!(descriptor.argv[2].contains("nexus-tmux-nexus-"));
-        assert_eq!(descriptor.argv[3], "attach");
-        assert_eq!(descriptor.argv[4], "-t");
-        assert_eq!(descriptor.argv[5], tmux_session_name_for_test(&session.0));
-        assert_eq!(
-            descriptor.liveness_argv.as_ref().unwrap(),
-            &vec![
-                "tmux".to_string(),
-                "-S".to_string(),
-                descriptor.argv[2].clone(),
-                "has-session".to_string(),
-                "-t".to_string(),
-                descriptor.argv[5].clone(),
-            ]
-        );
+        assert_eq!(descriptor.backend, "mux");
+        assert_eq!(descriptor.argv[0], "nexus");
+        assert_eq!(descriptor.argv[1], "terminal-client");
+        assert_eq!(descriptor.argv[2], session.0);
+        assert!(descriptor.liveness_argv.is_none());
     }
 }
 
@@ -866,14 +853,9 @@ async fn read_client_prefers_explicit_session_id_over_matching_name_for_attach()
         .await
         .unwrap();
 
-    assert_eq!(
-        descriptor.argv[5],
-        tmux_session_name_for_test(&target.session_id.0)
-    );
-    assert_ne!(
-        descriptor.argv[5],
-        tmux_session_name_for_test(&shadow.session_id.0)
-    );
+    assert_eq!(descriptor.backend, "mux");
+    assert_eq!(descriptor.argv[2], target.session_id.0);
+    assert_ne!(descriptor.argv[2], shadow.session_id.0);
 }
 
 #[tokio::test]
@@ -936,11 +918,9 @@ async fn read_client_resolves_attach_name_to_the_stable_agents_active_runtime() 
     let descriptor = read.pty_attach_descriptor("codex").await.unwrap();
 
     assert_eq!(descriptor.session_id, active_session);
-    assert_eq!(descriptor.backend, "tmux");
-    assert_eq!(
-        descriptor.argv[5],
-        tmux_session_name_for_test(&descriptor.session_id.0)
-    );
+    assert_eq!(descriptor.backend, "mux");
+    assert_eq!(descriptor.argv[1], "terminal-client");
+    assert_eq!(descriptor.argv[2], descriptor.session_id.0);
 }
 
 #[tokio::test]
@@ -1289,20 +1269,10 @@ async fn read_client_prefers_codex_sidecar_tmux_attach_target() {
     );
     let descriptor = read.pty_attach_descriptor("codex").await.unwrap();
 
-    assert_eq!(descriptor.backend, "tmux");
-    assert_eq!(descriptor.argv[2], "/tmp/nexus-explicit-tmux.sock");
-    assert_eq!(descriptor.argv[5], "nexus-explicit-session");
-    assert_eq!(
-        descriptor.liveness_argv.as_ref().unwrap(),
-        &vec![
-            "tmux".to_string(),
-            "-S".to_string(),
-            "/tmp/nexus-explicit-tmux.sock".to_string(),
-            "has-session".to_string(),
-            "-t".to_string(),
-            "nexus-explicit-session".to_string(),
-        ]
-    );
+    assert_eq!(descriptor.backend, "mux");
+    assert_eq!(descriptor.argv[1], "terminal-client");
+    assert_eq!(descriptor.argv[2], codex.session_id.0);
+    assert!(descriptor.liveness_argv.is_none());
 }
 
 #[tokio::test]
@@ -1372,7 +1342,7 @@ async fn read_client_prefers_codex_raw_terminal_manifest_over_sidecar_tmux() {
     );
     let descriptor = read.pty_attach_descriptor("codex").await.unwrap();
 
-    assert_eq!(descriptor.backend, "raw-pty");
+    assert_eq!(descriptor.backend, "mux");
     assert_eq!(descriptor.argv[1], "terminal-client");
     assert_eq!(descriptor.argv[2], codex.session_id.0);
 
@@ -2066,17 +2036,6 @@ async fn read_client_does_not_build_headed_revive_plan_for_non_claude_acp_row() 
     assert!(err.message.contains("headed"));
 }
 
-fn tmux_session_name_for_test(session_id: &str) -> String {
-    let safe: String = session_id
-        .chars()
-        .map(|ch| match ch {
-            '.' | ':' => '-',
-            other => other,
-        })
-        .collect();
-    format!("nexus-{safe}")
-}
-
 #[tokio::test]
 async fn members_hides_dead_agents_unless_include_dead() {
     let state = state().await;
@@ -2133,6 +2092,149 @@ async fn members_hides_dead_agents_unless_include_dead() {
         .expect("audit view includes the dead agent");
     assert_eq!(row.lifecycle_state.as_deref(), Some("dead"));
     assert_eq!(row.dead_reason.as_deref(), Some("revive_exhausted"));
+}
+
+#[tokio::test]
+async fn read_client_attach_and_revive_resolve_agent_names_case_insensitively() {
+    let state = state().await;
+    let theo = state
+        .identity
+        .register(agent("Theo", "ck_theo", hid("codex"), "/work/theo"))
+        .await
+        .unwrap();
+    let aria = state
+        .identity
+        .register(agent("Aria", "ck_aria", hid("codex"), "/work/aria"))
+        .await
+        .unwrap();
+    let sessions = Sessions::new(&state.store);
+    sessions
+        .set_transport(&theo.session_id, "codex-appserver")
+        .await
+        .unwrap();
+    sessions
+        .set_harness_session_id(&theo.session_id, "codex-thread-theo")
+        .await
+        .unwrap();
+    sessions
+        .set_transport(&aria.session_id, "acp")
+        .await
+        .unwrap();
+    sessions
+        .set_harness_session_id(&aria.session_id, "codex-acp-aria")
+        .await
+        .unwrap();
+
+    let read = ReadClient::from_store_with_caller_for_tests(
+        state.store.clone(),
+        "operator",
+        "default",
+        Some("local-operator".into()),
+        None,
+        Tier::Admin,
+    );
+
+    for query in ["theo", "THEO", "Theo"] {
+        let descriptor = read.pty_attach_descriptor(query).await.unwrap();
+        assert_eq!(descriptor.session_id, theo.session_id);
+        assert_eq!(descriptor.backend, "mux");
+        assert_eq!(descriptor.argv[2], theo.session_id.0);
+    }
+
+    AgentRuntimes::new(&state.store)
+        .stop(&theo.session_id.0)
+        .await
+        .unwrap();
+    sessions
+        .set_presence(&theo.session_id, Presence::Offline)
+        .await
+        .unwrap();
+
+    let attach_plan = read.attach_revive_plan("theo").await.unwrap();
+    assert_eq!(attach_plan.session_id, theo.session_id);
+    assert_eq!(attach_plan.name, "Theo");
+    assert_eq!(attach_plan.spawn.name.as_deref(), Some("Theo"));
+    assert_eq!(
+        attach_plan.spawn.resume.as_deref(),
+        Some("codex-thread-theo")
+    );
+
+    let resume_headed = read.resume_revive_plan("THEO").await.unwrap();
+    assert_eq!(resume_headed.session_id, theo.session_id);
+    assert_eq!(resume_headed.name, "Theo");
+    assert_eq!(resume_headed.spawn.name.as_deref(), Some("Theo"));
+
+    AgentRuntimes::new(&state.store)
+        .stop(&aria.session_id.0)
+        .await
+        .unwrap();
+    sessions
+        .set_presence(&aria.session_id, Presence::Offline)
+        .await
+        .unwrap();
+
+    let resume_acp = read.resume_revive_plan("aria").await.unwrap();
+    assert_eq!(resume_acp.session_id, aria.session_id);
+    assert_eq!(resume_acp.name, "Aria");
+    assert_eq!(resume_acp.spawn.name.as_deref(), Some("Aria"));
+    assert!(resume_acp.spawn.headless);
+    assert_eq!(resume_acp.spawn.backend.as_deref(), Some("acp"));
+}
+
+#[tokio::test]
+async fn read_client_attach_exact_case_wins_and_ambiguous_case_fails_closed() {
+    let state = state().await;
+    let upper = state
+        .identity
+        .register(agent("Theo", "ck_theo_upper", hid("codex"), "/work/upper"))
+        .await
+        .unwrap();
+    let lower = state
+        .identity
+        .register(agent("theo", "ck_theo_lower", hid("codex"), "/work/lower"))
+        .await
+        .unwrap();
+    let sessions = Sessions::new(&state.store);
+    for (session_id, thread_id) in [
+        (&upper.session_id, "codex-thread-upper"),
+        (&lower.session_id, "codex-thread-lower"),
+    ] {
+        sessions
+            .set_transport(session_id, "codex-appserver")
+            .await
+            .unwrap();
+        sessions
+            .set_harness_session_id(session_id, thread_id)
+            .await
+            .unwrap();
+    }
+
+    let read = ReadClient::from_store_with_caller_for_tests(
+        state.store.clone(),
+        "operator",
+        "default",
+        Some("local-operator".into()),
+        None,
+        Tier::Admin,
+    );
+
+    assert_eq!(
+        read.pty_attach_descriptor("Theo").await.unwrap().session_id,
+        upper.session_id
+    );
+    assert_eq!(
+        read.pty_attach_descriptor("theo").await.unwrap().session_id,
+        lower.session_id
+    );
+
+    let err_desc = read.pty_attach_descriptor("THEO").await.unwrap_err();
+    assert_eq!(err_desc.code, codes::INVALID_PARAMS);
+
+    let err_attach = read.attach_revive_plan("THEO").await.unwrap_err();
+    assert_eq!(err_attach.code, codes::INVALID_PARAMS);
+
+    let err_resume = read.resume_revive_plan("THEO").await.unwrap_err();
+    assert_eq!(err_resume.code, codes::INVALID_PARAMS);
 }
 
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).

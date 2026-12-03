@@ -14,6 +14,9 @@ impl AppState {
             .resolve_launch_identity_for_session(&req, project, &resp.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
+        let mut admission_fence = self
+            .capture_launch_admission_epoch(&identity.agent_id, &resp.session_id)
+            .await;
         let client_key = Self::new_client_key();
         let registered = Self::runtime_descriptor(
             &resp.session_id,
@@ -32,9 +35,8 @@ impl AppState {
                         self.register_prepared_runtime(&registered, &client_key, "acp", owner)
                             .await
                             .map_err(|e| e.to_contract_error())?;
-                        self.wake_registered_runtime(&registered)
-                            .await
-                            .map_err(|e| e.to_contract_error())?;
+                        self.wake_registered_runtime_if_admitted(&registered, admission_fence)
+                            .await?;
                         self.persist_runtime_resurrection_descriptor(
                             &registered,
                             "headless",
@@ -43,7 +45,13 @@ impl AppState {
                         )
                         .await
                         .map_err(|e| e.to_contract_error())?;
-                        return Ok(resp);
+                        return self
+                            .finish_fresh_launch(
+                                &identity.agent_id,
+                                resp.session_id,
+                                admission_fence,
+                            )
+                            .await;
                     }
                 },
             )
@@ -60,19 +68,19 @@ impl AppState {
         }
         if let Some(prepared) = prepared_initial_prompt {
             if let Err(error) = self
-                .deliver_prepared_initial_prompt(&registered, prepared)
+                .deliver_prepared_initial_prompt(&registered, prepared, &mut admission_fence)
                 .await
             {
                 self.fail_initial_prompt_runtime(&registered).await;
                 return Err(error);
             }
         }
-        self.wake_registered_runtime(&registered)
-            .await
-            .map_err(|e| e.to_contract_error())?;
+        self.wake_registered_runtime_if_admitted(&registered, admission_fence)
+            .await?;
         self.persist_runtime_resurrection_descriptor(&registered, "headless", "acp", None)
             .await
             .map_err(|e| e.to_contract_error())?;
-        return Ok(resp);
+        self.finish_fresh_launch(&identity.agent_id, resp.session_id, admission_fence)
+            .await
     }
 }

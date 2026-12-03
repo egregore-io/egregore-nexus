@@ -1202,6 +1202,7 @@ async fn legacy_gateway_export_is_bounded_typed_and_cursor_paginated() {
     assert!(first.error.is_none(), "{:?}", first.error);
     let first = first.result.unwrap();
     assert_eq!(first["kind"], "messages");
+    assert_eq!(first["authority"], "transport");
     assert_eq!(first["rows"].as_array().unwrap().len(), 1);
     assert_eq!(first["rows"][0]["message_id"], "m-export-1");
     assert!(first["rows"][0].get("_cursor").is_none());
@@ -1210,10 +1211,9 @@ async fn legacy_gateway_export_is_bounded_typed_and_cursor_paginated() {
     let second =
         daemon_ipc::handle_request(&state, "boot-token", request("export-2", Some(cursor))).await;
     assert!(second.error.is_none(), "{:?}", second.error);
-    assert_eq!(
-        second.result.unwrap()["rows"][0]["message_id"],
-        "m-export-2"
-    );
+    let second = second.result.unwrap();
+    assert_eq!(second["authority"], "transport");
+    assert_eq!(second["rows"][0]["message_id"], "m-export-2");
 
     let invalid = DaemonIpcRequest {
         call: DaemonIpcCall::Query {
@@ -1227,6 +1227,152 @@ async fn legacy_gateway_export_is_bounded_typed_and_cursor_paginated() {
         invalid.error.unwrap().code,
         nexus_contracts::codes::INVALID_PARAMS
     );
+}
+
+#[tokio::test]
+async fn local_store_export_identities_reads_identity_authority_across_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let state = AppState::wire(store, &Config::default());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_online_default".into(),
+            project: "default".into(),
+            name: Some("alpha".into()),
+            default_harness: Some("codex".into()),
+            role: None,
+            tier: None,
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_offline_other".into(),
+            project: "ops".into(),
+            name: Some("beta".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: None,
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Agents::new(&state.store)
+        .disable("a_offline_other")
+        .await
+        .unwrap();
+
+    let request = |request_id: &str, cursor: Option<&str>| DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: "boot-token".into(),
+        request_id: request_id.into(),
+        caller: Some(DaemonIpcCaller {
+            name: Some("Local Operator".into()),
+            project: "default".into(),
+            session_id: Some("local-operator".into()),
+            agent_id: None,
+            runtime_id: Some("local-operator".into()),
+            client_key: None,
+            kind: Kind::Human,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::Admin,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "local.store.export".into(),
+            params: serde_json::json!({
+                "kind": "identities",
+                "cursor": cursor,
+                "limit": 1,
+            }),
+        },
+    };
+
+    let first = daemon_ipc::handle_request(&state, "boot-token", request("id-export-1", None)).await;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    let first = first.result.unwrap();
+    assert_eq!(first["kind"], "identities");
+    assert_eq!(first["authority"], "identity");
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    let cursor = first["nextCursor"].as_str().expect("next cursor");
+
+    let second =
+        daemon_ipc::handle_request(&state, "boot-token", request("id-export-2", Some(cursor)))
+            .await;
+    assert!(second.error.is_none(), "{:?}", second.error);
+    let second = second.result.unwrap();
+    assert_eq!(second["kind"], "identities");
+    assert_eq!(second["authority"], "identity");
+    assert!(second["nextCursor"].is_null());
+
+    let mut exported_ids = vec![
+        first["rows"][0]["agent_id"].as_str().unwrap().to_string(),
+        second["rows"][0]["agent_id"].as_str().unwrap().to_string(),
+    ];
+    exported_ids.sort();
+    assert_eq!(
+        exported_ids,
+        vec!["a_offline_other".to_string(), "a_online_default".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn local_store_export_empty_identities_still_declares_identity_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let state = AppState::wire(store, &Config::default());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+
+    let request = DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: "boot-token".into(),
+        request_id: "id-export-empty".into(),
+        caller: Some(DaemonIpcCaller {
+            name: Some("Local Operator".into()),
+            project: "default".into(),
+            session_id: Some("local-operator".into()),
+            agent_id: None,
+            runtime_id: Some("local-operator".into()),
+            client_key: None,
+            kind: Kind::Human,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::Admin,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "local.store.export".into(),
+            params: serde_json::json!({
+                "kind": "identities",
+                "cursor": null,
+                "limit": 100,
+            }),
+        },
+    };
+
+    let response = daemon_ipc::handle_request(&state, "boot-token", request).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result = response.result.unwrap();
+    assert_eq!(result["kind"], "identities");
+    assert_eq!(result["authority"], "identity");
+    assert_eq!(result["rows"], serde_json::json!([]));
+    assert!(result["nextCursor"].is_null());
 }
 
 #[tokio::test]
@@ -2713,6 +2859,65 @@ async fn read_client_terminal_queries_execute_inside_daemon() {
 
     drop(handle);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn local_session_queue_read_reports_structured_session_not_retained_error() {
+    let state = state().await;
+    state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "INSERT INTO agents (agent_id, project, name, tier, created_at) VALUES ('a_other', 'default', 'other', 'agent', 1);
+             INSERT INTO agent_runtimes (runtime_id, agent_id, harness, active, started_at) VALUES ('s_other', 'a_other', 'codex', 1, 1);",
+        )
+        .await
+        .unwrap();
+
+    for (request_id, params) in [
+        (
+            "ghost-agent",
+            serde_json::json!({"project":"default","agentId":"a_ghost","expectedSessionId":"s_ghost"}),
+        ),
+        (
+            "foreign-session",
+            serde_json::json!({"project":"default","agentId":"a_ghost","expectedSessionId":"s_other"}),
+        ),
+        (
+            "submission-lookup-ghost",
+            serde_json::json!({"project":"default","agentId":"a_ghost","expectedSessionId":"s_ghost","clientMessageId":"cm_1","requester":queue_operator()}),
+        ),
+    ] {
+        let response = daemon_ipc::handle_request(
+            &state,
+            "boot-token",
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "boot-token".into(),
+                request_id: request_id.into(),
+                caller: Some(queue_operator()),
+                call: DaemonIpcCall::Query {
+                    method: "local.sessionQueue.read".into(),
+                    params,
+                },
+            },
+        )
+        .await;
+        let error = response.error.expect("unretained exact session must fail");
+        assert_eq!(error.code, nexus_contracts::codes::INVALID_PARAMS, "{request_id}");
+        assert!(
+            error
+                .message
+                .contains("exact session is not retained by this agent"),
+            "{request_id}: {}",
+            error.message
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({ "code": "session_not_retained" })),
+            "{request_id}"
+        );
+    }
 }
 
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).

@@ -34,16 +34,24 @@ impl HarnessContract for HermesHarness {
         "Hermes"
     }
 
-    fn attach_backend(&self) -> Option<&'static str> {
-        Some("tmux")
-    }
-
     fn has_native_thread_binding(&self) -> bool {
         true
     }
 
     fn resume_style(&self) -> ResumeStyle {
         ResumeStyle::Flag(&["--session"])
+    }
+
+    fn native_resume_plan(
+        &self,
+        evidence: nexus_harness_core::NativeResumeEvidence<'_>,
+    ) -> Result<nexus_harness_core::NativeResumePlan, nexus_harness_core::HarnessError> {
+        let native_key = nexus_harness_core::select_exact_native_resume_key(evidence)?;
+        Ok(nexus_harness_core::NativeResumePlan {
+            native_key: native_key.to_owned(),
+            argv: vec!["--session".into(), native_key.to_owned()],
+            store: nexus_harness_core::NativeResumeStore::OriginalRuntime,
+        })
     }
 
     fn headed_cli_command(
@@ -79,8 +87,9 @@ static PI: GenericHarness = GenericHarness::new("pi", "");
 static OTHER: GenericHarness = GenericHarness::new("other", "");
 
 /// The built-in harness contracts. This list is the only enumeration of in-tree harnesses.
-fn builtin_contracts() -> [&'static dyn HarnessContract; 6] {
+fn builtin_contracts() -> [&'static dyn HarnessContract; 7] {
     [
+        &nexus_harness_antigravity::AntigravityHarness,
         &nexus_harness_claude::ClaudeHarness,
         &nexus_harness_codex::CodexHarness,
         &nexus_harness_opencode::OpenCodeHarness,

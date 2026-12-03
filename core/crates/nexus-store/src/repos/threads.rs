@@ -138,6 +138,27 @@ impl<'a> Threads<'a> {
         }
     }
 
+    /// Resolve a non-archived thread by immutable thread id.
+    pub async fn find_active_by_id(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<ThreadRow>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT thread_id, name, project, topic, description, created_by, created_at, archived_at \
+                 FROM threads WHERE thread_id = ?1 AND archived_at IS NULL",
+                params![thread_id.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => Ok(Some(row_to_thread(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Legacy scoped active lookup. Prefer `find_active_any_by_name` for runtime identity.
     pub async fn find_active_by_name(
         &self,
@@ -184,35 +205,94 @@ impl<'a> Threads<'a> {
         Ok(())
     }
 
+    /// Validate a caller-supplied conditional `expectedThreadId` fence.
+    /// Accepts non-empty printable ASCII tokens up to 128 bytes without whitespace or control chars.
+    pub fn validate_expected_thread_id(expected: &str) -> Result<(), NexusError> {
+        if expected.is_empty()
+            || expected.len() > 128
+            || !expected.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(NexusError::Invalid("invalid expectedThreadId".into()));
+        }
+        Ok(())
+    }
+
     /// Delete a named thread registry and memberships. Durable message rows are not mutated; once
     /// the registry/membership is gone, scoped history/search can no longer reach those rows.
     pub async fn delete(&self, name: &str) -> Result<(), NexusError> {
-        let row = self
-            .find_any_by_name(name)
-            .await?
-            .ok_or_else(|| NexusError::NotFound(format!("thread:{name}")))?;
-        self.store
-            .conn
-            .execute(
+        self.delete_checked(name, None).await.map(|_| ())
+    }
+
+    /// Atomically verify (when `expected_thread_id` is supplied) and delete a named thread registry
+    /// and its memberships inside one write transaction. Returns the deleted row on success,
+    /// `NotFound` when the name does not exist, `Conflict` (zero side effects) when the current
+    /// row's durable `thread_id` differs from `expected_thread_id`, or `Invalid` when a supplied
+    /// `expected_thread_id` is malformed.
+    pub async fn delete_checked(
+        &self,
+        name: &str,
+        expected_thread_id: Option<&str>,
+    ) -> Result<ThreadRow, NexusError> {
+        if let Some(expected) = expected_thread_id {
+            Self::validate_expected_thread_id(expected)?;
+        }
+        let tx = self.store.begin_write_txn("threads_delete").await?;
+        let outcome: Result<ThreadRow, NexusError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT thread_id, name, project, topic, description, created_by, created_at, archived_at \
+                     FROM threads \
+                     WHERE name = ?1",
+                    params![name],
+                )
+                .await?;
+            let row = match rows.next().await.map_err(store_err)? {
+                Some(r) => row_to_thread(&r)?,
+                None => return Err(NexusError::NotFound(format!("thread:{name}"))),
+            };
+            drop(rows);
+            if let Some(expected) = expected_thread_id {
+                if row.thread_id.0 != expected {
+                    return Err(NexusError::Conflict(format!(
+                        "thread:{name} expectedThreadId mismatch"
+                    )));
+                }
+            }
+            tx.execute(
                 "DELETE FROM thread_members WHERE thread_id = ?1",
                 params![row.thread_id.0.clone()],
             )
-            .await
-            .map_err(store_err)?;
-        self.store
-            .conn
-            .execute(
-                "DELETE FROM threads WHERE thread_id = ?1",
-                params![row.thread_id.0.clone()],
-            )
-            .await
-            .map_err(store_err)?;
+            .await?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM threads WHERE thread_id = ?1 AND name = ?2",
+                    params![row.thread_id.0.clone(), name],
+                )
+                .await?;
+            if deleted != 1 {
+                return Err(NexusError::Conflict(format!(
+                    "thread:{name} changed during delete"
+                )));
+            }
+            Ok(row)
+        }
+        .await;
+        let row = match outcome {
+            Ok(row) => {
+                tx.commit().await?;
+                row
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                return Err(err);
+            }
+        };
         if self.store.has_split_authority() {
             RoutingThreads::new(self.store)
                 .delete(&row.thread_id)
                 .await?;
         }
-        Ok(())
+        Ok(row)
     }
 
     /// Rename a thread's display name. The `thread_id` is preserved, so all members and
@@ -237,6 +317,30 @@ impl<'a> Threads<'a> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Resolve an active thread by name and, when `expected_thread_id` is supplied, require an
+    /// exact immutable `thread_id` match (`Conflict` on mismatch, `NotFound` when absent).
+    pub async fn find_active_checked(
+        &self,
+        name: &str,
+        expected_thread_id: Option<&str>,
+    ) -> Result<ThreadRow, NexusError> {
+        if let Some(expected) = expected_thread_id {
+            Self::validate_expected_thread_id(expected)?;
+        }
+        let row = self
+            .find_active_any_by_name(name)
+            .await?
+            .ok_or_else(|| NexusError::NotFound(format!("thread:{name}")))?;
+        if let Some(expected) = expected_thread_id {
+            if row.thread_id.0 != expected {
+                return Err(NexusError::Conflict(format!(
+                    "thread:{name} expectedThreadId mismatch"
+                )));
+            }
+        }
+        Ok(row)
     }
 
     /// Add a member (by session name) to a thread. Idempotent on `(thread_id, session_name)`.
@@ -316,6 +420,135 @@ impl<'a> Threads<'a> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Atomically verify an active thread's immutable `thread_id` (when `expected_thread_id` is
+    /// supplied) and add `session_name` inside one write transaction.
+    pub async fn add_member_checked(
+        &self,
+        name: &str,
+        session_name: &str,
+        expected_thread_id: Option<&str>,
+    ) -> Result<(ThreadRow, bool), NexusError> {
+        if let Some(expected) = expected_thread_id {
+            Self::validate_expected_thread_id(expected)?;
+        }
+        let agent_id = Agents::new(self.store)
+            .find_by_name(session_name)
+            .await?
+            .map(|agent| agent.agent_id);
+        let tx = self.store.begin_write_txn("threads_add_member").await?;
+        let outcome: Result<(ThreadRow, bool), NexusError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT thread_id, name, project, topic, description, created_by, created_at, archived_at \
+                     FROM threads \
+                     WHERE name = ?1 AND archived_at IS NULL",
+                    params![name],
+                )
+                .await?;
+            let row = match rows.next().await.map_err(store_err)? {
+                Some(r) => row_to_thread(&r)?,
+                None => return Err(NexusError::NotFound(format!("thread:{name}"))),
+            };
+            drop(rows);
+            if let Some(expected) = expected_thread_id {
+                if row.thread_id.0 != expected {
+                    return Err(NexusError::Conflict(format!(
+                        "thread:{name} expectedThreadId mismatch"
+                    )));
+                }
+            }
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO thread_members (thread_id, session_name, agent_id, \
+                     joined_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![row.thread_id.0.clone(), session_name, agent_id.clone(), now()],
+                )
+                .await?;
+            Ok((row, changed > 0))
+        }
+        .await;
+        let (row, added) = match outcome {
+            Ok(result) => {
+                tx.commit().await?;
+                result
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                return Err(err);
+            }
+        };
+        if self.store.has_split_authority() {
+            RoutingThreads::new(self.store)
+                .add_member(&row.thread_id, session_name, agent_id.as_deref())
+                .await?;
+        }
+        Ok((row, added))
+    }
+
+    /// Atomically verify an active thread's immutable `thread_id` (when `expected_thread_id` is
+    /// supplied) and remove `session_name` inside one write transaction.
+    pub async fn remove_member_checked(
+        &self,
+        name: &str,
+        session_name: &str,
+        expected_thread_id: Option<&str>,
+    ) -> Result<ThreadRow, NexusError> {
+        if let Some(expected) = expected_thread_id {
+            Self::validate_expected_thread_id(expected)?;
+        }
+        let agent_id = Agents::new(self.store)
+            .find_by_name(session_name)
+            .await?
+            .map(|agent| agent.agent_id);
+        let tx = self.store.begin_write_txn("threads_remove_member").await?;
+        let outcome: Result<ThreadRow, NexusError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT thread_id, name, project, topic, description, created_by, created_at, archived_at \
+                     FROM threads \
+                     WHERE name = ?1 AND archived_at IS NULL",
+                    params![name],
+                )
+                .await?;
+            let row = match rows.next().await.map_err(store_err)? {
+                Some(r) => row_to_thread(&r)?,
+                None => return Err(NexusError::NotFound(format!("thread:{name}"))),
+            };
+            drop(rows);
+            if let Some(expected) = expected_thread_id {
+                if row.thread_id.0 != expected {
+                    return Err(NexusError::Conflict(format!(
+                        "thread:{name} expectedThreadId mismatch"
+                    )));
+                }
+            }
+            tx.execute(
+                "DELETE FROM thread_members WHERE thread_id = ?1 AND (session_name = ?2 OR \
+                 (?3 IS NOT NULL AND agent_id = ?3))",
+                params![row.thread_id.0.clone(), session_name, agent_id.clone()],
+            )
+            .await?;
+            Ok(row)
+        }
+        .await;
+        let row = match outcome {
+            Ok(row) => {
+                tx.commit().await?;
+                row
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                return Err(err);
+            }
+        };
+        if self.store.has_split_authority() {
+            RoutingThreads::new(self.store)
+                .remove_member(&row.thread_id, session_name, agent_id.as_deref())
+                .await?;
+        }
+        Ok(row)
     }
 
     /// Remove a member from EVERY thread it belongs to (the `evict` op).

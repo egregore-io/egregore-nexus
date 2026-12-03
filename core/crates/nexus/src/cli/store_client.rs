@@ -12,16 +12,19 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use nexus_common::now;
 use nexus_contracts::{
-    codes, entity_kind, validate_send_request, Ack, ContractError, DaemonIpcCall, DaemonIpcCaller,
-    DaemonIpcRequest, Kind, Locality, NotifySendRequest, RegisterRequest, SendRequest, Tier,
-    DAEMON_IPC_PROTOCOL_VERSION,
+    codes, entity_kind, is_remote_qualified_name, validate_send_request, Ack, ContractError,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, NotifySendRequest,
+    RegisterRequest, ReplyTarget, SendRequest, SendTarget, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::command_kinds;
 use nexus_store::repos::{CommandIntents, DaemonState, NewCommandIntent, Sessions};
 use nexus_store::Store;
+
+use super::gateway_read_client::{GatewayLocalAuth, GatewayReadClient};
 
 use crate::local_operator::{
     display_name as local_operator_display_name, LOCAL_OPERATOR_SESSION_ID,
@@ -150,19 +153,39 @@ impl StoreClient {
         StoreClient::new_daemon(home, StoreCaller::local_operator())
     }
 
-    /// Stable caller scope for producer idempotency keys.
+    /// Build a daemon-IPC client rooted at an isolated test home with an explicit agent identity.
+    pub fn from_daemon_with_identity_for_tests(
+        home: PathBuf,
+        identity: RegisterRequest,
+    ) -> StoreClient {
+        StoreClient::new_daemon(home, StoreCaller::from_register(identity))
+    }
+
+    /// Stable, credential-free caller scope for producer idempotency keys.
     ///
     /// MCP request ids are per-connection and can restart at `1` for every harness process. Scope
-    /// those keys to the registered runtime/session identity so retries dedupe inside one caller
-    /// without colliding across different agents.
+    /// those keys to the registered runtime/session identity — or a SHA-256 digest of the client
+    /// key so raw daemon credentials never leak into idempotency or wire delivery identifiers.
     pub fn idempotency_scope(&self) -> String {
-        self.caller
+        if let Some(id) = self
+            .caller
             .session_id
             .as_deref()
             .or(self.caller.runtime_id.as_deref())
-            .or(self.caller.client_key.as_deref())
-            .unwrap_or(self.caller.name.as_str())
-            .to_string()
+        {
+            return id.to_string();
+        }
+        if let Some(client_key) = self.caller.client_key.as_deref() {
+            let digest = Sha256::digest(client_key.as_bytes());
+            let mut hex = String::with_capacity(28);
+            hex.push_str("ckh_");
+            for byte in &digest[..12] {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            return hex;
+        }
+        self.caller.name.clone()
     }
 
     /// Override the bounded command wait used by tests that complete rows manually.
@@ -200,23 +223,128 @@ impl StoreClient {
     }
 
     /// Submit a Message Post [`SendRequest`] and wait for the daemon-written [`Ack`].
+    ///
+    /// Cross-node `name@node` DMs cross the local Gateway REST border so delivery is
+    /// synchronously acknowledged or refused by the remote peer without local false ACKs.
     pub async fn message_post_send(&self, req: &SendRequest) -> Result<Ack, ContractError> {
-        validate_send_request(req)?;
-        self.command(command_kinds::message_post::SEND, req).await
+        self.message_post_send_idempotent(req, None).await
     }
 
     /// Submit a Message Post [`SendRequest`] with a caller-provided idempotency key.
     ///
     /// Retry-prone surfaces such as MCP use this so a repeated tool call polls the original
-    /// command-intent row instead of enqueueing a second send.
+    /// command-intent row instead of enqueueing a second send. Cross-node `name@node` DMs always
+    /// cross the local Gateway REST border; thread `post` and `reply` route through the local
+    /// Gateway when `gateway.json` is present so shared-thread mirroring and remote DM replies
+    /// are synchronously acknowledged or refused without local false ACKs.
     pub async fn message_post_send_idempotent(
         &self,
         req: &SendRequest,
         idempotency_key: Option<String>,
     ) -> Result<Ack, ContractError> {
         validate_send_request(req)?;
+        if let StoreClientBackend::Daemon(home) = &self.backend {
+            if is_remote_dm_target(&req.to) {
+                return self
+                    .send_remote_dm_via_gateway(home, req, idempotency_key.as_deref())
+                    .await;
+            }
+            if matches!(req.to, SendTarget::Post { .. }) {
+                if let Some(gateway) = GatewayReadClient::discover_if_present(home)? {
+                    let auth = self.gateway_local_auth()?;
+                    return gateway
+                        .send_message(req, idempotency_key.as_deref(), &auth)
+                        .await;
+                }
+            }
+            if matches!(req.to, SendTarget::Reply) {
+                if let Some(gateway) = GatewayReadClient::discover_if_present(home)? {
+                    let auth = self.gateway_local_auth()?;
+                    let resolved = self.resolve_daemon_reply_target(home).await?;
+                    let mut concrete = req.clone();
+                    concrete.to = match resolved {
+                        ReplyTarget::Dm {
+                            to_name,
+                            to_agent_id,
+                            ..
+                        } => SendTarget::Dm {
+                            name: to_name,
+                            agent_id: to_agent_id,
+                        },
+                        ReplyTarget::Post { thread, .. } => SendTarget::Post { thread },
+                    };
+                    return gateway
+                        .send_message(&concrete, idempotency_key.as_deref(), &auth)
+                        .await;
+                }
+            }
+        }
         self.command_with_idempotency(command_kinds::message_post::SEND, req, idempotency_key)
             .await
+    }
+
+    async fn resolve_daemon_reply_target(
+        &self,
+        home: &std::path::Path,
+    ) -> Result<ReplyTarget, ContractError> {
+        let response = crate::daemon::daemon_ipc::call_daemon_ipc(
+            home,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: new_command_id("local_reply_target"),
+                caller: Some(self.caller.to_ipc()),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".to_string(),
+                    params: serde_json::json!({}),
+                },
+            },
+            self.timeout,
+        )
+        .await
+        .map_err(ipc_err)?;
+        if let Some(error) = response.error {
+            return Err(ContractError {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        serde_json::from_value(response.result.unwrap_or(serde_json::Value::Null))
+            .map_err(serde_err)
+    }
+
+    async fn send_remote_dm_via_gateway(
+        &self,
+        home: &std::path::Path,
+        req: &SendRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<Ack, ContractError> {
+        let auth = self.gateway_local_auth()?;
+        let gateway = GatewayReadClient::discover(home)?;
+        gateway.send_message(req, idempotency_key, &auth).await
+    }
+
+    fn gateway_local_auth(&self) -> Result<GatewayLocalAuth, ContractError> {
+        if let Some(client_key) = self
+            .caller
+            .client_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return Ok(GatewayLocalAuth::Agent {
+                client_key: client_key.to_string(),
+            });
+        }
+        if self.caller.is_local_operator() {
+            return Ok(GatewayLocalAuth::LocalOperator);
+        }
+        Err(ContractError {
+            code: codes::UNAUTHORIZED,
+            message:
+                "Gateway message routing requires a registered agent client key or local operator identity"
+                    .into(),
+        })
     }
 
     /// Submit one explicitly targeted notification through the daemon-owned message spine.
@@ -273,7 +401,11 @@ impl StoreClient {
     {
         let params = serde_json::to_value(req).map_err(serde_err)?;
         let command_id = new_command_id(kind);
-        let timeout = if kind == command_kinds::harness::LAUNCH && self.timeout == DEFAULT_TIMEOUT {
+        let timeout = if matches!(
+            kind,
+            command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+        ) && self.timeout == DEFAULT_TIMEOUT
+        {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT
         } else {
             self.timeout
@@ -423,7 +555,11 @@ impl StoreClient {
         kind: &str,
         boot_epoch_before: Option<&str>,
     ) -> Result<Res, ContractError> {
-        let timeout = if kind == command_kinds::harness::LAUNCH && self.timeout == DEFAULT_TIMEOUT {
+        let timeout = if matches!(
+            kind,
+            command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+        ) && self.timeout == DEFAULT_TIMEOUT
+        {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT
         } else {
             self.timeout
@@ -578,6 +714,17 @@ impl StoreCaller {
         Ok(self)
     }
 
+    fn is_local_operator(&self) -> bool {
+        self.session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
+            && matches!(
+                self.runtime_id.as_deref(),
+                None | Some(LOCAL_OPERATOR_SESSION_ID)
+            )
+            && self.client_key.is_none()
+            && self.kind == Kind::Human
+            && self.tier == Tier::Admin
+    }
+
     fn to_ipc(&self) -> DaemonIpcCaller {
         DaemonIpcCaller {
             name: Some(self.name.clone()),
@@ -593,6 +740,13 @@ impl StoreCaller {
             tier: self.tier,
         }
     }
+}
+
+fn is_remote_dm_target(target: &SendTarget) -> bool {
+    matches!(
+        target,
+        SendTarget::Dm { name: Some(name), .. } if is_remote_qualified_name(name)
+    )
 }
 
 fn new_command_id(kind: &str) -> String {

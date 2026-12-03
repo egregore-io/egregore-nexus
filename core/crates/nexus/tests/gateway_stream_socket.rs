@@ -502,6 +502,7 @@ async fn gateway_stream_drains_catchup_then_live_agent_update() {
             version: 1,
             daemon_boot_id: "boot_test".to_string(),
             resume: "store".to_string(),
+            catchup_boundary: true,
         }
     );
     assert_eq!(
@@ -520,6 +521,15 @@ async fn gateway_stream_drains_catchup_then_live_agent_update() {
             stream_event_id: second_id,
             kind: AgentUpdateKind::TurnEnd,
             data: json!({"streamEventId": second_id}),
+        }
+    );
+    assert_eq!(
+        read_gateway_stream_frame_named(&mut client_read, "agent catchup end").await,
+        GatewayStreamFrame::CatchupEnd {
+            lane: GatewayStreamLane::Agent,
+            session_id: session.0.clone(),
+            daemon_boot_id: "boot_test".to_string(),
+            after_id: second_id,
         }
     );
 
@@ -587,6 +597,7 @@ async fn gateway_stream_raw_lane_is_reserved_with_store_gap() {
             version: 1,
             daemon_boot_id: "boot_test".to_string(),
             resume: "store".to_string(),
+            catchup_boundary: true,
         }
     );
     assert_eq!(
@@ -596,6 +607,97 @@ async fn gateway_stream_raw_lane_is_reserved_with_store_gap() {
             session_id: "s_ada".to_string(),
             after_id: 7,
             retry: "store".to_string(),
+        }
+    );
+    assert_eq!(
+        read_gateway_stream_frame_named(&mut client_read, "raw catchup end").await,
+        GatewayStreamFrame::CatchupEnd {
+            lane: GatewayStreamLane::Raw,
+            session_id: "s_ada".to_string(),
+            daemon_boot_id: "boot_test".to_string(),
+            after_id: 7,
+        }
+    );
+
+    drop(client_write);
+    drop(client_read);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn gateway_stream_emits_catchup_end_on_empty_agent_lane_before_live() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_empty".to_string());
+    let publisher = GatewayStreamPublisher::new(16);
+
+    let (client, server) = duplex(8192);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store.clone(),
+        publisher.clone(),
+        "expected-token".to_string(),
+        "boot_empty".to_string(),
+    ));
+
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "expected-token".to_string(),
+            subscriptions: vec![GatewayStreamSubscription {
+                lane: GatewayStreamLane::Agent,
+                session_id: session.0.clone(),
+                after_id: 0,
+            }],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        read_gateway_stream_frame_named(&mut client_read, "ready").await,
+        GatewayStreamFrame::Ready {
+            version: 1,
+            daemon_boot_id: "boot_empty".to_string(),
+            resume: "store".to_string(),
+            catchup_boundary: true,
+        }
+    );
+    assert_eq!(
+        read_gateway_stream_frame_named(&mut client_read, "empty catchup end").await,
+        GatewayStreamFrame::CatchupEnd {
+            lane: GatewayStreamLane::Agent,
+            session_id: session.0.clone(),
+            daemon_boot_id: "boot_empty".to_string(),
+            after_id: 0,
+        }
+    );
+
+    let live_id = StreamEvents::new(&store)
+        .append(
+            &session,
+            "user_input",
+            &json!({"text": "fresh input"}).to_string(),
+        )
+        .await
+        .unwrap();
+    publisher.publish_agent_update(
+        &session,
+        live_id,
+        AgentUpdateKind::UserInput,
+        json!({"text": "fresh input"}),
+    );
+
+    assert_eq!(
+        read_gateway_stream_frame_named(&mut client_read, "live input").await,
+        GatewayStreamFrame::AgentUpdate {
+            session_id: session.0.clone(),
+            stream_event_id: live_id,
+            kind: AgentUpdateKind::UserInput,
+            data: json!({"text": "fresh input", "streamEventId": live_id}),
         }
     );
 
@@ -656,6 +758,7 @@ async fn gateway_stream_drains_catchup_then_live_developer_tool_call_event() {
             version: 1,
             daemon_boot_id: "boot_test".to_string(),
             resume: "store".to_string(),
+            catchup_boundary: true,
         }
     );
     assert_eq!(
@@ -1025,6 +1128,7 @@ async fn gateway_stream_reports_ephemeral_gap_for_dropped_developer_event_cursor
             version: 1,
             daemon_boot_id: "boot_test".to_string(),
             resume: "store".to_string(),
+            catchup_boundary: true,
         }
     );
     assert_eq!(
@@ -1136,4 +1240,64 @@ async fn gateway_stream_named_pipe_listener_accepts_client() {
         read_gateway_stream_frame_named(&mut client, "Windows named-pipe ready frame").await,
         GatewayStreamFrame::Ready { .. }
     ));
+}
+
+#[tokio::test]
+async fn advertises_and_finishes_each_late_gateway_subscription() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let (client, server) = duplex(8192);
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        GatewayStreamPublisher::new(16),
+        "fixture".into(),
+        "late-boot".into(),
+    ));
+    write_gateway_client_frame(
+        &mut writer,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "fixture".into(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ready =
+        serde_json::to_value(read_gateway_stream_frame_named(&mut reader, "ready").await).unwrap();
+    assert_eq!(ready["catchupBoundary"], true);
+    for (lane, session, floor) in [
+        (GatewayStreamLane::Raw, "raw-session", 12),
+        (GatewayStreamLane::Agent, "agent-session", 7),
+    ] {
+        write_gateway_client_frame(
+            &mut writer,
+            &GatewayStreamClientFrame::Subscribe {
+                lane,
+                session_id: session.into(),
+                after_id: floor,
+            },
+        )
+        .await
+        .unwrap();
+        if lane == GatewayStreamLane::Raw {
+            assert!(matches!(
+                read_gateway_stream_frame_named(&mut reader, "raw gap").await,
+                GatewayStreamFrame::Gap { .. }
+            ));
+        }
+        let end = serde_json::to_value(
+            read_gateway_stream_frame_named(&mut reader, "catch-up boundary").await,
+        )
+        .unwrap();
+        assert_eq!(
+            end,
+            json!({"t":"catchup.end","lane":lane,"sessionId":session,"daemonBootId":"late-boot","afterId":floor})
+        );
+    }
+    drop((reader, writer));
+    task.await.unwrap().unwrap();
 }

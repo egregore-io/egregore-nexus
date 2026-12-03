@@ -5,7 +5,11 @@ export type MetadataEntityKind = "message" | "session" | "thread" | "agent";
 export interface MetadataReadResult {
   entity: MetadataEntityKind;
   id: string;
+  agentId?: string;
   metadata: unknown;
+  revision?: number;
+  etag?: string;
+  hasAuthoritativeRow?: boolean;
 }
 
 /** Read one opaque metadata bag from the daemon-owned store. Missing/NULL metadata is `{}`. */

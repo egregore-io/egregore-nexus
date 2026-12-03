@@ -7,14 +7,16 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::jsonrpc::{CodexRpcError, JsonRpc, Notification};
+use super::jsonrpc::{CodexRpcError, JsonRpc, Notification, REQUEST_TIMEOUT};
+use super::policy::CodexPolicy;
 use super::protocol::{
     initialize_params, method, thread_compact_params, thread_read_saved_params,
-    thread_resume_params, thread_start_params, turn_interrupt_params, turn_start_params,
+    thread_resume_params_for, thread_start_params_for, turn_interrupt_params, turn_start_params,
     turn_steer_params,
 };
 use super::turn_completion::CodexTurnTracker;
@@ -24,13 +26,44 @@ use super::turn_completion::CodexTurnTracker;
 /// Construct via [`CodexAppServerClient::connect`]; each instance owns exactly
 /// one WebSocket connection to the server.
 pub struct CodexAppServerClient {
-    rpc: JsonRpc,
+    pub(super) rpc: JsonRpc,
+    #[allow(dead_code)] // No production raw-lane activation in this prerequisite.
+    pub(super) raw_turns: Mutex<Option<Arc<super::raw_turn::RawTurnState>>>,
     origin: Mutex<Option<CodexTurnTracker>>,
     /// Threads this connection attached itself to through its own `thread/start` or
     /// `thread/resume` requests, in attach order. Protocol-owned evidence of which threads this
     /// client asked for; the first one is the thread the caller bound as the session's main
     /// thread.
     attached: Mutex<Vec<String>>,
+}
+
+/// Native acceptance and optional metadata work have separate lifetimes. The
+/// transport records the former synchronously before awaiting the latter.
+pub(super) struct QueuedNativeStart {
+    pub(super) native_turn_id: Option<String>,
+    pub(super) configured_readback: Option<super::model_switch::ConfiguredReadback>,
+}
+
+/// Once the writer admits an override, cancellation cannot retract or replay it. Preserve
+/// the ambiguity if the caller drops its future before receiving the correlated reply.
+struct ModelStartReceipt<'a> {
+    tracker: &'a CodexTurnTracker,
+    thread: &'a str,
+    admitted: Option<super::model_switch::Request>,
+}
+
+impl ModelStartReceipt<'_> {
+    fn finish(&mut self, result: &Result<Option<String>, CodexRpcError>) {
+        if let Some(request) = self.admitted.take() {
+            self.tracker
+                .with_switch_state(self.thread, |state| state.finish(&request, result));
+        }
+    }
+}
+impl Drop for ModelStartReceipt<'_> {
+    fn drop(&mut self) {
+        self.finish(&Err(CodexRpcError::Closed));
+    }
 }
 
 /// Extract a thread id from a `thread/start` or `thread/resume` result.
@@ -45,6 +78,28 @@ fn thread_id_from_result(result: &Value) -> Option<String> {
 }
 
 impl CodexAppServerClient {
+    pub(super) fn check_raw_start_settled(&self) -> nexus_contracts::ports::PortResult<()> {
+        if self
+            .raw_turns
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|state| state.start_unsettled())
+        {
+            Err(nexus_contracts::ports::ContractError {
+                code: -32004,
+                message: "Codex raw start remains unsettled".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+    #[allow(dead_code)] // Trusted internal entry, not a public capability/grant.
+    pub(super) fn capture_raw_turn(
+        self: &Arc<Self>,
+    ) -> Result<super::raw_turn::RawTurnClient, super::raw_requests::RawRequestError> {
+        super::raw_turn::RawTurnClient::capture(self)
+    }
     /// Connect to a running Codex app-server at `sock`, perform the
     /// `initialize` / `initialized` handshake, and return the ready client.
     ///
@@ -84,6 +139,7 @@ impl CodexAppServerClient {
             .await?;
         Ok(Self {
             rpc,
+            raw_turns: Mutex::new(None),
             origin: Mutex::new(tracker),
             attached: Mutex::new(Vec::new()),
         })
@@ -133,14 +189,30 @@ impl CodexAppServerClient {
     }
 
     async fn request_setup(&self, method: &str, params: Value) -> Result<Value, CodexRpcError> {
+        self.request_setup_with_timeout(method, params, REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn request_setup_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CodexRpcError> {
         match self.origin_tracker() {
             Some(origin) => {
                 self.rpc
-                    .request_with_admission(method, params, |submit| origin.admit_setup(submit))
+                    .request_with_admission_timeout(method, params, timeout, |submit| {
+                        origin.admit_setup(submit)
+                    })
                     .await
             }
-            None => self.rpc.request(method, params).await,
+            None => self.rpc.request_with_timeout(method, params, timeout).await,
         }
+    }
+
+    pub(super) async fn model_list_page(&self, params: Value) -> Result<Value, CodexRpcError> {
+        self.rpc.request(method::MODEL_LIST, params).await
     }
 
     /// Read saved thread history without attaching, changing setup ownership, or starting a turn.
@@ -167,8 +239,18 @@ impl CodexAppServerClient {
     /// This is used by launch paths that already know the operator's project directory. Keeping cwd
     /// in the request prevents the app-server from defaulting to the daemon's own working directory.
     pub async fn thread_start_in(&self, cwd: Option<&str>) -> Result<String, CodexRpcError> {
+        self.thread_start_with_policy(cwd, CodexPolicy::Autonomous)
+            .await
+    }
+
+    /// Start a new thread under `policy` (T-473: a user-owned policy sends no override).
+    pub async fn thread_start_with_policy(
+        &self,
+        cwd: Option<&str>,
+        policy: CodexPolicy,
+    ) -> Result<String, CodexRpcError> {
         let result = self
-            .request_setup(method::THREAD_START, thread_start_params(cwd))
+            .request_setup(method::THREAD_START, thread_start_params_for(cwd, policy))
             .await?;
         let thread = thread_id_from_result(&result).ok_or_else(|| {
             CodexRpcError::Decode(format!("thread/start response missing thread.id: {result}"))
@@ -200,8 +282,36 @@ impl CodexAppServerClient {
         thread_id: &str,
         cwd: Option<&str>,
     ) -> Result<Value, CodexRpcError> {
+        self.thread_resume_with_policy(thread_id, cwd, CodexPolicy::Autonomous)
+            .await
+    }
+
+    /// Resume an existing thread under `policy`; resume carries the same policy as start.
+    pub async fn thread_resume_with_policy(
+        &self,
+        thread_id: &str,
+        cwd: Option<&str>,
+        policy: CodexPolicy,
+    ) -> Result<Value, CodexRpcError> {
+        self.thread_resume_with_policy_timeout(thread_id, cwd, policy, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Resume an existing thread under `policy` with an explicit RPC timeout (used to give large
+    /// persisted rollouts an adaptive replay budget without raising the default for small threads).
+    pub async fn thread_resume_with_policy_timeout(
+        &self,
+        thread_id: &str,
+        cwd: Option<&str>,
+        policy: CodexPolicy,
+        timeout: Duration,
+    ) -> Result<Value, CodexRpcError> {
         let result = self
-            .request_setup(method::THREAD_RESUME, thread_resume_params(thread_id, cwd))
+            .request_setup_with_timeout(
+                method::THREAD_RESUME,
+                thread_resume_params_for(thread_id, cwd, policy),
+                timeout,
+            )
             .await?;
         self.remember_attached(thread_id);
         if self
@@ -238,6 +348,69 @@ impl CodexAppServerClient {
             .request_mutation(method::TURN_START, turn_start_params(thread_id, text))
             .await?;
         Ok(result["turn"]["id"].as_str().map(str::to_owned))
+    }
+
+    /// Called only by the three transport entry points holding the binding's start lock.
+    pub(super) async fn turn_start_queued(
+        &self,
+        tracker: &CodexTurnTracker,
+        thread: &str,
+        text: &str,
+    ) -> Result<QueuedNativeStart, CodexRpcError> {
+        let mut receipt = ModelStartReceipt {
+            tracker,
+            thread,
+            admitted: None,
+        };
+        let params = turn_start_params(thread, text);
+        let result = self
+            .rpc
+            .request_prepared(method::TURN_START, |submit| {
+                receipt.admitted = tracker.admit_queued_start(thread, params, submit)?;
+                Ok(())
+            })
+            .await
+            .map(|result| {
+                result["turn"]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            });
+        let selected = receipt.admitted.clone();
+        receipt.finish(&result);
+        let configured_readback = if let (Some(request), Ok(Some(turn))) = (selected, &result) {
+            tracker.capture_configured_readback(thread, &request, turn)
+        } else {
+            None
+        };
+        result.map(|native_turn_id| QueuedNativeStart {
+            native_turn_id,
+            configured_readback,
+        })
+    }
+
+    /// Best-effort metadata work starts only after the transport has recorded
+    /// native active-turn and input ownership. Cancellation cannot erase that
+    /// acceptance, and this method never submits or replays a user turn.
+    pub(super) async fn read_queued_configuration(
+        &self,
+        tracker: &CodexTurnTracker,
+        thread: &str,
+        snapshot: Option<super::model_switch::ConfiguredReadback>,
+    ) {
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let read = self.rpc.request_with_admission(
+            method::THREAD_READ,
+            serde_json::json!({"threadId": thread, "includeTurns": false}),
+            |submit| tracker.admit_configured_readback(thread, &snapshot, submit),
+        );
+        let outcome = tokio::select! {
+            _ = tracker.revoked() => None,
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), read) => result.ok().and_then(Result::ok),
+        };
+        tracker.finish_configured_readback(thread, &snapshot, outcome.as_ref());
     }
 
     /// Append input to the active regular turn and return the native turn id that accepted it.
@@ -312,50 +485,39 @@ impl CodexAppServerClient {
     ) -> Result<(), CodexRpcError> {
         self.rpc.respond(id, result).await
     }
+
+    pub(super) async fn respond_with_admission(
+        &self,
+        id: serde_json::Value,
+        result: serde_json::Value,
+        admit: impl FnOnce(&mut dyn FnMut() -> Result<(), CodexRpcError>) -> Result<(), CodexRpcError>,
+    ) -> Result<(), CodexRpcError> {
+        self.rpc.respond_with_admission(id, result, admit).await
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// Regression guard for the native response shape: real codex returns the thread id
-    /// nested at `result.thread.id` (struct `ThreadStartResponse { thread:
-    /// Thread, .. }`), NOT a flat `result.threadId`.  All three cases must be
-    /// handled: nested shape, flat fallback, and missing field → None.
-    #[test]
-    fn thread_id_nested_shape() {
-        let result = json!({"thread": {"id": "t-1"}});
-        assert_eq!(
-            thread_id_from_result(&result),
-            Some("t-1".to_string()),
-            "nested thread.id must be extracted"
-        );
+#[cfg(any(test, feature = "test-stream"))]
+impl CodexAppServerClient {
+    #[doc(hidden)]
+    pub async fn from_test_stream(stream: tokio::io::DuplexStream) -> Self {
+        Self {
+            rpc: JsonRpc::from_test_stream(stream).await,
+            raw_turns: Mutex::new(None),
+            origin: Mutex::new(None),
+            attached: Mutex::new(Vec::new()),
+        }
     }
 
-    /// Flat `threadId` is a forward-compat fallback; must still resolve.
-    #[test]
-    fn thread_id_flat_fallback() {
-        let result = json!({"threadId": "t-2"});
-        assert_eq!(
-            thread_id_from_result(&result),
-            Some("t-2".to_string()),
-            "flat threadId must be extracted as fallback"
-        );
-    }
-
-    /// When neither field is present the function must return None (not panic).
-    #[test]
-    fn thread_id_missing_returns_none() {
-        let result = json!({});
-        assert_eq!(
-            thread_id_from_result(&result),
-            None,
-            "empty result must yield None"
-        );
+    #[doc(hidden)]
+    pub async fn hold_writer(&self) -> impl Drop + '_ {
+        self.rpc.hold_writer().await
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/app_server_client.rs"]
+mod tests;

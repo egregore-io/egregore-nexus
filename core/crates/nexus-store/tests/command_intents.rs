@@ -1901,11 +1901,11 @@ async fn native_operator_queue_can_submit_during_older_bus_obligation_without_se
             .await
             .unwrap()
         } else {
-            repo.claim_next_ready_harness_prompt_with_native_queues(
+            repo.claim_next_ready_harness_prompt_with_native_queue_predicate(
                 100,
                 5000,
                 &[],
-                &["s_ada".into()],
+                |session| session.0 == "s_ada",
             )
             .await
             .unwrap()

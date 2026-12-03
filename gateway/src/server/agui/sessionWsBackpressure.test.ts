@@ -477,4 +477,80 @@ describe("agent-session WebSocket backpressure", () => {
     fastControl.close();
     await fastControl.closed;
   });
+
+  it("aborts the observe request and cancels an idle SSE stream immediately on socket close", async () => {
+    const { handleWs, pumpSseResponseToSocket } = await loadWs();
+
+    // 1. Direct pumpSseResponseToSocket wakes from an idle reader.read() on abort.
+    let directCancelled = false;
+    const directAbort = new AbortController();
+    const idleDirectStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        directCancelled = true;
+      },
+    });
+    const directPump = pumpSseResponseToSocket(
+      new Response(idleDirectStream),
+      new TestSocket(),
+      directAbort.signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(directCancelled).toBe(false);
+    directAbort.abort();
+    await directPump;
+    expect(directCancelled).toBe(true);
+
+    // 2. handleWs forwards its per-socket abort.signal into observe() and cancels immediately on close.
+    let observeSignal: AbortSignal | undefined;
+    let wsStreamCancelled = false;
+    const idleWsStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        wsStreamCancelled = true;
+      },
+    });
+    const socket = new TestSocket();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=idle-abort"),
+      {
+        observe: async (request: Request) => {
+          observeSignal = request.signal;
+          return new Response(idleWsStream, {
+            headers: {
+              "content-type": "text/event-stream",
+              "x-nexus-session-id": "idle-abort",
+              "x-nexus-agent-id": "a_idle-abort",
+              "x-nexus-agent-name": "idle-abort",
+            },
+          });
+        },
+      },
+    );
+    await vi.waitFor(() => expect(observeSignal).toBeDefined());
+    expect(observeSignal?.aborted).toBe(false);
+    expect(wsStreamCancelled).toBe(false);
+
+    control.close();
+    await control.closed;
+    await vi.waitFor(() => {
+      expect(observeSignal?.aborted).toBe(true);
+      expect(wsStreamCancelled).toBe(true);
+    });
+
+    // 3. Late client subscribe frames arriving after close/finish are ignored.
+    const subscribeSpy = vi.fn(() => ({ ready: Promise.resolve(), close() {} }));
+    const closedSocket = new TestSocket();
+    const closedControl = handleWs(
+      closedSocket,
+      new Request("http://localhost/api/agui/ws"),
+      {
+        developerEvents: { subscribe: subscribeSpy },
+      },
+    );
+    closedControl.close();
+    await closedControl.closed;
+    closedSocket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.test", afterSeq: 0 }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(subscribeSpy).not.toHaveBeenCalled();
+  });
 });

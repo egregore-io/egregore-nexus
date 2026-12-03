@@ -1,6 +1,8 @@
 //! Per-session event-loop wiring and transport ownership.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,8 +14,8 @@ use nexus_common::HookGatewayMode;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::{
     codes, AgentTurnExecutionPort, ContractError, EventSink, HookAction, HookBeforeSendRequest,
-    HookBeforeSendResult, HookEvaluationRequest, HookEvaluationResponse, MessageHookPort,
-    PortResult,
+    HookBeforeSendResult, HookEvaluationRequest, HookEvaluationResponse, InputHealth,
+    MessageHookPort, PortResult,
 };
 use nexus_dispatch::{AgentRegistry, Bell, EventLoop, LoopDeps};
 use nexus_store::types::NativeThreadBindingRow;
@@ -132,6 +134,10 @@ pub struct LoopWiring {
     /// the same Store as `store` above (AppState::wire_shared supplies both from state.store), so
     /// attachment guards serialize with this writer's tracked offline transitions.
     pub(crate) presence: PresenceWriter,
+    /// Shutdown signal and join handle for the periodic heartbeat-keeper task so daemon shutdown
+    /// can fence and join dead-harness probes before draining commands or capturing revive state.
+    pub(crate) heartbeat_keeper_shutdown: tokio_util::sync::CancellationToken,
+    pub(crate) heartbeat_keeper: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 pub(crate) struct NativeForwarderSlot {
@@ -153,11 +159,52 @@ impl LaunchIdentity {
     }
 }
 
+fn release_all_native_forwarders(
+    native_forwarders: &Mutex<HashMap<(String, SessionId), NativeForwarderSlot>>,
+    presence: &PresenceWriter,
+    session: &SessionId,
+) {
+    let mut slots = native_forwarders
+        .lock()
+        .expect("native forwarder set poisoned");
+    let keys: Vec<(String, SessionId)> = slots
+        .keys()
+        .filter(|(_, s)| s == session)
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(slot) = slots.remove(&key) {
+            if let Some(handle) = slot.handle {
+                handle.abort();
+            }
+            presence
+                .registry()
+                .detach(session, &TransportHandle::NativeForwarder(key.0));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CodexResumeIdentity {
     pub(crate) identity: LaunchIdentity,
     pub(crate) binding: NativeThreadBindingRow,
 }
+
+/// Bounded callback invoked by the periodic heartbeat keeper when a bound session's input-health
+/// probe confirms `Dead` or `Unresponsive`. Returns `true` only when the session was resumed and
+/// verified `InputHealth::Healthy`.
+pub(crate) type UnhealthySessionRecovery =
+    Arc<dyn Fn(SessionId) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Bounded callback invoked by the periodic heartbeat keeper to tear down and unbind a wedged or
+/// unhealthy backend before materializing `not_responding`, so a subsequent explicit operator
+/// resume is never blocked by `RevivePlan::AlreadyLive`.
+pub(crate) type UnhealthySessionTeardown =
+    Arc<dyn Fn(SessionId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Number of consecutive `Unresponsive` ticks required before acting (debounces transient probes).
+const UNRESPONSIVE_STRIKE_THRESHOLD: u32 = 2;
+
 
 impl LoopWiring {
     pub(crate) fn events(&self) -> Arc<dyn EventSink> {
@@ -496,33 +543,102 @@ impl LoopWiring {
                 .registry()
                 .detach(session, &TransportHandle::RawStream);
         }
-        self.release_native_forwarder("claude", session);
-        self.release_native_forwarder("opencode", session);
-        self.release_native_forwarder("hermes", session);
+        release_all_native_forwarders(&self.native_forwarders, &self.presence, session);
     }
 
-    /// Keep launched/ACP-bound agents "present": every `ttl_ms`/2 it refreshes the compatibility
-    /// session row and durable runtime row for every session whose [`EventLoop`] is running. Such
-    /// agents are driven over ACP and don't self-beat like a CLI peer, yet they ARE live while their
-    /// loop runs — so without this they'd go stale → offline → hidden from `members` and lose the
-    /// `/agents` active-runtime projection even though they stay wakeable. Spawned once at startup
-    /// (no-op on the mock-port seam, which has no loop wiring).
-    pub(crate) fn spawn_heartbeat_keeper(&self, ttl_ms: i64) {
+    pub(crate) fn cancel_heartbeat_keeper(&self) {
+        self.heartbeat_keeper_shutdown.cancel();
+    }
+
+    /// True when the background heartbeat keeper is active and supervising `session` via its
+    /// spawned event loop. Used by `retire_exited_harnesses` so `presence_reconciler` does not
+    /// race ahead of `heartbeat_keeper` and clobber a dead-pane session to `offline` before
+    /// `heartbeat_keeper` can run bounded auto-recovery or mark `not_responding`.
+    pub(crate) fn is_session_monitored_by_heartbeat_keeper(&self, session: &SessionId) -> bool {
+        if self.heartbeat_keeper_shutdown.is_cancelled() {
+            return false;
+        }
+        let keeper_running = self
+            .heartbeat_keeper
+            .lock()
+            .expect("heartbeat keeper handle poisoned")
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        keeper_running
+            && self
+                .spawned
+                .lock()
+                .expect("spawned set poisoned")
+                .contains_key(session)
+    }
+
+    pub(crate) async fn join_heartbeat_keeper(&self) {
+        self.join_heartbeat_keeper_bounded(Duration::from_secs(1))
+            .await;
+    }
+
+    pub(crate) async fn join_heartbeat_keeper_bounded(&self, budget: Duration) {
+        self.heartbeat_keeper_shutdown.cancel();
+        let handle = self
+            .heartbeat_keeper
+            .lock()
+            .expect("heartbeat keeper handle poisoned")
+            .take();
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(budget, &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
+    /// Keep launched/ACP-bound agents "present" and verify they can still accept input.
+    ///
+    /// Every `ttl_ms`/2 it probes [`AgentTurnExecutionPort::check_harness_input_health`] for every
+    /// session whose [`EventLoop`] is running:
+    /// - `None` / `Healthy`: refreshes heartbeat/liveness without erasing explicit `busy` or
+    ///   degraded states (`not_responding` / `needs_setup`).
+    /// - `Unresponsive`: debounces 2 consecutive failed checks before acting; never stamps `online`.
+    /// - `Dead`: acts immediately.
+    ///
+    /// For confirmed unhealthy sessions (unless operator-stopped), attempts bounded auto-resume
+    /// via `recovery`; if recovery fails or its budget is exhausted, marks the session
+    /// `not_responding` instead of leaving it falsely `online`.
+    pub(crate) fn spawn_heartbeat_keeper(
+        &self,
+        ttl_ms: i64,
+        recovery: Option<UnhealthySessionRecovery>,
+        teardown: Option<UnhealthySessionTeardown>,
+    ) {
+        let store = self.store.clone();
         let spawned = self.spawned.clone();
         let native_forwarders = self.native_forwarders.clone();
         let raw_stream_writers = self.raw_stream_writers.clone();
         let registry = self.registry.clone();
         let presence = self.presence.clone();
         let turn_exec = self.turn_exec.clone();
+        let shutdown = self.heartbeat_keeper_shutdown.clone();
         let interval_ms = (ttl_ms.max(2) / 2) as u64;
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+            let mut unresponsive_strikes: HashMap<SessionId, u32> = HashMap::new();
             // `interval` yields its first tick immediately. Skip that startup tick so registration
             // paths that bind their harness just after `register` returns are not probed in the
             // tiny registered-but-not-yet-bound window.
-            tick.tick().await;
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                    break;
+                }
                 let sessions: Vec<SessionId> = {
                     spawned
                         .lock()
@@ -531,14 +647,92 @@ impl LoopWiring {
                         .cloned()
                         .collect()
                 };
+                unresponsive_strikes.retain(|sid, _| sessions.contains(sid));
                 for s in &sessions {
-                    // TRUTHFUL presence: only keep a session "present" while its harness is actually
-                    // alive. The keeper used to stamp EVERY looped session, so a harness that had died
-                    // (tmux gone) kept a fresh heartbeat and read "online" forever — the operator
-                    // would post to it, the inject would silently time out, and nothing replied. Now a
-                    // dead harness is flipped to `offline` (and not re-stamped) so the roster tells the
-                    // truth. `None` (ACP / no probe) keeps the old heartbeat behaviour.
-                    if turn_exec.is_harness_alive(s) == Some(false) {
+                    if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                        break;
+                    }
+                    let confirmed_unhealthy = match turn_exec.check_harness_input_health(s) {
+                        None | Some(InputHealth::Healthy) => {
+                            unresponsive_strikes.remove(s);
+                            if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                                break;
+                            }
+                            if let Err(error) = presence.materialize_online(s).await {
+                                tracing::warn!(
+                                    target: "nexus::presence",
+                                    session = %s,
+                                    error = %error,
+                                    "failed to materialize live harness presence"
+                                );
+                            }
+                            None
+                        }
+                        Some(InputHealth::Unresponsive(reason)) => {
+                            // T-546 / P0-4 alignment: never escalate Unresponsive or auto-resume
+                            // a live session that is awaiting setup/sign-in (`needs_setup`) or an
+                            // operator question/approval dialog (`bus_delivery_held`). Only a
+                            // genuine `Dead` process/pane transitions such sessions.
+                            let session_presence = nexus_store::repos::Sessions::new(&store)
+                                .find_by_session_id(s)
+                                .await
+                                .ok()
+                                .flatten()
+                                .and_then(|row| row.presence);
+                            if session_presence.as_deref() == Some("needs_setup")
+                                || turn_exec.bus_delivery_held(s)
+                            {
+                                unresponsive_strikes.remove(s);
+                                if shutdown.is_cancelled()
+                                    || presence.is_background_offline_fenced()
+                                {
+                                    break;
+                                }
+                                let _ = presence.materialize_online(s).await;
+                                None
+                            } else {
+                                let strikes = unresponsive_strikes.entry(s.clone()).or_insert(0);
+                                *strikes += 1;
+                                if *strikes < UNRESPONSIVE_STRIKE_THRESHOLD {
+                                    tracing::debug!(
+                                        target: "nexus::presence",
+                                        session = %s,
+                                        strikes = *strikes,
+                                        reason = %reason,
+                                        "debouncing transient unresponsive input-health probe"
+                                    );
+                                    None
+                                } else {
+                                    Some(format!("unresponsive: {reason}"))
+                                }
+                            }
+                        }
+                        Some(InputHealth::Dead) => Some("process or pane exited".to_string()),
+                    };
+
+                    let Some(failure_reason) = confirmed_unhealthy else {
+                        continue;
+                    };
+                    if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                        break;
+                    }
+
+                    // Respect explicit operator stops: never auto-recover a stopped agent.
+                    let session_row = nexus_store::repos::Sessions::new(&store)
+                        .find_by_session_id(s)
+                        .await
+                        .ok()
+                        .flatten();
+                    let agent_id = session_row
+                        .as_ref()
+                        .and_then(|row| row.agent_id.as_deref())
+                        .unwrap_or("");
+                    let operator_stopped = nexus_store::repos::DaemonState::new(&store)
+                        .startup_revive_operator_stopped()
+                        .await
+                        .map(|stopped| stopped.contains(&s.0, agent_id)).unwrap_or(true);
+
+                    if operator_stopped {
                         registry.set(s, nexus_dispatch::AgentState::Offline);
                         if let Some(handle) =
                             spawned.lock().expect("spawned set poisoned").remove(s)
@@ -553,53 +747,83 @@ impl LoopWiring {
                         {
                             presence.registry().detach(s, &TransportHandle::RawStream);
                         }
-                        {
-                            let mut native_forwarders = native_forwarders
-                                .lock()
-                                .expect("native forwarder set poisoned");
-                            for harness in ["claude", "opencode", "hermes"] {
-                                if let Some(slot) =
-                                    native_forwarders.remove(&(harness.to_string(), s.clone()))
-                                {
-                                    if let Some(handle) = slot.handle {
-                                        handle.abort();
-                                    }
-                                    presence.registry().detach(
-                                        s,
-                                        &TransportHandle::NativeForwarder(harness.to_string()),
-                                    );
-                                }
-                            }
-                        }
+                        release_all_native_forwarders(&native_forwarders, &presence, s);
+                        unresponsive_strikes.remove(s);
                         if let Err(error) = presence.mark_dead_harness_offline(s).await {
                             tracing::warn!(
                                 target: "nexus::presence",
                                 session = %s,
                                 error = %error,
-                                "failed to materialize dead harness presence"
+                                "failed to materialize operator-stopped dead harness presence"
                             );
                         }
-                    } else {
-                        // Alive (ACP `None` or `Some(true)`): keep the heartbeat fresh and restore
-                        // liveness without erasing an explicit `busy` state. A slow-opening ACP
-                        // harness (notably `opencode`, whose
-                        // cold start — skill scan + model init — runs ~35s, past the keeper's ~15s
-                        // tick) is registered `online` but is not yet adapter-bound during the open
-                        // window, so an earlier tick saw `is_harness_alive == Some(false)` and flipped
-                        // it `offline`. Without re-stamping `online` here, the column stays `offline`
-                        // forever even once the session opens and streams — the agent never "comes
-                        // online" in `members`. Re-stamping is idempotent for an already-live row.
-                        if let Err(error) = presence.materialize_online(s).await {
-                            tracing::warn!(
-                                target: "nexus::presence",
-                                session = %s,
-                                error = %error,
-                                "failed to materialize live harness presence"
-                            );
+                        continue;
+                    }
+
+                    // This is a detector, not another restart policy. The daemon coordinator
+                    // owns the durable attempt budget/backoff and returns immediately on admission.
+                    if let Some(recover_fn) = recovery.as_ref() {
+                        if recover_fn(s.clone()).await {
+                            unresponsive_strikes.remove(s);
+                            continue;
                         }
+                    }
+
+                    // Recovery failed, unavailable, or exhausted: tear down/unbind the wedged
+                    // backend and broken loop/forwarders BEFORE marking `not_responding` so a
+                    // later `ExplicitOperatorResume` never hits `AlreadyLive`.
+                    if let Some(teardown_fn) = teardown.as_ref() {
+                        teardown_fn(s.clone()).await;
+                    }
+                    if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                        break;
+                    }
+                    registry.set(s, nexus_dispatch::AgentState::Offline);
+                    if let Some(handle) = spawned.lock().expect("spawned set poisoned").remove(s) {
+                        handle.abort();
+                    }
+                    presence.registry().detach(s, &TransportHandle::EventLoop);
+                    if raw_stream_writers
+                        .lock()
+                        .expect("raw stream writer set poisoned")
+                        .remove(s)
+                    {
+                        presence.registry().detach(s, &TransportHandle::RawStream);
+                    }
+                    release_all_native_forwarders(&native_forwarders, &presence, s);
+                    unresponsive_strikes.remove(s);
+                    if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                        break;
+                    }
+                    let _ = nexus_store::repos::Inbox::new(&store)
+                        .mark_recipient_injecting_outcome_unknown(
+                            s,
+                            "delivery outcome unknown because the harness became unresponsive or exited",
+                        )
+                        .await;
+                    if shutdown.is_cancelled() || presence.is_background_offline_fenced() {
+                        break;
+                    }
+                    tracing::warn!(
+                        target: "nexus::presence",
+                        session = %s,
+                        reason = %failure_reason,
+                        "marking session not_responding after input-health failure"
+                    );
+                    if let Err(error) = presence.materialize_not_responding(s).await {
+                        tracing::warn!(
+                            target: "nexus::presence",
+                            session = %s,
+                            error = %error,
+                            "failed to materialize not_responding harness presence"
+                        );
                     }
                 }
             }
         });
+        *self
+            .heartbeat_keeper
+            .lock()
+            .expect("heartbeat keeper handle poisoned") = Some(handle);
     }
 }

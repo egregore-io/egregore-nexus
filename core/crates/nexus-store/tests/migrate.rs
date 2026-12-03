@@ -1,5 +1,385 @@
 use nexus_store::Store;
 
+struct MigrationCountLog(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+
+#[tokio::test]
+async fn agy_upgrade_notice_is_visible_without_an_info_subscriber() {
+    const CHILD: &str = "NEXUS_AGY_MIGRATION_NOTICE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        store
+            .conn
+            .execute_batch(LEGACY_ANTIGRAVITY_ROWS)
+            .await
+            .unwrap();
+        store
+            .conn
+            .execute_batch(LEGACY_ANTIGRAVITY_COMPAT_ROWS)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap();
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "agy_upgrade_notice_is_visible_without_an_info_subscriber",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let stderr = String::from_utf8(child.stderr).unwrap();
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("nexus-store: migrated 6 harness-token rows"))
+            .count(),
+        1,
+        "the successful migration must be visible once without INFO logging: {stderr:?}"
+    );
+}
+
+impl tracing::Subscriber for MigrationCountLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visitor<'a>(&'a std::sync::Mutex<Vec<u64>>);
+        impl tracing::field::Visit for Visitor<'_> {
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "rows_migrated" {
+                    self.0.lock().unwrap().push(value);
+                }
+            }
+        }
+        event.record(&mut Visitor(&self.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+// Exact typed fields written by the 85b0b18 prototype. Vendor ids, paths and
+// metadata deliberately contain the old spelling and must not be rewritten.
+const LEGACY_ANTIGRAVITY_ROWS: &str = r#"
+INSERT INTO agents(agent_id, project, default_harness, created_at, metadata_json)
+VALUES ('a_agy', 'default', 'antigravity', 85, '{"vendor":"antigravity"}');
+INSERT INTO agent_runtimes(runtime_id, agent_id, harness, started_at, model_observer_token)
+VALUES ('s_agy', 'a_agy', 'antigravity', 85, 'observer-antigravity');
+INSERT INTO initial_prompt_deliveries
+  (runtime_id, agent_id, session_id, harness, template, rendered_prompt,
+   client_message_id, status, created_at_ms)
+VALUES ('s_agy', 'a_agy', 's_agy', 'antigravity', 'antigravity',
+        'keep antigravity', 'msg_agy', 'pending', 85);
+INSERT INTO native_thread_bindings
+  (provider, kind, native_thread_id, agent_id, project, created_at, updated_at)
+VALUES ('antigravity', 'harness', 'native-antigravity', 'a_agy', 'default', 85, 86),
+       ('antigravity', 'im', 'external-antigravity', 'a_agy', 'default', 85, 86),
+       ('custom-antigravity', 'harness', 'custom', 'a_agy', 'default', 85, 86);
+"#;
+
+const LEGACY_ANTIGRAVITY_COMPAT_ROWS: &str = r#"
+INSERT INTO sessions(session_id, agent_id, agent, cwd, metadata_json)
+VALUES ('s_agy', 'a_agy', 'antigravity', '/tmp/antigravity', '{"keep":"antigravity"}');
+INSERT INTO transcript_archive
+  (runtime_id, agent_name, project, harness, source_kind, source_path, archive_path,
+   created_at, updated_at)
+VALUES ('s_agy', 'neon', 'default', 'antigravity', 'native',
+        '/tmp/antigravity/source', '/tmp/antigravity/archive', 85, 86);
+CREATE TABLE antigravity_runtime_state (
+  runtime_id TEXT PRIMARY KEY, bridge_dir TEXT, antigravity_session_id TEXT,
+  transcript_path TEXT, launch_cwd TEXT, tmux_socket TEXT, tmux_session TEXT,
+  bridge_pid INTEGER, hook_cursor INTEGER NOT NULL DEFAULT 0,
+  transcript_cursor INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+INSERT INTO antigravity_runtime_state
+  (runtime_id, bridge_dir, antigravity_session_id, hook_cursor, created_at, updated_at)
+VALUES ('s_agy', '/tmp/antigravity', 'native-antigravity', 123, 85, 86);
+"#;
+
+async fn agy_tokens(store: &Store) -> String {
+    single_text(
+        store,
+        "SELECT json_array(
+        (SELECT default_harness FROM agents WHERE agent_id='a_agy'),
+        (SELECT harness FROM agent_runtimes WHERE runtime_id='s_agy'),
+        (SELECT harness FROM initial_prompt_deliveries WHERE runtime_id='s_agy'),
+        (SELECT provider FROM native_thread_bindings WHERE native_thread_id='native-antigravity'))",
+    )
+    .await
+}
+
+async fn agy_non_token_witness(store: &Store) -> String {
+    single_text(store, "SELECT json_array(
+        (SELECT metadata_json FROM agents WHERE agent_id='a_agy'),
+        (SELECT model_observer_token FROM agent_runtimes WHERE runtime_id='s_agy'),
+        (SELECT json_array(template,rendered_prompt,status,created_at_ms) FROM initial_prompt_deliveries WHERE runtime_id='s_agy'),
+        (SELECT json_array(native_thread_id,agent_id,project,created_at,updated_at) FROM native_thread_bindings WHERE native_thread_id='native-antigravity'),
+        (SELECT provider FROM native_thread_bindings WHERE native_thread_id='external-antigravity'),
+        (SELECT provider FROM native_thread_bindings WHERE native_thread_id='custom'))")
+        .await
+}
+
+#[tokio::test]
+async fn antigravity_85b0b18_records_reopen_as_agy_without_rewriting_native_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "agy-migrate-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("legacy.db");
+    let store = Store::open(path.to_str().unwrap()).await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_ROWS)
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_COMPAT_ROWS)
+        .await
+        .unwrap();
+    let witness = agy_non_token_witness(&store).await;
+    let markers = schema_rows(&store).await;
+    drop(store);
+
+    let reopened = Store::open(path.to_str().unwrap()).await.unwrap();
+    reopened.migrate().await.unwrap();
+    assert_eq!(agy_tokens(&reopened).await, r#"["agy","agy","agy","agy"]"#);
+    assert_eq!(
+        single_text(
+            &reopened,
+            "SELECT agent FROM sessions WHERE session_id='s_agy'"
+        )
+        .await,
+        "agy"
+    );
+    assert_eq!(
+        single_text(
+            &reopened,
+            "SELECT harness FROM transcript_archive WHERE runtime_id='s_agy'"
+        )
+        .await,
+        "agy"
+    );
+    assert_eq!(agy_non_token_witness(&reopened).await, witness);
+    assert_eq!(schema_rows(&reopened).await, markers);
+    assert_eq!(single_text(&reopened, "SELECT json_array(bridge_dir,antigravity_session_id,hook_cursor,created_at,updated_at) FROM antigravity_runtime_state").await,
+        r#"["/tmp/antigravity","native-antigravity",123,85,86]"#);
+    assert_eq!(
+        single_text(
+            &reopened,
+            "SELECT json_array(cwd,metadata_json) FROM sessions WHERE session_id='s_agy'"
+        )
+        .await,
+        r#"["/tmp/antigravity","{\"keep\":\"antigravity\"}"]"#
+    );
+    reopened.migrate().await.unwrap();
+    assert_eq!(agy_tokens(&reopened).await, r#"["agy","agy","agy","agy"]"#);
+    assert_eq!(agy_non_token_witness(&reopened).await, witness);
+    // Exact manual reverse for a full compatibility database, never a live store.
+    reopened.conn.execute_transactional_batch("UPDATE sessions SET agent='antigravity' WHERE agent='agy';
+      UPDATE agents SET default_harness='antigravity' WHERE default_harness='agy';
+      UPDATE agent_runtimes SET harness='antigravity' WHERE harness='agy';
+      UPDATE initial_prompt_deliveries SET harness='antigravity' WHERE harness='agy';
+      UPDATE transcript_archive SET harness='antigravity' WHERE harness='agy';
+      UPDATE native_thread_bindings SET provider='antigravity' WHERE provider='agy' AND kind='harness';").await.unwrap();
+    assert_eq!(
+        agy_tokens(&reopened).await,
+        r#"["antigravity","antigravity","antigravity","antigravity"]"#
+    );
+    assert_eq!(agy_non_token_witness(&reopened).await, witness);
+    assert_eq!(
+        single_text(
+            &reopened,
+            "SELECT agent FROM sessions WHERE session_id='s_agy'"
+        )
+        .await,
+        "antigravity"
+    );
+    assert_eq!(
+        single_text(
+            &reopened,
+            "SELECT harness FROM transcript_archive WHERE runtime_id='s_agy'"
+        )
+        .await,
+        "antigravity"
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_split_identity_capsule_migrates_and_manual_reverse_restores_tokens() {
+    let dir = std::env::temp_dir().join(format!(
+        "agy-split-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("identity.db");
+    let daemon = nexus_store::daemon_store::DaemonStore::open(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let store = daemon.identity();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_ROWS)
+        .await
+        .unwrap();
+    store.conn.execute_batch("INSERT INTO identity_sessions
+      (runtime_id, agent_id, project, harness, mode, native_resume_key, client_key, updated_at)
+      VALUES ('s_agy','a_agy','default','antigravity','tui','native-antigravity','fixture-key',85);").await.unwrap();
+    let witness = agy_non_token_witness(store).await;
+    let old_tokens = agy_tokens(store).await;
+    drop(daemon);
+    let reopened = nexus_store::daemon_store::DaemonStore::open(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let store = reopened.identity();
+    assert_eq!(agy_tokens(store).await, r#"["agy","agy","agy","agy"]"#);
+    assert_eq!(
+        single_text(store, "SELECT harness FROM identity_sessions").await,
+        "agy"
+    );
+    assert_eq!(
+        single_text(
+            store,
+            "SELECT json_array(native_resume_key,client_key,updated_at) FROM identity_sessions"
+        )
+        .await,
+        r#"["native-antigravity","fixture-key",85]"#
+    );
+    assert_eq!(agy_non_token_witness(store).await, witness);
+    // Exact manual reverse statements documented for an operator's split identity file.
+    store.conn.execute_transactional_batch("UPDATE agents SET default_harness='antigravity' WHERE default_harness='agy';
+      UPDATE agent_runtimes SET harness='antigravity' WHERE harness='agy';
+      UPDATE identity_sessions SET harness='antigravity' WHERE harness='agy';
+      UPDATE initial_prompt_deliveries SET harness='antigravity' WHERE harness='agy';
+      UPDATE native_thread_bindings SET provider='antigravity' WHERE provider='agy' AND kind='harness';").await.unwrap();
+    assert_eq!(agy_tokens(store).await, old_tokens);
+    assert_eq!(
+        single_text(store, "SELECT harness FROM identity_sessions").await,
+        "antigravity"
+    );
+    assert_eq!(agy_non_token_witness(store).await, witness);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn agy_binding_collision_rolls_back_every_token_update() {
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_ROWS)
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_COMPAT_ROWS)
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO native_thread_bindings
+      (provider,kind,native_thread_id,agent_id,project,created_at,updated_at)
+      VALUES ('agy','harness','native-antigravity','a_other','default',90,91);",
+        )
+        .await
+        .unwrap();
+    let tokens = agy_tokens(&store).await;
+    let witness = agy_non_token_witness(&store).await;
+    store
+        .migrate()
+        .await
+        .expect_err("a provider-key collision must refuse, not merge bindings");
+    assert_eq!(agy_tokens(&store).await, tokens);
+    assert_eq!(agy_non_token_witness(&store).await, witness);
+    assert_eq!(
+        single_text(
+            &store,
+            "SELECT agent FROM sessions WHERE session_id='s_agy'"
+        )
+        .await,
+        "antigravity"
+    );
+    assert_eq!(
+        single_text(
+            &store,
+            "SELECT harness FROM transcript_archive WHERE runtime_id='s_agy'"
+        )
+        .await,
+        "antigravity"
+    );
+    assert_eq!(
+        single_text(
+            &store,
+            "SELECT agent_id FROM native_thread_bindings WHERE provider='agy'"
+        )
+        .await,
+        "a_other"
+    );
+}
+
+#[tokio::test]
+async fn agy_upgrade_logs_committed_row_count_once_and_never_logs_rollback_as_success() {
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_ROWS)
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(LEGACY_ANTIGRAVITY_COMPAT_ROWS)
+        .await
+        .unwrap();
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(MigrationCountLog(counts.clone()));
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    assert_eq!(*counts.lock().unwrap(), vec![6]);
+    // Reintroduce one old token and an actual conflicting binding. The earlier
+    // typed update must roll back, and the failed transaction must not log success.
+    store
+        .conn
+        .execute_batch(
+            "UPDATE agents SET default_harness='antigravity';
+      INSERT INTO native_thread_bindings
+        (provider,kind,native_thread_id,agent_id,project,created_at,updated_at)
+      VALUES ('antigravity','harness','native-antigravity','a_conflict','default',90,91);",
+        )
+        .await
+        .unwrap();
+    store.migrate().await.expect_err("conflict must roll back");
+    assert_eq!(
+        single_text(&store, "SELECT default_harness FROM agents").await,
+        "antigravity"
+    );
+    assert_eq!(*counts.lock().unwrap(), vec![6]);
+}
+
 #[tokio::test]
 async fn fresh_store_creates_one_complete_named_baseline_and_reopens_idempotently() {
     let store = Store::open(":memory:").await.unwrap();

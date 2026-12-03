@@ -6,7 +6,7 @@
 //!
 //! Each session maps to a `(Arc<CodexAppServerClient>, thread_id)` pair. The client sends
 //! `turn/start { threadId, input: [{type:"text", text}] }` over the shared JSON-RPC connection.
-//! The batch is rendered with recipient addressee framing (`render_injected_turn_for`) before
+//! The batch is rendered with recipient addressee framing (`render_identified_input_for`) before
 //! transmission so the harness receives the full `<nexus-batch …>…</nexus-batch>` envelope
 //! (same as the PTY path).
 //! Bus delivery (`inject_turn`) is model-receipt-aware when Codex returns a turn id. A successful
@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nexus_common::render_injected_turn_for;
+use nexus_common::input_receipt::InputReceiptKind;
+use nexus_common::render_identified_input_for;
 use nexus_contracts::batch::NexusBatch;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::{
@@ -36,8 +37,25 @@ use super::provider_limit::{classify_rpc_error, classify_turn_error};
 use super::turn_completion::{CodexTurnTracker, QueuedAcceptedEvent, QueuedAcceptedUserInputEcho};
 use super::{CodexAppServerClient, CodexRpcError};
 
+// Return catalog failures inside the Gateway's 30-second IPC request deadline.
+const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 const TURN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(600);
 const PROMPT_INPUT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A Lens prompt steered into a running turn waits this long for Codex's userMessage echo before
+/// it reports `native_queued` (Codex accepted it via `turn/steer`; the echo still settles it).
+/// Bounded inside the operator prompt execution budget.
+const OPERATOR_STEER_ECHO_WAIT: Duration = Duration::from_secs(20);
+/// Bus input steered into a running turn waits this long for its echo before it returns
+/// `NativeQueued`: Codex accepted it through `turn/steer` and records it at its next tool-call
+/// boundary, which can be minutes away. The exact echo still settles it, in the background, so
+/// the caller's completion timeout never runs out on a running turn and the next message can be
+/// written at once.
+const BUS_STEER_ECHO_PROMPT_WAIT: Duration = Duration::from_secs(2);
+/// Outer safety bound on a queued bus steer's echo. It normally settles sooner: on the echo, when
+/// the turn closes without it, or when the binding is revoked.
+const BUS_STEER_ECHO_WAIT: Duration = Duration::from_secs(3600);
+/// Prefix dispatch reads as "delivery outcome unknown": never replayed, never a lane failure.
+const DELIVERY_UNCERTAIN_PREFIX: &str = "headed_delivery_uncertain:";
 
 struct PromptAcceptanceCleanup {
     tracker: CodexTurnTracker,
@@ -45,6 +63,9 @@ struct PromptAcceptanceCleanup {
     accepted_echo: QueuedAcceptedUserInputEcho,
     text: String,
     turn_id: Option<String>,
+    /// Cleared when the input stays accepted by Codex (steered, echo still owed): its queued
+    /// accepted event and echo marker must survive so the echo settles it.
+    armed: bool,
 }
 
 #[derive(Clone)]
@@ -53,6 +74,54 @@ struct Binding {
     thread_id: String,
     tracker: CodexTurnTracker,
     start_lock: Arc<AsyncMutex<()>>,
+    /// Operator (Lens) prompts waiting for `start_lock`; bus starts yield to them.
+    operator_waiting: Arc<std::sync::atomic::AtomicUsize>,
+    operator_released: Arc<tokio::sync::Notify>,
+    selection_lock: Arc<AsyncMutex<()>>,
+}
+
+impl Binding {
+    /// Take the `turn/start` lane. Operator prompts go ahead of bus input that has not started;
+    /// the lane is held only through the start and its echo, never while a turn runs.
+    async fn lock_start(&self, operator: bool) -> tokio::sync::OwnedMutexGuard<()> {
+        use std::sync::atomic::Ordering;
+        if operator {
+            struct Ticket<'a>(&'a Binding);
+            impl Drop for Ticket<'_> {
+                fn drop(&mut self) {
+                    self.0.operator_waiting.fetch_sub(1, Ordering::SeqCst);
+                    self.0.operator_released.notify_waiters();
+                }
+            }
+            self.operator_waiting.fetch_add(1, Ordering::SeqCst);
+            let ticket = Ticket(self);
+            let guard = self.start_lock.clone().lock_owned().await;
+            drop(ticket);
+            return guard;
+        }
+        loop {
+            loop {
+                let released = self.operator_released.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                if self.operator_waiting.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                released.await;
+            }
+            let guard = self.start_lock.clone().lock_owned().await;
+            if self.operator_waiting.load(Ordering::SeqCst) == 0 {
+                return guard;
+            }
+        }
+    }
+}
+
+fn delivery_uncertain(message: impl std::fmt::Display) -> ContractError {
+    ContractError {
+        code: nexus_contracts::codes::DELIVERY_UNCERTAIN,
+        message: format!("{DELIVERY_UNCERTAIN_PREFIX} {message}"),
+    }
 }
 
 tokio::task_local! {
@@ -98,6 +167,32 @@ impl CodexViewerReadiness {
         }
         Ok(f())
     }
+    async fn model_catalog(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<super::model_catalog::ModelOption>, CodexRpcError> {
+        let provider = self
+            .with_switch_state(|state| state.model_provider.clone())
+            .map_err(|_| CodexRpcError::Closed)?;
+        // One deadline bounds the whole paged read, including waiting for the writer.
+        let mut options = tokio::select! {
+            _ = self.binding.tracker.revoked() => Err(CodexRpcError::Closed),
+            result = tokio::time::timeout(timeout, super::model_catalog::list(&self.binding.client,provider.as_deref())) =>
+                result.map_err(|_| CodexRpcError::Timeout)?,
+        }?;
+        self.with_switch_state(|state| state.retain_usable(&mut options))
+            .map_err(|_| CodexRpcError::Closed)?;
+        Ok(options)
+    }
+
+    fn with_switch_state<T>(
+        &self,
+        f: impl FnOnce(&mut super::model_switch::State) -> T,
+    ) -> PortResult<T> {
+        self.with_current(|| self.binding.tracker.with_switch_state(self.thread_id(), f))?
+            .ok_or_else(binding_revoked)
+    }
+
     pub fn is_current(&self) -> bool {
         !self.binding.tracker.is_revoked()
             && self
@@ -158,6 +253,13 @@ impl CodexViewerReadiness {
     }
 }
 
+/// Private snapshot of the published registration, acquired while its map is locked.
+pub(super) struct AcpBinding {
+    pub(super) raw: super::raw_turn::RawTurnClient,
+    pub(super) tracker: CodexTurnTracker,
+    pub(super) start_lock: Arc<AsyncMutex<()>>,
+}
+
 #[derive(Default)]
 struct SessionSlot {
     binding: Option<Binding>,
@@ -166,6 +268,9 @@ struct SessionSlot {
 
 impl Drop for PromptAcceptanceCleanup {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         self.tracker.cancel_accepted_event(&self.accepted_event);
         self.tracker.tombstone_cancelled_user_input_echo(
             &self.accepted_echo,
@@ -184,6 +289,7 @@ impl Drop for PromptAcceptanceCleanup {
 #[derive(Clone, Default)]
 pub struct CodexAppServerTransport {
     sessions: Arc<Mutex<HashMap<SessionId, SessionSlot>>>,
+    owned_children: super::bridge::OwnedChildren,
     /// Serializes Nexus-owned `turn/start` boundaries per session. Durable prompts and realtime
     /// bus delivery run on independent lanes and must not race two starts onto one Codex thread.
     /// Sessions whose codex app-server PROCESS is alive — marked at launch, independent of
@@ -209,6 +315,35 @@ fn os_pid_alive(pid: u32) -> bool {
 }
 
 impl CodexAppServerTransport {
+    /// Register a callback invoked whenever a published Codex app-server receives `account/updated`.
+    /// Receives the published Codex thread id as an account-change invalidation signal so the
+    /// daemon can kick readiness inspection; `account/updated` is NOT positive proof that setup is
+    /// complete.
+    pub fn set_account_updated_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.turn_tracker.set_account_updated_hook(hook);
+    }
+
+    /// Resolve the bound Nexus session id currently owning Codex `thread_id`, if any.
+    pub fn session_for_thread(&self, thread_id: &str) -> Option<SessionId> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.iter().find_map(|(session, slot)| {
+            slot.binding
+                .as_ref()
+                .filter(|binding| binding.thread_id == thread_id)
+                .map(|_| session.clone())
+        })
+    }
+
+    /// Return the currently published owner tracker for `session`, if bound.
+    #[doc(hidden)]
+    pub fn bound_tracker(&self, session: &SessionId) -> Option<CodexTurnTracker> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .and_then(|slot| slot.binding.as_ref().map(|binding| binding.tracker.clone()))
+    }
+
     pub fn capture_viewer_readiness(
         &self,
         session: &SessionId,
@@ -217,6 +352,29 @@ impl CodexAppServerTransport {
             transport: self.clone(),
             session: session.clone(),
             binding: self.client_for(session)?,
+        })
+    }
+
+    pub(super) fn capture_acp_binding(
+        &self,
+        session: &SessionId,
+    ) -> Result<AcpBinding, nexus_contracts::AcpPortError> {
+        let sessions = self.sessions.lock().unwrap();
+        let binding = sessions
+            .get(session)
+            .and_then(|slot| slot.binding.as_ref())
+            .ok_or(nexus_contracts::AcpPortError::Unsupported)?;
+        let raw = binding
+            .client
+            .capture_raw_turn()
+            .map_err(|_| nexus_contracts::AcpPortError::StaleBinding)?;
+        if raw.thread() != binding.thread_id {
+            return Err(nexus_contracts::AcpPortError::StaleBinding);
+        }
+        Ok(AcpBinding {
+            raw,
+            tracker: binding.tracker.clone(),
+            start_lock: binding.start_lock.clone(),
         })
     }
     /// Execute without awaiting only when this exact captured reporting owner is still bound.
@@ -233,8 +391,145 @@ impl CodexAppServerTransport {
             .with_model_binding(&binding.thread_id, reporting, f)
     }
 
+    /// Re-attach a freshly claimed model observer onto an already-bound live Codex thread ONLY
+    /// when its prior observer was closed/revoked.
+    pub fn reattach_model_reporting(
+        &self,
+        session: &SessionId,
+        reporting: nexus_agent::adapter::NativeModelReporting,
+    ) -> Option<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let binding = sessions.get(session)?.binding.as_ref()?;
+        binding
+            .tracker
+            .reattach_model_reporting(&binding.thread_id, reporting)
+            .then(|| binding.thread_id.clone())
+    }
+
+    /// Read the native picker from the exact published connection. An incomplete catalog never
+    /// authorizes a switch or hides model observations already received from this connection.
+    pub async fn headed_model_state(&self, session: &SessionId) -> PortResult<serde_json::Value> {
+        let owner = self.capture_viewer_readiness(session)?;
+        owner.ensure_current()?;
+        let (options, reason) = match owner.model_catalog(MODEL_CATALOG_TIMEOUT).await {
+            Ok(options) if options.is_empty() => (options, Some("native_model_catalog_empty")),
+            Ok(options) => (options, None),
+            Err(_) => (Vec::new(), Some("native_model_catalog_unavailable")),
+        };
+        let methods: Vec<_> = reason
+            .is_none()
+            .then_some(super::model_switch::METHOD)
+            .into_iter()
+            .collect();
+        owner.with_switch_state(|state| {
+            serde_json::json!({
+                "modelCatalog": {
+                    "source": super::model_catalog::SOURCE,
+                    "options": options,
+                    "effortAvailability": if reason.is_none() { "available" } else { "unavailable" },
+                },
+                "nativeSessionId": owner.thread_id(),
+                "reason": reason,
+                "methods": methods,
+                "reportedActive": state.reported_active,
+                "modelSwitch": state.facts(),
+            })
+        })
+    }
+
+    /// Validate against the current connection's complete picker. A valid replacement can
+    /// arrive while a previous turn runs, including while a queued prompt waits for its boundary.
+    pub async fn queue_model_switch(
+        &self,
+        session: &SessionId,
+        params: serde_json::Value,
+        check: super::model_switch::ConfigureCheck,
+    ) -> PortResult<serde_json::Value> {
+        let request: nexus_contracts::headed_models::QueuedModelSwitchParams =
+            serde_json::from_value(params).map_err(|_| ContractError {
+                code: -32602,
+                message: "expected sessionId, modelId and optional effort".into(),
+            })?;
+        if request.session_id != session.0 {
+            return Err(ContractError {
+                code: -32602,
+                message: "sessionId does not match captured session".into(),
+            });
+        }
+        let choice = super::model_switch::Selection {
+            model_id: request.model_id,
+            effort: request.effort,
+        };
+        let owner = self.capture_viewer_readiness(session)?;
+        let _guard = owner.binding.selection_lock.lock().await;
+        owner.ensure_current()?;
+        let catalog = owner.model_catalog(MODEL_CATALOG_TIMEOUT).await;
+        let validation = catalog
+            .as_ref()
+            .map_err(|_| ("native_model_catalog_unavailable", -32004))
+            .and_then(|options| choice.validate(options).map_err(|reason| (reason, -32602)));
+        owner.with_switch_state(|state| {
+            check().map_err(|reason| ContractError {
+                code: nexus_contracts::codes::UNAUTHORIZED,
+                message: reason.into(),
+            })?;
+            // Recheck under the owner lock: a denial can arrive while the
+            // complete native listing is in flight.
+            let validation = if state.model_denied(&choice.model_id) {
+                Err(("model_not_usable", -32602))
+            } else {
+                validation
+            };
+            if let Err((reason, code)) = validation {
+                state.reject(&choice, reason);
+                return Err(ContractError {
+                    code,
+                    message: reason.into(),
+                });
+            }
+            Ok(state.queue(choice, check))
+        })?
+    }
+
+    pub(super) fn with_owned_children(owned_children: super::bridge::OwnedChildren) -> Self {
+        Self {
+            owned_children,
+            ..Self::default()
+        }
+    }
+
+    /// An owned child's exit is authoritative even if its turn or viewer is still bound.
+    pub fn owned_process_alive(&self, session: &SessionId) -> Option<bool> {
+        self.owned_children.alive(session)
+    }
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Default-denied live-port composition over this transport's published owners.
+    /// Trusted embeddings can construct `CodexAcpSessionPort::with_unattended_policy`
+    /// explicitly; native legacy approval mode never supplies that authority.
+    pub fn acp_session_port(&self) -> super::acp_session::CodexAcpSessionPort {
+        super::acp_session::CodexAcpSessionPort::new(self.clone())
+    }
+    /// Parse only the trusted daemon startup setting, never launch/project/wire
+    /// metadata. This grant leaves Core authorization and native callback policy
+    /// unchanged; an invalid value is a startup error, not a permissive fallback.
+    pub fn acp_session_port_from_setting(
+        &self,
+        setting: Option<&str>,
+    ) -> Result<Arc<dyn nexus_contracts::AcpSessionPort>, &'static str> {
+        match setting {
+            None | Some("deny") => Ok(Arc::new(self.acp_session_port())),
+            Some("existing-unattended") => Ok(Arc::new(
+                super::acp_session::CodexAcpSessionPort::with_unattended_policy(
+                    self.clone(),
+                    Arc::new(|_, _| true),
+                ),
+            )),
+            Some(_) => Err("trusted headed ACP setting must be deny or existing-unattended"),
+        }
     }
 
     /// Shared tracker used by the notification forwarder to complete turns started by this
@@ -260,6 +555,33 @@ impl CodexAppServerTransport {
         thread: Option<String>,
     ) -> CodexTurnTracker {
         self.begin_binding_with_reporting(session, thread, None)
+    }
+
+    pub(super) fn create_unpublished_owner(
+        &self,
+        thread: Option<String>,
+        reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+    ) -> CodexTurnTracker {
+        self.turn_tracker
+            .new_owner_with_reporting(thread, reporting)
+    }
+
+    pub(super) fn publish_unpublished_binding(
+        &self,
+        session: &SessionId,
+        owner: &CodexTurnTracker,
+        client: Arc<CodexAppServerClient>,
+        thread_id: String,
+    ) -> bool {
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let slot = sessions.entry(session.clone()).or_default();
+            if let Some(previous) = slot.candidate.take() {
+                previous.revoke_owner();
+            }
+            slot.candidate = Some(owner.clone());
+        }
+        self.publish_binding(session, owner, client, thread_id)
     }
 
     pub(super) fn begin_binding_with_reporting(
@@ -374,6 +696,9 @@ impl CodexAppServerTransport {
             thread_id,
             tracker: owner.clone(),
             start_lock: Arc::new(AsyncMutex::new(())),
+            operator_waiting: Arc::default(),
+            operator_released: Arc::default(),
+            selection_lock: Arc::new(AsyncMutex::new(())),
         });
         slot.candidate = None;
         true
@@ -432,6 +757,9 @@ impl CodexAppServerTransport {
     /// idle here. Stamp-only marks (no pid) return false so a stale mark can never
     /// mask a dead agent session.
     pub fn is_app_server_live(&self, session: &SessionId) -> bool {
+        if let Some(alive) = self.owned_process_alive(session) {
+            return alive;
+        }
         match self.live.lock().unwrap().get(session) {
             Some(Some(pid)) => os_pid_alive(*pid),
             Some(None) | None => false,
@@ -439,11 +767,8 @@ impl CodexAppServerTransport {
     }
 
     /// Deliver a drained `NexusBatch` to the codex app-server thread via `turn/start`.
-    /// The batch is rendered with receiver addressee framing so the harness receives the full
-    /// `<nexus-batch>` envelope (spec §2.3.1). If Codex returns a turn id, this waits for the
-    /// forwarder-observed model receipt before returning; otherwise the realtime inbox would mark
-    /// rows delivered on app-server handoff even when the actual Codex agent session is dead.
-    /// Returns `-32004` if session is not bound or the turn does not complete.
+    /// The batch carries the recipient's envelope IDs. A native user-message item must carry
+    /// those IDs for the delivery to settle.
     pub async fn inject_turn(&self, recipient: &SessionId, batch: &NexusBatch) -> PortResult<()> {
         self.inject_turn_inner(recipient, batch, None, TURN_COMPLETION_TIMEOUT)
             .await
@@ -457,26 +782,49 @@ impl CodexAppServerTransport {
         accepted_event: Option<(Arc<dyn EventSink>, WsEvent)>,
         receipt_timeout: Duration,
     ) -> InjectResult<()> {
+        let binding = self.client_for(recipient).map_err(InjectError::Contract)?;
         let Binding {
             client,
             thread_id,
             tracker,
-            start_lock,
-        } = self.client_for(recipient).map_err(InjectError::Contract)?;
-        let turn_start_lock = start_lock;
-        let _turn_start_guard = turn_start_lock.lock().await;
-        self.wait_for_prior_turn_boundary(&tracker, &thread_id)
+            ..
+        } = binding.clone();
+        // Wait for a running turn without holding the start lane, then start under it.
+        let _turn_start_guard = self
+            .lock_idle_start(&binding, false)
             .await
             .map_err(InjectError::Contract)?;
-        let text = render_injected_turn_for(batch, &recipient.0);
-        let accepted_event = accepted_event
-            .map(|(events, event)| tracker.queue_accepted_event(&thread_id, events, event));
-        let turn_id = match client.turn_start_id(&thread_id, &text).await {
+        client
+            .check_raw_start_settled()
+            .map_err(InjectError::Contract)?;
+        let text = render_identified_input_for(batch, &recipient.0);
+        let receipt_kind = InputReceiptKind::bus_from_envelope(&text);
+        let tagged = receipt_kind.is_bus();
+        let accepted_event = accepted_event.map(|(events, event)| {
+            if tagged {
+                tracker.queue_accepted_event_on_native_user_input_with_kind(
+                    &thread_id,
+                    events,
+                    event,
+                    &receipt_kind,
+                    &text,
+                )
+            } else {
+                tracker.queue_accepted_event(&thread_id, events, event)
+            }
+        });
+        let accepted_echo = tracker.queue_accepted_user_input_echo_with_kind(
+            &thread_id,
+            text.clone(),
+            receipt_kind.clone(),
+        );
+        let started = match client.turn_start_queued(&tracker, &thread_id, &text).await {
             Ok(turn_id) => turn_id,
             Err(e) => {
                 if let Some(queued) = &accepted_event {
                     tracker.cancel_accepted_event(queued);
                 }
+                tracker.cancel_accepted_user_input_echo(&accepted_echo);
                 if let Some(error) = classify_rpc_error(recipient, &e) {
                     return Err(error);
                 }
@@ -486,40 +834,131 @@ impl CodexAppServerTransport {
                 }));
             }
         };
+        let turn_id = started.native_turn_id;
+        if let Some(turn_id) = turn_id.as_deref() {
+            tracker.record_turn_start_acceptance(&thread_id, turn_id);
+            tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, turn_id);
+        }
+        if tagged {
+            let outcome = match turn_id.as_deref() {
+                Some(turn_id) => tracker
+                    .wait_for_accepted_user_input_echo_with_kind(
+                        &thread_id,
+                        turn_id,
+                        &receipt_kind,
+                        &text,
+                        receipt_timeout,
+                    )
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => Err("Codex accepted turn/start without a native turn id".into()),
+            };
+            if let Err(reason) = outcome {
+                if let Some(queued) = &accepted_event {
+                    tracker.cancel_accepted_event(queued);
+                }
+                tracker.tombstone_cancelled_user_input_echo(
+                    &accepted_echo,
+                    turn_id.as_deref(),
+                    &text,
+                );
+                if let Some(error) = turn_id
+                    .as_deref()
+                    .and_then(|turn| tracker.terminal_failure(&thread_id, turn))
+                    .and_then(|failure| classify_turn_error(recipient, &failure.params))
+                {
+                    return Err(error);
+                }
+                return Err(InjectError::Contract(delivery_uncertain(reason)));
+            }
+            client
+                .read_queued_configuration(&tracker, &thread_id, started.configured_readback)
+                .await;
+            return Ok(());
+        }
         if let Some(queued) = &accepted_event {
             tracker
                 .emit_accepted_event(queued, turn_id.as_deref())
                 .await;
         }
-        if let Some(turn_id) = turn_id.as_deref() {
-            tracker.record_turn_start_acceptance(&thread_id, turn_id);
+        client
+            .read_queued_configuration(&tracker, &thread_id, started.configured_readback)
+            .await;
+        let Some(turn_id) = turn_id else {
+            // No native turn id: the start was accepted but no echo can be correlated.
+            tracker.cancel_accepted_user_input_echo(&accepted_echo);
+            return Ok(());
+        };
+        // Settle on Codex's exact userMessage echo of this input. Model progress (or a terminal
+        // completion) for this turn is later in-context evidence and settles it too when the echo
+        // is absent; a terminal failure before either is classified (provider limits).
+        enum Receipt {
+            Echo,
+            Progress(Result<(), super::turn_completion::CodexTurnWaitError>),
         }
-        if let Some(turn_id) = turn_id {
-            match tracker
-                .wait_for_delivery_receipt(&thread_id, &turn_id, receipt_timeout)
-                .await
-            {
-                Ok(()) => {}
-                Err(super::turn_completion::CodexTurnWaitError::Timeout { .. }) => {
-                    return Err(InjectError::CompletionTimeout {
-                        session: recipient.clone(),
-                        source: "codex_app_server_turn_completion".into(),
-                    });
-                }
-                Err(e) => {
-                    if let super::turn_completion::CodexTurnWaitError::Failed(failure) = &e {
-                        if let Some(error) = classify_turn_error(recipient, &failure.params) {
-                            return Err(error);
-                        }
+        let echo = tracker.wait_for_accepted_user_input_echo(
+            &thread_id,
+            &turn_id,
+            &text,
+            receipt_timeout,
+        );
+        let progress = tracker.wait_for_delivery_receipt(&thread_id, &turn_id, receipt_timeout);
+        tokio::pin!(echo, progress);
+        let mut echo_pending = true;
+        let receipt = loop {
+            tokio::select! {
+                biased;
+                result = &mut echo, if echo_pending => match result {
+                    Ok(()) => break Receipt::Echo,
+                    // No echo is coming (the turn closed or the wait elapsed): settle on the
+                    // turn's own terminal evidence, which the progress wait still holds.
+                    Err(_) => echo_pending = false,
+                },
+                result = &mut progress => break Receipt::Progress(result),
+            }
+        };
+        match receipt {
+            Receipt::Echo | Receipt::Progress(Ok(())) => Ok(()),
+            Receipt::Progress(Err(super::turn_completion::CodexTurnWaitError::Timeout {
+                ..
+            })) => {
+                Err(InjectError::CompletionTimeout {
+                    session: recipient.clone(),
+                    source: "codex_app_server_turn_completion".into(),
+                })
+            }
+            Receipt::Progress(Err(error)) => {
+                if let super::turn_completion::CodexTurnWaitError::Failed(failure) = &error {
+                    if let Some(error) = classify_turn_error(recipient, &failure.params) {
+                        return Err(error);
                     }
-                    return Err(InjectError::Contract(ContractError {
-                        code: -32004,
-                        message: e.to_string(),
-                    }));
                 }
+                Err(InjectError::Contract(ContractError {
+                    code: -32004,
+                    message: error.to_string(),
+                }))
             }
         }
-        Ok(())
+    }
+
+    /// Take the start lane once no Codex turn is running. Waits for a running turn's boundary
+    /// without holding the lane, so a waiting operator prompt is never blocked behind it.
+    async fn lock_idle_start(
+        &self,
+        binding: &Binding,
+        operator: bool,
+    ) -> PortResult<tokio::sync::OwnedMutexGuard<()>> {
+        loop {
+            self.wait_for_prior_turn_boundary(&binding.tracker, &binding.thread_id)
+                .await?;
+            let guard = binding.lock_start(operator).await;
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
+            if binding.tracker.active_turn_id(&binding.thread_id).is_none() {
+                return Ok(guard);
+            }
+        }
     }
 
     /// Deliver a raw operator prompt directly to the codex app-server thread via `turn/start`.
@@ -529,18 +968,17 @@ impl CodexAppServerTransport {
     /// notification forwarder / observe lane. Returns `-32004` if session is not bound or Codex
     /// rejects the turn.
     pub async fn prompt(&self, recipient: &SessionId, text: String) -> PortResult<()> {
+        let binding = self.client_for(recipient)?;
         let Binding {
             client,
             thread_id,
             tracker,
-            start_lock,
-        } = self.client_for(recipient)?;
-        let turn_start_lock = start_lock;
-        let _turn_start_guard = turn_start_lock.lock().await;
-        self.wait_for_prior_turn_boundary(&tracker, &thread_id)
-            .await?;
+            ..
+        } = binding.clone();
+        let _turn_start_guard = self.lock_idle_start(&binding, true).await?;
+        client.check_raw_start_settled()?;
         let accepted_echo = tracker.queue_accepted_user_input_echo(&thread_id, text.clone());
-        let turn_id = match client.turn_start_id(&thread_id, &text).await {
+        let started = match client.turn_start_queued(&tracker, &thread_id, &text).await {
             Ok(turn_id) => turn_id,
             Err(e) => {
                 tracker.cancel_accepted_user_input_echo(&accepted_echo);
@@ -550,17 +988,22 @@ impl CodexAppServerTransport {
                 });
             }
         };
-        if let Some(turn_id) = turn_id {
+        if let Some(turn_id) = started.native_turn_id {
             tracker.record_turn_start_acceptance(&thread_id, &turn_id);
             tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id);
         }
+        client
+            .read_queued_configuration(&tracker, &thread_id, started.configured_readback)
+            .await;
         Ok(())
     }
 
     /// Deliver a raw prompt and emit a caller-supplied user-input row at the accepted boundary.
     ///
     /// The accepted event and Codex userMessage echo marker are queued before `turn/start` because
-    /// Codex can emit turn notifications before the JSON-RPC response reaches us.
+    /// Codex can emit turn notifications before the JSON-RPC response reaches us. A running turn
+    /// takes the input through `turn/steer` instead of a wait for its boundary; both settle on the
+    /// exact userMessage echo.
     pub async fn prompt_observed(
         &self,
         recipient: &SessionId,
@@ -568,27 +1011,108 @@ impl CodexAppServerTransport {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> PortResult<()> {
+        self.prompt_observed_inner(recipient, text, events, accepted_event, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Lens prompt: operator-first start lane; a busy Codex takes it via `turn/steer` and it
+    /// reports `native_queued` if Codex has not echoed it within the operator budget.
+    pub async fn admit_operator_prompt(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        self.prompt_observed_inner(recipient, text, events, accepted_event, true)
+            .await
+    }
+
+    async fn prompt_observed_inner(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+        operator: bool,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        let binding = self.client_for(recipient)?;
+        loop {
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
+            if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                match self
+                    .steer_until_echo(
+                        &binding,
+                        &text,
+                        events.clone(),
+                        accepted_event.clone(),
+                        operator,
+                    )
+                    .await
+                {
+                    // The turn ended before the steer reached it: nothing was admitted; start.
+                    Err(error) if error.code == nexus_contracts::codes::ACTIVE_TURN_REQUIRED => {}
+                    other => return other,
+                }
+            }
+            let guard = binding.lock_start(operator).await;
+            if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                drop(guard);
+                continue;
+            }
+            self.start_until_echo(
+                &binding,
+                &text,
+                InputReceiptKind::exact_prompt(),
+                events,
+                accepted_event,
+            )
+            .await?;
+            drop(guard);
+            return Ok(nexus_contracts::OperatorPromptAdmission::Submitted);
+        }
+    }
+
+    /// `turn/start` under the caller's start lane; settles on the exact userMessage echo.
+    async fn start_until_echo(
+        &self,
+        binding: &Binding,
+        text: &str,
+        receipt_kind: InputReceiptKind,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<()> {
         let Binding {
             client,
             thread_id,
             tracker,
-            start_lock,
-        } = self.client_for(recipient)?;
-        let turn_start_lock = start_lock;
-        let _turn_start_guard = turn_start_lock.lock().await;
-        self.wait_for_prior_turn_boundary(&tracker, &thread_id)
-            .await?;
-        let queued_event =
-            tracker.queue_accepted_event_on_native_user_input(&thread_id, events, accepted_event);
-        let accepted_echo = tracker.queue_accepted_user_input_echo(&thread_id, text.clone());
+            ..
+        } = binding;
+        client.check_raw_start_settled()?;
+        let queued_event = tracker.queue_accepted_event_on_native_user_input_with_kind(
+            thread_id,
+            events,
+            accepted_event,
+            &receipt_kind,
+            text,
+        );
+        let accepted_echo = tracker.queue_accepted_user_input_echo_with_kind(
+            thread_id,
+            text.to_owned(),
+            receipt_kind.clone(),
+        );
         let mut acceptance_cleanup = PromptAcceptanceCleanup {
             tracker: tracker.clone(),
             accepted_event: queued_event.clone(),
             accepted_echo: accepted_echo.clone(),
-            text: text.clone(),
+            text: text.to_owned(),
             turn_id: None,
+            armed: true,
         };
-        let turn_id = match client.turn_start_id(&thread_id, &text).await {
+        let started = match client.turn_start_queued(tracker, thread_id, text).await {
             Ok(turn_id) => turn_id,
             Err(e) => {
                 tracker.cancel_accepted_event(&queued_event);
@@ -599,32 +1123,218 @@ impl CodexAppServerTransport {
                 });
             }
         };
-        let Some(turn_id) = turn_id else {
+        let Some(turn_id) = started.native_turn_id else {
             return Err(ContractError {
                 code: -32004,
                 message: "codex turn/start response missing native turn id".into(),
             });
         };
         acceptance_cleanup.turn_id = Some(turn_id.clone());
-        tracker.record_turn_start_acceptance(&thread_id, &turn_id);
+        tracker.record_turn_start_acceptance(thread_id, &turn_id);
         tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id);
         if let Err(error) = tracker
-            .wait_for_accepted_user_input_echo(
-                &thread_id,
+            .wait_for_accepted_user_input_echo_with_kind(
+                thread_id,
                 &turn_id,
-                &text,
+                &receipt_kind,
+                text,
                 PROMPT_INPUT_RECEIPT_TIMEOUT,
             )
             .await
         {
-            return Err(ContractError {
-                code: -32004,
-                message: format!(
-                    "timed out waiting for codex native prompt context receipt: {error}"
-                ),
-            });
+            // turn/start was accepted: the input may be in context. Never replay it.
+            return Err(delivery_uncertain(format!(
+                "timed out waiting for codex native prompt context receipt: {error}"
+            )));
         }
+        client
+            .read_queued_configuration(tracker, thread_id, started.configured_readback)
+            .await;
         Ok(())
+    }
+
+    /// `turn/steer` into the running turn; settles on the exact userMessage echo. A Lens prompt
+    /// whose echo is still owed after [`OPERATOR_STEER_ECHO_WAIT`] reports `native_queued`.
+    async fn steer_until_echo(
+        &self,
+        binding: &Binding,
+        text: &str,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+        operator: bool,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        let wait = if operator {
+            OPERATOR_STEER_ECHO_WAIT
+        } else {
+            BUS_STEER_ECHO_WAIT
+        };
+        match self
+            .steer_awaiting_echo(
+                binding,
+                text,
+                InputReceiptKind::exact_prompt(),
+                events.clone(),
+                accepted_event,
+                wait,
+            )
+            .await?
+        {
+            SteerEcho::Echoed => Ok(nexus_contracts::OperatorPromptAdmission::Submitted),
+            SteerEcho::Owed(owed) if operator => {
+                // Codex acknowledged its native pending input. Keep the owner and receipt
+                // armed through final settlement, without publishing unknown as an error.
+                tokio::spawn(async move {
+                    if let Err(reason) = owed.settlement().await {
+                        events.input_delivery_unknown(&reason).await;
+                    }
+                });
+                Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+            }
+            SteerEcho::Owed(owed) => Err(delivery_uncertain(format!(
+                "codex accepted turn/steer into {} but its userMessage echo is unavailable: {}",
+                owed.turn_id, owed.timeout
+            ))),
+        }
+    }
+
+    /// `turn/steer` into the running turn, then up to `wait` for its exact userMessage echo.
+    /// `Owed` means Codex accepted the steer (never replay it) and its echo has not arrived yet.
+    async fn steer_awaiting_echo(
+        &self,
+        binding: &Binding,
+        text: &str,
+        receipt_kind: InputReceiptKind,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+        wait: Duration,
+    ) -> PortResult<SteerEcho> {
+        let Binding {
+            client,
+            thread_id,
+            tracker,
+            ..
+        } = binding;
+        let queued_event = tracker.queue_accepted_event_on_native_user_input_with_kind(
+            thread_id,
+            events,
+            accepted_event,
+            &receipt_kind,
+            text,
+        );
+        let accepted_echo = tracker.queue_accepted_user_input_echo_with_kind(
+            thread_id,
+            text.to_owned(),
+            receipt_kind.clone(),
+        );
+        let mut acceptance_cleanup = PromptAcceptanceCleanup {
+            tracker: tracker.clone(),
+            accepted_event: queued_event.clone(),
+            accepted_echo: accepted_echo.clone(),
+            text: text.to_owned(),
+            turn_id: None,
+            armed: true,
+        };
+        let decision = self
+            .steer_active(client, tracker, thread_id, text)
+            .await
+            .map_err(|error| {
+                tracker.cancel_accepted_event(&queued_event);
+                tracker.cancel_accepted_user_input_echo(&accepted_echo);
+                error
+            })?;
+        let Some(turn_id) = decision.turn_id else {
+            return Ok(SteerEcho::Echoed);
+        };
+        acceptance_cleanup.turn_id = Some(turn_id.clone());
+        tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id);
+        match tracker
+            .wait_for_accepted_user_input_echo_with_kind(
+                thread_id,
+                &turn_id,
+                &receipt_kind,
+                text,
+                wait,
+            )
+            .await
+        {
+            Ok(()) => Ok(SteerEcho::Echoed),
+            Err(timeout @ super::turn_completion::CodexTurnWaitError::Timeout { .. }) => {
+                Ok(SteerEcho::Owed(OwedSteerEcho {
+                    tracker: tracker.clone(),
+                    thread_id: thread_id.clone(),
+                    turn_id,
+                    text: text.to_owned(),
+                    receipt_kind,
+                    cleanup: acceptance_cleanup,
+                    timeout,
+                }))
+            }
+            Err(error) => Err(delivery_uncertain(format!(
+                "codex accepted turn/steer into {turn_id} but its userMessage echo is unavailable: {error}"
+            ))),
+        }
+    }
+
+    /// Bus input while Codex may be busy (dispatch's native-queue path). A running turn takes it
+    /// through `turn/steer` at once, never a wait for the turn boundary. Settled at its exact
+    /// userMessage echo: inline when Codex echoes it within [`BUS_STEER_ECHO_PROMPT_WAIT`],
+    /// otherwise `NativeQueued` with a settlement on that later echo (outcome unknown if the turn
+    /// closes without it or the binding is revoked; never replayed). An idle Codex starts a turn
+    /// on the start lane, behind waiting operator prompts.
+    pub async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::BusPromptAdmission> {
+        let binding = self.client_for(recipient)?;
+        let receipt_kind = InputReceiptKind::bus_from_envelope(&text);
+        loop {
+            if binding.tracker.is_revoked() {
+                return Err(binding_revoked());
+            }
+            if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                match self
+                    .steer_awaiting_echo(
+                        &binding,
+                        &text,
+                        receipt_kind.clone(),
+                        events.clone(),
+                        accepted_event.clone(),
+                        BUS_STEER_ECHO_PROMPT_WAIT,
+                    )
+                    .await
+                {
+                    Ok(SteerEcho::Echoed) => {
+                        return Ok(nexus_contracts::BusPromptAdmission::Submitted)
+                    }
+                    Ok(SteerEcho::Owed(owed)) => {
+                        return Ok(nexus_contracts::BusPromptAdmission::NativeQueued(
+                            owed.settlement(),
+                        ))
+                    }
+                    // The turn ended before the steer reached it: nothing was admitted; start.
+                    Err(error) if error.code == nexus_contracts::codes::ACTIVE_TURN_REQUIRED => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let guard = binding.lock_start(false).await;
+            if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
+                drop(guard);
+                continue;
+            }
+            self.start_until_echo(
+                &binding,
+                &text,
+                receipt_kind.clone(),
+                events,
+                accepted_event,
+            )
+            .await?;
+            drop(guard);
+            return Ok(nexus_contracts::BusPromptAdmission::Submitted);
+        }
     }
 
     /// Explicitly steer the active regular Codex turn.
@@ -646,8 +1356,12 @@ impl CodexAppServerTransport {
             tracker,
             ..
         } = self.client_for(recipient)?;
-        let queued_event =
-            tracker.queue_accepted_event_on_native_user_input(&thread_id, events, accepted_event);
+        let queued_event = tracker.queue_accepted_event_on_native_user_input(
+            &thread_id,
+            events,
+            accepted_event,
+            &text,
+        );
         let accepted_echo = tracker.queue_accepted_user_input_echo(&thread_id, text.clone());
         let mut acceptance_cleanup = PromptAcceptanceCleanup {
             tracker: tracker.clone(),
@@ -655,6 +1369,7 @@ impl CodexAppServerTransport {
             accepted_echo: accepted_echo.clone(),
             text: text.clone(),
             turn_id: None,
+            armed: true,
         };
 
         let decision = self
@@ -784,11 +1499,10 @@ impl CodexAppServerTransport {
     /// `Some(true)` only if the Codex turn client is bound to the actual agent session. A live
     /// app-server process without a bound Codex session is not agent liveness.
     pub fn is_harness_alive(&self, recipient: &SessionId) -> Option<bool> {
-        if self.is_bound(recipient) {
-            Some(true)
-        } else {
-            None
+        if self.owned_process_alive(recipient) == Some(false) {
+            return Some(false);
         }
+        self.is_bound(recipient).then_some(true)
     }
 
     /// Bound sessions whose native Codex thread currently has an active turn.
@@ -931,6 +1645,46 @@ impl AgentTurnExecutionPort for CodexAppServerTransport {
         CodexAppServerTransport::steer_observed(self, recipient, text, events, accepted_event).await
     }
 
+    async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::BusPromptAdmission> {
+        CodexAppServerTransport::queue_prompt_observed(
+            self,
+            recipient,
+            text,
+            events,
+            accepted_event,
+        )
+        .await
+    }
+
+    async fn admit_operator_prompt(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
+        CodexAppServerTransport::admit_operator_prompt(
+            self,
+            recipient,
+            text,
+            events,
+            accepted_event,
+        )
+        .await
+    }
+
+    /// A running Codex turn takes new input through `turn/steer` (settled on its echo), so
+    /// prompts and interrupt-timed bus input need not wait for its boundary.
+    fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        self.is_bound(recipient)
+    }
+
     async fn interrupt_active_turn(&self, recipient: &SessionId) -> PortResult<()> {
         CodexAppServerTransport::interrupt_active_turn(self, recipient).await
     }
@@ -995,6 +1749,59 @@ impl AgentTurnExecutionPort for CodexAppServerTransport {
 struct SteerDecision {
     delivery: SteerDelivery,
     turn_id: Option<String>,
+}
+
+/// A `turn/steer` Codex accepted, and whether its exact userMessage echo has arrived yet.
+enum SteerEcho {
+    Echoed,
+    Owed(OwedSteerEcho),
+}
+
+/// A steered input Codex accepted whose echo is still owed. Dropping it (armed) cancels the
+/// queued accepted event and tombstones the echo marker, as a failed wait does.
+struct OwedSteerEcho {
+    tracker: CodexTurnTracker,
+    thread_id: String,
+    turn_id: String,
+    text: String,
+    receipt_kind: InputReceiptKind,
+    cleanup: PromptAcceptanceCleanup,
+    timeout: super::turn_completion::CodexTurnWaitError,
+}
+
+impl OwedSteerEcho {
+    /// Resolves at the exact echo (the accepted event publishes then), or with outcome unknown
+    /// when the turn closes without it, the binding is revoked, or [`BUS_STEER_ECHO_WAIT`]
+    /// passes. Never replays the input.
+    fn settlement(self) -> nexus_contracts::NativeQueueSettlement {
+        Box::pin(async move {
+            let Self {
+                tracker,
+                thread_id,
+                turn_id,
+                text,
+                receipt_kind,
+                cleanup,
+                ..
+            } = self;
+            let result = tokio::select! {
+                result = tracker.wait_for_accepted_user_input_echo_with_kind(
+                    &thread_id,
+                    &turn_id,
+                    &receipt_kind,
+                    &text,
+                    BUS_STEER_ECHO_WAIT,
+                ) => result.map_err(|error| format!(
+                    "{DELIVERY_UNCERTAIN_PREFIX} codex accepted turn/steer into {turn_id} but its userMessage echo is unavailable: {error}"
+                )),
+                () = tracker.revoked() => Err(format!(
+                    "{DELIVERY_UNCERTAIN_PREFIX} codex binding was revoked while turn/steer into {turn_id} awaited its userMessage echo; delivery outcome unknown"
+                )),
+            };
+            drop(cleanup);
+            result
+        })
+    }
 }
 
 fn active_turn_required() -> ContractError {
@@ -1145,3 +1952,7 @@ pub(crate) mod test_support {
 #[cfg(all(test, unix))]
 #[path = "../../tests/unit/app_server_transport.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/app_server_model_switch.rs"]
+mod model_switch_tests;

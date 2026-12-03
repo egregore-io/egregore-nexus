@@ -1,0 +1,38 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.18
+     ▀▀▀▀▀▀       [account] (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
+   ▄▀▀    ▀▀▄     /tmp/nora-t467-agy/workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> /plan or this disposable UI capture, reply with exactly READY. Do not use tools, edit files, call plugins, or contact
+  other agents.
+
+▸ Thought for 6s, 161 tokens
+
+  READY
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                              plan · Gemini 4 Neon · high
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

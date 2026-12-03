@@ -13,11 +13,24 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeHookRecord {
     pub end_offset: u64,
+    pub hook_at_ms: Option<u64>,
     pub session_id: Option<String>,
     pub prompt_id: Option<String>,
     pub kind: Option<String>,
     pub valid: bool,
     pub prompt: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub agent_transcript_path: Option<String>,
+    pub model: Option<String>,
+    pub task: Option<String>,
+    pub model_switch: Option<ClaudeModelSwitchObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeModelSwitchObservation {
+    pub requested: String,
+    pub resolved: String,
 }
 
 /// Parse authority only from native hook fields; conflicting aliases are not evidence.
@@ -44,6 +57,26 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
     let session_id = field(&["session_id", "sessionId"]);
     let prompt_id = field(&["prompt_id", "promptId"]);
     let prompt = user_prompt(payload, kind.as_deref()).map(|p| p.text);
+    let hook_at_ms = value
+        .get("payload")
+        .filter(|p| p.is_object())
+        .and_then(|_| value.get("at"))
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("at").and_then(Value::as_u64));
+    let agent_id = string_field(payload, &["agent_id", "agentId"]);
+    let agent_type = string_field(payload, &["agent_type", "agentType"]);
+    let agent_transcript_path =
+        string_field(payload, &["agent_transcript_path", "agentTranscriptPath"]);
+    let model = string_field(payload, &["model", "model_name", "modelName"])
+        .or_else(|| payload.pointer("/message/model").and_then(string_value));
+    let task = (kind.as_deref() == Some("SubagentStart"))
+        .then(|| {
+            string_field(
+                payload,
+                &["task", "description", "prompt", "subagent_prompt", "message"],
+            )
+        })
+        .flatten();
     valid &= kind.is_some() && session_id.is_some();
     if kind.as_deref() == Some("UserPromptSubmit") {
         valid &= prompt.is_some();
@@ -51,19 +84,51 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
     if let Some(active) = payload.get("stop_hook_active") {
         valid &= active.as_bool() == Some(false);
     }
+    let model_switch = (valid && kind.as_deref() == Some("PostModelSwitch"))
+        .then(|| {
+            if !matches!(payload["source"].as_str(), Some("command" | "picker"))
+                || payload.get("agent_id").is_some_and(|id| !id.is_null())
+            {
+                return None;
+            }
+            let model = |key: &str| {
+                payload[key]
+                    .as_str()
+                    .filter(|v| {
+                        !v.is_empty()
+                            && v.len() <= 1024
+                            && !v.chars().any(|c| c.is_control() || c.is_whitespace())
+                    })
+                    .map(str::to_owned)
+            };
+            Some(ClaudeModelSwitchObservation {
+                requested: model("requested_model")?,
+                resolved: model("to_model")?,
+            })
+        })
+        .flatten();
     ClaudeHookRecord {
         end_offset,
+        hook_at_ms,
+        model_switch,
         session_id,
         prompt_id,
         kind,
         valid,
         prompt,
+        agent_id,
+        agent_type,
+        agent_transcript_path,
+        model,
+        task,
     }
 }
 
 /// Parsed facts from one Claude transcript or hook-like JSONL record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptRecord {
+    /// Bridge hook receive time (Unix milliseconds), when a wrapper supplies it.
+    pub hook_at_ms: Option<u64>,
     /// Claude session id from `sessionId`, `session_id`, or nested hook payload fields.
     pub session_id: Option<String>,
     /// Claude transcript path from hook payloads or transcript records, when present.
@@ -172,6 +237,14 @@ pub struct CompactionMarker {
     pub custom_instructions: Option<String>,
     /// Generated compact summary, when present.
     pub summary: Option<String>,
+    /// Context size before compaction (`compactMetadata.preTokens`), when present.
+    pub pre_tokens: Option<u64>,
+    /// Context size after compaction (`compactMetadata.postTokens`), when present.
+    pub post_tokens: Option<u64>,
+    /// How long compaction took (`compactMetadata.durationMs`), when present.
+    pub duration_ms: Option<u64>,
+    /// When the record was written (its `timestamp`, as Unix milliseconds), when present.
+    pub at_ms: Option<u64>,
 }
 
 /// Source phase for a compaction marker.
@@ -183,12 +256,19 @@ pub enum CompactionPhase {
     Post,
     /// Transcript summary or compact record.
     Transcript,
+    /// Transcript `compact_boundary` system record: compaction finished (T-395).
+    Boundary,
+    /// Transcript `local_command` system record: a slash command printed output and ended without
+    /// changing the conversation (for example `/compact` answering "Not enough messages to
+    /// compact."). The printed text is in [`CompactionMarker::summary`]. A successful `/compact`
+    /// writes its output as a `user` record after its `compact_boundary`, never as this.
+    CommandOutput,
 }
 
 /// Parse one Claude transcript or hook-like JSONL line.
 ///
 /// Returns `None` for invalid JSON or records that contain none of the supported facts.
-/// Hook bridge wrapper records of the form `{"event": "...", "payload": {...}}` and raw
+/// Hook bridge wrapper records with `event`, optional `at`, and `payload`, and raw
 /// Claude hook input records are both accepted.
 pub fn parse_transcript_line(line: &str) -> Option<TranscriptRecord> {
     let value: Value = serde_json::from_str(line).ok()?;
@@ -246,6 +326,11 @@ pub fn parse_transcript_value(value: &Value) -> Option<TranscriptRecord> {
     }
 
     Some(TranscriptRecord {
+        hook_at_ms: value
+            .get("payload")
+            .filter(|payload| payload.is_object())
+            .and_then(|_| value.get("at"))
+            .and_then(Value::as_u64),
         session_id,
         transcript_path,
         prompt_id,
@@ -566,12 +651,20 @@ fn compaction(value: &Value, event: Option<&str>) -> Option<CompactionMarker> {
                 &["custom_instructions", "customInstructions"],
             ),
             summary: None,
+            pre_tokens: None,
+            post_tokens: None,
+            duration_ms: None,
+            at_ms: None,
         }),
         Some("PostCompact") => Some(CompactionMarker {
             phase: CompactionPhase::Post,
             trigger: string_field(value, &["trigger"]),
             custom_instructions: None,
             summary: string_field(value, &["compact_summary", "compactSummary", "summary"]),
+            pre_tokens: None,
+            post_tokens: None,
+            duration_ms: None,
+            at_ms: None,
         }),
         _ => transcript_compaction(value),
     }
@@ -579,6 +672,40 @@ fn compaction(value: &Value, event: Option<&str>) -> Option<CompactionMarker> {
 
 fn transcript_compaction(value: &Value) -> Option<CompactionMarker> {
     let record_type = value.get("type").and_then(Value::as_str)?;
+    if record_type == "system"
+        && value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+    {
+        let meta = value.get("compactMetadata");
+        let number = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_u64);
+        return Some(CompactionMarker {
+            phase: CompactionPhase::Boundary,
+            trigger: meta.and_then(|m| m.get("trigger")).and_then(string_value),
+            custom_instructions: None,
+            summary: None,
+            pre_tokens: number("preTokens"),
+            post_tokens: number("postTokens"),
+            duration_ms: number("durationMs"),
+            at_ms: transcript_timestamp_ms(value),
+        });
+    }
+    if record_type == "system"
+        && value.get("subtype").and_then(Value::as_str) == Some("local_command")
+    {
+        return Some(CompactionMarker {
+            phase: CompactionPhase::CommandOutput,
+            trigger: None,
+            custom_instructions: None,
+            summary: value
+                .get("content")
+                .and_then(Value::as_str)
+                .map(local_command_text)
+                .filter(|text| !text.is_empty()),
+            pre_tokens: None,
+            post_tokens: None,
+            duration_ms: None,
+            at_ms: transcript_timestamp_ms(value),
+        });
+    }
     let is_compaction = matches!(record_type, "summary" | "compact" | "compaction");
     if !is_compaction {
         return None;
@@ -590,7 +717,142 @@ fn transcript_compaction(value: &Value) -> Option<CompactionMarker> {
         custom_instructions: string_field(value, &["custom_instructions", "customInstructions"]),
         summary: string_field(value, &["summary", "compact_summary", "compactSummary"])
             .or_else(|| value.pointer("/message/content").and_then(string_value)),
+        pre_tokens: None,
+        post_tokens: None,
+        duration_ms: None,
+        at_ms: None,
     })
+}
+
+/// One root transcript `user` row: what Claude itself recorded as the operator's input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptUserInput {
+    /// Claude session id written on the row.
+    pub session_id: Option<String>,
+    /// The row's text: a string content, or its `text` blocks joined in order.
+    pub text: String,
+    /// When Claude wrote the row (its `timestamp`, as Unix milliseconds).
+    pub at_ms: Option<u64>,
+    /// Byte end offset of this JSON record in the transcript `.jsonl` file (`0` when synthetic).
+    pub end_offset: u64,
+}
+
+/// Root transcript `user` row enriched with native record identity and sub-second timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptUserInputRow {
+    pub input: TranscriptUserInput,
+    pub uuid: Option<String>,
+    pub raw_timestamp: Option<String>,
+    pub timestamp: Option<nexus_common::input_receipt::RowTimestamp>,
+}
+
+/// Parse a root (non-sidechain) transcript `user` or `queued_command` row with full native
+/// provenance metadata (`uuid`, raw RFC 3339 timestamp, and parsed [`RowTimestamp`]).
+pub fn transcript_user_input_row(value: &Value) -> Option<TranscriptUserInputRow> {
+    let input = transcript_user_input(value)?;
+    let raw_timestamp = string_field(value, &["timestamp"]);
+    let timestamp = raw_timestamp
+        .as_deref()
+        .and_then(nexus_common::input_receipt::parse_rfc3339_timestamp);
+    Some(TranscriptUserInputRow {
+        input,
+        uuid: string_field(value, &["uuid"]),
+        raw_timestamp,
+        timestamp,
+    })
+}
+
+/// The input text of a root (non-sidechain) transcript `user` row. Tool results and rows
+/// without text are not input. Claude writes a local slash command it ran as its
+/// `<command-name>` record here; it is returned verbatim for the caller to match.
+///
+/// An input Claude took from its native queue in the middle of a turn has no `user` row and no
+/// submit hook: Claude records it as an `attachment` row of type `queued_command` with
+/// `commandMode: "prompt"` and the input as its `prompt` (a string, or content blocks). That row
+/// is the agent's own record of the input too. Other queued commands (task notifications) are not
+/// operator input.
+pub fn transcript_user_input(value: &Value) -> Option<TranscriptUserInput> {
+    if sidechain_mark(value).is_some() {
+        return None;
+    }
+    let content = match value.get("type").and_then(Value::as_str) {
+        Some("user") => value.pointer("/message/content")?,
+        Some("attachment") => {
+            let attachment = value.get("attachment")?;
+            if attachment.get("type").and_then(Value::as_str) != Some("queued_command")
+                || attachment.get("commandMode").and_then(Value::as_str) != Some("prompt")
+            {
+                return None;
+            }
+            attachment.get("prompt")?
+        }
+        _ => return None,
+    };
+    let text = if let Some(text) = content.as_str() {
+        text.to_owned()
+    } else {
+        content
+            .as_array()?
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(TranscriptUserInput {
+        session_id: string_field(value, &["sessionId", "session_id"]),
+        text,
+        at_ms: transcript_timestamp_ms(value),
+        end_offset: 0,
+    })
+}
+
+pub(crate) fn transcript_timestamp_ms(value: &Value) -> Option<u64> {
+    let ts = value.get("timestamp")?.as_str()?;
+    let at =
+        time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()?;
+    Some((at.unix_timestamp_nanos() / 1_000_000) as u64)
+}
+
+/// Longest command output carried as a compaction `detail` (characters).
+const COMMAND_OUTPUT_MAX_CHARS: usize = 500;
+
+/// The printed text of a `local_command` record: without its `<local-command-stdout>` /
+/// `<local-command-stderr>` tags and terminal escape sequences, trimmed and capped.
+fn local_command_text(content: &str) -> String {
+    let mut text = content.to_string();
+    for tag in [
+        "<local-command-stdout>",
+        "</local-command-stdout>",
+        "<local-command-stderr>",
+        "</local-command-stderr>",
+    ] {
+        text = text.replace(tag, "");
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ params final-byte (0x40..=0x7e).
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c.is_control() && c != '\n' {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().chars().take(COMMAND_OUTPUT_MAX_CHARS).collect()
 }
 
 fn string_field(value: &Value, names: &[&str]) -> Option<String> {

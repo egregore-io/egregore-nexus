@@ -10,6 +10,12 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Link, useMatchRoute } from "@tanstack/react-router";
 
 import { NexusLoader, PresenceDot, ScrollArea, cn } from "@shared/ui";
+import {
+  MEMBER_NAME_CLASS,
+  NodeBadge,
+  SIDE_LABEL_CLASS,
+  unreachableReason,
+} from "@modules/pane/remoteMember";
 
 import {
   type ChannelNavItem,
@@ -294,6 +300,7 @@ function KebabIcon() {
 }
 
 function DmRow({ dm, matchRoute }: { dm: DmNavItem; matchRoute: MatchRoute }) {
+  const unreachable = dm.presence === "unreachable";
   const active = Boolean(
     matchRoute({ to: "/dm/$agent", params: { agent: dm.agentId } }),
   );
@@ -304,11 +311,29 @@ function DmRow({ dm, matchRoute }: { dm: DmNavItem; matchRoute: MatchRoute }) {
         params={{ agent: dm.agentId }}
         className={cn(rowBase, active && rowActive)}
         aria-current={active ? "page" : undefined}
+        title={unreachable ? unreachableReason(dm.name, dm.node) : dm.name}
       >
-        <PresenceDot presence={dm.presence} size="sm" />
-        <span className="min-w-0 flex-1 truncate">{dm.name}</span>
-        {dm.kindLabel && (
-          <span className="rounded-2 border border-border-subtle px-1 text-[10px] tracking-[0.03em] text-text-faint">
+        <PresenceDot presence={dm.presence} size="sm" className="shrink-0" />
+        {/* The name keeps priority: it truncates only after everything beside it is fixed-size. */}
+        <span
+          data-member-name=""
+          className={cn(MEMBER_NAME_CLASS, unreachable && "text-text-faint")}
+        >
+          {dm.name}
+        </span>
+        <span aria-hidden="true" className="min-w-0 flex-1" />
+        {/* The rail is ~223 px: a remote row shows only the node icon (full name@node in the
+            tooltip) and no kind label, so nothing is squeezed into a sliver. */}
+        {dm.node && <NodeBadge node={dm.node} fullName={dm.name} compact />}
+        {dm.kindLabel && !dm.node && (
+          <span
+            data-kind-label=""
+            title={dm.kindLabel}
+            className={cn(
+              SIDE_LABEL_CLASS,
+              "rounded-2 border border-border-subtle px-1 text-[10px] tracking-[0.03em] text-text-faint",
+            )}
+          >
             {dm.kindLabel}
           </span>
         )}

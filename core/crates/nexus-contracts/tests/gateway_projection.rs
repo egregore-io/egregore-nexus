@@ -41,8 +41,16 @@ fn all_initial_projection_kinds_use_closed_dotted_tokens() {
     let cases = [
         (GatewayProjectionKind::IdentityUpserted, "identity.upserted"),
         (GatewayProjectionKind::IdentityRemoved, "identity.removed"),
+        (
+            GatewayProjectionKind::IdentityMetadataUpdated,
+            "identity.metadata.updated",
+        ),
         (GatewayProjectionKind::RuntimeUpserted, "runtime.upserted"),
         (GatewayProjectionKind::RuntimeStopped, "runtime.stopped"),
+        (
+            GatewayProjectionKind::RuntimeSupervisionChanged,
+            "runtime.supervision.changed",
+        ),
         (GatewayProjectionKind::ThreadDeclared, "thread.declared"),
         (
             GatewayProjectionKind::ThreadMembershipChanged,
@@ -60,6 +68,10 @@ fn all_initial_projection_kinds_use_closed_dotted_tokens() {
             "notification.emitted",
         ),
         (GatewayProjectionKind::PresenceChanged, "presence.changed"),
+        (
+            GatewayProjectionKind::RuntimeSubagentsChanged,
+            "runtime.subagents.changed",
+        ),
     ];
 
     for (kind, token) in cases {

@@ -5,10 +5,12 @@ import {
   handleConversationQueueGet,
   handleConversationQueuePost,
 } from "./sessionQueue";
+import { DaemonIpcError } from "@server/daemon/ipc";
 import { CommandQueueState, SteerCapability } from "@shared/types";
 
 const DDL = `
-CREATE TABLE agent_runtimes (agent_id TEXT, runtime_id TEXT, active INTEGER, stopped_at INTEGER);
+CREATE TABLE daemon_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE agent_runtimes (agent_id TEXT, runtime_id TEXT, active INTEGER, started_at INTEGER, stopped_at INTEGER);
 CREATE TABLE sessions (
   session_id TEXT PRIMARY KEY,
   agent_id TEXT,
@@ -45,6 +47,7 @@ CREATE TABLE command_intents (
   caller_principal_id TEXT,
   caller_kind TEXT,
   request_json TEXT NOT NULL,
+  result_json TEXT,
   error_json TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
@@ -120,6 +123,7 @@ async function dbFor(
       "DELETE FROM agent_session_turns",
       "DELETE FROM sessions",
       "DELETE FROM agent_runtimes",
+      "DELETE FROM daemon_state",
       "DELETE FROM sqlite_sequence WHERE name = 'command_intent_events'",
     ]);
   }
@@ -136,7 +140,7 @@ async function dbFor(
 describe("exact queue mutation authority", () => {
   it("keeps a legacy original binding when only the retained identity owner remains", async () => {
     const db = await dbFor();
-    await db.execute("INSERT INTO agent_runtimes VALUES ('a_otto', 's_otto', 0, 2)");
+    await db.execute("INSERT INTO agent_runtimes (agent_id, runtime_id, active, stopped_at) VALUES ('a_otto', 's_otto', 0, 2)");
     await insertCommand(db, "cmd_retained_legacy", "error", 1);
     await db.execute({sql: "UPDATE command_intents SET request_json = ?", args:[JSON.stringify({agentId:"a_otto", text:"retained"})]});
     await db.execute("DELETE FROM sessions");
@@ -205,7 +209,7 @@ describe("exact queue mutation authority", () => {
   it("reads retained S1 without relabelling S2 or trusting forged pairs", async () => {
     const db = await dbFor();
     await db.executeMultiple(
-      "INSERT INTO agent_runtimes VALUES ('a_otto','s_otto',0,2), ('a_otto','s_new',1,NULL), ('a_other','s_other',1,NULL); INSERT INTO sessions (session_id,agent_id,name,agent,transport,project,created_at) VALUES ('s_new','a_otto','otto-new','codex','codex-appserver','default',2);",
+      "INSERT INTO agent_runtimes (agent_id, runtime_id, active, stopped_at) VALUES ('a_otto','s_otto',0,2), ('a_otto','s_new',1,NULL), ('a_other','s_other',1,NULL); INSERT INTO sessions (session_id,agent_id,name,agent,transport,project,created_at) VALUES ('s_new','a_otto','otto-new','codex','codex-appserver','default',2);",
     );
     await insertCommand(db, "cmd_old", "error", 1);
     await db.execute({
@@ -258,7 +262,13 @@ describe("exact queue mutation authority", () => {
       ),
       deps(db),
     );
-    expect(foreign.status).toBe(404);
+    expect(foreign.status).toBe(410);
+    await expect(foreign.json()).resolves.toEqual({
+      error: {
+        code: "session_not_retained",
+        message: "exact session is not retained by this agent",
+      },
+    });
     await db.execute(
       "UPDATE sessions SET agent_id = NULL WHERE session_id = 's_otto'",
     );
@@ -268,7 +278,13 @@ describe("exact queue mutation authority", () => {
       ),
       deps(db),
     );
-    expect(unowned.status).toBe(404);
+    expect(unowned.status).toBe(410);
+    await expect(unowned.json()).resolves.toEqual({
+      error: {
+        code: "session_not_retained",
+        message: "exact session is not retained by this agent",
+      },
+    });
     for (const query of [
       "agentId=a_otto&expectedSessionId=",
       "name=otto&expectedSessionId=s_otto",
@@ -303,7 +319,7 @@ describe("exact queue mutation authority", () => {
     async (original) => {
       const db = await dbFor();
       await db.execute(
-        "INSERT INTO agent_runtimes VALUES ('a_otto', 's_otto', 1, NULL)",
+        "INSERT INTO agent_runtimes (agent_id, runtime_id, active, stopped_at) VALUES ('a_otto', 's_otto', 1, NULL)",
       );
       await insertActiveTurn(db);
       await insertCommand(db, "cmd_exact", "pending", 1);
@@ -334,7 +350,7 @@ describe("exact queue mutation authority", () => {
   it("uses active runtime authority inside the transaction, after committed replay", async () => {
     const db = await dbFor();
     await db.execute(
-      "INSERT INTO agent_runtimes VALUES ('a_otto', 's_otto', 1, NULL)",
+      "INSERT INTO agent_runtimes (agent_id, runtime_id, active, stopped_at) VALUES ('a_otto', 's_otto', 1, NULL)",
     );
     await insertCommand(db, "cmd_exact", "pending", 1);
     const counted = countedDb(db);
@@ -734,6 +750,210 @@ describe("durable session command queue", () => {
       error: "daemon queue unavailable",
     });
   });
+
+  it.each([
+    {
+      label: "structured daemon IPC error",
+      error: new DaemonIpcError(
+        "invalid request: exact session is not retained by this agent",
+        -32602,
+        { code: "session_not_retained" },
+      ),
+      query: "agentId=a_ghost&expectedSessionId=s_ghost",
+    },
+    {
+      label: "exact canonical message without data",
+      error: new DaemonIpcError(
+        "exact session is not retained by this agent",
+        -32602,
+      ),
+      query: "agentId=a_ghost&expectedSessionId=s_ghost",
+    },
+    {
+      label: "legacy daemon IPC message without data",
+      error: new DaemonIpcError(
+        "invalid request: exact session is not retained by this agent",
+        -32602,
+      ),
+      query: "agentId=a_ghost&expectedSessionId=s_ghost",
+    },
+    {
+      label: "submission lookup with unretained exact session",
+      error: new DaemonIpcError(
+        "invalid request: exact session is not retained by this agent",
+        -32602,
+        { code: "session_not_retained" },
+      ),
+      query: "agentId=a_ghost&expectedSessionId=s_ghost&clientMessageId=cm_1",
+    },
+  ])(
+    "maps unretained exact session daemon read errors to 410 session_not_retained ($label)",
+    async ({ error, query }) => {
+      const response = await handleConversationQueueGet(
+        new Request(`http://localhost/api/conversation/prompt?${query}`),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          daemonQueueRead: vi.fn(async () => {
+            throw error;
+          }),
+        },
+      );
+
+      expect(response.status).toBe(410);
+      await expect(response.json()).resolves.toEqual({
+        error: {
+          code: "session_not_retained",
+          message: "exact session is not retained by this agent",
+        },
+      });
+    },
+  );
+
+  it.each([
+    {
+      label: "eventsAfter global read even with structured session_not_retained",
+      error: new DaemonIpcError(
+        "invalid request: exact session is not retained by this agent",
+        -32602,
+        { code: "session_not_retained" },
+      ),
+      query: "eventsAfter=12",
+      expectedError: "invalid request: exact session is not retained by this agent",
+    },
+    {
+      label: "snapshot read without expectedSessionId even with structured session_not_retained",
+      error: new DaemonIpcError(
+        "invalid request: exact session is not retained by this agent",
+        -32602,
+        { code: "session_not_retained" },
+      ),
+      query: "agentId=a_otto",
+      expectedError: "invalid request: exact session is not retained by this agent",
+    },
+    {
+      label: "exact-session read with loose substring error message",
+      error: new Error(
+        "upstream proxy failed: exact session is not retained by this agent",
+      ),
+      query: "agentId=a_ghost&expectedSessionId=s_ghost",
+      expectedError:
+        "upstream proxy failed: exact session is not retained by this agent",
+    },
+  ])(
+    "keeps daemon read errors at 502 without exact-session proof ($label)",
+    async ({ error, query, expectedError }) => {
+      const response = await handleConversationQueueGet(
+        new Request(`http://localhost/api/conversation/prompt?${query}`),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          daemonQueueRead: vi.fn(async () => {
+            throw error;
+          }),
+        },
+      );
+
+      expect(response.status).toBe(502);
+      await expect(response.json()).resolves.toEqual({
+        error: expectedError,
+      });
+    },
+  );
+
+  it("maps unretained exact session daemon mutation errors to 410 session_not_retained", async () => {
+    const response = await handleConversationQueuePost(
+      new Request("http://localhost/api/conversation/prompt", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          agentId: "a_ghost",
+          expectedSessionId: "s_ghost",
+          action: "cancel",
+          commandId: "cmd_1",
+          expectedRevision: 1,
+          clientMutationId: "mut_ghost",
+        }),
+      }),
+      {
+        env: { NEXUS_WEB_AUTH_MODE: "local" },
+        daemonQueueMutation: vi.fn(async () => {
+          throw new DaemonIpcError(
+            "invalid request: exact session is not retained by this agent",
+            -32602,
+            { code: "session_not_retained" },
+          );
+        }),
+      },
+    );
+
+    expect(response.status).toBe(410);
+    await expect(response.json()).resolves.toEqual({
+      clientMutationId: "mut_ghost",
+      commandId: "cmd_1",
+      error: {
+        code: "session_not_retained",
+        message: "exact session is not retained by this agent",
+      },
+    });
+  });
+
+  it.each([
+    {
+      label: "mutation without expectedSessionId even with structured session_not_retained",
+      body: {
+        agentId: "a_otto",
+        action: "cancel",
+        commandId: "cmd_1",
+        expectedRevision: 1,
+        clientMutationId: "mut_no_session",
+      },
+      error: new DaemonIpcError(
+        "invalid request: exact session is not retained by this agent",
+        -32602,
+        { code: "session_not_retained" },
+      ),
+      expectedError: "invalid request: exact session is not retained by this agent",
+    },
+    {
+      label: "exact-session mutation with loose substring error message",
+      body: {
+        agentId: "a_ghost",
+        expectedSessionId: "s_ghost",
+        action: "cancel",
+        commandId: "cmd_1",
+        expectedRevision: 1,
+        clientMutationId: "mut_substring",
+      },
+      error: new Error(
+        "upstream proxy failed: exact session is not retained by this agent",
+      ),
+      expectedError:
+        "upstream proxy failed: exact session is not retained by this agent",
+    },
+  ])(
+    "keeps daemon mutation errors at 502 without exact-session proof ($label)",
+    async ({ body, error, expectedError }) => {
+      const response = await handleConversationQueuePost(
+        new Request("http://localhost/api/conversation/prompt", {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        {
+          env: { NEXUS_WEB_AUTH_MODE: "local" },
+          daemonQueueMutation: vi.fn(async () => {
+            throw error;
+          }),
+        },
+      );
+
+      expect(response.status).toBe(502);
+      await expect(response.json()).resolves.toEqual({
+        clientMutationId: body.clientMutationId,
+        commandId: body.commandId,
+        error: expectedError,
+      });
+    },
+  );
 
   it("keeps the reconnect cursor global when project metadata interleaves", async () => {
     const db = await dbFor();
@@ -1171,5 +1391,63 @@ describe("durable session command queue", () => {
       turnActive: false,
       steerCapability: "interrupt_and_send",
     });
+  });
+
+  it("fences old-boot, old-binding, and unowned native_queued rows with started_at retained on snapshot and transitions", async () => {
+    const db = await dbFor("claude", "pty");
+    // Runtime retains original creation time started_at=100 across daemon restart (boot_2) and binding bump (1).
+    await db.execute(
+      "INSERT INTO agent_runtimes (agent_id, runtime_id, active, started_at, stopped_at) VALUES ('a_otto', 's_otto', 1, 100, NULL)",
+    );
+    await db.execute(
+      "INSERT INTO daemon_state (key, value, updated_at) VALUES ('boot_epoch', 'boot_2', 500), ('runtime_binding_epoch:s_otto', '1', 500)",
+    );
+    await insertCommand(db, "cmd_old_boot", "done", 150);
+    await db.execute(
+      "UPDATE command_intents SET completed_at = 200, revision = 2, result_json = '{\"delivered\":false,\"accepted\":true,\"receipt\":\"native_queued\",\"bootEpoch\":\"boot_1\",\"bindingEpoch\":\"1\"}' " +
+        "WHERE command_id = 'cmd_old_boot'",
+    );
+    await insertCommand(db, "cmd_old_binding", "done", 250);
+    await db.execute(
+      "UPDATE command_intents SET completed_at = 300, revision = 2, result_json = '{\"delivered\":false,\"accepted\":true,\"receipt\":\"native_queued\",\"bootEpoch\":\"boot_2\",\"bindingEpoch\":\"0\"}' " +
+        "WHERE command_id = 'cmd_old_binding'",
+    );
+    await insertCommand(db, "cmd_legacy_unowned", "done", 350);
+    await db.execute(
+      "UPDATE command_intents SET completed_at = 400, revision = 2, result_json = '{\"delivered\":false,\"accepted\":true,\"receipt\":\"native_queued\"}' " +
+        "WHERE command_id = 'cmd_legacy_unowned'",
+    );
+    await insertCommand(db, "cmd_current_owner", "done", 550);
+    await db.execute(
+      "UPDATE command_intents SET completed_at = 600, revision = 2, result_json = '{\"delivered\":false,\"accepted\":true,\"receipt\":\"native_queued\",\"bootEpoch\":\"boot_2\",\"bindingEpoch\":\"1\"}' " +
+        "WHERE command_id = 'cmd_current_owner'",
+    );
+
+    const response = await handleConversationQueueGet(
+      new Request("http://localhost/api/conversation/prompt?name=otto"),
+      deps(db),
+    );
+    const body = await response.json();
+    const byId = (id: string) =>
+      body.commands.find((c: { commandId: string }) => c.commandId === id);
+    expect(byId("cmd_old_boot").nativeQueued).toBeUndefined();
+    expect(byId("cmd_old_binding").nativeQueued).toBeUndefined();
+    expect(byId("cmd_legacy_unowned").nativeQueued).toBeUndefined();
+    expect(byId("cmd_current_owner").nativeQueued).toBe(true);
+
+    const eventsResponse = await handleConversationQueueGet(
+      new Request("http://localhost/api/conversation/prompt?eventsAfter=0"),
+      deps(db),
+    );
+    const eventsBody = await eventsResponse.json();
+    const eventById = (id: string) =>
+      eventsBody.events.find(
+        (e: { commandId: string; state: string }) =>
+          e.commandId === id && e.state === "completed",
+      );
+    expect(eventById("cmd_old_boot").nativeQueued).toBeUndefined();
+    expect(eventById("cmd_old_binding").nativeQueued).toBeUndefined();
+    expect(eventById("cmd_legacy_unowned").nativeQueued).toBeUndefined();
+    expect(eventById("cmd_current_owner").nativeQueued).toBe(true);
   });
 });

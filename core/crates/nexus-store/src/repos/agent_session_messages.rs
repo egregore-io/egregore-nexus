@@ -350,20 +350,16 @@ impl<'a> AgentSessionMessages<'a> {
 
     /// Delete volatile stream events older than `keep_after_id` for one session.
     ///
-    /// This is intentionally unused until retention is wired after materialization/backfill.
+    /// Routes through [`StreamEvents::evict_session_before`] so the in-memory retention tracker
+    /// and `evicted_through` watermark remain exact.
     pub async fn prune_stream_events_before(
         &self,
         session_id: &SessionId,
         keep_after_id: i64,
     ) -> Result<u64, NexusError> {
-        self.store
-            .conn
-            .execute(
-                "DELETE FROM mem.stream_events WHERE session_id = ?1 AND id < ?2",
-                params![session_id.0.clone(), keep_after_id],
-            )
+        crate::repos::StreamEvents::new(self.store)
+            .evict_session_before(session_id, keep_after_id)
             .await
-            .map_err(store_err)
     }
 
     async fn open_turn(

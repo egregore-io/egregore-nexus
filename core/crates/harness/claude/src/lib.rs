@@ -12,8 +12,14 @@ pub mod native;
 pub mod skill;
 pub mod storage;
 
-pub use harness::claude_command;
-pub use harness::ClaudeAdapter;
+pub use harness::{
+    adapter_declared_min_claude_version, claude_command, claude_command_in_context,
+    parse_claude_code_version, parse_min_semver_requirement,
+    resolve_and_verify_claude_code_executable, resolve_claude_code_executable,
+    resolve_claude_code_executable_in_context, verify_claude_code_executable,
+    verify_claude_code_executable_in_context, ClaudeAdapter, CLAUDE_ACP_ADAPTER_BINARY,
+    CLAUDE_CODE_EXECUTABLE_ENV, DEFAULT_CLAUDE_VERSION_CHECK_TIMEOUT, NEXUS_CLAUDE_BIN_ENV,
+};
 pub use headed::{
     headed_cli_args, headed_cli_args_with_identity, headed_pty_args, headed_pty_args_with_identity,
 };
@@ -51,6 +57,22 @@ impl Harness for ClaudeHarness {
         ResumeStyle::Flag(&["--resume"])
     }
 
+    fn native_resume_plan(
+        &self,
+        evidence: nexus_harness_core::NativeResumeEvidence<'_>,
+    ) -> Result<nexus_harness_core::NativeResumePlan, nexus_harness_core::HarnessError> {
+        let native_key = nexus_harness_core::select_exact_native_resume_key(evidence)?;
+        Ok(nexus_harness_core::NativeResumePlan {
+            native_key: native_key.into(),
+            argv: vec!["--resume".into(), native_key.into()],
+            store: nexus_harness_core::NativeResumeStore::OriginalRuntime,
+        })
+    }
+
+    fn resume_launch_revives_in_place(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &'static str {
         "Claude"
     }
@@ -76,6 +98,15 @@ impl Harness for ClaudeHarness {
         tail: &[String],
     ) -> Result<ResolvedTail, nexus_harness_core::HarnessError> {
         Ok(ResolvedTail::passthrough(tail))
+    }
+
+    fn is_resume_or_reuse_tail(&self, args: &[String]) -> bool {
+        args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "resume" | "continue" | "--resume" | "--continue" | "-c"
+            ) || arg.starts_with("--resume=")
+        })
     }
 
     fn revive_tail(&self) -> Result<ResolvedTail, nexus_harness_core::HarnessError> {
@@ -127,9 +158,13 @@ impl Harness for ClaudeHarness {
 
     fn translate_slash_command(
         &self,
-        _command: &SlashCommand,
+        command: &SlashCommand,
     ) -> Result<SlashCommandAction, nexus_harness_core::HarnessError> {
-        Ok(SlashCommandAction::InjectVerbatim)
+        if command.verb == "model" {
+            Ok(SlashCommandAction::QueueModelSwitch)
+        } else {
+            Ok(SlashCommandAction::InjectVerbatim)
+        }
     }
 
     /// Claude's transcript jsonl is keyed by the launch cwd's project slug
@@ -167,6 +202,19 @@ impl Harness for ClaudeHarness {
             private_cwd: true,
             extra_args,
         }
+    }
+
+    fn hook_capabilities(
+        &self,
+        mode: nexus_harness_core::HarnessMode,
+    ) -> nexus_harness_core::HarnessHookCapabilities {
+        native::hook_adapter::claude_hook_capabilities(mode)
+    }
+
+    fn synchronous_hook_translator(
+        &self,
+    ) -> Option<Arc<dyn nexus_harness_core::SynchronousHookTranslator>> {
+        Some(native::hook_adapter::claude_synchronous_hook_translator())
     }
 }
 

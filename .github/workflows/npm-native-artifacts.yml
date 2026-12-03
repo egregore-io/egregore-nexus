@@ -6,7 +6,7 @@ on:
     branches:
       - main
       - ci/t950-macos
-      - ci/t950-macos-remote-talk
+      - ci/t950-macos-remote-talk-444368fc
 
 permissions:
   contents: read

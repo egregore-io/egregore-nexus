@@ -11,6 +11,7 @@ pub mod agent_groups;
 pub mod agent_runtimes;
 pub mod agent_session_messages;
 pub mod agents;
+pub mod bus_paste_recovery;
 pub mod child_stream_events;
 pub mod command_intents;
 pub mod command_queue;
@@ -55,7 +56,12 @@ pub use command_intents::{
     PromptCommandOutcome,
 };
 pub use command_queue::{CommandQueue, CommandQueueEventsPage, CommandQueueMutationOutcome};
-pub use daemon_state::DaemonState;
+pub use daemon_state::{
+    DaemonState, HarnessDesiredState, HarnessSupervision, OperatorStoppedEntry,
+    StartupReviveCandidate, StartupReviveCandidateState, StartupReviveNoticeStatus,
+    StartupReviveOperatorStopped, StartupReviveState, STARTUP_REVIVE_OPERATOR_STOPPED_KEY,
+    STARTUP_REVIVE_STATE_KEY,
+};
 pub use delivery_obligations::{DeliveryObligationRow, DeliveryObligations, NewDeliveryObligation};
 pub use developer_events::{
     DeveloperEventRow, DeveloperEvents, NewDeveloperEvent, AGENT_LIFECYCLE_TOPIC,
@@ -74,7 +80,7 @@ pub use initial_prompts::{
 };
 pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
-pub use metadata::{EntityMetadataRow, Metadata, MetadataEntity};
+pub use metadata::{json_merge_patch, EntityMetadataRow, Metadata, MetadataEntity};
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
 pub use notifications::Notifications;
 pub use producer_identities::{
@@ -83,7 +89,10 @@ pub use producer_identities::{
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
 pub use sessions::{NewSession, Sessions};
 pub use sources::{SourceRow, Sources};
-pub use stream_events::{StreamEventRow, StreamEvents};
+pub use stream_events::{
+    StreamEventRow, StreamEvents, StreamEventsBounds, DEFAULT_MAX_BYTES_PER_SESSION,
+    DEFAULT_MAX_GLOBAL_BYTES, DEFAULT_MAX_GLOBAL_ROWS, DEFAULT_MAX_ROWS_PER_SESSION,
+};
 pub use stream_raw::{StreamRaw, StreamRawCaps, StreamRawRow};
 pub use threads::Threads;
 pub use topics::Topics;

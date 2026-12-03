@@ -26,7 +26,7 @@ use nexus_contracts::ports::{
     PreparedBusSend,
 };
 use nexus_contracts::send::{
-    validate_send_body, validate_send_request, Ack, SendRequest, SendTarget,
+    validate_send_body, validate_send_request, Ack, ReplyTarget, SendRequest, SendTarget,
 };
 use nexus_contracts::threads::{
     ArchiveThreadRequest, CreateThreadRequest, DeleteThreadRequest, JoinThreadRequest,
@@ -67,6 +67,7 @@ enum PreparedSendState {
         evaluated: EvaluatedSend,
         sender_kind: Option<Kind>,
         resolved: Resolved,
+        expected_thread_id: Option<String>,
     },
 }
 
@@ -233,7 +234,20 @@ impl Bus {
         req: SendRequest,
         sender_kind: Option<Kind>,
     ) -> Result<Ack, NexusError> {
-        let prepared = self.prepare_send_inner(caller, req, sender_kind).await?;
+        self.send_inner_checked(caller, req, sender_kind, None)
+            .await
+    }
+
+    async fn send_inner_checked(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        sender_kind: Option<Kind>,
+        expected_thread_id: Option<String>,
+    ) -> Result<Ack, NexusError> {
+        let prepared = self
+            .prepare_send_inner_checked(caller, req, sender_kind, expected_thread_id)
+            .await?;
         self.commit_prepared_inner(caller, prepared).await
     }
 
@@ -243,13 +257,34 @@ impl Bus {
         req: SendRequest,
         sender_kind: Option<Kind>,
     ) -> Result<PreparedBusSend, NexusError> {
+        self.prepare_send_inner_checked(caller, req, sender_kind, None)
+            .await
+    }
+
+    async fn prepare_send_inner_checked(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        sender_kind: Option<Kind>,
+        expected_thread_id: Option<String>,
+    ) -> Result<PreparedBusSend, NexusError> {
         validate_send_request(&req).map_err(|e| NexusError::Invalid(e.message))?;
         if let Some(prepared) = self.prepared_retry(caller, req.idempotency_key.as_deref()) {
             return Ok(prepared);
         }
-        let resolved = self.router.resolve(caller, &req.to).await?;
+        let resolved = self
+            .router
+            .resolve_with_expected_thread_id(caller, &req.to, expected_thread_id.as_deref())
+            .await?;
         let (token, _commits_new_effect) = self
-            .prepare_resolved(caller, caller, req, sender_kind, resolved)
+            .prepare_resolved(
+                caller,
+                caller,
+                req,
+                sender_kind,
+                resolved,
+                expected_thread_id,
+            )
             .await?;
         Ok(PreparedBusSend::resolved(token))
     }
@@ -310,6 +345,7 @@ impl Bus {
                 },
                 Some(Kind::Notification),
                 resolved,
+                None,
             )
             .await?;
         Ok(PreparedBusSend::resolved(token))
@@ -322,6 +358,7 @@ impl Bus {
         req: SendRequest,
         sender_kind: Option<Kind>,
         resolved: Resolved,
+        expected_thread_id: Option<String>,
     ) -> Result<(String, bool), NexusError> {
         let idempotency_key =
             normalized_idempotency_key(req.idempotency_key.as_deref()).map(str::to_string);
@@ -348,6 +385,7 @@ impl Bus {
                     evaluated,
                     sender_kind,
                     resolved,
+                    expected_thread_id,
                 },
                 true,
             )
@@ -468,6 +506,7 @@ impl Bus {
                 evaluated,
                 sender_kind,
                 resolved,
+                expected_thread_id,
                 ..
             } => {
                 self.commit_evaluated_send(
@@ -476,6 +515,7 @@ impl Bus {
                     evaluated.timing,
                     sender_kind,
                     resolved,
+                    expected_thread_id,
                 )
                 .await
             }
@@ -519,6 +559,7 @@ impl Bus {
         timing: DeliveryTiming,
         sender_kind: Option<Kind>,
         resolved: Resolved,
+        expected_thread_id: Option<String>,
     ) -> Result<Ack, NexusError> {
         let idempotency_key =
             normalized_idempotency_key(req.idempotency_key.as_deref()).map(str::to_string);
@@ -628,7 +669,13 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
-                        thread::spec(&thread_id, thread_name, thread_project, &members),
+                        thread::spec_checked(
+                            &thread_id,
+                            thread_name,
+                            thread_project,
+                            &members,
+                            expected_thread_id,
+                        ),
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
@@ -1293,11 +1340,16 @@ fn projection_effect(
     kind: nexus_contracts::GatewayProjectionKind,
     payload: serde_json::Value,
 ) -> nexus_contracts::GatewayProjectionEffect {
+    static NEXT_PROJECTION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let canonical = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&canonical);
+    let seq = NEXT_PROJECTION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let occurred_at = now();
     nexus_contracts::GatewayProjectionEffect {
-        event_id: format!("{prefix}:{digest:x}"),
-        occurred_at: now(),
+        // Repeating a previously-seen thread/topic state (e.g. add -> remove back to the prior
+        // member list) is still a new committed transition and must never be dropped as duplicate.
+        event_id: format!("{prefix}:{occurred_at}:{seq}:{digest:x}"),
+        occurred_at,
         kind,
         payload,
     }
@@ -1387,6 +1439,10 @@ fn is_unique_constraint(err: &NexusError) -> bool {
 
 #[async_trait::async_trait]
 impl BusPort for Bus {
+    async fn resolve_reply_target(&self, caller: &Caller) -> PortResult<ReplyTarget> {
+        to_port(self.router.resolve_reply_target(caller).await)
+    }
+
     async fn preflight_send(&self, caller: &Caller, req: &SendRequest) -> PortResult<()> {
         let result: Result<(), NexusError> = async {
             validate_send_request(req).map_err(|e| NexusError::Invalid(e.message))?;
@@ -1432,6 +1488,18 @@ impl BusPort for Bus {
 
     async fn send(&self, caller: &Caller, req: SendRequest) -> PortResult<Ack> {
         to_port(self.send_inner(caller, req, None).await)
+    }
+
+    async fn send_with_expected_thread_id(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        expected_thread_id: Option<String>,
+    ) -> PortResult<Ack> {
+        to_port(
+            self.send_inner_checked(caller, req, None, expected_thread_id)
+                .await,
+        )
     }
 
     async fn send_with_kind(
@@ -1544,10 +1612,8 @@ impl BusPort for Bus {
         let result: Result<(), NexusError> = async {
             let threads = Threads::new(&self.store);
             let deleted = threads
-                .find_any_by_name(&req.name)
-                .await?
-                .ok_or_else(|| NexusError::NotFound(format!("thread:{}", req.name)))?;
-            threads.delete(&req.name).await?;
+                .delete_checked(&req.name, req.expected_thread_id.as_deref())
+                .await?;
             self.append_action_best_effort(
                 &format!("sys.thread.{}", req.name),
                 "thread.delete",
@@ -1615,8 +1681,27 @@ impl BusPort for Bus {
 
     async fn add_thread_member(&self, caller: &Caller, req: ThreadMemberRequest) -> PortResult<()> {
         to_port(
-            self.member_change_named(caller, &req.name, &req.member, true, None)
+            self.member_change_named_checked(caller, &req.name, &req.member, true, None, None)
                 .await,
+        )
+    }
+
+    async fn add_thread_member_checked(
+        &self,
+        caller: &Caller,
+        req: ThreadMemberRequest,
+        expected_thread_id: Option<String>,
+    ) -> PortResult<()> {
+        to_port(
+            self.member_change_named_checked(
+                caller,
+                &req.name,
+                &req.member,
+                true,
+                None,
+                expected_thread_id.as_deref(),
+            )
+            .await,
         )
     }
 
@@ -1626,8 +1711,27 @@ impl BusPort for Bus {
         req: ThreadMemberRequest,
     ) -> PortResult<()> {
         to_port(
-            self.member_change_named(caller, &req.name, &req.member, false, None)
+            self.member_change_named_checked(caller, &req.name, &req.member, false, None, None)
                 .await,
+        )
+    }
+
+    async fn remove_thread_member_checked(
+        &self,
+        caller: &Caller,
+        req: ThreadMemberRequest,
+        expected_thread_id: Option<String>,
+    ) -> PortResult<()> {
+        to_port(
+            self.member_change_named_checked(
+                caller,
+                &req.name,
+                &req.member,
+                false,
+                None,
+                expected_thread_id.as_deref(),
+            )
+            .await,
         )
     }
 
@@ -1642,6 +1746,7 @@ impl BusPort for Bus {
                     .latest_seq(&format!("sys.message.thread.{}", row.name))
                     .await?;
                 out.push(ThreadSummary {
+                    thread_id: Some(row.thread_id.0),
                     name: row.name,
                     topic: row.topic,
                     description: row.description,
@@ -1760,38 +1865,39 @@ impl Bus {
     ) -> Result<(), NexusError> {
         let member = caller.name.clone();
         let action = if add { "thread.join" } else { "thread.leave" };
-        self.member_change_named(caller, name, &member, add, Some(action))
+        self.member_change_named_checked(caller, name, &member, add, Some(action), None)
             .await
     }
 
-    /// Add (`add = true`) or remove (`add = false`) a SPECIFIC `member` to/from a thread, resolving
-    /// the thread by global name and emitting `thread.member.changed`. `member_change`
-    /// (self join/leave) is the `member == caller.name` case.
-    async fn member_change_named(
+    /// Add (`add = true`) or remove (`add = false`) a SPECIFIC `member` to/from a thread,
+    /// atomically enforcing `expected_thread_id` (when supplied) inside the membership write
+    /// transaction and emitting `thread.member.changed`.
+    async fn member_change_named_checked(
         &self,
         caller: &Caller,
         name: &str,
         member: &str,
         add: bool,
         action: Option<&str>,
+        expected_thread_id: Option<&str>,
     ) -> Result<(), NexusError> {
         let threads = Threads::new(&self.store);
-        let row = threads
-            .find_active_any_by_name(name)
-            .await?
-            .ok_or_else(|| NexusError::NotFound(format!("thread:{name}")))?;
-        if add {
-            let already = threads.is_member(&row.thread_id, member).await?;
-            threads.add_member(&row.thread_id, member).await?;
-            if !already {
+        let row = if add {
+            let (row, added) = threads
+                .add_member_checked(name, member, expected_thread_id)
+                .await?;
+            if added {
                 if let Some(recipient) = self.router.member_recipient(caller, member).await? {
                     self.send_thread_join_brief(caller, &row.thread_id, name, &recipient)
                         .await?;
                 }
             }
+            row
         } else {
-            threads.remove_member(&row.thread_id, member).await?;
-        }
+            threads
+                .remove_member_checked(name, member, expected_thread_id)
+                .await?
+        };
         let members = threads.members(&row.thread_id).await?;
         if let Some(action) = action {
             self.append_action_best_effort(

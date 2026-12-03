@@ -1,5 +1,6 @@
 import { handleConversationLogsRequest } from "../../routes/api/conversation.logs";
 import { handleConversationCompactPost } from "../../routes/api/conversation.compact";
+import { handleConversationSendNowPost } from "../command/sendNow";
 import { handleConversationInterruptPost } from "../../routes/api/conversation.interrupt";
 import { handleConversationPromptRequest } from "../../routes/api/conversation.prompt";
 import { handleConversationSteerPost } from "../../routes/api/conversation.steer";
@@ -12,6 +13,7 @@ const WEBUI_API_PATHS = new Set([
   "/api/conversation/prompt",
   "/api/conversation/steer",
   "/api/conversation/compact",
+  "/api/conversation/send_now",
   "/api/conversation/interrupt",
   "/api/conversation/logs",
   "/api/projects",
@@ -33,6 +35,7 @@ export async function dispatchWebuiApi(request: Request): Promise<Response> {
     case "/api/conversation/prompt": return handleConversationPromptRequest(request);
     case "/api/conversation/steer": return handleConversationSteerPost(request);
     case "/api/conversation/compact": return handleConversationCompactPost(request);
+    case "/api/conversation/send_now": return handleConversationSendNowPost(request);
     case "/api/conversation/interrupt": return handleConversationInterruptPost(request);
     case "/api/conversation/logs": return handleConversationLogsRequest(request);
     case "/api/projects": return handleProjectsRequest(request);

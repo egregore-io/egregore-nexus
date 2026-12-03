@@ -59,9 +59,17 @@ export interface DaemonPushConnection {
     onError: (error: unknown) => void;
   }): () => void;
   ackProjection?(ack: GatewayProjectionAck): Promise<void>;
+  /** Re-negotiate the authenticated stream so the daemon replays unacked projection backlog. */
+  resyncProjections?(): void;
   registerHooks?(
     capabilities: GatewayHookCapabilities,
     handler: (request: HookEvaluationRequest) => Promise<HookEvaluationResponse> | HookEvaluationResponse,
+  ): () => void;
+  /** Live direct callback, unrelated to session subscriptions or replay cursors. */
+  registerAgentHook?(
+    handler: (event: unknown) => void | Promise<void>,
+    onError: (error: unknown) => void,
+    onReady?: () => void,
   ): () => void;
   close(): void;
 }

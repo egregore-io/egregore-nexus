@@ -1,0 +1,285 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { Client } from "@libsql/client";
+import { Kind, Locality, Tier } from "@shared/types";
+import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
+import {
+  resolveLocalCallerByClientKey,
+  type ResolvedLocalCaller,
+} from "../daemon/ipc";
+import { verifyGatewayLocalBusToken } from "../gateway/discovery";
+import { currentHuman } from "../identity/human";
+import { currentBearer } from "../identity/bearer";
+import { parseCookies } from "../http/cookies";
+import {
+  isLocalOperatorWebAuthMode,
+  localOperatorCaller,
+  resolveLocalOperatorName,
+  webAuthModeFromEnv,
+  type WebAuthMode,
+} from "./webAuthMode";
+
+export const LOCAL_IPC_TOKEN_HEADER = "x-nexus-local-ipc-token";
+export const LOCAL_CLIENT_KEY_HEADER = "x-nexus-client-key";
+export const LOCAL_BUS_BRIDGE_SESSION_ID = "local-bus-cli";
+const LOCAL_IPC_BUS_SCOPES: PrincipalScope[] = [
+  "message:send",
+  "message:read",
+  "search:read",
+  "thread:read",
+];
+
+const FORWARDED_PROXY_HEADERS = [
+  "x-forwarded-for",
+  "forwarded",
+  "x-real-ip",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "via",
+] as const;
+
+export interface SocketLocalityContext {
+  remoteAddress: string | null;
+  forwarded: boolean;
+}
+
+const SOCKET_LOCALITY_KEY = Symbol.for("nexus.gateway.socketLocality");
+
+function getSocketLocalityStorage(): AsyncLocalStorage<SocketLocalityContext> {
+  const g = globalThis as Record<symbol, unknown>;
+  if (!g[SOCKET_LOCALITY_KEY]) {
+    g[SOCKET_LOCALITY_KEY] = new AsyncLocalStorage<SocketLocalityContext>();
+  }
+  return g[SOCKET_LOCALITY_KEY] as AsyncLocalStorage<SocketLocalityContext>;
+}
+
+/** Bind verified TCP socket locality to the async request lifecycle. */
+export function runWithSocketLocality<T>(
+  context: SocketLocalityContext,
+  fn: () => T,
+): T {
+  return getSocketLocalityStorage().run(context, fn);
+}
+
+export function currentSocketLocality(): SocketLocalityContext | undefined {
+  return getSocketLocalityStorage().getStore();
+}
+
+export function isLoopbackSocketAddress(address: string | null | undefined): boolean {
+  if (typeof address !== "string") return false;
+  const cleaned = address.trim().split("%", 1)[0]?.toLowerCase() ?? "";
+  if (!cleaned) return false;
+  if (cleaned === "::1") return true;
+  const ipv4 = cleaned.startsWith("::ffff:") ? cleaned.slice("::ffff:".length) : cleaned;
+  return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ipv4);
+}
+
+export function hasForwardedProxyHeaders(
+  headers: Headers | Record<string, string | string[] | undefined>,
+): boolean {
+  if (headers instanceof Headers) {
+    if (FORWARDED_PROXY_HEADERS.some((name) => headers.has(name))) return true;
+    for (const name of headers.keys()) {
+      if (name.toLowerCase().startsWith("x-forwarded-")) return true;
+    }
+    return false;
+  }
+  if (FORWARDED_PROXY_HEADERS.some((name) => headers[name] !== undefined)) return true;
+  return Object.entries(headers).some(
+    ([name, value]) => value !== undefined && name.toLowerCase().startsWith("x-forwarded-"),
+  );
+}
+
+export function isLoopbackRequestUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export interface GatewayIdentityDeps {
+  db(): Promise<Client>;
+  authMode?: WebAuthMode;
+  now?: () => number;
+  verifyLocalIpcToken?: (token: string) => Promise<boolean>;
+  resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
+  remoteAddress?: string | null;
+  requireLocalSocket?: boolean;
+}
+export type GatewayIdentityResult = { caller: GatewayCallerIdentity | undefined } | { rejection: Response };
+
+/** Shared REST/duplex credential resolution. Scope/ACL/CSRF remain caller policy. */
+export async function resolveGatewayCaller(
+  request: Request, deps: GatewayIdentityDeps,
+  policy: { rejectInvalidExplicit: boolean; requireIdentity: boolean; allowLocalIpc?: boolean },
+): Promise<GatewayIdentityResult> {
+  const cookie = parseCookies(request.headers.get("cookie")).get("nexus_human");
+  const bearer = bearerFromAuthorization(request.headers.get("authorization"));
+  const hasLocalIpcToken = request.headers.has(LOCAL_IPC_TOKEN_HEADER);
+  const hasClientKey = request.headers.has(LOCAL_CLIENT_KEY_HEADER);
+
+  if (hasLocalIpcToken || hasClientKey) {
+    if (!policy.allowLocalIpc) {
+      return unauthorized("local IPC auth is not permitted on this route");
+    }
+    if (cookie || bearer) {
+      return unauthorized("cannot combine local IPC headers with cookie or bearer auth");
+    }
+    return resolveLocalIpcCaller(request, deps);
+  }
+
+  const human = cookie ? await identityFromToken(cookie, deps) : null;
+  if (human) return { caller: human };
+  if (bearer) {
+    const caller = await identityFromBearer(bearer, deps);
+    return caller ? { caller } : unauthorized("invalid bearer token");
+  }
+  if (policy.rejectInvalidExplicit && hasExplicitCredential(request)) return unauthorized("invalid explicit credential");
+  if (isLocalOperatorWebAuthMode(deps.authMode ?? webAuthModeFromEnv(process.env))) return { caller: localOperatorCaller() };
+  if (policy.requireIdentity) return unauthorized("not logged in");
+  return { caller: undefined };
+}
+
+async function resolveLocalIpcCaller(
+  request: Request,
+  deps: GatewayIdentityDeps,
+): Promise<GatewayIdentityResult> {
+  if (hasForwardedProxyHeaders(request.headers)) {
+    return unauthorized("local IPC auth is not permitted on forwarded requests");
+  }
+  if (!isLoopbackRequestUrl(request.url)) {
+    return unauthorized("local IPC auth requires a loopback request host");
+  }
+  const socketCtx =
+    deps.remoteAddress !== undefined
+      ? { remoteAddress: deps.remoteAddress, forwarded: false }
+      : currentSocketLocality();
+  if (socketCtx) {
+    if (socketCtx.forwarded) {
+      return unauthorized("local IPC auth is not permitted on forwarded requests");
+    }
+    if (!isLoopbackSocketAddress(socketCtx.remoteAddress)) {
+      return unauthorized("local IPC auth requires a direct loopback socket");
+    }
+  } else if (deps.requireLocalSocket) {
+    return unauthorized("local IPC auth requires verified loopback socket provenance");
+  }
+
+  const ipcToken = request.headers.get(LOCAL_IPC_TOKEN_HEADER)?.trim() ?? "";
+  if (!ipcToken) {
+    return unauthorized("local IPC token is required");
+  }
+  const verify = deps.verifyLocalIpcToken ?? verifyGatewayLocalBusToken;
+  let valid = false;
+  try {
+    valid = await verify(ipcToken);
+  } catch {
+    valid = false;
+  }
+  if (!valid) {
+    return unauthorized("invalid local IPC token");
+  }
+
+  if (request.headers.has(LOCAL_CLIENT_KEY_HEADER)) {
+    const clientKey = request.headers.get(LOCAL_CLIENT_KEY_HEADER)?.trim() ?? "";
+    if (!clientKey) {
+      return unauthorized("agent client key is required");
+    }
+    const resolveKey = deps.resolveLocalClientKey ?? resolveLocalCallerByClientKey;
+    let resolved: ResolvedLocalCaller | null = null;
+    try {
+      resolved = await resolveKey(clientKey);
+    } catch {
+      resolved = null;
+    }
+    if (!resolved || !resolved.name?.trim()) {
+      return unauthorized("unregistered agent client key");
+    }
+    const agentId = resolved.agentId?.trim() || undefined;
+    const sessionId = resolved.sessionId?.trim() || undefined;
+    return {
+      caller: {
+        id: agentId ?? sessionId ?? `local:${clientKey}`,
+        name: resolved.name.trim(),
+        project: resolved.project?.trim() || "default",
+        kind: parseLocalCallerKind(resolved.kind),
+        locality: parseLocalCallerLocality(resolved.locality),
+        tier: resolved.tier === "admin" ? Tier.Admin : Tier.Agent,
+        credentialFacet: "machine",
+        scopes: [...LOCAL_IPC_BUS_SCOPES],
+        ...(agentId ? { agentId } : {}),
+        ...(sessionId ? { sessionId, runtimeId: sessionId } : {}),
+        clientKey,
+      },
+    };
+  }
+
+  // Distinct, non-admin bus-bridge principal for local CLI human sends (never `local-operator`
+  // and never `Tier.Admin` so token-only local-IPC HTTP can never impersonate operator admin).
+  return {
+    caller: {
+      id: LOCAL_BUS_BRIDGE_SESSION_ID,
+      name: resolveLocalOperatorName(),
+      project: "default",
+      kind: Kind.Human,
+      locality: Locality.Local,
+      tier: Tier.Agent,
+      credentialFacet: "machine",
+      scopes: [...LOCAL_IPC_BUS_SCOPES],
+      sessionId: LOCAL_BUS_BRIDGE_SESSION_ID,
+      runtimeId: LOCAL_BUS_BRIDGE_SESSION_ID,
+    },
+  };
+}
+
+function parseLocalCallerKind(kind: string | undefined): Kind {
+  switch (kind) {
+    case "human":
+      return Kind.Human;
+    case "app":
+      return Kind.App;
+    case "notification":
+      return Kind.Notification;
+    default:
+      return Kind.Agent;
+  }
+}
+
+function parseLocalCallerLocality(locality: string | undefined): Locality {
+  switch (locality) {
+    case "external":
+      return Locality.External;
+    case "trusted":
+      return Locality.Trusted;
+    default:
+      return Locality.Local;
+  }
+}
+
+function unauthorized(message: string): GatewayIdentityResult {
+  return { rejection: Response.json({ error: { code: "unauthorized", message } }, { status: 401 }) };
+}
+
+async function identityFromToken(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
+  try { return await currentHuman(token, { db: await deps.db() }); } catch { return null; }
+}
+
+export async function identityFromBearer(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
+  try { return await currentBearer(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
+}
+
+export function hasExplicitCredential(request: Request): boolean {
+  if (request.headers.has("authorization")) return true;
+  if (request.headers.has(LOCAL_IPC_TOKEN_HEADER) || request.headers.has(LOCAL_CLIENT_KEY_HEADER)) return true;
+  // Include empty/name-only cookies, which the ordinary cookie parser drops.
+  return (request.headers.get("cookie") ?? "").split(";").some(part =>
+    (part.split("=", 1)[0] ?? "").trim() === "nexus_human");
+}
+
+export function bearerFromAuthorization(header: string | null): string | undefined {
+  if (!header) return undefined;
+  return /^Bearer\s+(.+)$/i.exec(header.trim())?.[1]?.trim() || undefined;
+}

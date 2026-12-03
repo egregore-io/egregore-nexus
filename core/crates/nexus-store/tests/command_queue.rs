@@ -793,3 +793,433 @@ async fn retention_reaps_only_completed_mutation_receipts() {
     );
     assert!(rows.next().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn confirm_prompt_delivered_closes_native_queued_in_snapshot_and_transitions() {
+    for split in [false, true] {
+        let daemon = if split {
+            Some(DaemonStore::open(":memory:").await.unwrap())
+        } else {
+            None
+        };
+        let store = match &daemon {
+            Some(daemon) => {
+                let s = daemon.compatibility_store();
+                Sessions::new(&s)
+                    .create(NewSession {
+                        session_id: SessionId("s_otto".into()),
+                        name: Some("otto".into()),
+                        agent: Some("codex".into()),
+                        kind: "agent".into(),
+                        role: None,
+                        tier: "agent".into(),
+                        harness_session_id: None,
+                        client_key: None,
+                        cwd: None,
+                        project: "default".into(),
+                        transport: Some("codex-appserver".into()),
+                    })
+                    .await
+                    .unwrap();
+                Sessions::new(&s)
+                    .set_agent_id(&SessionId("s_otto".into()), "a_otto")
+                    .await
+                    .unwrap();
+                s
+            }
+            None => store().await,
+        };
+
+        let intents = CommandIntents::new(&store);
+        let queue = CommandQueue::new(&store);
+        nexus_store::repos::DaemonState::new(&store)
+            .set_boot_epoch("boot_confirm", 10)
+            .await
+            .unwrap();
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO agent_runtimes (runtime_id, agent_id, harness, transport, presence, active, started_at) \
+                 VALUES ('s_otto', 'a_otto', 'codex', 'codex-appserver', 'online', 1, 50)",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut row = prompt("cmd_nq", 10);
+        if split {
+            row.request_json = r#"{"name":"otto","agentId":"a_otto","sessionId":"s_otto","text":"continue","clientMessageId":"cm_cmd_nq"}"#.into();
+        }
+        intents.insert_pending(row).await.unwrap();
+        let claimed = intents.claim_next(100, 5_000).await.unwrap().unwrap();
+        assert!(intents
+            .mark_prompt_started_for_claim(&claimed, 110)
+            .await
+            .unwrap());
+        let native_queued_json = r#"{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_confirm","bindingEpoch":"0","sessionId":"s_otto","clientMessageId":"cm_cmd_nq"}"#;
+        assert!(intents
+            .settle_prompt_claim(
+                &claimed,
+                PromptCommandOutcome::Completed(native_queued_json),
+                120,
+            )
+            .await
+            .unwrap());
+
+        let before = queue
+            .snapshot_with_active_sessions(Some("otto"), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(before.commands.len(), 1);
+        assert_eq!(before.commands[0].state, CommandQueueState::Completed);
+        assert_eq!(before.commands[0].native_queued, Some(true));
+        let rev_before = before.commands[0].revision;
+        let seq_before = before.seq;
+
+        let delivered_json =
+            r#"{"delivered":true,"sessionId":"s_otto","clientMessageId":"cm_cmd_nq"}"#;
+        // Wrong attempt count is rejected.
+        assert!(!intents
+            .confirm_prompt_delivered("cmd_nq", claimed.attempts + 1, delivered_json)
+            .await
+            .unwrap());
+        // Exact claim closes native_queued, bumps revision, and emits a closing transition.
+        assert!(intents
+            .confirm_prompt_delivered("cmd_nq", claimed.attempts, delivered_json)
+            .await
+            .unwrap());
+        // Repeat confirmation is idempotent and does not emit a duplicate transition.
+        assert!(!intents
+            .confirm_prompt_delivered("cmd_nq", claimed.attempts, delivered_json)
+            .await
+            .unwrap());
+
+        let after = queue
+            .snapshot_with_active_sessions(Some("otto"), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(after.commands.len(), 1);
+        assert_eq!(after.commands[0].state, CommandQueueState::Completed);
+        assert_eq!(after.commands[0].native_queued, None);
+        assert_eq!(after.commands[0].revision, rev_before + 1);
+        assert!(after.seq > seq_before);
+
+        let page = queue.events_after(seq_before).await.unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].command_id, "cmd_nq");
+        assert_eq!(page.events[0].state, CommandQueueState::Completed);
+        assert_eq!(page.events[0].native_queued, None);
+        assert_eq!(page.events[0].revision, rev_before + 1);
+
+        let persisted = intents.get("cmd_nq").await.unwrap().unwrap();
+        assert_eq!(persisted.result_json.as_deref(), Some(delivered_json));
+    }
+}
+
+#[tokio::test]
+async fn confirm_prompt_delivered_guards_status_and_closes_transport_written() {
+    let store = store().await;
+    let intents = CommandIntents::new(&store);
+
+    // Pending row cannot be confirmed.
+    intents
+        .insert_pending(prompt("cmd_pending", 1))
+        .await
+        .unwrap();
+    assert!(!intents
+        .confirm_prompt_delivered("cmd_pending", 0, r#"{"delivered":true}"#)
+        .await
+        .unwrap());
+
+    // Claimed row cannot be confirmed before settlement.
+    let claimed = intents.claim_next(10, 5_000).await.unwrap().unwrap();
+    assert!(intents
+        .mark_prompt_started_for_claim(&claimed, 15)
+        .await
+        .unwrap());
+    assert!(!intents
+        .confirm_prompt_delivered("cmd_pending", claimed.attempts, r#"{"delivered":true}"#)
+        .await
+        .unwrap());
+
+    // transport_written settles to delivered:true cleanly.
+    let written_json = r#"{"delivered":false,"accepted":true,"receipt":"transport_written","sessionId":"s_otto","clientMessageId":"cm_cmd_pending"}"#;
+    assert!(intents
+        .settle_prompt_claim(
+            &claimed,
+            PromptCommandOutcome::AcceptedByTransport(written_json),
+            20,
+        )
+        .await
+        .unwrap());
+    assert!(intents
+        .confirm_prompt_delivered(
+            "cmd_pending",
+            claimed.attempts,
+            r#"{"delivered":true,"sessionId":"s_otto","clientMessageId":"cm_cmd_pending"}"#,
+        )
+        .await
+        .unwrap());
+
+    // Error row cannot be confirmed.
+    intents.insert_pending(prompt("cmd_err", 2)).await.unwrap();
+    let err_claim = intents.claim_next(30, 5_000).await.unwrap().unwrap();
+    assert!(intents
+        .mark_prompt_started_for_claim(&err_claim, 35)
+        .await
+        .unwrap());
+    assert!(intents
+        .settle_prompt_claim(&err_claim, PromptCommandOutcome::Uncertain, 40)
+        .await
+        .unwrap());
+    assert!(!intents
+        .confirm_prompt_delivered("cmd_err", err_claim.attempts, r#"{"delivered":true}"#)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn same_id_restart_adoption_and_respawn_fence_native_queued_with_started_at_retained() {
+    let store = store().await;
+    let daemon_state = nexus_store::repos::DaemonState::new(&store);
+    let runtimes = nexus_store::repos::AgentRuntimes::new(&store);
+    let intents = CommandIntents::new(&store);
+    let queue = CommandQueue::new(&store);
+
+    daemon_state.set_boot_epoch("boot_1", 100).await.unwrap();
+    store
+        .identity_conn()
+        .execute(
+            "INSERT INTO agent_runtimes (runtime_id, agent_id, harness, transport, presence, active, started_at) \
+             VALUES ('s_otto', 'a_otto', 'claude', 'pty', 'online', 1, 100)",
+            (),
+        )
+        .await
+        .unwrap();
+
+    // Legacy unowned receipt without bootEpoch/bindingEpoch never surfaces nativeQueued.
+    intents.insert_pending(prompt("cmd_legacy_nq", 110)).await.unwrap();
+    let legacy_claim = intents.claim_next(115, 5_000).await.unwrap().unwrap();
+    assert!(intents.mark_prompt_started_for_claim(&legacy_claim, 116).await.unwrap());
+    let legacy_json = r#"{"delivered":false,"accepted":true,"receipt":"native_queued","sessionId":"s_otto","clientMessageId":"cm_cmd_legacy_nq"}"#;
+    assert!(intents
+        .settle_prompt_claim(&legacy_claim, PromptCommandOutcome::Completed(legacy_json), 120)
+        .await
+        .unwrap());
+
+    // Current-owner acknowledgement in boot_1 at completed_at = 200 (runtime started_at = 100).
+    let binding_1 = daemon_state.runtime_binding_epoch("s_otto").await.unwrap();
+    intents.insert_pending(prompt("cmd_boot1_nq", 150)).await.unwrap();
+    let boot1_claim = intents.claim_next(160, 5_000).await.unwrap().unwrap();
+    assert!(intents.mark_prompt_started_for_claim(&boot1_claim, 170).await.unwrap());
+    let boot1_json = format!(
+        r#"{{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_1","bindingEpoch":"{binding_1}","sessionId":"s_otto","clientMessageId":"cm_cmd_boot1_nq"}}"#
+    );
+    assert!(intents
+        .settle_prompt_claim(&boot1_claim, PromptCommandOutcome::Completed(&boot1_json), 200)
+        .await
+        .unwrap());
+
+    // Routine liveness refresh on an already-active runtime preserves current ownership.
+    runtimes.mark_live("s_otto").await.unwrap();
+    runtimes.set_active("s_otto", true).await.unwrap();
+    let snap_before = queue
+        .snapshot_with_active_sessions(Some("otto"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_before
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_legacy_nq")
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        snap_before
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_boot1_nq")
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+    let events_before = queue.events_after(0).await.unwrap().events;
+    assert_eq!(
+        events_before
+            .iter()
+            .find(|e| e.command_id == "cmd_boot1_nq" && e.state == CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+
+    // 1. Daemon restarts at t=500 (boot_2) and adopts the same runtime ID via mark_live.
+    // agent_runtimes.started_at remains 100 (creation time preserved).
+    daemon_state.set_boot_epoch("boot_2", 500).await.unwrap();
+    runtimes.mark_live("s_otto").await.unwrap();
+    assert_eq!(
+        runtimes.find_by_runtime_id("s_otto").await.unwrap().unwrap().started_at,
+        100
+    );
+
+    let binding_2 = daemon_state.runtime_binding_epoch("s_otto").await.unwrap();
+    intents.insert_pending(prompt("cmd_boot2_nq", 550)).await.unwrap();
+    let boot2_claim = intents.claim_next(560, 5_000).await.unwrap().unwrap();
+    assert!(intents.mark_prompt_started_for_claim(&boot2_claim, 570).await.unwrap());
+    let boot2_json = format!(
+        r#"{{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_2","bindingEpoch":"{binding_2}","sessionId":"s_otto","clientMessageId":"cm_cmd_boot2_nq"}}"#
+    );
+    assert!(intents
+        .settle_prompt_claim(&boot2_claim, PromptCommandOutcome::Completed(&boot2_json), 600)
+        .await
+        .unwrap());
+
+    let snap_after_boot = queue
+        .snapshot_with_active_sessions(Some("otto"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_after_boot
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_boot1_nq")
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        snap_after_boot
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_boot2_nq")
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+    let events_after_boot = queue.events_after(0).await.unwrap().events;
+    assert_eq!(
+        events_after_boot
+            .iter()
+            .find(|e| e.command_id == "cmd_boot1_nq" && e.state == CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        events_after_boot
+            .iter()
+            .find(|e| e.command_id == "cmd_boot2_nq" && e.state == CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+    // Old row retains its exact unconfirmed outcome (no fabricated delivery).
+    let old_persisted: serde_json::Value = serde_json::from_str(
+        intents
+            .get("cmd_boot1_nq")
+            .await
+            .unwrap()
+            .unwrap()
+            .result_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(old_persisted["delivered"], false);
+    assert_eq!(old_persisted["receipt"], "native_queued");
+
+    // 2. Same-boot runtime stop + same-ID respawn via activate_selected (started_at STILL 100).
+    runtimes.stop("s_otto").await.unwrap();
+    let snap_while_stopped = queue
+        .snapshot_with_active_sessions(Some("otto"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_while_stopped
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_boot2_nq")
+            .unwrap()
+            .native_queued,
+        None
+    );
+    let activation = runtimes
+        .activate_selected("s_otto", "a_otto", &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        activation,
+        nexus_store::repos::agent_runtimes::SelectedRuntimeActivation::Applied(_)
+    ));
+    assert_eq!(
+        runtimes.find_by_runtime_id("s_otto").await.unwrap().unwrap().started_at,
+        100
+    );
+
+    let binding_3 = daemon_state.runtime_binding_epoch("s_otto").await.unwrap();
+    assert_ne!(binding_3, binding_2);
+    intents.insert_pending(prompt("cmd_respawn_nq", 700)).await.unwrap();
+    let respawn_claim = intents.claim_next(710, 5_000).await.unwrap().unwrap();
+    assert!(intents.mark_prompt_started_for_claim(&respawn_claim, 720).await.unwrap());
+    let respawn_json = format!(
+        r#"{{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_2","bindingEpoch":"{binding_3}","sessionId":"s_otto","clientMessageId":"cm_cmd_respawn_nq"}}"#
+    );
+    assert!(intents
+        .settle_prompt_claim(&respawn_claim, PromptCommandOutcome::Completed(&respawn_json), 730)
+        .await
+        .unwrap());
+
+    let snap_after_respawn = queue
+        .snapshot_with_active_sessions(Some("otto"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_after_respawn
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_boot2_nq")
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        snap_after_respawn
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_respawn_nq")
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+    let events_after_respawn = queue.events_after(0).await.unwrap().events;
+    assert_eq!(
+        events_after_respawn
+            .iter()
+            .find(|e| e.command_id == "cmd_boot2_nq" && e.state == CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        None
+    );
+    assert_eq!(
+        events_after_respawn
+            .iter()
+            .find(|e| e.command_id == "cmd_respawn_nq" && e.state == CommandQueueState::Completed)
+            .unwrap()
+            .native_queued,
+        Some(true)
+    );
+    let boot2_persisted: serde_json::Value = serde_json::from_str(
+        intents
+            .get("cmd_boot2_nq")
+            .await
+            .unwrap()
+            .unwrap()
+            .result_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(boot2_persisted["delivered"], false);
+    assert_eq!(boot2_persisted["receipt"], "native_queued");
+}

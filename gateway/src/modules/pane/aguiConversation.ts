@@ -8,6 +8,7 @@
 // vocabulary into the pane view-model so the `Thread`/`MessageParts`
 // renderers draw it — no new renderers. SSE keeps REST actions; WS can carry
 // input envelopes over the active stream socket with REST fallback.
+import { isModelSwitchText } from "@shared/modelSwitch";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EventType } from "@ag-ui/client";
 import type { BaseEvent } from "@ag-ui/client";
@@ -694,6 +695,9 @@ export interface UseAguiConversationOptions {
   sessionName?: string;
   /** Stable session identity used only for the Gateway agent-session stream. */
   sessionStreamId?: string;
+  sessionAgentId?: string;
+  /** Home node of a remote agent's session; sent as the explicit `node` on observe and prompt. */
+  sessionNode?: string;
   /** The operator identity for the optimistic "you" bubble (defaults to "you"). */
   you?: { who: string; glyph: string };
   /**
@@ -707,7 +711,7 @@ export interface UseAguiConversationOptions {
   /** POST one bus message. Defaults to a real `fetch`; tests inject. */
   postRun?: (target: SendTarget, text: string) => Promise<void>;
   /** Direct harness-session prompt (name, text). Defaults to a real `fetch`; tests inject. */
-  postPrompt?: (name: string, text: string, clientMessageId?: string) => Promise<void>;
+  postPrompt?: typeof defaultPostPrompt;
   /**
    * The conversation key (`dm:<name>` / channel name). When set, the pane reads a bounded
    * canonical daemon backlog on mount and while the live stream is unavailable.
@@ -835,7 +839,7 @@ export type AguiInputFrame = {
 type AguiControlFrame =
   | { t: "session.bound"; agentId?: string; sessionId?: string }
   | { t: "pong" }
-  | { t: "input.ack"; clientMessageId?: string; delivered?: boolean; sessionId?: string }
+  | { t: "input.ack"; clientMessageId?: string; delivered?: boolean; sessionId?: string; modelStatus?: string }
   | { t: "input.err"; clientMessageId?: string; message?: string; error?: string };
 
 /** The minimal AG-UI source surface the hook uses (so tests can fake it). */
@@ -846,21 +850,26 @@ export interface AguiEventSource {
    * Optional bidirectional ingress. Return `false` when no live socket is available so the hook
    * can fall back to the existing POST path. Reject only when the server actively rejects input.
    */
-  sendInput?: (frame: AguiInputFrame) => Promise<boolean>;
+  sendInput?: (frame: AguiInputFrame) => Promise<boolean | string>;
   close(): void;
 }
 
-/** Build the `observe` URL for an agent session (Lane B). */
-export function observeSessionUrl(sessionId: string, after?: string): string {
+/**
+ * Build the `observe` URL for an agent session (Lane B). `node` names the home node of a remote
+ * agent's session; the Gateway then resolves the session only on that node's namespace.
+ */
+export function observeSessionUrl(sessionId: string, after?: string, node?: string): string {
   const params = new URLSearchParams({ view: "agui" });
   if (after) params.set("after", after);
+  if (node) params.set("node", node);
   return `/api/v1/agent-sessions/${encodeURIComponent(sessionId)}/events?${params.toString()}`;
 }
 
 /** Compatibility lane for links that predate stable session ids. */
-export function observeLegacySessionUrl(name: string, afterId?: number): string {
+export function observeLegacySessionUrl(name: string, afterId?: number, node?: string): string {
   const params = new URLSearchParams({ session: name });
   if (afterId && afterId > 0) params.set("afterId", String(afterId));
+  if (node) params.set("node", node);
   return `/api/agui/observe?${params.toString()}`;
 }
 
@@ -905,13 +914,33 @@ function messagePostIdempotencyKey(target: SendTarget, text: string): string {
  * `prompt` (injects into the harness session, NO bus). The reply streams over the WS
  * → `observe` renders it. This is the AionUi `sendMessage` half.
  */
-async function defaultPostPrompt(name: string, text: string, clientMessageId?: string): Promise<void> {
+async function defaultPostPrompt(
+  name: string, text: string, clientMessageId?: string,
+  binding?: { agentId?: string; expectedSessionId?: string; node?: string },
+): Promise<void | string> {
   const res = await gatewayFetch("/api/conversation/prompt", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name, text, ...(clientMessageId ? { clientMessageId } : {}) }),
+    body: JSON.stringify({ name, text, ...binding, ...(clientMessageId ? { clientMessageId } : {}) }),
   });
-  if (!res.ok) throw new Error(`prompt → HTTP ${res.status}`);
+  if (!res.ok) {
+    if (isModelSwitchText(text)) {
+      const body = await res.json().catch(() => undefined);
+      const reason = typeof body?.error === "string" ? body.error : body?.error?.message;
+      if (typeof reason === "string") throw new Error(reason);
+    }
+    throw new Error(`prompt → HTTP ${res.status}`);
+  }
+  if (isModelSwitchText(text)) return modelSwitchNotice((await res.json()).modelSwitch);
+}
+
+function modelSwitchNotice(state: unknown): string | undefined {
+  const receipt = state as { requested?: { modelId?: unknown }; reason?: string } | undefined;
+  const model = receipt?.requested?.modelId;
+  if (typeof model !== "string" || !model) return undefined;
+  return receipt?.reason === "needs_confirmation_in_terminal"
+    ? `Requested model ${model}. Confirm the selection in the terminal.`
+    : `Requested model ${model}.`;
 }
 
 export function resolveAguiTransport(raw?: string | null): AguiTransport {
@@ -940,7 +969,7 @@ export function observeWebSocketUrl(
 
 type PendingSocketInput = {
   expectedSessionId?: string;
-  resolve: (value: boolean) => void;
+  resolve: (value: boolean | string) => void;
   reject: (reason?: unknown) => void;
 };
 
@@ -1016,7 +1045,7 @@ export class AguiWebSocketSource implements AguiEventSource {
     });
   }
 
-  async sendInput(frame: AguiInputFrame): Promise<boolean> {
+  async sendInput(frame: AguiInputFrame): Promise<boolean | string> {
     if (!("mode" in frame) || frame.mode !== "bus") {
       if (
         this.closed || this.socket.readyState !== WebSocket.OPEN ||
@@ -1034,7 +1063,7 @@ export class AguiWebSocketSource implements AguiEventSource {
       frame = { ...frame, ...this.binding };
     }
     if (this.closed || this.socket.readyState !== WebSocket.OPEN) return false;
-    return new Promise<boolean>((resolve, reject) => {
+    return new Promise<boolean | string>((resolve, reject) => {
       this.pending.set(frame.clientMessageId, {
         resolve, reject,
         expectedSessionId: frame.expectedSessionId,
@@ -1120,7 +1149,7 @@ export class AguiWebSocketSource implements AguiEventSource {
         );
         return;
       }
-      pending.resolve(frame.delivered !== false);
+      pending.resolve(frame.modelStatus ?? (frame.delivered !== false));
     } else {
       pending.reject(new Error(frame.message ?? frame.error ?? "input rejected"));
     }
@@ -1160,6 +1189,7 @@ function parseAguiControlFrame(data: string): AguiControlFrame | null {
     if (record.t === "input.ack") {
       return {
         t: "input.ack",
+        modelStatus: modelSwitchNotice(record.modelSwitch),
         ...(typeof record.clientMessageId === "string" ? { clientMessageId: record.clientMessageId } : {}),
         ...(typeof record.delivered === "boolean" ? { delivered: record.delivered } : {}),
         ...(typeof record.sessionId === "string"
@@ -1240,7 +1270,7 @@ export function observeCursorsFromEvent(
  */
 export function useAguiConversation(
   options: UseAguiConversationOptions = {},
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void> } {
+): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void>; modelStatus?: string } {
   const {
     thread,
     agent,
@@ -1249,6 +1279,8 @@ export function useAguiConversation(
     target,
     sessionName,
     sessionStreamId,
+    sessionAgentId,
+    sessionNode,
     you,
     sendMode = "bus",
     postRun = defaultPostRun,
@@ -1261,6 +1293,8 @@ export function useAguiConversation(
   } = options;
   const [messages, setMessages] = useState<PaneMessage[]>([]);
   const [live, setLive] = useState(false);
+  const [modelNotice, setModelNotice] = useState<{ session?: string; text: string }>();
+  const modelSession = sessionStreamId || sessionName;
   // Hold the reducer state across frames without re-subscribing on each event.
   const stateRef = useRef<AguiConversationState>(newConversationState(agent, you));
   // Monotonic id source for optimistic "you" rows (no Date.now in render path).
@@ -1289,6 +1323,7 @@ export function useAguiConversation(
       targetKey,
       sessionName,
       sessionStreamId,
+      sessionNode,
       sendMode,
     });
     const newSubscription = subscriptionKeyRef.current !== subscriptionKey;
@@ -1322,8 +1357,8 @@ export function useAguiConversation(
     let nextReconnectDelayMs = reconnectDelayMs;
     const historyAbort = new AbortController();
     const currentObserveUrl = (): string => sessionStreamId
-      ? observeSessionUrl(sessionStreamId, sessionAfterCursorRef.current)
-      : observeLegacySessionUrl(sessionName!, sessionAfterIdRef.current);
+      ? observeSessionUrl(sessionStreamId, sessionAfterCursorRef.current, sessionNode)
+      : observeLegacySessionUrl(sessionName!, sessionAfterIdRef.current, sessionNode);
     let renderFrame: number | undefined;
     let renderTimer: ReturnType<typeof setTimeout> | undefined;
     let pendingMessages: PaneMessage[] | null = null;
@@ -1510,7 +1545,7 @@ export function useAguiConversation(
     // `agent`/`accept` deps are captured at subscribe time. Re-subscribe when the
     // watched thread OR active target changes so reused panes cannot keep tailing the old target.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [thread, conversationId, targetKey, sessionName, sessionStreamId, sendMode, observeEpoch]);
+  }, [thread, conversationId, targetKey, sessionName, sessionStreamId, sessionNode, sendMode, observeEpoch]);
 
   const send = useCallback(
     async (text: string): Promise<void> => {
@@ -1538,18 +1573,28 @@ export function useAguiConversation(
         text: body,
         reconcileBy: isSession ? "id" : "text",
       };
-      stateRef.current = appendUserMessage(stateRef.current, optimisticInput);
-      // A 1013 resume rolls the stream reducer back to the state immediately before the
-      // server's unfinished cursor group. Local input can be accepted after that checkpoint,
-      // so mirror the optimistic mutation into the checkpoint; replay then restores only the
-      // stream portion while retaining the accepted bubble and its pending echo reconciliation.
-      if (sessionCursorCheckpointRef.current) {
-        sessionCursorCheckpointRef.current = appendOptimisticUserState(
-          sessionCursorCheckpointRef.current,
-          optimisticInput,
-        );
-      }
-      setMessages(stateRef.current.messages);
+      const typedModel = isSession && isModelSwitchText(body);
+      const echo = () => {
+        stateRef.current = appendUserMessage(stateRef.current, optimisticInput);
+        // A 1013 resume rolls the stream reducer back to the state immediately before the
+        // server's unfinished cursor group. Local input can be accepted after that checkpoint,
+        // so mirror the optimistic mutation into the checkpoint; replay then restores only the
+        // stream portion while retaining the accepted bubble and its pending echo reconciliation.
+        if (sessionCursorCheckpointRef.current) {
+          sessionCursorCheckpointRef.current = appendOptimisticUserState(
+            sessionCursorCheckpointRef.current,
+            optimisticInput,
+          );
+        }
+        setMessages(stateRef.current.messages);
+      };
+      const settleTypedModel = (status?: boolean | string | void) => {
+        if (!typedModel) return;
+        if (typeof status === "string") setModelNotice({ session: modelSession, text: status });
+        else echo(); // Legacy headless prompt receipt.
+      };
+      if (typedModel) setModelNotice(undefined);
+      else echo();
       try {
         const activeSource = sourceRef.current;
         if (isSession && !activeSource)
@@ -1579,6 +1624,7 @@ export function useAguiConversation(
                 },
           );
           if (delivered) {
+            settleTypedModel(delivered);
             logEvent("run", "info", `delivered over WebSocket (${isSession ? "session prompt" : "message"})`, {
               conversationId,
             });
@@ -1586,7 +1632,18 @@ export function useAguiConversation(
           }
         }
         if (isSession) {
-          await postPrompt(sessionName!, body, id); // direct harness session input
+          if (isModelSwitchText(body) && sessionStreamId) {
+            if (!sessionAgentId) throw new Error("Session binding is not ready; model switch was not sent");
+            settleTypedModel(await postPrompt(sessionName!, body, id, {
+              agentId: sessionAgentId,
+              expectedSessionId: sessionStreamId,
+              ...(sessionNode ? { node: sessionNode } : {}),
+            }));
+          } else if (sessionNode) {
+            settleTypedModel(await postPrompt(sessionName!, body, id, { node: sessionNode }));
+          } else {
+            settleTypedModel(await postPrompt(sessionName!, body, id));
+          }
         } else {
           await postRun(target!, body);
         }
@@ -1602,6 +1659,9 @@ export function useAguiConversation(
       target,
       sessionName,
       sessionStreamId,
+      sessionAgentId,
+      sessionNode,
+      modelSession,
       sendMode,
       you?.who,
       you?.glyph,
@@ -1611,7 +1671,7 @@ export function useAguiConversation(
     ],
   );
 
-  return { messages, live, send };
+  return { messages, live, send, modelStatus: modelNotice && modelNotice.session === modelSession ? modelNotice.text : undefined };
 }
 
 // --- useAgentSession --------------------------------------------------------
@@ -1621,6 +1681,9 @@ export interface UseAgentSessionOptions {
   name: string;
   /** Durable Nexus session id from the route handle. Stable-path sockets bind all writes to it. */
   sessionId?: string;
+  agentId?: string;
+  /** Home node of a remote agent (`name@node`); sent as the explicit `node` on observe/prompt. */
+  node?: string;
   /** Identity to attribute live agent rows to. */
   agent?: AguiAgent;
   /** Operator identity for the optimistic "you" bubble. */
@@ -1633,7 +1696,7 @@ export interface UseAgentSessionOptions {
    */
   openSource?: (url: string) => AguiEventSource | null;
   /** Direct harness-session prompt (name, text). Defaults to a real `fetch`; tests inject. */
-  postPrompt?: (name: string, text: string) => Promise<void>;
+  postPrompt?: typeof defaultPostPrompt;
   /** Daemon boot epoch observed by the caller; changing it forces a cursor-resume reconnect. */
   observeEpoch?: string | number | null;
   /** Delay before explicitly reopening `observe` after a transport error. Tests set this to `0`. */
@@ -1652,8 +1715,8 @@ export interface UseAgentSessionOptions {
  */
 export function useAgentSession(
   options: UseAgentSessionOptions,
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void> } {
-  const { name, sessionId, agent, you, openSource, postPrompt, observeEpoch, reconnectDelayMs } = options;
+): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void>; modelStatus?: string } {
+  const { name, sessionId, agentId, node, agent, you, openSource, postPrompt, observeEpoch, reconnectDelayMs } = options;
 
   return useAguiConversation({
     thread: name,
@@ -1662,6 +1725,8 @@ export function useAgentSession(
     // Agent-session input is a direct session prompt, never a Message Post DM target.
     sessionName: name,
     sessionStreamId: sessionId,
+    sessionAgentId: agentId,
+    sessionNode: node,
     sendMode: "session",
     openSource,
     postPrompt,

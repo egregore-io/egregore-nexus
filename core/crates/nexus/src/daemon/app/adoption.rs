@@ -7,8 +7,16 @@ impl AppState {
     /// restart. This is adoption only: it does not relaunch a harness or mutate tmux state.
     pub async fn adopt_active_pty_runtimes(&self) {
         use nexus_store::repos::Sessions;
+        if self.is_startup_revive_degraded() {
+            return;
+        }
 
+        let stopped = nexus_store::repos::DaemonState::new(&self.store)
+            .startup_revive_operator_stopped()
+            .await
+            .unwrap_or_default();
         self.revive_active_opencode_plugin_runtimes().await;
+        self.adopt_active_codex_appserver_runtimes(&stopped).await;
         let runtimes = match AgentRuntimes::new(&self.store)
             .list_active_by_transport("pty")
             .await
@@ -24,6 +32,9 @@ impl AppState {
             }
         };
         for runtime in runtimes {
+            if stopped.contains(&runtime.runtime_id, &runtime.agent_id) {
+                continue;
+            }
             let session = SessionId(runtime.runtime_id);
             let row = match Sessions::new(&self.store)
                 .find_by_session_id(&session)
@@ -43,35 +54,49 @@ impl AppState {
             };
             let headed_runtime = headed_runtime_from_agent_token(Some(runtime.harness.as_str()));
             if let Some(supervisor) = &self.pty {
+                // Only adopt an already-bound backend or an existing live exact-owner mux session.
+                if supervisor.transport().is_harness_alive(&session) != Some(true) {
+                    match supervisor.probe_mux_owner(&session).await {
+                        nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {}
+                        nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => continue,
+                        nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                            if stale_manifest {
+                                supervisor.remove_stale_mux_manifest(&session);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let cwd = row.cwd.clone().or(runtime.cwd.clone()).unwrap_or_else(|| {
                     default_agent_cwd_for(row.agent_id.as_deref(), &row.display_name())
                 });
-                if let Err(error) = supervisor.adopt_pty_backend(&session, &cwd, headed_runtime) {
+                if let Err(error) = supervisor
+                    .adopt_pty_backend(&session, &cwd, headed_runtime)
+                    .await
+                {
                     tracing::warn!(
                         target: "nexus::revive",
                         session = %session,
                         name = %row.display_name(),
                         error = %error,
-                        "failed to adopt active tmux runtime; drain loop not started"
+                        "failed to adopt active mux runtime; drain loop not started"
                     );
                     continue;
                 }
-            }
-            match headed_runtime {
-                HeadedRuntimeKind::ClaudeNative => {
-                    self.spawn_claude_native_forwarder_if_needed(&session).await;
-                }
-                HeadedRuntimeKind::OpenCodePlugin => {
-                    self.spawn_opencode_native_forwarder_if_needed(&session)
-                        .await;
-                }
-                HeadedRuntimeKind::HermesGateway => {
-                    self.spawn_hermes_native_forwarder_if_needed(&session).await;
-                }
-                HeadedRuntimeKind::CodexAppServer => {}
-                HeadedRuntimeKind::Screen => {
-                    self.spawn_generic_pty_reader_if_needed(&session, runtime.harness.as_str())
-                        .await;
+                if let Some(
+                    health @ (nexus_contracts::InputHealth::Dead
+                    | nexus_contracts::InputHealth::Unresponsive(_)),
+                ) = supervisor.transport().check_harness_input_health(&session)
+                {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        name = %row.display_name(),
+                        health = ?health,
+                        "adopted mux runtime failed input-health verification; tearing down for startup revive"
+                    );
+                    supervisor.kill_and_wait(&session).await;
+                    continue;
                 }
             }
             if let Err(error) = self
@@ -88,9 +113,354 @@ impl AppState {
                 // Earlier adoption/attachment work remains; only the later wakeable tail stops.
                 continue;
             }
+            match headed_runtime {
+                HeadedRuntimeKind::ClaudeNative => {
+                    self.spawn_claude_native_forwarder_if_needed(&session).await;
+                }
+                HeadedRuntimeKind::AntigravityNative => {
+                    self.spawn_antigravity_native_forwarder_if_needed(&session)
+                        .await;
+                }
+                HeadedRuntimeKind::OpenCodePlugin => {
+                    self.spawn_opencode_native_forwarder_if_needed(&session)
+                        .await;
+                }
+                HeadedRuntimeKind::HermesGateway => {
+                    self.spawn_hermes_native_forwarder_if_needed(&session).await;
+                }
+                HeadedRuntimeKind::CodexAppServer => {}
+                HeadedRuntimeKind::Screen => {
+                    self.spawn_generic_pty_reader_if_needed(&session, runtime.harness.as_str())
+                        .await;
+                }
+            }
             if let Some(w) = &self.loop_wiring {
                 w.spawn_loop(&session, &row.project).await;
                 w.ring(&session);
+            }
+            self.kick_setup_monitor();
+        }
+    }
+
+    async fn adopt_active_codex_appserver_runtimes(
+        &self,
+        stopped: &nexus_store::repos::StartupReviveOperatorStopped,
+    ) {
+        self.adopt_active_codex_appserver_runtimes_inner(stopped, None)
+            .await;
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn adopt_active_codex_appserver_runtimes_paused_for_test(
+        &self,
+        entered_tx: tokio::sync::oneshot::Sender<()>,
+        release_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let stopped = nexus_store::repos::DaemonState::new(&self.store)
+            .startup_revive_operator_stopped()
+            .await
+            .unwrap_or_default();
+        self.adopt_active_codex_appserver_runtimes_inner(&stopped, Some((entered_tx, release_rx)))
+            .await;
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn hold_revive_spawn_and_arm_cancel_for_test(
+        &self,
+        agent_id: Option<&str>,
+        session: &SessionId,
+        entered_tx: tokio::sync::oneshot::Sender<()>,
+        release_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> bool {
+        let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(agent_id, session);
+        let Some(_spawn) = self
+            .runtime_revive_gate
+            .acquire_spawn(&key, &self.startup_revive.shutdown)
+            .await
+        else {
+            return true;
+        };
+        let lease = self.runtime_revive_gate.acquire_key(&key).await;
+        let cancel = lease.arm_attempt_cancel();
+        drop(lease);
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+        cancel.is_cancelled()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn arm_attempt_cancel_holding_lease_for_test(
+        &self,
+        agent_id: Option<&str>,
+        session: &SessionId,
+        acquired_tx: tokio::sync::oneshot::Sender<()>,
+        release_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(agent_id, session);
+        let lease = self.runtime_revive_gate.acquire_key(&key).await;
+        let _ = acquired_tx.send(());
+        let _ = release_rx.await;
+        let _ = lease.arm_attempt_cancel();
+        drop(lease);
+    }
+
+    async fn adopt_active_codex_appserver_runtimes_inner(
+        &self,
+        stopped: &nexus_store::repos::StartupReviveOperatorStopped,
+        mut before_publish_pause: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    ) {
+        use nexus_store::repos::Sessions;
+        let Some(supervisor) = &self.pty else {
+            return;
+        };
+        let Some(events) = self.loop_wiring.as_ref().map(|w| w.events.clone()) else {
+            return;
+        };
+        let runtimes = match AgentRuntimes::new(&self.store)
+            .list_active_by_transport("codex-appserver")
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    error = %error,
+                    "failed to list active codex-appserver runtimes for daemon adoption"
+                );
+                return;
+            }
+        };
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| "nexus".into());
+        for runtime in runtimes {
+            if self.startup_revive.shutdown.is_cancelled()
+                || self.presence.is_background_offline_fenced()
+            {
+                break;
+            }
+            if stopped.contains(&runtime.runtime_id, &runtime.agent_id) {
+                continue;
+            }
+            let session = SessionId(runtime.runtime_id);
+            let row = match Sessions::new(&self.store)
+                .find_by_session_id(&session)
+                .await
+            {
+                Ok(Some(row)) if row.is_agent() => row,
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        error = %error,
+                        "failed to load session row for active codex-appserver adoption"
+                    );
+                    continue;
+                }
+            };
+
+            let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
+                row.agent_id.as_deref(),
+                &session,
+            );
+            let Some(_spawn) = self
+                .runtime_revive_gate
+                .acquire_spawn(&key, &self.startup_revive.shutdown)
+                .await
+            else {
+                break;
+            };
+            let lease = self.acquire_revive_gate(&row).await;
+            if self.startup_revive.shutdown.is_cancelled()
+                || self.presence.is_background_offline_fenced()
+            {
+                break;
+            }
+            let aid = row
+                .agent_id
+                .as_deref()
+                .unwrap_or(runtime.agent_id.as_str());
+            if self.is_stopped_checked(&session.0, aid).await.unwrap_or(true)
+                || self
+                    .is_runtime_replaced(aid, &session.0)
+                    .await
+                    .unwrap_or(true)
+                || !self.is_agent_revive_eligible(aid).await.unwrap_or(false)
+            {
+                continue;
+            }
+            let tr = supervisor.codex_transport();
+            if tr.is_bound(&session) && tr.owned_process_alive(&session) != Some(false) {
+                continue;
+            }
+            let revocation_epoch = lease.revocation_epoch();
+
+            match supervisor.probe_mux_owner(&session).await {
+                nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {}
+                nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => continue,
+                nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                    if stale_manifest {
+                        supervisor.remove_stale_mux_manifest(&session);
+                    }
+                    continue;
+                }
+            }
+            let Ok(codex_sock) = self.codex_upstream_socket_path(&session).await else {
+                continue;
+            };
+            if !matches!(
+                nexus_harness_codex::CodexAppServer::probe_existing_socket(&codex_sock).await,
+                Ok(true)
+            ) {
+                // Upstream app-server is absent or unreachable; never mark Ready/online here.
+                // Let startup_revive / ReviveRoute::CodexAppServer surface the hold cleanly.
+                continue;
+            }
+            let Ok((mut sdir, tid, homes, fb)) = self.resolve_codex_revive_seed(&row, None).await
+            else {
+                continue;
+            };
+            if let Some(derived_sdir) = codex_sock
+                .parent()
+                .filter(|session_dir| {
+                    session_dir.file_name() == Some(std::ffi::OsStr::new(session.0.as_str()))
+                })
+                .and_then(|session_dir| session_dir.parent())
+                .filter(|sessions_dir| {
+                    sessions_dir.file_name() == Some(std::ffi::OsStr::new("codex-sessions"))
+                })
+                .and_then(|sessions_dir| sessions_dir.parent())
+            {
+                sdir = derived_sdir.to_string_lossy().into_owned();
+            }
+            let Ok((rep, obs)) = self
+                .commit_native_obs(&row, Self::codex_revive_model_profile())
+                .await
+            else {
+                continue;
+            };
+            let name = row.name.clone().unwrap_or_else(|| session.0.clone());
+            let cwd = row.cwd.clone().or(runtime.cwd.clone()).unwrap_or_else(|| {
+                default_agent_cwd_for(row.agent_id.as_deref(), &name)
+            });
+            let kind = harness_from_token(row.agent.as_deref());
+            let meta = revive_headed::PlanMeta::new(row.clone(), kind, cwd, fb);
+            let size = portable_pty::PtySize {
+                rows: nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
+                cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            let base_timeout =
+                std::time::Duration::from_millis(self.startup_revive.attempt_timeout_ms);
+            let cancel = lease.arm_attempt_cancel();
+            drop(lease);
+
+            let open_res = tokio::select! {
+                biased;
+                _ = self.startup_revive.shutdown.cancelled() => {
+                    break;
+                }
+                _ = cancel.cancelled() => {
+                    continue;
+                }
+                res = supervisor.spawn_unpublished_codex_appserver(
+                    meta.target(&rep, size),
+                    &exe,
+                    events.clone(),
+                    &sdir,
+                    tid,
+                    homes,
+                    Some(self.codex_thread_persistence_callback()),
+                    Some(obs.reporting()),
+                    base_timeout,
+                    true,
+                ) => res,
+            };
+            let u = match open_res {
+                Ok(u) => u,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        name = %row.display_name(),
+                        error = %error,
+                        "failed to adopt active codex-appserver runtime during boot"
+                    );
+                    continue;
+                }
+            };
+            let unpublished = revive_headed::UnpublishedRuntime::CodexAppServer(meta, u, obs);
+            if let Some((entered_tx, release_rx)) = before_publish_pause.take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+            if cancel.is_cancelled()
+                || self.startup_revive.shutdown.is_cancelled()
+                || self.presence.is_background_offline_fenced()
+            {
+                unpublished.dispose_loser().await;
+                if self.startup_revive.shutdown.is_cancelled() {
+                    break;
+                }
+                continue;
+            }
+
+            let lease = self.acquire_revive_gate(&row).await;
+            if cancel.is_cancelled()
+                || self.startup_revive.shutdown.is_cancelled()
+                || self.presence.is_background_offline_fenced()
+            {
+                drop(lease);
+                unpublished.dispose_loser().await;
+                if self.startup_revive.shutdown.is_cancelled() {
+                    break;
+                }
+                continue;
+            }
+            match Box::pin(self.bind_published_runtime_locked(
+                &lease,
+                unpublished,
+                revive_headed::PublicationFence::OrdinaryEnsure {
+                    revocation_epoch,
+                    authority: revive_headed::EnsureAuthority::AutomaticWake,
+                },
+            ))
+            .await
+            {
+                Ok(_) => {}
+                Err(revive_headed::BindFailure::Loser(loser, loss)) => {
+                    drop(lease);
+                    loser.dispose_loser().await;
+                    tracing::debug!(
+                        target: "nexus::revive",
+                        session = %session,
+                        name = %row.display_name(),
+                        already_live = matches!(loss, revive_headed::BindLoss::AlreadyLive),
+                        "boot codex-appserver adoption lost publication fence"
+                    );
+                }
+                Err(revive_headed::BindFailure::Error(loser, error)) => {
+                    drop(lease);
+                    if let Some(loser) = loser {
+                        loser.dispose_loser().await;
+                    }
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        name = %row.display_name(),
+                        error = ?error,
+                        "failed to publish adopted codex-appserver runtime"
+                    );
+                }
             }
         }
     }
@@ -111,7 +481,14 @@ impl AppState {
                 return;
             }
         };
+        let stopped = nexus_store::repos::DaemonState::new(&self.store)
+            .startup_revive_operator_stopped()
+            .await
+            .unwrap_or_default();
         for runtime in runtimes {
+            if stopped.contains(&runtime.runtime_id, &runtime.agent_id) {
+                continue;
+            }
             let session = SessionId(runtime.runtime_id);
             let row = match Sessions::new(&self.store)
                 .find_by_session_id(&session)
@@ -316,14 +693,41 @@ impl AppState {
                 release();
                 return;
             }
+            owner.set_setup_kick(self.setup_monitor_kick.clone());
+            let agent_id = Sessions::new(&self.store)
+                .find_by_session_id(session)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.agent_id)
+                .filter(|id| !id.trim().is_empty());
+            if !owner.is_current() {
+                release();
+                return;
+            }
+            owner.attach_subagent_registry(session.0.clone(), agent_id, self.subagents.clone());
             owner.attach_hook_source(paths.hook_log_path.clone());
-            if let Ok(Some(state)) =
+            let mut claude_session_id =
                 nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
                     .find_by_runtime_id(session)
                     .await
-            {
-                owner.attach_resume_identity(state.claude_session_id);
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.claude_session_id)
+                    .filter(|id| !id.trim().is_empty());
+            if claude_session_id.is_none() {
+                claude_session_id = IdentitySessions::new(&self.store)
+                    .find(&session.0)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.native_resume_key)
+                    .filter(|id| !id.trim().is_empty());
             }
+            if claude_session_id.is_some() {
+                owner.attach_resume_identity(claude_session_id);
+            }
+            owner.seed_adopted_idle(&paths.hook_log_path);
             if !owner.is_current() {
                 release();
                 return;
@@ -361,6 +765,212 @@ impl AppState {
         if let Some((supervisor, owner)) = self.pty.as_ref().zip(completion.as_ref()) {
             if supervisor
                 .with_claude_owner(session, owner, attach)
+                .is_none()
+            {
+                release();
+            }
+        } else {
+            attach();
+        }
+    }
+
+    /// Start the headed Antigravity native hook/transcript forwarder once for a session.
+    pub(crate) async fn spawn_antigravity_native_forwarder_if_needed(&self, session: &SessionId) {
+        const HARNESS: &str = "agy";
+        let Some(w) = &self.loop_wiring else { return };
+        let completion = self
+            .pty
+            .as_ref()
+            .map(|supervisor| supervisor.antigravity_turn_completion(session));
+        let claimed = match self.pty.as_ref().zip(completion.as_ref()) {
+            Some((supervisor, owner)) => {
+                let transition = w.store.lock_presence_transition().await;
+                supervisor
+                    .with_antigravity_owner(session, owner, || {
+                        w.claim_native_forwarder_for_owner(
+                            HARNESS,
+                            session,
+                            owner.owner_id(),
+                            &transition,
+                        )
+                    })
+                    .unwrap_or(false)
+            }
+            None => w.claim_native_forwarder(HARNESS, session).await,
+        };
+        if !claimed {
+            tracing::debug!(
+                target: "nexus::antigravity_native_forwarder",
+                session = %session,
+                "Antigravity native forwarder already running"
+            );
+            return;
+        }
+        let release = || match &completion {
+            Some(owner) => w.release_native_forwarder_for_owner(HARNESS, session, owner.owner_id()),
+            None => w.release_native_forwarder(HARNESS, session),
+        };
+
+        let paths = match antigravity_native_paths_for_runtime(&self.store, session).await {
+            Ok(paths) => paths,
+            Err(error) => {
+                release();
+                tracing::warn!(
+                    target: "nexus::antigravity_native_forwarder",
+                    session = %session,
+                    error = %error,
+                    "failed to resolve Antigravity native bridge paths"
+                );
+                return;
+            }
+        };
+        let tool_events = if let Some(publisher) = w.gateway_stream.clone() {
+            match self.agent_name_for_runtime(session).await {
+                Ok(Some(agent_name)) => Some(Arc::new(GatewayAntigravityToolObservationSink::new(
+                    publisher, agent_name,
+                ))
+                    as Arc<
+                        dyn nexus_harness_antigravity::native::forwarder::AntigravityToolObservationSink,
+                    >),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::antigravity_native_forwarder",
+                        session = %session,
+                        error = %error,
+                        "skipping Antigravity tool-call developer events; failed to resolve agent name"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (launch_cwd, known_resume_key, resolved_agent_id) = {
+            let session_row = Sessions::new(&self.store)
+                .find_by_session_id(session)
+                .await
+                .ok()
+                .flatten();
+            let capsule_key = if self.store.has_split_authority() {
+                IdentitySessions::new(&self.store)
+                    .find(&session.0)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.native_resume_key)
+            } else {
+                None
+            };
+            let cwd = session_row
+                .as_ref()
+                .and_then(|row| row.cwd.as_deref())
+                .map(std::path::PathBuf::from);
+            let key = capsule_key.or_else(|| {
+                session_row
+                    .as_ref()
+                    .and_then(|row| row.harness_session_id.clone())
+            });
+            let agent_id = session_row
+                .as_ref()
+                .and_then(|row| row.agent_id.clone())
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| session.0.clone());
+            (cwd, key, agent_id)
+        };
+        let baseline =
+            match nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
+                .ensure_adopted_baseline_default(
+                    session,
+                    &paths,
+                    launch_cwd.as_deref(),
+                    known_resume_key.as_deref(),
+                )
+                .await
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    release();
+                    tracing::warn!(
+                        session = %session,
+                        error = %error,
+                        "failed to restore native sidecar baseline before enabling forwarder"
+                    );
+                    return;
+                }
+            };
+        if let Some(owner) = &completion {
+            if !owner.is_current() {
+                release();
+                return;
+            }
+            owner.set_setup_kick(self.setup_monitor_kick.clone());
+            owner.attach_subagent_registry(
+                session.0.clone(),
+                Some(resolved_agent_id.clone()),
+                self.subagents.clone(),
+            );
+            owner.attach_hook_source(paths.hook_log_path.clone());
+            owner.attach_resume_identity(baseline.antigravity_session_id.or(known_resume_key));
+            owner.seed_adopted_idle(&paths.hook_log_path);
+            if !owner.is_current() {
+                release();
+                return;
+            }
+            if let Err(error) = self
+                .attach_antigravity_model_reporting(session, owner, &paths)
+                .await
+            {
+                tracing::warn!(
+                    session = %session,
+                    error = %error,
+                    "failed to attach captured Antigravity model reporting"
+                );
+            }
+        }
+        let approval_tracker = self
+            .hook_decisions
+            .as_ref()
+            .or_else(|| self.shared_hook_decisions.get())
+            .zip(self.pty.as_ref().and_then(|s| s.terminal_screen(session)))
+            .map(|(broker, screen)| {
+                crate::daemon::hook_decisions::ScreenApprovalTracker::new(
+                    broker.clone(),
+                    resolved_agent_id.clone(),
+                    session.0.clone(),
+                    session.0.clone(),
+                    screen,
+                    nexus_harness_antigravity::native::approval::agy_screen_approval_detector(),
+                )
+                .with_subagents(self.subagents.clone())
+                .with_cwd(
+                    launch_cwd
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                )
+            });
+        let attach = || {
+            let handle = spawn_antigravity_native_forwarder_with_approval_tracker(
+                self.store.clone(),
+                session.clone(),
+                paths,
+                w.events.clone(),
+                w.bell.clone(),
+                DEFAULT_ANTIGRAVITY_NATIVE_FORWARDER_POLL_MS,
+                tool_events,
+                completion.clone(),
+                approval_tracker,
+            );
+            match &completion {
+                Some(owner) => {
+                    w.track_native_forwarder_for_owner(HARNESS, session, owner.owner_id(), handle)
+                }
+                None => w.track_native_forwarder(HARNESS, session, handle),
+            }
+        };
+        if let Some((supervisor, owner)) = self.pty.as_ref().zip(completion.as_ref()) {
+            if supervisor
+                .with_antigravity_owner(session, owner, attach)
                 .is_none()
             {
                 release();

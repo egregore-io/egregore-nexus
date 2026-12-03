@@ -1,8 +1,9 @@
 use nexus_harness_codex::app_server::protocol::{
     initialize_params, method, thread_compact_params, thread_id_of, thread_read_saved_params,
-    thread_resume_params, thread_start_params, turn_interrupt_params, turn_start_params,
-    turn_steer_params,
+    thread_resume_params, thread_resume_params_for, thread_start_params, thread_start_params_for,
+    turn_interrupt_params, turn_start_params, turn_steer_params,
 };
+use nexus_harness_codex::CodexPolicy;
 
 #[test]
 fn saved_thread_read_requests_history_without_setup_or_permission_overrides() {
@@ -21,8 +22,7 @@ fn thread_resume_params_can_include_cwd_override() {
 
     assert_eq!(params["threadId"], "abc-123");
     assert_eq!(params["cwd"], "/repo");
-    assert_eq!(params["approvalPolicy"], "never");
-    assert_eq!(params["sandbox"], "danger-full-access");
+    assert_autonomous(&params);
 }
 
 #[test]
@@ -54,13 +54,60 @@ fn thread_id_extracted_from_delta_notification() {
     );
 }
 
+/// T-473: an autonomous launch (no explicit user policy) keeps today's never-ask overrides.
+fn assert_autonomous(params: &serde_json::Value) {
+    assert_eq!(params["approvalPolicy"], "never", "{params}");
+    assert_eq!(params["sandbox"], "danger-full-access", "{params}");
+}
+
 #[test]
-fn thread_start_params_sets_autonomous_approval_policy() {
+fn unconfigured_launch_keeps_todays_never_ask_policy() {
     let params = thread_start_params(None);
 
     assert!(params.is_object());
-    assert_eq!(params["approvalPolicy"], "never");
-    assert_eq!(params["sandbox"], "danger-full-access");
+    assert_autonomous(&params);
+    assert_eq!(
+        thread_start_params_for(None, CodexPolicy::Autonomous),
+        params
+    );
+    assert_autonomous(&thread_resume_params_for(
+        "t",
+        None,
+        CodexPolicy::Autonomous,
+    ));
+}
+
+#[test]
+fn config_owned_policy_sends_no_override_on_start_or_resume() {
+    let owned = CodexPolicy::UserOwned {
+        approval: None,
+        sandbox: None,
+        granular: None,
+    };
+    for params in [
+        thread_start_params_for(Some("/repo"), owned),
+        thread_resume_params_for("abc-123", Some("/repo"), owned),
+    ] {
+        assert!(params.get("approvalPolicy").is_none(), "{params}");
+        assert!(params.get("sandbox").is_none(), "{params}");
+        assert_eq!(params["cwd"], "/repo");
+    }
+}
+
+#[test]
+fn launch_owned_policy_values_reach_the_bridge_thread_unchanged() {
+    let owned = CodexPolicy::UserOwned {
+        approval: Some("on-request"),
+        sandbox: Some("read-only"),
+        granular: None,
+    };
+    for params in [
+        thread_start_params_for(None, owned),
+        thread_resume_params_for("abc-123", None, owned),
+    ] {
+        assert_eq!(params["approvalPolicy"], "on-request", "{params}");
+        assert_eq!(params["sandbox"], "read-only", "{params}");
+    }
 }
 
 #[test]
@@ -68,8 +115,7 @@ fn thread_start_params_can_include_cwd() {
     let params = thread_start_params(Some("/repo"));
 
     assert_eq!(params["cwd"], "/repo");
-    assert_eq!(params["approvalPolicy"], "never");
-    assert_eq!(params["sandbox"], "danger-full-access");
+    assert_autonomous(&params);
 }
 
 #[test]
@@ -77,6 +123,7 @@ fn thread_resume_params_has_thread_id() {
     let params = thread_resume_params("abc-123", None);
 
     assert_eq!(params["threadId"], "abc-123");
+    assert_autonomous(&params);
 }
 
 #[test]

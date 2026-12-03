@@ -9,7 +9,16 @@ import type { Presence } from "@shared/types";
 
 import { cn } from "../cn";
 
-export type PresenceValue = Presence | "online" | "busy" | "offline";
+export type PresenceValue =
+  | Presence
+  | "online"
+  | "busy"
+  | "offline"
+  | "needs_setup"
+  | "not_responding"
+  // A remote member whose link to its home node is down. Distinct from offline: it was not
+  // deleted and recovers on reconnect.
+  | "unreachable";
 
 export interface PresenceDotProps extends HTMLAttributes<HTMLSpanElement> {
   presence: PresenceValue;
@@ -20,12 +29,18 @@ const colorFor: Record<string, string> = {
   online: "bg-status-online",
   busy: "bg-status-busy",
   offline: "bg-status-offline",
+  needs_setup: "bg-status-busy",
+  not_responding: "bg-status-offline",
+  unreachable: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
 };
 
 const labelFor: Record<string, string> = {
   online: "Online",
   busy: "Busy",
   offline: "Offline",
+  needs_setup: "Needs setup",
+  not_responding: "Not responding",
+  unreachable: "Unreachable",
 };
 
 export function PresenceDot({
@@ -44,7 +59,7 @@ export function PresenceDot({
         "inline-block shrink-0 rounded-full",
         // Ring the dot in the canvas color so it reads cleanly when overlaid on
         // an avatar; offline gets no ring to recede.
-        key !== "offline" && "ring-2 ring-black/80",
+        key !== "offline" && key !== "unreachable" && "ring-2 ring-black/80",
         colorFor[key] ?? "bg-status-offline",
         dim,
         className,

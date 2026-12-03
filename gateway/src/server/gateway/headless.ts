@@ -1,14 +1,28 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { once } from "node:events";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { dispatchNetworkMcp } from "../../routes/api/mcp";
-import { dispatchApiV1 } from "../../routes/api/v1/$";
+import type { Client } from "@libsql/client";
+import { dispatchApiV1, dispatchPeerAuthorizedApiV1, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../../routes/api/v1/$";
+import { handleConversationPromptPost } from "../../routes/api/conversation.prompt";
+import { handleConversationInterruptPost } from "../../routes/api/conversation.interrupt";
+import { createAcpWebSocketTransport, type AcpWebSocketOptions } from "../acp/channel";
+import { initializeAcpContextStore, readAcpStoreInstance } from "../acp/contextStore";
+import { makeAcpContextWiring } from "../acp/contextWiring";
+import { createSessionAcpBackend } from "../acp/session";
 import { observeScoped } from "../../routes/api/agui.observe";
 import { attachAguiWsUpgrade } from "../agui/ws.mjs";
+import {
+  aguiAcpBridgeEnabled,
+  createAguiAcpLaneBridge,
+  type AguiAcpLaneBridge,
+} from "../agui/acpLaneBridge";
 import { createRuntimeSnapshotSource, type RuntimeSnapshotSource } from "../agui/runtimeSnapshots";
 import { closeSharedDaemonPushConnector } from "../agui/daemonPushRelay.mjs";
+import { closeSharedHookDecisionsClient, getSharedHookDecisionsClient } from "../hookDecisionsClient.mjs";
 import {
   createGatewayDeveloperEventSource,
   type GatewayDeveloperEventSource,
@@ -20,28 +34,62 @@ import {
 } from "../projection/service";
 import {
   startGatewayHookService,
+  startGatewayOutboundFanout,
   stopGatewayHookService,
   type GatewayHookService,
 } from "../hooks/service";
 import { dispatchWebuiApi, isWebuiApiPath } from "./webuiApi";
+import {
+  hasForwardedProxyHeaders,
+  isLoopbackSocketAddress,
+  LOCAL_CLIENT_KEY_HEADER,
+  LOCAL_IPC_TOKEN_HEADER,
+  runWithSocketLocality,
+} from "../auth/requestIdentity";
 import { browserMutationCsrfFailure } from "../auth/browserMutationAuth.mjs";
 import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "../auth/webAuthMode";
-import { createGatewayStore, getGatewayStore } from "../store/client";
-import { gatewayStoreConfig } from "../store/config";
+import { closeGatewayStore, createGatewayStore, getGatewayStore } from "../store/client";
+import { gatewayAcpContextAliasesEnabled, gatewayStoreConfig } from "../store/config";
 import { CURRENT_GATEWAY_SCHEMA_VERSION } from "../store/migrations";
 import {
   createTransportHost,
   type TransportHost,
 } from "../transport/host";
 import { publishGatewayTransportHost } from "../transport/registry";
+import { createCommandIngressSubmitter } from "../command/ingress";
+import { PeerBusBridge } from "../peer/busBridge";
+import { PeerLinkManager } from "../peer/manager";
+import { PeerRelay } from "../peer/relay";
+import {
+  publishGatewayPeerBusBridge,
+  publishGatewayPeerLinkManager,
+  publishGatewayPeerRelay,
+} from "../peer/registry";
+import { registerPeerSessionHandlers } from "../peer/sessionProxy";
+import { attachGatewayHookRecording as attachGatewayRecording } from "../recording/hookService";
+import {
+  releaseGatewayHotCacheBootstrap,
+  startGatewayHotCache,
+  stopGatewayHotCache,
+} from "../recording/hotCacheRuntime";
+import { sessionFanout } from "../stream/sessionFanout";
 
 export {
+  attachGatewayRecording,
+  authorizeGatewayAcp,
   closeSharedDaemonPushConnector,
+  closeSharedHookDecisionsClient,
+  closeGatewayStore,
+  releaseGatewayHotCacheBootstrap,
+  sessionFanout,
+  startGatewayHotCache,
   startGatewayHookService,
+  startGatewayOutboundFanout,
   startGatewayProjectionService,
+  stopGatewayHotCache,
   stopGatewayHookService,
   stopGatewayProjectionService,
 };
@@ -58,7 +106,30 @@ export async function migrateHeadlessGatewayStore(
   }
 }
 
+/**
+ * ACP transport options shared by both Gateway bootstraps. Reads the alias flag once; only
+ * when it is on does it initialize the alias component in the Gateway store and wire it.
+ */
+export async function gatewayAcpOptions(
+  env: NodeJS.ProcessEnv = process.env,
+  store: () => Promise<Client> = () => getGatewayStore(env),
+): Promise<AcpWebSocketOptions> {
+  if (!gatewayAcpContextAliasesEnabled(env)) return { authorize: authorizeGatewayAcp };
+  const db = await store();
+  const storeInstanceId = await initializeAcpContextStore(db);
+  return {
+    authorize: authorizeGatewayAcp,
+    context: makeAcpContextWiring({
+      db, storeInstanceId,
+      resolveOwner: resolveGatewayAcpContextOwner(() => readAcpStoreInstance(db)),
+      state: createSessionAcpBackend().state,
+    }),
+  };
+}
+
 export interface HeadlessGatewayDispatchers {
+  /** Function form is resolved once at server start, inside its cleanup boundary. */
+  acp?: AcpWebSocketOptions | (() => Promise<AcpWebSocketOptions>);
   aguiObserve: (request: Request) => Promise<Response>;
   apiV1: (request: Request) => Promise<Response>;
   networkMcp: (request: Request) => Promise<Response>;
@@ -66,22 +137,55 @@ export interface HeadlessGatewayDispatchers {
 }
 
 export interface HeadlessGatewayLifecycle {
+  startHotCache?(): Promise<unknown>;
+  readyHotCache?(): Promise<void> | void;
+  stopHotCache?(): Promise<void>;
   startHooks(): Promise<Pick<GatewayHookService, "afterReceipt"> | undefined>;
   startProjection(options: GatewayProjectionServiceOptions): Promise<unknown>;
   stopProjection(): Promise<void>;
   stopHooks(): Promise<void>;
   startTransports?(): Promise<TransportHost | undefined>;
   stopTransports?(host: TransportHost | undefined): Promise<void>;
+  startPeerLinks?(): Promise<PeerLinkManager | undefined>;
+  startPeerBus?(manager: PeerLinkManager): PeerBusBridge | undefined;
+  stopPeerLinks?(manager: PeerLinkManager | undefined): Promise<void>;
+  startPeerRelay?(): Promise<PeerRelay | undefined>;
+  stopPeerRelay?(relay: PeerRelay | undefined): Promise<void>;
   stopConnection?(): Promise<void> | void;
+  attachRecording?(server: Server): { stop(): Promise<void> };
 }
 
 export interface HeadlessGatewayWsOptions {
+  publicOrigin?: string;
+  acp?: AcpWebSocketOptions;
+  acpLaneBridge?: AguiAcpLaneBridge;
   fetchHandler: (request: Request) => Promise<Response>;
   developerEvents?: GatewayDeveloperEventSource;
   runtimeSnapshots?: RuntimeSnapshotSource;
+  peerLinkManager?: PeerLinkManager;
+  peerRelay?: PeerRelay;
 }
 
+let pendingDefaultShutdown: Promise<void> | undefined;
+
 const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
+  startHotCache: async () => {
+    if (pendingDefaultShutdown) await pendingDefaultShutdown.catch(() => undefined);
+    return startGatewayHotCache({ pausePruningUntilReady: true });
+  },
+  readyHotCache: async () => {
+    const hotCache = await startGatewayHotCache();
+    await startGatewayOutboundFanout(await startGatewayHookService(), hotCache);
+    releaseGatewayHotCacheBootstrap();
+  },
+  stopHotCache: async () => {
+    try {
+      await sessionFanout.detachOutboundGate();
+    } finally {
+      try { await sessionFanout.detachHotCache(); }
+      finally { await stopGatewayHotCache(); }
+    }
+  },
   startHooks: startGatewayHookService,
   startProjection: startGatewayProjectionService,
   stopProjection: stopGatewayProjectionService,
@@ -95,10 +199,49 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     return host;
   },
   stopTransports: async (host) => host?.stop(),
-  stopConnection: async () => closeSharedDaemonPushConnector(),
+  startPeerLinks: async () => {
+    const manager = new PeerLinkManager({
+      db: getGatewayStore,
+      publicUrl: process.env.NEXUS_PUBLIC_URL?.trim() || process.env.NEXUS_WEB_PUBLIC_URL?.trim() || undefined,
+      relayUrl: process.env.NEXUS_PEER_RELAY_URL?.trim() || undefined,
+      relayToken: process.env.NEXUS_PEER_RELAY_TOKEN?.trim() || undefined,
+    });
+    registerPeerSessionHandlers(manager, {
+      db: getGatewayStore,
+      apiV1: (req, peerAuth) => dispatchPeerAuthorizedApiV1(req, peerAuth),
+      prompt: (req, peerAuth) => handleConversationPromptPost(req, { peerAuth }),
+      interrupt: (req, peerAuth) => handleConversationInterruptPost(req, { peerAuth }),
+      hookDecisions: () => getSharedHookDecisionsClient(),
+    });
+    await manager.start();
+    return manager;
+  },
+  startPeerBus: (manager) => {
+    const bridge = new PeerBusBridge({
+      manager,
+      db: getGatewayStore,
+      commands: createCommandIngressSubmitter(),
+    });
+    bridge.register();
+    return bridge;
+  },
+  stopPeerLinks: async (manager) => manager?.stop(),
+  startPeerRelay: async () => {
+    if (process.env.NEXUS_PEER_RELAY !== "1") return undefined;
+    const relay = new PeerRelay({
+      db: getGatewayStore,
+      enabled: true,
+    });
+    await relay.start();
+    return relay;
+  },
+  stopPeerRelay: async (relay) => relay?.stop(),
+  stopConnection: async () => { closeSharedDaemonPushConnector(); closeSharedHookDecisionsClient(); await closeGatewayStore(); },
+  attachRecording: attachGatewayRecording,
 };
 
 const DEFAULT_DISPATCHERS: HeadlessGatewayDispatchers = {
+  acp: () => gatewayAcpOptions(),
   aguiObserve: (request) => observeScoped(request, { canonicalDb: getGatewayStore }),
   apiV1: dispatchApiV1,
   networkMcp: dispatchNetworkMcp,
@@ -162,20 +305,54 @@ export async function createHeadlessGatewayServer(
   dispatchers: HeadlessGatewayDispatchers = DEFAULT_DISPATCHERS,
   lifecycle: HeadlessGatewayLifecycle = DEFAULT_LIFECYCLE,
 ) {
-  const hooks = await lifecycle.startHooks();
+  await lifecycle.startHotCache?.();
+  let hooks: Pick<GatewayHookService, "afterReceipt"> | undefined;
   let transportHost: TransportHost | undefined;
   let unpublishTransportHost: (() => void) | undefined;
+  let peerLinkManager: PeerLinkManager | undefined;
+  let unpublishPeerLinkManager: (() => void) | undefined;
+  let peerBusBridge: PeerBusBridge | undefined;
+  let unpublishPeerBusBridge: (() => void) | undefined;
+  let peerRelay: PeerRelay | undefined;
+  let unpublishPeerRelay: (() => void) | undefined;
   try {
+    hooks = await lifecycle.startHooks();
+    peerLinkManager = await lifecycle.startPeerLinks?.();
+    if (peerLinkManager) {
+      unpublishPeerLinkManager = publishGatewayPeerLinkManager(peerLinkManager);
+      peerBusBridge = lifecycle.startPeerBus?.(peerLinkManager);
+      if (peerBusBridge) unpublishPeerBusBridge = publishGatewayPeerBusBridge(peerBusBridge);
+    }
+    peerRelay = await lifecycle.startPeerRelay?.();
+    if (peerRelay) {
+      unpublishPeerRelay = publishGatewayPeerRelay(peerRelay);
+    }
     await lifecycle.startProjection({
-      ...(hooks ? { afterReceipt: (event) => hooks.afterReceipt(event) } : {}),
+      afterReceipt: async (event) => {
+        if (hooks) await hooks.afterReceipt(event);
+        if (peerBusBridge) {
+          try {
+            await peerBusBridge.onLocalMessageAccepted(event);
+          } catch {
+            // Peer bus mirroring is best-effort and must never fail local projection receipts.
+          }
+        }
+      },
     });
+    await lifecycle.readyHotCache?.();
     transportHost = await lifecycle.startTransports?.();
     if (transportHost) unpublishTransportHost = publishGatewayTransportHost(transportHost);
   } catch (error) {
+    unpublishPeerRelay?.();
+    await lifecycle.stopPeerRelay?.(peerRelay).catch(() => undefined);
+    unpublishPeerBusBridge?.();
+    unpublishPeerLinkManager?.();
+    await lifecycle.stopPeerLinks?.(peerLinkManager).catch(() => undefined);
     unpublishTransportHost?.();
     await lifecycle.stopTransports?.(transportHost);
     await lifecycle.stopProjection().catch(() => undefined);
-    await lifecycle.stopHooks();
+    await lifecycle.stopHooks().catch(() => undefined);
+    await lifecycle.stopHotCache?.().catch(() => undefined);
     await lifecycle.stopConnection?.();
     throw error;
   }
@@ -184,33 +361,94 @@ export async function createHeadlessGatewayServer(
   const server = createServer((req, res) => {
     void handleNodeRequest(req, res, dispatchers);
   });
-  await attachHeadlessGatewayWs(server, { fetchHandler });
+  let sockets: Awaited<ReturnType<typeof attachHeadlessGatewayWs>> | undefined;
+  let recording: { stop(): Promise<void> } | undefined;
+  try {
+    const acp = typeof dispatchers.acp === "function" ? await dispatchers.acp() : dispatchers.acp;
+    sockets = await attachHeadlessGatewayWs(server, {
+      fetchHandler,
+      acp,
+      peerLinkManager,
+      peerRelay,
+    });
+    recording = lifecycle.attachRecording?.(server);
+  } catch (error) {
+    await sockets?.shutdown().catch(() => undefined);
+    unpublishPeerRelay?.();
+    unpublishPeerBusBridge?.();
+    unpublishPeerLinkManager?.();
+    unpublishTransportHost?.();
+    for (const stop of [
+      () => lifecycle.stopPeerRelay?.(peerRelay),
+      () => lifecycle.stopPeerLinks?.(peerLinkManager),
+      () => lifecycle.stopTransports?.(transportHost),
+      () => lifecycle.stopProjection(),
+      () => lifecycle.stopHooks(),
+      () => lifecycle.stopHotCache?.(),
+      () => lifecycle.stopConnection?.(),
+    ]) await Promise.resolve().then(stop).catch(() => undefined);
+    throw error;
+  }
+  const socketAttachment = sockets;
+  let recordingStop: Promise<void> | undefined;
+  const stopRecording = () => recordingStop ??= recording?.stop() ?? Promise.resolve();
   let cleanup: Promise<void> | undefined;
-  const stopServices = () => cleanup ??= Promise.resolve()
-    .then(() => {
-      unpublishTransportHost?.();
-      unpublishTransportHost = undefined;
-    })
-    .then(() => lifecycle.stopTransports?.(transportHost))
-    .then(() => lifecycle.stopProjection())
-    .then(() => lifecycle.stopHooks())
-    .then(() => lifecycle.stopConnection?.())
-    .then(() => undefined);
+  const stopServices = () => cleanup ??= (() => {
+    const run = (async () => {
+      const failures: unknown[] = [];
+      for (const stop of [
+        () => { unpublishPeerRelay?.(); unpublishPeerRelay = undefined; },
+        () => lifecycle.stopPeerRelay?.(peerRelay),
+        () => { unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
+        () => { unpublishPeerLinkManager?.(); unpublishPeerLinkManager = undefined; },
+        () => lifecycle.stopPeerLinks?.(peerLinkManager),
+        () => { unpublishTransportHost?.(); unpublishTransportHost = undefined; },
+        () => lifecycle.stopTransports?.(transportHost),
+        () => lifecycle.stopProjection(),
+        () => lifecycle.stopHooks(),
+        () => lifecycle.stopHotCache?.(),
+        () => lifecycle.stopConnection?.(),
+      ]) {
+        try { await stop(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length) throw new AggregateError(failures, "Gateway service shutdown failed");
+    })();
+    if (lifecycle === DEFAULT_LIFECYCLE) {
+      pendingDefaultShutdown = run.finally(() => {
+        if (pendingDefaultShutdown === run) pendingDefaultShutdown = undefined;
+      });
+    }
+    return run;
+  })();
   server.once("close", () => {
-    void stopServices()
+    const closeTask = Promise.allSettled([stopRecording(), socketAttachment.shutdown()]).then(stopServices)
       .catch((error) => {
         process.stderr.write(`Nexus Gateway shutdown failed: ${String(error)}\n`);
       });
+    if (lifecycle === DEFAULT_LIFECYCLE) {
+      pendingDefaultShutdown = closeTask.finally(() => {
+        if (pendingDefaultShutdown === closeTask) pendingDefaultShutdown = undefined;
+      });
+    }
   });
   return Object.assign(server, {
     transportHost,
+    peerLinkManager,
+    peerBusBridge,
+    peerRelay,
     async shutdown(): Promise<void> {
-      if (server.listening) {
-        await new Promise<void>((resolve, reject) => {
+      // Fence both intake paths immediately. The launcher's socket deadline can
+      // then drain existing connections without new peers arriving behind it.
+      const results = await Promise.allSettled([
+        stopRecording(),
+        socketAttachment.shutdown(),
+        server.listening && new Promise<void>((resolve, reject) => {
           server.close((error) => error ? reject(error) : resolve());
-        });
-      }
+        }),
+      ]);
       await stopServices();
+      const errors = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Gateway connection shutdown failed");
     },
   });
 }
@@ -224,15 +462,36 @@ export async function attachHeadlessGatewayWs(
   const developerEvents = options.developerEvents ?? createGatewayDeveloperEventSource();
   const ownsRuntimeSnapshots = !options.runtimeSnapshots;
   const runtimeSnapshots = options.runtimeSnapshots ?? createRuntimeSnapshotSource({fetchHandler:options.fetchHandler});
-  const wss = await attachAguiWsUpgrade(server, {
-    fetchHandler: options.fetchHandler,
-    developerEvents,
-    runtimeSnapshots,
-  });
-  if (ownsDeveloperEvents) {
-    server.once("close", () => developerEvents.close());
+  const acpTransport = options.acp ? createAcpWebSocketTransport(options.acp) : undefined;
+  const acpLaneBridge =
+    options.acpLaneBridge ??
+    (options.acp && aguiAcpBridgeEnabled() ? createAguiAcpLaneBridge(options.acp) : undefined);
+  let wss;
+  try {
+    const publicOrigin = options.publicOrigin ?? (process.env.NEXUS_WEB_PUBLIC_URL?.trim() || process.env.NEXUS_PUBLIC_URL?.trim());
+    wss = await attachAguiWsUpgrade(server, {
+      fetchHandler: options.fetchHandler,
+      developerEvents,
+      runtimeSnapshots,
+      acpTransport,
+      acpLaneBridge,
+      peerLinkManager: options.peerLinkManager,
+      peerRelay: options.peerRelay,
+      publicOrigin: publicOrigin || undefined,
+    });
+  } catch (error) {
+    await Promise.allSettled([acpTransport?.close(), acpLaneBridge?.close()]);
+    if (ownsDeveloperEvents) developerEvents.close();
+    if (ownsRuntimeSnapshots) runtimeSnapshots.close();
+    throw error;
   }
-  if (ownsRuntimeSnapshots) server.once("close", () => runtimeSnapshots.close());
+  const shutdown = wss.shutdown.bind(wss);
+  let closing: Promise<void> | undefined;
+  Object.assign(wss, { shutdown: () => closing ??= shutdown().finally(() => {
+    if (ownsDeveloperEvents) developerEvents.close();
+    if (ownsRuntimeSnapshots) runtimeSnapshots.close();
+  }) });
+  server.once("close", () => { void wss.shutdown().catch(() => undefined); });
   return wss;
 }
 
@@ -260,17 +519,59 @@ async function handleNodeRequest(
   res: ServerResponse,
   dispatchers: HeadlessGatewayDispatchers,
 ): Promise<void> {
+  const abort = new AbortController();
+  // IncomingMessage 'close' also fires after a normal, fully read request body.
+  const abortRequest = () => abort.abort();
+  const abortResponse = () => { if (!res.writableFinished) abort.abort(); };
+  req.once("aborted", abortRequest);
+  res.once("close", abortResponse);
+  if (req.aborted || res.destroyed) abort.abort();
   try {
-    const request = await nodeRequestToFetch(req);
-    const response = await handleHeadlessGatewayRequest(request, dispatchers);
+    if (
+      req.headers[LOCAL_IPC_TOKEN_HEADER] !== undefined ||
+      req.headers[LOCAL_CLIENT_KEY_HEADER] !== undefined
+    ) {
+      if (
+        !isLoopbackSocketAddress(req.socket?.remoteAddress) ||
+        hasForwardedProxyHeaders(req.headers)
+      ) {
+        await writeFetchResponse(
+          res,
+          json(
+            {
+              error: {
+                code: "unauthorized",
+                message: "local IPC auth is only permitted over a direct loopback socket",
+              },
+            },
+            401,
+          ),
+        );
+        return;
+      }
+    }
+    const response = await runWithSocketLocality(
+      {
+        remoteAddress: req.socket?.remoteAddress ?? null,
+        forwarded: hasForwardedProxyHeaders(req.headers),
+      },
+      async () => {
+        const request = await nodeRequestToFetch(req, abort.signal);
+        return handleHeadlessGatewayRequest(request, dispatchers);
+      },
+    );
     await writeFetchResponse(res, response);
   } catch (err) {
+    if (res.destroyed) return;
     const message = err instanceof Error ? err.message : "gateway request failed";
     await writeFetchResponse(res, json({ error: { code: "internal_error", message } }, 500));
+  } finally {
+    req.removeListener("aborted", abortRequest);
+    res.removeListener("close", abortResponse);
   }
 }
 
-async function nodeRequestToFetch(req: IncomingMessage): Promise<Request> {
+async function nodeRequestToFetch(req: IncomingMessage, signal: AbortSignal): Promise<Request> {
   const host = req.headers.host ?? "127.0.0.1";
   const url = new URL(req.url ?? "/", `http://${host}`);
   const method = req.method ?? "GET";
@@ -288,6 +589,7 @@ async function nodeRequestToFetch(req: IncomingMessage): Promise<Request> {
   return new Request(url, {
     method,
     headers,
+    signal,
     body: hasBody ? req : undefined,
     duplex: hasBody ? "half" : undefined,
   } as RequestInit & { duplex?: "half" });
@@ -310,19 +612,9 @@ async function writeFetchResponse(res: ServerResponse, response: Response): Prom
     return;
   }
 
-  const reader = response.body.getReader();
-  try {
-    while (!res.destroyed) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!res.write(value)) {
-        await once(res, "drain");
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (!res.destroyed) res.end();
+  // pipeline propagates a closed socket back to the Fetch body, including
+  // while the source is idle or the socket is waiting for drain.
+  await pipeline(Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]), res);
 }
 
 function json(body: unknown, status = 200): Response {

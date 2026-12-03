@@ -1022,3 +1022,174 @@ async fn launch_with_known_thread_returns_only_after_transport_binding() {
     let _ = std::fs::remove_dir_all(&session_dir);
     let _ = std::fs::remove_dir_all(&external_session_dir);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn publish_revive_fences_on_thread_discovered_callback_on_retire_with_unretired_mirror() {
+    for retire_first in [false, true] {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(std::path::PathBuf::from(format!(
+            "/tmp/nx-r4-{}-{retire_first}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir(&dir.0).unwrap();
+        write_rollout(&dir.0, "r4-revive-thread");
+        let bridge = CodexBridge::new();
+        let session = SessionId("s_r4_callback".into());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let u = bridge
+            .spawn_unpublished_revive(
+                SupervisorOpts {
+                    codex_exe: FAKE_BIN.into(),
+                    session_dir: dir.0.clone(),
+                    codex_home: Some(dir.0.join("codex-home")),
+                    model: None,
+                    bus_mcp: None,
+                    cwd: None,
+                    env: vec![],
+                },
+                Arc::new(RecSink::default()),
+                BridgeLaunchOptions {
+                    known_thread_id: Some("r4-revive-thread".into()),
+                    on_thread_discovered: Some(Arc::new(move |_, _| {
+                        let count = count.clone();
+                        Box::pin(async move {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        })
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        bridge.publish_revive(session.clone(), u).await.unwrap();
+        // No await/yield between publication and retirement: callback's first poll is still pending.
+        if retire_first {
+            assert!(bridge.kill(&session));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let observed = calls.load(std::sync::atomic::Ordering::SeqCst);
+        if !retire_first {
+            assert!(bridge.kill(&session));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            observed,
+            usize::from(!retire_first),
+            "retired={retire_first}: retired binding must not start a late thread persistence callback"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn check_group_cleanup_after_exit(drop_bridge: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = tempdir("group-exit");
+    let wrapper = dir.join("with-child");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nsleep 45 &\necho $! > \"$DESCENDANT_FILE\"\nexec \"$FAKE_SERVER\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bridge = CodexBridge::new();
+    let session = SessionId("external-root-exit".into());
+    let descendant_file = dir.join("descendant");
+    bridge
+        .launch_with_options(
+            session.clone(),
+            SupervisorOpts {
+                codex_exe: wrapper.to_str().unwrap().into(),
+                session_dir: dir.clone(),
+                codex_home: Some(dir.join("home")),
+                cwd: None,
+                bus_mcp: None,
+                model: None,
+                env: vec![
+                    ("FAKE_SERVER".into(), FAKE_BIN.into()),
+                    (
+                        "DESCENDANT_FILE".into(),
+                        descendant_file.to_str().unwrap().into(),
+                    ),
+                ],
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let root = bridge.process_ledger(&session).unwrap().os_pid;
+    let child: u32 = std::fs::read_to_string(descendant_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let state = || {
+        let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let group = fields.nth(1)?.parse::<u32>().ok()?;
+        (group == root).then_some(state)
+    };
+    assert!(matches!(state(), Some(s) if s != 'Z'));
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &root.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let transport = bridge.transport();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while transport.owned_process_alive(&session) != Some(false) {
+        assert!(
+            Instant::now() < deadline,
+            "external root exit was not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if drop_bridge {
+        drop(bridge);
+    } else {
+        assert!(bridge.kill_and_wait(&session).await);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while matches!(state(), Some(s) if s != 'Z') && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let leaked = matches!(state(), Some(s) if s != 'Z');
+    if leaked {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &child.to_string()])
+            .status();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        !leaked,
+        "same-group descendant survived retirement after the root exit probe"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{root}")).exists(),
+        "owned root must be reaped"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_cleans_group_after_external_root_exit() {
+    check_group_cleanup_after_exit(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn drop_cleans_group_after_external_root_exit() {
+    check_group_cleanup_after_exit(true).await;
+}

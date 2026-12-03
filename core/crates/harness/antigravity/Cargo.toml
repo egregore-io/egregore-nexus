@@ -1,0 +1,41 @@
+[package]
+name = "nexus-harness-antigravity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+publish = ["crates-io"]
+description = "Antigravity (agy) headless ACP and headed native harness for Nexus."
+
+[dependencies]
+nexus-agent = { workspace = true }
+nexus-contracts = { workspace = true }
+nexus-harness-core = { workspace = true }
+nexus-harness-telemetry = { workspace = true }
+nexus-common = { workspace = true }
+nexus-store = { workspace = true }
+nexus-transcript = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true, features = ["parsing"] }
+same-file = "1.0.6"
+sha2 = { workspace = true }
+libsql = { workspace = true }
+tracing = { workspace = true }
+# Normal deps because the cross-crate fake ACP binary is a binary target.
+agent-client-protocol = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+# Reuse nexus-agent's hermetic fake ACP harness source so this crate's
+# integration tests get their own Cargo bin target without duplicating code.
+name = "fake_antigravity_acp_agent"
+path = "../../nexus-agent/src/bin/fake_acp_agent.rs"

@@ -29,6 +29,13 @@ pub enum NexusError {
     Ambiguous(String),
     #[error("invalid request: {0}")]
     Invalid(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("{message}")]
+    PreconditionFailed {
+        message: String,
+        current_revision: Option<i64>,
+    },
     #[error("store error: {0}")]
     Store(String),
     #[error("adapter error: {0}")]
@@ -51,6 +58,8 @@ impl NexusError {
             NexusError::CommandQueueFull => codes::COMMAND_QUEUE_FULL,
             NexusError::PolicyDenied(_) => codes::UNAUTHORIZED,
             NexusError::Invalid(_) | NexusError::Ambiguous(_) => codes::INVALID_PARAMS,
+            NexusError::Conflict(_) => codes::CONFLICT,
+            NexusError::PreconditionFailed { .. } => codes::PRECONDITION_FAILED,
             _ => codes::INTERNAL_ERROR,
         };
         ContractError {
@@ -71,6 +80,11 @@ impl From<ContractError> for NexusError {
             codes::HOOK_REJECTED => NexusError::HookRejected,
             codes::HOOK_GATEWAY_UNAVAILABLE => NexusError::HookGatewayUnavailable,
             codes::COMMAND_QUEUE_FULL => NexusError::CommandQueueFull,
+            codes::CONFLICT => NexusError::Conflict(e.message),
+            codes::PRECONDITION_FAILED => NexusError::PreconditionFailed {
+                message: e.message,
+                current_revision: None,
+            },
             _ => NexusError::Internal(e.message),
         }
     }

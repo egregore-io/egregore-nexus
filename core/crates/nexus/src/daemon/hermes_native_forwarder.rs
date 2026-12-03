@@ -619,7 +619,9 @@ fn record_stats(stats: &mut HermesForwarderStats, kind: nexus_contracts::AgentUp
         nexus_contracts::AgentUpdateKind::Thinking => stats.thinking_events += 1,
         nexus_contracts::AgentUpdateKind::ToolCall => stats.tool_call_events += 1,
         nexus_contracts::AgentUpdateKind::TurnEnd => stats.turn_end_events += 1,
-        nexus_contracts::AgentUpdateKind::Plan | nexus_contracts::AgentUpdateKind::Commands => {}
+        nexus_contracts::AgentUpdateKind::Plan
+        | nexus_contracts::AgentUpdateKind::Commands
+        | nexus_contracts::AgentUpdateKind::Compaction => {}
     }
 }
 
@@ -636,7 +638,7 @@ fn row_to_state(row: &libsql::Row) -> Result<HermesRuntimeState, NexusError> {
         viewer_backend: row
             .get::<Option<String>>(5)
             .map_err(store_err)?
-            .unwrap_or_else(|| "tmux".to_string()),
+            .unwrap_or_else(|| "pty".to_string()),
         message_id: row.get::<Option<i64>>(6).map_err(store_err)?.unwrap_or(0),
         created_at: row.get::<Option<i64>>(7).map_err(store_err)?.unwrap_or(0),
         updated_at: row.get::<Option<i64>>(8).map_err(store_err)?.unwrap_or(0),

@@ -130,6 +130,16 @@ async fn gateway_stream_soak_observes_catchup_then_live_without_missing_ids() {
         }
     }
 
+    assert_eq!(
+        read_frame_named(&mut client_read, "agent catchup end").await,
+        GatewayStreamFrame::CatchupEnd {
+            lane: GatewayStreamLane::Agent,
+            session_id: session.0.clone(),
+            daemon_boot_id: "boot_r1".into(),
+            after_id: second,
+        }
+    );
+
     let live = streams
         .append(&session, "text", &json!({"text":"live-1"}).to_string())
         .await

@@ -5,10 +5,21 @@ use serde_json::Value;
 
 pub const SOURCE: &str = "claude.statusline";
 
+/// Active model + effort reported together in one exact Claude `statusLine` snapshot.
+/// `effort` is always strictly correlated with this exact snapshot's `model_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeStatuslineModel {
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// A complete native statusline sample. Prompt identity is an admission fence, not a turn receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeStatuslineTelemetry {
     pub prompt_id: Option<String>,
+    pub model: Option<ClaudeStatuslineModel>,
+    pub effort: Option<String>,
     pub updates: Vec<NativeTelemetryUpdate>,
 }
 
@@ -29,8 +40,12 @@ pub fn decode(raw: &Value, root: &str, observed_at: i64) -> Option<ClaudeStatusl
         None | Some(Value::Null) => None,
         Some(value) => Some(TelemetryId::new(value.as_str()?).ok()?.as_str().to_owned()),
     };
+    let effort = decode_effort(raw);
+    let model = decode_model(raw, effort.clone());
     Some(ClaudeStatuslineTelemetry {
         prompt_id,
+        model,
+        effort,
         updates: vec![
             NativeTelemetryUpdate::Context {
                 native_session_id: root.into(),
@@ -42,6 +57,41 @@ pub fn decode(raw: &Value, root: &str, observed_at: i64) -> Option<ClaudeStatusl
             },
         ],
     })
+}
+
+fn decode_effort(raw: &Value) -> Option<String> {
+    let value = field(raw, "effort")?;
+    let level = value
+        .as_object()
+        .and_then(|obj| obj.get("level"))
+        .and_then(Value::as_str)
+        .or_else(|| value.as_str())?;
+    valid_token(level).then(|| level.to_owned())
+}
+
+fn decode_model(raw: &Value, effort: Option<String>) -> Option<ClaudeStatuslineModel> {
+    let obj = field(raw, "model")?.as_object()?;
+    let model_id = obj.get("id").and_then(Value::as_str)?;
+    if !valid_token(model_id) {
+        return None;
+    }
+    let display_name = obj
+        .get("display_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    Some(ClaudeStatuslineModel {
+        model_id: model_id.to_owned(),
+        display_name,
+        effort,
+    })
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 fn category<T>(value: Result<Option<T>, ()>) -> NativeTelemetryValue<T> {

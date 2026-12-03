@@ -1,0 +1,20 @@
+{
+  "fixtureVersion": 1,
+  "purpose": "Synthetic raw ACP duplex vectors; no provider or lifecycle qualification",
+  "valid": [
+    {"raw":"{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":{\"large\":9007199254740993,\"huge\":1e400,\"decimal\":0.12345678901234567890123456789,\"explicit\":null,\"__proto__\":{\"safe\":true}}}","idKey":"n:9007199254740993"},
+    {"raw":"{\"jsonrpc\":\"2.0\",\"id\":1e0,\"result\":{}}","idKey":"n:1"},
+    {"raw":"{\"jsonrpc\":\"2.0\",\"id\":-0,\"result\":{}}","idKey":"n:0"},
+    {"raw":"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32601,\"message\":\"synthetic\",\"data\":null}}","idKey":"null"},
+    {"raw":"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"primary\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"日本語\"}}}}"}
+  ],
+  "invalid": [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"x\":1,\"\\u0078\":2}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"result\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9223372036854775808,\"result\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"error\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":{\"x\":\"\\ud800\"}}",
+    "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}]",
+    "﻿{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+  ]
+}

@@ -42,6 +42,7 @@ import { Kind, Tier } from "@shared/types";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
+  canonicalSessionRuntimeId,
   type CanonicalAgentSessionTarget,
 } from "@server/read/canonical";
 import { getGatewayStore } from "@server/store/client";
@@ -51,6 +52,14 @@ import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
+import type { PeerLinkManager } from "@server/peer/manager";
+import { isValidNodeName, parseQualifiedRemoteAddress } from "@server/peer/protocol";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionEvents,
+  resolveRemoteSessionTarget,
+} from "@server/peer/sessionProxy";
 
 type WarmCommand = (
   kind: string,
@@ -63,6 +72,8 @@ export interface AguiObserveDeps {
   submitCommand?: WarmCommand;
   /** Gateway-owned canonical identity/runtime projection used in split-authority mode. */
   canonicalDb?: () => Promise<Client> | Client;
+  /** Process-local peer link manager for proxying remote agent sessions. */
+  peerLinks?: () => PeerLinkManager | undefined;
 }
 
 function getWriteDbLazy(): Promise<Client> {
@@ -203,11 +214,14 @@ export function canObserveAgentSession(
 export function withAgentSessionBinding(
   response: Response,
   target: CanonicalAgentSessionTarget,
+  runtimeId?: string,
 ): Response {
   const headers = new Headers(response.headers);
   if (target.sessionId) headers.set("x-nexus-session-id", target.sessionId);
   headers.set("x-nexus-agent-id", target.owner.agentId);
   headers.set("x-nexus-agent-name", target.owner.name);
+  const resolvedRuntimeId = runtimeId ?? target.runtimeId;
+  if (resolvedRuntimeId) headers.set("x-nexus-runtime-id", resolvedRuntimeId);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -247,6 +261,25 @@ export async function observeScoped(
       { status: 400 },
     );
   }
+  if (
+    url.searchParams.getAll("node").length > 1 ||
+    (url.searchParams.has("node") &&
+      !isValidNodeName((url.searchParams.get("node") ?? "").trim().toLowerCase()))
+  ) {
+    return Response.json(
+      { error: "invalid node parameter" },
+      { status: 400 },
+    );
+  }
+  const hasRemoteHint =
+    url.searchParams.has("node") ||
+    Boolean(session && parseQualifiedRemoteAddress(session));
+  if (hasRemoteHint && !deps.canonicalDb) {
+    return Response.json(
+      { error: "remote session directory is unavailable" },
+      { status: 503 },
+    );
+  }
   if (expectedSessionId !== undefined && !deps.canonicalDb) {
     return Response.json(
       { error: "exact session authority is unavailable" },
@@ -265,6 +298,52 @@ export async function observeScoped(
       let target: CanonicalAgentSessionTarget | undefined;
       try {
         canonicalReadDb = await deps.canonicalDb();
+        const remoteNode = url.searchParams.has("node")
+          ? (url.searchParams.get("node") ?? "")
+          : undefined;
+        const remoteLookup = await resolveRemoteSessionTarget(canonicalReadDb, {
+          node: remoteNode,
+          agentId: requestedAgentId,
+          sessionId: expectedSessionId,
+          name: session ?? undefined,
+        });
+        if (remoteLookup) {
+          if ("notFound" in remoteLookup) {
+            return new Response(JSON.stringify({ error: remoteLookup.notFound }), {
+              status: 404,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+          if (!peerManager) {
+            return new Response(JSON.stringify({ error: "peer link manager is unavailable" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const originAuth = authorizeOriginRemoteSessionCaller(
+            identity,
+            peerManager.localNodeName,
+            "session.read",
+          );
+          if (!originAuth.ok) {
+            return new Response(JSON.stringify({ error: originAuth.message }), {
+              status: originAuth.status,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return proxyRemoteSessionEvents(
+            peerManager,
+            remoteLookup.target,
+            originAuth.peerCaller,
+            {
+              after: url.searchParams.get("after"),
+              replay: url.searchParams.get("replay"),
+              view: url.searchParams.get("view"),
+            },
+            request.signal,
+          );
+        }
         target = await canonicalAgentSessionTarget(canonicalReadDb, {
           ...(requestedAgentId ? { agentId: requestedAgentId } : {}),
           ...(session ? { name: session } : {}),
@@ -368,7 +447,17 @@ export async function observeScoped(
         headers: request.headers,
         signal: request.signal,
       }), sessionId);
-      return canonicalTarget ? withAgentSessionBinding(response, canonicalTarget) : response;
+      const resolvedRuntimeId =
+        canonicalReadDb && canonicalTarget
+          ? await canonicalSessionRuntimeId(
+              canonicalReadDb,
+              canonicalTarget.owner.agentId,
+              sessionId,
+            ).catch(() => canonicalTarget?.runtimeId)
+          : canonicalTarget?.runtimeId;
+      return canonicalTarget
+        ? withAgentSessionBinding(response, canonicalTarget, resolvedRuntimeId)
+        : response;
     }
     if (url.searchParams.get("lane") === "raw") {
       const rawAfterId = Number(url.searchParams.get("afterId") ?? "");

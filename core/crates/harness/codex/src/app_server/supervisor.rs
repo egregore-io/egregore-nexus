@@ -163,19 +163,16 @@ fn missing_process_group(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
 }
 
-fn process_group_for_child(child: &Child, ledger: Option<RuntimeProcessIds>) -> Option<u32> {
-    ledger.map(|ids| ids.os_pgid).or_else(|| child.id())
-}
-
+// Unix spawn uses process_group(0), so the child's PID is also its group's ID. Only
+// the owned, unreaped child authorizes group signals. The persisted ledger is for reporting.
 async fn terminate_child_process_group_async(
     child: &mut Child,
-    ledger: Option<RuntimeProcessIds>,
     grace: Duration,
     context: &'static str,
 ) {
     #[cfg(unix)]
     {
-        if let Some(pgid) = process_group_for_child(child, ledger) {
+        if let Some(pgid) = child.id() {
             match signal_process_group(pgid, SIGTERM) {
                 Ok(()) => {}
                 Err(e) if missing_process_group(&e) => {}
@@ -225,7 +222,6 @@ async fn terminate_child_process_group_async(
 
     #[cfg(not(unix))]
     {
-        let _ = ledger;
         let _ = grace;
         let _ = context;
     }
@@ -234,15 +230,10 @@ async fn terminate_child_process_group_async(
     let _ = child.wait().await;
 }
 
-fn terminate_child_process_group_sync(
-    child: &mut Child,
-    ledger: Option<RuntimeProcessIds>,
-    grace: Duration,
-    context: &'static str,
-) {
+fn terminate_child_process_group_sync(child: &mut Child, grace: Duration, context: &'static str) {
     #[cfg(unix)]
     {
-        if let Some(pgid) = process_group_for_child(child, ledger) {
+        if let Some(pgid) = child.id() {
             match signal_process_group(pgid, SIGTERM) {
                 Ok(()) => {}
                 Err(e) if missing_process_group(&e) => {}
@@ -311,7 +302,6 @@ fn terminate_child_process_group_sync(
 
     #[cfg(not(unix))]
     {
-        let _ = ledger;
         let _ = grace;
         let _ = context;
     }
@@ -394,6 +384,15 @@ impl CodexAppServer {
     /// 6. Poll `JsonRpc::connect` + `initialize` until it round-trips or
     ///    the 30 s deadline expires.
     pub async fn start(opts: SupervisorOpts) -> Result<CodexAppServer, CodexRpcError> {
+        Self::start_with_memory_limits(opts, &nexus_common::ScopeMemoryLimits::default()).await
+    }
+
+    /// Spawn or adopt a `codex app-server` with optional transient `systemd --user --scope`
+    /// `MemoryHigh` / `MemoryMax` resource limits.
+    pub async fn start_with_memory_limits(
+        opts: SupervisorOpts,
+        limits: &nexus_common::ScopeMemoryLimits,
+    ) -> Result<CodexAppServer, CodexRpcError> {
         // 1. Prepare the machine-owned CODEX_HOME directory. An inherited Nexus session home is
         // legacy runtime state, not machine authority, so the resolver falls back to HOME/.codex.
         let codex_home = match opts.codex_home.clone() {
@@ -404,9 +403,12 @@ impl CodexAppServer {
         std::fs::create_dir_all(&codex_home).map_err(|e| {
             CodexRpcError::Connect(format!("create CODEX_HOME {codex_home:?}: {e}"))
         })?;
+        // Prune Nexus's legacy global relative `./.nexus/bootstrap-register.sh` SessionStart hook
+        // if present in `<codex_home>/hooks.json` so Codex launches/resumes never fail with 127.
+        let _ = crate::skill::prune_legacy_global_nexus_session_start_hook(&codex_home);
 
         #[cfg(unix)]
-        let sock = opts.session_dir.join("codex.sock");
+        let sock = Self::socket_path_for_session_dir(&opts.session_dir);
         #[cfg(unix)]
         if let Some(existing) = Self::try_adopt_existing(&sock, codex_home.clone()).await? {
             return Ok(existing);
@@ -422,31 +424,18 @@ impl CodexAppServer {
         #[cfg(windows)]
         let listen_url = WINDOWS_APP_SERVER_LISTEN.to_string();
 
+        let (spawn_program, spawn_args) =
+            resolve_app_server_spawn_command(&opts, &listen_url, limits).await?;
+
         let stderr_path = opts.session_dir.join("app-server.stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).map_err(|error| {
             CodexRpcError::Connect(format!(
                 "create Codex app-server stderr log {stderr_path:?}: {error}"
             ))
         })?;
-        let mut command = tokio::process::Command::new(&opts.codex_exe);
-        command.arg("app-server");
-        let developer_instructions = nexus_identity_developer_instructions(&opts.env);
-        for override_arg in config_overrides(
-            opts.model.as_deref(),
-            developer_instructions.as_deref(),
-            opts.bus_mcp.as_ref(),
-            opts.cwd.as_deref(),
-        ) {
-            command.arg("-c").arg(override_arg);
-        }
-        if opts.bus_mcp.is_some() {
-            if let Some(override_arg) = mcp_env_override(&opts.env) {
-                command.arg("-c").arg(override_arg);
-            }
-        }
+        let mut command = tokio::process::Command::new(&spawn_program);
         command
-            .arg("--listen")
-            .arg(&listen_url)
+            .args(&spawn_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             // Capture the app-server's own stderr (codex MCP boot, errors) to a file under the
@@ -510,10 +499,15 @@ impl CodexAppServer {
             None => None,
         };
 
-        // 4. Poll until ready (≤30 s).
+        // 4. Poll until ready (≤30 s), failing fast if the spawned child exits unexpectedly.
         let poll_interval = Duration::from_millis(100);
 
         let rpc = loop {
+            if server.owned_child_alive() == Some(false) {
+                return Err(CodexRpcError::Connect(format!(
+                    "Codex app-server exited before becoming ready; see {stderr_path:?}"
+                )));
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(CodexRpcError::Timeout);
             }
@@ -528,7 +522,7 @@ impl CodexAppServer {
                     {
                         Ok(_) => break rpc,
                         Err(CodexRpcError::Connect(_)) | Err(CodexRpcError::Closed) => {
-                            // Server not yet ready — keep polling.
+                            // Server not yet ready — keep polling unless the child already exited.
                         }
                         Err(e) => return Err(e),
                     }
@@ -537,6 +531,12 @@ impl CodexAppServer {
                     // Endpoint not yet ready.
                 }
                 Err(e) => return Err(e),
+            }
+
+            if server.owned_child_alive() == Some(false) {
+                return Err(CodexRpcError::Connect(format!(
+                    "Codex app-server exited before becoming ready; see {stderr_path:?}"
+                )));
             }
 
             tokio::time::sleep(poll_interval).await;
@@ -549,12 +549,41 @@ impl CodexAppServer {
         Ok(server)
     }
 
+    /// Adopt an already-running app-server bound to `opts.session_dir/codex.sock` without ever
+    /// spawning a replacement `codex app-server` subprocess.
+    ///
+    /// Returns `Ok(None)` when no live upstream app-server is reachable at the deterministic
+    /// session socket path.
+    pub async fn adopt_existing_only(
+        opts: &SupervisorOpts,
+    ) -> Result<Option<CodexAppServer>, CodexRpcError> {
+        let codex_home = match opts.codex_home.clone() {
+            Some(home) => home,
+            None => resolve_machine_codex_home_from_env(&opts.session_dir)
+                .map_err(CodexRpcError::Connect)?,
+        };
+        if codex_home.is_dir() {
+            let _ = crate::skill::prune_legacy_global_nexus_session_start_hook(&codex_home);
+        }
+
+        #[cfg(unix)]
+        {
+            let sock = Self::socket_path_for_session_dir(&opts.session_dir);
+            Self::try_adopt_existing(&sock, codex_home).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = codex_home;
+            Ok(None)
+        }
+    }
+
     /// Adopt an already-running app-server bound to `sock`.
     ///
     /// This is used when a daemon loses its in-memory bridge but the Codex app-server process is
     /// still alive. We verify the socket by performing the same initialize round-trip as startup.
     /// The returned handle has no child process, so [`shutdown`](Self::shutdown) will not terminate
-    /// the app-server it did not spawn.
+    /// the app-server it did not spawn or unlink its socket.
     #[cfg(unix)]
     async fn try_adopt_existing(
         sock: &Path,
@@ -564,28 +593,84 @@ impl CodexAppServer {
             return Ok(None);
         }
 
-        let rpc = match JsonRpc::connect(sock).await {
-            Ok(rpc) => rpc,
-            Err(CodexRpcError::Connect(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        match rpc
-            .request(method::INITIALIZE, initialize_params("nexus-harness"))
-            .await
-        {
-            Ok(_) => {
-                drop(rpc);
-                Ok(Some(CodexAppServer {
-                    sock: sock.to_path_buf(),
-                    codex_home,
-                    child: None,
-                    process_ledger: None,
-                    pid_file: None,
-                }))
+        let attempt = async {
+            let rpc = match JsonRpc::connect(sock).await {
+                Ok(rpc) => rpc,
+                Err(CodexRpcError::Connect(_)) | Err(CodexRpcError::Closed) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            match rpc
+                .request(method::INITIALIZE, initialize_params("nexus-harness"))
+                .await
+            {
+                Ok(_) => {
+                    drop(rpc);
+                    Ok(Some(CodexAppServer {
+                        sock: sock.to_path_buf(),
+                        codex_home,
+                        child: None,
+                        process_ledger: None,
+                        pid_file: None,
+                    }))
+                }
+                Err(CodexRpcError::Connect(_)) | Err(CodexRpcError::Closed) => Ok(None),
+                Err(e) => Err(e),
             }
-            Err(CodexRpcError::Connect(_)) | Err(CodexRpcError::Closed) => Ok(None),
-            Err(e) => Err(e),
+        };
+        match tokio::time::timeout(Duration::from_secs(2), attempt).await {
+            Ok(res) => res,
+            Err(_) => Err(CodexRpcError::Timeout),
         }
+    }
+
+    /// Canonical Unix socket path for a Codex app-server under `session_dir`.
+    pub fn socket_path_for_session_dir(session_dir: &Path) -> PathBuf {
+        session_dir.join("codex.sock")
+    }
+
+    /// Read-only probe of whether an existing Codex app-server socket is reachable and responds
+    /// to `initialize` within a bounded timeout. Never spawns a new `codex app-server`.
+    pub async fn probe_existing_socket(sock: &Path) -> Result<bool, CodexRpcError> {
+        #[cfg(not(unix))]
+        {
+            let _ = sock;
+            Ok(false)
+        }
+        #[cfg(unix)]
+        {
+            if !sock.exists() {
+                return Ok(false);
+            }
+            let probe = async {
+                let rpc = match JsonRpc::connect(sock).await {
+                    Ok(rpc) => rpc,
+                    Err(CodexRpcError::Connect(_)) | Err(CodexRpcError::Closed) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                };
+                match rpc
+                    .request(method::INITIALIZE, initialize_params("nexus-harness"))
+                    .await
+                {
+                    Ok(_) => {
+                        drop(rpc);
+                        Ok(true)
+                    }
+                    Err(CodexRpcError::Connect(_)) | Err(CodexRpcError::Closed) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(2), probe).await {
+                Ok(res) => res,
+                Err(_) => Err(CodexRpcError::Timeout),
+            }
+        }
+    }
+
+    /// Whether this handle adopted an already-running app-server rather than spawning a new child.
+    pub fn adopted_existing(&self) -> bool {
+        self.child.is_none()
     }
 
     /// Local endpoint descriptor for the app-server.
@@ -598,6 +683,42 @@ impl CodexAppServer {
         self.process_ledger
     }
 
+    /// Observe only this supervisor's child. Unix cleanup still needs its waitable PID
+    /// to identify the process group after the root exits.
+    pub(super) fn owned_child_alive(&mut self) -> Option<bool> {
+        let child = self.child.as_mut()?;
+        #[cfg(unix)]
+        {
+            let Some(pid) = child.id() else {
+                return Some(false);
+            };
+            loop {
+                // SAFETY: waitid writes to a valid, zero-initialized siginfo_t. WNOHANG
+                // leaves si_pid zero while the child is running. WNOWAIT preserves ownership
+                // until shutdown or Drop signals the group and waits on the Tokio child.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if result == 0 {
+                    return Some(unsafe { info.si_pid() } == 0);
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            child.try_wait().ok().map(|status| status.is_none())
+        }
+    }
+
     /// Shut down the app-server by sending SIGTERM to its process group
     /// (mirrors omnigent `_terminate_process_tree`), then awaiting exit.
     ///
@@ -605,17 +726,12 @@ impl CodexAppServer {
     /// grandchildren (shell wrappers, etc.) are also cleaned up.  On
     /// non-Unix platforms the direct child is killed instead.
     pub async fn shutdown(mut self) {
-        let Some(mut child) = self.child.take() else {
+        if let Some(child) = self.child.as_mut() {
+            terminate_child_process_group_async(child, APP_SERVER_TERM_GRACE, "shutdown").await;
+            self.child = None;
+        } else {
             return;
-        };
-
-        terminate_child_process_group_async(
-            &mut child,
-            self.process_ledger,
-            APP_SERVER_TERM_GRACE,
-            "shutdown",
-        )
-        .await;
+        }
 
         // Remove the socket file on clean shutdown.
         let _ = std::fs::remove_file(&self.sock);
@@ -630,12 +746,7 @@ impl Drop for CodexAppServer {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        terminate_child_process_group_sync(
-            &mut child,
-            self.process_ledger,
-            APP_SERVER_DROP_TERM_GRACE,
-            "drop",
-        );
+        terminate_child_process_group_sync(&mut child, APP_SERVER_DROP_TERM_GRACE, "drop");
         let _ = std::fs::remove_file(&self.sock);
         if let Some(pid_file) = &self.pid_file {
             let _ = std::fs::remove_file(pid_file);
@@ -847,3 +958,113 @@ fn toml_string_array(items: &[String]) -> String {
         .join(", ");
     format!("[{values}]")
 }
+
+fn build_codex_app_server_args(opts: &SupervisorOpts, listen_url: &str) -> Vec<String> {
+    let mut args = vec!["app-server".to_string()];
+    let developer_instructions = nexus_identity_developer_instructions(&opts.env);
+    for override_arg in config_overrides(
+        opts.model.as_deref(),
+        developer_instructions.as_deref(),
+        opts.bus_mcp.as_ref(),
+        opts.cwd.as_deref(),
+    ) {
+        args.push("-c".to_string());
+        args.push(override_arg);
+    }
+    if opts.bus_mcp.is_some() {
+        if let Some(override_arg) = mcp_env_override(&opts.env) {
+            args.push("-c".to_string());
+            args.push(override_arg);
+        }
+    }
+    args.push("--listen".to_string());
+    args.push(listen_url.to_string());
+    args
+}
+
+fn validate_scope_memory_limits(
+    limits: &nexus_common::ScopeMemoryLimits,
+) -> Result<(), CodexRpcError> {
+    if let Some(high) = limits.memory_high.as_deref() {
+        nexus_common::format_systemd_memory_property(high).map_err(CodexRpcError::Connect)?;
+    }
+    if let Some(max) = limits.memory_max.as_deref() {
+        nexus_common::format_systemd_memory_property(max).map_err(CodexRpcError::Connect)?;
+    }
+    Ok(())
+}
+
+/// Build the `(program, argv)` for spawning `codex app-server`, optionally wrapped in a
+/// transient `systemd --user --scope` unit with `MemoryHigh` / `MemoryMax` properties.
+#[doc(hidden)]
+pub fn build_app_server_spawn_command(
+    opts: &SupervisorOpts,
+    listen_url: &str,
+    limits: &nexus_common::ScopeMemoryLimits,
+    wrap_scope: bool,
+) -> Result<(String, Vec<String>), CodexRpcError> {
+    validate_scope_memory_limits(limits)?;
+    let codex_args = build_codex_app_server_args(opts, listen_url);
+    if wrap_scope && (limits.memory_high.is_some() || limits.memory_max.is_some()) {
+        let session_label = opts
+            .session_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("codex");
+        return nexus_common::systemd_scope::build_systemd_user_scope_command_with_memory(
+            "codex",
+            session_label,
+            &opts.codex_exe,
+            &codex_args,
+            false,
+            limits.memory_high.as_deref(),
+            limits.memory_max.as_deref(),
+        )
+        .map_err(CodexRpcError::Connect);
+    }
+    Ok((opts.codex_exe.clone(), codex_args))
+}
+
+async fn resolve_app_server_spawn_command(
+    opts: &SupervisorOpts,
+    listen_url: &str,
+    limits: &nexus_common::ScopeMemoryLimits,
+) -> Result<(String, Vec<String>), CodexRpcError> {
+    validate_scope_memory_limits(limits)?;
+    let codex_exe = crate::executable::resolve_codex_executable_in_context(
+        &opts.codex_exe,
+        opts.cwd.as_deref(),
+        &opts.env,
+    )
+    .map_err(|error| {
+        CodexRpcError::Connect(format!("resolve native Codex executable: {error}"))
+    })?;
+    let codex_args = build_codex_app_server_args(opts, listen_url);
+    if limits.memory_high.is_some() || limits.memory_max.is_some() {
+        let session_label = opts
+            .session_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("codex");
+        if let Some((prog, args)) =
+            nexus_common::systemd_scope::wrap_in_systemd_user_scope_with_memory_async(
+                "codex",
+                session_label,
+                &codex_exe,
+                &codex_args,
+                false,
+                limits.memory_high.as_deref(),
+                limits.memory_max.as_deref(),
+            )
+            .await
+            .map_err(CodexRpcError::Connect)?
+        {
+            return Ok((prog, args));
+        }
+    }
+    Ok((codex_exe, codex_args))
+}
+
+#[cfg(all(test, unix))]
+#[path = "../../tests/unit/app_server_group.rs"]
+mod group_tests;

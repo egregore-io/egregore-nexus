@@ -105,13 +105,14 @@ describe("gateway/webconsole package split", () => {
     expect(source).toContain("createHttpServer");
     expect(source).toContain("attachHeadlessGatewayWs,");
     expect(source).toContain(
-      "await attachHeadlessGatewayWs(server, { fetchHandler: guardedHandler })",
+      "await attachHeadlessGatewayWs(server, { fetchHandler: guardedHandler, acp: await gatewayAcpOptions() })",
     );
     expect(source).toContain("startGatewayProjectionService({");
     expect(source).toContain("stopGatewayProjectionService()");
     expect(source).toContain("startGatewayHookService()");
     expect(source).toContain("stopGatewayHookService()");
     expect(source).toContain("closeSharedDaemonPushConnector()");
+    expect(source).toContain("attachGatewayRecording(server)");
     expect(source).toContain("pathToFileURL(serverEntry).href");
     expect(source).not.toContain("spawn(process.execPath, [join(FRONTEND_DIR, \"dist/server/server.js\")]");
   });
@@ -123,9 +124,7 @@ describe("gateway/webconsole package split", () => {
     expect(source).toContain("server.on(\"connection\", (socket) => trackSocket(sockets, socket))");
     expect(source).toContain("server.on(\"upgrade\", (_req, socket) => trackSocket(sockets, socket))");
     expect(source).toContain("destroyTrackedSockets(sockets)");
-    expect(source).toContain(
-      "await closeHttpServerWithDeadline(server, sockets, GATEWAY_CLOSE_TIMEOUT_MS)",
-    );
+    expect(source).toContain("closeHttpServerWithDeadline(server, sockets, GATEWAY_CLOSE_TIMEOUT_MS)");
   });
 
   it("preserves duplicate Set-Cookie headers from registration responses", () => {

@@ -1,12 +1,12 @@
 //! The Claude harness adapter (backend spec §5).
 //!
-//! Claude Code speaks ACP through the official Claude Code ACP bridge
-//! (`@agentclientprotocol/claude-agent-acp`), spawned as a Node subprocess over stdio — the
-//! transport AionCore drives for the `claude` backend. We `initialize`, open a session with
-//! `session/new` (Claude resumes via `session/load` when the bridge advertises it), inject each
-//! turn as one `session/prompt`, and relay the `session/update` `AgentMessageChunk`s back as
-//! [`StreamEvent`]s. All real-protocol work lives in [`AcpEngine`], so Claude and Codex talk an
-//! identical ACP shape on the bus.
+//! Claude Code speaks ACP through the user's installed Claude Code ACP bridge
+//! (`claude-agent-acp`, from `@agentclientprotocol/claude-agent-acp`), spawned as a subprocess
+//! over stdio — the transport AionCore drives for the `claude` backend. We `initialize`, open a
+//! session with `session/new` (Claude resumes via `session/load` when the bridge advertises it),
+//! inject each turn as one `session/prompt`, and relay the `session/update` `AgentMessageChunk`s
+//! back as [`StreamEvent`]s. All real-protocol work lives in [`AcpEngine`], so Claude and Codex
+//! talk an identical ACP shape on the bus.
 //!
 //! Claude Code's own CLI also exposes a **stream-json** mode
 //! (`claude --print --input-format stream-json --output-format stream-json`); that is the
@@ -14,26 +14,47 @@
 //! bridge is the canonical path here.
 //!
 //! The real-binary spawn ([`ClaudeAdapter::new`] / [`crate::register`]) resolves the
-//! installed Claude ACP bridge. [`ClaudeAdapter::with_command`] lets the hermetic
+//! user's installed Claude ACP bridge and points it at the user's installed host `claude`
+//! executable via `CLAUDE_CODE_EXECUTABLE` (checking a minimum version only when declared in the
+//! adapter's package metadata). [`ClaudeAdapter::with_command`] lets the hermetic
 //! tests drive the same `open -> inject -> stream` path against the fake ACP
 //! harness without a real Claude installation.
 
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
 use async_trait::async_trait;
+use tokio::io::AsyncReadExt;
 
 use nexus_common::NexusError;
 use nexus_contracts::{HarnessId, SteerCapability};
 
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
-use nexus_harness_core::{native_npm_runner, NativeProcessPlatform};
+use nexus_harness_core::{
+    first_non_empty_env_in_context, native_acp_adapter_names, native_npm_runner,
+    resolve_acp_cmd_override, resolve_executable_in_context, resolve_harness_executable_in_context,
+    NativeProcessPlatform,
+};
 
-/// Live-gated Node package that bridges Claude Code to ACP over stdio.
-///
-/// Do not follow npm's moving `latest` tag here. Bridge 0.59.0 can complete the Claude SDK
-/// initialization handshake and then wait indefinitely inside `session/new`; 0.58.1 is also the
-/// version distributed by AionUi 2.1.35. Operators can still test a different bridge explicitly
-/// through `NEXUS_CLAUDE_ACP_PACKAGE`.
-const DEFAULT_CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.58.1";
+/// Default user-installed Claude Code ACP bridge binary name resolved from `PATH`.
+pub const CLAUDE_ACP_ADAPTER_BINARY: &str = "claude-agent-acp";
+
+/// Primary Nexus environment override for selecting a specific host `claude` binary.
+pub const NEXUS_CLAUDE_BIN_ENV: &str = "NEXUS_CLAUDE_BIN";
+
+/// Environment variable honored by `@agentclientprotocol/claude-agent-acp` (`claudeCliPath` /
+/// `pathToClaudeCodeExecutable`) to select the host-installed `claude` CLI instead of any older
+/// bundled SDK binary.
+pub const CLAUDE_CODE_EXECUTABLE_ENV: &str = "CLAUDE_CODE_EXECUTABLE";
+
+/// Maximum wall-clock wait for `<claude> --version` preflight before failing closed.
+pub const DEFAULT_CLAUDE_VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_VERSION_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_PACKAGE_JSON_ANCESTOR_LEVELS: usize = 3;
 
 /// Claude (ACP bridge) adapter. Owns the resolved spawn command and the live ACP engine.
 pub struct ClaudeAdapter {
@@ -41,11 +62,13 @@ pub struct ClaudeAdapter {
     engine: AcpEngine,
     ctx: LaunchCtx,
     preparation_error: Option<String>,
+    adapter_resolution_error: Option<String>,
+    resolve_installed_claude: bool,
 }
 
 impl ClaudeAdapter {
     /// Configured model evidence from the adapter's ACP metadata surface. This does not
-    /// advertise per-turn/response model selection. Usage follows the pinned ACP producer's
+    /// advertise per-turn/response model selection. Usage follows the ACP producer's
     /// explicit scope; context and account sources are independent capabilities.
     pub fn model_reporting_profile() -> nexus_agent::adapter::AdapterModelReportingProfile {
         use nexus_agent::adapter::{AcpModelMetadataDialect, AdapterModelReportingProfile};
@@ -94,8 +117,13 @@ impl ClaudeAdapter {
     }
 
     /// Construct a Claude adapter that will spawn the **real** Claude Code ACP bridge for the
-    /// given working directory. The exact invocation is [`claude_command`] (overridable via
-    /// env).
+    /// given working directory. The exact invocation is [`claude_command_in_context`] (overridable
+    /// via env). Every `ClaudeAdapter::new` open/resume — including custom `NEXUS_CLAUDE_ACP_CMD`
+    /// overrides — resolves the host `claude` CLI in the launch context (`cwd` + `env`) and
+    /// injects its canonical path via `CLAUDE_CODE_EXECUTABLE`. If the resolved adapter's
+    /// `package.json` declares a minimum Claude Code version, Nexus verifies the installed CLI
+    /// against that declared requirement before launch; otherwise the installed `claude` is used
+    /// as-is.
     /// Bootstrap augmentation of `session_meta.claudeCode.options.settings` accepts inline
     /// objects only, not the upstream SDK's settings-file path form. Provider-managed settings
     /// files remain in their normal layers, without copying their hooks into the overlay.
@@ -111,10 +139,34 @@ impl ClaudeAdapter {
         } else {
             None
         };
-        let mut command = claude_command(ctx.cwd.clone());
+        let launch_cwd = ctx.cwd.as_deref().map(Path::new);
+        let (mut command, adapter_resolution_error) =
+            match claude_command_in_context(launch_cwd, &ctx.env) {
+                Ok(cmd) => (cmd, None),
+                Err(err) => (
+                    HarnessCommand {
+                        program: default_claude_acp_program(),
+                        args: Vec::new(),
+                        cwd: ctx.cwd.clone(),
+                        ..Default::default()
+                    },
+                    Some(err.to_string()),
+                ),
+            };
         command.env = ctx.env.clone();
+        if let Ok(executable) =
+            resolve_claude_code_executable_in_context(launch_cwd, &command.env)
+        {
+            set_env_var(
+                &mut command.env,
+                CLAUDE_CODE_EXECUTABLE_ENV,
+                executable.to_string_lossy().into_owned(),
+            );
+        }
         let mut adapter = Self::with_command_and_context(command, ctx);
         adapter.preparation_error = preparation_error;
+        adapter.adapter_resolution_error = adapter_resolution_error;
+        adapter.resolve_installed_claude = true;
         adapter
     }
 
@@ -137,10 +189,58 @@ impl ClaudeAdapter {
             engine: AcpEngine::for_harness(
                 HarnessId::new("claude").expect("builtin harness id is valid"),
             )
-            .with_reporting(ctx.model_reporting.clone()),
+            .with_reporting(ctx.model_reporting.clone())
+            .with_native_authentication_policy(ctx.native_authentication)
+            .with_memory_limits(ctx.memory_limits.clone()),
             ctx,
             preparation_error: None,
+            adapter_resolution_error: None,
+            resolve_installed_claude: false,
         }
+    }
+
+    async fn prepared_spawn_command(&self) -> Result<HarnessCommand, NexusError> {
+        if let Some(error) = &self.adapter_resolution_error {
+            return Err(NexusError::Adapter(error.clone()));
+        }
+        let mut command = self.command.clone();
+        let launch_cwd = command.cwd.as_deref().map(Path::new);
+        if self.resolve_installed_claude {
+            let executable = resolve_claude_code_executable_in_context(launch_cwd, &command.env)?;
+            if let Some(declared_min) =
+                command_declared_min_claude_version(&command, launch_cwd, &command.env)
+            {
+                if parse_min_semver_requirement(&declared_min).is_some() {
+                    let version = verify_claude_code_executable_in_context(
+                        &executable,
+                        Some(&declared_min),
+                        launch_cwd,
+                        &command.env,
+                        DEFAULT_CLAUDE_VERSION_CHECK_TIMEOUT,
+                    )
+                    .await?;
+                    tracing::info!(
+                        target: "nexus_harness_claude::acp",
+                        executable = %executable.display(),
+                        version = format_args!("{}.{}.{}", version.0, version.1, version.2),
+                        adapter_requirement = %declared_min,
+                        "verified host Claude Code executable against adapter requirement"
+                    );
+                }
+            } else {
+                tracing::debug!(
+                    target: "nexus_harness_claude::acp",
+                    executable = %executable.display(),
+                    "using installed host Claude Code executable without adapter-declared minimum version"
+                );
+            }
+            set_env_var(
+                &mut command.env,
+                CLAUDE_CODE_EXECUTABLE_ENV,
+                executable.to_string_lossy().into_owned(),
+            );
+        }
+        Ok(command)
     }
 
     /// The resolved spawn command this adapter will run (program + args + cwd).
@@ -180,7 +280,7 @@ fn add_launch_settings(ctx: &mut LaunchCtx) -> Result<(), String> {
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or("Claude launch options must be an object")?;
-    // The pinned bridge ignores its model-config fallback when settings are supplied.
+    // The bridge ignores its model-config fallback when settings are supplied.
     // Preserve that fallback unless the caller already owns an explicit settings overlay.
     if !options.contains_key("settings") {
         let fallback: serde_json::Map<String, serde_json::Value> = models
@@ -215,45 +315,804 @@ fn add_launch_settings(ctx: &mut LaunchCtx) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve the exact subprocess to put **Claude Code** into ACP mode.
+fn default_claude_acp_program() -> String {
+    match NativeProcessPlatform::current() {
+        NativeProcessPlatform::Unix => CLAUDE_ACP_ADAPTER_BINARY.to_string(),
+        NativeProcessPlatform::Windows => format!("{CLAUDE_ACP_ADAPTER_BINARY}.cmd"),
+    }
+}
+
+/// Resolve the exact subprocess to put **Claude Code** into ACP mode in the intended launch
+/// context (`cwd` + `env`).
 ///
-/// Default: `npx -y @agentclientprotocol/claude-agent-acp@0.58.1` (the live-gated Claude Code ACP
-/// bridge over stdio). Overrides (so an operator can pin a vendored bridge or the stream-json
-/// fallback):
-/// - `NEXUS_CLAUDE_ACP_CMD` — full program path (e.g. `node`); when set,
-///   `NEXUS_CLAUDE_ACP_ARGS` (whitespace-split) supplies its args (e.g. the absolute bridge
-///   `dist/index.js`).
-/// - else `NEXUS_CLAUDE_ACP_PACKAGE` overrides just the npm package name passed to `npx -y`.
-pub fn claude_command(cwd: Option<String>) -> HarnessCommand {
-    if let Ok(program) = std::env::var("NEXUS_CLAUDE_ACP_CMD") {
-        let args = std::env::var("NEXUS_CLAUDE_ACP_ARGS")
-            .ok()
-            .map(|s| s.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default();
-        return HarnessCommand {
+/// Resolution order:
+/// 1. Explicit non-empty `NEXUS_CLAUDE_ACP_CMD` (+ optional whitespace-split
+///    `NEXUS_CLAUDE_ACP_ARGS`). Empty or whitespace-only values are ignored as unset.
+/// 2. Explicit opt-in non-empty `NEXUS_CLAUDE_ACP_PACKAGE`, launched via `npx -y <package>`.
+/// 3. User-installed `claude-agent-acp` resolved from launch-context `PATH`.
+/// 4. Clear fail-closed error when `claude-agent-acp` is not installed on `PATH` (never invokes
+///    `npx -y` with a pinned package version by default).
+pub fn claude_command_in_context(
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<HarnessCommand, NexusError> {
+    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
+    if let Some((program, args)) =
+        resolve_acp_cmd_override("NEXUS_CLAUDE_ACP_CMD", "NEXUS_CLAUDE_ACP_ARGS", &[], env)
+    {
+        return Ok(HarnessCommand {
             program,
             args,
+            cwd: cwd_string,
+            ..Default::default()
+        });
+    }
+    if let Some((_, package)) = first_non_empty_env_in_context(env, &["NEXUS_CLAUDE_ACP_PACKAGE"]) {
+        return Ok(HarnessCommand {
+            program: native_npm_runner(NativeProcessPlatform::current()).into(),
+            args: vec!["-y".into(), package],
+            cwd: cwd_string,
+            ..Default::default()
+        });
+    }
+    let names = native_acp_adapter_names(
+        CLAUDE_ACP_ADAPTER_BINARY,
+        NativeProcessPlatform::current(),
+    );
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let adapter_path =
+        resolve_executable_in_context("Claude ACP adapter", &name_refs, &[], cwd, env).map_err(
+            |_| {
+                NexusError::Adapter(format!(
+                    "Claude ACP adapter `{CLAUDE_ACP_ADAPTER_BINARY}` was not found on PATH; \
+                     install `@agentclientprotocol/claude-agent-acp` so `{CLAUDE_ACP_ADAPTER_BINARY}` is on PATH, \
+                     or set `NEXUS_CLAUDE_ACP_CMD` (or explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`)"
+                ))
+            },
+        )?;
+    Ok(HarnessCommand {
+        program: adapter_path.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        cwd: cwd_string,
+        ..Default::default()
+    })
+}
+
+/// Resolve the exact subprocess to put **Claude Code** into ACP mode using the current process
+/// environment.
+///
+/// Prefers `NEXUS_CLAUDE_ACP_CMD`, then explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`, then the
+/// user-installed `claude-agent-acp` binary on `PATH` (falling back to the bare
+/// `claude-agent-acp` program name if not yet present on `PATH`).
+pub fn claude_command(cwd: Option<String>) -> HarnessCommand {
+    claude_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
+        HarnessCommand {
+            program: default_claude_acp_program(),
+            args: Vec::new(),
             cwd,
             ..Default::default()
+        }
+    })
+}
+
+fn set_env_var(env: &mut Vec<(String, String)>, key: &str, value: String) {
+    env.retain(|(existing, _)| existing != key);
+    env.push((key.to_string(), value));
+}
+
+/// Parse the numeric `(major, minor, patch)` version core from `claude --version` output
+/// (e.g. `"2.1.334 (Claude Code)"`, `"v2.1.290"`, or `"v2.2.0-beta.1"`).
+///
+/// Prerelease/build suffixes after `-` or `+` are stripped intentionally so minimum-version
+/// gating compares the numeric core (e.g. `2.2.0-beta.1` satisfies `>= 2.1.290`).
+pub fn parse_claude_code_version(output: &str) -> Option<(u64, u64, u64)> {
+    for raw_token in output.split_whitespace() {
+        let token = raw_token
+            .trim_matches(|ch: char| matches!(ch, ',' | ';' | '(' | ')' | '[' | ']'))
+            .trim_start_matches(['v', 'V']);
+        let core = token
+            .split_once(['-', '+'])
+            .map(|(head, _)| head)
+            .unwrap_or(token);
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
         };
+        if [maj, min, pat]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if let (Ok(major), Ok(minor), Ok(patch)) =
+                (maj.parse::<u64>(), min.parse::<u64>(), pat.parse::<u64>())
+            {
+                return Some((major, minor, patch));
+            }
+        }
     }
-    let package = std::env::var("NEXUS_CLAUDE_ACP_PACKAGE")
-        .unwrap_or_else(|_| DEFAULT_CLAUDE_ACP_PACKAGE.into());
-    HarnessCommand {
-        program: native_npm_runner(NativeProcessPlatform::current()).into(),
-        args: vec!["-y".into(), package],
-        cwd,
-        ..Default::default()
+    None
+}
+
+fn parse_semver_lower_bound(raw: &str, strict_gt: bool) -> Option<(u64, u64, u64)> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(',')
+        .trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
     }
+    let core = trimmed
+        .split_once(['-', '+'])
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+
+    let parse_component = |s: &str| -> Option<Option<u64>> {
+        if matches!(s, "*" | "x" | "X") {
+            Some(None)
+        } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u64>().ok().map(Some)
+        } else {
+            None
+        }
+    };
+
+    let major = parse_component(parts[0])??;
+    let minor = if parts.len() >= 2 {
+        parse_component(parts[1])?
+    } else {
+        None
+    };
+    let patch = if parts.len() == 3 {
+        parse_component(parts[2])?
+    } else {
+        None
+    };
+
+    if minor.is_none() && patch.is_some() {
+        return None;
+    }
+
+    let min_ver = match (minor, patch) {
+        (Some(min), Some(pat)) => {
+            if strict_gt {
+                (major, min, pat.saturating_add(1))
+            } else {
+                (major, min, pat)
+            }
+        }
+        (Some(min), None) => {
+            if strict_gt {
+                (major, min.saturating_add(1), 0)
+            } else {
+                (major, min, 0)
+            }
+        }
+        (None, None) => {
+            if strict_gt {
+                (major.saturating_add(1), 0, 0)
+            } else {
+                (major, 0, 0)
+            }
+        }
+        (None, Some(_)) => return None,
+    };
+    Some(min_ver)
+}
+
+fn parse_and_branch_min(branch: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = trimmed.split_once(" - ") {
+        if !right.trim().is_empty() {
+            return parse_semver_lower_bound(left, false);
+        }
+    }
+
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut best_min: Option<(u64, u64, u64)> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        let (op, ver_str) = if matches!(token, ">=" | ">" | "<=" | "<" | "^" | "~" | "=") {
+            i += 1;
+            if i >= tokens.len() {
+                break;
+            }
+            (token, tokens[i])
+        } else if let Some(rest) = token.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = token.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = token.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = token.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = token.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = token.strip_prefix('~') {
+            ("~", rest)
+        } else if let Some(rest) = token.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("", token)
+        };
+        i += 1;
+
+        match op {
+            "<" | "<=" => {}
+            ">" => {
+                if let Some(v) = parse_semver_lower_bound(ver_str, true) {
+                    best_min = Some(best_min.map_or(v, |cur| cur.max(v)));
+                }
+            }
+            ">=" | "^" | "~" | "=" | "" => {
+                if let Some(v) = parse_semver_lower_bound(ver_str, false) {
+                    best_min = Some(best_min.map_or(v, |cur| cur.max(v)));
+                }
+            }
+            _ => {}
+        }
+    }
+    best_min
+}
+
+/// Parse the minimum `(major, minor, patch)` version required by an npm/semver requirement string
+/// declared in an adapter's `package.json` (e.g. `">=2.1.290"`, `"^2.1.290"`, `"~2.1.290"`,
+/// `">=2.1.290 <3.0.0"`, or `"^2.1.290 || ^3.0.0"`).
+///
+/// Returns `None` when the requirement imposes no numeric lower bound (such as `"*"`, `"latest"`,
+/// or an upper-bound-only range like `"<3.0.0"`).
+pub fn parse_min_semver_requirement(requirement: &str) -> Option<(u64, u64, u64)> {
+    let mut overall_min: Option<(u64, u64, u64)> = None;
+    let mut saw_branch = false;
+    for branch in requirement.split("||") {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            continue;
+        }
+        saw_branch = true;
+        let branch_min = parse_and_branch_min(branch)?;
+        overall_min = Some(overall_min.map_or(branch_min, |cur| cur.min(branch_min)));
+    }
+    if saw_branch {
+        overall_min
+    } else {
+        None
+    }
+}
+
+fn extract_declared_min_claude_version(json: &serde_json::Value) -> Option<String> {
+    let candidates = [
+        json.get("engines")
+            .and_then(|engines| engines.get("claude-code")),
+        json.get("engines")
+            .and_then(|engines| engines.get("claude")),
+        json.get("claudeCode")
+            .and_then(|claude_code| claude_code.get("minVersion")),
+        json.get("peerDependencies")
+            .and_then(|peers| peers.get("@anthropic-ai/claude-code")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(raw) = candidate.as_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Inspect the resolved ACP adapter binary's package metadata for an explicit minimum Claude Code
+/// CLI version requirement.
+///
+/// Canonicalizes `adapter_program` (following npm `.bin` symlinks into the package directory) and
+/// checks its directory plus up to 3 parent directories for `package.json`. Reads only explicit
+/// Claude Code CLI requirements (`engines["claude-code"]`, `engines.claude`,
+/// `claudeCode.minVersion`, or `peerDependencies["@anthropic-ai/claude-code"]`), never unrelated
+/// dependencies such as `@anthropic-ai/claude-agent-sdk` (which uses its own semver series) or
+/// `engines.node`. Returns `None` when the adapter declares no minimum requirement.
+pub fn adapter_declared_min_claude_version(adapter_program: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(adapter_program).ok()?;
+    let mut current: Option<&Path> = if canonical.is_dir() {
+        Some(canonical.as_path())
+    } else {
+        canonical.parent()
+    };
+    for _ in 0..=MAX_PACKAGE_JSON_ANCESTOR_LEVELS {
+        let Some(dir) = current else {
+            break;
+        };
+        let package_json = dir.join("package.json");
+        if let Ok(meta) = std::fs::metadata(&package_json) {
+            if meta.is_file() && meta.len() <= MAX_PACKAGE_JSON_BYTES {
+                if let Ok(raw) = std::fs::read_to_string(&package_json) {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(requirement) = extract_declared_min_claude_version(&json) {
+                            return Some(requirement);
+                        }
+                        // Stop at the enclosing package root (`package.json` with a `"name"`) so
+                        // an adapter that declares no minimum does not inherit an unrelated parent
+                        // workspace `package.json`. Subdirectory markers like `{"type":"module"}`
+                        // have no `"name"` and continue upward to the package root.
+                        if json
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn resolve_adapter_path_for_metadata(
+    raw: &str,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return path.exists().then(|| path.to_path_buf());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let joined = match cwd {
+            Some(dir) => dir.join(path),
+            None => path.to_path_buf(),
+        };
+        return joined.exists().then_some(joined);
+    }
+    resolve_executable_in_context("Claude ACP adapter", &[trimmed], &[], cwd, env).ok()
+}
+
+fn command_declared_min_claude_version(
+    command: &HarnessCommand,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Option<String> {
+    if let Some(program_path) = resolve_adapter_path_for_metadata(&command.program, cwd, env) {
+        if let Some(requirement) = adapter_declared_min_claude_version(&program_path) {
+            return Some(requirement);
+        }
+    }
+    for arg in &command.args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(dir) = cwd {
+            dir.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        if candidate.is_file() {
+            if let Some(requirement) = adapter_declared_min_claude_version(&candidate) {
+                return Some(requirement);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve one stable, absolute host Claude Code executable in the intended launch context
+/// (`cwd` + `env`).
+///
+/// Precedence:
+/// 1. Explicit non-empty `NEXUS_CLAUDE_BIN` or `CLAUDE_CODE_EXECUTABLE` in `env` (or the current
+///    process environment). Relative, bare, missing, or non-executable overrides fail closed so
+///    the probe and bridge can never resolve different binaries across daemon cwd vs agent cwd.
+/// 2. Native `claude` (`claude.exe` on Windows) searched strictly left-to-right on `env`'s `PATH`
+///    (or process `PATH` when absent), resolving any relative `PATH` entries strictly against
+///    `cwd` (never daemon cwd when an agent `cwd` is supplied) and returning a canonical absolute
+///    path.
+pub fn resolve_claude_code_executable_in_context(
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<PathBuf, NexusError> {
+    resolve_harness_executable_in_context("claude", cwd, env).map_err(|err| {
+        if err.contains("must be an absolute executable path")
+            || err.contains("points to non-existent or non-executable file")
+        {
+            NexusError::Adapter(err)
+        } else {
+            NexusError::Adapter(format!(
+                "headless Claude requires an installed `claude` binary on PATH or an absolute {NEXUS_CLAUDE_BIN_ENV} / {CLAUDE_CODE_EXECUTABLE_ENV}; {err}",
+            ))
+        }
+    })
+}
+
+/// Convenience helper resolving the host Claude Code executable using `env` and current directory.
+pub fn resolve_claude_code_executable(env: &[(String, String)]) -> Option<PathBuf> {
+    resolve_claude_code_executable_in_context(None, env).ok()
+}
+
+#[cfg(unix)]
+fn kill_process_group_sigkill(pgid: u32) {
+    if let Ok(pgid_i32) = libc::pid_t::try_from(pgid) {
+        if pgid_i32 > 1 {
+            // SAFETY: child was spawned in its own process group (`process_group(0)`), and `pgid`
+            // is only signaled while the root child handle remains unreaped (pinning the group
+            // generation against PID reuse).
+            unsafe {
+                let _ = libc::kill(-pgid_i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reap_detached_probe_pid(pid: Option<u32>) {
+    let Some(pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("claude-version-probe-reaper".into())
+        .spawn(move || {
+            let mut status: libc::c_int = 0;
+            loop {
+                // SAFETY: Reaps the owned probe child so cancellation never leaves a zombie.
+                let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if rc >= 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        });
+}
+
+/// Cancellation-safe RAII owner for the version-probe child process group.
+///
+/// Armed immediately after `spawn()` and before the first `.await`: dropping the future before
+/// completion (or hitting the bounded deadline) signals `SIGKILL` to the entire owned process
+/// group while the direct root is still unreaped, then transfers reap ownership to a retained
+/// reaper so neither the root nor any wrapper descendant survives.
+struct VersionProbeChildGuard {
+    child: Option<tokio::process::Child>,
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl VersionProbeChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            #[cfg(unix)]
+            pgid,
+        }
+    }
+
+    fn kill_group_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            kill_process_group_sigkill(pgid);
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+
+    fn disarm_after_exit(&mut self) {
+        self.child = None;
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+
+    fn handoff_to_retained_reaper(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        let pgid = self.pgid.take();
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            kill_process_group_sigkill(pgid);
+        }
+        let _ = child.start_kill();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(unix)]
+                if let Some(pgid) = pgid {
+                    kill_process_group_sigkill(pgid);
+                }
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            });
+        } else {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                drop(child);
+                reap_detached_probe_pid(pid);
+            }
+            #[cfg(not(unix))]
+            {
+                drop(child);
+            }
+        }
+    }
+}
+
+impl Drop for VersionProbeChildGuard {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            self.handoff_to_retained_reaper();
+        }
+    }
+}
+
+/// Run `<executable> --version` in the intended launch context (`cwd` + `env`) with a bounded
+/// caller deadline and cancellation-safe process-group cleanup. When `min_version` is supplied
+/// (typically from [`adapter_declared_min_claude_version`]), verifies the parsed version core
+/// meets that requirement and fails closed with a clear diagnostic otherwise.
+pub async fn verify_claude_code_executable_in_context(
+    executable: &Path,
+    min_version: Option<&str>,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Result<(u64, u64, u64), NexusError> {
+    if !executable.is_absolute() {
+        return Err(NexusError::Adapter(format!(
+            "refusing to verify non-absolute Claude Code executable path {}",
+            executable.display()
+        )));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let reap_slice = (timeout / 5).min(Duration::from_millis(50));
+    let work_deadline = deadline - reap_slice;
+
+    let mut cmd = tokio::process::Command::new(executable);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|error| {
+        NexusError::Adapter(format!(
+            "failed to run `{} --version` for headless Claude version check: {error}",
+            executable.display()
+        ))
+    })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    // Arm group-cleanup + retained-reap ownership BEFORE the first `.await`.
+    let mut guard = VersionProbeChildGuard::new(child);
+
+    let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+        let mut buf = Vec::new();
+        if let Some(stream) = pipe {
+            let _ = stream.take(MAX_VERSION_OUTPUT_BYTES).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_capped_err = |pipe: Option<tokio::process::ChildStderr>| async move {
+        let mut buf = Vec::new();
+        if let Some(stream) = pipe {
+            let _ = stream.take(MAX_VERSION_OUTPUT_BYTES).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+
+    // Drain stdout and stderr BEFORE calling `child.wait()` so the direct root child remains
+    // unreaped (pinning its process-group generation against PID reuse) throughout the entire
+    // pipe-drain and timeout/cancellation boundary.
+    let (out_bytes, err_bytes) = match tokio::time::timeout_at(work_deadline, async {
+        tokio::join!(read_capped(stdout_pipe), read_capped_err(stderr_pipe))
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            guard.kill_group_now();
+            if matches!(
+                tokio::time::timeout_at(
+                    deadline,
+                    guard.child.as_mut().expect("child armed").wait(),
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                guard.disarm_after_exit();
+            } else {
+                guard.handoff_to_retained_reaper();
+            }
+            return Err(NexusError::Adapter(format!(
+                "timed out after {}ms checking version of Claude Code executable at {}",
+                timeout.as_millis(),
+                executable.display()
+            )));
+        }
+    };
+
+    let status = match tokio::time::timeout_at(
+        work_deadline,
+        guard.child.as_mut().expect("child armed").wait(),
+    )
+    .await
+    {
+        Ok(Ok(status)) => {
+            guard.disarm_after_exit();
+            status
+        }
+        Ok(Err(error)) => {
+            guard.kill_group_now();
+            guard.handoff_to_retained_reaper();
+            return Err(NexusError::Adapter(format!(
+                "failed waiting for `{} --version`: {error}",
+                executable.display()
+            )));
+        }
+        Err(_) => {
+            guard.kill_group_now();
+            if matches!(
+                tokio::time::timeout_at(
+                    deadline,
+                    guard.child.as_mut().expect("child armed").wait(),
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                guard.disarm_after_exit();
+            } else {
+                guard.handoff_to_retained_reaper();
+            }
+            return Err(NexusError::Adapter(format!(
+                "timed out after {}ms checking version of Claude Code executable at {}",
+                timeout.as_millis(),
+                executable.display()
+            )));
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_bytes);
+    let stderr = String::from_utf8_lossy(&err_bytes);
+    let stderr_preview: String = stderr.trim().chars().take(200).collect();
+    let stdout_preview: String = stdout.trim().chars().take(200).collect();
+    if !status.success() {
+        return Err(NexusError::Adapter(format!(
+            "`{} --version` exited with {status}; refusing headless Claude launch ({stderr_preview})",
+            executable.display(),
+        )));
+    }
+
+    let combined = format!("{stdout}\n{stderr}");
+    let version = parse_claude_code_version(&combined).ok_or_else(|| {
+        NexusError::Adapter(format!(
+            "could not parse Claude Code version from `{} --version` output {stdout_preview:?}; refusing headless Claude launch",
+            executable.display(),
+        ))
+    })?;
+
+    if let Some(required_raw) = min_version {
+        if let Some(required) = parse_min_semver_requirement(required_raw) {
+            if version < required {
+                return Err(NexusError::Adapter(format!(
+                    "Claude Code {}.{}.{} is installed ({}), the adapter needs {}; upgrade Claude Code or set {NEXUS_CLAUDE_BIN_ENV} / {CLAUDE_CODE_EXECUTABLE_ENV}",
+                    version.0,
+                    version.1,
+                    version.2,
+                    executable.display(),
+                    required_raw.trim(),
+                )));
+            }
+        }
+    }
+
+    Ok(version)
+}
+
+/// Convenience helper running `<executable> --version` in the current process environment.
+pub async fn verify_claude_code_executable(
+    executable: &Path,
+    min_version: Option<&str>,
+    timeout: Duration,
+) -> Result<(u64, u64, u64), NexusError> {
+    verify_claude_code_executable_in_context(executable, min_version, None, &[], timeout).await
+}
+
+/// Resolve the host Claude Code executable in the intended launch context (`cwd` + `env`) and
+/// verify its numeric version core (against `min_version` when provided).
+pub async fn resolve_and_verify_claude_code_executable(
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    min_version: Option<&str>,
+    timeout: Duration,
+) -> Result<(PathBuf, (u64, u64, u64)), NexusError> {
+    let executable = resolve_claude_code_executable_in_context(cwd, env)?;
+    let version =
+        verify_claude_code_executable_in_context(&executable, min_version, cwd, env, timeout)
+            .await?;
+    Ok((executable, version))
 }
 
 #[async_trait]
 impl Adapter for ClaudeAdapter {
+    async fn attach_acp_observed(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        observation: nexus_agent::adapter::AcpPrimaryObservation,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_observed(target, observation).await
+    }
+    async fn native_bootstrap_state(&self) -> nexus_agent::adapter::engine::NativeBootstrapState {
+        self.engine.native_bootstrap_state().await
+    }
+
+    async fn attach_acp_bootstrap(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        proof: &nexus_agent::adapter::engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp_bootstrap(target, proof).await
+    }
+    async fn take_initial_launch_completion(
+        &self,
+        proof: &nexus_agent::adapter::engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<
+        Option<nexus_agent::adapter::engine::AcpInitialLaunchCompletion>,
+    > {
+        self.engine.take_initial_launch_completion(proof).await
+    }
+    async fn adopt_initial_launch_completion(
+        &self,
+        receipt: std::sync::Arc<nexus_agent::adapter::engine::AcpInitialLaunchCompletion>,
+    ) -> nexus_contracts::AcpPortResult<nexus_agent::adapter::engine::AcpInitialLaunchAdoption>
+    {
+        self.engine.adopt_initial_launch_completion(receipt).await
+    }
+
+    async fn attach_acp(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.engine.attach_acp(target).await
+    }
+
     async fn open_session(&self) -> Result<(), NexusError> {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        let command = self.prepared_spawn_command().await?;
+        self.engine.spawn_and_initialize(&command).await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
             .await
@@ -263,7 +1122,8 @@ impl Adapter for ClaudeAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        let command = self.prepared_spawn_command().await?;
+        self.engine.spawn_and_initialize(&command).await?;
         self.engine
             .load_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
             .await
@@ -329,6 +1189,18 @@ impl Adapter for ClaudeAdapter {
         self.engine.acp_session_id().await
     }
 
+    async fn acp_state(&self) -> Result<serde_json::Value, nexus_contracts::ContractError> {
+        self.engine.acp_state().await
+    }
+
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.engine.acp_call(method, params).await
+    }
+
     async fn new_session_only(&self) -> Result<(), NexusError> {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
@@ -336,6 +1208,36 @@ impl Adapter for ClaudeAdapter {
         // session/new on the already-connected engine (no re-spawn) — the resume-fail fallback.
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
+            .await
+    }
+
+    fn is_turn_busy(&self) -> bool {
+        self.engine.is_turn_busy()
+    }
+
+    async fn wait_for_turn_idle(&self) {
+        self.engine.wait_for_turn_idle().await
+    }
+
+    async fn inject_with_owned_live_relay(
+        &self,
+        prompt: String,
+        accepted_event: Option<StreamEvent>,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), nexus_agent::AdapterInjectError> {
+        self.engine
+            .inject_with_owned_live_relay(prompt, accepted_event, on_turn_owned)
+            .await
+    }
+
+    async fn submit_prompt_for_acceptance(
+        &self,
+        prompt: String,
+        fence: std::sync::Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
+        session_scope: Box<dyn nexus_agent::adapter::SessionAcceptanceScope>,
+    ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
+        self.engine
+            .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
     }
 }

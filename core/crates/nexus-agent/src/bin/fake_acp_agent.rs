@@ -81,13 +81,19 @@
 //!   `FAKE_ACP_MODEL_RESPONSE_WITNESS` emits a typed notification after the raw response.
 //! - `FAKE_ACP_RAW_MODEL_UPDATES` — JSON array of exact session/update parameters emitted before
 //!   the existing prompt response. Does not change the existing prompt/steer output contract.
+//! - `FAKE_ACP_SESSION_PROTOCOL=1` — opt into the independent, lossless ACP v1 peer in
+//!   `session_protocol`; none of the SDK fixture behavior above changes by default.
+
+#[path = "fake_acp_agent/session_protocol.rs"]
+mod session_protocol;
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, ContentBlock, ContentChunk,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, Plan, PromptRequest, PromptResponse,
-    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
+    NewSessionRequest, NewSessionResponse, PermissionOption, Plan, PromptRequest, PromptResponse,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionId,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate, StopReason, TextContent,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectionTo, Dispatch, Handled, Result, UntypedMessage,
@@ -95,8 +101,20 @@ use agent_client_protocol::{
 
 const FAKE_SESSION_ID: &str = "fake-session-1";
 
+fn trigger_once(var: &str) -> bool {
+    std::env::var(var).ok().is_some_and(|path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .is_ok()
+    })
+}
+
 fn end_turn_response() -> PromptResponse {
-    let reason = if std::env::var("FAKE_ACP_CANCELLED_RESPONSE").is_ok() {
+    let reason = if std::env::var("FAKE_ACP_CANCELLED_RESPONSE").is_ok()
+        || trigger_once("FAKE_ACP_CANCELLED_ONCE")
+    {
         StopReason::Cancelled
     } else {
         StopReason::EndTurn
@@ -253,6 +271,11 @@ fn split_into_chunks(text: &str) -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::var("FAKE_ACP_SESSION_PROTOCOL").as_deref() == Ok("1") {
+        return session_protocol::run()
+            .await
+            .map_err(|_| agent_client_protocol::util::internal_error("raw ACP fixture failed"));
+    }
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
     let _spawned_child = if std::env::var("FAKE_ACP_SPAWN_CHILD").is_ok() {
         let mut command = if std::env::var("FAKE_ACP_CHILD_IGNORE_TERM").is_ok() {
@@ -286,13 +309,80 @@ async fn main() -> Result<()> {
         .on_receive_dispatch(
             async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
                 if let Dispatch::Request(request, responder) = dispatch {
+                    // Opt-in bridge fixture: method names only, never request/config bodies.
+                    let startup_config_fixture = std::env::var("FAKE_ACP_BRIDGE_STARTUP_CONFIG").as_deref() == Ok("1");
+                    if startup_config_fixture {
+                        if let Ok(path) = std::env::var("FAKE_ACP_METHOD_JOURNAL") {
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                                .map_err(agent_client_protocol::util::internal_error)?;
+                            writeln!(file, "{}", request.method).map_err(agent_client_protocol::util::internal_error)?;
+                        }
+                    }
+                    if request.method == "session/prompt"
+                        && std::env::var("FAKE_ACP_BUSY_PROMPT").is_ok()
+                    {
+                        // A provider permitting concurrent configuration must keep reading its
+                        // input while the prompt is unresolved, unlike the serial legacy fixture.
+                        tokio::spawn(async move {
+                            fixture_gate("FAKE_ACP_PROMPT_GATE").await;
+                            let _ = responder.respond(serde_json::json!({"stopReason":"end_turn"}));
+                        });
+                        return Ok(Handled::Yes);
+                    }
                     let variable = match request.method.as_str() {
+                        "initialize" => Some("FAKE_ACP_RAW_INITIALIZE"),
+                        "session/set_config_option" => Some("FAKE_ACP_RAW_CONFIG_REPLY"),
+                        "session/set_mode" => Some("FAKE_ACP_RAW_MODE_REPLY"),
                         "session/new" => Some("FAKE_ACP_RAW_NEW"),
                         "session/load" => Some("FAKE_ACP_RAW_LOAD"),
+                        "session/resume" => Some("FAKE_ACP_RAW_RESUME"),
                         "session/prompt" => Some("FAKE_ACP_RAW_PROMPT"),
                         _ => None,
                     };
-                    if let Some(raw) = variable.and_then(|key| std::env::var(key).ok()) {
+                    let raw = variable.and_then(|key| std::env::var(key).ok()).or_else(|| {
+                        if !startup_config_fixture || !matches!(request.method.as_str(), "session/new" | "session/load")
+                            || std::env::var("FAKE_ACP_FAIL_LOAD").is_ok() { return None; }
+                        let config: serde_json::Value = std::env::var("CODEX_CONFIG").ok()
+                            .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+                        let model = config["model"].as_str().unwrap_or("startup-astra");
+                        let effort = config["model_reasoning_effort"].as_str().unwrap_or("medium");
+                        Some(serde_json::json!({
+                            "sessionId": FAKE_SESSION_ID,
+                            "_meta": {"fixtureProcessConfigPreserved": config["approval_policy"] == "on-request" && config["fixture_preserved"] == true},
+                            "models": {"currentModelId": format!("{model}[{effort}]"), "availableModels": [
+                                {"modelId":"startup-astra[high]","name":"Startup Astra"},
+                                {"modelId":"restored-sol[high]","name":"Restored Sol"}
+                            ]},
+                            "configOptions": [{"id":"model","name":"Model","category":"model","type":"select",
+                                "currentValue":model,"options":[
+                                    {"value":"startup-astra","name":"Startup Astra"},
+                                    {"value":"restored-sol","name":"Restored Sol"}
+                                ]}]
+                        }).to_string())
+                    });
+                    if let Some(raw) = raw {
+                        if request.method.starts_with("session/set_") {
+                            fixture_gate("FAKE_ACP_SETTER_GATE").await;
+                            if let Ok(message) = std::env::var("FAKE_ACP_SETTER_ERROR") {
+                                let data = std::env::var("FAKE_ACP_SETTER_ERROR_DATA")
+                                    .ok()
+                                    .and_then(|value| serde_json::from_str(&value).ok());
+                                return Err(
+                                    agent_client_protocol::Error::new(-32042, message).data(data)
+                                );
+                            }
+                            if let Ok(raw) = std::env::var("FAKE_ACP_SETTER_UPDATES") {
+                                let updates: Vec<serde_json::Value> = serde_json::from_str(&raw)
+                                    .map_err(agent_client_protocol::util::internal_error)?;
+                                for update in updates {
+                                    cx.send_notification(UntypedMessage::new(
+                                        "session/update",
+                                        update,
+                                    )?)?;
+                                }
+                            }
+                        }
                         // Raw native fixture bodies must not pass through the SDK's tolerant
                         // typed serializer before the client receives them.
                         let payload = serde_json::from_str(&raw)
@@ -313,6 +403,21 @@ async fn main() -> Result<()> {
                             fixture_gate("FAKE_ACP_MODEL_RESPONSE_GATE").await;
                         }
                         responder.respond(payload)?;
+                        if matches!(
+                            request.method.as_str(),
+                            "session/new" | "session/load" | "session/resume"
+                        ) {
+                            if let Ok(raw) = std::env::var("FAKE_ACP_OPEN_UPDATES") {
+                                let updates: Vec<serde_json::Value> = serde_json::from_str(&raw)
+                                    .map_err(agent_client_protocol::util::internal_error)?;
+                                for update in updates {
+                                    cx.send_notification(UntypedMessage::new(
+                                        "session/update",
+                                        update,
+                                    )?)?;
+                                }
+                            }
+                        }
                         if let Ok(witness) = std::env::var("FAKE_ACP_MODEL_RESPONSE_WITNESS") {
                             // Serialized after the raw reply: consuming this ordinary typed
                             // notification witnesses that the earlier raw dispatch was processed.
@@ -342,7 +447,10 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 let mut caps = AgentCapabilities::new();
-                caps.load_session = true; // advertise resume support for the resume test
+                caps.load_session = true; // advertise load_session support for the load-resume test
+                if std::env::var("FAKE_ACP_ADVERTISE_RESUME").is_ok() {
+                    caps.session_capabilities.resume = Some(SessionResumeCapabilities::new());
+                }
                 responder.respond(
                     InitializeResponse::new(initialize.protocol_version).agent_capabilities(caps),
                 )
@@ -394,6 +502,21 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            async move |_req: ResumeSessionRequest, responder, _cx: ConnectionTo<Client>| {
+                if std::env::var("FAKE_ACP_FAIL_SESSION_RESUME").is_ok() {
+                    return Ok(());
+                }
+                if std::env::var("FAKE_ACP_FAIL_RESUME").is_ok() {
+                    let _ = responder;
+                    return Err(agent_client_protocol::util::internal_error(
+                        "Resource not found",
+                    ));
+                }
+                responder.respond(ResumeSessionResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             async move |req: PromptRequest, responder, cx: ConnectionTo<Client>| {
                 let session_id = req.session_id.clone();
                 let body = prompt_text(&req);
@@ -414,16 +537,22 @@ async fn main() -> Result<()> {
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
-                let prompt_error = std::env::var("FAKE_ACP_PROMPT_ERROR_MESSAGE")
-                    .ok()
-                    .map(|message| agent_client_protocol::Error::new(-32603, message))
-                    .or_else(|| {
-                        std::env::var("FAKE_ACP_PROMPT_ERROR_DATA").ok().map(|raw| {
-                            let data = serde_json::from_str::<serde_json::Value>(&raw)
-                                .unwrap_or_else(|_| serde_json::Value::String(raw));
-                            agent_client_protocol::Error::internal_error().data(data)
+                let error_gate = std::env::var("FAKE_ACP_PROMPT_ERROR_ONCE").is_err()
+                    || trigger_once("FAKE_ACP_PROMPT_ERROR_ONCE");
+                let prompt_error = if error_gate {
+                    std::env::var("FAKE_ACP_PROMPT_ERROR_MESSAGE")
+                        .ok()
+                        .map(|message| agent_client_protocol::Error::new(-32603, message))
+                        .or_else(|| {
+                            std::env::var("FAKE_ACP_PROMPT_ERROR_DATA").ok().map(|raw| {
+                                let data = serde_json::from_str::<serde_json::Value>(&raw)
+                                    .unwrap_or_else(|_| serde_json::Value::String(raw));
+                                agent_client_protocol::Error::internal_error().data(data)
+                            })
                         })
-                    });
+                } else {
+                    None
+                };
                 if let Some(error) = prompt_error {
                     let result = responder.respond_with_error(error);
                     if let Some(delay_ms) = std::env::var("FAKE_ACP_PROMPT_ERROR_THEN_REPLY_MS")
@@ -578,6 +707,46 @@ async fn main() -> Result<()> {
                     });
                 if std::env::var("FAKE_ACP_NO_TURN_END").is_ok() || omit_turn_end_once {
                     return Ok(());
+                }
+
+                if let Ok(raw_permission) = std::env::var("FAKE_ACP_PERMISSION") {
+                    let spec: serde_json::Value = serde_json::from_str(&raw_permission)
+                        .expect("FAKE_ACP_PERMISSION must be valid JSON");
+                    let tool_call_id = spec
+                        .get("toolCallId")
+                        .and_then(serde_json::Value::as_str)
+                        .expect("FAKE_ACP_PERMISSION must include string toolCallId")
+                        .to_string();
+                    let title = spec
+                        .get("title")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    let options: Vec<PermissionOption> = match spec.get("options") {
+                        Some(value) => serde_json::from_value(value.clone())
+                            .expect("FAKE_ACP_PERMISSION.options must be valid PermissionOption[]"),
+                        None => Vec::new(),
+                    };
+                    let mut fields = ToolCallUpdateFields::new();
+                    if let Some(title) = title {
+                        fields = fields.title(title);
+                    }
+                    let outcome_path = std::env::var("FAKE_ACP_PERMISSION_OUTCOME_PATH").ok();
+                    return cx
+                        .send_request(RequestPermissionRequest::new(
+                            session_id,
+                            ToolCallUpdate::new(tool_call_id, fields),
+                            options,
+                        ))
+                        .on_receiving_result(async move |result| {
+                            let response = result?;
+                            if let Some(path) = outcome_path {
+                                let json = serde_json::to_string(&response)
+                                    .expect("RequestPermissionResponse serializes");
+                                std::fs::write(path, json)
+                                    .expect("write FAKE_ACP_PERMISSION_OUTCOME_PATH");
+                            }
+                            responder.respond(end_turn_response())
+                        });
                 }
 
                 // Turn-end: the PromptResponse carrying StopReason::EndTurn. This is what real

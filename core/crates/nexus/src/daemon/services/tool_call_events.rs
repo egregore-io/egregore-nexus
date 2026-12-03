@@ -101,6 +101,28 @@ impl ToolCallEventService {
         agent_name: &str,
         observation: ToolCallObservation,
     ) -> Option<DeveloperEventEnvelope> {
+        self.publish_tool_call_inner(session_id, agent_name, observation, false)
+    }
+
+    /// Publish one native tool-call observation for a producer with occurrence-unique tool-call
+    /// ids, retaining the `Pre` phase dedupe key across `Post` so a late duplicate `Pre` after
+    /// `Post` is suppressed until the session dedupe state is reset.
+    pub fn publish_tool_call_retaining_pre(
+        &self,
+        session_id: &SessionId,
+        agent_name: &str,
+        observation: ToolCallObservation,
+    ) -> Option<DeveloperEventEnvelope> {
+        self.publish_tool_call_inner(session_id, agent_name, observation, true)
+    }
+
+    fn publish_tool_call_inner(
+        &self,
+        session_id: &SessionId,
+        agent_name: &str,
+        observation: ToolCallObservation,
+        retain_pre_after_post: bool,
+    ) -> Option<DeveloperEventEnvelope> {
         let mut inner = self.inner.lock().unwrap();
         let topic = inner
             .topics
@@ -132,7 +154,7 @@ impl ToolCallEventService {
                 topic.remember_start(tool_call_id, &observation.tool, self.start_cache_cap);
             }
             (Some(tool_call_id), DeveloperToolCallPhase::Post) => {
-                topic.forget_start(tool_call_id);
+                topic.forget_start(tool_call_id, retain_pre_after_post);
             }
             _ => {}
         }
@@ -162,6 +184,16 @@ impl ToolCallEventService {
         }
         let _ = topic.tx.send(event.clone());
         Some(event)
+    }
+
+    /// Clear deduplication state for `session_id` (e.g. when a runtime binds a new native
+    /// transcript or its transcript file is replaced) while preserving the event ring,
+    /// monotonic sequence counter, and live subscribers.
+    pub fn reset_session_dedupe(&self, session_id: &SessionId) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(topic) = inner.topics.get_mut(session_id) {
+            topic.reset_dedupe();
+        }
     }
 
     /// Subscribe to retained and live tool-call events for a session.
@@ -289,16 +321,25 @@ impl SessionTopic {
         }
     }
 
-    fn forget_start(&mut self, tool_call_id: &str) {
+    fn forget_start(&mut self, tool_call_id: &str, retain_pre_after_post: bool) {
         self.active_starts.remove(tool_call_id);
         self.start_order.retain(|id| id != tool_call_id);
-        self.remove_phase_key(tool_call_id, DeveloperToolCallPhase::Pre);
+        if !retain_pre_after_post {
+            self.remove_phase_key(tool_call_id, DeveloperToolCallPhase::Pre);
+        }
     }
 
     fn remove_phase_key(&mut self, tool_call_id: &str, phase: DeveloperToolCallPhase) {
         let key = (tool_call_id.to_string(), phase_token(phase));
         self.phase_keys.remove(&key);
         self.phase_order.retain(|candidate| candidate != &key);
+    }
+
+    fn reset_dedupe(&mut self) {
+        self.active_starts.clear();
+        self.start_order.clear();
+        self.phase_keys.clear();
+        self.phase_order.clear();
     }
 }
 

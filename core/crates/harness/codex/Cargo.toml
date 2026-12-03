@@ -9,6 +9,10 @@ readme.workspace = true
 publish = ["crates-io"]
 description = "Codex harness: ACP adapter + headed (TUI) command builders + bootstrap, over the shared nexus-agent substrate."
 
+[features]
+# In-memory protocol peer for cross-crate admission tests.
+test-stream = []
+
 [dependencies]
 nexus-agent = { workspace = true }
 nexus-contracts = { workspace = true }
@@ -20,6 +24,7 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
+uuid = { workspace = true }
 libsql = { workspace = true }
 # Normal (not dev) deps: the cross-crate fake `[[bin]]` is a binary
 # target and binaries cannot see dev-dependencies.
@@ -29,9 +34,13 @@ serde = { workspace = true, features = ["derive"] }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 portable-pty = "0.9.0"
+toml = "0.8"
+which = "4.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-toml = "0.8"
 nexus-dispatch = { workspace = true }
 
 [[bin]]

@@ -18,10 +18,10 @@ import {
   useArchiveThread,
   useChannelView,
   useDeleteThread,
-  useMembers,
   useRenameThread,
   useRemoveThreadMember,
   useRoster,
+  useThreadCandidates,
 } from "@modules/pane";
 import { ContextPanelContent } from "@modules/shell";
 import { cn } from "@shared/ui";
@@ -34,12 +34,9 @@ function ChannelRoute() {
   const { members } = useRoster(channel);
   const navigate = useNavigate();
 
-  // Addable = the directory minus who's already in the thread.
-  const directory = useMembers();
-  const present = new Set(members.map((m) => m.name));
-  const candidates = (directory.data ?? [])
-    .map((m) => m.name)
-    .filter((n) => !present.has(n));
+  // Addable = the directory minus who's already in the thread (remote `name@node` agents
+  // carry their node and reachability).
+  const candidates = useThreadCandidates(channel);
 
   const addMember = useAddThreadMember();
   const removeMember = useRemoveThreadMember();
@@ -77,8 +74,11 @@ function ChannelRoute() {
         <MembersContext
           members={members}
           candidates={candidates}
-          onAdd={(member) => addMember.mutate({ thread: channel, member })}
-          onRemove={(member) => removeMember.mutate({ thread: channel, member })}
+          onAdd={(member) => addMember.mutateAsync({ thread: channel, member })}
+          onRemove={(member) => removeMember.mutateAsync({ thread: channel, member })}
+          onMessage={(member) => {
+            if (member.agentId) void navigate({ to: "/dm/$agent", params: { agent: member.agentId } });
+          }}
         />
       </ContextPanelContent>
     </>

@@ -24,3 +24,12 @@ fn claude_harness_rejects_generic_revive_tail() {
         "error should explain exact Claude resume requirement: {err}"
     );
 }
+
+#[test]
+fn typed_model_selection_maps_to_native_configuration() {
+    let command = SlashCommand::parse("/model provider/Next").unwrap();
+    assert_eq!(
+        ClaudeHarness.translate_slash_command(&command).unwrap(),
+        SlashCommandAction::QueueModelSwitch,
+    );
+}

@@ -1,6 +1,7 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 
+import { RuntimeSubagentKind } from "@shared/types";
 import { handle } from "./router";
 import { migrateGatewayStore } from "../store/migrations";
 
@@ -284,6 +285,101 @@ describe("public canonical Gateway reads", () => {
     }, deps);
     expect(message.status).toBe(200);
     expect(message.body).toMatchObject({ id: "m_cli" });
+    db.close();
+  });
+
+  it("attaches live daemon subagents to canonical runtime endpoints and fails open on error", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      "INSERT INTO identities VALUES ('a_ada','ada',NULL,'agent','agent','{}',1)",
+      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_live','a_ada','s_live','codex','pty','native',NULL,NULL,'online',2)",
+      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_stopped','a_ada','s_stopped','claude','pty','native',NULL,NULL,'stopped',1)",
+    ], "write");
+    const subagent = {
+      id: "codex-exec-42-99",
+      who: "codex exec",
+      kind: RuntimeSubagentKind.CodexExec,
+      task: "review diff",
+      startedAt: 1795947816000,
+      model: "gpt-5.4",
+      live: true,
+    };
+    const fetchRuntimeSubagents = vi.fn(async () => ({
+      r_live: [subagent],
+      r_stopped: [subagent],
+    }));
+    const caller = { name: "operator", project: "default", sessionId: "s_operator" };
+    const deps = { db: vi.fn(), canonicalDb: () => db, fetchRuntimeSubagents };
+
+    const runtimes = await handle({
+      method: "GET",
+      path: "/api/v1/runtimes",
+      query: { includeStopped: "true" },
+      headers: {},
+      caller,
+    }, deps);
+    expect(runtimes.status).toBe(200);
+    expect(runtimes.body).toMatchObject({
+      runtimes: [
+        { runtimeId: "r_live", subagents: [subagent] },
+        { runtimeId: "r_stopped" },
+      ],
+    });
+    expect(((runtimes.body as { runtimes: Array<Record<string, unknown>> }).runtimes[1])).not.toHaveProperty("subagents");
+
+    const agent = await handle({
+      method: "GET",
+      path: "/api/v1/agents/ada",
+      query: {},
+      headers: {},
+      caller,
+    }, deps);
+    expect(agent.status).toBe(200);
+    expect(agent.body).toMatchObject({
+      agent: {
+        activeRuntime: { runtimeId: "r_live", subagents: [subagent] },
+      },
+      runtimes: [
+        { runtimeId: "r_live", subagents: [subagent] },
+        { runtimeId: "r_stopped" },
+      ],
+    });
+    expect(((agent.body as { runtimes: Array<Record<string, unknown>> }).runtimes[1])).not.toHaveProperty("subagents");
+
+    const members = await handle({
+      method: "GET",
+      path: "/api/v1/members",
+      query: { includeOffline: "true" },
+      headers: {},
+      caller,
+    }, deps);
+    expect(members.status).toBe(200);
+    expect(members.body).toMatchObject([
+      { name: "ada", subagents: [subagent] },
+    ]);
+
+    const failingDeps = {
+      db: vi.fn(),
+      canonicalDb: () => db,
+      fetchRuntimeSubagents: async () => {
+        throw new Error("daemon down");
+      },
+    };
+    const degraded = await handle({
+      method: "GET",
+      path: "/api/v1/agents/ada/runtimes",
+      query: {},
+      headers: {},
+      caller,
+    }, failingDeps);
+    expect(degraded.status).toBe(200);
+    expect(degraded.body).toMatchObject({
+      agentId: "a_ada",
+      runtimes: [{ runtimeId: "r_live" }],
+    });
+    expect(((degraded.body as { runtimes: Array<Record<string, unknown>> }).runtimes[0])).not.toHaveProperty("subagents");
+
     db.close();
   });
 });

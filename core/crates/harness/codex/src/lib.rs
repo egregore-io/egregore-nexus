@@ -6,34 +6,52 @@
 //! ([`register`]). Behavior is identical to the former `nexus-agent::adapter::codex`.
 
 pub mod app_server;
+pub mod exec_worker;
 pub mod executable;
 pub mod harness;
 pub mod headed;
 pub mod remote;
+pub mod setup_screen;
 pub mod skill;
 pub mod storage;
 
-pub use app_server::approvals::{ApprovalHandler, AutoApprove};
+pub use app_server::acp_session::CodexAcpSessionPort;
+pub use app_server::approvals::{ApprovalHandler, AutoApprove, BrokeredApprovals};
 pub use app_server::bridge::{
+    adaptive_resume_timeout_for_rollout_bytes, adaptive_revive_attempt_timeout_for_rollout_bytes,
     latest_rollout_thread_id, BridgeLaunchOptions, CodexBridge, ThreadDiscovered,
+    UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT, ADAPTIVE_RESUME_BASE_TIMEOUT,
+    ADAPTIVE_RESUME_MAX_TIMEOUT,
 };
 pub use app_server::client::CodexAppServerClient;
 pub use app_server::forwarder::{
     notification_thread_identity, route_notification, spawn_codex_forwarder,
-    spawn_codex_forwarder_scoped, spawn_codex_forwarder_with_tool_observations, CodexThreadScope,
-    CodexToolObservationSink, LineageResolver, NotificationRoute, ThreadIdentity,
+    spawn_codex_forwarder_scoped, spawn_codex_forwarder_with_child_observer,
+    spawn_codex_forwarder_with_questions, spawn_codex_forwarder_with_tool_observations,
+    CodexChildEvent, CodexChildObserver, CodexThreadScope, CodexToolObservationSink,
+    LineageResolver, NotificationRoute, ThreadIdentity,
 };
 pub use app_server::jsonrpc::{CodexRpcError, JsonRpc, Notification};
+pub use app_server::policy::CodexPolicy;
+pub use app_server::questions::{CodexQuestionConfig, QuestionPort};
 pub use app_server::supervisor::{BusMcp, CodexAppServer, SupervisorOpts};
 pub use app_server::transport::CodexAppServerTransport;
 pub use app_server::turn_completion::{CodexTurnFailure, CodexTurnTracker, CodexTurnWaitError};
-pub use executable::resolve_codex_executable;
-pub use harness::codex_command;
-pub use harness::CodexAdapter;
+pub use exec_worker::{parse_codex_exec_cmdline, CodexExecWorkerSpec, WORKER_ID_PREFIX};
+pub use executable::{
+    resolve_codex_executable, resolve_codex_executable_in_context, windows_codex_package_subpaths,
+};
+pub use harness::{
+    codex_command, codex_command_in_context, CodexAdapter, CODEX_ACP_ADAPTER_BINARY,
+    CODEX_PATH_ENV, NEXUS_CODEX_BIN_ENV,
+};
 pub use headed::{
     headed_cli_args, headed_cli_args_with_identity, headed_pty_args, headed_pty_args_with_identity,
 };
-pub use remote::{remote_command_with_executable, remote_resume_command_with_executable};
+pub use remote::{
+    remote_command_with_executable, remote_command_with_policy,
+    remote_resume_command_with_executable,
+};
 
 use std::sync::Arc;
 
@@ -68,6 +86,19 @@ impl Harness for CodexHarness {
         ResumeStyle::Sidecar
     }
 
+    fn native_resume_plan(
+        &self,
+        evidence: nexus_harness_core::NativeResumeEvidence<'_>,
+    ) -> Result<nexus_harness_core::NativeResumePlan, nexus_harness_core::HarnessError> {
+        let native_key = nexus_harness_core::select_exact_native_resume_key(evidence)?;
+        Ok(nexus_harness_core::NativeResumePlan {
+            native_key: native_key.into(),
+            // Codex resumes the thread through its app-server sidecar, never TUI argv.
+            argv: Vec::new(),
+            store: nexus_harness_core::NativeResumeStore::OriginalRuntime,
+        })
+    }
+
     fn display_name(&self) -> &'static str {
         "Codex"
     }
@@ -90,6 +121,16 @@ impl Harness for CodexHarness {
             }
             args => Ok(ResolvedTail::passthrough(args)),
         }
+    }
+
+    fn is_resume_or_reuse_tail(&self, args: &[String]) -> bool {
+        // Codex uses `-c` for config overrides and `-s` for `--sandbox`; neither is a resume flag.
+        args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "resume" | "continue" | "--resume" | "--continue"
+            ) || arg.starts_with("--resume=")
+        })
     }
 
     fn headed_cli_command(
@@ -138,7 +179,9 @@ impl Harness for CodexHarness {
         &self,
         command: &SlashCommand,
     ) -> Result<SlashCommandAction, nexus_harness_core::HarnessError> {
-        if command.verb == "compact" && command.args.is_empty() {
+        if command.verb == "model" {
+            Ok(SlashCommandAction::QueueModelSwitch)
+        } else if command.verb == "compact" && command.args.is_empty() {
             Ok(SlashCommandAction::NativeCompact)
         } else {
             Err(nexus_harness_core::HarnessError::UnsupportedSlashCommand {

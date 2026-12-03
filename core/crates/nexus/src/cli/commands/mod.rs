@@ -24,6 +24,7 @@ pub mod resume;
 pub mod send;
 pub mod source;
 pub mod terminal_client;
+pub(crate) mod terminal_viewport;
 pub mod threads;
 pub mod update;
 pub mod webconsole;

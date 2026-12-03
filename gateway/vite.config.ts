@@ -1,4 +1,5 @@
 /// <reference types="vitest/config" />
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import tailwindcss from "@tailwindcss/vite";
@@ -76,6 +77,43 @@ function gatewayDiscoveryPlugin(port: number): Plugin {
   return {
     name: "nexus-gateway-discovery",
     configureServer(server) {
+      const key = Symbol.for("nexus.gateway.socketLocality");
+      const g = globalThis as Record<symbol, unknown>;
+      if (!g[key]) {
+        g[key] = new AsyncLocalStorage();
+      }
+      const storage = g[key] as AsyncLocalStorage<{
+        remoteAddress: string | null;
+        forwarded: boolean;
+      }>;
+      server.middlewares.use((req, res, next) => {
+        const forwarded = [
+          "x-forwarded-for",
+          "forwarded",
+          "x-real-ip",
+          "x-forwarded-host",
+          "x-forwarded-proto",
+          "via",
+        ].some((name) => req.headers[name] !== undefined);
+        const remoteAddress = req.socket?.remoteAddress ?? null;
+        const hasLocalIpc =
+          req.headers["x-nexus-local-ipc-token"] !== undefined ||
+          req.headers["x-nexus-client-key"] !== undefined;
+        if (hasLocalIpc && (forwarded || !isLoopbackSocketAddr(remoteAddress))) {
+          res.statusCode = 401;
+          res.setHeader("content-type", "application/json");
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "unauthorized",
+                message: "local IPC auth is only permitted over a direct loopback socket",
+              },
+            }),
+          );
+          return;
+        }
+        storage.run({ remoteAddress, forwarded }, () => next());
+      });
       server.httpServer?.once("listening", async () => {
         try {
           record = await writeGatewayDiscovery({
@@ -95,4 +133,12 @@ function gatewayDiscoveryPlugin(port: number): Plugin {
       });
     },
   };
+}
+
+function isLoopbackSocketAddr(address: string | null): boolean {
+  if (!address) return false;
+  const cleaned = address.trim().split("%", 1)[0]?.toLowerCase() ?? "";
+  if (cleaned === "::1") return true;
+  const ipv4 = cleaned.startsWith("::ffff:") ? cleaned.slice("::ffff:".length) : cleaned;
+  return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ipv4);
 }

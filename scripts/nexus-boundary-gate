@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Enforce the harness isolation boundary: concrete harness knowledge (claude,
-# codex, opencode, hermes) belongs in core/crates/harness/* behind the
+# codex, opencode, hermes, agy, antigravity) belongs in core/crates/harness/* behind the
 # nexus-harness-core traits. Grandfathered offenders are recorded as
 # shrink-only ceilings in scripts/nexus-boundary-gate.allow.
 set -euo pipefail
@@ -76,7 +76,7 @@ check_counts() {
 # structural and exempt.
 scan_deps() {
   rg --color never --count-matches \
-    -e 'nexus-harness-(claude|codex)' \
+    -e 'nexus-harness-(claude|codex|antigravity|agy)' \
     -e 'crates/harness/' \
     --glob 'Cargo.toml' \
     --glob '!core/Cargo.toml' \
@@ -90,7 +90,7 @@ scan_deps() {
 # and are exempt.
 scan_names() {
   rg --color never --count-matches --ignore-case \
-    -e '\b(claude|codex|opencode|hermes)\b' \
+    -e '\b(claude|codex|opencode|hermes|agy|antigravity)\b' \
     --glob '*.rs' \
     --glob '!core/crates/harness/**' \
     --glob '!**/tests/**' \

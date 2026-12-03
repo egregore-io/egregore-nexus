@@ -1,0 +1,567 @@
+//! Launch-local Hermes gateway profile generation and embedded Python platform plugin sources.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nexus_agent::adapter::hermes::{native, skill::install_bus_skill_in_home};
+use nexus_common::NexusError;
+use nexus_contracts::ids::SessionId;
+
+/// Files and socket metadata for one launch-local Hermes gateway profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HermesGatewayProfile {
+    pub home: PathBuf,
+    /// Machine Hermes root used as the source for provider config and Hermes' global auth fallback.
+    pub source_home: PathBuf,
+    pub bridge_socket: PathBuf,
+    pub bridge_token: String,
+    /// Daemon-assigned bus name surfaced to Hermes in the launch-local platform prompt.
+    pub nexus_name: String,
+    /// Daemon-owned session id surfaced beside the bus name so Hermes can verify with `whoami`.
+    pub session_id: SessionId,
+}
+
+/// Write an isolated Hermes profile with the Nexus platform plugin enabled.
+pub fn write_hermes_gateway_profile(profile: &HermesGatewayProfile) -> Result<(), NexusError> {
+    let plugin_dir = profile.home.join("plugins/nexus");
+    fs::create_dir_all(&plugin_dir)
+        .map_err(|e| NexusError::Store(format!("create Hermes plugin dir: {e}")))?;
+    fs::write(
+        profile.home.join("config.yaml"),
+        hermes_config_yaml(&profile.source_home)?,
+    )
+    .map_err(|e| NexusError::Store(format!("write Hermes config.yaml: {e}")))?;
+    install_bus_skill_in_home(&profile.home)
+        .map_err(|e| NexusError::Store(format!("install Hermes nexus-bus skill: {e}")))?;
+    fs::write(plugin_dir.join("plugin.yaml"), PLUGIN_YAML)
+        .map_err(|e| NexusError::Store(format!("write Hermes plugin.yaml: {e}")))?;
+    fs::write(plugin_dir.join("__init__.py"), plugin_init(profile))
+        .map_err(|e| NexusError::Store(format!("write Hermes __init__.py: {e}")))?;
+    fs::write(plugin_dir.join("adapter.py"), PLUGIN_ADAPTER)
+        .map_err(|e| NexusError::Store(format!("write Hermes adapter.py: {e}")))?;
+    fs::write(plugin_dir.join("bridge_client.py"), PLUGIN_BRIDGE_CLIENT)
+        .map_err(|e| NexusError::Store(format!("write Hermes bridge_client.py: {e}")))?;
+    let hook = profile.home.join("hooks/nexus-model");
+    fs::create_dir_all(&hook)
+        .map_err(|e| NexusError::Store(format!("create native model hook: {e}")))?;
+    fs::write(
+        hook.join("HOOK.yaml"),
+        "name: nexus-model\nevents: [agent:start, agent:end, 'session:compress']\n",
+    )
+    .map_err(|e| NexusError::Store(format!("write native model manifest: {e}")))?;
+    fs::write(hook.join("handler.py"), native::MODEL_HOOK_SOURCE)
+        .map_err(|e| NexusError::Store(format!("write native model hook: {e}")))?;
+    Ok(())
+}
+
+fn hermes_config_yaml(source_home: &Path) -> Result<String, NexusError> {
+    let inherited = inherited_hermes_config_yaml(source_home)?;
+    Ok(format!(
+        r#"# Nexus-managed Hermes profile; regenerated on launch.
+{inherited}plugins:
+  enabled: [nexus]
+platforms:
+  nexus:
+    enabled: true
+approvals:
+  mode: off
+"#
+    ))
+}
+
+fn inherited_hermes_config_yaml(source_home: &Path) -> Result<String, NexusError> {
+    let source_config = source_home.join("config.yaml");
+    if !source_config.is_file() {
+        return Ok(String::new());
+    }
+    let raw = fs::read_to_string(&source_config)
+        .map_err(|e| NexusError::Store(format!("read Hermes source config.yaml: {e}")))?;
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&raw)
+        .map_err(|e| NexusError::Store(format!("parse Hermes source config.yaml: {e}")))?;
+    let Some(mapping) = parsed.as_mapping() else {
+        return Ok(String::new());
+    };
+    let mut inherited = serde_yaml::Mapping::new();
+    for key in [
+        "model",
+        "providers",
+        "custom_providers",
+        "fallback_providers",
+        "credential_pool_strategies",
+        "provider_routing",
+    ] {
+        let yaml_key = serde_yaml::Value::String(key.to_string());
+        if let Some(value) = mapping.get(&yaml_key) {
+            inherited.insert(yaml_key, value.clone());
+        }
+    }
+    if inherited.is_empty() {
+        return Ok(String::new());
+    }
+    let rendered = serde_yaml::to_string(&inherited)
+        .map_err(|e| NexusError::Store(format!("render Hermes inherited config: {e}")))?;
+    Ok(rendered.trim_start_matches("---\n").to_string())
+}
+
+fn plugin_init(profile: &HermesGatewayProfile) -> String {
+    let hint = format!(
+        "You are {} (session {}). Never sign messages as anyone else. If unsure, use the launch-pinned Nexus CLI to run `nexus whoami`. You are connected to the local Nexus bus. Plain final responses are observation-only and are never delivered to the sender. When an inbound <nexus-batch> explicitly requests a reply, use the Nexus bus skill exactly once to reply, DM, or post to the supplied destination, then finish locally. Do not send anything for traffic that does not request a response.",
+        profile.nexus_name, profile.session_id.0
+    );
+    let hint_literal =
+        serde_json::to_string(&hint).expect("platform hint string should serialize to JSON");
+    format!(
+        r#"from .adapter import NexusAdapter
+import os
+
+def register(ctx):
+    os.environ.setdefault("NEXUS_ALLOW_ALL_USERS", "true")
+    os.environ.setdefault("NEXUS_HOME_CHANNEL", "nexus")
+    ctx.register_platform(
+        name="nexus",
+        label="Nexus",
+        adapter_factory=lambda cfg: NexusAdapter(cfg),
+        check_fn=lambda: True,
+        allow_all_env="NEXUS_ALLOW_ALL_USERS",
+        platform_hint={hint_literal},
+        emoji="◈",
+        max_message_length=8000,
+    )
+"#
+    )
+}
+
+const PLUGIN_YAML: &str = r#"name: nexus
+label: Nexus
+kind: platform
+version: 0.1.0
+description: Connect Hermes gateway sessions to the local Nexus daemon.
+author: Egregore
+"#;
+
+const PLUGIN_ADAPTER: &str = r#"from __future__ import annotations
+import asyncio, uuid
+from typing import Any, Optional
+from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
+from gateway.config import Platform, PlatformConfig
+from .bridge_client import get_client
+
+class NexusAdapter(BasePlatformAdapter):
+    def __init__(self, config: PlatformConfig) -> None:
+        super().__init__(config, Platform("nexus"))
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._client = get_client()
+        self._startup_ready = asyncio.Event()
+        self._model_options = {}
+        self._startup_task: Optional[asyncio.Task] = None
+
+    async def connect(self, is_reconnect: bool = False) -> bool:
+        self._loop = asyncio.get_running_loop()
+        self._startup_ready.clear()
+        self._client.start(self._on_incoming)
+        self._startup_task = asyncio.create_task(self._wait_for_startup_settlement())
+        self._mark_connected()
+        return True
+
+    async def disconnect(self) -> None:
+        if self._startup_task is not None:
+            self._startup_task.cancel()
+            self._startup_task = None
+        self._client.close()
+        self._mark_disconnected()
+
+    def _gateway_startup_is_busy(self) -> bool:
+        # Hermes can auto-resume an interrupted turn after its platform adapter connects. During
+        # that window BasePlatformAdapter has a one-message pending slot: feeding a Nexus turn into
+        # it can replace an earlier turn before either reaches model context. Keep the turn on the
+        # lossless Nexus bridge until startup restore and its adapter-owned processing task settle.
+        handler_owner = getattr(self._message_handler, "__self__", None)
+        restoring = bool(getattr(handler_owner, "_startup_restore_in_progress", False))
+        return restoring or bool(self._active_sessions)
+
+    async def _wait_for_startup_settlement(self) -> None:
+        while self._gateway_startup_is_busy():
+            await asyncio.sleep(0.05)
+        # Require a stable idle observation. The startup restore task and its adapter task are
+        # scheduled independently in Hermes, so a single idle sample can fall between them.
+        await asyncio.sleep(0.10)
+        while self._gateway_startup_is_busy():
+            await asyncio.sleep(0.05)
+        self._startup_ready.set()
+        await self._publish_model_catalog()
+
+    async def _publish_model_catalog(self) -> None:
+        def configured_catalog():
+            from gateway.run import _load_gateway_config
+            from hermes_cli.config import get_compatible_custom_providers
+            from hermes_cli.providers import custom_provider_slug
+            options = []
+            for row in get_compatible_custom_providers(_load_gateway_config()) or []:
+                name, model = row.get("name"), row.get("model")
+                if isinstance(name, str) and isinstance(model, str) and name and model:
+                    options.append({
+                        "provider": custom_provider_slug(name),
+                        "model": model,
+                        "efforts": [],
+                        "supports_reasoning": None,
+                    })
+            return options[:512]
+
+        def read_catalog():
+            from agent.models_dev import get_model_capabilities
+            from gateway.run import _load_gateway_config
+            from hermes_cli.config import get_compatible_custom_providers
+            from hermes_cli.model_switch import list_picker_providers
+            config = _load_gateway_config()
+            selected = config.get("model") or {}
+            if not isinstance(selected, dict):
+                return []
+            providers = list_picker_providers(
+                current_provider=selected.get("provider", ""),
+                current_base_url=selected.get("base_url", ""),
+                current_model=selected.get("default", ""),
+                user_providers=config.get("providers"),
+                custom_providers=get_compatible_custom_providers(config),
+                max_models=40,
+            )
+            if not isinstance(providers, list):
+                return []
+            options = []
+            for provider in providers:
+                for model in provider.get("models") or []:
+                    slug = provider.get("slug")
+                    if not isinstance(model, str) or not isinstance(slug, str):
+                        continue
+                    capabilities = get_model_capabilities(slug, model)
+                    supports_reasoning = (
+                        getattr(capabilities, "supports_reasoning", None)
+                        if capabilities is not None
+                        else None
+                    )
+                    if not isinstance(supports_reasoning, bool):
+                        supports_reasoning = None
+                    efforts = ["none", "minimal", "low", "medium", "high", "xhigh"] if supports_reasoning is True else []
+                    options.append({
+                        "provider": slug,
+                        "model": model,
+                        "efforts": efforts,
+                        "supports_reasoning": supports_reasoning,
+                    })
+            return options[:512]
+
+        self._published_models = {}
+        for read in (configured_catalog, read_catalog):
+            try:
+                installed = await asyncio.to_thread(read)
+                for row in installed:
+                    name = row["provider"], row["model"]
+                    self._published_models[name] = row
+                if self._published_models:
+                    options = list(self._published_models.values())[:512]
+                    self._model_options = {(row["provider"], row["model"]): row["efforts"] for row in options}
+                    self._client.model_catalog(options)
+            except Exception:
+                continue
+
+    async def send(self, chat_id: str, content: str, reply_to: Any = None, metadata: Any = None) -> SendResult:
+        self._client.agent_update("text", {"text": content})
+        return SendResult(success=True, message_id=uuid.uuid4().hex)
+
+    async def edit_message(self, chat_id: str, message_id: str, content: str, finalize: bool = False) -> SendResult:
+        self._client.agent_update("text", {"text": content, "message_id": message_id, "finalize": finalize})
+        if finalize:
+            self._client.agent_update("turn_end", {"reason": "gateway_stream_complete", "message_id": message_id})
+        return SendResult(success=True, message_id=message_id)
+
+    async def get_chat_info(self, chat_id: str) -> dict:
+        return {"name": "Nexus", "type": "dm"}
+
+    def _on_incoming(self, msg: dict) -> None:
+        loop = self._loop
+        if loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self._inject(msg), loop)
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        # Hermes has removed this event from its platform queue and is about to
+        # build/run the agent turn. This is the transport settlement boundary.
+        if event.message_id:
+            self._client.processing_started(event.message_id, event.text)
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
+        # BasePlatformAdapter.handle_message returns as soon as it schedules the
+        # background turn. Acking that future lets the next Nexus message interrupt
+        # Hermes while it is still generating. This hook is the real turn boundary:
+        # it runs after model processing and final platform delivery have settled.
+        if event.message_id:
+            self._client.delivered(event.message_id)
+            try:
+                runner = getattr(self._message_handler, "__self__", None)
+                session_key = runner._session_key_for_source(event.source)
+                row = runner.session_store._entries.get(session_key)
+                root = getattr(row, "session_id", None)
+                if isinstance(root, str) and root:
+                    self._client.model_binding(root)
+                    context, quota = self._sample_telemetry(runner, session_key, row)
+                    self._client.telemetry(root, context, quota)
+            except Exception:
+                pass
+
+    def _sample_telemetry(self, runner: Any, session_key: str, row: Any) -> tuple[Any, Any]:
+        import math
+
+        def _pos_int(value: Any) -> Optional[int]:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+        def _nonneg_int(value: Any) -> Optional[int]:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+        def _finite_num(value: Any) -> Optional[float]:
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                return float(value)
+            return None
+
+        agent = None
+        cache = getattr(runner, "_agent_cache", None)
+        cache_lock = getattr(runner, "_agent_cache_lock", None)
+        if cache is not None:
+            if cache_lock is not None:
+                with cache_lock:
+                    cached = cache.get(session_key)
+            else:
+                cached = cache.get(session_key)
+            agent = cached[0] if isinstance(cached, tuple) and cached else cached
+
+        compressor = getattr(agent, "context_compressor", None) if agent is not None else None
+        used = _pos_int(getattr(compressor, "last_prompt_tokens", None))
+        if used is None:
+            used = _pos_int(getattr(row, "last_prompt_tokens", None))
+        capacity = _pos_int(getattr(compressor, "context_length", None))
+        reserve = _pos_int(getattr(compressor, "max_tokens", None))
+
+        context = None
+        if used is not None or capacity is not None:
+            context = {}
+            if used is not None:
+                context["used_tokens"] = used
+            if capacity is not None:
+                context["effective_capacity_tokens"] = capacity
+            if reserve is not None:
+                context["output_reserve_tokens"] = reserve
+
+        quota = None
+        get_rl = getattr(agent, "get_rate_limit_state", None) if agent is not None else None
+        rl = get_rl() if callable(get_rl) else None
+        if rl is not None and getattr(rl, "has_data", False):
+            windows = []
+            for attr, win_id, units, secs in (
+                ("requests_min", "requests_1m", "requests", 60),
+                ("requests_hour", "requests_1h", "requests", 3600),
+                ("tokens_min", "tokens_1m", "tokens", 60),
+                ("tokens_hour", "tokens_1h", "tokens", 3600),
+            ):
+                bucket = getattr(rl, attr, None)
+                if bucket is None:
+                    continue
+                limit = _pos_int(getattr(bucket, "limit", None))
+                remaining = _nonneg_int(getattr(bucket, "remaining", None))
+                if limit is None or remaining is None:
+                    continue
+                entry: dict[str, Any] = {
+                    "window_id": win_id,
+                    "units": units,
+                    "limit": limit,
+                    "remaining": remaining,
+                    "window_seconds": secs,
+                }
+                b_cap = _finite_num(getattr(bucket, "captured_at", None))
+                b_reset = _finite_num(getattr(bucket, "reset_seconds", None))
+                if b_cap is not None and b_cap > 0 and b_reset is not None and b_reset >= 0:
+                    entry["resets_at_ms"] = int((b_cap + b_reset) * 1000)
+                windows.append(entry)
+            if windows:
+                raw_provider = getattr(rl, "provider", None) or getattr(agent, "provider", None) or "hermes"
+                provider = raw_provider.strip() if isinstance(raw_provider, str) else "hermes"
+                provider = (provider or "hermes")[:128]
+                quota = {"provider": provider, "windows": windows}
+                captured_at = _finite_num(getattr(rl, "captured_at", None))
+                if captured_at is not None and captured_at > 0:
+                    quota["captured_at_ms"] = int(captured_at * 1000)
+
+        return context, quota
+
+    async def _inject(self, msg: dict) -> None:
+        await self._startup_ready.wait()
+        source = self.build_source(chat_id="nexus", chat_name="Nexus", chat_type="dm", user_id="nexus", user_name="Nexus")
+        if msg.get("t") == "model_config":
+            await self._apply_model_configuration(source, msg)
+            return
+        await self.handle_message(MessageEvent(text=msg.get("text") or "", message_type=MessageType.TEXT, source=source, message_id=msg.get("id")))
+
+    async def _apply_model_configuration(self, source, msg: dict) -> None:
+        import re
+        runner = getattr(self._message_handler, "__self__", None)
+        root = msg.get("sessionId")
+        provider, model, effort = msg.get("provider"), msg.get("model"), msg.get("effort")
+        def token(value):
+            return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_:./@][a-zA-Z0-9_:./@-]{0,191}", value)
+        def same_session():
+            row = runner.session_store._entries.get(session_key)
+            return getattr(row, "session_id", None) == root
+        outcome = "rejected_before_write"
+        try:
+            if not runner or not root or not token(model) or not token(provider):
+                return
+            offered = self._model_options.get((provider, model))
+            if offered is None or (effort is not None and effort not in offered):
+                return
+            session_key = runner._session_key_for_source(source)
+            if not same_session() or self._gateway_startup_is_busy():
+                return
+            command = f"/model {model} --session --provider {provider}"
+            event = MessageEvent(text=command, message_type=MessageType.TEXT, source=source)
+            outcome = "outcome_unknown"
+            await runner._handle_model_command(event)
+            configured = runner._session_model_overrides.get(session_key, {})
+            if not same_session() or configured.get("model") != model or configured.get("provider") != provider:
+                return
+            if effort is not None:
+                outcome = "model_configured_effort_unconfirmed"
+                reasoning = MessageEvent(text=f"/reasoning {effort}", message_type=MessageType.TEXT, source=source)
+                await runner._handle_reasoning_command(reasoning)
+                flags = runner._resolve_session_reasoning_config(source=source, session_key=session_key) or {}
+                if effort == "none":
+                    if flags.get("enabled") is not False:
+                        return
+                elif flags.get("effort") != effort:
+                    return
+            outcome = "configured" if same_session() else "outcome_unknown"
+        except Exception:
+            pass
+        finally:
+            if outcome == "model_configured_effort_unconfirmed":
+                try:
+                    if not same_session():
+                        outcome = "outcome_unknown"
+                except Exception:
+                    outcome = "outcome_unknown"
+            self._client.model_config_result(msg.get("requestId"), root, outcome)
+
+"#;
+
+const PLUGIN_BRIDGE_CLIENT: &str = r#"from __future__ import annotations
+import json, os, socket, threading, time
+from typing import Callable, Optional
+
+class BridgeClient:
+    def __init__(self, endpoint: str, token: str) -> None:
+        self._endpoint = endpoint
+        self._token = token
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._reader: Optional[threading.Thread] = None
+        self._on_incoming: Optional[Callable[[dict], None]] = None
+
+    def start(self, on_incoming: Callable[[dict], None]) -> None:
+        self._on_incoming = on_incoming
+        if self._reader is None:
+            self._reader = threading.Thread(target=self._run, name="nexus-bridge", daemon=True)
+            self._reader.start()
+
+    def _run(self) -> None:
+        buf = b""
+        while not self._stop.is_set():
+            if self._sock is None:
+                self._connect()
+                if self._sock is None:
+                    continue
+                self._send({"t": "subscribe"})
+            try:
+                data = self._sock.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                with self._lock:
+                    self._sock = None
+                continue
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    continue
+                if frame.get("t") in ("incoming", "model_config") and self._on_incoming:
+                    self._on_incoming(frame)
+
+    def _connect(self) -> None:
+        while not self._stop.is_set():
+            try:
+                endpoint = self._endpoint
+                if endpoint.startswith("tcp://"):
+                    host, port = endpoint.removeprefix("tcp://").rsplit(":", 1)
+                    s = socket.create_connection((host, int(port)))
+                else:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(endpoint)
+                with self._lock:
+                    self._sock = s
+                return
+            except OSError:
+                time.sleep(1.0)
+
+    def _send(self, frame: dict) -> None:
+        frame["token"] = self._token
+        data = (json.dumps(frame) + "\n").encode()
+        with self._lock:
+            if self._sock is None:
+                return
+            try:
+                self._sock.sendall(data)
+            except OSError:
+                self._sock = None
+
+    def model_catalog(self, options: list) -> None:
+        self._send({"t": "model_catalog", "options": options})
+
+    def model_binding(self, root: str) -> None:
+        self._send({"t": "model_binding", "sessionId": root})
+
+    def telemetry(self, root: str, context: Optional[dict], quota: Optional[dict]) -> None:
+        self._send({"t": "telemetry", "sessionId": root, "context": context, "quota": quota})
+
+    def model_config_result(self, request_id: int, root: str, outcome: str) -> None:
+        self._send({"t": "model_config_result", "requestId": request_id, "sessionId": root, "outcome": outcome})
+
+    def delivered(self, msg_id: str) -> None:
+        self._send({"t": "delivered", "id": msg_id})
+
+    def processing_started(self, msg_id: str, text: str) -> None:
+        self._send({"t": "processing_started", "id": msg_id, "text": text})
+
+    def agent_update(self, kind: str, data: dict) -> None:
+        self._send({"t": "agent_update", "kind": kind, "data": data})
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+
+_client: Optional[BridgeClient] = None
+
+def get_client() -> BridgeClient:
+    global _client
+    if _client is None:
+        endpoint = os.environ["NEXUS_HERMES_BRIDGE_SOCKET"]
+        token = os.environ["NEXUS_HERMES_BRIDGE_TOKEN"]
+        _client = BridgeClient(endpoint, token)
+    return _client
+"#;

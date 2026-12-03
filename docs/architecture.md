@@ -153,6 +153,18 @@ transport with an explicit bypass, while `required` rejects new canonical sends.
 
 ### Projection delivery policy
 
+The retained managed purge task emits an exact `identity.removed` projection from
+its committed identity receipt, before fallible transport cleanup. A later cleanup
+or settlement error still fails the RPC but cannot erase that confirmed fact.
+Selection changes and unavailable/uncertain commits authorize no removal; the
+standalone legacy path has no exact receipt and cannot project a name prelookup. Gateway
+application removes that identity and its runtime descriptors in one transaction,
+retaining product message history. A post-commit fleet resync wakes mounted Lens
+rosters without advancing their daemon fleet cursor. Runtime stop/eviction alone
+does not delete an identity. Once applied, the removal survives Gateway restart;
+this follows the ordinary projection delivery/gap policy, not a new durable daemon
+outbox or a guarantee that an unconsumed event survives daemon failure.
+
 Buffered mode is the default:
 
 - projection facts remain in a bounded in-memory daemon outbox until acknowledged;
@@ -238,6 +250,22 @@ The Gateway owns all remote and browser-facing controls:
 Remote trust is never inferred from a request header alone. Running local mode on a non-loopback
 interface is an explicit operator decision.
 
+## Headed Codex questions
+
+The daemon offers synchronous Codex questions as ACP forms. The default offer has no Nexus
+deadline. When Codex closes a question, Nexus retires its offer without writing a response to Codex.
+
+`acp.request.settled` and late-reply conflicts report `dismissed` with `resolvedBy: "native"` for
+every native closure. Codex's `serverRequest/resolved` carries only IDs and no cause, so elapsed
+time, the absence of observed keys and an absent or empty answers map only correlate with its TUI
+timer and are never promoted to a timeout. `expired` with `resolvedBy: "timeout"` would need a
+causally specific native timer signal, which Codex does not provide today.
+
+Native settlements include `nativeEvidence` in the settlement, late-reply conflict, and decision
+audit. It carries tracker continuity, a nullable key-input flag, a nullable empty-answers flag,
+and elapsed milliseconds. Terminal-generated reports are excluded from key evidence. Evidence
+is limited to these four fields.
+
 ## Contract boundary
 
 `core/crates/nexus-contracts` is the source of truth for requests, responses, errors, and events.
@@ -264,3 +292,12 @@ scripts/check architecture
 - [ACP activity pass-through](acp-passthrough.md)
 - [Adding a harness](adding-a-harness.md)
 - [Distribution](distribution.md)
+
+## Explicit agent resume identity
+
+`nexus resume` carries the exact resolved canonical Nexus session ID through the durable
+`harness.revive` command. It reuses the existing explicit two-stage lifecycle, stored native
+conversation and transport; a fresh-launch heuristic cannot select or replace that identity.
+Native IDs remain provider fields. Ordinary fresh launch/import generations remain separate.
+See [the agent lifecycle contract](contracts/agent-lifecycle.md) for operator authorization,
+fail-closed conversation handling and the T-795/T-663 follow-up boundaries.

@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { cp, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DEFAULT_PORT = 4100;
@@ -30,25 +32,35 @@ process.on("unhandledRejection", (error) => {
 
 const apiOnly = process.argv.includes("--api-only") || truthy(process.env.NEXUS_GATEWAY_API_ONLY);
 const discoveryMode = resolveDiscoveryMode(apiOnly);
-const port = await resolvePort();
-const host = clean(process.env.HOST) ?? clean(process.env.NEXUS_GATEWAY_BIND) ?? "127.0.0.1";
-const runner = apiOnly
-  ? await startApiOnlyGateway(port, host)
-  : await startPackagedGateway(port, host);
-
-await waitForGateway(port);
-const discoveryRecord = discoveryMode === "write"
-  ? await writeGatewayDiscovery(port, process.pid, host)
-  : undefined;
-
-runner.onExit((code, signal) => {
-  void cleanupAndExit(code, signal);
-});
-
+// Own termination from startup onward, including while discovery is being published.
+let stopping = false;
+const readiness = new AbortController();
+let publication;
+const acquiring = startGateway();
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    void cleanupAndExit(0, signal);
-  });
+  process.on(signal, () => { void cleanupAndExit(); });
+}
+try {
+  const { port, host } = await acquiring;
+  if (!stopping) await waitForGateway(port, readiness);
+  if (!stopping && discoveryMode === "write") {
+    publication = writeGatewayDiscovery(port, process.pid, host);
+    await publication;
+  }
+} catch (error) {
+  if (!stopping) {
+    console.error(error);
+    await cleanupAndExit(1);
+  }
+}
+
+async function startGateway() {
+  const port = await resolvePort();
+  const host = clean(process.env.HOST) ?? clean(process.env.NEXUS_GATEWAY_BIND) ?? "127.0.0.1";
+  const runner = apiOnly
+    ? await startApiOnlyGateway(port, host)
+    : await startPackagedGateway(port, host);
+  return { runner, port, host };
 }
 
 async function startApiOnlyGateway(port, host) {
@@ -63,16 +75,14 @@ async function startApiOnlyGateway(port, host) {
   const sockets = new Set();
   server.on("connection", (socket) => trackSocket(sockets, socket));
   server.on("upgrade", (_request, socket) => trackSocket(sockets, socket));
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, resolve);
-  });
+  try {
+    await listen(server, port, host);
+  } catch (error) {
+    await server.shutdown();
+    throw error;
+  }
   process.stdout.write(`Nexus headless gateway listening on http://${host}:${port}\n`);
   return {
-    pid: process.pid,
-    onExit() {
-      // API-only mode owns the listener in this process.
-    },
     async stop() {
       const shutdown = server.shutdown();
       let timedOut = false;
@@ -90,14 +100,24 @@ async function startApiOnlyGateway(port, host) {
   };
 }
 
+function listen(server, port, host) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
 // Packaged mode serves a run-scoped snapshot because deploys rebuild `dist/` in place
 // while Node resolves hashed asset imports lazily. API-only mode uses its dedicated
 // headless entrypoint and does not read the client build.
 async function snapshotDistForRun() {
   const dir = join(FRONTEND_DIR, `.dist-run-${process.pid}`);
   await rm(dir, { recursive: true, force: true });
-  await cp(join(FRONTEND_DIR, "dist"), dir, { recursive: true });
   runDistDir = dir;
+  await cp(join(FRONTEND_DIR, "dist"), dir, { recursive: true });
   return dir;
 }
 
@@ -120,52 +140,85 @@ async function startPackagedGateway(port, host) {
     );
   }
   const {
+    attachGatewayRecording,
     attachHeadlessGatewayWs,
     closeSharedDaemonPushConnector,
+    closeSharedHookDecisionsClient,
+    closeGatewayStore,
+    gatewayAcpOptions,
     guardGatewayBrowserRequest,
+    releaseGatewayHotCacheBootstrap,
+    sessionFanout,
+    startGatewayHotCache,
     startGatewayHookService,
+    startGatewayOutboundFanout,
     startGatewayProjectionService,
+    stopGatewayHotCache,
     stopGatewayHookService,
     stopGatewayProjectionService,
   } = await import(pathToFileURL(projectionBundle).href);
-  const hooks = await startGatewayHookService();
+  // Start ONE shared 1 GiB HotCacheStore with persisted cursor pre-hydration and a bootstrap
+  // pruning barrier so no fast consumer can unlink closed chunks before slower consumers register.
+  const hotCache = await startGatewayHotCache({ pausePruningUntilReady: true });
+  let hooks;
+  let server;
+  let wsAttachment;
+  let recording;
+  const sockets = new Set();
+
+  async function stop() {
+    const results = await Promise.allSettled([
+      recording?.stop(),
+      wsAttachment?.shutdown(),
+      server?.listening && closeHttpServerWithDeadline(server, sockets, GATEWAY_CLOSE_TIMEOUT_MS),
+    ]);
+    sessionFanout.stopIntake();
+    try {
+      await sessionFanout.detachHotCache();
+    } finally {
+      try {
+        await stopGatewayProjectionService();
+      } finally {
+        try {
+          await stopGatewayHookService();
+        } finally {
+          try {
+            await stopGatewayHotCache();
+          } finally {
+            closeSharedDaemonPushConnector();
+            closeSharedHookDecisionsClient?.();
+            await closeGatewayStore();
+          }
+        }
+      }
+    }
+    const failure = results.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+
   try {
-    await startGatewayProjectionService({
-      afterReceipt: (event) => hooks.afterReceipt(event),
+    hooks = await startGatewayHookService();
+    await startGatewayOutboundFanout(hooks, hotCache);
+    await startGatewayProjectionService({ afterReceipt: (event) => hooks.afterReceipt(event) });
+    const distDir = await snapshotDistForRun();
+    servingClientDir = join(distDir, "client");
+    const handler = await loadPackagedServerHandler(join(distDir, "server/server.js"));
+    const guardedHandler = (request) => guardGatewayBrowserRequest(request, handler);
+    server = createHttpServer((req, res) => {
+      void runWithSocketLocality(req, () => handlePackagedRequest(guardedHandler, req, res));
     });
+    server.on("connection", (socket) => trackSocket(sockets, socket));
+    server.on("upgrade", (_req, socket) => trackSocket(sockets, socket));
+    wsAttachment = await attachHeadlessGatewayWs(server, { fetchHandler: guardedHandler, acp: await gatewayAcpOptions() });
+    recording = attachGatewayRecording(server);
+    releaseGatewayHotCacheBootstrap();
+    await listen(server, port, host);
   } catch (error) {
-    await stopGatewayHookService();
-    closeSharedDaemonPushConnector();
+    await stop();
     throw error;
   }
-  const distDir = await snapshotDistForRun();
-  servingClientDir = join(distDir, "client");
-  const handler = await loadPackagedServerHandler(join(distDir, "server/server.js"));
-  const guardedHandler = (request) => guardGatewayBrowserRequest(request, handler);
-  const sockets = new Set();
-  const server = createHttpServer((req, res) => {
-    void handlePackagedRequest(guardedHandler, req, res);
-  });
-  server.on("connection", (socket) => trackSocket(sockets, socket));
-  server.on("upgrade", (_req, socket) => trackSocket(sockets, socket));
-  await attachHeadlessGatewayWs(server, { fetchHandler: guardedHandler });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, resolve);
-  });
   process.stdout.write(`Nexus packaged gateway listening on http://${host}:${port}\n`);
-  return {
-    pid: process.pid,
-    onExit() {
-      // The packaged gateway is this process; there is no child exit to mirror.
-    },
-    async stop() {
-      await closeHttpServerWithDeadline(server, sockets, GATEWAY_CLOSE_TIMEOUT_MS);
-      await stopGatewayProjectionService();
-      await stopGatewayHookService();
-      closeSharedDaemonPushConnector();
-    },
-  };
+  return { stop };
 }
 
 async function closeHttpServerWithDeadline(server, sockets, timeoutMs) {
@@ -218,14 +271,42 @@ async function loadPackagedServerHandler(serverEntry = DIST_SERVER_ENTRY) {
 }
 
 async function handlePackagedRequest(handler, req, res) {
+  const abort = new AbortController();
+  // IncomingMessage 'close' also fires after a normal, fully read request body.
+  const abortRequest = () => abort.abort();
+  const abortResponse = () => { if (!res.writableFinished) abort.abort(); };
+  req.once("aborted", abortRequest);
+  res.once("close", abortResponse);
+  if (req.aborted || res.destroyed) abort.abort();
   try {
+    if (hasLocalIpcHeaders(req.headers)) {
+      if (!isLoopbackSocketAddress(req.socket?.remoteAddress) || hasForwardedProxyHeaders(req.headers)) {
+        await writeFetchResponse(
+          res,
+          json(
+            {
+              error: {
+                code: "unauthorized",
+                message: "local IPC auth is only permitted over a direct loopback socket",
+              },
+            },
+            401,
+          ),
+        );
+        return;
+      }
+    }
     if (await serveStaticAsset(req, res)) return;
-    const request = await nodeRequestToFetch(req);
+    const request = await nodeRequestToFetch(req, abort.signal);
     const response = await handler(request);
     await writeFetchResponse(res, response);
   } catch (error) {
+    if (res.destroyed) return;
     const message = error instanceof Error ? error.message : "gateway request failed";
     await writeFetchResponse(res, json({ error: { code: "internal_error", message } }, 500));
+  } finally {
+    req.removeListener("aborted", abortRequest);
+    res.removeListener("close", abortResponse);
   }
 }
 
@@ -270,7 +351,7 @@ async function serveStaticAsset(req, res) {
   return true;
 }
 
-async function nodeRequestToFetch(req) {
+async function nodeRequestToFetch(req, signal) {
   const host = req.headers.host ?? "127.0.0.1";
   const url = new URL(req.url ?? "/", `http://${host}`);
   const method = req.method ?? "GET";
@@ -288,6 +369,7 @@ async function nodeRequestToFetch(req) {
   return new Request(url, {
     method,
     headers,
+    signal,
     body: hasBody ? req : undefined,
     duplex: hasBody ? "half" : undefined,
   });
@@ -307,13 +389,8 @@ async function writeFetchResponse(res, response) {
     res.end();
     return;
   }
-  await new Promise((resolve, reject) => {
-    const body = Readable.fromWeb(response.body);
-    body.once("error", reject);
-    res.once("error", reject);
-    res.once("finish", resolve);
-    body.pipe(res);
-  });
+  // Keep request cancellation linked through the whole response, including idle SSE.
+  await pipeline(Readable.fromWeb(response.body), res);
 }
 
 function json(body, status = 200) {
@@ -321,6 +398,38 @@ function json(body, status = 200) {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+function hasLocalIpcHeaders(headers) {
+  return (
+    headers["x-nexus-local-ipc-token"] !== undefined ||
+    headers["x-nexus-client-key"] !== undefined
+  );
+}
+
+function hasForwardedProxyHeaders(headers) {
+  if (
+    headers["x-forwarded-for"] !== undefined ||
+    headers.forwarded !== undefined ||
+    headers["x-real-ip"] !== undefined ||
+    headers["x-forwarded-host"] !== undefined ||
+    headers["x-forwarded-proto"] !== undefined ||
+    headers.via !== undefined
+  ) {
+    return true;
+  }
+  return Object.entries(headers).some(
+    ([name, value]) => value !== undefined && name.toLowerCase().startsWith("x-forwarded-"),
+  );
+}
+
+function isLoopbackSocketAddress(address) {
+  if (typeof address !== "string") return false;
+  const cleaned = address.trim().split("%", 1)[0]?.toLowerCase() ?? "";
+  if (!cleaned) return false;
+  if (cleaned === "::1") return true;
+  const ipv4 = cleaned.startsWith("::ffff:") ? cleaned.slice("::ffff:".length) : cleaned;
+  return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(ipv4);
 }
 
 function contentType(path) {
@@ -356,26 +465,32 @@ async function resolvePort() {
   throw new Error("no free Nexus gateway port in range 4100-4110");
 }
 
-async function waitForGateway(port) {
+async function waitForGateway(port, controller) {
+  const { signal } = controller;
   const healthUrl = `http://127.0.0.1:${port}/api/v1/health`;
   const capabilitiesUrl = `http://127.0.0.1:${port}/api/v1/capabilities`;
-  const deadline = Date.now() + 10_000;
+  const timeout = setTimeout(() => controller.abort(), 10_000);
   let lastHealth = "not reached";
   let lastCapabilities = "not reached";
-  while (Date.now() < deadline) {
-    try {
-      const health = await fetch(healthUrl);
-      const capabilities = await fetch(capabilitiesUrl);
-      lastHealth = `${health.status} ${await health.text()}`;
-      lastCapabilities = `${capabilities.status} ${await capabilities.text()}`;
-      // Remote-human mode intentionally denies anonymous reads. A typed 401/403 still proves
-      // that the packed route table is bound; authenticated health is exercised by its caller.
-      if (health.status < 500 && capabilities.status < 500) return;
-    } catch (error) {
-      lastHealth = error instanceof Error ? error.message : String(error);
-      // Keep polling until the generated server finishes binding and its route table is ready.
+  try {
+    while (!signal.aborted) {
+      try {
+        const health = await fetch(healthUrl, { signal });
+        const capabilities = await fetch(capabilitiesUrl, { signal });
+        lastHealth = `${health.status} ${await health.text()}`;
+        lastCapabilities = `${capabilities.status} ${await capabilities.text()}`;
+        // Remote-human mode intentionally denies anonymous reads. A typed 401/403 still proves
+        // that the packed route table is bound; authenticated health is exercised by its caller.
+        if (health.status < 500 && capabilities.status < 500) return;
+      } catch (error) {
+        if (signal.aborted) break;
+        lastHealth = error instanceof Error ? error.message : String(error);
+        // Keep polling until the generated server finishes binding and its route table is ready.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  } finally {
+    clearTimeout(timeout);
   }
   throw new Error(
     `gateway did not become ready on port ${port} ` +
@@ -394,6 +509,7 @@ async function writeGatewayDiscovery(port, pid, host) {
     authMode: resolveAuthMode(),
     pid,
     boundAt: Date.now(),
+    localBusToken: randomBytes(32).toString("base64url"),
   };
   await atomicJsonWrite(join(home, "gateway.json"), record);
   return record;
@@ -417,12 +533,32 @@ async function removeGatewayDiscovery(record) {
   }
 }
 
-async function cleanupAndExit(code, signal) {
-  if (discoveryRecord) await removeGatewayDiscovery(discoveryRecord);
-  await runner.stop(signal);
-  await removeRunDistSnapshot();
-  if (signal) process.kill(process.pid, signal);
-  process.exit(code ?? 0);
+async function cleanupAndExit(code = 0) {
+  if (stopping) return;
+  stopping = true;
+  readiness.abort();
+  // Leave time for the recording drain (60 s) and connection cleanup inside
+  // systemd's 90 s stop timeout. A stuck dependency must produce a failed stop.
+  const deadline = setTimeout(() => {
+    process.stderr.write("Nexus Gateway shutdown exceeded its deadline\n");
+    process.exit(1);
+  }, 75_000);
+  try {
+    const { runner } = await acquiring;
+    // Discovery I/O may already be in flight. Start the drain independently.
+    const results = await Promise.allSettled([
+      runner.stop(),
+      publication?.then(removeGatewayDiscovery),
+    ]);
+    if (results.some(result => result.status === "rejected")) code = 1;
+  } catch {
+    code = 1;
+  } finally {
+    if (code) process.stderr.write("Nexus Gateway shutdown failed\n");
+    await removeRunDistSnapshot();
+    clearTimeout(deadline);
+    process.exit(code);
+  }
 }
 
 function resolveDiscoveryMode(apiOnly) {
@@ -456,8 +592,28 @@ async function loadOrCreateInstanceId(home) {
 async function atomicJsonWrite(path, value) {
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  await chmod(tmp, 0o600);
   await rename(tmp, path);
+}
+
+const SOCKET_LOCALITY_KEY = Symbol.for("nexus.gateway.socketLocality");
+
+function runWithSocketLocality(req, fn) {
+  const g = globalThis;
+  if (!g[SOCKET_LOCALITY_KEY]) {
+    g[SOCKET_LOCALITY_KEY] = new AsyncLocalStorage();
+  }
+  return g[SOCKET_LOCALITY_KEY].run(
+    {
+      remoteAddress: req.socket?.remoteAddress ?? null,
+      forwarded: hasForwardedProxyHeaders(req.headers),
+    },
+    fn,
+  );
 }
 
 function resolveAuthMode() {

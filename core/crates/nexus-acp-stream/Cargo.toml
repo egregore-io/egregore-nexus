@@ -12,5 +12,7 @@ publish = ["crates-io"]
 [dependencies]
 agent-client-protocol = { workspace = true }
 nexus-contracts = { workspace = true }
+nexus-transcript = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+uuid = { workspace = true }

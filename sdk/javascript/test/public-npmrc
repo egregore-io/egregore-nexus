@@ -1,0 +1,5 @@
+# Credential-free user configuration for isolated public dependency qualification.
+registry=https://registry.npmjs.org/
+ignore-scripts=true
+audit=false
+fund=false

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use nexus_acp_stream::{sanitize_tool_value, StreamEvent};
 use nexus_contracts::AgentUpdateKind;
 pub use nexus_harness_telemetry::OPENCODE_PLUGIN_SOURCE as PLUGIN_SOURCE;
-use nexus_transcript::{ToolCallObservation, ToolCallPhase};
+use nexus_transcript::{sanitize_tool_str, ToolCallObservation, ToolCallPhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -139,6 +139,8 @@ pub struct OpenCodeForwardState {
     pub last_seq: i64,
     message_roles: HashMap<String, MessageRole>,
     part_text: HashMap<String, String>,
+    #[serde(default)]
+    user_part_emit_count: HashMap<String, u32>,
 }
 
 impl OpenCodeForwardState {
@@ -300,17 +302,34 @@ fn translate_text_part(
     }
 
     match state.message_roles.get(message_id) {
-        Some(MessageRole::User) => vec![StreamEvent {
-            kind: AgentUpdateKind::UserInput,
-            data: json!({ "text": delta }),
-        }],
+        Some(MessageRole::User) => {
+            let emit_count = state
+                .user_part_emit_count
+                .entry(part_id.to_string())
+                .or_insert(0);
+            *emit_count = emit_count.saturating_add(1);
+            let base_id = if !message_id.is_empty() {
+                format!("opencode_user:{message_id}:{part_id}")
+            } else {
+                format!("opencode_user:{part_id}")
+            };
+            let user_id = if *emit_count == 1 {
+                base_id
+            } else {
+                format!("{base_id}:d{}", *emit_count)
+            };
+            vec![StreamEvent {
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": delta, "clientMessageId": user_id }),
+            }]
+        }
         Some(MessageRole::Assistant) if part_type == "reasoning" => vec![StreamEvent {
             kind: AgentUpdateKind::Thinking,
-            data: json!({ "text": delta }),
+            data: json!({ "text": delta, "itemId": part_id }),
         }],
         Some(MessageRole::Assistant) => vec![StreamEvent {
             kind: AgentUpdateKind::Text,
-            data: json!({ "text": delta }),
+            data: json!({ "text": delta, "itemId": part_id }),
         }],
         None => Vec::new(),
     }
@@ -331,11 +350,14 @@ fn translate_tool_part(part: &Value) -> Vec<StreamEvent> {
         .unwrap_or("in_progress");
 
     // C-TOOL v1 (docs/tool-call-contract.md): opencode's registered tool name IS the machine
-    // name; `input`/`output` are the structured values.
+    // name; `input`/`output` are the structured values (deliberately bounded & portable-JSON
+    // normalized via the shared sanitizer).
+    let clean_id = sanitize_tool_str(id);
+    let clean_title = sanitize_tool_str(title);
     let mut data = serde_json::Map::new();
-    data.insert("id".to_string(), json!(id));
-    data.insert("tool".to_string(), json!(title));
-    data.insert("title".to_string(), json!(title));
+    data.insert("id".to_string(), json!(clean_id));
+    data.insert("tool".to_string(), json!(clean_title));
+    data.insert("title".to_string(), json!(clean_title));
     data.insert("kind".to_string(), json!("tool"));
     data.insert("status".to_string(), json!(status));
     if let Some(input) = state.get("input").filter(|value| !value.is_null()) {

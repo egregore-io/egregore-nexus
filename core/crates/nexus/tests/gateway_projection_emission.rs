@@ -513,6 +513,24 @@ async fn thread_and_topic_mutations_project_declared_current_state() {
     )
     .await
     .unwrap();
+    bus.add_thread_member(
+        &caller(),
+        nexus_contracts::ThreadMemberRequest {
+            name: "release".into(),
+            member: "bob".into(),
+        },
+    )
+    .await
+    .unwrap();
+    bus.remove_thread_member(
+        &caller(),
+        nexus_contracts::ThreadMemberRequest {
+            name: "release".into(),
+            member: "bob".into(),
+        },
+    )
+    .await
+    .unwrap();
     bus.subscribe(
         &caller(),
         SubscribeRequest {
@@ -522,15 +540,36 @@ async fn thread_and_topic_mutations_project_declared_current_state() {
     )
     .await
     .unwrap();
-    let kinds = events
-        .effects()
-        .into_iter()
-        .map(|effect| effect.kind)
-        .collect::<Vec<_>>();
+    let effects = events.effects();
+    let kinds = effects.iter().map(|effect| effect.kind).collect::<Vec<_>>();
     assert!(kinds.contains(&GatewayProjectionKind::ThreadDeclared));
     assert!(kinds.contains(&GatewayProjectionKind::ThreadMembershipChanged));
     assert!(kinds.contains(&GatewayProjectionKind::TopicDeclared));
     assert!(kinds.contains(&GatewayProjectionKind::TopicSubscriptionChanged));
+
+    // Removing a member back to the initial member list MUST emit a fresh unique event_id
+    // (never suppressed as duplicate by ProjectionBacklog or projection_events).
+    let membership_events = effects
+        .iter()
+        .filter(|effect| effect.kind == GatewayProjectionKind::ThreadMembershipChanged)
+        .collect::<Vec<_>>();
+    assert_eq!(membership_events.len(), 3);
+    assert_eq!(
+        membership_events[0].payload["members"],
+        serde_json::json!(["sender"])
+    );
+    assert_eq!(
+        membership_events[1].payload["members"],
+        serde_json::json!(["sender", "bob"])
+    );
+    assert_eq!(
+        membership_events[2].payload["members"],
+        serde_json::json!(["sender"])
+    );
+    assert_ne!(
+        membership_events[0].event_id, membership_events[2].event_id,
+        "returning to a previously-seen member list must emit a distinct event_id"
+    );
 }
 
 #[tokio::test]

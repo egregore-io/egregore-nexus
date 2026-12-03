@@ -155,6 +155,105 @@ fn native_telemetry_removal_reselects_retained_messages_without_relabeling_root(
     ));
 }
 
+#[test]
+fn native_telemetry_tolerates_optional_breakdowns_preserves_total_and_decodes_output_reserve() {
+    use nexus_agent::adapter::opencode::telemetry::OpenCodeTelemetry;
+    use nexus_contracts::telemetry::{
+        NativeTelemetryUpdate, NativeTelemetryValue, TelemetryProvenance,
+    };
+    let mut collector = OpenCodeTelemetry::default();
+
+    // Non-reasoning / non-caching provider omits `reasoning` and `cache`, supplies `total`.
+    let partial = json!({
+        "id": "msg_partial",
+        "role": "assistant",
+        "sessionID": "root",
+        "finish": "stop",
+        "tokens": { "input": 400, "output": 100, "total": 500 }
+    });
+    let updates = collector.observe_with_reserve(&partial, &json!(2000), &json!(512), "root", 10);
+    assert_eq!(updates.len(), 2);
+    let NativeTelemetryUpdate::Usage {
+        value: NativeTelemetryValue::Observed(usage),
+        ..
+    } = &updates[0]
+    else {
+        panic!("expected observed usage for partial token payload");
+    };
+    assert_eq!(usage.input_tokens.unwrap().get(), 400);
+    assert_eq!(usage.output_tokens.unwrap().get(), 100);
+    assert_eq!(usage.total_tokens.unwrap().get(), 500);
+    assert!(usage.reasoning_tokens.is_none());
+    assert!(usage.cache_read_tokens.is_none());
+    assert!(usage.cache_write_tokens.is_none());
+
+    let NativeTelemetryUpdate::Context {
+        value: NativeTelemetryValue::Observed(ctx),
+        ..
+    } = &updates[1]
+    else {
+        panic!("expected observed context for partial token payload");
+    };
+    assert_eq!(ctx.used_tokens.as_ref().unwrap().value.get(), 500);
+    assert_eq!(
+        ctx.effective_capacity_tokens.as_ref().unwrap().value.get(),
+        2000
+    );
+    assert_eq!(ctx.used_percent.as_ref().unwrap().value.get(), 25.0);
+    let reserve = ctx.output_reserve_tokens.as_ref().unwrap();
+    assert_eq!(reserve.value.get(), 512);
+    assert_eq!(reserve.provenance, TelemetryProvenance::Native);
+
+    // Malformed optional field still fails closed as Invalid.
+    let malformed = json!({
+        "id": "msg_partial_bad",
+        "role": "assistant",
+        "sessionID": "root",
+        "finish": "stop",
+        "tokens": { "input": 400, "output": 100, "reasoning": -5 }
+    });
+    let bad = collector.observe_with_reserve(&malformed, &json!(2000), &json!(512), "root", 20);
+    assert!(matches!(
+        &bad[0],
+        NativeTelemetryUpdate::Usage {
+            value: NativeTelemetryValue::Invalid,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &bad[1],
+        NativeTelemetryUpdate::Context {
+            value: NativeTelemetryValue::Invalid,
+            ..
+        }
+    ));
+
+    // Zero output reserve fails closed on context while leaving usage valid.
+    let zero_reserve =
+        collector.observe_with_reserve(&partial, &json!(2000), &json!(0), "root", 30);
+    let mut fresh = OpenCodeTelemetry::default();
+    let zero_reserve_fresh =
+        fresh.observe_with_reserve(&partial, &json!(2000), &json!(0), "root", 30);
+    assert!(
+        zero_reserve.is_empty(),
+        "older msg_partial does not replace msg_partial_bad"
+    );
+    assert!(matches!(
+        &zero_reserve_fresh[0],
+        NativeTelemetryUpdate::Usage {
+            value: NativeTelemetryValue::Observed(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &zero_reserve_fresh[1],
+        NativeTelemetryUpdate::Context {
+            value: NativeTelemetryValue::Invalid,
+            ..
+        }
+    ));
+}
+
 fn row(seq: i64, event_type: &str, data: serde_json::Value) -> OpenCodeEventRow {
     OpenCodeEventRow {
         seq,

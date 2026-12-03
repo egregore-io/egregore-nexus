@@ -42,6 +42,8 @@ pub(crate) struct WriteSpec<'a> {
     /// stamped with a cross-project CALLER's project is undeliverable by construction and ages
     /// to DLQ (operator WS posts into a load-project thread).
     pub project: Option<String>,
+    /// Optional immutable thread identity fence verified inside the broadcast write transaction.
+    pub expected_thread_id: Option<String>,
     pub recipients: &'a [Recipient],
 }
 
@@ -225,35 +227,100 @@ pub(crate) async fn broadcast_messages(
         &delivered,
     ))
     .map_err(|error| NexusError::Store(error.to_string()))?;
-    if let Err(error) = store
-        .execute_parameterized_write(
-            "broadcast",
-            BROADCAST_INGRESS_SQL,
-            params![
-                msg.id.0.clone(),
-                msg.from.clone(),
-                scope_token(msg.scope),
-                to_name.clone(),
-                msg.thread.as_ref().map(|thread| thread.0.clone()),
-                msg.topic.as_ref().map(|topic| topic.0.clone()),
-                msg.summary.clone(),
-                msg.body.clone(),
-                provenance_json,
-                msg.project.0.clone(),
-                msg.created_at,
-                caller.agent_id.as_ref().map(|id| id.0.clone()),
-                to_agent_id,
-                caller.session.0.clone(),
-                idempotency_key.map(str::to_string),
-                metadata_json,
-                mention_json,
-                delivery_timing.as_str(),
-                recipients_json,
-                events_json,
-            ],
-        )
-        .await
-    {
+    let write_result: Result<(), NexusError> =
+        if let Some(expected_thread_id) = spec.expected_thread_id.as_deref() {
+            let expected_name = msg.provenance.thread.clone().unwrap_or_default();
+            async {
+                let tx = store.begin_write_txn("broadcast_checked").await?;
+                let outcome: Result<(), NexusError> = async {
+                    let mut rows = tx
+                        .query(
+                            "SELECT thread_id FROM threads \
+                         WHERE thread_id = ?1 AND name = ?2 AND archived_at IS NULL",
+                            params![expected_thread_id.to_string(), expected_name.clone()],
+                        )
+                        .await?;
+                    let matched = rows
+                        .next()
+                        .await
+                        .map_err(|error| NexusError::Store(error.to_string()))?
+                        .is_some();
+                    drop(rows);
+                    if !matched {
+                        return Err(NexusError::Conflict(format!(
+                            "thread:{expected_name} expectedThreadId mismatch"
+                        )));
+                    }
+                    tx.execute(
+                        BROADCAST_INGRESS_SQL,
+                        params![
+                            msg.id.0.clone(),
+                            msg.from.clone(),
+                            scope_token(msg.scope),
+                            to_name.clone(),
+                            msg.thread.as_ref().map(|thread| thread.0.clone()),
+                            msg.topic.as_ref().map(|topic| topic.0.clone()),
+                            msg.summary.clone(),
+                            msg.body.clone(),
+                            provenance_json,
+                            msg.project.0.clone(),
+                            msg.created_at,
+                            caller.agent_id.as_ref().map(|id| id.0.clone()),
+                            to_agent_id,
+                            caller.session.0.clone(),
+                            idempotency_key.map(str::to_string),
+                            metadata_json,
+                            mention_json,
+                            delivery_timing.as_str(),
+                            recipients_json,
+                            events_json,
+                        ],
+                    )
+                    .await?;
+                    Ok(())
+                }
+                .await;
+                match outcome {
+                    Ok(()) => tx.commit().await,
+                    Err(err) => {
+                        let _ = tx.rollback(&err).await;
+                        Err(err)
+                    }
+                }
+            }
+            .await
+        } else {
+            store
+                .execute_parameterized_write(
+                    "broadcast",
+                    BROADCAST_INGRESS_SQL,
+                    params![
+                        msg.id.0.clone(),
+                        msg.from.clone(),
+                        scope_token(msg.scope),
+                        to_name.clone(),
+                        msg.thread.as_ref().map(|thread| thread.0.clone()),
+                        msg.topic.as_ref().map(|topic| topic.0.clone()),
+                        msg.summary.clone(),
+                        msg.body.clone(),
+                        provenance_json,
+                        msg.project.0.clone(),
+                        msg.created_at,
+                        caller.agent_id.as_ref().map(|id| id.0.clone()),
+                        to_agent_id,
+                        caller.session.0.clone(),
+                        idempotency_key.map(str::to_string),
+                        metadata_json,
+                        mention_json,
+                        delivery_timing.as_str(),
+                        recipients_json,
+                        events_json,
+                    ],
+                )
+                .await
+                .map(|_| ())
+        };
+    if let Err(error) = write_result {
         if let Some(obligations) = &obligations {
             for (agent_id, _) in &inserted_obligations {
                 let _ = obligations.remove(&msg.id.0, agent_id).await;

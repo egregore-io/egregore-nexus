@@ -28,21 +28,18 @@
 //! - `webSearch` has no output field; `query` is used as title.
 //!
 //! ## Sanitizer
-//! `nexus-acp-stream`'s `sanitized` is private — replicated here verbatim (same constants).
+//! Uses the shared deliberately lossy C-TOOL v1 sanitizer in `nexus_transcript::tool_sanitize`
+//! (8 KiB string ceiling, inline base64 omission, portable-JSON normalization, depth and aggregate
+//! ASCII-JSON byte bounds).
 
 use nexus_agent::StreamEvent;
 use nexus_contracts::AgentUpdateKind;
-use nexus_transcript::{ToolCallObservation, ToolCallPhase};
+use nexus_transcript::{
+    sanitize_tool_str, sanitize_tool_value, ToolCallObservation, ToolCallPhase,
+};
 use serde_json::{json, Value};
 
 use super::protocol::method;
-
-/// Byte ceiling above which a string field is replaced with `[omitted]`.
-/// Mirrors `nexus-acp-stream`'s `MAX_FIELD_BYTES`.
-const MAX_FIELD_BYTES: usize = 8 * 1024;
-
-/// Placeholder for oversized / base64 blob fields.
-const OMITTED: &str = "[omitted]";
 
 /// Map one codex app-server notification to a nexus [`StreamEvent`].
 ///
@@ -61,7 +58,32 @@ const OMITTED: &str = "[omitted]";
 /// | item/completed (agentMessage)         | Text             | {"text": item["text"], "itemId": item["id"]}            |
 /// | item/completed (userMessage)          | UserInput        | {"text": joined text/placeholder content}                |
 /// | turn/completed OR "error"             | TurnEnd          | {}                                                       |
+/// | item/started|completed contextCompaction | Compaction    | {"operationId": "codex-<item id>", "phase", "source"}    |
 /// | everything else                       | None             |                                                          |
+/// `source` carried on Codex compaction episodes.
+pub const CODEX_COMPACTION_SOURCE: &str = "codex";
+
+fn compaction_event(started: bool, params: &Value) -> Option<StreamEvent> {
+    let id = params
+        .pointer("/item/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut data = json!({
+        "operationId": format!("codex-{}", sanitize_str(id)),
+        "phase": if started { "started" } else { "ended" },
+        "source": CODEX_COMPACTION_SOURCE,
+    });
+    data[if started { "startedAt" } else { "endedAt" }] = json!(now);
+    Some(StreamEvent {
+        kind: AgentUpdateKind::Compaction,
+        data,
+    })
+}
+
 pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
     match method {
         m if m == method::AGENT_MESSAGE_DELTA => {
@@ -75,9 +97,18 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
 
         m if m == method::REASONING_TEXT_DELTA => {
             let delta = sanitize_str(params["delta"].as_str().unwrap_or(""));
+            let item_id = params["itemId"]
+                .as_str()
+                .or_else(|| params["item_id"].as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let mut data = json!({ "text": delta });
+            if let Some(id) = item_id {
+                data["itemId"] = Value::String(id.to_string());
+            }
             Some(StreamEvent {
                 kind: AgentUpdateKind::Thinking,
-                data: json!({ "text": delta }),
+                data,
             })
         }
 
@@ -102,6 +133,14 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
             })
         }
 
+        // T-395: a context compaction item opens and closes one keyed episode (its item id).
+        m if (m == method::ITEM_STARTED || m == method::ITEM_COMPLETED)
+            && params.pointer("/item/type").and_then(Value::as_str)
+                == Some("contextCompaction") =>
+        {
+            compaction_event(m == method::ITEM_STARTED, params)
+        }
+
         m if m == method::ITEM_COMPLETED => {
             let item = &params["item"];
             let item_type = item["type"].as_str().unwrap_or("");
@@ -122,9 +161,14 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
                     if text.is_empty() {
                         return None;
                     }
+                    let mut data = json!({ "text": sanitize_str(&text) });
+                    if let Some(id) = item["id"].as_str().map(str::trim).filter(|id| !id.is_empty())
+                    {
+                        data["clientMessageId"] = Value::String(format!("codex_user:{id}"));
+                    }
                     Some(StreamEvent {
                         kind: AgentUpdateKind::UserInput,
-                        data: json!({ "text": sanitize_str(&text) }),
+                        data,
                     })
                 }
 
@@ -207,11 +251,11 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
                 }
 
                 "mcpToolCall" => {
-                    let id = item["id"].as_str().unwrap_or("");
+                    let id = sanitize_tool_str(item["id"].as_str().unwrap_or(""));
                     // title = "{server}/{tool}" (both required fields in schema)
                     let server = item["server"].as_str().unwrap_or("");
                     let tool = item["tool"].as_str().unwrap_or("");
-                    let title = format!("{server}/{tool}");
+                    let title = sanitize_tool_str(&format!("{server}/{tool}"));
                     // input = arguments (schema: any type, required)
                     let raw_input = item.get("arguments").cloned().unwrap_or(Value::Null);
                     // output = result (McpToolCallResult|null, schema line 3584)
@@ -376,38 +420,12 @@ pub(super) fn user_message_text(item: &Value) -> String {
         .join("\n")
 }
 
-// ─── Sanitizer (replicated from nexus-acp-stream — `sanitized` is private there) ─────────────
+// ─── Sanitizer (delegates to shared `nexus_transcript::tool_sanitize`) ───────────────────────
 
-/// Recursively replace any string > [`MAX_FIELD_BYTES`] or a `data:…;base64,` blob with
-/// [`OMITTED`]. Pure — returns a cleaned copy. Mirrors `nexus-acp-stream/src/lib.rs:sanitized`.
 fn sanitized(value: Value) -> Value {
-    match value {
-        Value::String(s) => {
-            if is_oversized_or_base64(&s) {
-                Value::String(OMITTED.to_string())
-            } else {
-                Value::String(s)
-            }
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(sanitized).collect()),
-        Value::Object(map) => {
-            Value::Object(map.into_iter().map(|(k, v)| (k, sanitized(v))).collect())
-        }
-        other => other,
-    }
+    sanitize_tool_value(value)
 }
 
-/// Sanitize a bare string value extracted from JSON params.
 fn sanitize_str(s: &str) -> String {
-    if is_oversized_or_base64(s) {
-        OMITTED.to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-/// True if a string should be omitted: exceeds byte ceiling, or is an inline base64 data URI.
-/// Mirrors `nexus-acp-stream/src/lib.rs:is_oversized_or_base64`.
-fn is_oversized_or_base64(s: &str) -> bool {
-    s.len() > MAX_FIELD_BYTES || (s.starts_with("data:") && s.contains(";base64,"))
+    sanitize_tool_str(s)
 }

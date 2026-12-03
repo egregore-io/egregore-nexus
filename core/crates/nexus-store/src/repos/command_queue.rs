@@ -19,6 +19,14 @@ use crate::state::{Store, WriteTxn};
 const PROMPT: &str = crate::command_kinds::harness::PROMPT;
 const STEER: &str = crate::command_kinds::harness::STEER;
 
+/// Canonical error detail emitted when an exact-session read targets an unretained or gone session.
+pub const SESSION_NOT_RETAINED_MESSAGE: &str = "exact session is not retained by this agent";
+
+/// Returns whether a store error represents an unretained/gone exact session.
+pub fn is_session_not_retained_error(error: &NexusError) -> bool {
+    matches!(error, NexusError::Invalid(message) if message == SESSION_NOT_RETAINED_MESSAGE)
+}
+
 /// HTTP-neutral payload plus the compatibility status used by the local gateway route.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandQueueMutationOutcome {
@@ -182,12 +190,13 @@ impl<'a> CommandQueue<'a> {
                     "expectedSessionId requires stable agentId".into(),
                 ));
             };
-            if expected.trim().is_empty()
-                || !retained_runtime_owned(self.store, agent, expected).await?
-            {
+            if expected.trim().is_empty() {
                 return Err(NexusError::Invalid(
-                    "exact session is not retained by this agent".into(),
+                    "expectedSessionId requires stable agentId and nonempty session id".into(),
                 ));
+            }
+            if !retained_runtime_owned(self.store, agent, expected).await? {
+                return Err(NexusError::Invalid(SESSION_NOT_RETAINED_MESSAGE.into()));
             }
             let descriptive = Sessions::new(self.store)
                 .find_by_session_id(&SessionId(expected.to_string()))
@@ -520,7 +529,7 @@ async fn queue_entries(
             "SELECT command_id, kind, status, request_json, error_json, revision, created_at, \
              claimed_at, started_at, completed_at, COALESCE((SELECT MAX(seq) \
              FROM command_intent_events e WHERE e.command_id = command_intents.command_id), 0), \
-             (SELECT session_id FROM command_intent_events e WHERE e.command_id = command_intents.command_id ORDER BY seq LIMIT 1) \
+             (SELECT session_id FROM command_intent_events e WHERE e.command_id = command_intents.command_id ORDER BY seq LIMIT 1), result_json \
              FROM command_intents WHERE kind IN (?1, ?2) \
              AND (?8 IS NULL OR json_extract(request_json, '$.clientMessageId') = ?8) AND ( \
                (?3 = 1 AND json_extract(request_json, '$.agentId') = ?4) OR \
@@ -543,6 +552,16 @@ async fn queue_entries(
         )
         .await
         .map_err(store_err)?;
+    let current_boot_epoch = crate::repos::DaemonState::new(store)
+        .boot_epoch()
+        .await?
+        .filter(|epoch| !epoch.is_empty());
+    let runtime_owner = match session_id {
+        Some(runtime_id) => {
+            Some(runtime_queue_ownership(store, runtime_id, current_boot_epoch.as_deref()).await?)
+        }
+        None => None,
+    };
     let mut entries = Vec::new();
     while let Some(row) = rows.next().await.map_err(store_err)? {
         let request_json = get_text(&row, 3)?;
@@ -564,6 +583,7 @@ async fn queue_entries(
         }
         let status = get_text(&row, 2)?;
         let started_at = get_opt_int(&row, 8)?;
+        let completed_at = get_opt_int(&row, 9)?;
         entries.push(CommandQueueEntry {
             command_id: get_text(&row, 0)?,
             client_message_id: request
@@ -577,6 +597,14 @@ async fn queue_entries(
                 .unwrap_or_default()
                 .to_string(),
             state: command_queue_state(&status, started_at),
+            native_queued: if status == "done" {
+                native_queued_receipt(
+                    get_opt_text(&row, 12)?.as_deref(),
+                    runtime_owner.as_ref(),
+                )
+            } else {
+                None
+            },
             mode: if get_text(&row, 1)? == STEER {
                 "redirect".into()
             } else {
@@ -587,7 +615,7 @@ async fn queue_entries(
             created_at: get_opt_int(&row, 6)?.unwrap_or_default(),
             claimed_at: get_opt_int(&row, 7)?,
             started_at,
-            completed_at: get_opt_int(&row, 9)?,
+            completed_at,
             error: get_opt_text(&row, 4)?
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .and_then(|value| {
@@ -805,7 +833,7 @@ async fn queue_events_after(
             "SELECT e.seq, e.session_id, e.command_id, e.client_message_id, \
                     c.kind, c.caller_name, c.caller_session_id, c.caller_agent_id, \
                     c.caller_principal_id, c.caller_kind, e.state, e.mode, e.revision, c.request_json, \
-                    (SELECT session_id FROM command_intent_events first WHERE first.command_id = c.command_id ORDER BY seq LIMIT 1) \
+                    (SELECT session_id FROM command_intent_events first WHERE first.command_id = c.command_id ORDER BY seq LIMIT 1), c.result_json \
              FROM command_intent_events e \
              LEFT JOIN command_intents c ON c.command_id = e.command_id \
              WHERE e.seq > ?1 ORDER BY e.seq LIMIT 500",
@@ -815,6 +843,11 @@ async fn queue_events_after(
         .map_err(store_err)?;
     let mut events = Vec::new();
     let mut scanned_seq = after_seq;
+    let current_boot_epoch = crate::repos::DaemonState::new(store)
+        .boot_epoch()
+        .await?
+        .filter(|epoch| !epoch.is_empty());
+    let mut ownership_cache: HashMap<String, RuntimeQueueOwnership> = HashMap::new();
     while let Some(row) = rows.next().await.map_err(store_err)? {
         scanned_seq = get_opt_int(&row, 0)?.unwrap_or(scanned_seq);
         let request = get_opt_text(&row, 13)?
@@ -822,9 +855,19 @@ async fn queue_events_after(
             .unwrap_or(Value::Null);
         let session_id =
             command_session_binding(store, &request, get_opt_text(&row, 14)?.as_deref()).await?;
-        if session_id.is_none() {
+        let Some(bound_session) = session_id.as_deref() else {
             continue;
-        }
+        };
+        let state = command_queue_event_state(&get_text(&row, 10)?);
+        let owner = if let Some(cached) = ownership_cache.get(bound_session) {
+            cached.clone()
+        } else {
+            let loaded =
+                runtime_queue_ownership(store, bound_session, current_boot_epoch.as_deref())
+                    .await?;
+            ownership_cache.insert(bound_session.to_string(), loaded.clone());
+            loaded
+        };
         events.push(CommandQueueTransition {
             seq: get_opt_int(&row, 0)?.unwrap_or_default(),
             session_id,
@@ -836,7 +879,12 @@ async fn queue_events_after(
             caller_agent_id: get_opt_text(&row, 7)?.map(AgentId),
             caller_principal_id: get_opt_text(&row, 8)?,
             caller_kind: get_opt_text(&row, 9)?,
-            state: command_queue_event_state(&get_text(&row, 10)?),
+            state,
+            native_queued: if state == CommandQueueState::Completed {
+                native_queued_receipt(get_opt_text(&row, 15)?.as_deref(), Some(&owner))
+            } else {
+                None
+            },
             mode: get_text(&row, 11)?,
             revision: get_opt_int(&row, 12)?.unwrap_or_default(),
             correlation_owned: None,
@@ -848,6 +896,76 @@ async fn queue_events_after(
         latest_seq,
         gap,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeQueueOwnership {
+    active: bool,
+    boot_epoch: Option<String>,
+    binding_epoch: String,
+}
+
+async fn runtime_queue_ownership(
+    store: &Store,
+    runtime_id: &str,
+    current_boot_epoch: Option<&str>,
+) -> Result<RuntimeQueueOwnership, NexusError> {
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM agent_runtimes \
+                 WHERE runtime_id = ?1 AND active = 1 AND stopped_at IS NULL \
+             ), \
+             COALESCE((SELECT value FROM daemon_state WHERE key = ?2 LIMIT 1), '0')",
+            params![
+                runtime_id,
+                crate::repos::daemon_state::runtime_binding_epoch_key(runtime_id)
+            ],
+        )
+        .await
+        .map_err(store_err)?;
+    let (active, binding_epoch) = match rows.next().await.map_err(store_err)? {
+        Some(row) => (
+            get_opt_int(&row, 0)? == Some(1),
+            get_opt_text(&row, 1)?
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "0".to_string()),
+        ),
+        None => (false, "0".to_string()),
+    };
+    Ok(RuntimeQueueOwnership {
+        active,
+        boot_epoch: current_boot_epoch.map(str::to_string),
+        binding_epoch,
+    })
+}
+
+fn native_queued_receipt(
+    raw: Option<&str>,
+    owner: Option<&RuntimeQueueOwnership>,
+) -> Option<bool> {
+    let owner = owner?;
+    if !owner.active {
+        return None;
+    }
+    let current_boot = owner
+        .boot_epoch
+        .as_deref()
+        .filter(|epoch| !epoch.is_empty())?;
+    let result: Value = serde_json::from_str(raw?).ok()?;
+    if result.get("receipt").and_then(Value::as_str) != Some("native_queued") {
+        return None;
+    }
+    let receipt_boot = result
+        .get("bootEpoch")
+        .and_then(Value::as_str)
+        .filter(|epoch| !epoch.is_empty())?;
+    let receipt_binding = result
+        .get("bindingEpoch")
+        .and_then(Value::as_str)
+        .filter(|epoch| !epoch.is_empty())?;
+    (receipt_boot == current_boot && receipt_binding == owner.binding_epoch).then_some(true)
 }
 
 fn command_queue_state(status: &str, started_at: Option<i64>) -> CommandQueueState {

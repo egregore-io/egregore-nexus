@@ -145,9 +145,13 @@ pub fn headed_runtime_from_agent_token(token: Option<&str>) -> HeadedRuntimeKind
         .unwrap_or(HeadedRuntimeKind::Screen)
 }
 
-pub(crate) fn default_agent_cwd(agent_key: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    format!("{home}/.nexus/agents/{agent_key}")
+#[doc(hidden)]
+pub fn default_agent_cwd(agent_key: &str) -> String {
+    nexus_common::resolve_nexus_home()
+        .join("agents")
+        .join(agent_key)
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub(crate) fn default_agent_cwd_for(agent_id: Option<&str>, name: &str) -> String {
