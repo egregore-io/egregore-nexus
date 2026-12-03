@@ -355,8 +355,30 @@ fn wsl_install_transfers_a_running_self_daemon_to_systemd() {
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    fs::write(home.join("daemon.pid"), format!("{}\n", old_daemon.id())).unwrap();
+    // A daemon PID is eligible for handoff only while it owns the home flock.
+    let pid_file = home.join("daemon.pid");
+    let mut old_daemon = Command::new("flock")
+        .arg("--no-fork")
+        .arg(home.join("daemon.lock"))
+        .args([
+            "/bin/sh",
+            "-c",
+            r#"printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#,
+            "daemon-fixture",
+        ])
+        .arg(&pid_file)
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if fs::read_to_string(&pid_file).unwrap_or_default().trim() == old_daemon.id().to_string() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap().trim(),
+        old_daemon.id().to_string()
+    );
 
     let output = nexus()
         .args(["daemon", "install", "--binary", env!("CARGO_BIN_EXE_nexus")])
