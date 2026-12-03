@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import unittest
@@ -120,6 +121,42 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await messaging.whoami()
         self.assertEqual(self.requests, [])
+
+    async def test_close_cancels_a_call_in_flight_even_with_a_caller_owned_http_client(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def handle(request):
+            started.set()
+            await release.wait()
+            return self.json_response(201, {'messageId': 'late'})
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(http.aclose)
+        client = Client(GATEWAY, TOKEN, http)
+        call = asyncio.create_task(Messaging(client).post('design', 'x'))
+        await asyncio.wait_for(started.wait(), 5)
+        await asyncio.wait_for(client.close(), 5)
+        with self.assertRaisesRegex(RuntimeError, 'client is closed'):
+            await asyncio.wait_for(call, 5)
+        self.assertEqual(client._acp_requests, set())
+        self.assertFalse(http.is_closed, 'a caller-owned HTTP client stays open')
+
+    async def test_caller_cancellation_is_not_reported_as_close(self):
+        started = asyncio.Event()
+
+        async def handle(request):
+            started.set()
+            await asyncio.Event().wait()
+
+        client, _ = self.make()
+        client._http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(client._http.aclose)
+        call = asyncio.create_task(Messaging(client).whoami())
+        await asyncio.wait_for(started.wait(), 5)
+        call.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await call
+        self.assertEqual(client._acp_requests, set())
 
     async def test_response_over_8_mib_is_a_protocol_error(self):
         self.assertEqual(messaging_module.MAX_RESPONSE_BYTES, 8 * 1024 * 1024)

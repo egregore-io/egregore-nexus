@@ -171,7 +171,9 @@ const online = await bus.members();               // { includeOffline: true } fo
 Also `read`, `dmHistory`, `threads`, `createThread`, `addMember`, `removeMember`, `join`,
 `leave` and `whoami`. Every call takes `{signal}` and is one request, never retried.
 Bad arguments throw `TypeError` before anything is sent (`before` and `after` are
-exclusive; `afterRowid` and `waitMs` need `after`; `waitMs` is 0 to 30000). A non-2xx
+exclusive; `afterRowid` and `waitMs` need `after`; `waitMs` is 0 to 30000; cursors may be
+a number, a `bigint` or a string). `afterRowid` and `waitMs` are passed through as given;
+a Gateway read path that does not support one ignores it. A non-2xx
 reply throws `GatewayError` with `statusCode`; a reply of the wrong shape, over 8 MiB, not
 UTF-8 or with duplicate JSON keys throws `ProtocolError`. A call that misses its 35 s
 deadline or cannot reach the Gateway throws `TransportError`: a send may still have been

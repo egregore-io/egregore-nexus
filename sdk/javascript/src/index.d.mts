@@ -148,10 +148,12 @@ export interface SendOptions extends RequestOptions {
   idempotencyKey?: string;
 }
 export interface SendAck extends JsonObject { messageId: string }
-/** `before` pages backward, `after` forward; `afterRowid` and `waitMs` (0..30000) require `after`. */
+/** `before` pages backward, `after` forward; `afterRowid` and `waitMs` (0..30000) require `after`.
+ * `afterRowid` breaks ties between messages with the same timestamp and `waitMs` long-polls for the next one.
+ * Both are passed through as given; a Gateway read path that does not support one ignores it. */
 export type HistoryOptions = RequestOptions & { limit?: number } & (
-  | { before?: number | string; after?: undefined; afterRowid?: undefined; waitMs?: undefined }
-  | { before?: undefined; after: number | string; afterRowid?: number; waitMs?: number });
+  | { before?: number | bigint | string; after?: undefined; afterRowid?: undefined; waitMs?: undefined }
+  | { before?: undefined; after: number | bigint | string; afterRowid?: number; waitMs?: number });
 export interface ThreadRoster extends JsonObject { members: Json[] }
 /** Gateway `/api/v1` messaging. Every call is one request, never retried; argument errors throw TypeError before sending,
  * non-2xx throws GatewayError, a wrong response shape throws ProtocolError. */

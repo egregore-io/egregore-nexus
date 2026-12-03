@@ -37,6 +37,7 @@ const ack = await bus.post('design', 'hello', { summary: 'hi', mention: ['ben'],
 const messageId: string = ack.messageId;
 const page = await bus.threadHistory('design', { after: '1700000002000', afterRowid: 7, waitMs: 5000 });
 const older = await bus.dmHistory('ben', { limit: 1, before: 1700000002000 });
+await bus.threadHistory('design', { after: 1700000002000n });
 // @ts-expect-error before and after are exclusive.
 await bus.threadHistory('design', { before: 1, after: 2 });
 // @ts-expect-error waitMs requires after.
