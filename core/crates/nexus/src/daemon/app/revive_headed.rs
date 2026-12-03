@@ -788,7 +788,6 @@ impl AppState {
             )
         })?;
         let (sid, kind) = (&row.session_id, harness_from_token(row.agent.as_deref()));
-        let ck = row.client_key.as_deref().unwrap_or(&sid.0);
         let cap = self
             .find_identity_capsule(sid)
             .await
@@ -1459,9 +1458,9 @@ impl AppState {
     ) -> Result<Option<String>, ContractError> {
         let meta = match plan {
             RevivePlan::AlreadyLive | RevivePlan::AdoptMux(_) => return Ok(None),
-            RevivePlan::CodexAppServer(_, _, _, _, _, _, true) => return Ok(None),
+            RevivePlan::CodexAppServer(_, _, _, _, _, _, true, ..) => return Ok(None),
             RevivePlan::Acp(m, ..)
-            | RevivePlan::CodexAppServer(m, .., false)
+            | RevivePlan::CodexAppServer(m, _, _, _, _, _, false, ..)
             | RevivePlan::OpenCodePlugin(m, ..)
             | RevivePlan::HeadedPty(m, ..) => m,
         };

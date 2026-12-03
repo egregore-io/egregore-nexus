@@ -8308,6 +8308,7 @@ impl PtySupervisor {
                 None,
                 None,
                 false,
+                None,
             )
             .await?;
         Ok((
