@@ -21,7 +21,9 @@
 //! `lease_expired` (410: lease lapsed, register again), `registration_replaced` (409 for a
 //! superseded `registrationId`, 410 for a held poll/heartbeat on the replaced registration, 403
 //! for a replaced registration's token: a newer registration owns the id, do not take it back),
-//! and `provider_offline` (410: unregistered or Hub shutdown). See `HubError::code`.
+//! and `provider_offline` (410: unregistered or Hub shutdown). A registration sent with
+//! `"ifVacant": true` is admitted only when no live registration owns the id, else refused
+//! atomically with 409 `provider_owned`. See `HubError::code`.
 //! - `POST /tokens/issue` / `POST /tokens/revoke` — Persistent agent-bound token lifecycle.
 //! - `GET /focus/:agent_key` / `PUT /focus/:agent_key` — Per-agent soft focus toggle (+ SSE notify).
 
@@ -586,7 +588,8 @@ fn dynamic_err_response(err: HubError) -> Response {
         HubError::ProviderNotFound(_) => StatusCode::NOT_FOUND,
         HubError::DuplicateProvider(_)
         | HubError::ToolNameCollision(_)
-        | HubError::StaleRegistration(_) => StatusCode::CONFLICT,
+        | HubError::StaleRegistration(_)
+        | HubError::ProviderOwned(_) => StatusCode::CONFLICT,
         HubError::ProviderOffline(_)
         | HubError::LeaseExpired(_)
         | HubError::RegistrationReplaced(_) => StatusCode::GONE,

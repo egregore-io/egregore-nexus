@@ -311,6 +311,7 @@ impl McpHub {
         &self,
         req: RegisterDynamicProviderRequest,
     ) -> Result<RegisterDynamicProviderResponse, HubError> {
+        let if_vacant = req.if_vacant;
         let (provider, resp) = DynamicProvider::from_registration(req)?;
         let id = provider.id().to_string();
         let old_dyn = {
@@ -325,6 +326,11 @@ impl McpHub {
                 }
             }
             if let Some(prev) = dyn_map.get(&id) {
+                // Admission guard, checked under the same write locks as the swap: an ifVacant
+                // registration never replaces a live owner (T-885 no-takeover).
+                if if_vacant && prev.online() {
+                    return Err(HubError::ProviderOwned(id));
+                }
                 provider.inherit_superseded(prev);
             }
             let prev = dyn_map.insert(id.clone(), Arc::clone(&provider));

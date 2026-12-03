@@ -351,3 +351,93 @@ async fn hub_shutdown_says_provider_offline() {
         Some(RegistrationEnd::Shutdown)
     );
 }
+
+/// Register `PID` with the `ifVacant` admission guard.
+async fn register_if_vacant(hub: &Arc<McpHub>, lease_ttl_sec: u64) -> (StatusCode, Value) {
+    send(
+        hub,
+        Method::POST,
+        "/providers/register",
+        ADMIN,
+        Some(json!({
+            "providerId": PID,
+            "displayName": "Board",
+            "leaseTtlSec": lease_ttl_sec,
+            "invoke": { "transport": "pull" },
+            "tools": [
+                { "id": "ping", "description": "Ping.", "inputSchema": { "type": "object" } }
+            ],
+            "ifVacant": true
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn if_vacant_registration_never_replaces_a_live_owner() {
+    let hub = test_hub();
+    // A successor owns the id; a recovering publisher heard nothing about it.
+    let (succ_token, succ_reg) = register(&hub, 30).await;
+    let (st, body) = register_if_vacant(&hub, 30).await;
+    assert_code(st, &body, StatusCode::CONFLICT, "provider_owned");
+    // The successor keeps its registration and lease.
+    let (st, body) = heartbeat(&hub, &succ_token, &succ_reg).await;
+    assert_eq!(st, StatusCode::OK, "successor heartbeat: {body}");
+    assert_eq!(
+        hub.get_dynamic_provider(PID).unwrap().registration_id(),
+        succ_reg
+    );
+}
+
+#[tokio::test]
+async fn if_vacant_registration_is_admitted_when_the_id_is_vacant() {
+    let hub = test_hub();
+    // Nothing registered.
+    let (st, body) = register_if_vacant(&hub, 30).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // The owner's lease lapsed (before and after the reaper): recovery is admitted.
+    let hub = test_hub();
+    let (old_token, old_reg) = register(&hub, 1).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (st, body) = register_if_vacant(&hub, 30).await;
+    assert_eq!(st, StatusCode::OK, "lapsed, not reaped: {body}");
+    let (st, body) = heartbeat(&hub, &old_token, &old_reg).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+
+    let hub = test_hub();
+    register(&hub, 1).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(hub.reap_idle_providers().await, 1);
+    let (st, body) = register_if_vacant(&hub, 30).await;
+    assert_eq!(st, StatusCode::OK, "lapsed and reaped: {body}");
+
+    // An explicitly unregistered owner leaves the id vacant.
+    let hub = test_hub();
+    let (token, reg) = register(&hub, 30).await;
+    let (st, _) = send(
+        &hub,
+        Method::DELETE,
+        &format!("/providers/{PID}?registrationId={reg}"),
+        &token,
+        None,
+    )
+    .await;
+    assert!(st.is_success(), "unregister: {st}");
+    let (st, body) = register_if_vacant(&hub, 30).await;
+    assert_eq!(st, StatusCode::OK, "unregistered: {body}");
+}
+
+#[tokio::test]
+async fn registration_without_if_vacant_still_replaces_as_before() {
+    let hub = test_hub();
+    let (_t1, r1) = register(&hub, 30).await;
+    let (_t2, r2) = register(&hub, 30).await;
+    assert_ne!(r1, r2);
+    assert_eq!(hub.get_dynamic_provider(PID).unwrap().registration_id(), r2);
+}
+
+#[test]
+fn provider_owned_code_is_stable() {
+    assert_eq!(HubError::ProviderOwned("x".into()).code(), "provider_owned");
+}

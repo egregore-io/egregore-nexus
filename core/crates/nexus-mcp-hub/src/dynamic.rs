@@ -138,6 +138,13 @@ pub struct RegisterDynamicProviderRequest {
     pub invoke: DynamicInvokeTransport,
     #[serde(default)]
     pub tools: Vec<DynamicToolDecl>,
+    /// Admission guard (T-885). When `true`, the Hub admits this registration only if no live
+    /// registration owns `providerId` (none, or the existing one's lease lapsed or it ended), and
+    /// otherwise refuses atomically with `409 provider_owned`, so a publisher recovering from an
+    /// expiry can never replace a successor it has not heard about. When `false` (default, and
+    /// what older publishers send), re-registering replaces the existing registration as before.
+    #[serde(default)]
+    pub if_vacant: bool,
 }
 
 /// Response body for `POST /providers/register`.

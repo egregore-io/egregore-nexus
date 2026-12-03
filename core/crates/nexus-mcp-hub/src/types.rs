@@ -259,6 +259,9 @@ pub enum HubError {
     /// provider id replaced it. The publisher holding the old registration must not take it back.
     #[error("provider '{0}' is offline: registration replaced")]
     RegistrationReplaced(String),
+    /// An `ifVacant` registration was refused because a live registration owns the provider id.
+    #[error("provider '{0}' is owned by a live registration")]
+    ProviderOwned(String),
     #[error("stale registration: {0}")]
     StaleRegistration(String),
     #[error("invalid arguments: {0}")]
@@ -293,6 +296,7 @@ impl HubError {
             | HubError::LeaseExpired(_)
             | HubError::RegistrationReplaced(_)
             | HubError::ProviderNotFound(_)
+            | HubError::ProviderOwned(_)
             | HubError::VaultUnavailable(_) => -32004,
             HubError::Timeout(_) => -32005,
             HubError::DuplicateProvider(_)
@@ -313,6 +317,8 @@ impl HubError {
     ///   (including any request naming a superseded `registrationId`).
     /// - `provider_offline`: the registration ended for another reason (explicit unregister,
     ///   Hub shutdown, or an offline provider with no recorded cause).
+    /// - `provider_owned`: an `ifVacant` registration was refused because a live registration
+    ///   owns the id; the publisher must not take it (it may retry later).
     pub fn code(&self) -> &'static str {
         match self {
             HubError::InvalidIdentifier(_) => "invalid_identifier",
@@ -322,6 +328,7 @@ impl HubError {
             HubError::ProviderNotFound(_) => "provider_not_found",
             HubError::ProviderOffline(_) => "provider_offline",
             HubError::LeaseExpired(_) => "lease_expired",
+            HubError::ProviderOwned(_) => "provider_owned",
             HubError::RegistrationReplaced(_) | HubError::StaleRegistration(_) => {
                 "registration_replaced"
             }
