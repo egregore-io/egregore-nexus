@@ -437,6 +437,93 @@ source/file-bound strings, not event-stream checkpoints. Stored records remain
 opaque JSON to this package. Their interpretation and durable-commit guarantees
 belong to the recording integration, not to the transport SDK.
 
+## MCP tools
+
+`nexus.mcp` (or `Mcp(client)`) calls MCP tools through the Gateway and publishes tools of
+your own. Identity always comes from the bearer token: the Gateway resolves it to your
+verified Principal, never from tool arguments.
+
+```python
+from egregore.nexus import nexus
+
+for tool in await nexus.mcp.tools():           # every tool you may LIST, all pages
+    print(tool['name'], tool.get('description'))
+
+result = await nexus.mcp.call('notes__search', {'q': 'lease'}, idempotency_key='k1')
+if result['isError']:
+    print('tool failed or was not allowed:', result['content'])
+```
+
+`call()` returns the MCP `CallToolResult`. A tool that ran and failed returns
+`isError: True`; a call the Gateway or hub refuses (unknown tool, bad arguments, provider
+offline, timeout) raises `McpError` with the JSON-RPC `code`, `remote_message` and `data`.
+Nothing is retried: a call that timed out may still have run, so pass `idempotency_key`
+before retrying one.
+
+Providing tools:
+
+```python
+@nexus.mcp.tool(description='Search notes by text.', input_schema={'type': 'object', 'properties': {'q': {'type': 'string'}}})
+async def search(arguments, ctx):
+    # ctx.caller is the hub-verified caller; ctx.deadline_at_ms is wall-clock epoch ms.
+    return {'hits': await find(arguments['q'])}
+
+await nexus.mcp.serve('notes', concurrency=8)   # callers see notes__search; runs until cancelled
+```
+
+A handler may be sync (run in a worker thread) or async. It returns a string, a dict
+(structured content plus its JSON text), an MCP-shaped `{'content': [...]}` result, `None` or
+other JSON; an exception becomes an `isError` result carrying only its message. An invocation
+without a caller object, an integer `deadlineAtMs`, a `toolId` or a `registrationId` is
+refused with an `invalid_invocation` error result and the handler is not run; one without a
+usable `requestId` is skipped and logged.
+
+### Permissions
+
+The Gateway's MCP access list decides `list`, `call` and `provide` independently, per agent,
+principal, role or group and per provider or tool:
+
+- `tools()` returns the tools you may **list**, not necessarily call.
+- `call()` of a tool you may not call returns `isError: True` with the text
+  `not allowed to call <name>` (no exception), before the hub is contacted.
+- `serve(provider_id)` needs the `provide` right for that provider id; by default only
+  operators have it. Without it registration is refused with `McpProviderError`
+  (`status_code` 403) and `serve()` raises at once. A provider id held live by another
+  principal is refused with 409 `provider_conflict`.
+
+### Deadlines, concurrency and stopping
+
+- At a call's deadline `serve()` posts a timeout result and cancels an async handler. A sync
+  handler's thread cannot be stopped and keeps running.
+- `concurrency` bounds invocations, not the work they started. An invocation keeps its slot
+  until its handler really finishes, but for at most **5 s** after the deadline (or after a
+  stop). A handler still running then (an async one that swallows cancellation, a blocked
+  thread) is left running unobserved, a warning is logged, its late result is discarded and
+  the slot is reused, so such handlers can exceed `concurrency`. A thread that never returns
+  also delays interpreter exit.
+- Cancelling the `serve()` task (`CancelledError` propagates) or `Client.close()` /
+  `Nexus.close()` (`serve()` returns `None`) cancels handlers in flight, waits at most 5 s for
+  them, then deletes the registration best-effort within 5 s. If a registration's answer was
+  lost or interrupted, the DELETE goes by provider id, which removes your principal's
+  registration for that id.
+
+### Recovery
+
+- Transient failures (HTTP 408, 429, 5xx, transport errors) of the first registration and of
+  re-registration are retried with backoff from 1 s doubling to 30 s, until about 5 minutes of
+  waiting have passed; then the last failure is raised. Refusals (400, 403, 409...) raise at
+  once.
+- When the hub forgets the registration (HTTP 410, or 404 after a Gateway restart) `serve()`
+  registers again and keeps going. If the hub still holds the old lease after a Gateway
+  restart (409 `provider_conflict`), it waits for that lease to lapse once.
+- The lease is renewed every `lease_ttl_sec / 3`. Transient renewal failures back off from 1 s
+  but never wait longer than `lease_ttl_sec / 3`, so renewal is retried before the lease lapses.
+  Polls back off from 1 s to 30 s without a limit.
+- Handler work is never replayed: a result that could not be posted is dropped, and an
+  invocation is never run twice by the SDK.
+
+Wire cases shared with the JavaScript SDK live in `../fixtures/mcp.v1.json`.
+
 ## Offline verification
 
 Run the suite against the built wheel installed in Python 3.11 or later:

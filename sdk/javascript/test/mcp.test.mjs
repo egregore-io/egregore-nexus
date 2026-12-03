@@ -84,11 +84,33 @@ test('envelope problems are protocol errors', async () => {
     () => json(200, { jsonrpc: '2.0', id: 1, error: { code: 'x', message: 'm' } }),
     () => json(200, { jsonrpc: '2.0', id: 1, error: { code: 1, message: 'm' }, result: {} }),
     () => json(200, { jsonrpc: '2.0', id: 1, result: { tools: [], nextCursor: 3 } }),
+    () => json(200, { jsonrpc: '2.0', id: true, result: { tools: [] } }),
+    // The same strict decode as Messaging: no BOM, no duplicate keys.
+    () => new Response(`\uFEFF${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })}`, { status: 200 }),
+    () => new Response('{"jsonrpc":"2.0","id":1,"id":1,"result":{"tools":[]}}', { status: 200 }),
   ];
   for (const response of bad) {
     const { client } = make(response());
     await assert.rejects(client.mcp.tools(), ProtocolError);
   }
+});
+
+test('a body whose cancel rejects still clears the deadline timer', async t => {
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  const deadlines = [], cleared = new Set();
+  globalThis.setTimeout = (fn, ms, ...rest) => { const id = realSet(fn, ms, ...rest); if (ms === 65_000) deadlines.push(id); return id; };
+  globalThis.clearTimeout = id => { cleared.add(id); realClear(id); };
+  t.after(() => { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; });
+  const bytes = new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } }));
+  let reads = 0;
+  const failingCancel = async () => { throw new Error('cancel failed'); };
+  const body = { getReader: () => ({ read: async () => (reads++ ? { done: true } : { done: false, value: bytes }), cancel: failingCancel, releaseLock() {} }) };
+  const ok = make({ status: 200, body });
+  assert.deepEqual(await ok.client.mcp.tools(), []);
+  const refused = make({ status: 503, body: { cancel: failingCancel } });
+  await assert.rejects(refused.client.mcp.tools(), error => error instanceof GatewayError && error.statusCode === 503);
+  assert.equal(deadlines.length, 2);
+  assert.ok(deadlines.every(id => cleared.has(id)));
 });
 
 test('redirects are not followed and transport failures propagate', async () => {
@@ -118,9 +140,19 @@ const REGISTER = '/api/v1/mcp/providers';
 const BASE = '/api/v1/mcp/providers/notes';
 const POLL = `${BASE}/invocations/poll`, HEARTBEAT = `${BASE}/heartbeat`, RESULT = id => `${BASE}/invocations/${id}/result`;
 const reply = spec => new Response('body' in spec ? JSON.stringify(spec.body) : null, { status: spec.status, headers: { 'content-type': 'application/json' } });
-const invocation = (requestId = 'req_1', deadlineInMs = 10_000, overrides = {}) =>
-  json(200, { ...PROVIDER.invocation, requestId, deadlineAtMs: Date.now() + deadlineInMs, ...overrides });
+const invocation = (requestId = 'req_1', deadlineInMs = 10_000, overrides = {}, omit = []) => {
+  const payload = { ...PROVIDER.invocation, requestId, deadlineAtMs: Date.now() + deadlineInMs, ...overrides };
+  for (const key of omit) delete payload[key];
+  return json(200, payload);
+};
 const turn = () => new Promise(resolve => setImmediate(resolve));
+const turns = async (n = 10) => { for (let i = 0; i < n; i += 1) await turn(); };
+/** Lets pending work run, advances mocked setTimeout by `ms`, then lets it run again. */
+async function advance(t, ms) { await turns(); t.mock.timers.tick(ms); await turns(); }
+const hang = init => new Promise((_, reject) => {
+  if (init.signal.aborted) reject(init.signal.reason);
+  init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+});
 async function until(predicate, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
@@ -155,7 +187,8 @@ function fakeGateway() {
     return typeof item === 'function' ? item(init) : item;
   };
   const calls = (method, path) => requests.filter(r => r.method === method && r.path === path);
-  return { fetch, requests, queue, calls };
+  const replace = (method, path, ...responses) => queues.set(`${method} ${path}`, responses);
+  return { fetch, requests, queue, replace, calls };
 }
 
 function provider({ behaviour = () => '2 hits' } = {}) {
@@ -414,4 +447,153 @@ test('provider: declaring while serving and serving twice are refused', async ()
   assert.throws(() => p.client.mcp.tool('late', () => null), /before serve/u);
   await assert.rejects(p.client.mcp.serve('notes'), /already serving/u);
   p.controller.abort(); await serving;
+});
+
+for (const fixtureCase of PROVIDER.malformed) {
+  test(`provider malformed invocation: ${fixtureCase.name}`, async () => {
+    const p = provider();
+    p.gateway.queue('POST', POLL, invocation('req_1', 10_000, fixtureCase.invocation ?? {}, fixtureCase.omit ?? []), invocation('req_2'));
+    const serving = p.serve();
+    await until(() => p.results('req_2').length === 1);
+    assert.deepEqual(p.seen.map(({ ctx }) => ctx.requestId), ['req_2'], 'no handler ran for the malformed one');
+    const posted = p.gateway.requests.filter(r => r.path.endsWith('/result'));
+    if (fixtureCase.skipped) assert.equal(posted.length, 1);
+    else assert.deepEqual(p.results('req_1')[0].body, fixtureCase.body);
+    p.controller.abort(); await serving;
+  });
+}
+
+test('provider: a handler ignoring ctx.signal keeps its slot until the grace passes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let signal;
+  const p = provider({ behaviour: (args, ctx) => { signal = ctx.signal; return new Promise(() => {}); } });
+  p.gateway.queue('POST', POLL, invocation('req_1', 50), invocation('req_2', 10_000));
+  const serving = p.serve({ concurrency: 1 });
+  await until(() => p.seen.length === 1);
+  await advance(t, 50);
+  await until(() => p.results('req_1').length === 1);
+  assert.equal(signal.aborted, true);
+  assert.equal(p.results('req_1')[0].body.content[0].text, PROVIDER.timeoutText);
+  await advance(t, 4_999);
+  assert.equal(p.gateway.calls('POST', POLL).length, 1, 'the slot stays taken within the grace');
+  await advance(t, 1);
+  await until(() => p.seen.length === 2);
+  // Stopping waits at most the grace for the second, equally deaf handler, then deletes.
+  let stopped = false;
+  p.controller.abort();
+  void serving.then(() => { stopped = true; });
+  await advance(t, 4_999);
+  assert.equal(stopped, false);
+  assert.equal(p.gateway.calls('DELETE', BASE).length, 0);
+  await advance(t, 1);
+  await serving;
+  assertProviderWire(p.gateway.requests.at(-1), PROVIDER.unregister.request);
+});
+
+test('provider: a handler settling after its deadline frees its slot without waiting the grace', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settle;
+  const p = provider({ behaviour: () => new Promise(resolve => { settle = resolve; }) });
+  p.gateway.queue('POST', POLL, invocation('req_1', 50));
+  const serving = p.serve({ concurrency: 1 });
+  await until(() => p.seen.length === 1);
+  await advance(t, 50);
+  await until(() => p.results('req_1').length === 1);
+  assert.equal(p.gateway.calls('POST', POLL).length, 1);
+  settle('late');
+  await until(() => p.gateway.calls('POST', POLL).length === 2);
+  assert.equal(p.results('req_1').length, 1, 'the late value is not posted');
+  p.controller.abort(); await serving;
+});
+
+test('provider: transient registration failures back off, then register', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = provider();
+  p.gateway.replace('POST', REGISTER, reply({ status: 503 }), new TypeError('fetch failed'), reply(PROVIDER.register.response));
+  const serving = p.serve();
+  await until(() => p.gateway.calls('POST', REGISTER).length === 1);
+  await advance(t, 999);
+  assert.equal(p.gateway.calls('POST', REGISTER).length, 1);
+  await advance(t, 1);
+  await until(() => p.gateway.calls('POST', REGISTER).length === 2);
+  await advance(t, 2_000);
+  await until(() => p.gateway.calls('POST', POLL).length === 1);
+  p.controller.abort(); await serving;
+  assertProviderWire(p.gateway.requests.at(-1), PROVIDER.unregister.request);
+});
+
+test('provider: registration gives up after the recovery budget', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = provider();
+  p.gateway.replace('POST', REGISTER, ...Array.from({ length: 20 }, () => reply({ status: 503 })));
+  let outcome;
+  const serving = p.serve().then(() => { outcome = 'resolved'; }, error => { outcome = error; });
+  for (let i = 0; i < 20 && outcome === undefined; i += 1) await advance(t, 30_000);
+  assert.ok(outcome instanceof McpProviderError && outcome.statusCode === 503, String(outcome));
+  // 1+2+4+8+16 s, then 30 s waits while the total stays within 300 s: 14 attempts.
+  assert.equal(p.gateway.calls('POST', REGISTER).length, 14);
+  assert.equal(p.gateway.calls('DELETE', BASE).length, 0, 'every answer was definite: nothing to delete');
+  await serving;
+});
+
+test('provider: a transient failure while registering again is retried', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = provider();
+  p.gateway.queue('POST', REGISTER, reply({ status: 502 }), new TypeError('fetch failed'), reply(PROVIDER.reregister.response));
+  p.gateway.queue('POST', POLL, reply(PROVIDER.poll.idle), reply(PROVIDER.gone[0]), invocation('req_1', 60_000, { registrationId: 'reg_2' }));
+  const serving = p.serve();
+  await until(() => p.gateway.calls('POST', REGISTER).length === 2);
+  await advance(t, 1_000);
+  await until(() => p.gateway.calls('POST', REGISTER).length === 3);
+  await advance(t, 2_000);
+  await until(() => p.results().length === 1);
+  assert.equal(p.results()[0].body.registrationId, 'reg_2');
+  p.controller.abort(); await serving;
+  assert.equal(p.gateway.requests.at(-1).raw, '/api/v1/mcp/providers/notes?registrationId=reg_2');
+});
+
+test('provider: transient heartbeat failures back off and a renewal resets the interval', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = provider();
+  p.gateway.queue('POST', HEARTBEAT, reply({ status: 503 }), new TypeError('fetch failed'), reply({ status: 503 }));
+  const serving = p.serve();
+  await until(() => p.gateway.calls('POST', POLL).length === 1);
+  const beats = () => p.gateway.calls('POST', HEARTBEAT).length;
+  await advance(t, 10_000); assert.equal(beats(), 1);
+  await advance(t, 1_000); assert.equal(beats(), 2);
+  await advance(t, 1_999); assert.equal(beats(), 2);
+  await advance(t, 1); assert.equal(beats(), 3);
+  await advance(t, 4_000); assert.equal(beats(), 4);
+  await advance(t, 9_999); assert.equal(beats(), 4);
+  await advance(t, 1); assert.equal(beats(), 5);
+  p.controller.abort(); await serving;
+});
+
+test('provider: an abort during registration deletes by provider id', async () => {
+  const p = provider();
+  p.gateway.replace('POST', REGISTER, hang);
+  const serving = p.serve();
+  await until(() => p.gateway.calls('POST', REGISTER).length === 1);
+  p.controller.abort();
+  assert.equal(await serving, undefined);
+  assert.deepEqual(p.gateway.requests.map(r => [r.method, r.raw]), [['POST', REGISTER], ['DELETE', BASE]]);
+});
+
+test('provider: an unreadable registration answer rejects and deletes by provider id', async () => {
+  const p = provider();
+  p.gateway.replace('POST', REGISTER, json(200, { providerId: 'notes' }));
+  await assert.rejects(p.serve(), ProtocolError);
+  assert.equal(p.gateway.requests.at(-1).raw, BASE);
+  assert.equal(p.gateway.requests.at(-1).method, 'DELETE');
+});
+
+test('provider: a stop aborts a result post in flight', { timeout: 3000 }, async () => {
+  const p = provider();
+  p.gateway.queue('POST', POLL, invocation());
+  p.gateway.queue('POST', RESULT('req_1'), hang);
+  const serving = p.serve();
+  await until(() => p.results().length === 1);
+  p.controller.abort();
+  assert.equal(await serving, undefined);
+  assertProviderWire(p.gateway.requests.at(-1), PROVIDER.unregister.request);
 });

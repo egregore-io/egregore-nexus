@@ -10,8 +10,8 @@
 // index.mjs imports this module and this module imports index.mjs's error classes. The cycle
 // is safe: neither module touches the other's bindings while it is being evaluated.
 import { GatewayError, McpProviderError, ProtocolError, TransportError } from './index.mjs';
+import { readGatewayJson } from './messaging.mjs';
 
-const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_PAGES = 100;
 // The hub caps one tool call at 60 s; leave headroom for the Gateway hop.
 const DEADLINE_MS = 65_000;
@@ -35,6 +35,11 @@ const POLL_WAIT_MS = 25_000;
 const POLL_DEADLINE_MS = 40_000;
 const UNREGISTER_DEADLINE_MS = 5_000;
 const MAX_BACKOFF_MS = 30_000;
+// How long a handler that ignores ctx.signal keeps its concurrency slot (and holds up serve()'s
+// shutdown) after its deadline or a stop.
+const HANDLER_GRACE_MS = 5_000;
+// Total backoff serve() spends retrying transient registration failures before it gives up.
+const RECOVERY_BUDGET_MS = 300_000;
 
 /** The Gateway answered with a JSON-RPC error (unknown tool, bad arguments, provider offline...). */
 export class McpError extends Error {
@@ -55,31 +60,21 @@ export class Mcp {
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, DEADLINE_MS); timeout.unref?.();
     const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    let reader, reply;
+    let reply;
     try {
-      let response;
-      try {
-        response = await this.#fetch(`${this.#gateway}/api/mcp`, { method: 'POST', credentials: 'omit', redirect: 'manual', signal: combined,
-          headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
-      } catch (error) {
-        if (timedOut) throw new Error('Gateway deadline exceeded; a tool call may still have run; not retried', { cause: error });
-        throw error;
+      const response = await this.#fetch(`${this.#gateway}/api/mcp`, { method: 'POST', credentials: 'omit', redirect: 'manual', signal: combined,
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
+      if (response.status !== 200) {
+        try { await response.body?.cancel(); } catch { /* the status is the answer */ }
+        throw new GatewayError(response.status);
       }
-      if (response.status !== 200) { await response.body?.cancel(); throw new GatewayError(response.status); }
-      if (!response.body) throw new ProtocolError('missing MCP response');
-      reader = response.body.getReader(); const chunks = []; let bytes = 0;
-      for (;;) {
-        const { done, value } = await reader.read(); if (done) break;
-        bytes += value.byteLength; if (bytes > MAX_BYTES) throw new ProtocolError('Gateway response exceeds byte limit');
-        chunks.push(value);
-      }
-      const merged = new Uint8Array(bytes); let offset = 0;
-      for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
-      try { reply = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(merged)); }
-      catch { throw new ProtocolError('invalid MCP JSON response'); }
+      // The same strict decode as Messaging: 8 MiB cap, UTF-8, no BOM, no duplicate keys.
+      reply = await readGatewayJson(response);
+    } catch (error) {
+      if (timedOut && !(error instanceof GatewayError || error instanceof ProtocolError)) throw new Error('Gateway deadline exceeded; a tool call may still have run; not retried', { cause: error });
+      throw error;
     } finally {
-      if (reader) { try { await reader.cancel(); } finally { reader.releaseLock(); } }
       clearTimeout(timeout); this.#active.delete(controller);
     }
     if (!object(reply) || reply.jsonrpc !== '2.0' || reply.id !== id) throw new ProtocolError('unexpected MCP response envelope');
@@ -92,7 +87,9 @@ export class Mcp {
     return reply.result;
   }
 
-  /** Every tool the caller may call, in MCP tools/list shape. Follows nextCursor. */
+  /** Every tool the caller may list, in MCP tools/list shape. Follows nextCursor. The Gateway's
+   * MCP access list decides listing and calling separately, so a listed tool may still be refused:
+   * call() then returns an isError result reading `not allowed to call <name>`. */
   async tools({ signal } = {}) {
     const tools = []; let params = {};
     for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -107,7 +104,9 @@ export class Mcp {
   }
 
   /** Call one tool by wire name. Returns the MCP CallToolResult; a tool that ran and failed has
-   * `isError: true`, a call the Gateway refused throws McpError. */
+   * `isError: true`, as does a call the Gateway's MCP access list does not allow (`not allowed
+   * to call <name>`); a call the Gateway or hub refused (unknown tool, bad arguments, provider
+   * offline, timeout) throws McpError. */
   async call(toolName, args, { idempotencyKey, signal } = {}) {
     const params = { name: name(toolName, 'name'), arguments: {} };
     if (args !== undefined && args !== null) {
@@ -153,11 +152,26 @@ export class Mcp {
 
   /** Publish the declared tools as provider `providerId` and answer calls until stopped.
    * Registers, renews the lease every leaseTtlSec / 3 seconds, long-polls for calls and runs at
-   * most `concurrency` handlers at once, each bounded by the call's deadline. When the hub forgets
-   * the registration (HTTP 410, or 404 after a Gateway restart) it registers again and continues.
-   * Resolves when `signal` aborts or the client closes, after aborting handlers in flight and
-   * deleting the registration best-effort; rejects with McpProviderError on a refusal that
-   * registering again cannot fix. */
+   * most `concurrency` invocations at once. Needs the Gateway's MCP `provide` right for
+   * `providerId` (by default only operators have it), else rejects with McpProviderError (403).
+   *
+   * At a call's deadline serve() posts a timeout result and aborts ctx.signal. JavaScript cannot
+   * stop a handler that ignores the signal: the invocation keeps its slot until the handler's
+   * promise settles, for at most 5 s after the deadline or stop; after that the handler is left
+   * running unobserved (its late result is discarded) and the slot is reused, so such handlers
+   * can exceed `concurrency`.
+   *
+   * Transient failures (HTTP 408, 429, 5xx, transport) of the first registration or of a
+   * re-registration are retried with backoff from 1 s doubling to 30 s until about 5 minutes of
+   * waiting have passed; then the last failure is thrown. When the hub forgets the registration
+   * (HTTP 410, or 404 after a Gateway restart) serve() registers again and continues. Lease
+   * renewals back off the same way but never wait longer than leaseTtlSec / 3; polls back off
+   * without limit. Handler work is never replayed: a result that could not be posted is dropped.
+   *
+   * Resolves when `signal` aborts or the client closes: aborts handlers in flight, waits at most
+   * 5 s for them, then deletes the registration best-effort (5 s deadline); a registration whose
+   * answer was lost or interrupted is deleted by provider id. Rejects with McpProviderError on a
+   * refusal that registering again cannot fix. */
   async serve(providerId, { signal, displayName, version, leaseTtlSec = 30, concurrency = 8 } = {}) {
     if (typeof providerId !== 'string' || !PROVIDER_ID.test(providerId)) throw new TypeError('providerId must match ^[a-z][a-z0-9_]{0,31}$');
     displayName = displayName === undefined ? providerId : name(displayName, 'displayName');
@@ -231,6 +245,23 @@ class Slots {
   release() { const next = this.#waiters.shift(); if (next) next(); else this.#free += 1; }
 }
 
+/** Why a provider invocation is not trustworthy enough to run a handler for, or undefined. */
+function malformed(payload) {
+  if (typeof payload.toolId !== 'string') return 'malformed invocation: toolId';
+  if (typeof payload.registrationId !== 'string' || !payload.registrationId) return 'malformed invocation: registrationId';
+  if (!object(payload.caller)) return 'malformed invocation: caller';
+  if (!Number.isSafeInteger(payload.deadlineAtMs)) return 'malformed invocation: deadlineAtMs';
+  return undefined;
+}
+
+/** Resolves when `settled` does, or HANDLER_GRACE_MS from now, whichever is first. */
+function outlast(settled) {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, HANDLER_GRACE_MS);
+    void settled.then(() => { clearTimeout(timer); resolve(); });
+  });
+}
+
 /** One serve() run: registration, lease renewal, polling and dispatch. */
 class ProviderRun {
   constructor(request, providerId, registerBody, tools, leaseTtlSec, concurrency) {
@@ -240,6 +271,9 @@ class ProviderRun {
     this.registrationId = undefined;
     // True from a registration until the hub first answers a heartbeat or poll for it.
     this.unproven = false;
+    // True while a registration request may have been accepted without our learning its id
+    // (lost response, abort in flight); cleared by the next successful registration.
+    this.uncertain = false;
     this.reregistering = undefined;
     this.inflight = new Set();
   }
@@ -250,23 +284,54 @@ class ProviderRun {
   }
 
   async run(stop) {
-    try { await this.register(stop); } catch (error) { if (stop.aborted) return; throw error; }
-    const halt = new AbortController();
-    const signal = AbortSignal.any([stop, halt.signal]);
     let fatal;
-    const fail = error => { if (!signal.aborted) { fatal = error; halt.abort(); } };
-    await Promise.all([this.heartbeat(signal).catch(fail), this.poll(signal).catch(fail)]);
-    // Handlers see the abort through ctx.signal; their runs settle without waiting for the handler.
-    await Promise.allSettled([...this.inflight]);
+    try { await this.register(stop); } catch (error) { if (!stop.aborted) fatal = error; }
+    if (fatal === undefined && !stop.aborted) {
+      const halt = new AbortController();
+      const signal = AbortSignal.any([stop, halt.signal]);
+      const fail = error => { if (!signal.aborted) { fatal = error; halt.abort(); } };
+      await Promise.all([this.heartbeat(signal).catch(fail), this.poll(signal).catch(fail)]);
+      // Handlers see the abort through ctx.signal; each run waits at most HANDLER_GRACE_MS for its handler.
+      await Promise.allSettled([...this.inflight]);
+    }
     await this.unregister();
     if (fatal) throw fatal;
   }
 
+  /** Register, retrying transient failures (HTTP 408, 429, 5xx, transport) with backoff until
+   * RECOVERY_BUDGET_MS of waiting has passed; a refusal is thrown at once. */
   async register(signal) {
-    const { status, body } = await this.request('POST', '/mcp/providers', { body: this.registerBody, signal });
+    let backoff = 0, waited = 0;
+    for (;;) {
+      let failure;
+      try { await this.registerOnce(signal); return; } catch (error) {
+        if (signal.aborted) throw error;
+        if (!(error instanceof TransportError || (error instanceof McpProviderError && transient(error.statusCode)))) throw error;
+        failure = error;
+      }
+      backoff = Math.min(MAX_BACKOFF_MS, backoff * 2 || 1000);
+      if (waited + backoff > RECOVERY_BUDGET_MS) throw failure;
+      waited += backoff;
+      if (!await sleep(backoff, signal)) throw failure;
+    }
+  }
+
+  async registerOnce(signal) {
+    if (signal.aborted) throw signal.reason;
+    let status, body;
+    try {
+      ({ status, body } = await this.request('POST', '/mcp/providers', { body: this.registerBody, signal }));
+    } catch (error) {
+      // The Gateway may have accepted it.
+      if (error instanceof TransportError || error instanceof ProtocolError || signal.aborted) this.uncertain = true;
+      throw error;
+    }
     if (status !== 200) throw ProviderRun.refused(status, body);
-    if (!object(body) || typeof body.registrationId !== 'string' || !body.registrationId) throw new ProtocolError('unexpected provider registration shape');
-    this.registrationId = body.registrationId; this.unproven = true;
+    if (!object(body) || typeof body.registrationId !== 'string' || !body.registrationId) {
+      this.uncertain = true;
+      throw new ProtocolError('unexpected provider registration shape');
+    }
+    this.registrationId = body.registrationId; this.unproven = true; this.uncertain = false;
   }
 
   /** The hub no longer knows `stale`: register again, once per lost registration. */
@@ -285,30 +350,37 @@ class ProviderRun {
   }
 
   async unregister() {
-    if (this.registrationId === undefined) return;
+    let query;
+    // Registration id unknown: the Gateway removes this principal's registration by provider id.
+    if (this.uncertain) query = undefined;
+    else if (this.registrationId !== undefined) query = { registrationId: this.registrationId };
+    else return;
     try {
-      await this.request('DELETE', this.base, { query: { registrationId: this.registrationId }, deadlineMs: UNREGISTER_DEADLINE_MS, final: true });
+      await this.request('DELETE', this.base, { query, deadlineMs: UNREGISTER_DEADLINE_MS, final: true });
     } catch { /* best-effort: the lease lapses on its own */ }
   }
 
   async heartbeat(signal) {
+    // Transient failures back off from 1 s but never wait longer than the renewal interval (a
+    // third of the lease), so at least two renewals are tried before the lease lapses.
     const interval = this.leaseTtlSec * 1000 / 3;
-    let delay = interval;
+    let delay = interval, backoff = 0;
     while (await sleep(delay, signal)) {
       const stale = this.registrationId;
-      delay = interval;
       let status, body;
       try {
         ({ status, body } = await this.request('POST', `${this.base}/heartbeat`, { body: { registrationId: stale, leaseTtlSec: this.leaseTtlSec }, signal }));
       } catch (error) {
         if (signal.aborted) return;
-        if (error instanceof TransportError || error instanceof ProtocolError) { delay = Math.min(1000, interval); continue; }
-        throw error;
+        if (!(error instanceof TransportError || error instanceof ProtocolError)) throw error;
       }
+      if (status === 200 || status === 404 || status === 410) { delay = interval; backoff = 0; }
       if (status === 200) { if (this.registrationId === stale) this.unproven = false; }
       else if (status === 404 || status === 410) await this.reregister(stale, signal);
-      else if (transient(status)) delay = Math.min(1000, interval);
-      else throw ProviderRun.refused(status, body);
+      else if (status === undefined || transient(status)) {
+        backoff = Math.min(MAX_BACKOFF_MS, backoff * 2 || 1000);
+        delay = Math.min(backoff, interval);
+      } else throw ProviderRun.refused(status, body);
     }
   }
 
@@ -340,7 +412,8 @@ class ProviderRun {
     }
   }
 
-  /** Run one invocation; the run owns one concurrency slot until its result is posted. */
+  /** Run one invocation; the run owns one concurrency slot until its result is posted and its
+   * handler has settled (or HANDLER_GRACE_MS has passed since its deadline or the stop). */
   dispatch(payload, signal) {
     const run = this.invoke(payload, signal).catch(() => {}).finally(() => { this.inflight.delete(run); this.slots.release(); });
     this.inflight.add(run);
@@ -349,27 +422,33 @@ class ProviderRun {
   async invoke(payload, stop) {
     const requestId = object(payload) ? payload.requestId : undefined;
     if (typeof requestId !== 'string' || !REQUEST_ID.test(requestId)) return;
-    const registrationId = typeof payload.registrationId === 'string' && payload.registrationId ? payload.registrationId : this.registrationId;
+    const problem = malformed(payload);
+    if (problem !== undefined) {
+      // Fail closed: never run a handler with a synthesized caller, deadline or registration.
+      if (!stop.aborted) await this.postResult(requestId, this.registrationId, refusal('invalid_invocation', problem), stop);
+      return;
+    }
+    const work = {};
     let result;
-    try { result = await this.execute(payload, registrationId, stop); }
+    try { result = await this.execute(payload, stop, work); }
     catch (error) { result = { content: textContent(errorText(error)), isError: true }; }
-    if (result === undefined || stop.aborted) return;
-    await this.postResult(requestId, registrationId, result);
+    const posting = result === undefined || stop.aborted ? undefined : this.postResult(requestId, payload.registrationId, result, stop);
+    await Promise.all([posting, work.outlast]);
   }
 
-  async execute(payload, registrationId, stop) {
+  async execute(payload, stop, work) {
     const toolId = payload.toolId;
-    const tool = typeof toolId === 'string' ? this.tools.get(toolId) : undefined;
-    if (!tool) return refusal('unknown_tool', typeof toolId === 'string' ? `unknown tool '${toolId}'` : 'unknown tool');
+    const tool = this.tools.get(toolId);
+    if (!tool) return refusal('unknown_tool', `unknown tool '${toolId}'`);
     const args = payload.arguments ?? {};
     if (!object(args)) return refusal('invalid_arguments', 'arguments must be a JSON object');
-    const deadline = Number.isSafeInteger(payload.deadlineAtMs) ? payload.deadlineAtMs : undefined;
+    const deadline = payload.deadlineAtMs;
     const timedOut = { content: textContent(`tool '${toolId}' did not finish before its deadline`), isError: true };
-    const remaining = deadline === undefined ? undefined : deadline - Date.now();
-    if (remaining !== undefined && remaining <= 0) return timedOut;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return timedOut;
     const controller = new AbortController();
     const ctx = Object.freeze({
-      caller: object(payload.caller) ? payload.caller : {}, requestId: payload.requestId, toolId, providerId: this.providerId, registrationId,
+      caller: payload.caller, requestId: payload.requestId, toolId, providerId: this.providerId, registrationId: payload.registrationId,
       deadlineAtMs: deadline, timeoutMs: Number.isSafeInteger(payload.timeoutMs) ? payload.timeoutMs : undefined,
       idempotencyKey: typeof payload.idempotencyKey === 'string' ? payload.idempotencyKey : undefined,
       mcpSessionId: typeof payload.mcpSessionId === 'string' ? payload.mcpSessionId : undefined,
@@ -377,15 +456,19 @@ class ProviderRun {
     });
     const TIMEOUT = Symbol('timeout'), STOPPED = Symbol('stopped');
     let timer, onStop;
-    const limits = [new Promise(resolve => { onStop = () => resolve(STOPPED); stop.addEventListener('abort', onStop, { once: true }); if (stop.aborted) onStop(); })];
-    if (remaining !== undefined) limits.push(new Promise(resolve => { timer = setTimeout(() => resolve(TIMEOUT), remaining); }));
+    const limits = [
+      new Promise(resolve => { onStop = () => resolve(STOPPED); stop.addEventListener('abort', onStop, { once: true }); if (stop.aborted) onStop(); }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(TIMEOUT), remaining); }),
+    ];
+    // Settles with the handler, never rejects: a late rejection is consumed here.
+    const handled = Promise.resolve().then(() => tool.handler(args, ctx)).then(value => ({ value }), error => ({ error }));
     try {
-      const outcome = await Promise.race([
-        Promise.resolve().then(() => tool.handler(args, ctx)).then(value => ({ value }), error => ({ error })),
-        ...limits,
-      ]);
-      if (outcome === STOPPED) { controller.abort(stop.reason); return undefined; }
-      if (outcome === TIMEOUT) { controller.abort(new Error('tool deadline passed')); return timedOut; }
+      const outcome = await Promise.race([handled, ...limits]);
+      if (outcome === STOPPED || outcome === TIMEOUT) {
+        controller.abort(outcome === STOPPED ? stop.reason : new Error('tool deadline passed'));
+        work.outlast = outlast(handled);
+        return outcome === STOPPED ? undefined : timedOut;
+      }
       if (Object.hasOwn(outcome, 'error')) return { content: textContent(errorText(outcome.error)), isError: true };
       try { return toolResult(outcome.value); } catch { return { content: textContent(`tool '${toolId}' returned a value that is not JSON`), isError: true }; }
     } finally {
@@ -393,11 +476,11 @@ class ProviderRun {
     }
   }
 
-  async postResult(requestId, registrationId, result) {
+  async postResult(requestId, registrationId, result, stop) {
     let body = { registrationId, ...result };
     if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_RESULT_BYTES) body = { registrationId, isError: true, content: textContent(`tool result exceeds ${MAX_RESULT_BYTES} bytes`) };
     try {
-      await this.request('POST', `${this.base}/invocations/${encodeURIComponent(requestId)}/result`, { body });
-    } catch { /* an expired or undeliverable result never stops the provider */ }
+      await this.request('POST', `${this.base}/invocations/${encodeURIComponent(requestId)}/result`, { body, signal: stop });
+    } catch { /* an expired or undeliverable result, or a stop, never stops the provider */ }
   }
 }

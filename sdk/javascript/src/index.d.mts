@@ -207,7 +207,8 @@ export interface McpCaller {
   origin: 'local' | 'remote'; node: string;
   [key: string]: Json | undefined;
 }
-/** The second argument of every tool handler. */
+/** The second argument of every tool handler. serve() refuses an invocation without a caller
+ * object, an integer deadline or a registration id instead of running the handler. */
 export interface McpToolContext {
   readonly caller: McpCaller;
   readonly requestId: string;
@@ -215,11 +216,12 @@ export interface McpToolContext {
   readonly providerId: string;
   readonly registrationId: string;
   /** Wall-clock epoch ms; the handler's result is no longer awaited after it. */
-  readonly deadlineAtMs?: number;
+  readonly deadlineAtMs: number;
   readonly timeoutMs?: number;
   readonly idempotencyKey?: string;
   readonly mcpSessionId?: string;
-  /** Aborted when the deadline passes or serve() stops. */
+  /** Aborted when the deadline passes or serve() stops. A handler that ignores it keeps its
+   * concurrency slot for at most 5 s more, then runs on unobserved. */
   readonly signal: AbortSignal;
 }
 /** A string is text content; a plain object is structuredContent plus its JSON text; an object
@@ -238,24 +240,28 @@ export interface McpToolOptions {
   timeoutMs?: number;
 }
 export interface McpServeOptions {
-  /** Aborting it stops serve(), which then resolves. */
+  /** Aborting it stops serve(), which resolves after at most 5 s for handlers plus the DELETE. */
   signal?: AbortSignal;
   displayName?: string;
   version?: string;
   /** 1..300, default 30; the lease is renewed every leaseTtlSec / 3 seconds. */
   leaseTtlSec?: number;
-  /** Handlers running at once, default 8. */
+  /** Invocations running at once, default 8; a handler ignoring ctx.signal holds its slot at most 5 s past its deadline. */
   concurrency?: number;
 }
 export class Mcp {
   private constructor();
-  /** Every tool the caller may call; follows nextCursor. */
+  /** Every tool the caller may list; follows nextCursor. The Gateway's MCP access list decides
+   * list and call separately: call() of a listed tool may still return an isError result
+   * `not allowed to call <name>`. */
   tools(options?: RequestOptions): Promise<McpTool[]>;
   /** Call one tool by wire name; throws McpError when the Gateway refuses the call. */
   call(name: string, args?: { [key: string]: Json } | null, options?: McpCallOptions): Promise<McpCallResult>;
   /** Declare a tool for serve(); callers see it as `<providerId>__<name>`. */
   tool(name: string, options: McpToolOptions, handler: McpToolHandler): this;
   tool(name: string, handler: McpToolHandler): this;
-  /** Publish the declared tools and answer calls until `signal` aborts or the client closes. */
+  /** Publish the declared tools and answer calls until `signal` aborts or the client closes.
+   * Needs the Gateway's MCP provide right for `providerId` (by default only operators have it).
+   * Transient registration failures are retried with 1-30 s backoff for about 5 minutes. */
   serve(providerId: string, options?: McpServeOptions): Promise<void>;
 }

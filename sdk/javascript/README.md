@@ -180,6 +180,84 @@ deadline or cannot reach the Gateway throws `TransportError`: a send may still h
 accepted, so pass `idempotencyKey` before retrying one. `client.close()` aborts calls in
 flight. Wire cases shared with the Python SDK live in `../fixtures/messaging.v1.json`.
 
+## MCP tools
+
+`client.mcp` calls MCP tools through the Gateway and publishes tools of your own. Identity
+always comes from the bearer token: the Gateway resolves it to your verified Principal, never
+from tool arguments.
+
+```js
+for (const tool of await client.mcp.tools()) console.log(tool.name); // every tool you may LIST
+const result = await client.mcp.call('notes__search', { q: 'lease' }, { idempotencyKey: 'k1' });
+if (result.isError) console.log('tool failed or was not allowed:', result.content);
+```
+
+`call()` resolves the MCP `CallToolResult`. A tool that ran and failed has `isError: true`; a
+call the Gateway or hub refuses (unknown tool, bad arguments, provider offline, timeout)
+throws `McpError` with `code`, `remoteMessage` and `data`. Replies are decoded as strictly as
+Messaging (8 MiB, UTF-8, no BOM, no duplicate keys, else `ProtocolError`). Nothing is
+retried: pass `idempotencyKey` before retrying a call that timed out.
+
+Providing tools:
+
+```js
+const stop = new AbortController();
+client.mcp.tool('search', { description: 'Search notes by text.', inputSchema: { type: 'object' } }, async (args, ctx) => {
+  // ctx.caller is the hub-verified caller; pass ctx.signal on to anything that can be aborted.
+  return { hits: await find(args.q, { signal: ctx.signal }) };
+});
+await client.mcp.serve('notes', { signal: stop.signal, concurrency: 8 }); // callers see notes__search
+```
+
+A handler returns a string, a plain object (structured content plus its JSON text), an
+MCP-shaped `{content: [...]}` result, `null`/`undefined` or other JSON; a throw becomes an
+`isError` result carrying only its message. An invocation without a caller object, an integer
+`deadlineAtMs`, a `toolId` or a `registrationId` is refused with an `invalid_invocation` error
+result and the handler is not run; one without a usable `requestId` is skipped.
+
+### Permissions
+
+The Gateway's MCP access list decides `list`, `call` and `provide` independently, per agent,
+principal, role or group and per provider or tool:
+
+- `tools()` returns the tools you may **list**, not necessarily call.
+- `call()` of a tool you may not call resolves `isError: true` with the text
+  `not allowed to call <name>` (no throw), before the hub is contacted.
+- `serve(providerId)` needs the `provide` right for that provider id; by default only
+  operators have it. Without it registration is refused with `McpProviderError`
+  (`statusCode` 403) and `serve()` rejects at once. A provider id held live by another
+  principal is refused with 409 `provider_conflict`.
+
+### Deadlines, concurrency and stopping
+
+- At a call's deadline `serve()` posts a timeout result and aborts `ctx.signal`. JavaScript
+  cannot stop a handler that ignores the signal.
+- `concurrency` bounds invocations, not the work they started. An invocation keeps its slot
+  until its handler's promise settles, but for at most **5 s** after the deadline (or after a
+  stop). A handler still pending then is left running unobserved, its late result or
+  rejection is discarded and the slot is reused, so such handlers can exceed `concurrency`.
+- Aborting `signal` or `client.close()` aborts handlers in flight and any result post, waits at
+  most 5 s for handlers, then deletes the registration best-effort within 5 s; `serve()` then
+  resolves. If a registration's answer was lost or interrupted, the DELETE goes by provider
+  id, which removes your principal's registration for that id.
+
+### Recovery
+
+- Transient failures (HTTP 408, 429, 5xx, transport errors) of the first registration and of
+  re-registration are retried with backoff from 1 s doubling to 30 s, until about 5 minutes of
+  waiting have passed; then the last failure is thrown. Refusals (400, 403, 409...) reject at
+  once.
+- When the hub forgets the registration (HTTP 410, or 404 after a Gateway restart) `serve()`
+  registers again and keeps going. If the hub still holds the old lease after a Gateway
+  restart (409 `provider_conflict`), it waits for that lease to lapse once.
+- The lease is renewed every `leaseTtlSec / 3`. Transient renewal failures back off from 1 s
+  but never wait longer than `leaseTtlSec / 3`, so renewal is retried before the lease lapses.
+  Polls back off from 1 s to 30 s without a limit.
+- Handler work is never replayed: a result that could not be posted is dropped, and an
+  invocation is never run twice by the SDK.
+
+Wire cases shared with the Python SDK live in `../fixtures/mcp.v1.json`.
+
 ## Existing HTTP configuration interface
 
 ```js
