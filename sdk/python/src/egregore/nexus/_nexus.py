@@ -33,6 +33,7 @@ class Nexus:
             raise ValueError('token must be a nonempty string when given')
         self._url, self._token = url, token
         self._client = None
+        self._mcp = None
 
     def __repr__(self):
         return f'Nexus(url={self._url!r})' if self._url is not None else 'Nexus()'
@@ -66,12 +67,16 @@ class Nexus:
 
     @property
     def mcp(self):
-        """MCP tools through the Gateway (``tools()``, ``call()``).
+        """MCP through the Gateway: ``tools()`` and ``call()``, and ``@nexus.mcp.tool`` with
+        ``await nexus.mcp.serve(provider_id)`` to provide tools.
 
-        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        One ``Mcp`` per ``Nexus``, so declared tools persist across attribute reads. Reading the
+        attribute resolves nothing; configuration is resolved on the first call.
         """
-        from .mcp import Mcp
-        return Mcp(lambda: self.client)
+        if self._mcp is None:
+            from .mcp import Mcp
+            self._mcp = Mcp(lambda: self.client)
+        return self._mcp
 
     async def close(self) -> None:
         """Close what this object opened. Safe to call when nothing was opened; reusable after."""

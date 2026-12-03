@@ -15,6 +15,13 @@ export class GatewayError extends Error {
   constructor(statusCode) { super(`Gateway returned HTTP ${statusCode}; not retried`); this.name = 'GatewayError'; this.statusCode = statusCode; }
 }
 export class ProtocolError extends Error { constructor(message) { super(message); this.name = 'ProtocolError'; } }
+/** The Gateway refused a provider request in `mcp.serve()` (conflict, forbidden, bad declaration...). */
+export class McpProviderError extends GatewayError {
+  constructor(statusCode, code, message) {
+    super(statusCode); this.name = 'McpProviderError'; this.code = code; this.remoteMessage = message;
+    if (message) this.message = `Gateway returned HTTP ${statusCode} (${code}): ${message}; not retried`;
+  }
+}
 /** The Gateway was not reached or did not answer in time; a send may still have been accepted. Not retried. */
 export class TransportError extends Error { constructor(message, options) { super(message, options); this.name = 'TransportError'; } }
 export class AcpError extends Error {
@@ -44,7 +51,9 @@ export class Client {
       identifier(agentId, 'agentId'); identifier(sessionId, 'expectedSessionId');
       return Object.freeze({ acp: Object.freeze({ connect: options => this.#connect(agentId, sessionId, options) }) });
     } });
-    this.mcp = new Mcp({ gateway: this.#gateway, token: this.#token, fetch: this.#fetch, isClosed: () => this.#closed, active: this.#active });
+    // Provider requests and serve() lifetimes go through Client-private closures, as Messaging does.
+    this.mcp = new Mcp({ gateway: this.#gateway, token: this.#token, fetch: this.#fetch, isClosed: () => this.#closed, active: this.#active,
+      provider: Object.freeze({ request: (method, path, options) => this.#providerRequest(method, path, options), own: () => this.#own() }) });
     // Typed bus calls; the request closure keeps the token private to this Client.
     this.messaging = new Messaging((method, path, options) => this.#request(method, path, options));
   }
@@ -72,6 +81,44 @@ export class Client {
     } finally {
       clearTimeout(timeout); this.#active.delete(controller);
     }
+  }
+  /** One `/api/v1/mcp/providers` request for `mcp.serve()`: resolves `{status, body}` for any
+   * non-redirect status (204/404/410 steer the serve loop). Bearer only, no cookies or redirects,
+   * 8 MiB cap, never retried. `final` is the best-effort DELETE sent while `close()` joins serve(). */
+  async #providerRequest(method, path, { query, body, signal, deadlineMs = 15_000, final = false } = {}) {
+    if (this.#closed && !final) throw new Error('client is closed');
+    const controller = new AbortController(); if (!final) this.#active.add(controller);
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, deadlineMs); timeout.unref?.();
+    const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const url = new URL(`${this.#gateway}/api/v1${path}`);
+    for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
+    try {
+      const response = await this.#fetch(url, { method, credentials: 'omit', redirect: 'manual', signal: combined,
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); return { status: response.status, body: null }; }
+      let parsed = null;
+      try { parsed = await readGatewayJson(response); }
+      catch (error) { if (response.status >= 200 && response.status < 300) throw error; }
+      return { status: response.status, body: parsed };
+    } catch (error) {
+      if (error instanceof ProtocolError) throw error;
+      if (signal?.aborted) throw signal.reason;
+      if (timedOut) throw new TransportError('Gateway deadline exceeded; not retried', { cause: error });
+      if (this.#closed && !final) throw new Error('client is closed', { cause: error });
+      throw new TransportError('Gateway transport failed; not retried', { cause: error });
+    } finally {
+      clearTimeout(timeout); this.#active.delete(controller);
+    }
+  }
+  /** Joins one `mcp.serve()` run to close(): close aborts `signal` and waits for `finish()`. */
+  #own() {
+    if (this.#closed) throw new Error('client is closed');
+    const controller = new AbortController(); let finish;
+    const owned = { controller, done: new Promise(resolve => { finish = resolve; }) };
+    this.#duplex.add(owned);
+    return { signal: controller.signal, finish: () => { this.#duplex.delete(owned); finish(); } };
   }
   async #connect(agentId, sessionId, options = {}) {
     if (this.#closed) throw new Error('client is closed');

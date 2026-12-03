@@ -14,7 +14,7 @@ export class Client {
   readonly agents: { bind(agentId: string, expectedSessionId: string): { readonly acp: { connect(options?: AcpConnectOptions): Promise<AcpChannel> } } };
   /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
   readonly messaging: Messaging;
-  /** MCP tools through the Gateway's /api/mcp (client half). */
+  /** MCP through the Gateway: call tools (/api/mcp) and provide tools (/api/v1/mcp/providers). */
   readonly mcp: Mcp;
   /** Fences synchronously, aborts HTTP waits, and joins owned duplex transports. Never rejects. */
   close(): Promise<void>;
@@ -198,10 +198,63 @@ export interface McpCallResult {
 export interface McpCallOptions extends RequestOptions { idempotencyKey?: string }
 /** The Gateway answered with a JSON-RPC error (unknown tool, bad arguments, provider offline...). */
 export class McpError extends Error { readonly code: number; readonly remoteMessage: string; readonly data?: Json }
+/** A provider request in serve() was refused in a way registering again cannot fix. */
+export class McpProviderError extends GatewayError { readonly code?: string; readonly remoteMessage?: string }
+/** The hub-verified identity of whoever called a tool; never taken from tool arguments. */
+export interface McpCaller {
+  agentId: string; sessionId: string; incarnationId: string; name: string; project: string; role: string;
+  origin: 'local' | 'remote'; node: string;
+  [key: string]: Json | undefined;
+}
+/** The second argument of every tool handler. */
+export interface McpToolContext {
+  readonly caller: McpCaller;
+  readonly requestId: string;
+  readonly toolId: string;
+  readonly providerId: string;
+  readonly registrationId: string;
+  /** Wall-clock epoch ms; the handler's result is no longer awaited after it. */
+  readonly deadlineAtMs?: number;
+  readonly timeoutMs?: number;
+  readonly idempotencyKey?: string;
+  readonly mcpSessionId?: string;
+  /** Aborted when the deadline passes or serve() stops. */
+  readonly signal: AbortSignal;
+}
+/** A string is text content; a plain object is structuredContent plus its JSON text; an object
+ * with a `content` array passes through; null/undefined is no content; other JSON is JSON text. */
+export type McpToolReturn = Json | McpCallResult | undefined;
+export type McpToolHandler = (args: { [key: string]: Json }, ctx: McpToolContext) => McpToolReturn | Promise<McpToolReturn>;
+export interface McpToolOptions {
+  description?: string;
+  /** Defaults to { type: 'object' }. */
+  inputSchema?: { [key: string]: Json };
+  outputSchema?: { [key: string]: Json };
+  effect?: 'read' | 'write' | 'destructive' | 'admin';
+  title?: string;
+  annotations?: McpTool['annotations'];
+  /** At most 60000. */
+  timeoutMs?: number;
+}
+export interface McpServeOptions {
+  /** Aborting it stops serve(), which then resolves. */
+  signal?: AbortSignal;
+  displayName?: string;
+  version?: string;
+  /** 1..300, default 30; the lease is renewed every leaseTtlSec / 3 seconds. */
+  leaseTtlSec?: number;
+  /** Handlers running at once, default 8. */
+  concurrency?: number;
+}
 export class Mcp {
   private constructor();
   /** Every tool the caller may call; follows nextCursor. */
   tools(options?: RequestOptions): Promise<McpTool[]>;
   /** Call one tool by wire name; throws McpError when the Gateway refuses the call. */
   call(name: string, args?: { [key: string]: Json } | null, options?: McpCallOptions): Promise<McpCallResult>;
+  /** Declare a tool for serve(); callers see it as `<providerId>__<name>`. */
+  tool(name: string, options: McpToolOptions, handler: McpToolHandler): this;
+  tool(name: string, handler: McpToolHandler): this;
+  /** Publish the declared tools and answer calls until `signal` aborts or the client closes. */
+  serve(providerId: string, options?: McpServeOptions): Promise<void>;
 }
