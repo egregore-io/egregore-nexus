@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import threading
 import time
 import unittest
 from collections import defaultdict
@@ -123,6 +124,12 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             json_response(200, {'jsonrpc': '2.0', 'id': 1, 'error': {'code': 'x', 'message': 'm'}}),
             json_response(200, {'jsonrpc': '2.0', 'id': 1, 'error': {'code': 1, 'message': 'm'}, 'result': {}}),
             json_response(200, {'jsonrpc': '2.0', 'id': 1, 'result': {'tools': [], 'nextCursor': 3}}),
+            # The id must be exactly the request id: not a float, string or bool equal to it.
+            httpx.Response(200, content=b'{"jsonrpc":"2.0","id":1.0,"result":{"tools":[]}}'),
+            json_response(200, {'jsonrpc': '2.0', 'id': '1', 'result': {'tools': []}}),
+            json_response(200, {'jsonrpc': '2.0', 'id': True, 'result': {'tools': []}}),
+            httpx.Response(200, content=b'\xef\xbb\xbf{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'),
+            httpx.Response(200, content=b'{"jsonrpc":"2.0","id":1,"id":1,"result":{"tools":[]}}'),
         ]
         for response in bad:
             with self.subTest(content=response.content[:60]):
@@ -204,9 +211,11 @@ def spec_response(spec):
     return httpx.Response(spec['status'], content=content, headers={'content-type': 'application/json'})
 
 
-def invocation(request_id='req_1', deadline_in_ms=10_000, **overrides):
+def invocation(request_id='req_1', deadline_in_ms=10_000, omit=(), **overrides):
     payload = dict(PROVIDER['invocation'], requestId=request_id, deadlineAtMs=int(time.time() * 1000) + deadline_in_ms)
     payload.update(overrides)
+    for key in omit:
+        payload.pop(key, None)
     return json_response(200, payload)
 
 
@@ -250,7 +259,13 @@ class FakeGateway:
             raise AssertionError(f'unexpected request {key}')
         if isinstance(item, BaseException):
             raise item
+        if callable(item):
+            return await item(request)
         return item
+
+
+async def park(request):
+    await asyncio.Event().wait()
 
 
 class McpProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -399,8 +414,7 @@ class McpProviderTests(unittest.IsolatedAsyncioTestCase):
         self.behaviour = hang
         self.gateway.queue('POST', POLL, invocation(deadline_in_ms=50))
         task = self.serve(self.make_mcp())
-        await until(lambda: self.results())
-        self.assertTrue(cancelled.is_set())
+        await until(lambda: self.results() and cancelled.is_set())
         self.assertEqual(json.loads(self.results()[0].content)['content'][0]['text'], PROVIDER['timeoutText'])
         self.assertFalse(task.done())
 
@@ -532,6 +546,168 @@ class McpProviderTests(unittest.IsolatedAsyncioTestCase):
         self.serve(self.make_mcp())
         await until(lambda: self.results())
         self.assertEqual([d for d in self.sleeps if d != PROVIDER['heartbeatIntervalSec']], [1.0, 2.0])
+
+    async def test_malformed_invocation_fixture_cases_fail_closed(self):
+        for case in PROVIDER['malformed']:
+            with self.subTest(case['name']):
+                self.setUp()
+                self.gateway.queue('POST', POLL, invocation(omit=case.get('omit', ()), **case.get('invocation', {})),
+                                   invocation('req_2'))
+                with self.assertLogs(mcp_module._log, 'WARNING'):
+                    task = self.serve(self.make_mcp())
+                    await until(lambda: self.results('req_2'))
+                self.assertEqual([ctx.request_id for _, ctx in self.seen], ['req_2'], 'no handler ran for the malformed one')
+                posted = [r for r in self.gateway.requests if r.url.path.endswith('/result')]
+                if case.get('skipped'):
+                    self.assertEqual(len(posted), 1)
+                else:
+                    self.assertEqual(json.loads(self.results('req_1')[0].content), case['body'])
+                self.assertFalse(task.done())
+                await self.stop(task)
+
+    async def test_an_async_handler_resisting_cancellation_keeps_its_slot_only_for_the_grace(self):
+        release, resisted = asyncio.Event(), []
+
+        async def stubborn(arguments, ctx):
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    resisted.append(ctx.request_id)
+            return 'late'
+        self.addCleanup(release.set)
+        self.behaviour = stubborn
+        self.gateway.queue('POST', POLL, invocation('req_1', deadline_in_ms=20), invocation('req_2', deadline_in_ms=20))
+        with patch.object(mcp_module, '_HANDLER_GRACE_S', 0.1), self.assertLogs(mcp_module._log, 'WARNING') as logs:
+            self.serve(self.make_mcp(), concurrency=1)
+            await until(lambda: self.results('req_1') and resisted)
+            self.assertEqual(json.loads(self.results('req_1')[0].content)['content'][0]['text'], PROVIDER['timeoutText'])
+            self.assertEqual(len(self.gateway.calls('POST', POLL)), 1, 'the slot stays taken after the timeout result')
+            await until(lambda: len(self.gateway.calls('POST', POLL)) >= 2)
+        self.assertIn('still running', logs.output[0])
+
+    async def test_a_handler_settling_after_its_deadline_frees_its_slot_without_waiting_the_grace(self):
+        settle = threading.Event()
+
+        def slow(arguments, ctx):
+            settle.wait(3)
+            return 'late'
+        mcp = Mcp(Client(GATEWAY, TOKEN, transport=httpx.MockTransport(self.gateway.handle), sleep=self.sleep))
+        self.addAsyncCleanup(mcp._source.close)
+        self.addCleanup(settle.set)
+        mcp.tool('search')(slow)
+        self.gateway.queue('POST', POLL, invocation('req_1', deadline_in_ms=20))
+        self.serve(mcp, concurrency=1)
+        await until(lambda: self.results('req_1'))
+        self.assertEqual(len(self.gateway.calls('POST', POLL)), 1, 'the thread still owns the slot')
+        settle.set()
+        await until(lambda: len(self.gateway.calls('POST', POLL)) == 2, timeout=1)
+        self.assertEqual(json.loads(self.results('req_1')[0].content)['content'][0]['text'], PROVIDER['timeoutText'])
+
+    async def test_a_blocked_sync_handler_keeps_its_slot_only_for_the_grace(self):
+        gate = threading.Event()
+        mcp = Mcp(Client(GATEWAY, TOKEN, transport=httpx.MockTransport(self.gateway.handle), sleep=self.sleep))
+        self.addAsyncCleanup(mcp._source.close)
+        self.addCleanup(gate.set)
+        mcp.tool('search')(lambda arguments, ctx: gate.wait(3))
+        self.gateway.queue('POST', POLL, invocation('req_1', deadline_in_ms=20))
+        with patch.object(mcp_module, '_HANDLER_GRACE_S', 0.1), self.assertLogs(mcp_module._log, 'WARNING'):
+            self.serve(mcp, concurrency=1)
+            await until(lambda: self.results('req_1'))
+            await until(lambda: len(self.gateway.calls('POST', POLL)) == 2)
+
+    async def test_stopping_waits_at_most_the_grace_for_a_handler_that_ignores_cancellation(self):
+        release, started = asyncio.Event(), asyncio.Event()
+
+        async def stubborn(arguments, ctx):
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+        self.addCleanup(release.set)
+        self.behaviour = stubborn
+        self.gateway.queue('POST', POLL, invocation())
+        with patch.object(mcp_module, '_HANDLER_GRACE_S', 0.1), self.assertLogs(mcp_module._log, 'WARNING'):
+            task = self.serve(self.make_mcp())
+            await asyncio.wait_for(started.wait(), 3)
+            begun = time.monotonic()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        self.assertLess(time.monotonic() - begun, 2)
+        self.assert_wire(self.gateway.requests[-1], PROVIDER['unregister']['request'])
+        self.assertEqual(self.results(), [])
+
+    async def test_transient_registration_failures_back_off_then_register(self):
+        self.gateway.queues[('POST', '/api/v1/mcp/providers')] = [
+            spec_response({'status': 503, 'body': {'error': {'code': 'mcp_hub_unavailable', 'message': 'x'}}}),
+            httpx.ConnectError('boom'), spec_response({'status': 429}), spec_response(PROVIDER['register']['response'])]
+        self.gateway.queue('POST', POLL, invocation())
+        task = self.serve(self.make_mcp())
+        await until(lambda: self.results())
+        self.assertEqual(len(self.gateway.calls('POST', '/api/v1/mcp/providers')), 4)
+        self.assertEqual(self.sleeps[:3], [1.0, 2.0, 4.0])
+        await self.stop(task)
+        self.assert_wire(self.gateway.requests[-1], PROVIDER['unregister']['request'])
+
+    async def test_registration_gives_up_after_the_recovery_budget_and_deletes_an_uncertain_one(self):
+        unavailable = {'status': 503, 'body': {'error': {'code': 'mcp_hub_unavailable', 'message': 'x'}}}
+        self.gateway.queues[('POST', '/api/v1/mcp/providers')] = [
+            httpx.ReadTimeout('lost'), spec_response(unavailable), spec_response(unavailable)]
+        with patch.object(mcp_module, '_RECOVERY_BUDGET_S', 3.0):
+            with self.assertRaises(McpProviderError) as caught:
+                await asyncio.wait_for(self.make_mcp().serve('notes'), 3)
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertEqual(self.sleeps, [1.0, 2.0])
+        self.assertEqual([r.method for r in self.gateway.requests], ['POST'] * 3 + ['DELETE'])
+        self.assertEqual(self.gateway.requests[-1].url.raw_path, b'/api/v1/mcp/providers/notes',
+                         'the first answer was lost, so the registration is deleted by provider id')
+
+    async def test_a_transient_failure_while_registering_again_is_retried(self):
+        self.gateway.queue('POST', '/api/v1/mcp/providers', spec_response({'status': 502}), httpx.ConnectError('boom'),
+                           spec_response(PROVIDER['reregister']['response']))
+        self.gateway.queue('POST', POLL, spec_response(PROVIDER['poll']['idle']), spec_response(PROVIDER['gone'][0]),
+                           invocation(registrationId='reg_2'))
+        task = self.serve(self.make_mcp())
+        await until(lambda: self.results())
+        self.assertEqual(len(self.gateway.calls('POST', '/api/v1/mcp/providers')), 4)
+        self.assertFalse(task.done())
+        await self.stop(task)
+        self.assertEqual(self.gateway.requests[-1].url.raw_path, b'/api/v1/mcp/providers/notes?registrationId=reg_2')
+
+    async def test_transient_heartbeat_failures_back_off_within_the_renewal_interval(self):
+        unavailable = spec_response({'status': 503})
+        self.gateway.queue('POST', HEARTBEAT, unavailable, httpx.ConnectError('boom'), spec_response({'status': 503}),
+                           spec_response({'status': 503}), spec_response({'status': 503}))
+        self.serve(self.make_mcp())
+        await until(lambda: self.sleeps == [10])
+        self.ticks.put_nowait(None)
+        # 1, 2, 4 and 8 s do not park; the fifth failure's 16 s is capped to the 10 s interval.
+        await until(lambda: len(self.sleeps) == 6)
+        self.assertEqual(self.sleeps, [10, 1.0, 2.0, 4.0, 8.0, 10])
+        self.ticks.put_nowait(None)
+        await until(lambda: len(self.gateway.calls('POST', HEARTBEAT)) == 6)
+        await until(lambda: len(self.sleeps) == 7)
+        self.assertEqual(self.sleeps[-1], 10, 'a renewal resets the backoff')
+
+    async def test_cancel_during_registration_deletes_by_provider_id(self):
+        self.gateway.queues[('POST', '/api/v1/mcp/providers')] = [park]
+        task = self.serve(self.make_mcp())
+        await until(lambda: self.gateway.requests)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        self.assertEqual([(r.method, r.url.raw_path) for r in self.gateway.requests],
+                         [('POST', b'/api/v1/mcp/providers'), ('DELETE', b'/api/v1/mcp/providers/notes')])
+
+    async def test_an_unreadable_registration_answer_raises_and_deletes_by_provider_id(self):
+        self.gateway.queues[('POST', '/api/v1/mcp/providers')] = [json_response(200, {'providerId': 'notes'})]
+        with self.assertRaises(ProtocolError):
+            await asyncio.wait_for(self.make_mcp().serve('notes'), 3)
+        self.assertEqual(self.gateway.requests[-1].method, 'DELETE')
+        self.assertEqual(self.gateway.requests[-1].url.raw_path, b'/api/v1/mcp/providers/notes')
 
     async def test_tool_declarations_are_validated(self):
         mcp = Mcp(lambda: self.fail('no client needed'))

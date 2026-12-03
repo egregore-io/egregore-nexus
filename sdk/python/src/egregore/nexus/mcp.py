@@ -11,7 +11,7 @@ the declared tools through the Gateway's ``/api/v1/mcp/providers`` routes and an
 until cancelled. Callers see each tool as ``<provider_id>__<tool name>``. A handler is called as
 ``handler(arguments, ctx)``: ``arguments`` is the JSON object the caller sent and ``ctx`` is a
 ``ToolContext`` carrying the hub-verified ``caller``, ``request_id`` and ``deadline_at_ms``. See
-``sdk/fixtures/mcp.v1.json`` for the wire cases.
+``sdk/fixtures/mcp.v1.json`` for the wire cases and the README for permissions and limits.
 """
 from __future__ import annotations
 
@@ -51,6 +51,11 @@ _POLL_DEADLINE_S = 40
 _CONTROL_DEADLINE_S = 15
 _UNREGISTER_DEADLINE_S = 5
 _MAX_BACKOFF_S = 30.0
+# How long a handler that ignores its deadline or a stop keeps its concurrency slot (and holds up
+# serve()'s shutdown) before serve() stops waiting for it and logs a warning.
+_HANDLER_GRACE_S = 5.0
+# Total backoff serve() spends retrying transient registration failures before it gives up.
+_RECOVERY_BUDGET_S = 300.0
 _log = logging.getLogger(__name__)
 
 
@@ -87,14 +92,17 @@ class ToolContext:
 
     ``caller`` is the hub-verified caller identity (``agentId``, ``sessionId``, ``name``,
     ``project``, ``role``, ``origin``, ...); trust it, never identity found in ``arguments``.
-    ``deadline_at_ms`` is wall-clock epoch milliseconds; serve() cancels the handler then.
+    ``deadline_at_ms`` is wall-clock epoch milliseconds; at that point serve() reports a timeout
+    and cancels an async handler (a sync handler's thread cannot be stopped). serve() refuses an
+    invocation without a caller object, an integer deadline or a registration id instead of
+    running the handler, so these fields are always the hub's.
     """
     caller: dict
     request_id: str
     tool: str
     provider_id: str
     registration_id: str
-    deadline_at_ms: int | None
+    deadline_at_ms: int
     timeout_ms: int | None
     idempotency_key: str | None = None
     mcp_session_id: str | None = None
@@ -149,7 +157,8 @@ class Mcp:
             raise
         finally:
             client._acp_requests.discard(task)
-        if type(reply) is not dict or reply.get('jsonrpc') != '2.0' or reply.get('id') != request_id:
+        # Exact id match: True and 1.0 are not the id 1.
+        if type(reply) is not dict or reply.get('jsonrpc') != '2.0' or type(reply.get('id')) is not int or reply['id'] != request_id:
             raise ProtocolError('unexpected MCP response envelope')
         if 'error' in reply:
             error = reply['error']
@@ -187,8 +196,13 @@ class Mcp:
                 await response.aclose()
 
     async def tools(self) -> list[dict]:
-        """Every tool the caller may call, in MCP ``tools/list`` shape (``name``, ``description``,
-        ``inputSchema``, optional ``title``/``outputSchema``/``annotations``). Follows ``nextCursor``."""
+        """Every tool the caller may list, in MCP ``tools/list`` shape (``name``, ``description``,
+        ``inputSchema``, optional ``title``/``outputSchema``/``annotations``). Follows ``nextCursor``.
+
+        The Gateway's MCP access list decides listing and calling separately, so a listed tool
+        may still be refused: ``call()`` then returns an ``isError`` result reading
+        ``not allowed to call <name>``. Listing is not permission to call.
+        """
         tools: list[dict] = []
         params: dict = {}
         for _ in range(MAX_PAGES):
@@ -209,8 +223,10 @@ class Mcp:
         """Call one tool by its wire name. Returns the MCP ``CallToolResult``:
         ``{'content': [...], 'isError': bool, 'structuredContent'?: ...}``.
 
-        A tool that ran and failed comes back with ``isError: True``; a call the Gateway refused
-        (unknown tool, bad arguments, provider offline, timeout) raises ``McpError``.
+        A tool that ran and failed comes back with ``isError: True``, and so does a call the
+        Gateway's MCP access list does not allow (``not allowed to call <name>``); a call the
+        Gateway or hub refused (unknown tool, bad arguments, provider offline, timeout) raises
+        ``McpError``.
         """
         params: dict = {'name': _name(name, 'name'), 'arguments': {}}
         if arguments is not None:
@@ -236,7 +252,8 @@ class Mcp:
         text), an MCP-shaped ``{'content': [...], 'isError'?: bool, 'structuredContent'?: ...}``
         (passed through), ``None`` (no content) or any other JSON value (its JSON as text). An
         exception becomes an ``isError`` result carrying only the exception's message. A sync
-        handler runs in a worker thread; a deadline stops waiting for it but cannot stop the thread.
+        handler runs in a worker thread; a deadline stops waiting for it but cannot stop the thread
+        (see ``serve()`` for how long its slot stays taken).
 
         ``name`` defaults to the function name and must match ``[A-Za-z0-9_-]{1,64}`` without
         ``__``; ``description`` defaults to the docstring; ``input_schema`` defaults to
@@ -288,12 +305,31 @@ class Mcp:
         """Publish the declared tools as provider ``provider_id`` and answer calls until stopped.
 
         Registers, renews the lease every ``lease_ttl_sec / 3`` seconds, long-polls for calls and
-        runs at most ``concurrency`` handlers at once, each bounded by the call's deadline. When
-        the hub forgets the registration (HTTP 410, or 404 after a Gateway restart) it registers
-        again and continues. Cancelling the task stops it (``CancelledError`` propagates);
-        ``Nexus.close()`` / ``Client.close()`` stops it and ``serve()`` returns ``None``. Either
-        way handlers in flight are cancelled and the registration is deleted best-effort. A
-        refusal that re-registering cannot fix raises ``McpProviderError``.
+        runs at most ``concurrency`` invocations at once. The caller needs the Gateway's MCP
+        ``provide`` right for ``provider_id`` (by default only operators have it); without it the
+        registration is refused with ``McpProviderError`` (HTTP 403).
+
+        Deadlines and the concurrency bound: at a call's deadline serve() posts a timeout result
+        and cancels an async handler; a sync handler's thread keeps running. Either way the
+        invocation keeps its concurrency slot until the handler really finishes, for at most 5 s
+        after the deadline; a handler still running then (one that swallows cancellation, or a
+        blocked thread) is left running unobserved, a warning is logged and the slot is reused,
+        so such handlers can exceed ``concurrency``. Its late result is discarded.
+
+        Recovery: a transient failure (HTTP 408, 429, 5xx, transport) of the first registration
+        or of a re-registration is retried with backoff from 1 s doubling to 30 s, until about
+        5 minutes of waiting have passed; then the last failure is raised. When the hub forgets
+        the registration (HTTP 410, or 404 after a Gateway restart) serve() registers again and
+        continues. Lease renewals that fail transiently are retried with the same backoff but
+        never later than ``lease_ttl_sec / 3`` apart; polls back off the same way without limit.
+        Nothing a handler did is ever replayed: a result that could not be posted is dropped.
+
+        Stopping: cancelling the task stops it (``CancelledError`` propagates); ``Nexus.close()``
+        / ``Client.close()`` stops it and ``serve()`` returns ``None``. Either way handlers in
+        flight are cancelled, serve() waits at most 5 s for them, then deletes the registration
+        best-effort (5 s deadline). A registration whose answer was lost or interrupted is
+        deleted by provider id. A refusal that registering again cannot fix raises
+        ``McpProviderError``.
         """
         if type(provider_id) is not str or not _PROVIDER_ID.fullmatch(provider_id):
             raise ValueError('provider_id must match ^[a-z][a-z0-9_]{0,31}$')
@@ -382,6 +418,43 @@ def _transient(status: int) -> bool:
     return status in (408, 429) or status >= 500
 
 
+def _malformed(payload: dict) -> str | None:
+    """Why a provider invocation is not trustworthy enough to run a handler for, or ``None``."""
+    registration_id = payload.get('registrationId')
+    if type(payload.get('toolId')) is not str:
+        return 'malformed invocation: toolId'
+    if type(registration_id) is not str or not registration_id:
+        return 'malformed invocation: registrationId'
+    if type(payload.get('caller')) is not dict:
+        return 'malformed invocation: caller'
+    if type(payload.get('deadlineAtMs')) is not int:
+        return 'malformed invocation: deadlineAtMs'
+    return None
+
+
+def _retrieve(task: asyncio.Future) -> None:
+    # Mark a handler's late exception as seen; serve() already reported the invocation.
+    if not task.cancelled():
+        task.exception()
+
+
+class _Work:
+    """The handler run behind one invocation, kept until it settles or its grace runs out."""
+
+    def __init__(self):
+        self.task: asyncio.Task | None = None
+        # Async handlers are cancelled at the deadline or stop; a sync handler's thread cannot be.
+        self.cancellable = False
+        self.grace_end: float | None = None
+
+    def stop(self):
+        if self.task is None or self.grace_end is not None:
+            return
+        self.grace_end = asyncio.get_running_loop().time() + _HANDLER_GRACE_S
+        if self.cancellable:
+            self.task.cancel()
+
+
 class _Provider:
     """One serve() run: registration, lease renewal, polling and dispatch."""
 
@@ -392,9 +465,14 @@ class _Provider:
         self.registration_id: str | None = None
         # True from a registration until the hub first answers a heartbeat or poll for it.
         self.unproven = False
+        # True while a registration request may have been accepted without our learning its id
+        # (lost response, cancellation in flight); cleared by the next successful registration.
+        self.uncertain = False
         self.reregistering = asyncio.Lock()
         self.slots = asyncio.Semaphore(concurrency)
         self.handlers: set[asyncio.Task] = set()
+        # Handler runs still going after their grace; referenced so they are not collected.
+        self.orphans: set[asyncio.Task] = set()
 
     # --- HTTP -------------------------------------------------------------------------------
 
@@ -451,27 +529,62 @@ class _Provider:
     # --- lifecycle ----------------------------------------------------------------------------
 
     async def run(self):
-        await self.register()
-        heartbeat = asyncio.create_task(self.heartbeat_loop())
-        poll = asyncio.create_task(self.poll_loop())
+        loops: tuple = ()
         try:
-            done, _ = await asyncio.wait({heartbeat, poll}, return_when=asyncio.FIRST_COMPLETED)
+            await self.register()
+            heartbeat = asyncio.create_task(self.heartbeat_loop())
+            poll = asyncio.create_task(self.poll_loop())
+            loops = (heartbeat, poll)
+            done, _ = await asyncio.wait(loops, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            tasks = (heartbeat, poll, *self.handlers)
+            tasks = (*loops, *self.handlers)
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await self.unregister()
+            try:
+                # Each handler run waits at most _HANDLER_GRACE_S for its handler (see outlast).
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                await self.unregister()
 
     async def register(self):
-        status, body = await self.rest('POST', '/mcp/providers', body=self.register_body)
+        """Register, retrying transient failures (HTTP 408, 429, 5xx, transport) with backoff.
+
+        Backoff doubles from 1 s to at most 30 s; once the waits would exceed
+        ``_RECOVERY_BUDGET_S`` in total the last failure is raised. A refusal is raised at once.
+        """
+        backoff = waited = 0.0
+        while True:
+            try:
+                await self.register_once()
+                return
+            except TransportError as error:
+                failure = error
+            except McpProviderError as error:
+                if not _transient(error.status_code):
+                    raise
+                failure = error
+            backoff = min(_MAX_BACKOFF_S, backoff * 2 or 1.0)
+            if waited + backoff > _RECOVERY_BUDGET_S:
+                raise failure
+            waited += backoff
+            _log.info('MCP provider %s: registration failed (%s); retrying in %ss',
+                      self.provider_id, type(failure).__name__, backoff)
+            await self.client._sleep(backoff)
+
+    async def register_once(self):
+        try:
+            status, body = await self.rest('POST', '/mcp/providers', body=self.register_body)
+        except (TransportError, ProtocolError, asyncio.CancelledError):
+            self.uncertain = True  # the Gateway may have accepted it
+            raise
         if status != 200:
             raise self.refused(status, body)
         if type(body) is not dict or type(body.get('registrationId')) is not str or not body['registrationId']:
+            self.uncertain = True
             raise ProtocolError('unexpected provider registration shape')
-        self.registration_id, self.unproven = body['registrationId'], True
+        self.registration_id, self.unproven, self.uncertain = body['registrationId'], True, False
 
     async def reregister(self, stale: str | None):
         """The hub no longer knows ``stale``: register again, once per lost registration."""
@@ -491,34 +604,43 @@ class _Provider:
                 await self.register()
 
     async def unregister(self):
-        if self.registration_id is None or self.client._http.is_closed:
+        if self.client._http.is_closed:
+            return
+        if self.uncertain:
+            # Registration id unknown: the Gateway removes this principal's registration by id.
+            params = None
+        elif self.registration_id is not None:
+            params = {'registrationId': self.registration_id}
+        else:
             return
         try:
-            await self.rest('DELETE', self.base, params={'registrationId': self.registration_id},
-                            timeout=_UNREGISTER_DEADLINE_S, final=True)
+            await self.rest('DELETE', self.base, params=params, timeout=_UNREGISTER_DEADLINE_S, final=True)
         except Exception as error:  # best-effort: the lease lapses on its own
             _log.debug('MCP provider %s: unregister failed: %s', self.provider_id, type(error).__name__)
 
     async def heartbeat_loop(self):
+        # Transient failures back off from 1 s, but never wait longer than the renewal interval
+        # (a third of the lease), so at least two renewals are attempted before the lease lapses.
         interval = self.lease_ttl_sec / 3
-        delay = interval
+        delay, backoff = interval, 0.0
         while True:
             await self.client._sleep(delay)
             stale = self.registration_id
-            delay = interval
             try:
                 status, body = await self.rest('POST', self.base + '/heartbeat',
                                                body={'registrationId': stale, 'leaseTtlSec': self.lease_ttl_sec})
             except (TransportError, ProtocolError):
-                delay = min(1.0, interval)
-                continue
+                status, body = None, None
             if status == 200:
+                delay, backoff = interval, 0.0
                 if self.registration_id == stale:
                     self.unproven = False
             elif status in (404, 410):
+                delay, backoff = interval, 0.0
                 await self.reregister(stale)
-            elif _transient(status):
-                delay = min(1.0, interval)
+            elif status is None or _transient(status):
+                backoff = min(_MAX_BACKOFF_S, backoff * 2 or 1.0)
+                delay = min(backoff, interval)
             else:
                 raise self.refused(status, body)
 
@@ -570,63 +692,76 @@ class _Provider:
         if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
             _log.warning('MCP provider %s: dropped an invocation without a usable requestId', self.provider_id)
             return
-        registration_id = payload.get('registrationId')
-        if type(registration_id) is not str or not registration_id:
-            registration_id = self.registration_id
+        problem = _malformed(payload)
+        if problem is not None:
+            # Fail closed: never run a handler with a synthesized caller, deadline or registration.
+            _log.warning('MCP provider %s: refused invocation %s: %s', self.provider_id, request_id, problem)
+            await self.post_result(request_id, self.registration_id, _refusal('invalid_invocation', problem))
+            return
+        work = _Work()
         try:
-            result = await self.execute(payload, registration_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:  # never let one invocation stop the provider
-            result = {'content': _text(_error_text(error)), 'isError': True}
-        await self.post_result(request_id, registration_id, result)
+            try:
+                result = await self.execute(payload, work)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # never let one invocation stop the provider
+                result = {'content': _text(_error_text(error)), 'isError': True}
+            await self.post_result(request_id, payload['registrationId'], result)
+        finally:
+            await self.outlast(work, request_id)
 
-    async def execute(self, payload, registration_id) -> dict:
-        tool_id = payload.get('toolId')
-        tool = self.tools.get(tool_id) if type(tool_id) is str else None
+    async def outlast(self, work: _Work, request_id: str):
+        """Hold this invocation's slot until its handler settles, at most a grace after the stop."""
+        task = work.task
+        if task is None or task.done():
+            return
+        work.stop()
+        loop = asyncio.get_running_loop()
+        await asyncio.wait({task}, timeout=max(0.0, work.grace_end - loop.time()))
+        if not task.done():
+            _log.warning('MCP provider %s: the handler for %s is still running %ss after its deadline or stop; '
+                         'its concurrency slot is released', self.provider_id, request_id, _HANDLER_GRACE_S)
+            self.orphans.add(task)
+            task.add_done_callback(self.orphans.discard)
+
+    async def execute(self, payload, work: _Work) -> dict:
+        tool_id = payload['toolId']
+        tool = self.tools.get(tool_id)
         if tool is None:
-            return _refusal('unknown_tool', f'unknown tool {tool_id!r}' if type(tool_id) is str else 'unknown tool')
+            return _refusal('unknown_tool', f'unknown tool {tool_id!r}')
         arguments = payload.get('arguments', {})
         if arguments is None:
             arguments = {}
         if type(arguments) is not dict:
             return _refusal('invalid_arguments', 'arguments must be a JSON object')
-        caller = payload.get('caller')
-        deadline = payload.get('deadlineAtMs')
-        deadline = deadline if type(deadline) is int else None
+        deadline = payload['deadlineAtMs']
         timeout_ms = payload.get('timeoutMs')
         optional = lambda key: payload.get(key) if type(payload.get(key)) is str else None
         ctx = ToolContext(
-            caller=caller if type(caller) is dict else {}, request_id=payload['requestId'], tool=tool_id,
-            provider_id=self.provider_id, registration_id=registration_id, deadline_at_ms=deadline,
+            caller=payload['caller'], request_id=payload['requestId'], tool=tool_id,
+            provider_id=self.provider_id, registration_id=payload['registrationId'], deadline_at_ms=deadline,
             timeout_ms=timeout_ms if type(timeout_ms) is int else None,
             idempotency_key=optional('idempotencyKey'), mcp_session_id=optional('mcpSessionId'))
         timed_out = {'content': _text(f"tool {tool_id!r} did not finish before its deadline"), 'isError': True}
-        remaining = None if deadline is None else (deadline - _now_ms()) / 1000
-        if remaining is not None and remaining <= 0:
+        remaining = (deadline - _now_ms()) / 1000
+        if remaining <= 0:
             return timed_out
-
-        async def guarded():
-            # Capture the handler's own exceptions so a TimeoutError below means the deadline.
-            try:
-                if inspect.iscoroutinefunction(tool.handler):
-                    value = await tool.handler(arguments, ctx)
-                else:
-                    value = await asyncio.to_thread(tool.handler, arguments, ctx)
-                    if inspect.isawaitable(value):
-                        value = await value
-                return value, None
-            except Exception as error:
-                return None, error
-
-        try:
-            value, error = await asyncio.wait_for(guarded(), remaining)
-        except (TimeoutError, asyncio.TimeoutError):
+        if inspect.iscoroutinefunction(tool.handler):
+            work.task, work.cancellable = asyncio.create_task(tool.handler(arguments, ctx)), True
+        else:
+            work.task = asyncio.create_task(_threaded(tool.handler, arguments, ctx))
+        work.task.add_done_callback(_retrieve)
+        done, _ = await asyncio.wait({work.task}, timeout=remaining)
+        if not done:
+            work.stop()
             return timed_out
+        if work.task.cancelled():
+            return {'content': _text(f'tool {tool_id!r} was cancelled'), 'isError': True}
+        error = work.task.exception()
         if error is not None:
             return {'content': _text(_error_text(error)), 'isError': True}
         try:
-            return _tool_result(value)
+            return _tool_result(work.task.result())
         except (TypeError, ValueError):
             return {'content': _text(f'tool {tool_id!r} returned a value that is not JSON'), 'isError': True}
 
@@ -650,3 +785,12 @@ class _Provider:
             _log.debug('MCP provider %s: invocation %s expired before its result arrived', self.provider_id, request_id)
         elif status != 200:
             _log.warning('MCP provider %s: result for %s refused with HTTP %s', self.provider_id, request_id, status)
+
+
+async def _threaded(handler, arguments, ctx):
+    # A sync handler runs in a worker thread. This task ends when the thread returns; it is never
+    # cancelled, because cancelling would only stop waiting for a thread that keeps running.
+    value = await asyncio.to_thread(handler, arguments, ctx)
+    if inspect.isawaitable(value):
+        value = await value
+    return value

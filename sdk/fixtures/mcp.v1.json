@@ -101,6 +101,15 @@
       "error": {"type": "ProtocolError"}
     },
     {
+      "name": "a response id that is not exactly the request id is refused",
+      "call": "tools", "args": [], "kwargs": {},
+      "exchanges": [
+        {"request": {"method": "POST", "path": "/api/mcp", "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}},
+         "response": {"status": 200, "body": {"jsonrpc": "2.0", "id": true, "result": {"tools": []}}}}
+      ],
+      "error": {"type": "ProtocolError"}
+    },
+    {
       "name": "malformed tools/call result is refused",
       "call": "call", "args": ["post", {}], "kwargs": {},
       "exchanges": [
@@ -150,6 +159,20 @@
       {"name": "an exception is an isError result with its message only", "handler": {"raises": "index unavailable"}, "body": {"registrationId": "reg_1", "content": [{"type": "text", "text": "index unavailable"}], "isError": true}},
       {"name": "an unknown tool id is an error result", "invocation": {"toolId": "missing"}, "handler": {"returns": "unused"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "unknown_tool", "message": "unknown tool 'missing'"}}},
       {"name": "non-object arguments are an error result", "invocation": {"arguments": [1]}, "handler": {"returns": "unused"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_arguments", "message": "arguments must be a JSON object"}}}
+    ],
+    "malformedDescription": "Invocations that are not trustworthy enough to run a handler for. 'omit' removes fields from the fixture invocation and 'invocation' overrides them. With no usable requestId the invocation is skipped (no result is posted); otherwise serve() posts 'body' without calling the handler.",
+    "malformed": [
+      {"name": "no requestId is skipped", "omit": ["requestId"], "skipped": true},
+      {"name": "an unusable requestId is skipped", "invocation": {"requestId": "bad id/"}, "skipped": true},
+      {"name": "no toolId", "omit": ["toolId"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: toolId"}}},
+      {"name": "no registrationId", "omit": ["registrationId"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: registrationId"}}},
+      {"name": "an empty registrationId", "invocation": {"registrationId": ""}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: registrationId"}}},
+      {"name": "no caller", "omit": ["caller"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: caller"}}},
+      {"name": "a caller that is not an object", "invocation": {"caller": "a_reader"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: caller"}}},
+      {"name": "no deadline", "omit": ["deadlineAtMs"], "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}},
+      {"name": "a string deadline", "invocation": {"deadlineAtMs": "1796000000000"}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}},
+      {"name": "a boolean deadline", "invocation": {"deadlineAtMs": true}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}},
+      {"name": "a fractional deadline", "invocation": {"deadlineAtMs": 1796000000000.5}, "body": {"registrationId": "reg_1", "isError": true, "error": {"code": "invalid_invocation", "message": "malformed invocation: deadlineAtMs"}}}
     ]
   }
 }
