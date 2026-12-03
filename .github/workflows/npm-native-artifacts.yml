@@ -146,12 +146,15 @@ jobs:
         run: |
           native="$PWD/packages/nexus-cli/native/$NATIVE_TARGET"
           codesign --verify --strict "$native/nexus"
-          lipo -verify_arch "$(uname -m)" "$native/nexus"
+          test "$(lipo -archs "$native/nexus")" = "$(uname -m)"
           version="$(tr -d '\r\n' < VERSION)"
           archive="nexus-$version-$NATIVE_TARGET.tar.gz"
           mkdir -p dist/native
-          (cd "$native" && shasum -a 256 nexus) > dist/native/SHA256SUMS
-          tar -czf "dist/native/$archive" -C "$native" nexus -C "$PWD/dist/native" SHA256SUMS
+          staging="$(mktemp -d "$RUNNER_TEMP/nexus-release.XXXXXX")"
+          trap 'rm -rf "$staging"' EXIT
+          cp -p "$native/nexus" "$staging/nexus"
+          (cd "$staging" && shasum -a 256 nexus > SHA256SUMS)
+          tar -czf "dist/native/$archive" -C "$staging" nexus SHA256SUMS
           (cd dist/native && shasum -a 256 "$archive" > "$archive.sha256")
       - uses: actions/upload-artifact@v4
         if: startsWith(matrix.target, 'darwin-')
