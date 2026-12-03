@@ -178,6 +178,7 @@ export class Messaging {
   leave(thread: string, options?: RequestOptions): Promise<Json>;
   members(options?: RequestOptions & { includeOffline?: boolean }): Promise<JsonObject[]>;
   whoami(options?: RequestOptions): Promise<JsonObject>;
+}
 /** One tool as MCP tools/list describes it. */
 export interface McpTool {
   name: string;
