@@ -439,11 +439,22 @@ belong to the recording integration, not to the transport SDK.
 
 ## Offline verification
 
+Run the suite against the built wheel installed in Python 3.11 or later:
+
 ```sh
-PYTHONPATH=sdk/python/src python3.11 -m unittest discover -s sdk/python/tests -v
+cd sdk/python
+python3.12 -m venv /tmp/nexus-sdk-venv
+/tmp/nexus-sdk-venv/bin/pip install build && /tmp/nexus-sdk-venv/bin/python -m build --wheel -o /tmp/nexus-sdk-wheel .
+/tmp/nexus-sdk-venv/bin/pip install /tmp/nexus-sdk-wheel/*.whl websockets==17.2 pytest
+/tmp/nexus-sdk-venv/bin/python -m pytest -q tests
 ```
+
+The hook runner tests start isolated interpreters (`python -I`), which ignore
+`PYTHONPATH`, so they need the package installed in that interpreter. With only
+`PYTHONPATH=src` they fail; that is the setup, not a bug. The other tests also
+run with `PYTHONPATH=src`.
 
 Tests use controllable `httpx.AsyncByteStream` transports to reproduce fragmented
 frames, transport EOF/errors, pending reads, and cancellation deterministically.
-They also consume `sdk/fixtures/session-events.v1.json`. No running Nexus home,
-runtime, provider, package install, or real bearer credential is needed.
+They also consume the shared fixtures in `sdk/fixtures/`. No running Nexus home,
+runtime, provider, or real bearer credential is needed.
