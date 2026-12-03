@@ -94,6 +94,18 @@ v0.1.0 supports fresh stores only. The release gate must prove:
 - unsupported pre-release schema versions fail closed;
 - no package silently upgrades a pre-release database.
 
+## macOS release checklist
+
+- Pass native build and lifecycle tests on both `macos-15` (Apple Silicon) and
+  `macos-15-intel` (Intel) for the release commit.
+- Verify each standalone archive's SHA-256 and confirm the extracted executable has
+  the expected Mach-O architecture and a valid ad-hoc signature.
+- Confirm the single npm CLI tarball contains both Darwin executables. Retain a passing
+  clean-prefix smoke receipt on each Mac runner for the same three npm tarballs. It
+  covers `nexus --version`, daemon start and stop, and loopback Gateway health.
+- After staging the npm tarballs on a non-latest tag, run the exact-version registry
+  workflow on both Macs. Repeat with the bare umbrella install after promoting `latest`.
+
 ## Packed-artifact smoke
 
 Validate what users install, not only the checkout:

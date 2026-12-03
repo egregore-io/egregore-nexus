@@ -31,6 +31,8 @@ test('arguments enforce SemVer, native architectures, and unambiguous install mo
   assert.throws(() => parseArgs(args.map((v) => v === 'arm64' ? 'aarch64' : v)), /arch/);
   assert.throws(() => parseArgs(args.map((v) => v === '/tmp/receipt.json' ? '' : v)), /output/);
   assert.throws(() => parseArgs([...args, '--arch', 'x64']), /duplicate/);
+  assert.equal(parseArgs([...args, '--runtime', 'required']).runtime, 'required');
+  assert.throws(() => parseArgs([...args, '--runtime', 'optional']), /runtime/);
   assert.throws(() => parseArgs([...args, '--selector', 'latest']), /selector/);
   const registry = ['--mode', 'registry', '--version', '1.2.3-rc.1+build.9', '--arch', 'x64', '--output', '/tmp/r'];
   assert.throws(() => parseArgs(registry), /selector/);
@@ -136,6 +138,31 @@ test('candidate fixture records local integrity, exact installed resolution, and
   assert.ok(f.calls.every((c) => c.cwd.includes('nexus-macos-npm-install-')));
   assert.equal(JSON.parse(fs.readFileSync(f.options.output)).status, 'passed');
   assert.equal(fs.existsSync(receipt.isolation.root), false, 'ephemeral home/prefix/cache removed');
+});
+
+test('runtime smoke verifies loopback and tears down both services after failed health', async (t) => {
+  const { runSmoke } = await load();
+  const f = fixture(t);
+  const installRun = f.deps.run;
+  const runtimeCalls = [];
+  f.deps.run = (command, argv, options) => {
+    const home = options.env.NEXUS_HOME;
+    if (!home) return installRun(command, argv, options);
+    runtimeCalls.push({ command, argv, home });
+    assert.equal(options.env.HOME, home);
+    assert.equal(options.env.NEXUS_GATEWAY_BIND, '127.0.0.1');
+    if (argv[0] === 'gateway' && argv[1] === 'start') {
+      fs.writeFileSync(join(home, 'gateway.json'), JSON.stringify({ url: 'http://127.0.0.1:31928' }));
+    }
+    return { status: command === '/usr/bin/curl' ? 22 : 0, stdout: '', stderr: '' };
+  };
+  assert.throws(() => runSmoke({ ...f.options, runtime: 'required' }, f.deps), /curl.*127\.0\.0\.1:31928/);
+  assert.equal(runtimeCalls[0].command, '/usr/bin/codesign');
+  assert.deepEqual(runtimeCalls.filter((c) => c.command.endsWith('/bin/nexus')).map((c) => c.argv), [
+    ['daemon', 'start'], ['gateway', 'start'], ['gateway', 'stop', '--force'], ['daemon', 'stop', '--force'],
+  ]);
+  assert.equal(fs.existsSync(runtimeCalls[0].home), false);
+  assert.equal(JSON.parse(fs.readFileSync(f.options.output)).runtime.status, 'failed');
 });
 
 test('registry fixture queries exact public dist metadata for all three packages', async (t) => {

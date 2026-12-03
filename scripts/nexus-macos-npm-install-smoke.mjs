@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Install-only experimental macOS evidence. This never starts Nexus services.
+// Native npm installation and optional isolated runtime smoke.
 import * as fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -13,6 +13,7 @@ const NAMES = ['@egregore/nexus', '@egregore/nexus-cli', '@egregore/nexus-gatewa
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const HELP = `Usage: node scripts/nexus-macos-npm-install-smoke.mjs
   --mode candidate|registry --version SEMVER --arch arm64|x64 --output PATH
+  optional:  --runtime required
   candidate: --tarballs DIR
   registry:  --selector exact|latest
 
@@ -21,7 +22,8 @@ Uses fresh temporary HOME, npm prefix/cache and empty npmrc files; public npm on
 Candidate installs exactly three versioned tgzs with normal lifecycle scripts.
 Registry installs only @egregore/nexus (exact version or latest), then verifies all
 three package versions and public dist SHA-512s using script-free npm pack fetches.
-Only the installed nexus --version is executed; no daemon, Gateway or provider.
+With --runtime required, verifies the signature and starts and stops a disposable
+daemon and loopback Gateway. No provider or installed per-user service is used.
 Writes a JSON receipt to a new output path and removes temporary installed files.
 --help performs no filesystem writes, network, installation or child execution.
 `;
@@ -31,7 +33,7 @@ export function parseArgs(argv) {
   const options = {};
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i];
-    if (!['--mode', '--version', '--arch', '--output', '--tarballs', '--selector'].includes(key)) throw new Error(`unknown argument: ${key}`);
+    if (!['--mode', '--version', '--arch', '--output', '--tarballs', '--selector', '--runtime'].includes(key)) throw new Error(`unknown argument: ${key}`);
     if (Object.hasOwn(options, key.slice(2))) throw new Error(`duplicate argument: ${key}`);
     if (!argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error(`missing value for ${key}`);
     options[key.slice(2)] = argv[i + 1];
@@ -45,6 +47,7 @@ function validateOptions(options) {
   if (typeof options.version !== 'string' || !SEMVER.test(options.version)) throw new Error('--version must be strict SemVer without a v prefix');
   if (!['arm64', 'x64'].includes(options.arch)) throw new Error('--arch must be arm64 or x64');
   if (typeof options.output !== 'string' || !options.output.trim() || options.output === '-') throw new Error('--output must name a new receipt file');
+  if (options.runtime !== undefined && options.runtime !== 'required') throw new Error('--runtime must be required when supplied');
   if (options.mode === 'candidate') {
     if (typeof options.tarballs !== 'string' || !options.tarballs.trim()) throw new Error('candidate --tarballs is required');
     if (options.selector !== undefined) throw new Error('--selector is registry-only');
@@ -134,6 +137,53 @@ function compareInstalledLocks(io, globalRoot, packages, artifacts) {
     note: 'npm global installs may omit locks. Exact installed package names/versions are checked; npm performs install integrity verification. No installed-byte equivalence is claimed when integrity evidence is absent.' };
 }
 
+function smokeRuntime(io, command, env, wrapper, native, receipt) {
+  // macOS has a short sockaddr_un path limit. Keep the runtime independent of
+  // the npm cache and the runner's launchd services.
+  const home = io.mkdtempSync('/tmp/nx-mac-');
+  receipt.runtime = { status: 'failed' };
+  const runtimeEnv = {
+    ...env,
+    HOME: home, NEXUS_HOME: home, TMPDIR: home, XDG_RUNTIME_DIR: home,
+    NEXUS_NO_SETUP: '1', NEXUS_REVIVE_ON_STARTUP: 'false',
+    NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL: '1', NEXUS_SKIP_AGENT_HOOK_INSTALL: '1',
+    NEXUS_GATEWAY_BIND: '127.0.0.1',
+    NEXUS_GATEWAY_BIN: join(env.npm_config_prefix, 'bin/nexus-gateway'),
+  };
+  const invoke = (executable, args) => command(executable, args, [0], runtimeEnv);
+  const errors = [];
+  let daemonAttempted = false;
+  let gatewayAttempted = false;
+  try {
+    invoke('/usr/bin/codesign', ['--verify', '--strict', native]);
+    daemonAttempted = true;
+    invoke(wrapper, ['daemon', 'start']);
+    gatewayAttempted = true;
+    invoke(wrapper, ['gateway', 'start']);
+    const { url } = readJSON(io, join(home, 'gateway.json'));
+    if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(url)) {
+      throw new Error('Gateway discovery did not report a loopback address');
+    }
+    invoke('/usr/bin/curl', ['--noproxy', '*', '--fail', '--silent', '--show-error', '--max-time', '5', `${url}/api/v1/health`]);
+  } catch (error) {
+    errors.push(error.message);
+  } finally {
+    const services = [];
+    if (gatewayAttempted) services.push('gateway');
+    if (daemonAttempted) services.push('daemon');
+    for (const service of services) {
+      try {
+        invoke(wrapper, [service, 'stop', '--force']);
+      } catch (error) {
+        errors.push(error.message);
+      }
+    }
+    io.rmSync(home, { recursive: true, force: true });
+  }
+  if (errors.length) throw new Error(errors.join('\n'));
+  receipt.runtime.status = 'passed';
+}
+
 // Ordinary dependency injection supports unit fixtures, never CLI platform/path overrides.
 export function runSmoke(options, dependencies = {}) {
   validateOptions(options);
@@ -161,8 +211,8 @@ export function runSmoke(options, dependencies = {}) {
     receipt.isolation = { root, home: env.HOME, prefix: env.npm_config_prefix, cache: env.npm_config_cache, registry: REGISTRY,
       environmentPolicy: 'explicit-allowlist-no-inherited-credentials-or-native-overrides', removedAfterRun: true };
     const run = dependencies.run ?? ((command, argv, opts) => spawnSync(command, argv, { ...opts, encoding: 'utf8', timeout: 600_000, maxBuffer: 32 * 1024 * 1024 }));
-    const command = (executable, argv, acceptedStatuses = [0]) => {
-      const result = run(executable, argv, { env, cwd: root });
+    const command = (executable, argv, acceptedStatuses = [0], commandEnv = env) => {
+      const result = run(executable, argv, { env: commandEnv, cwd: root });
       const entry = { executable, argv, status: result.status ?? null, signal: result.signal ?? null, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
       receipt.commands.push(entry);
       if (result.error || !acceptedStatuses.includes(result.status) || result.signal) throw new Error(`command failed: ${executable} ${argv.join(' ')}${result.error ? `: ${result.error.message}` : ''}`);
@@ -222,6 +272,7 @@ export function runSmoke(options, dependencies = {}) {
     });
     receipt.provenance = { source: options.mode === 'candidate' ? 'candidate-tarballs' : 'public-registry', artifacts,
       installedLock: compareInstalledLocks(io, globalRoot, receipt.packages, artifacts) };
+    if (options.runtime === 'required') smokeRuntime(io, command, env, wrapper, nativeRealPath, receipt);
     receipt.status = 'passed';
   } catch (error) {
     failure = error;

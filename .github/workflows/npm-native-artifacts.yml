@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+      - ci/t950-macos
+      - ci/t950-macos-remote-talk
 
 permissions:
   contents: read
@@ -36,12 +38,12 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
             executable: nexus.exe
           - target: darwin-arm64
-            support: experimental install/version only; runtime unqualified
+            support: release baseline
             runner: macos-15
             rust_target: aarch64-apple-darwin
             executable: nexus
           - target: darwin-x64
-            support: experimental install/version only; runtime unqualified
+            support: release baseline
             runner: macos-15-intel
             rust_target: x86_64-apple-darwin
             executable: nexus
@@ -92,6 +94,16 @@ jobs:
             -p egregore-nexus --test daemon_ipc wsl_ambient_whoami_resolves_renamed_agent_by_stable_identity
           cargo test --locked --manifest-path core/Cargo.toml \
             -p egregore-nexus --test daemon_service_install wsl_install_transfers_a_running_self_daemon_to_systemd
+      - name: Verify macOS native lifecycle and release contracts
+        if: startsWith(matrix.target, 'darwin-')
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build-home"
+          cargo test --locked --release --target "$RUST_TARGET" --manifest-path core/Cargo.toml \
+            -p egregore-nexus --test daemon_service_install --test gateway_service \
+            --test webconsole_lifecycle --test cli_release_surface
       - name: Verify Windows local transport
         if: matrix.target == 'win32-x64-msvc'
         shell: bash
@@ -123,6 +135,29 @@ jobs:
             node packages/nexus-cli/bin/nexus.mjs daemon install --help
             node scripts/nexus-cli-command-surface-smoke.mjs packages/nexus-cli/bin/nexus.mjs
           fi
+      - name: Verify and archive the signed macOS release executable
+        if: startsWith(matrix.target, 'darwin-')
+        shell: bash
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          native="$PWD/packages/nexus-cli/native/$NATIVE_TARGET"
+          codesign --verify --strict "$native/nexus"
+          lipo -verify_arch "$(uname -m)" "$native/nexus"
+          version="$(tr -d '\r\n' < VERSION)"
+          archive="nexus-$version-$NATIVE_TARGET.tar.gz"
+          mkdir -p dist/native
+          (cd "$native" && shasum -a 256 nexus) > dist/native/SHA256SUMS
+          tar -czf "dist/native/$archive" -C "$native" nexus -C "$PWD/dist/native" SHA256SUMS
+          (cd dist/native && shasum -a 256 "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.target, 'darwin-')
+        with:
+          name: nexus-release-${{ matrix.target }}
+          path: |
+            dist/native/*.tar.gz
+            dist/native/*.tar.gz.sha256
+          if-no-files-found: error
       - name: Verify packaged Linux glibc baseline
         if: startsWith(matrix.target, 'linux-')
         run: node scripts/nexus-linux-abi.mjs packages/nexus-cli/native/${{ matrix.target }}/nexus
@@ -212,7 +247,7 @@ jobs:
           retention-days: 1
 
   macos-candidate-install:
-    name: Experimental Mac candidate install/version (${{ matrix.arch }}; runtime unqualified)
+    name: Mac candidate install and runtime (${{ matrix.arch }})
     needs: npm-tarballs
     strategy:
       fail-fast: false
@@ -232,12 +267,14 @@ jobs:
         with:
           name: nexus-npm
           path: dist/npm
-      - name: Install exact assembled three tarballs and run installed version only
+      - name: Verify macOS smoke runner contracts
+        run: node --test scripts/nexus-macos-npm-install-smoke.test.mjs
+      - name: Install and run the exact assembled tarballs
         shell: bash
         run: |
           node scripts/nexus-macos-npm-install-smoke.mjs --mode candidate \
             --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
-            --tarballs dist/npm --output "dist/macos-candidate-${{ matrix.arch }}.json"
+            --tarballs dist/npm --runtime required --output "dist/macos-candidate-${{ matrix.arch }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

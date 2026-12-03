@@ -68,12 +68,10 @@ npm install --global @egregore/nexus-cli       # native CLI + transport daemon
 npm install --global @egregore/nexus-gateway   # CLI + daemon + Gateway + Webconsole
 ```
 
-Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL.
-macOS x64/arm64 installation is experimental: the release gate is installation plus
-`nexus --version`; runtime, bus, launchd, providers and GUI remain unqualified. Candidate,
-public exact-version and public `latest` checks are separate; check the registry/workflow
-results rather than treating an unpublished candidate as released. Installation does not
-compile Rust. See [distribution boundaries](docs/distribution.md#experimental-macos-installation).
+Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, WSL,
+and macOS on Apple Silicon and Intel. The Mac release gate verifies installation, the
+signed binary, and daemon and Gateway startup and shutdown on both architectures.
+See the [macOS installation guide](docs/distribution.md#macos-installation).
 
 Install and authenticate your chosen agent harness separately.
 
@@ -173,7 +171,7 @@ Retained agent streams are bounded and boot-scoped, not a durable recording of e
 
 ## Platforms
 
-Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. macOS arm64/x64 is partially supported: since 0.1.8, npm installation and `nexus --version` are tested on Apple Silicon and Intel Macs. macOS runtime, launchd, providers, GUI, and notarization remain unqualified. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
+Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64, WSL, and macOS arm64/x64. Harness and mode support varies by platform. See the [platform matrix](docs/distribution.md).
 
 ## FAQ
 
@@ -187,7 +185,7 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 **Does it orchestrate my agents?** No. Nexus routes and wakes. What an agent does with a message stays with the agent and the harness.
 
-**macOS?** Partially supported and experimental. Since 0.1.8, npm installation and `nexus --version` are tested on Apple Silicon and Intel Macs; running agents on macOS is not yet qualified.
+**macOS?** Apple Silicon and Intel are release targets. The [macOS installation guide](docs/distribution.md#macos-installation) describes the CI checks and signing.
 
 **How stable is it?** Pre-1.0 and labeled that way. The license is Apache-2.0.
 
