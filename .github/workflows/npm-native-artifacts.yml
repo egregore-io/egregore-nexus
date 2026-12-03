@@ -135,6 +135,9 @@ jobs:
             node packages/nexus-cli/bin/nexus.mjs daemon install --help
             node scripts/nexus-cli-command-surface-smoke.mjs packages/nexus-cli/bin/nexus.mjs
           fi
+      - name: Verify packaged Linux glibc baseline
+        if: startsWith(matrix.target, 'linux-')
+        run: node scripts/nexus-linux-abi.mjs packages/nexus-cli/native/${{ matrix.target }}/nexus
       - name: Verify and archive the signed macOS release executable
         if: startsWith(matrix.target, 'darwin-')
         shell: bash
@@ -158,9 +161,6 @@ jobs:
             dist/native/*.tar.gz
             dist/native/*.tar.gz.sha256
           if-no-files-found: error
-      - name: Verify packaged Linux glibc baseline
-        if: startsWith(matrix.target, 'linux-')
-        run: node scripts/nexus-linux-abi.mjs packages/nexus-cli/native/${{ matrix.target }}/nexus
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-native-${{ matrix.target }}
