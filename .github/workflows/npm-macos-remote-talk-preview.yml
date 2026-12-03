@@ -1,0 +1,111 @@
+name: Remote Talk macOS preview
+
+on:
+  push:
+    branches:
+      - ci/t950-macos-remote-talk-444368fc
+    paths:
+      - .github/workflows/npm-macos-remote-talk-preview.yml
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NATIVE_BUILD_RUN: '47084312134'
+  NATIVE_BUILD_COMMIT: 8d3b55915baeddee43f57c42e8bc1ec0f0a3675d
+
+jobs:
+  pack:
+    name: Pack the macOS preview
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Confirm the source and native artifact build agree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          worktree_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_BUILD_RUN" --jq '.head_sha')
+          test "$worktree_sha" = "$NATIVE_BUILD_COMMIT"
+          git diff --quiet "$NATIVE_BUILD_COMMIT" HEAD -- VERSION core gateway packages scripts
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: gateway/pnpm-lock.yaml
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.NATIVE_BUILD_RUN }}
+          pattern: nexus-release-darwin-*
+          path: dist/native
+          merge-multiple: true
+      - name: Stage both signed macOS executables
+        run: |
+          version=$(tr -d '\r\n' < VERSION)
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          for target in darwin-arm64 darwin-x64; do
+            archive="nexus-$version-$target.tar.gz"
+            (cd dist/native && sha256sum --strict -c "$archive.sha256")
+            mkdir "$scratch/$target"
+            tar -xzf "dist/native/$archive" -C "$scratch/$target" nexus SHA256SUMS
+            (cd "$scratch/$target" && sha256sum --strict -c SHA256SUMS)
+            install -Dm0755 "$scratch/$target/nexus" "packages/nexus-cli/native/$target/nexus"
+          done
+      - name: Build Gateway and pack the three installer tarballs
+        run: |
+          node scripts/nexus-version check
+          pnpm --dir gateway install --frozen-lockfile
+          mkdir -p dist/npm
+          npm pack ./packages/nexus-cli --pack-destination dist/npm --silent
+          npm pack ./gateway --pack-destination dist/npm --silent
+          npm pack ./packages/nexus --pack-destination dist/npm --silent
+          (cd dist/npm && sha256sum *.tgz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-macos-preview-npm
+          path: dist/npm/
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Install and exercise macOS preview (${{ matrix.arch }})
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexus-macos-preview-npm
+          path: dist/npm
+      - name: Verify archive checksums and run the signed install under launchd
+        shell: bash
+        run: |
+          (cd dist/npm && shasum -a 256 -c SHA256SUMS)
+          node --test scripts/nexus-macos-npm-install-smoke.test.mjs
+          node scripts/nexus-macos-npm-install-smoke.mjs --mode candidate \
+            --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
+            --tarballs dist/npm --runtime launchd-e2e --output "dist/macos-preview-${{ matrix.arch }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nexus-macos-preview-smoke-${{ matrix.arch }}
+          path: dist/macos-preview-${{ matrix.arch }}.json
+          if-no-files-found: error
