@@ -3,6 +3,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { AcpChannel } from './acp-channel.mjs';
+import { Messaging, DEADLINE_MS, readGatewayJson } from './messaging.mjs';
+export { Messaging } from './messaging.mjs';
 export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
 export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp-extensions.mjs';
 export { JsonNumber, AcpProtocolError, parseAcpJson, parseAcpMessage, stringifyAcpJson } from './acp-json.mjs';
@@ -11,10 +13,13 @@ export class GatewayError extends Error {
   constructor(statusCode) { super(`Gateway returned HTTP ${statusCode}; not retried`); this.name = 'GatewayError'; this.statusCode = statusCode; }
 }
 export class ProtocolError extends Error { constructor(message) { super(message); this.name = 'ProtocolError'; } }
+/** The Gateway was not reached or did not answer in time; a send may still have been accepted. Not retried. */
+export class TransportError extends Error { constructor(message, options) { super(message, options); this.name = 'TransportError'; } }
 export class AcpError extends Error {
   constructor(code, message, data) { super(`ACP returned error ${code}: ${message}`); this.name = 'AcpError'; this.code = code; this.data = data; }
 }
 const MAX_BYTES = 8 * 1024 * 1024;
+const MESSAGING_OK = [200, 201, 202];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function identifier(value, name) {
   if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value, 'utf8') > 4096 || /[\u0000-\u001f]/u.test(value)) throw new TypeError(`${name} must be a nonempty bounded identifier`);
@@ -37,6 +42,33 @@ export class Client {
       identifier(agentId, 'agentId'); identifier(sessionId, 'expectedSessionId');
       return Object.freeze({ acp: Object.freeze({ connect: options => this.#connect(agentId, sessionId, options) }) });
     } });
+    // Typed bus calls; the request closure keeps the token private to this Client.
+    this.messaging = new Messaging((method, path, options) => this.#request(method, path, options));
+  }
+  /** One `/api/v1` request for Messaging: bearer only, no cookies or redirects, 8 MiB cap, 35 s deadline, never retried. */
+  async #request(method, path, { query, body, signal } = {}) {
+    if (this.#closed) throw new Error('client is closed');
+    const controller = new AbortController(); this.#active.add(controller);
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, DEADLINE_MS); timeout.unref?.();
+    const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const url = new URL(`${this.#gateway}/api/v1${path}`);
+    for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
+    try {
+      const response = await this.#fetch(url, { method, credentials: 'omit', redirect: 'manual', signal: combined,
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      if (!MESSAGING_OK.includes(response.status)) { await response.body?.cancel(); throw new GatewayError(response.status); }
+      return await readGatewayJson(response);
+    } catch (error) {
+      if (error instanceof GatewayError || error instanceof ProtocolError) throw error;
+      if (signal?.aborted) throw signal.reason;
+      if (timedOut) throw new TransportError('Gateway deadline exceeded; a send may still have been accepted; not retried', { cause: error });
+      if (this.#closed) throw new Error('client is closed', { cause: error });
+      throw new TransportError('Gateway transport failed; a send may still have been accepted; not retried', { cause: error });
+    } finally {
+      clearTimeout(timeout); this.#active.delete(controller);
+    }
   }
   async #connect(agentId, sessionId, options = {}) {
     if (this.#closed) throw new Error('client is closed');

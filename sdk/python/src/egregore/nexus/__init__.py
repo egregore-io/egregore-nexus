@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ._nexus import Nexus, NexusConfigError, nexus
+    from .messaging import Messaging
     from .acp_client import AcpAuth, AcpClient
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
     from .acp_channel import AcpChannel, AcpRemoteError, AcpClosedError, AcpCapacityError, AcpIncompleteCloseError, AcpCloseError
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
-    "Nexus", "NexusConfigError", "nexus",
+    "Nexus", "NexusConfigError", "nexus", "Messaging",
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
@@ -37,6 +38,9 @@ def __getattr__(name):
     if name in ("Nexus", "NexusConfigError", "nexus"):
         from . import _nexus
         value = getattr(_nexus, name)
+    elif name == "Messaging":
+        from .messaging import Messaging
+        value = Messaging
     elif name in ("NexusError", "ProtocolError", "TransportError"):
         from . import errors
         value = getattr(errors, name)

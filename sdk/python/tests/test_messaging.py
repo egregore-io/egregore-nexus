@@ -1,0 +1,202 @@
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+import egregore.nexus as sdk
+from egregore.nexus import (
+    Client, GatewayError, Messaging, Nexus, NexusConfigError, ProtocolError, TransportError,
+)
+from egregore.nexus import messaging as messaging_module
+
+FIXTURE = json.loads((Path(__file__).parents[2] / 'fixtures' / 'messaging.v1.json').read_text('utf-8'))
+GATEWAY = FIXTURE['gateway']
+TOKEN = FIXTURE['token']
+ERRORS = {'GatewayError': GatewayError, 'ProtocolError': ProtocolError, 'TransportError': TransportError}
+
+
+class Chunks(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+class MessagingTests(unittest.IsolatedAsyncioTestCase):
+    def make(self, *responses):
+        """A Messaging over a Client whose transport answers with ``responses`` in order."""
+        self.requests = []
+        queue = list(responses)
+
+        async def handle(request):
+            self.requests.append(request)
+            item = queue.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        client = Client(GATEWAY, TOKEN, transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(client.close)
+        return client, Messaging(client)
+
+    @staticmethod
+    def json_response(status, body):
+        return httpx.Response(status, content=json.dumps(body).encode('utf-8'),
+                              headers={'content-type': 'application/json'})
+
+    def assert_wire(self, request, expected):
+        self.assertEqual(request.method, expected['method'])
+        self.assertEqual((request.url.scheme, request.url.host, request.url.port), ('http', 'gateway.test', 4100))
+        self.assertEqual(request.url.raw_path.split(b'?', 1)[0].decode('ascii'), expected['path'])
+        pairs = request.url.params.multi_items()
+        self.assertEqual(len(pairs), len(dict(pairs)), 'no repeated query keys')
+        self.assertEqual(dict(pairs), expected['query'])
+        if expected['body'] is None:
+            self.assertEqual(request.content, b'')
+        else:
+            self.assertEqual(json.loads(request.content), expected['body'])
+            self.assertEqual(request.headers['content-type'], 'application/json')
+        self.assertEqual(request.headers['authorization'], 'Bearer ' + TOKEN)
+        self.assertNotIn('cookie', request.headers)
+        self.assertEqual(request.headers['accept'], 'application/json')
+
+    # --- fixture ---------------------------------------------------------------------------
+
+    async def test_fixture_cases(self):
+        self.assertEqual(FIXTURE['version'], 1)
+        self.assertTrue(FIXTURE['cases'])
+        for case in FIXTURE['cases']:
+            with self.subTest(case['name']):
+                _, messaging = self.make(self.json_response(case['response']['status'], case['response']['body']))
+                result = await getattr(messaging, case['call'])(*case['args'], **case['kwargs'])
+                self.assertEqual(len(self.requests), 1)
+                self.assert_wire(self.requests[0], case['request'])
+                self.assertEqual(result, case['result'])
+
+    async def test_fixture_failures(self):
+        self.assertTrue(FIXTURE['failures'])
+        for case in FIXTURE['failures']:
+            with self.subTest(case['name']):
+                status = case['response']['status']
+                if 'raw' in case:
+                    response = httpx.Response(status, content=case['raw'].encode('utf-8'))
+                else:
+                    response = self.json_response(status, case['response']['body'])
+                _, messaging = self.make(response)
+                with self.assertRaises(ERRORS[case['error']]) as raised:
+                    await getattr(messaging, case['call'])(*case['args'], **case['kwargs'])
+                if 'status' in case:
+                    self.assertEqual(raised.exception.status_code, case['status'])
+                    self.assertIn('not retried', str(raised.exception))
+                self.assertEqual(len(self.requests), 1, 'never retried')
+
+    async def test_fixture_invalid_calls_never_reach_the_transport(self):
+        self.assertTrue(FIXTURE['invalid'])
+        for case in FIXTURE['invalid']:
+            with self.subTest(case['name']):
+                _, messaging = self.make()
+                with self.assertRaises(ValueError):
+                    await getattr(messaging, case['call'])(*case['args'], **case['kwargs'])
+                self.assertEqual(self.requests, [])
+
+    # --- transport behaviour ---------------------------------------------------------------
+
+    async def test_empty_body_is_none(self):
+        _, messaging = self.make(httpx.Response(200, content=b''))
+        self.assertIsNone(await messaging.join('design'))
+
+    async def test_closed_client_raises_runtime_error_without_a_request(self):
+        client, messaging = self.make()
+        await client.close()
+        with self.assertRaises(RuntimeError):
+            await messaging.whoami()
+        self.assertEqual(self.requests, [])
+
+    async def test_response_over_8_mib_is_a_protocol_error(self):
+        self.assertEqual(messaging_module.MAX_RESPONSE_BYTES, 8 * 1024 * 1024)
+        stream = Chunks([b' ' * (1024 * 1024)] * 8 + [b'[]'])
+        _, messaging = self.make(httpx.Response(200, stream=stream))
+        with self.assertRaises(ProtocolError):
+            await messaging.threads()
+        self.assertTrue(stream.closed, 'response closed after the cap')
+
+    async def test_response_at_8_mib_is_accepted(self):
+        body = b'[]' + b' ' * (8 * 1024 * 1024 - 2)
+        _, messaging = self.make(httpx.Response(200, stream=Chunks([body])))
+        self.assertEqual(await messaging.threads(), [])
+
+    async def test_non_utf8_body_is_a_protocol_error(self):
+        _, messaging = self.make(httpx.Response(200, content=b'{"name":"\xff"}'))
+        with self.assertRaises(ProtocolError):
+            await messaging.whoami()
+
+    async def test_transport_error_is_not_retried(self):
+        _, messaging = self.make(httpx.ConnectError('refused'))
+        with self.assertRaises(TransportError) as raised:
+            await messaging.post('design', 'hello')
+        self.assertIn('not retried', str(raised.exception))
+        self.assertIsInstance(raised.exception.__cause__, httpx.TransportError)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_redirect_is_a_gateway_error_and_not_followed(self):
+        redirect = httpx.Response(302, headers={'location': GATEWAY + '/elsewhere'})
+        _, messaging = self.make(redirect, self.json_response(200, {'name': 'x'}))
+        with self.assertRaises(GatewayError) as raised:
+            await messaging.whoami()
+        self.assertEqual(raised.exception.status_code, 302)
+        self.assertEqual(len(self.requests), 1, 'redirect not followed')
+
+    async def test_send_never_carries_cookies_from_the_http_client(self):
+        requests = []
+
+        async def handle(request):
+            requests.append(request)
+            return self.json_response(201, {'messageId': 'm_1'})
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handle), cookies={'session': 'leak'})
+        self.addAsyncCleanup(http.aclose)
+        client = Client(GATEWAY, TOKEN, http)
+        self.addAsyncCleanup(client.close)
+        self.assertEqual(await Messaging(client).post('design', 'hello'), {'messageId': 'm_1'})
+        self.assertNotIn('cookie', requests[0].headers)
+
+    # --- entry point -----------------------------------------------------------------------
+
+    def test_public_import(self):
+        self.assertIs(sdk.Messaging, messaging_module.Messaging)
+        self.assertIn('Messaging', sdk.__all__)
+
+    async def test_nexus_messaging_resolves_nothing_until_first_call(self):
+        instance = Nexus(url=GATEWAY, token=TOKEN)
+        self.addAsyncCleanup(instance.close)
+        messaging = instance.messaging
+        self.assertIsInstance(messaging, Messaging)
+        self.assertIsNone(instance._client, 'attribute access creates no client')
+        self.assertIs(messaging._client(), instance.client, 'calls use the shared Nexus client')
+
+    async def test_nexus_messaging_missing_configuration_surfaces_on_await(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('NEXUS_GATEWAY_URL', None); os.environ.pop('NEXUS_REST_TOKEN', None)
+            instance = Nexus()
+            messaging = instance.messaging
+            pending = messaging.whoami()
+            self.assertIsNone(instance._client)
+            with self.assertRaises(NexusConfigError) as missing:
+                await pending
+            self.assertIn('NEXUS_GATEWAY_URL', str(missing.exception))
+            with self.assertRaises(NexusConfigError) as missing_token:
+                await Nexus(url=GATEWAY).messaging.threads()
+            self.assertIn('NEXUS_REST_TOKEN', str(missing_token.exception))
+
+
+if __name__ == '__main__':
+    unittest.main()

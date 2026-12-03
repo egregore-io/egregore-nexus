@@ -1,0 +1,166 @@
+{
+  "description": "Gateway /api/v1 messaging wire cases shared by the Python and JavaScript SDK tests. 'call' and 'kwargs' use Python names; the JavaScript tests map them to camelCase (thread_history -> threadHistory, include_offline -> includeOffline). Shapes verified against gateway/src/server/api/{router,handlers,schemas}.ts and api.test.ts at 9b3a82a2.",
+  "version": 1,
+  "gateway": "http://gateway.test:4100",
+  "token": "fixture-token",
+  "cases": [
+    {
+      "name": "post to a thread",
+      "call": "post", "args": ["design", "hello"], "kwargs": {"summary": "hi", "mention": ["ben"], "idempotency_key": "k1"},
+      "request": {"method": "POST", "path": "/api/v1/messages", "query": {},
+                  "body": {"to": {"verb": "post", "thread": "design"}, "body": "hello", "summary": "hi", "mention": ["ben"], "idempotencyKey": "k1"}},
+      "response": {"status": 201, "body": {"messageId": "m_1"}},
+      "result": {"messageId": "m_1"}
+    },
+    {
+      "name": "dm by name",
+      "call": "dm", "args": ["ben", "hi ben"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/messages", "query": {}, "body": {"to": {"verb": "dm", "name": "ben"}, "body": "hi ben"}},
+      "response": {"status": 201, "body": {"messageId": "m_2"}},
+      "result": {"messageId": "m_2"}
+    },
+    {
+      "name": "dm by stable agent id",
+      "call": "dm_by_id", "args": ["a_123", "hi"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/messages", "query": {}, "body": {"to": {"verb": "dm", "agentId": "a_123"}, "body": "hi"}},
+      "response": {"status": 201, "body": {"messageId": "m_3"}},
+      "result": {"messageId": "m_3"}
+    },
+    {
+      "name": "publish to a topic",
+      "call": "publish", "args": ["builds", "green"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/messages", "query": {}, "body": {"to": {"verb": "publish", "topic": "builds"}, "body": "green"}},
+      "response": {"status": 201, "body": {"messageId": "m_4"}},
+      "result": {"messageId": "m_4"}
+    },
+    {
+      "name": "reply in the current conversation",
+      "call": "reply", "args": ["ok"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/messages", "query": {}, "body": {"to": {"verb": "reply"}, "body": "ok"}},
+      "response": {"status": 201, "body": {"messageId": "m_5"}},
+      "result": {"messageId": "m_5"}
+    },
+    {
+      "name": "read one message, id is path-escaped",
+      "call": "read", "args": ["m/odd id"], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/messages/m%2Fodd%20id", "query": {}, "body": null},
+      "response": {"status": 200, "body": {"id": "m/odd id", "from": "ben", "scope": "thread", "thread": "t_design", "body": "hello", "createdAt": 1700000001000}},
+      "result": {"id": "m/odd id", "from": "ben", "scope": "thread", "thread": "t_design", "body": "hello", "createdAt": 1700000001000}
+    },
+    {
+      "name": "thread history newest page",
+      "call": "thread_history", "args": ["design"], "kwargs": {"limit": 2},
+      "request": {"method": "GET", "path": "/api/v1/threads/design/history", "query": {"limit": "2"}, "body": null},
+      "response": {"status": 200, "body": [{"messageId": "m_1", "from": "ben", "body": "a"}, {"messageId": "m_2", "from": "erin", "body": "b"}]},
+      "result": [{"messageId": "m_1", "from": "ben", "body": "a"}, {"messageId": "m_2", "from": "erin", "body": "b"}]
+    },
+    {
+      "name": "thread history backward page",
+      "call": "thread_history", "args": ["design"], "kwargs": {"limit": 1, "before": 1700000002000},
+      "request": {"method": "GET", "path": "/api/v1/threads/design/history", "query": {"limit": "1", "before": "1700000002000"}, "body": null},
+      "response": {"status": 200, "body": [{"messageId": "m_1", "from": "ben", "body": "a"}]},
+      "result": [{"messageId": "m_1", "from": "ben", "body": "a"}]
+    },
+    {
+      "name": "thread history forward long poll",
+      "call": "thread_history", "args": ["design"], "kwargs": {"after": "1700000002000", "after_rowid": 7, "wait_ms": 5000},
+      "request": {"method": "GET", "path": "/api/v1/threads/design/history", "query": {"after": "1700000002000", "afterRowid": "7", "waitMs": "5000"}, "body": null},
+      "response": {"status": 200, "body": []},
+      "result": []
+    },
+    {
+      "name": "dm history",
+      "call": "dm_history", "args": ["ben"], "kwargs": {"limit": 1},
+      "request": {"method": "GET", "path": "/api/v1/dms/ben/history", "query": {"limit": "1"}, "body": null},
+      "response": {"status": 200, "body": [{"messageId": "m_dm", "from": "ben", "body": "stored DM history"}]},
+      "result": [{"messageId": "m_dm", "from": "ben", "body": "stored DM history"}]
+    },
+    {
+      "name": "threads list",
+      "call": "threads", "args": [], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/threads", "query": {}, "body": null},
+      "response": {"status": 200, "body": [{"threadId": "t_design", "name": "design", "members": ["ben", "erin"]}]},
+      "result": [{"threadId": "t_design", "name": "design", "members": ["ben", "erin"]}]
+    },
+    {
+      "name": "create thread",
+      "call": "create_thread", "args": ["ops"], "kwargs": {"members": ["ben"]},
+      "request": {"method": "POST", "path": "/api/v1/threads", "query": {}, "body": {"name": "ops", "members": ["ben"]}},
+      "response": {"status": 201, "body": null},
+      "result": null
+    },
+    {
+      "name": "thread roster",
+      "call": "thread_members", "args": ["design"], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/threads/design/members", "query": {}, "body": null},
+      "response": {"status": 200, "body": {"threadId": "t_design", "name": "design", "members": ["ben", "blake", "erin"]}},
+      "result": {"threadId": "t_design", "name": "design", "members": ["ben", "blake", "erin"]}
+    },
+    {
+      "name": "add member",
+      "call": "add_member", "args": ["design", "blake"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/threads/design/members", "query": {}, "body": {"member": "blake"}},
+      "response": {"status": 201, "body": null},
+      "result": null
+    },
+    {
+      "name": "remove member",
+      "call": "remove_member", "args": ["design", "blake"], "kwargs": {},
+      "request": {"method": "DELETE", "path": "/api/v1/threads/design/members/blake", "query": {}, "body": null},
+      "response": {"status": 200, "body": null},
+      "result": null
+    },
+    {
+      "name": "join",
+      "call": "join", "args": ["design"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/threads/design/join", "query": {}, "body": {}},
+      "response": {"status": 200, "body": null},
+      "result": null
+    },
+    {
+      "name": "leave",
+      "call": "leave", "args": ["design"], "kwargs": {},
+      "request": {"method": "POST", "path": "/api/v1/threads/design/leave", "query": {}, "body": {}},
+      "response": {"status": 200, "body": null},
+      "result": null
+    },
+    {
+      "name": "members online only",
+      "call": "members", "args": [], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/members", "query": {}, "body": null},
+      "response": {"status": 200, "body": [{"name": "ben", "presence": "online"}]},
+      "result": [{"name": "ben", "presence": "online"}]
+    },
+    {
+      "name": "members including offline",
+      "call": "members", "args": [], "kwargs": {"include_offline": true},
+      "request": {"method": "GET", "path": "/api/v1/members", "query": {"includeOffline": "true"}, "body": null},
+      "response": {"status": 200, "body": [{"name": "ben", "presence": "online"}, {"name": "dylan", "presence": "offline"}]},
+      "result": [{"name": "ben", "presence": "online"}, {"name": "dylan", "presence": "offline"}]
+    },
+    {
+      "name": "whoami",
+      "call": "whoami", "args": [], "kwargs": {},
+      "request": {"method": "GET", "path": "/api/v1/whoami", "query": {}, "body": null},
+      "response": {"status": 200, "body": {"name": "iris", "agentId": "a_iris", "sessionId": "s_1", "kind": "agent", "locality": "local", "entityKind": "local.agent"}},
+      "result": {"name": "iris", "agentId": "a_iris", "sessionId": "s_1", "kind": "agent", "locality": "local", "entityKind": "local.agent"}
+    }
+  ],
+  "failures": [
+    {"name": "non-2xx is a GatewayError with the status, not retried", "call": "post", "args": ["design", "x"], "kwargs": {}, "response": {"status": 403, "body": {"error": "forbidden"}}, "error": "GatewayError", "status": 403},
+    {"name": "history that is not an array is a ProtocolError", "call": "thread_history", "args": ["design"], "kwargs": {}, "response": {"status": 200, "body": {"entries": []}}, "error": "ProtocolError"},
+    {"name": "send ack without messageId is a ProtocolError", "call": "dm", "args": ["ben", "x"], "kwargs": {}, "response": {"status": 201, "body": {}}, "error": "ProtocolError"},
+    {"name": "duplicate JSON keys are a ProtocolError", "call": "whoami", "args": [], "kwargs": {}, "raw": "{\"name\":\"a\",\"name\":\"b\"}", "response": {"status": 200}, "error": "ProtocolError"}
+  ],
+  "invalid": [
+    {"name": "empty body", "call": "post", "args": ["design", "   "], "kwargs": {}},
+    {"name": "control character in thread", "call": "post", "args": ["de\nsign", "x"], "kwargs": {}},
+    {"name": "before and after together", "call": "thread_history", "args": ["design"], "kwargs": {"before": 1, "after": 2}},
+    {"name": "after_rowid without after", "call": "thread_history", "args": ["design"], "kwargs": {"after_rowid": 3}},
+    {"name": "wait_ms without after", "call": "dm_history", "args": ["ben"], "kwargs": {"wait_ms": 10}},
+    {"name": "wait_ms above 30s", "call": "thread_history", "args": ["design"], "kwargs": {"after": 1, "wait_ms": 30001}},
+    {"name": "zero limit", "call": "thread_history", "args": ["design"], "kwargs": {"limit": 0}},
+    {"name": "mention not a list of strings", "call": "post", "args": ["design", "x"], "kwargs": {"mention": [""]}},
+    {"name": "include_offline not a bool", "call": "members", "args": [], "kwargs": {"include_offline": "yes"}}
+  ]
+}
