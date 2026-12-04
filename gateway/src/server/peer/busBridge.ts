@@ -1462,18 +1462,31 @@ export class PeerBusBridge {
     throw new PeerLinkError("bad_request", "bus.thread.share action must be share or unshare", 400);
   }
 
+  /** True only when this node's own approved, current-generation Talk link to the caller is outbound. */
+  private async isTalkHostCaller(ctx: PeerLinkRequestContext): Promise<boolean> {
+    const link = await getPeerLink(await this.getDb(), ctx.peerNode);
+    return Boolean(link && link.mode === "talk" && link.direction === "outbound"
+      && link.approvalState === "approved" && link.generation === ctx.linkGeneration);
+  }
+
   private async handleInboundThreadMemberRpc(
     rawParams: unknown,
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; thread: string; threadId?: string; member: string; shared: boolean }> {
-    if (ctx.linkMode !== "owner") {
+    const params = asPlainObject(rawParams);
+    // T-1000: on a Talk link this node DIALED (outbound), the caller is the host it joined. The
+    // host may add this node's agents to a host thread; consent still goes through the same
+    // materialize/verify path as a host-offered share. An invitee (the host's inbound side) still
+    // cannot modify host membership, and removal stays owner-only.
+    const talkHostAdd = ctx.linkMode === "talk" && params?.action === "add"
+      && await this.isTalkHostCaller(ctx);
+    if (ctx.linkMode !== "owner" && !talkHostAdd) {
       throw new PeerLinkError(
         "forbidden",
         `peer ${ctx.peerNode} requires an owner link to modify thread membership`,
         403,
       );
     }
-    const params = asPlainObject(rawParams);
     if (!params) {
       throw new PeerLinkError("bad_request", "bus.thread.member params must be an object", 400);
     }
@@ -1497,7 +1510,7 @@ export class PeerBusBridge {
     if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
       throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
     }
-    const canManage = await isPeerAuthorizedForThread(db, {
+    const canManage = talkHostAdd || await isPeerAuthorizedForThread(db, {
       peerNode: ctx.peerNode,
       threadName: thread,
       capability: "thread.manage",

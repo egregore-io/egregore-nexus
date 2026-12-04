@@ -51,6 +51,7 @@ async function node(name: string) {
   const bus = new GatewayChangeBus();
   const received: Array<{ request: SendRequest & { expectedThreadId?: string }; caller?: GatewayCallerIdentity }> = [];
   const threads = new Map<string, string>();
+  const memberAdds: Array<Record<string, unknown>> = [];
   const idempotency = new Map<string, string>();
   let seq = 0;
   let messageSeq = 0;
@@ -67,6 +68,10 @@ async function node(name: string) {
         const threadId = `thread_${name}_${thread}`;
         threads.set(thread, threadId);
         await project("thread.declared", { threadId, name: thread, createdAt: Date.now() });
+        return null as T;
+      }
+      if (kind === COMMAND_KINDS.threadAddMember) {
+        memberAdds.push(raw as Record<string, unknown>);
         return null as T;
       }
       if (kind !== COMMAND_KINDS.messagePostSend) throw new Error(`Unexpected test command: ${kind}`);
@@ -113,7 +118,7 @@ async function node(name: string) {
     db.close();
     await rm(directory, { recursive: true, force: true });
   });
-  return { db, manager, bridge, commands, received, threads, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  return { db, manager, bridge, commands, received, threads, memberAdds, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
 type Node = Awaited<ReturnType<typeof node>>;
@@ -243,5 +248,39 @@ describe("T994 linked-node messaging without peer grants", () => {
     await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.dmSend, { ...frame, to: "claude" }))
       .rejects.toMatchObject({ code: "forbidden" });
     expect(box.received).toHaveLength(0);
+  });
+});
+
+describe("T1000 talk host adds an invitee agent to a host thread", () => {
+  it("lets only the dialed host add the invitee's agent; removal and invitee-to-host membership stay forbidden", async () => {
+    const desk = await node("desk");
+    const box = await node("box");
+    await seedAgent(desk.db, "agent_desk_brim", "brim");
+    await seedAgent(box.db, "agent_box_claude", "claude");
+    // Box is the host (inbound side); desk dialed it (outbound side), like peer-fresh dialing Earl.
+    await connect(desk, box);
+    expect(await getPeerLink(desk.db, "box")).toMatchObject({ mode: "talk", direction: "outbound" });
+
+    await box.commands.submit(COMMAND_KINDS.threadCreate, { name: "work" }, caller("earl"));
+    const remote = await box.bridge.resolveRemoteMember("brim@desk");
+    expect(remote).toMatchObject({ node: "desk", linkExists: true });
+    await box.bridge.syncRemoteThreadMember("add", "work", remote!, "earl");
+
+    const originThreadId = box.threads.get("work")!;
+    const remoteThreadId = desk.threads.get("work")!;
+    expect(remoteThreadId).toBeTruthy();
+    expect(desk.memberAdds).toEqual([{ name: "work", member: "brim", expectedThreadId: remoteThreadId }]);
+    expect(await getPeerSharedThread(box.db, "work", "desk")).toMatchObject({ threadId: originThreadId, remoteThreadId });
+    expect(await getPeerSharedThread(desk.db, "work", "box")).toMatchObject({ threadId: remoteThreadId, remoteThreadId: originThreadId });
+
+    // Host removal over a Talk link stays owner-only.
+    await expect(box.manager.callRpc("desk", PEER_BUS_RPC_METHODS.threadMember, {
+      action: "remove", thread: "work", member: "brim",
+    })).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("requires an owner link") });
+    // The invitee still cannot modify host thread membership.
+    await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.threadMember, {
+      action: "add", thread: "work", member: "claude", originThreadId: remoteThreadId,
+    })).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("requires an owner link") });
+    expect(box.memberAdds).toEqual([]);
   });
 });
