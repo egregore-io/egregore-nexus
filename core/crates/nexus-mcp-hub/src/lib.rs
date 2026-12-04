@@ -326,9 +326,10 @@ impl McpHub {
                 }
             }
             if let Some(prev) = dyn_map.get(&id) {
-                // Admission guard, checked under the same write locks as the swap: an ifVacant
-                // registration never replaces a live owner (T-885 no-takeover).
-                if if_vacant && prev.online() {
+                // Admission guard (T-885 no-takeover): an ifVacant registration never replaces a
+                // live owner. retire_if_vacant decides and, for a lapsed lease, retires it under the
+                // lease mutex, so a heartbeat racing this admission cannot renew it before the swap.
+                if if_vacant && !prev.retire_if_vacant() {
                     return Err(HubError::ProviderOwned(id));
                 }
                 provider.inherit_superseded(prev);

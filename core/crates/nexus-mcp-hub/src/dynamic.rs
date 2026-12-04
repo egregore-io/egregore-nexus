@@ -686,9 +686,12 @@ impl DynamicProvider {
     ) -> Result<HeartbeatResponse, HubError> {
         self.check_registration_id(registration_id)?;
         let ttl = clamp_lease_ttl(lease_ttl_sec);
-        let now = Instant::now();
         {
             let mut lease = self.lease.lock().expect("lease lock poisoned");
+            // Sample the clock under the lease mutex: a heartbeat that waited for the lock must judge
+            // expiry by the time it actually holds it, so a lapsed lease can never be renewed after
+            // another party (e.g. an ifVacant admission) observed it expired.
+            let now = Instant::now();
             if let Some(end) = lease.ended {
                 return Err(end.to_error(&self.id));
             }
@@ -702,6 +705,26 @@ impl DynamicProvider {
             registration_id: self.registration_id.clone(),
             lease_expires_at_ms: wall_expiry_ms(ttl),
         })
+    }
+
+    /// Atomically claim this registration's provider id as vacant (T-885 ifVacant admission).
+    ///
+    /// Under the lease mutex: if the registration already ended, or its lease has lapsed (clock
+    /// sampled under the mutex), it is vacant; a lapsed lease is retired right there with the
+    /// first cause `LeaseExpired`, so no heartbeat can renew it afterwards. Returns `false` (and
+    /// changes nothing) while the lease is live.
+    pub fn retire_if_vacant(&self) -> bool {
+        let Ok(mut lease) = self.lease.lock() else {
+            return false;
+        };
+        if lease.ended.is_some() {
+            return true;
+        }
+        if Instant::now() >= lease.expires_at {
+            lease.ended = Some(RegistrationEnd::LeaseExpired);
+            return true;
+        }
+        false
     }
 
     /// Transition this provider offline for `reason`, waking all waiting long-pollers and failing
@@ -1012,5 +1035,79 @@ impl McpProvider for DynamicProvider {
 
     async fn shutdown(&self) {
         self.mark_offline(RegistrationEnd::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod lease_race_tests {
+    use super::*;
+    use std::thread;
+
+    fn provider(lease_ttl_sec: u64) -> Arc<DynamicProvider> {
+        let req: RegisterDynamicProviderRequest = serde_json::from_value(serde_json::json!({
+            "providerId": "board_srv",
+            "displayName": "Board",
+            "leaseTtlSec": lease_ttl_sec,
+            "invoke": { "transport": "pull" },
+            "tools": [{ "id": "ping", "description": "Ping.", "inputSchema": { "type": "object" } }]
+        }))
+        .expect("request");
+        DynamicProvider::from_registration(req)
+            .expect("registration")
+            .0
+    }
+
+    fn set_expiry(p: &DynamicProvider, at: Instant) {
+        p.lease.lock().unwrap().expires_at = at;
+    }
+
+    /// paul's interleaving: a heartbeat that began before expiry but reaches the lease mutex only
+    /// after the lease lapsed must not renew it, so the vacancy an ifVacant admission observes holds.
+    #[test]
+    fn delayed_heartbeat_cannot_renew_a_lease_that_lapsed_while_it_waited() {
+        let p = provider(30);
+        set_expiry(&p, Instant::now() + Duration::from_millis(150));
+        // Hold the lease mutex so the heartbeat blocks on it while still before expiry.
+        let guard = p.lease.lock().unwrap();
+        let hb = {
+            let p = Arc::clone(&p);
+            thread::spawn(move || p.heartbeat(None, Some(30)))
+        };
+        thread::sleep(Duration::from_millis(50)); // the heartbeat is now waiting, pre-expiry
+        thread::sleep(Duration::from_millis(200)); // the lease lapses while it waits
+        drop(guard);
+        let result = hb.join().unwrap();
+        assert!(
+            matches!(result, Err(HubError::LeaseExpired(_))),
+            "a delayed heartbeat renewed a lapsed lease: {result:?}"
+        );
+        assert!(!p.online());
+        // The id is vacant and an ifVacant claim retires it with the first cause lease_expired.
+        assert!(p.retire_if_vacant());
+        assert_eq!(p.end_reason(), Some(RegistrationEnd::LeaseExpired));
+    }
+
+    #[test]
+    fn retired_vacancy_cannot_be_renewed_and_keeps_its_first_cause() {
+        let p = provider(30);
+        set_expiry(&p, Instant::now() - Duration::from_millis(1));
+        assert!(p.retire_if_vacant());
+        // A heartbeat after the claim (however it sampled its start) finds the registration ended.
+        assert!(matches!(
+            p.heartbeat(None, Some(30)),
+            Err(HubError::LeaseExpired(_))
+        ));
+        // The swap's later offline transition keeps the first cause.
+        assert!(!p.mark_offline(RegistrationEnd::Replaced));
+        assert_eq!(p.end_reason(), Some(RegistrationEnd::LeaseExpired));
+    }
+
+    #[test]
+    fn live_lease_is_not_vacant_and_renews_normally() {
+        let p = provider(30);
+        assert!(!p.retire_if_vacant());
+        assert_eq!(p.end_reason(), None);
+        assert!(p.heartbeat(None, Some(30)).is_ok());
+        assert!(p.online());
     }
 }
