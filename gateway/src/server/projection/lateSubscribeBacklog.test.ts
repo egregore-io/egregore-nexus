@@ -9,9 +9,15 @@ import {
   resetSharedDaemonPushConnectorForTests,
   sharedDaemonPushConnector,
 } from "../agui/daemonPushRelay.mjs";
+import { closeGatewayStore, getGatewayStore } from "../store/client";
 import { migrateGatewayStore } from "../store/migrations";
 import type { ProjectionFrame } from "./consumer";
-import { GatewayProjectionService, type GatewayProjectionConnection } from "./service";
+import {
+  GatewayProjectionService,
+  startGatewayProjectionService,
+  stopGatewayProjectionService,
+  type GatewayProjectionConnection,
+} from "./service";
 
 // T-995: the daemon already holds a projection backlog when the Gateway starts. It sends one
 // batch per connection and sends the next only after that batch's ACK. The Gateway connects (and
@@ -230,5 +236,42 @@ describe("T-995 projection backlog delivered before the projection subscriber ex
     // Exactly one replay connection; no partial prefix or duplicate from the overflowed socket.
     expect(daemon.hellos).toHaveLength(2);
     expect(seen).toEqual(Array.from({ length: total }, (_, i) => i + 1));
+  });
+});
+
+describe("Gateway starts before the daemon stream endpoint", () => {
+  it("subscribes and settles the backlog after the daemon publishes its manifest", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nx-t1004-"));
+    const savedHome = process.env.NEXUS_HOME;
+    const savedDb = process.env.NEXUS_GATEWAY_DB;
+    const daemon = new BacklogDaemon(3, 2);
+    try {
+      process.env.NEXUS_HOME = dir;
+      process.env.NEXUS_GATEWAY_DB = `file:${join(dir, "gateway.db")}`;
+      expect(await startGatewayProjectionService({
+        fetchDurableAgentIds: async () => [],
+        reconcileIntervalMs: 0,
+      })).toBeUndefined();
+      const socketPath = join(dir, "s.sock");
+      await daemon.listen(socketPath);
+      await writeFile(join(dir, "gateway-stream-endpoint.json"), JSON.stringify({
+        path: socketPath, token: "token", daemonBootId: EPOCH,
+      }));
+
+      await waitFor(() => daemon.acked === 3, 3_000, "late daemon backlog acknowledged");
+      const rows = await (await getGatewayStore()).execute("SELECT seq FROM projection_events ORDER BY seq");
+      expect(rows.rows.map((row) => Number(row.seq))).toEqual([1, 2, 3]);
+      expect(daemon.hellos).toHaveLength(1);
+    } finally {
+      await stopGatewayProjectionService();
+      resetSharedDaemonPushConnectorForTests();
+      await closeGatewayStore();
+      await daemon.close();
+      if (savedHome === undefined) delete process.env.NEXUS_HOME;
+      else process.env.NEXUS_HOME = savedHome;
+      if (savedDb === undefined) delete process.env.NEXUS_GATEWAY_DB;
+      else process.env.NEXUS_GATEWAY_DB = savedDb;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
