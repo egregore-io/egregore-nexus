@@ -7,6 +7,9 @@
 - Install only the matching native CLI/daemon package through exact-version npm optional
   dependencies instead of downloading all five platforms. Preserve the native path used by
   existing services and the 0.2.3 updater; verify platform, version and binary digest before use.
+- Build native releases with ThinLTO and one codegen unit while retaining optimization level 3
+  and unwind support. Bundle Gateway runtime JavaScript and keep UI libraries out of its headless
+  dependency graph; install only the selected libsql native binding.
 
 - Repair existing macOS LaunchAgent and Linux systemd definitions on the first ordinary command
   after an npm upgrade, including edited service paths. Pin the Gateway's installed Node/script
