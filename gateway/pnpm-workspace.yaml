@@ -1,5 +1,10 @@
 packages:
   - ../packages/nexus-cli
+  - ../packages/nexus-cli-linux-x64-gnu
+  - ../packages/nexus-cli-linux-arm64-gnu
+  - ../packages/nexus-cli-darwin-x64
+  - ../packages/nexus-cli-darwin-arm64
+  - ../packages/nexus-cli-win32-x64-msvc
   - gateway
   - webconsole
 

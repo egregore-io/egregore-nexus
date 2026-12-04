@@ -4,16 +4,16 @@ import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { dispatchNetworkMcp } from "../../routes/api/mcp";
+import { dispatchNetworkMcp } from "../httpApi/mcp";
 import type { Client } from "@libsql/client";
-import { dispatchApiV1, dispatchPeerAuthorizedApiV1, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../../routes/api/v1/$";
-import { handleConversationPromptPost } from "../../routes/api/conversation.prompt";
-import { handleConversationInterruptPost } from "../../routes/api/conversation.interrupt";
+import { dispatchApiV1, dispatchPeerAuthorizedApiV1, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../httpApi/v1/$";
+import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
+import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
 import { createAcpWebSocketTransport, type AcpWebSocketOptions } from "../acp/channel";
 import { initializeAcpContextStore, readAcpStoreInstance } from "../acp/contextStore";
 import { makeAcpContextWiring } from "../acp/contextWiring";
 import { createSessionAcpBackend } from "../acp/session";
-import { observeScoped } from "../../routes/api/agui.observe";
+import { observeScoped } from "../httpApi/agui.observe";
 import { attachAguiWsUpgrade } from "../agui/ws.mjs";
 import {
   aguiAcpBridgeEnabled,

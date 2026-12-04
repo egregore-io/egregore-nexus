@@ -38,6 +38,16 @@ interface Reply {
   transactionClosed: boolean;
 }
 
+/** Bundled entry owns its adjacent worker; source tests retain the source package import. */
+export function gatewaySqliteWorkerEntry(moduleUrl: string): URL | string {
+  const entry = new URL(moduleUrl);
+  if (entry.pathname.endsWith("/dist-gateway/headless.mjs")) {
+    // Do not fall back to a raw/source worker when a published artifact is incomplete.
+    return new URL("./sqlite-worker.mjs", entry);
+  }
+  return createRequire(moduleUrl).resolve("#gateway-sqlite-worker");
+}
+
 class StoreThread {
   readonly worker: Worker;
   readonly exited: Promise<void>;
@@ -47,7 +57,7 @@ class StoreThread {
   private pending = new Map<number, { resolve(reply: Reply): void; reject(error: Error): void }>();
 
   constructor(config: GatewayStoreConfig) {
-    this.worker = new Worker(createRequire(import.meta.url).resolve("#gateway-sqlite-worker"), { workerData: config });
+    this.worker = new Worker(gatewaySqliteWorkerEntry(import.meta.url), { workerData: config });
     this.worker.on("message", (reply: Reply) => {
       this.pending.get(reply.id)?.resolve(reply);
       this.pending.delete(reply.id);

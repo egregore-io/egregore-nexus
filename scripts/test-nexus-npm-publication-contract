@@ -81,8 +81,21 @@ if (JSON.stringify(all.bin) !== JSON.stringify({
 })) {
   throw new Error("@egregore/nexus: complete command surface is missing");
 }
-if (gateway.dependencies?.["@egregore/nexus-cli"] !== version) {
-  throw new Error("@egregore/nexus-gateway must install the CLI automatically");
+if (JSON.stringify(gateway.dependencies) !== JSON.stringify({ "@egregore/nexus-cli": version })) {
+  throw new Error("Gateway runtime JS dependencies must be bundled; only the CLI remains a dependency");
+}
+const libsqlTargets = ["linux-x64-gnu", "linux-arm64-gnu", "darwin-x64", "darwin-arm64", "win32-x64-msvc"];
+const libsqlVersion = gateway.devDependencies?.libsql;
+if (!/^\d+\.\d+\.\d+$/.test(libsqlVersion ?? "")
+    || JSON.stringify(gateway.optionalDependencies) !== JSON.stringify(Object.fromEntries(
+      libsqlTargets.map(target => [`@libsql/${target}`, libsqlVersion])))) {
+  throw new Error("Gateway must pin exactly the five supported libsql native packages");
+}
+for (const file of ["dist-gateway/headless.mjs", "dist-gateway/sqlite-worker.mjs"]) {
+  if (!gateway.files?.includes(file)) throw new Error(`Gateway must ship ${file}`);
+}
+if (gateway.files?.includes("scripts/sqlite-worker.mjs") || all.optionalDependencies?.["@anthropic-ai/claude-code"]) {
+  throw new Error("Nexus must not ship raw worker JS dependencies or a bundled harness");
 }
 if (gateway.bin?.["nexus-webui"] !== "webconsole/bin/nexus-webui.mjs") {
   throw new Error("@egregore/nexus-gateway must carry the WebUI command");
@@ -102,33 +115,39 @@ if (!webui.private || webui.publishConfig) {
   throw new Error("the WebUI workspace must not be a fourth public package");
 }
 
-if (Object.keys(cli.optionalDependencies ?? {}).length !== 0) {
-  throw new Error("@egregore/nexus-cli must not publish platform implementation packages");
+const nativeTargets = [
+  "linux-x64-gnu", "linux-arm64-gnu", "darwin-x64", "darwin-arm64", "win32-x64-msvc",
+];
+const expectedDependencies = Object.fromEntries(nativeTargets.map(target => [
+  `@egregore/nexus-cli-${target}`, cli.version,
+]));
+if (JSON.stringify(cli.optionalDependencies) !== JSON.stringify(expectedDependencies)) {
+  throw new Error("@egregore/nexus-cli must pin exactly the five platform packages");
 }
-if (!cli.files?.includes("native")) {
-  throw new Error("@egregore/nexus-cli must carry its native binaries");
+if (cli.files?.includes("native")) {
+  throw new Error("@egregore/nexus-cli must not pack the materialized compatibility binary");
 }
 if (cli.scripts?.postinstall !== "node scripts/postinstall.mjs") {
-  throw new Error("@egregore/nexus-cli must run its non-mutating PATH guidance after install");
+  throw new Error("@egregore/nexus-cli must materialize the selected binary before PATH guidance");
 }
-if (!cli.files?.includes("scripts/postinstall.mjs")
-    || !cli.files?.includes("lib/path-guidance.mjs")
-    || !cli.files?.includes("lib/platform-target.mjs")) {
-  throw new Error("@egregore/nexus-cli must pack its PATH guidance implementation");
+for (const file of ["scripts/postinstall.mjs", "lib/path-guidance.mjs", "lib/platform-target.mjs", "lib/native-package.mjs"]) {
+  if (!cli.files?.includes(file)) throw new Error(`CLI must pack ${file}`);
 }
-
-const nativeTargets = [
-  "linux-x64-gnu",
-  "linux-arm64-gnu",
-  "darwin-x64",
-  "darwin-arm64",
-  "win32-x64-msvc",
-];
 for (const target of nativeTargets) {
-  if (fs.existsSync(path.join(root, `packages/nexus-cli-${target}/package.json`))) {
-    throw new Error(`${target}: platform package must not be published separately`);
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, `packages/nexus-cli-${target}/package.json`), "utf8"));
+  const [os, cpu] = target.split("-");
+  if (manifest.name !== `@egregore/nexus-cli-${target}` || manifest.version !== cli.version
+      || JSON.stringify(manifest.os) !== JSON.stringify([os])
+      || JSON.stringify(manifest.cpu) !== JSON.stringify([cpu])
+      || (os === "linux" ? JSON.stringify(manifest.libc) !== '["glibc"]' : manifest.libc !== undefined)) {
+    throw new Error(`${target}: platform identity/selectors drifted`);
+  }
+  if (manifest.scripts || manifest.dependencies || manifest.optionalDependencies
+      || JSON.stringify(manifest.files) !== JSON.stringify([os === "win32" ? "bin/nexus.exe" : "bin/nexus", "integrity.json"])) {
+    throw new Error(`${target}: platform package must contain only its binary and integrity metadata`);
   }
 }
+
 NODE
 
 WORKFLOW="$ROOT/.github/workflows/npm-native-artifacts.yml"
@@ -154,10 +173,10 @@ grep -Fq -- '--mode candidate' "$WORKFLOW"
 grep -Fq -- '--runtime launchd-e2e' "$WORKFLOW"
 grep -Fq 'codesign --verify --strict' "$WORKFLOW"
 grep -Fq 'nexus-release-${{ matrix.target }}' "$WORKFLOW"
-for target in darwin-arm64 darwin-x64; do
-  grep -Fq "test -x packages/nexus-cli/native/$target/nexus" "$WORKFLOW"
-  grep -Fq "native/$target/nexus' dist/npm-cli-contents.txt" "$WORKFLOW"
-done
+# Platform-package contents are checked by the packer fixtures and manifest gate.
+# The CI owner supplies native per-platform install/update evidence; do not require
+# the obsolete all-platform facade assembly path here.
+grep -Fq -- '--platform-package' "$ROOT/scripts/nexus-pack-native-npm"
 REGISTRY_WORKFLOW="$ROOT/.github/workflows/npm-macos-install-smoke.yml"
 grep -Fq 'workflow_dispatch:' "$REGISTRY_WORKFLOW"
 grep -Fq -- '--mode registry' "$REGISTRY_WORKFLOW"

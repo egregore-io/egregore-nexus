@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -33,7 +34,7 @@ test(
     try {
       const packs = join(root, "packs");
       mkdirSync(packs);
-      const cliTarball = packCliAssembly(root, packs);
+      const { cliTarball, nativeTarball } = packCliAssembly(root, packs);
       const gatewayTarball = packAssembly({
         root,
         packs,
@@ -60,19 +61,19 @@ test(
       const topologies = [
         {
           name: "@egregore/nexus-cli",
-          tarballs: [cliTarball],
+          tarballs: [nativeTarball, cliTarball],
           launcher: "node_modules/@egregore/nexus-cli/bin/nexus.mjs",
           absent: ["node_modules/@egregore/nexus-gateway"],
         },
         {
           name: "@egregore/nexus-gateway",
-          tarballs: [cliTarball, gatewayTarball],
+          tarballs: [nativeTarball, cliTarball, gatewayTarball],
           launcher: "node_modules/@egregore/nexus-gateway/scripts/nexus.mjs",
           absent: [],
         },
         {
           name: "@egregore/nexus",
-          tarballs: [cliTarball, gatewayTarball, nexusTarball],
+          tarballs: [nativeTarball, cliTarball, gatewayTarball, nexusTarball],
           launcher: "node_modules/@egregore/nexus/bin/nexus.mjs",
           absent: [
             "node_modules/@anthropic-ai/claude-code",
@@ -99,11 +100,22 @@ function packCliAssembly(root, packs) {
     "lib/install-context.mjs",
     "lib/path-guidance.mjs",
     "lib/platform-target.mjs",
+    "lib/native-package.mjs",
     "scripts/postinstall.mjs",
     "lib/path-setup.mjs",
   ]);
-  const executable = join(assembly, "native", target, "nexus");
+  const manifest = JSON.parse(readFileSync(join(assembly, "package.json")));
+  const platformName = `@egregore/nexus-cli-${target}`;
+  // This host-only topology fixture supplies its exact selected package as a local tarball,
+  // keeping unsupported optional targets out of the fixture's offline dependency graph.
+  manifest.optionalDependencies = { [platformName]: manifest.version };
+  writeFileSync(join(assembly, "package.json"), JSON.stringify(manifest));
+  const nativeAssembly = join(root, "native-platform");
+  const executable = join(nativeAssembly, "bin", "nexus");
   mkdirSync(dirname(executable), { recursive: true });
+  writeFileSync(join(nativeAssembly, "package.json"), JSON.stringify({ name: platformName, version: manifest.version, type: "module",
+    os: [process.platform], cpu: [process.arch], files: ["bin", "integrity.json"],
+    ...(process.platform === "linux" ? { libc: ["glibc"] } : {}) }));
   writeFileSync(
     executable,
     `#!/usr/bin/env node
@@ -118,7 +130,9 @@ fs.appendFileSync(process.env.NEXUS_PACKAGE_SMOKE_LOG, JSON.stringify({
 `,
   );
   chmodSync(executable, 0o755);
-  return npmPack(assembly, packs);
+  writeFileSync(join(nativeAssembly, "integrity.json"), JSON.stringify({ version: manifest.version, target,
+    sha256: createHash("sha256").update(readFileSync(executable)).digest("hex") }));
+  return { cliTarball: npmPack(assembly, packs), nativeTarball: npmPack(nativeAssembly, packs) };
 }
 
 function packAssembly({ root, packs, directory, source, paths }) {

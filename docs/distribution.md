@@ -2,9 +2,9 @@
 
 [← Nexus docs](README.md)
 
-This source tree targets Nexus 0.1.9 (see `VERSION`); the npm registry carries whichever release was
+This source tree targets Nexus 0.2.4 (see `VERSION`); the npm registry carries whichever release was
 last published, so check it for what is installable today. Nexus has three runtime facets and three
-public npm entry packages, and npm packages, native binaries, and release evidence share one canonical
+public npm entry packages plus five platform implementation packages, and npm packages, native binaries, and release evidence share one canonical
 version. The Cargo crates are not published to crates.io today; the CLI and daemon are distributed
 through npm or built from source.
 
@@ -16,11 +16,30 @@ through npm or built from source.
 | CLI and daemon | npm `@egregore/nexus-cli` | `nexus` | Identity, routing, wake, runtime lifecycle, delivery settlement |
 | Gateway + WebUI | npm `@egregore/nexus-gateway` | `nexus`, `nexus-gateway`, `nexus-webui` | CLI/daemon plus REST, WebSocket, MCP, AG-UI, history, search, edge auth, browser UI |
 
-The npm CLI never compiles Rust. One `@egregore/nexus-cli` tarball contains the prebuilt binaries
-for Linux x64/arm64 glibc, Windows x64, WSL, and macOS x64/arm64.
-Its launcher selects the matching
-file locally. An explicit `NEXUS_NATIVE_BIN` takes precedence; a locally built binary installed with Cargo remains a
-fallback. When no matching binary exists, the launcher prints an actionable installation error.
+The npm CLI never compiles Rust or downloads binaries from an install script. Its small facade
+uses exact-version optional dependencies, and npm selects the package for the current OS and CPU:
+
+| Platform | Native implementation package |
+|---|---|
+| Linux / WSL x64, glibc | `@egregore/nexus-cli-linux-x64-gnu` |
+| Linux / WSL arm64, glibc | `@egregore/nexus-cli-linux-arm64-gnu` |
+| macOS Intel | `@egregore/nexus-cli-darwin-x64` |
+| macOS Apple Silicon | `@egregore/nexus-cli-darwin-arm64` |
+| Windows x64 | `@egregore/nexus-cli-win32-x64-msvc` |
+
+Each implementation contains one executable and an `integrity.json` with its exact version,
+target and final binary SHA-256. The launcher checks that identity and digest. A missing,
+mismatched or damaged optional package produces a reinstall error; it does not run a different
+Cargo installation. An explicit `NEXUS_NATIVE_BIN` remains available for intentional overrides.
+Do not omit optional dependencies when installing a prebuilt release.
+
+Postinstall atomically materializes the selected verified executable at the historical
+`@egregore/nexus-cli/native/<target>/nexus` path (`nexus.exe` on Windows). This preserves the
+canonical native pathname captured by the 0.2.3 updater and existing service definitions. It
+replaces the directory entry without truncating the inode an existing daemon may still use.
+It uses a hard link where possible and an exclusive copy on a different filesystem. The
+compatibility copy is generated locally; it is not included in the facade tarball. A fresh
+`--ignore-scripts` install can execute the selected optional package directly.
 
 Linux x64 and arm64 prebuilt binaries require glibc 2.35 or newer, including WSL's
 Linux distribution. Release builds pin Ubuntu 22.04 runners for both architectures,
@@ -28,6 +47,21 @@ execute the packaged launcher on that baseline, and inspect ELF imported symbol
 versions before upload to reject requirements above glibc 2.35. This check is not
 provider-runtime validation. Older glibc and musl distributions are outside this
 prebuilt baseline; use a compatible distribution or build from source.
+
+## Gateway runtime dependencies
+
+The headless HTTP handlers live in server modules shared with the WebUI route adapters. The
+published headless bundle does not import those UI adapters, React or React Router. Runtime
+JavaScript dependencies are bundled into `dist-gateway/headless.mjs`; the SQLite worker has its
+own `dist-gateway/sqlite-worker.mjs` bundle because it runs on a separate thread. The package
+retains the built WebUI assets and command launchers.
+
+Only the CLI facade and the matching optional libsql native binding remain npm runtime
+dependencies. The five exact-version libsql optional packages match the supported targets above;
+the Linux packages use GNU libc. The upstream libsql JavaScript wrapper is bundled, so installing
+its unused musl/native alternatives is unnecessary. Build-time and UI libraries remain development
+dependencies for source development. Harness binaries, including Claude Code, are installed
+separately.
 
 ## Installation
 
@@ -38,7 +72,7 @@ npm install --global @egregore/nexus-gateway
 ```
 
 The Gateway package installs and exposes the CLI and carries the built WebUI. No public WebUI-only
-or platform-only package is published. All packages must install without a source checkout.
+package is published. Native implementation packages are installed through the facade. All packages must install without a source checkout.
 
 ### macOS installation
 
@@ -47,16 +81,18 @@ corresponding workflow results before installing.
 
 The native workflow builds and tests `darwin-arm64` on `macos-15` and `darwin-x64` on
 `macos-15-intel`. It verifies the final ad-hoc signature and saves each binary as a standalone
-archive with SHA-256 checksums. Both binaries also ship in the same multi-platform npm CLI
-tarball. Candidate jobs install all three npm tarballs in a clean prefix, run the installed
+archive with SHA-256 checksums. Each binary ships in its matching platform npm package.
+Candidate jobs install the matching native package and the three public entry packages in a clean prefix, run the installed
 CLI, install the daemon LaunchAgent, and restart it through `nexus daemon start`. The
 jobs health-check the loopback Gateway and deliver a DM and reply through a scripted
 `other` client. Cleanup stops the Gateway and removes the LaunchAgent. Provider
 sessions, automatic startup after login, and GUI notarization require separate qualification.
 
-Publication is manual. Run the candidate checks first, publish the exact tarballs under a
+Publication orders the five platform packages before the facade, then the Gateway and umbrella.
+All eight packages share one exact release version, with per-tarball SHA-256 and npm SRI evidence.
+Run the candidate checks first, publish the exact tarballs under a
 non-latest tag, and run clean registry checks on both Macs for the exact version. After
-promoting all three packages, run the registry checks again for `latest`. The separate
+promoting all eight packages, run the registry checks again for `latest`. The separate
 `npm-macos-install-smoke` workflow records native architecture, package versions and integrities,
 binary SHA-256, and runtime results.
 
@@ -130,6 +166,10 @@ egregore-nexus` from crates.io and covers only the native CLI and daemon; that p
 until the crate is published. Manual and development binaries print the
 package-manager recovery path instead of guessing ownership.
 
+Normal `npm install --global @egregore/nexus` and `nexus update` retain the same entry points
+across the 0.2.3-to-0.2.4 packaging change. Upgrade qualification must exercise the old updater
+and installed services; a fresh-install command smoke alone does not prove this compatibility.
+
 Updates use an exclusive lock, exact versions, bounded command output, service-state snapshots,
 post-install command and health verification, and exact-version rollback. Daemon, Gateway, and
 Webconsole are restored in dependency order only when they were running before the update. An
@@ -158,7 +198,7 @@ native Windows runner.
 
 Every published package must:
 
-- report the version in `VERSION` (`0.1.9` for this source tree) and license `Apache-2.0`;
+- report the version in `VERSION` (`0.2.4` for this source tree) and license `Apache-2.0`;
 - contain no source-checkout or operator-local path dependency;
 - contain no credentials, OAuth state, runtime database, logs, screenshots, or captured model
   output;

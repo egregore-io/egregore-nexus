@@ -14,7 +14,9 @@ import { fileURLToPath } from "node:url";
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = resolve(process.env.NEXUS_VERSION_ROOT || DEFAULT_ROOT);
+const NATIVE_NPM_TARGETS = ["linux-x64-gnu", "linux-arm64-gnu", "darwin-x64", "darwin-arm64", "win32-x64-msvc"];
 const JSON_MANIFESTS = [
+  ...NATIVE_NPM_TARGETS.map(target => `packages/nexus-cli-${target}/package.json`),
   "gateway/package.json",
   "gateway/gateway/package.json",
   "gateway/webconsole/package.json",
@@ -168,6 +170,15 @@ function transformJson(relative, text, version) {
   }
   manifest.version = version;
 
+  if (relative === "packages/nexus-cli/package.json") {
+    for (const target of NATIVE_NPM_TARGETS) {
+      const name = `@egregore/nexus-cli-${target}`;
+      if (typeof manifest.optionalDependencies?.[name] !== "string") {
+        throw new VersionError(`${relative} is missing optional platform dependency ${name}`);
+      }
+      manifest.optionalDependencies[name] = version;
+    }
+  }
   const expectedDependencies = {
     "gateway/package.json": ["@egregore/nexus-cli"],
     "packages/nexus/package.json": ["@egregore/nexus-cli", "@egregore/nexus-gateway"],
@@ -182,12 +193,16 @@ function transformJson(relative, text, version) {
 }
 
 function transformPnpmLock(lock, version) {
-  return replaceOnce(
-    lock,
-    /('@egregore\/nexus-cli':\n\s+specifier: )[^\n]+/g,
-    `$1${version}`,
-    "pnpm workspace Nexus CLI specifier",
-  );
+  const names = ["@egregore/nexus-cli", ...NATIVE_NPM_TARGETS.map(target => `@egregore/nexus-cli-${target}`)];
+  for (const name of names) {
+    lock = replaceOnce(
+      lock,
+      new RegExp(`('${name}':\\n\\s+specifier: )[^\\n]+`, "g"),
+      `$1${version}`,
+      `pnpm workspace ${name} specifier`,
+    );
+  }
+  return lock;
 }
 
 function transformations() {

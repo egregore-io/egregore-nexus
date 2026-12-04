@@ -44,7 +44,7 @@ libc = "0.2"
 
 [dev-dependencies]
 nexus-dispatch = { workspace = true }
-nexus-harness-codex = { version = "=0.2.3", path = ".", features = ["test-support"] }
+nexus-harness-codex = { version = "=0.2.4", path = ".", features = ["test-support"] }
 
 [[bin]]
 # Reuse nexus-agent's hermetic fake ACP harness source (no duplication) so this

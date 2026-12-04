@@ -6,6 +6,8 @@ usage() {
 Usage: scripts/nexus-three-facet-package-smoke
 
 Packages and smoke-tests the complete @egregore/nexus install: CLI/daemon, Gateway, and WebUI.
+Stages four tarballs: the CLI facade, this host's native platform package, Gateway,
+and umbrella. All normal exact-version optional platform dependencies are retained.
 EOF
 }
 
@@ -16,6 +18,15 @@ esac
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 "$ROOT/scripts/nexus-version" check >/dev/null
 VERSION=$(tr -d '\n' < "$ROOT/VERSION")
+NATIVE_TARGET=$(node --input-type=module - "$ROOT/packages/nexus-cli/lib/platform-target.mjs" <<'JS'
+import { pathToFileURL } from "node:url";
+const { platformTarget } = await import(pathToFileURL(process.argv[2]).href);
+const target = platformTarget({ platform: process.platform, arch: process.arch,
+  glibcVersionRuntime: process.report?.getReport().header.glibcVersionRuntime });
+if (!target) { console.error("three-facet smoke requires a supported native npm host"); process.exit(1); }
+process.stdout.write(target);
+JS
+)
 
 # This fixture owns a disposable daemon and Gateway. Never let an ambient agent session inherit
 # operator authority or route the smoke test into the caller's live Nexus runtime.
@@ -84,8 +95,12 @@ grep -q '@egregore/nexus-gateway' "$TMP/missing-gateway.json"
 GATEWAY_TARBALL=$(cd "$ROOT/gateway" && \
   npm pack --pack-destination "$TMP/packs" --silent | tail -n 1)
 cp -R "$ROOT/packages/nexus-cli/." "$TMP/cli-assembly/"
+# Build only this host's binary package; keep the facade's complete five-target manifest.
 "$ROOT/scripts/nexus-pack-native-npm" \
-  --binary "$TMP/cargo-home/bin/nexus" --output "$TMP/cli-assembly" >/dev/null
+  --platform-package --target "$NATIVE_TARGET" \
+  --binary "$TMP/cargo-home/bin/nexus" --output "$TMP/platform-assembly" >/dev/null
+PLATFORM_TARBALL=$(cd "$TMP/platform-assembly" && \
+  npm pack --pack-destination "$TMP/packs" --silent | tail -n 1)
 CLI_TARBALL=$(cd "$TMP/cli-assembly" && \
   NEXUS_VERSION_ROOT="$ROOT" npm pack --pack-destination "$TMP/packs" --silent | tail -n 1)
 NEXUS_TARBALL=$(cd "$ROOT/packages/nexus" && \
@@ -93,21 +108,24 @@ NEXUS_TARBALL=$(cd "$ROOT/packages/nexus" && \
 
 (cd "$TMP/stack-install" && npm init -y >/dev/null && \
   npm install --ignore-scripts \
+    "$TMP/packs/$PLATFORM_TARBALL" \
     "$TMP/packs/$CLI_TARBALL" \
     "$TMP/packs/$GATEWAY_TARBALL" "$TMP/packs/$NEXUS_TARBALL" >/dev/null)
 
 npm install --global --prefix "$TMP/global-install" --ignore-scripts --no-audit --no-fund \
+  "$TMP/packs/$PLATFORM_TARBALL" \
   "$TMP/packs/$CLI_TARBALL" \
   "$TMP/packs/$GATEWAY_TARBALL" "$TMP/packs/$NEXUS_TARBALL" >/dev/null
 
 npm install --global --prefix "$TMP/path-guidance-install" \
   --foreground-scripts --no-audit --no-fund \
+  "$TMP/packs/$PLATFORM_TARBALL" \
   "$TMP/packs/$CLI_TARBALL" >"$TMP/path-guidance.log"
 grep -Fq 'Nexus installed successfully, but its command directory is not on PATH' \
   "$TMP/path-guidance.log"
 grep -Fq "$TMP/path-guidance-install/bin" "$TMP/path-guidance.log"
 
-test "$(find "$TMP/packs" -maxdepth 1 -name '*.tgz' -printf '.' | wc -c)" -eq 3
+test "$(find "$TMP/packs" -maxdepth 1 -name '*.tgz' -printf '.' | wc -c)" -eq 4
 "$STACK_BIN/nexus" daemon install --help >/dev/null
 "$STACK_BIN/nexus" update --help >/dev/null
 "$STACK_BIN/nexus" gateway install --help >/dev/null
