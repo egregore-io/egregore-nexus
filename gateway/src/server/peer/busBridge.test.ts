@@ -888,7 +888,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await seedLocalAgent(box2.db, { agentId: "a_earl_bot", name: "earl", harness: "claude" });
     await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
 
-    // 1. Talk-only invite creation rejects owner-only `session.hitl` and `thread.manage` (403).
+    // 1. Bundled peer grants are retired; owner-only session policy remains separate.
     await expect(
       box2.manager.createInvite({
         node: "desk",
@@ -896,7 +896,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
         publicUrl: box2.url,
         grants: [{ subjectKind: "agent", subjectId: "a_box2_claude", capabilities: ["session.hitl"] }],
       }),
-    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
+    ).rejects.toMatchObject({ code: "peer_grants_retired", status: 410 });
 
     await connectPair(desk, box2, "owner");
 
