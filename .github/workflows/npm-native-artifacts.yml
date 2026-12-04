@@ -98,7 +98,7 @@ jobs:
         if: matrix.target == 'linux-x64-gnu'
         shell: bash
         run: |
-          cargo test --locked --manifest-path core/Cargo.toml -p nexus-common --test node_identity
+          cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus-common --test node_identity
           cargo test --locked --manifest-path core/Cargo.toml -p nexus-store --test peer_caller --test command_intents
           cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus --test peer_delegated_ingress
       - name: Verify macOS native lifecycle and release contracts
