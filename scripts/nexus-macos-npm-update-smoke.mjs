@@ -1,9 +1,10 @@
 // Exercise the published 0.2.2 updater with the unpublished candidate tarballs.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 if (process.platform !== "darwin" || process.arch !== "arm64"
     || process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
@@ -20,9 +21,12 @@ const domain = `gui/${process.getuid()}`;
 const gatewayLabel = `${domain}/io.egregore.nexus.gateway`;
 const daemonLabel = `${domain}/io.egregore.nexus.daemon`;
 function invoke(program, args, env, accepted = [0]) {
+  const started = Date.now();
+  console.log(`[upgrade-smoke] ${basename(program)} ${args.join(" ")}`);
   const result = spawnSync(program, args, { env, encoding: "utf8", timeout: 150_000 });
+  console.log(`[upgrade-smoke] status=${result.status} elapsedMs=${Date.now() - started}`);
   if (result.error || !accepted.includes(result.status)) {
-    throw new Error(`${basename(program)} exited ${result.status}: ${result.error?.message ?? result.stderr}`);
+    throw new Error(`${basename(program)} exited ${result.status}: ${result.error?.message ?? (result.stderr || result.stdout || "(no output)")}`);
   }
   return result.stdout.trim();
 }
@@ -33,14 +37,13 @@ for (const label of [gatewayLabel, daemonLabel, `${domain}/io.egregore.nexus.web
 const root = mkdtempSync("/tmp/nx-update-");
 const prefix = join(root, ".npm-global");
 const bin = join(prefix, "bin");
-const mux = join(root, "npm-fixture");
 const nexus = join(bin, "nexus");
 const npm = realpathSync(join(dirname(process.execPath), "npm"));
 const plist = join(root, "Library", "LaunchAgents", "io.egregore.nexus.gateway.plist");
 const gateway = join(prefix, "lib/node_modules/@egregore/nexus/bin/nexus-gateway.mjs");
 const env = {
   HOME: root, NEXUS_HOME: root, TMPDIR: root,
-  PATH: [mux, bin, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+  PATH: [bin, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
   LANG: "C", NEXUS_NO_SETUP: "1", NEXUS_REVIVE_ON_STARTUP: "false",
   NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL: "1", NEXUS_SKIP_AGENT_HOOK_INSTALL: "1",
   npm_config_registry: "https://registry.npmjs.org", npm_config_prefix: prefix,
@@ -49,8 +52,8 @@ const env = {
 };
 const errors = [];
 let installed = false;
+let registry;
 try {
-  mkdirSync(mux);
   writeFileSync(env.npm_config_userconfig, "");
   writeFileSync(env.npm_config_globalconfig, "");
   writeFileSync(join(root, "nexus.toml"), `db_path = ${JSON.stringify(join(root, "nexus.db"))}\n`);
@@ -71,23 +74,20 @@ try {
   invoke(nexus, ["gateway", "start"], env);
   const original = readFileSync(plist, "utf8");
 
-  // npm still performs the install and all lifecycle hooks. Only substitute
-  // the unpublished artifacts for the registry version check and package spec.
-  writeFileSync(join(mux, "npm"), `#!/usr/bin/env node
-const { spawnSync } = require("node:child_process");
-let args = process.argv.slice(2);
-const target = ${JSON.stringify("@egregore/nexus@" + version)};
-if (JSON.stringify(args) === JSON.stringify(["view", "@egregore/nexus", "version", "--json"])) {
-  console.log(JSON.stringify(${JSON.stringify(version)}));
-} else {
-  if (args[0] === "install" && args.includes(target)) {
-    args.splice(args.indexOf(target), 1, ...${JSON.stringify(archives)});
+  // Keep npm's real dependency graph: install the umbrella by name, with
+  // its two Nexus dependencies resolved from exact candidate tarballs.
+  const readyFile = join(root, "registry.port");
+  const registryScript = fileURLToPath(new URL("./nexus-macos-update-fixture-registry.mjs", import.meta.url));
+  registry = spawn(process.execPath, [registryScript, readyFile, ...archives], { env, stdio: "inherit" });
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(readyFile)) {
+    if (Date.now() >= deadline) throw new Error("Fixture registry failed to start");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
   }
-  const result = spawnSync(process.execPath, [${JSON.stringify(npm)}, ...args], { stdio: "inherit" });
-  process.exit(result.status ?? 1);
-}
-`, { mode: 0o700 });
-  const update = JSON.parse(invoke(nexus, ["--json", "update"], env));
+  const port = readFileSync(readyFile, "utf8");
+  const update = JSON.parse(invoke(nexus, ["--json", "update"], {
+    ...env, npm_config_registry: `http://127.0.0.1:${port}`,
+  }));
   if (update.status !== "updated" || update.targetVersion !== version
       || invoke(nexus, ["--version"], env) !== "nexus " + version) {
     throw new Error("The old updater did not install and verify the candidate");
@@ -101,7 +101,14 @@ if (JSON.stringify(args) === JSON.stringify(["view", "@egregore/nexus", "version
   console.log("0.2.2 updater replaced a hand-edited plist; the candidate and Gateway are active with a custom npm prefix.");
 } catch (error) {
   errors.push(error.message);
+  for (const log of ["gateway.log", "daemon.log"]) {
+    if (existsSync(join(root, log))) {
+      const last = readFileSync(join(root, log), "utf8").trim().split("\n").slice(-25).join("\n");
+      console.error(`[upgrade-smoke] ${log}\n${last}`);
+    }
+  }
 } finally {
+  registry?.kill();
   if (installed) {
     for (const service of ["gateway", "daemon"]) {
       try { invoke(nexus, [service, "uninstall"], env); }
