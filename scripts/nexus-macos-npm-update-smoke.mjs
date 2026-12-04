@@ -20,9 +20,12 @@ const domain = `gui/${process.getuid()}`;
 const gatewayLabel = `${domain}/io.egregore.nexus.gateway`;
 const daemonLabel = `${domain}/io.egregore.nexus.daemon`;
 function invoke(program, args, env, accepted = [0]) {
+  const started = Date.now();
+  console.log(`[upgrade-smoke] ${basename(program)} ${args.join(" ")}`);
   const result = spawnSync(program, args, { env, encoding: "utf8", timeout: 150_000 });
+  console.log(`[upgrade-smoke] status=${result.status} elapsedMs=${Date.now() - started}`);
   if (result.error || !accepted.includes(result.status)) {
-    throw new Error(`${basename(program)} exited ${result.status}: ${result.error?.message ?? result.stderr}`);
+    throw new Error(`${basename(program)} exited ${result.status}: ${result.error?.message ?? (result.stderr || result.stdout || "(no output)")}`);
   }
   return result.stdout.trim();
 }
@@ -101,6 +104,12 @@ if (JSON.stringify(args) === JSON.stringify(["view", "@egregore/nexus", "version
   console.log("0.2.2 updater replaced a hand-edited plist; the candidate and Gateway are active with a custom npm prefix.");
 } catch (error) {
   errors.push(error.message);
+  for (const log of ["gateway.log", "daemon.log"]) {
+    if (existsSync(join(root, log))) {
+      const last = readFileSync(join(root, log), "utf8").trim().split("\n").slice(-25).join("\n");
+      console.error(`[upgrade-smoke] ${log}\n${last}`);
+    }
+  }
 } finally {
   if (installed) {
     for (const service of ["gateway", "daemon"]) {
