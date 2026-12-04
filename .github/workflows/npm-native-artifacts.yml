@@ -102,6 +102,12 @@ jobs:
           cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus-common --test node_identity
           cargo test --locked --manifest-path core/Cargo.toml -p nexus-store --test peer_caller --test command_intents
           cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus --test peer_delegated_ingress
+      - name: Verify managed npm service upgrade and daemon readiness
+        if: matrix.target == 'linux-x64-gnu'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus \
+            --test daemon_readiness --test npm_upgrade_cli --test gateway_node_pin --test service_upgrade
       - name: Verify macOS native lifecycle and release contracts
         if: startsWith(matrix.target, 'darwin-')
         shell: bash
@@ -302,10 +308,18 @@ jobs:
           node scripts/nexus-macos-npm-install-smoke.mjs --mode candidate \
             --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
             --tarballs dist/npm --runtime launchd-e2e --output "dist/macos-candidate-${{ matrix.arch }}.json"
-      - name: Verify 0.2.2 update with an edited LaunchAgent and a custom npm prefix
+      - name: Verify npm upgrade from 0.2.2 with an edited LaunchAgent and a custom npm prefix
         if: matrix.arch == 'arm64'
         shell: bash
-        run: node scripts/nexus-macos-npm-update-smoke.mjs dist/npm "$(tr -d '\r\n' < VERSION)"
+        run: |
+          node scripts/nexus-macos-npm-update-smoke.mjs dist/npm \
+            "$(tr -d '\r\n' < VERSION)" dist/macos-npm-upgrade-arm64.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: macos-npm-upgrade-arm64
+          path: dist/macos-npm-upgrade-arm64.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
