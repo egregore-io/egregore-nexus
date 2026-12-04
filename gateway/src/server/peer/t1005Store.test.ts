@@ -24,6 +24,7 @@ import {
   listPeerLinkSecrets,
   markAllPeerLinksDisconnected,
   normalizePeerVisibility,
+  renamePeerLink,
   rotateInboundPeerLink,
   setPeerLinkApproval,
   setPeerLinkMetadata,
@@ -58,6 +59,18 @@ const selected = { mode: "selected" as const, agentIds: ["a_zeta", "a_alpha", "a
 const canonicalSelected = { mode: "selected", agentIds: ["a_alpha", "a_zeta"], groups: [] };
 
 describe("durable peer protocol floor and visibility", () => {
+  it("never widens missing or renamed-away links to the existing-link default all", async () => {
+    const store = await fixture();
+    expect(await getPeerVisibility(store.db, "missing")).toEqual({ mode: "none", agentIds: [] });
+    await insertPeerLink(store.db, { node: "before", direction: "inbound", token: "nxlink_owned-rename-fixture", now: 1 });
+    expect(await getPeerVisibility(store.db, "before")).toEqual({ mode: "all", agentIds: [] });
+    await setPeerVisibility(store.db, "before", selected, 2);
+    const result = await renamePeerLink(store.db, { fromLabel: "before", toLabel: "after", localNodeName: "local", now: 3 });
+    expect(result.ok).toBe(true);
+    expect(await getPeerVisibility(store.db, "before")).toEqual({ mode: "none", agentIds: [] });
+    expect(await getPeerVisibility(store.db, "after")).toEqual(canonicalSelected);
+  });
+
   it("additively retains old links for renewal and refuses credentials before and after expiry", async () => {
     const store = await fixture();
     // Reproduce an installed database predating both additive policy columns.
@@ -139,6 +152,7 @@ describe("durable peer protocol floor and visibility", () => {
     expect(await getPeerVisibility(store.db, "one")).toEqual(canonicalSelected);
     expect(await getPeerLink(store.db, "one")).toMatchObject({ linkId: link.linkId, protocolVersion: 2 });
     expect(await setPeerVisibility(store.db, "missing", selected)).toBeNull();
+    expect(await getPeerVisibility(store.db, "missing")).toEqual({ mode: "none", agentIds: [] });
     await expect(setPeerVisibility(store.db, "one", { mode: "selected", agentIds: ["bad\nidentity"] })).rejects.toThrow("immutable");
     expect(await getPeerVisibility(store.db, "one")).toEqual(canonicalSelected);
     await store.db.execute("UPDATE peer_links SET visibility_json = 'broken' WHERE node_name = 'one'");

@@ -680,11 +680,7 @@ export class PeerBusBridge {
         // retarget a stale ID onto a same-name replacement). Refuse remote-qualified names
         // immediately, and let local-only IDs fall through to exact local ID resolution.
         if (pinnedLink || (qualified && qualified.node !== this.manager.localNodeName)) {
-          throw new PeerLinkError(
-            "dm_target_not_found",
-            `remote agentId ${effectiveRequest.to.agentId} was not found; refusing name fallback`,
-            404,
-          );
+          throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
         }
         return null;
       }
@@ -757,11 +753,7 @@ export class PeerBusBridge {
     }
     if (!pinnedTargetAgentId) {
       if (cleanIdempotencyKey) {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM ${target.qualifiedName} lacks a projected exact agent identity; cannot bind idempotent delivery`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       }
     }
 
@@ -2019,11 +2011,7 @@ export class PeerBusBridge {
         );
       }
       if (!input.to || !this.matchesLocalOperatorName(input.to)) {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM operator recipient not found on ${this.manager.localNodeName}: ${input.to ?? ""}`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       }
       dmTarget = {
         kind: "operator",
@@ -2034,11 +2022,7 @@ export class PeerBusBridge {
 
       if (resolvedTarget.found) {
         if (input.toAgentId && resolvedTarget.agentId !== input.toAgentId) {
-          throw new PeerLinkError(
-            "dm_target_not_found",
-            `remote DM recipient agentId mismatch on ${this.manager.localNodeName}`,
-            404,
-          );
+          throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
         }
         dmTarget = {
           kind: "agent",
@@ -2046,22 +2030,14 @@ export class PeerBusBridge {
           name: resolvedTarget.name,
         };
       } else if (input.toAgentId) {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM agent recipient not found on ${this.manager.localNodeName}: ${input.toAgentId}`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       } else if (input.to && this.matchesLocalOperatorName(input.to)) {
         dmTarget = {
           kind: "operator",
           name: this.localOperatorName(),
         };
       } else {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM recipient not found on ${this.manager.localNodeName}: ${input.to}`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       }
     }
 
@@ -2110,11 +2086,7 @@ export class PeerBusBridge {
         } catch (error) {
           // Exact agent target NEVER falls back to operator/human DM on not-found!
           if (isNotFoundError(error)) {
-            throw new PeerLinkError(
-              "dm_target_not_found",
-              `remote DM agent recipient not found on ${this.manager.localNodeName}: ${dmTarget.agentId}`,
-              404,
-            );
+            throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
           }
           throw error;
         }

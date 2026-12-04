@@ -90,7 +90,8 @@ describe("T1005 link visibility and T1006 invite preview controls", () => {
     const local = makeDispatch({ db: f.db, peerLinks: f.peerLinks, authMode: "local-operator", remoteAddress: "127.0.0.1", requireLocalSocket: true });
     expect((await local(request("/links/earl/visibility", { visibility: "none" }))).status).toBe(200);
     expect(f.setVisibility).toHaveBeenCalledOnce();
-    for (const headers of [{ "x-forwarded-for": "127.0.0.1" }, { forwarded: "for=127.0.0.1" }]) {
+    const forwardedHeaders: Record<string, string>[] = [{ "x-forwarded-for": "127.0.0.1" }, { forwarded: "for=127.0.0.1" }];
+    for (const headers of forwardedHeaders) {
       expect((await local(request("/links/earl/visibility", { visibility: "all" }, headers))).status).toBe(403);
     }
     const remote = makeDispatch({ db: f.db, peerLinks: f.peerLinks, authMode: "local-operator", remoteAddress: "203.0.113.1", requireLocalSocket: true });

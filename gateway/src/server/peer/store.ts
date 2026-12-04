@@ -766,12 +766,13 @@ export async function expireLegacyPeerLinks(db: Client, now = Date.now()): Promi
 }
 
 export async function getPeerVisibility(db: Client, node: string): Promise<PeerVisibility> {
-  if (!(await peerTablesExist(db))) return { mode: "all", agentIds: [] };
+  if (!(await peerTablesExist(db))) return { mode: "none", agentIds: [] };
   const result = await db.execute({
     sql: "SELECT visibility_json FROM peer_links WHERE node_name = ? LIMIT 1",
     args: [node],
   });
-  return readPeerVisibility(result.rows[0]?.visibility_json);
+  // Default all applies to an existing configured link, never a missing/retired alias.
+  return result.rows[0] ? readPeerVisibility(result.rows[0].visibility_json) : { mode: "none", agentIds: [] };
 }
 
 export async function setPeerVisibility(

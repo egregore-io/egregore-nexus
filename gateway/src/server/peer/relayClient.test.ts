@@ -563,7 +563,7 @@ describe("Peer relay client + E2E integration", () => {
       status: "valid",
     });
 
-    // 2. Milan accepts -> link goes `pending` and `connected` over E2E-encrypted relay splice.
+    // 2. Own-invite acceptance establishes an approved link over the E2E relay splice.
     const acceptRes = await jsonRequest(milan, "POST", "/api/v1/links/accept", {
       inviteCode: created.inviteCode,
     });
@@ -575,12 +575,12 @@ describe("Peer relay client + E2E integration", () => {
 
     await waitFor(async () =>
       (await earl.manager.listLinks()).some(
-        (l) => l.node === "milan" && l.approvalState === "pending" && l.status === "connected",
+        (l) => l.node === "milan" && l.approvalState === "approved" && l.status === "connected",
       ),
     );
     await waitFor(async () =>
       (await milan.manager.listLinks()).some(
-        (l) => l.node === "earl" && l.approvalState === "pending" && l.status === "connected",
+        (l) => l.node === "earl" && l.approvalState === "approved" && l.status === "connected",
       ),
     );
 
@@ -599,19 +599,7 @@ describe("Peer relay client + E2E integration", () => {
     expect(detailRes.status).toBe(200);
     expect(JSON.stringify(detailRes.body)).not.toContain(slot);
 
-    // Zero agents visible before Earl approves.
-    expect(await canonicalMembers(milan.db)).toHaveLength(0);
-
-    // 4. Earl approves Milan and grants `a_earl_claude`.
-    const approveRes = await jsonRequest(earl, "POST", "/api/v1/links/milan/approve");
-    expect(approveRes.status).toBe(200);
-
-    const grantRes = await jsonRequest(earl, "POST", "/api/v1/links/milan/grants", {
-      subjectKind: "agent",
-      subjectId: "a_earl_claude",
-    });
-    expect(grantRes.status).toBe(201);
-
+    // 4. Default visibility is all; no post-accept approval or retired grant is needed.
     await waitFor(async () =>
       (await canonicalMembers(milan.db)).some(
         (m) => m.name === "claude@earl" && m.presence === "online",

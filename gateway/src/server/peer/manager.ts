@@ -307,6 +307,7 @@ export class PeerLinkManager {
   private unsubscribes: Array<() => void> = [];
   private rosterDebounceTimer?: ReturnType<typeof setTimeout>;
   private readonly lastRosterDigestByPeer = new Map<string, string>();
+  private readonly rosterPublicationOwners = new WeakMap<ActivePeerConnection, symbol>();
   private visibilityRevision = 0;
   private localRosterRevision = 0;
   private started = false;
@@ -1424,6 +1425,7 @@ export class PeerLinkManager {
     }
 
     if (cleanFrom !== cleanTo) {
+      this.visibilityRevision++;
       const gen = this.linkGenerations.get(cleanFrom) ?? result.link.generation;
       this.linkGenerations.delete(cleanFrom);
       this.linkGenerations.set(cleanTo, gen);
@@ -1481,6 +1483,7 @@ export class PeerLinkManager {
 
   async removeLink(node: string): Promise<boolean> {
     const normalized = node.trim().toLowerCase();
+    this.visibilityRevision++;
     // Fence immediately so any in-flight async work from this link is inert.
     this.linkGenerations.delete(normalized);
     this.cancelReconnect(normalized);
@@ -1916,15 +1919,17 @@ export class PeerLinkManager {
         this.isCurrentGeneration(conn.node, conn.generation),
     );
     if (connected.length === 0) return;
+    // Reserve every exact connection before any shared snapshot/filter await. A newer sync or
+    // initial push supersedes these owners even when only dynamic group membership changed.
+    const publications = connected.map(conn => ({ conn, publication: this.reserveRosterPublication(conn) }));
 
     const db = await this.getDb();
     const allLocalAgents = await collectLocalAgentSnapshots(db);
 
-    for (const conn of connected) {
-      if (!this.isCurrentGeneration(conn.node, conn.generation)) continue;
-      const visibilityRevision = this.visibilityRevision;
+    for (const { conn, publication } of publications) {
+      if (!publication || !this.ownsRosterPublication(conn, publication)) continue;
       const visibleAgents = await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents);
-      if (visibilityRevision !== this.visibilityRevision || !this.isCurrentGeneration(conn.node, conn.generation)) continue;
+      if (!this.ownsRosterPublication(conn, publication)) continue;
       const digest = digestLocalRoster(visibleAgents);
       if (!force && digest === this.lastRosterDigestByPeer.get(conn.node)) {
         continue;
@@ -1938,6 +1943,23 @@ export class PeerLinkManager {
         agents: visibleAgents,
       });
     }
+  }
+
+  private reserveRosterPublication(conn: ActivePeerConnection): { owner: symbol; visibilityRevision: number } | undefined {
+    if (this.stopped || this.active.get(conn.node) !== conn || conn.ws.readyState !== WebSocket.OPEN
+      || !conn.handshakeComplete || conn.approvalState !== "approved"
+      || !this.isCurrentGeneration(conn.node, conn.generation)) return undefined;
+    const owner = Symbol("peer roster publication");
+    this.rosterPublicationOwners.set(conn, owner);
+    return { owner, visibilityRevision: this.visibilityRevision };
+  }
+
+  private ownsRosterPublication(conn: ActivePeerConnection, publication: { owner: symbol; visibilityRevision: number }): boolean {
+    return !this.stopped && this.active.get(conn.node) === conn && conn.ws.readyState === WebSocket.OPEN
+      && conn.handshakeComplete && conn.approvalState === "approved"
+      && this.isCurrentGeneration(conn.node, conn.generation)
+      && this.rosterPublicationOwners.get(conn) === publication.owner
+      && this.visibilityRevision === publication.visibilityRevision;
   }
 
   private scheduleLocalRosterBroadcast(): void {
@@ -3333,20 +3355,13 @@ export class PeerLinkManager {
   }
 
   private async pushLocalRosterTo(conn: ActivePeerConnection): Promise<void> {
-    if (
-      this.stopped ||
-      conn.ws.readyState !== WebSocket.OPEN ||
-      conn.approvalState !== "approved" ||
-      !this.isCurrentGeneration(conn.node, conn.generation)
-    ) {
-      return;
-    }
+    const publication = this.reserveRosterPublication(conn);
+    if (!publication) return;
     const db = await this.getDb();
     const allLocalAgents = await collectLocalAgentSnapshots(db);
-    if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
-    const visibilityRevision = this.visibilityRevision;
+    if (!this.ownsRosterPublication(conn, publication)) return;
     const visibleAgents = await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents);
-    if (visibilityRevision !== this.visibilityRevision || !this.isCurrentGeneration(conn.node, conn.generation)) return;
+    if (!this.ownsRosterPublication(conn, publication)) return;
     this.lastRosterDigestByPeer.set(conn.node, digestLocalRoster(visibleAgents));
     const revision = ++this.localRosterRevision;
     this.sendFrame(conn.ws, {
@@ -3408,6 +3423,7 @@ export class PeerLinkManager {
     reason: string,
     options: { clearSharedPresence?: boolean } = {},
   ): void {
+    this.rosterPublicationOwners.delete(conn);
     if (conn.pingTimer) {
       clearInterval(conn.pingTimer);
       conn.pingTimer = undefined;

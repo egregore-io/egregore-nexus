@@ -381,7 +381,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
     expect(afterCount).toBe(beforeCount);
   });
 
-  it("enforces Talk-only per-agent DM grants and preserves agent kind for standalone MCP agents", async () => {
+  it("enforces Talk-only visibility and preserves agent kind for standalone MCP agents", async () => {
     const host = await createNode("earl-host", "local", { allowTalkMode: true });
     const peer = await createNode("dana-box", "local", { allowTalkMode: true });
 
@@ -402,7 +402,6 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       publicUrl: host.url,
       mode: "talk",
       expiresInMs: 60_000,
-      grants: [{ subjectKind: "agent", subjectId: "a_shared", capabilities: ["dm"] }],
     });
     expect(invite.inviteCode).toBeTruthy();
     await peer.manager.acceptInvite({ inviteCode: invite.inviteCode! });
@@ -412,6 +411,12 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
 
     await host.manager.approveLink("dana-box");
     await waitFor(async () => host.manager.isPeerConnected("dana-box") && peer.manager.isPeerConnected("earl-host"));
+    const visibility = await host.dispatch(new Request("http://127.0.0.1/api/v1/links/dana-box/visibility", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ visibility: "a_shared" }),
+    }));
+    expect(visibility.status).toBe(200);
     await waitFor(async () => {
       const res = await peer.dispatch(
         new Request("http://127.0.0.1/api/v1/members?includeOffline=true", {
@@ -425,7 +430,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       return rows.some((m) => m.name === "shared-bot@earl-host");
     });
 
-    // Granted agent DM succeeds and preserves kind = agent even without fromAgentId.
+    // Visible agent DM succeeds and preserves kind = agent even without fromAgentId.
     const allowed = await peer.dispatch(
       new Request("http://127.0.0.1/api/v1/messages", {
         method: "POST",
@@ -460,7 +465,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       },
     });
 
-    // Ungranted local agent on host is strictly refused 403.
+    // Hidden local agent on host is indistinguishable from a missing recipient.
     const denied = await peer.dispatch(
       new Request("http://127.0.0.1/api/v1/messages", {
         method: "POST",
@@ -476,7 +481,8 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
         }),
       }),
     );
-    expect(denied.status).toBe(403);
+    expect(denied.status).toBe(404);
+    expect(await denied.json()).toEqual({ error: { code: "dm_target_not_found", message: "recipient not found" } });
     expect(host.receivedDms).toHaveLength(1);
 
     // Even in local authMode, local-IPC headers on non-bus routes reject 401 at auth.
