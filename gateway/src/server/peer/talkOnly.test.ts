@@ -709,7 +709,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     expect(JSON.stringify(unavailableRes.body)).toContain("hitl_status_unavailable");
     earl.setHitlFailure(null);
 
-    // Refusal closes current streams and clears presence/roster despite retained session policy.
+    // Refusal closes current streams and live authority despite retained session policy and cached roster.
     const refused = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/refuse");
     expect(refused.status).toBe(200);
 
@@ -727,8 +727,13 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
 
     expect(earl.manager.getActiveSessionPresence({ node: "dana-desktop" })).toHaveLength(0);
     await waitFor(async () =>
-      (await canonicalMembers(dana.db)).filter((m) => m.name.endsWith("@earl-host")).length === 0,
+      (await getPeerLink(dana.db, "earl-host"))?.approvalState === "refused",
     );
+    expect((await getPeerLink(earl.db, "dana-desktop"))?.approvalState).toBe("refused");
+    expect(dana.manager.isPeerConnected("earl-host")).toBe(false);
+    expect(earl.manager.isPeerConnected("dana-desktop")).toBe(false);
+    await expect(dana.manager.callRpc("earl-host", "session.history", { agentId: "a_shared", sessionId: "s_shared" }))
+      .rejects.toMatchObject({ code: "peer_unreachable", status: 503 });
     expect((await earl.manager.listLinks()).some((l) => l.node === "dana-desktop")).toBe(true);
   });
 
