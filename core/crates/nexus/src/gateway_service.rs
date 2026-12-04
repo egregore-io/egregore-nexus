@@ -280,7 +280,7 @@ impl SystemGatewayServiceBackend {
         let [launcher] = spec.args.as_slice() else {
             return Ok(());
         };
-        if !crate::gateway_lifecycle::is_env_node_launcher(Path::new(launcher)) {
+        if !crate::gateway_lifecycle::is_node_launcher(Path::new(launcher)) {
             return Ok(());
         }
         let render = if cfg!(target_os = "macos") {

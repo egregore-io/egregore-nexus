@@ -15,13 +15,15 @@
     "nexus-webui": "bin/nexus-webui.mjs"
   },
   "scripts": {
-    "prepack": "node scripts/check-version.mjs"
+    "prepack": "node scripts/check-version.mjs",
+    "postinstall": "node scripts/pin-gateway-node.mjs"
   },
   "files": [
     "bin/nexus.mjs",
     "bin/nexus-gateway.mjs",
     "bin/nexus-webui.mjs",
     "scripts/check-version.mjs",
+    "scripts/pin-gateway-node.mjs",
     "README.md"
   ],
   "engines": {

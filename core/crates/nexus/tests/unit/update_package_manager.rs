@@ -44,6 +44,31 @@ fn npm_plans_exact_top_level_update_and_rollback_from_home() {
 }
 
 #[test]
+fn npm_update_and_rollback_keep_the_installed_global_prefix() {
+    let mut context = npm_context("@egregore/nexus");
+    let prefix = "/home/ada/custom npm";
+    let modules = if cfg!(windows) { "node_modules" } else { "lib/node_modules" };
+    context.managed_root = Some(PathBuf::from(prefix).join(modules).join("@egregore/nexus"));
+    let tools = PackageTools {
+        npm: Some("npm".into()),
+        cargo: None,
+    };
+    let plan = package_manager_plan(
+        &context,
+        &tools,
+        "/home/ada".into(),
+        "0.2.2",
+        "0.2.3",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for (args, version) in [(&plan.install.args, "0.2.3"), (&plan.rollback.args, "0.2.2")] {
+        assert_eq!(&args[4..6], ["--prefix", prefix]);
+        assert_eq!(args[6], format!("@egregore/nexus@{version}"));
+    }
+}
+
+#[test]
 fn gateway_package_updates_its_exact_top_level_graph() {
     let context = npm_context("@egregore/nexus-gateway");
     let tools = PackageTools {

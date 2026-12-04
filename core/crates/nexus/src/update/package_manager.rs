@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -160,13 +160,17 @@ fn npm_plan(
         env_overrides: BTreeMap::new(),
     };
     let install_args = |version: &str| {
-        vec![
+        let mut args = vec![
             "install".into(),
             "--global".into(),
             "--no-audit".into(),
             "--no-fund".into(),
-            format!("{package}@{version}"),
-        ]
+        ];
+        if let Some(prefix) = context.managed_root.as_deref().and_then(npm_global_prefix) {
+            args.extend(["--prefix".into(), prefix.into()]);
+        }
+        args.push(format!("{package}@{version}"));
+        args
     };
     Ok(PackageManagerPlan {
         probe: command(vec![
@@ -179,6 +183,23 @@ fn npm_plan(
         rollback: command(install_args(current_version)),
         recovery_command: format!("npm install --global {package}@{current_version}"),
     })
+}
+
+/// Anchor an npm update to the global installation that launched the CLI.
+fn npm_global_prefix(managed_root: &Path) -> Option<&str> {
+    let scope = managed_root.parent()?;
+    let modules = scope.parent()?;
+    if modules.file_name()? != "node_modules" {
+        return None;
+    }
+    let parent = modules.parent()?;
+    if cfg!(windows) {
+        parent.to_str()
+    } else if parent.file_name()? == "lib" {
+        parent.parent()?.to_str()
+    } else {
+        None
+    }
 }
 
 fn cargo_plan(

@@ -1009,7 +1009,7 @@ fn installation_for(
     windows: bool,
 ) -> Result<GatewayInstallation, GatewayLifecycleError> {
     let executable = absolutize_path(executable);
-    if !windows && is_env_node_launcher(&executable) {
+    if !windows && is_node_launcher(&executable) {
         let node = find_in_path(&["node"], path, false).ok_or_else(|| {
             GatewayLifecycleError::lifecycle(format!(
                 "Gateway launcher {} requires Node.js on the current PATH",
@@ -1027,13 +1027,17 @@ fn installation_for(
     })
 }
 
-pub(crate) fn is_env_node_launcher(path: &Path) -> bool {
-    const SHEBANG: &[u8] = b"#!/usr/bin/env node\n";
-    let mut header = [0; SHEBANG.len()];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
+pub(crate) fn is_node_launcher(path: &Path) -> bool {
+    const ENV_NODE: &[u8] = b"#!/usr/bin/env node\n";
+    const PINNED_NODE: &[u8] = b"#!/bin/sh\n':' //; exec ";
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::with_capacity(PINNED_NODE.len());
+    file.take(PINNED_NODE.len() as u64)
+        .read_to_end(&mut header)
         .is_ok()
-        && header == SHEBANG
+        && (header.starts_with(ENV_NODE) || header.starts_with(PINNED_NODE))
 }
 
 fn is_runnable_file(path: &Path, windows: bool) -> bool {
