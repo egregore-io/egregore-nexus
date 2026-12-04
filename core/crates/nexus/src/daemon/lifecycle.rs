@@ -288,6 +288,33 @@ pub async fn ensure_running() -> Result<(), LifecycleError> {
     .await
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn ensure_unmanaged_daemon_ready() -> Result<(), LifecycleError> {
+    ensure_operator_supervision_for("start")?;
+    let paths = DaemonPaths::resolve();
+    if !dependency_running() {
+        SelfDaemonSupervisor {
+            paths: paths.clone(),
+            binary: current_exe()?,
+        }
+        .start()?;
+    }
+    wait_for_ready_probe(SERVICE_START_GRACE, || async {
+        let Ok(Some(pid)) = read_pid(&paths.pid_file) else {
+            return false;
+        };
+        if !process_alive(pid) {
+            return false;
+        }
+        let (.., error) = collect_store_status().await;
+        error.is_none()
+            && read_pid(&paths.pid_file).ok().flatten() == Some(pid)
+            && process_alive(pid)
+    })
+    .await?;
+    Ok(())
+}
+
 /// Cheap process-only daemon dependency probe used by gateway lifecycle status.
 pub fn dependency_running() -> bool {
     let paths = DaemonPaths::resolve();
@@ -1079,7 +1106,7 @@ impl Supervisor for WindowsTaskSupervisor {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "linux", windows, test))]
 async fn wait_for_ready_probe<F, Fut>(timeout: Duration, mut probe: F) -> io::Result<()>
 where
     F: FnMut() -> Fut,

@@ -22,6 +22,7 @@
     "bin/nexus.mjs",
     "lib/install-context.mjs",
     "lib/path-guidance.mjs",
+    "lib/path-setup.mjs",
     "lib/platform-target.mjs",
     "scripts/postinstall.mjs",
     "scripts/check-version.mjs",

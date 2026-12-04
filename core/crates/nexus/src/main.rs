@@ -115,7 +115,15 @@ fn main() -> ExitCode {
             }
         }
         let cli = Cli::parse();
-        if let Err(error) = nexus::first_run::maybe_setup(&args[1..]).await {
+        let setup = async {
+            if matches!(&cli.command, cli::Command::Launch(_))
+                && nexus::first_run::prepare_launch().await?
+            {
+                return Ok(());
+            }
+            nexus::first_run::maybe_setup(&args[1..]).await.map(|_| ())
+        };
+        if let Err(error) = setup.await {
             eprintln!("error: {error}");
             return ExitCode::from(1);
         }

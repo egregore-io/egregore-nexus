@@ -4,6 +4,10 @@
 
 ### Changed
 
+- On Linux without a systemd user manager, the complete npm package starts the daemon and Gateway
+  on first launch. Global npm install configures new Bash and Zsh terminals and installs the official
+  Claude Code npm package as an optional fallback.
+
 - Linked-node DMs, replies and shared-thread messaging no longer require peer grants. Own
   invites establish approved links directly; grant administration and launch sharing flags
   are removed. Talk/Owner modes, Hub ACLs and local admin checks remain unchanged.

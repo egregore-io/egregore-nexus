@@ -397,6 +397,16 @@ pub async fn start_gateway() -> Result<GatewayStatusReport, GatewayLifecycleErro
     Ok(report(&backend, runtime))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn ensure_unmanaged_gateway_ready() -> Result<(), GatewayLifecycleError> {
+    lifecycle::ensure_operator_supervision()?;
+    let backend = SystemGatewayBackend::new();
+    if !matches!(backend.status(), GatewayRuntimeStatus::Live { .. }) {
+        start_with(&backend).await?;
+    }
+    Ok(())
+}
+
 pub fn stop_gateway(force: bool) -> Result<GatewayStatusReport, GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
     if crate::gateway_service::gateway_service_installed() {

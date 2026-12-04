@@ -97,6 +97,7 @@ function packCliAssembly(root, packs) {
     "lib/path-guidance.mjs",
     "lib/platform-target.mjs",
     "scripts/postinstall.mjs",
+    "lib/path-setup.mjs",
   ]);
   const executable = join(assembly, "native", target, "nexus");
   mkdirSync(dirname(executable), { recursive: true });

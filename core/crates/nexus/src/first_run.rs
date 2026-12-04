@@ -71,18 +71,16 @@ pub fn should_prompt(args: &[String], terminal: bool, operator: bool, ci: bool) 
 pub async fn maybe_setup(args: &[String]) -> Result<bool, String> {
     let terminal =
         io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
-    let ci = ["CI", "NEXUS_NO_SETUP", "NEXUS_NO_AUTOSTART"]
-        .iter()
-        .any(|key| {
-            std::env::var_os(key)
-                .is_some_and(|value| !value.is_empty() && value != "0" && value != "false")
-        });
     if !should_prompt(
         args,
         terminal,
         lifecycle::ensure_operator_supervision().is_ok(),
-        ci,
+        setup_disabled(),
     ) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    if !linux_user_services_available().await {
         return Ok(false);
     }
     let home = lifecycle::nexus_home();
@@ -97,6 +95,71 @@ pub async fn maybe_setup(args: &[String]) -> Result<bool, String> {
         "background setup incomplete: {cause}. Earlier services may already be running; no completed choice was saved."
     ))?;
     Ok(true)
+}
+
+fn setup_disabled() -> bool {
+    ["CI", "NEXUS_NO_SETUP", "NEXUS_NO_AUTOSTART"]
+        .iter()
+        .any(|key| {
+            std::env::var_os(key)
+                .is_some_and(|value| !value.is_empty() && value != "0" && value != "false")
+        })
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_user_services_available() -> bool {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    static AVAILABLE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *AVAILABLE
+        .get_or_init(|| async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::process::Command::new("systemctl")
+                        .args(["--user", "show", "--property=Version", "--value"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await,
+                Ok(Ok(status)) if status.success()
+            )
+        })
+        .await
+}
+
+/// Start an npm-installed stack on Linux when no user service manager is reachable.
+/// Explicit service installation and agent-originated calls keep their existing behavior.
+#[doc(hidden)]
+pub async fn prepare_launch() -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::update::install_context::detect_install_context;
+
+        if setup_disabled()
+            || lifecycle::ensure_operator_supervision().is_err()
+            || !detect_install_context()
+                .is_ok_and(|install| install.managed_package.as_deref() == Some("@egregore/nexus"))
+            || linux_user_services_available().await
+        {
+            return Ok(false);
+        }
+        let _startup = Decision::acquire(&lifecycle::nexus_home())?;
+        gateway_lifecycle::resolve_installed_gateway().map_err(|error| error.to_string())?;
+        lifecycle::ensure_unmanaged_daemon_ready()
+            .await
+            .map_err(|error| error.to_string())?;
+        gateway_lifecycle::ensure_unmanaged_gateway_ready()
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(false)
 }
 
 #[doc(hidden)]
