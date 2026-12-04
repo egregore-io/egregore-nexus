@@ -42,6 +42,7 @@ async function createPeerNode(name: string): Promise<NodeFixture> {
     db: () => db,
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     changeBus: bus,
     reconnectInitialMs: 60,
     reconnectMaxMs: 150,

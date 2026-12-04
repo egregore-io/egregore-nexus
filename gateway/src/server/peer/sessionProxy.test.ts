@@ -60,6 +60,7 @@ async function createProxyNode(name: string): Promise<ProxyNode> {
     db: () => db,
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     changeBus: bus,
     reconnectInitialMs: 80,
     reconnectMaxMs: 200,

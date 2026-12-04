@@ -2152,9 +2152,21 @@ export const getLinks: Handler = async ({ deps }) => {
   const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
   if (manager) {
     const links = await manager.listLinks();
+    let nodeId: string | undefined;
+    let nodeIdError: string | undefined;
+    try {
+      nodeId = manager.localNodeId;
+    } catch (error) {
+      if (error instanceof PeerLinkError && error.code === "node_identity_unavailable") {
+        nodeIdError = error.message;
+      } else {
+        throw error;
+      }
+    }
     return ok({
       node: manager.localNodeName,
-      nodeId: manager.localNodeId,
+      ...(nodeId !== undefined ? { nodeId } : {}),
+      ...(nodeIdError !== undefined ? { nodeIdError } : {}),
       ownerName: manager.localOwnerName,
       fingerprint: manager.localFingerprint,
       links: links.map((link) => ({
@@ -2258,11 +2270,18 @@ export const postPeerInvitePreview: Handler = async ({ deps, ...rest }) => {
   if (!manager) {
     return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
   }
-  const inspected = await manager.inspectInviteToken(body.token);
-  if (inspected.status === "invalid") {
-    return fail(400, "peer invite is invalid", "invite_malformed");
+  try {
+    const inspected = await manager.inspectInviteToken(body.token);
+    if (inspected.status === "invalid") {
+      return fail(400, "peer invite is invalid", "invite_malformed");
+    }
+    return ok(inspected);
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code, error.extra);
+    }
+    throw error;
   }
-  return ok(inspected);
 };
 
 export const postLinkAcceptPreview: Handler = async ({ deps, ...rest }) => {

@@ -370,6 +370,7 @@ async function createTalkNode(name: string, ownerName: string): Promise<TalkNode
     db: () => db,
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     localOwnerName: () => ownerName,
     publicUrl: url,
     allowTalkMode: true,
@@ -1969,6 +1970,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       changeBus: bus,
       localNodeName: "milan",
       nexusHome: rawFolder,
+      machineIdReader: () => `test-machine-${rawFolder}`,
       localOwnerName: () => "Milan",
       allowTalkMode: true,
     });
@@ -2067,6 +2069,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
         changeBus: bus,
         localNodeName: "milan",
         nexusHome: rawFolder,
+        machineIdReader: () => `test-machine-${rawFolder}`,
         localOwnerName: () => "Milan",
         allowTalkMode: true,
       });

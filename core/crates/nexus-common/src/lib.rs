@@ -56,8 +56,9 @@ pub use mcp_hub::{
     NEXUS_MCP_URL_ENV,
 };
 pub use node_identity::{
-    load_or_create_node_id, node_identity_path, parse_canonical_node_uuid, read_node_id,
-    NODE_IDENTITY_FILE, NODE_IDENTITY_VERSION,
+    canonicalize_machine_id, derive_node_id, derive_node_id_from_machine_id,
+    parse_canonical_node_uuid, LINUX_MACHINE_ID_PATHS, NEXUS_NODE_ID_NAMESPACE,
+    NEXUS_NODE_ID_NAMESPACE_STR,
 };
 pub use process_ids::{ProcessIdentity, ProcessIdentityProbe, RuntimeProcessIds};
 pub use provenance::{

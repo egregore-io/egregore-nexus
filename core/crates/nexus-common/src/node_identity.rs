@@ -1,32 +1,44 @@
-//! Persistent node UUID (`<NEXUS_HOME>/node.json`) shared by the daemon and Gateway.
+//! Deterministic node UUID (`UUIDv5`) derived from the host OS machine identity.
 //!
-//! Minted once on first run with owner-only (`0600`) permissions and never silently regenerated
-//! if an existing file is corrupt.
+//! Never reads or writes a persisted random UUID (`node.json`) and never falls back to a
+//! generated UUID: if no valid OS machine identity is readable, derivation fails closed
+//! with a diagnostic naming the checked source(s).
 
-use std::fs::{self, OpenOptions};
-use std::io::{Error, ErrorKind, Result, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{Error, ErrorKind, Result};
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::process::Command;
 
-use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
-/// Filename inside `$NEXUS_HOME` holding the persistent node UUID record.
-pub const NODE_IDENTITY_FILE: &str = "node.json";
+/// Canonical string representation of [`NEXUS_NODE_ID_NAMESPACE`].
+///
+/// Computed once as `UUIDv5(DNS_NAMESPACE, "nexus.egregorelabs.io")` per RFC 4122.
+pub const NEXUS_NODE_ID_NAMESPACE_STR: &str = "74b636d3-9bbe-587f-8484-5d5ff381b070";
 
-/// Current schema version for `<NEXUS_HOME>/node.json`.
-pub const NODE_IDENTITY_VERSION: u32 = 1;
+/// Fixed RFC 4122 namespace UUID used to hash OS machine IDs into Nexus node IDs.
+pub const NEXUS_NODE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x74b636d3_9bbe_587f_8484_5d5ff381b070);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct NodeIdentityRecord {
-    version: u32,
-    node_id: String,
-}
+/// Ordered Linux OS machine-identity sources checked when deriving the local node ID.
+pub const LINUX_MACHINE_ID_PATHS: &[&str] = &[
+    "/etc/machine-id",
+    "/var/lib/dbus/machine-id",
+    "/sys/class/dmi/id/product_uuid",
+    "/sys/devices/virtual/dmi/id/product_uuid",
+];
 
-/// Canonical path to `<NEXUS_HOME>/node.json`.
-pub fn node_identity_path(nexus_home: &Path) -> PathBuf {
-    nexus_home.join(NODE_IDENTITY_FILE)
-}
+const REJECTED_PLACEHOLDERS: &[&str] = &[
+    "uninitialized",
+    "default",
+    "unknown",
+    "none",
+    "localhost",
+    "to be filled by o.e.m.",
+    "not specified",
+    "not set",
+];
 
 /// Validate and normalize a canonical hyphenated UUID (`8-4-4-4-12` hex).
 pub fn parse_canonical_node_uuid(raw: &str) -> Option<String> {
@@ -43,224 +55,250 @@ pub fn parse_canonical_node_uuid(raw: &str) -> Option<String> {
     }
 }
 
-/// Read and validate `<NEXUS_HOME>/node.json` if present (`Ok(None)` when missing).
+/// Canonicalize a raw OS machine ID and reject empty, short, or known cloned/placeholder values.
+pub fn canonicalize_machine_id(raw: &str) -> Option<String> {
+    let without_trailing_nul = raw.trim_end_matches('\0');
+    if without_trailing_nul.contains('\0') {
+        return None;
+    }
+    let trimmed = without_trailing_nul.trim().to_ascii_lowercase();
+    if trimmed.len() < 8 {
+        return None;
+    }
+    if REJECTED_PLACEHOLDERS.contains(&trimmed.as_str()) {
+        return None;
+    }
+    let collapsed: String = trimmed.chars().filter(|c| *c != '-').collect();
+    if collapsed.is_empty()
+        || collapsed.bytes().all(|b| b == b'0')
+        || collapsed.bytes().all(|b| b == b'f')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Deterministically derive a canonical lowercase RFC 4122 UUIDv5 from a raw OS machine ID.
+pub fn derive_node_id_from_machine_id(raw_machine_id: &str) -> Result<String> {
+    let canonical = canonicalize_machine_id(raw_machine_id).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidData,
+            "OS machine ID is empty, too short, or a known placeholder/cloned value",
+        )
+    })?;
+
+    let mut hasher = Sha1::new();
+    hasher.update(NEXUS_NODE_ID_NAMESPACE.as_bytes());
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    Ok(Uuid::from_bytes(bytes).hyphenated().to_string())
+}
+
+/// Derive the local node UUID deterministically from the host OS machine identity.
 ///
-/// Corrupt JSON, unsupported schema versions, or invalid UUIDs fail closed with
-/// `ErrorKind::InvalidData` instead of silently regenerating.
-pub fn read_node_id(nexus_home: &Path) -> Result<Option<String>> {
-    let path = node_identity_path(nexus_home);
-    match fs::read_to_string(&path) {
-        Ok(raw) => parse_node_identity_file(&path, &raw).map(Some),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-/// Load the persistent node UUID from `<NEXUS_HOME>/node.json`, or mint and atomically
-/// persist a new UUID with `create_new(true)` + mode `0o600` on first run.
-///
-/// Concurrent first-run startups never clobber a winner: if creating `node.json` races with
-/// `ErrorKind::AlreadyExists`, the winning file is re-read and validated.
-pub fn load_or_create_node_id(nexus_home: &Path) -> Result<String> {
-    load_or_create_node_id_with_linker(nexus_home, |tmp, dst| fs::hard_link(tmp, dst))
-}
-
-struct RemoveOnDrop(Option<PathBuf>);
-
-impl RemoveOnDrop {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-/// Testable variant of [`load_or_create_node_id`] allowing injection of the hard-link step.
-#[doc(hidden)]
-pub fn load_or_create_node_id_with_linker<F>(nexus_home: &Path, link_fn: F) -> Result<String>
-where
-    F: FnOnce(&Path, &Path) -> Result<()>,
-{
-    let path = node_identity_path(nexus_home);
-    if let Some(existing) = read_node_id(nexus_home)? {
-        return Ok(existing);
-    }
-
-    fs::create_dir_all(nexus_home)?;
-    let minted = Uuid::new_v4().hyphenated().to_string();
-    let payload = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&NodeIdentityRecord {
-            version: NODE_IDENTITY_VERSION,
-            node_id: minted.clone(),
-        })
-        .map_err(|err| Error::new(ErrorKind::InvalidData, err))?
-    );
-
-    let tmp_name = format!(
-        ".{NODE_IDENTITY_FILE}.{}.{}.tmp",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = nexus_home.join(tmp_name);
-    let mut tmp_guard = RemoveOnDrop(Some(tmp_path.clone()));
-
-    let mut tmp_opts = OpenOptions::new();
-    tmp_opts.write(true).create_new(true);
-    #[cfg(unix)]
+/// Fails closed with an error naming the checked OS source(s) if no valid machine ID is
+/// available; never invents or persists a fallback UUID.
+pub fn derive_node_id() -> Result<String> {
+    #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        tmp_opts.mode(0o600);
+        let paths: Vec<&Path> = LINUX_MACHINE_ID_PATHS.iter().map(Path::new).collect();
+        return derive_node_id_from_linux_files(&paths);
     }
-    let mut tmp_file = tmp_opts.open(&tmp_path)?;
-    let write_res = tmp_file
-        .write_all(payload.as_bytes())
-        .and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-    write_res?;
-    #[cfg(unix)]
+
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        let output = Command::new("ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            .map_err(|err| {
+                Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot derive node ID on macOS: failed to execute `ioreg -rd1 -c IOPlatformExpertDevice` to read IOPlatformUUID: {err}"
+                    ),
+                )
+            })?;
+        if !output.status.success() {
+            return Err(Error::other(format!(
+                "cannot derive node ID on macOS: `ioreg -rd1 -c IOPlatformExpertDevice` exited with {} while reading IOPlatformUUID",
+                output.status
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw = parse_macos_io_platform_uuid(&stdout).ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                "cannot derive node ID on macOS: IOPlatformUUID was not present in `ioreg -rd1 -c IOPlatformExpertDevice` output",
+            )
+        })?;
+        return derive_node_id_from_machine_id(&raw).map_err(|err| {
+            Error::new(
+                err.kind(),
+                format!(
+                    "cannot derive node ID on macOS: IOPlatformUUID from `ioreg -rd1 -c IOPlatformExpertDevice` is invalid ({err})"
+                ),
+            )
+        });
     }
 
-    match link_fn(&tmp_path, &path) {
-        Ok(()) => {
-            sync_parent_dir(nexus_home)?;
-            Ok(minted)
-        }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => read_required_node_id(&path),
-        Err(err) if is_hardlink_unsupported(&err) => {
-            if let Some(winner) = publish_via_lock_and_rename(nexus_home, &mut tmp_guard, &path)? {
-                return Ok(winner);
-            }
-            Ok(minted)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn is_hardlink_unsupported(err: &Error) -> bool {
-    if err.kind() == ErrorKind::Unsupported {
-        return true;
-    }
-    #[cfg(unix)]
+    #[cfg(target_os = "windows")]
     {
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EPERM | libc::ENOTSUP | libc::EXDEV | libc::ENOSYS)
-        ) {
-            return true;
-        }
-    }
-    false
-}
-
-fn publish_via_lock_and_rename(
-    nexus_home: &Path,
-    tmp_guard: &mut RemoveOnDrop,
-    path: &Path,
-) -> Result<Option<String>> {
-    let lock_path = nexus_home.join(format!(".{NODE_IDENTITY_FILE}.init.lock"));
-    for _ in 0..50 {
-        let mut lock_opts = OpenOptions::new();
-        lock_opts.write(true).create_new(true);
-        #[cfg(unix)]
+        let output = match Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+                "/reg:64",
+            ])
+            .output()
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            lock_opts.mode(0o600);
-        }
-        match lock_opts.open(&lock_path) {
-            Ok(lock_file) => {
-                drop(lock_file);
-                let _lock_guard = RemoveOnDrop(Some(lock_path.clone()));
-                if let Some(winner) = read_node_id(nexus_home)? {
-                    return Ok(Some(winner));
-                }
-                let tmp_path = tmp_guard.0.as_ref().ok_or_else(|| {
-                    Error::other("missing staged node identity temp file for rename")
-                })?;
-                // Atomically swap the already-synced, mode-0600 temp file into place so
-                // concurrent readers never observe an empty or partially written node.json.
-                fs::rename(tmp_path, path)?;
-                tmp_guard.disarm();
-                sync_parent_dir(nexus_home)?;
-                return Ok(None);
+            Ok(out) if out.status.success() => out,
+            Ok(_) => Command::new("reg")
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                    "/v",
+                    "MachineGuid",
+                ])
+                .output()
+                .map_err(|err| {
+                    Error::new(
+                        err.kind(),
+                        format!(
+                            "cannot derive node ID on Windows: failed to query MachineGuid in HKLM\\SOFTWARE\\Microsoft\\Cryptography via `reg query`: {err}"
+                        ),
+                    )
+                })?,
+            Err(err) => {
+                return Err(Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot derive node ID on Windows: failed to query MachineGuid in HKLM\\SOFTWARE\\Microsoft\\Cryptography via `reg query`: {err}"
+                    ),
+                ))
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                if let Some(winner) = read_node_id(nexus_home)? {
-                    return Ok(Some(winner));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => return Err(err),
+        };
+        if !output.status.success() {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "cannot derive node ID on Windows: MachineGuid was not found in HKLM\\SOFTWARE\\Microsoft\\Cryptography (`reg query` exited with {})",
+                    output.status
+                ),
+            ));
         }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw = parse_windows_machine_guid(&stdout).ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                "cannot derive node ID on Windows: MachineGuid was missing from HKLM\\SOFTWARE\\Microsoft\\Cryptography `reg query` output",
+            )
+        })?;
+        return derive_node_id_from_machine_id(&raw).map_err(|err| {
+            Error::new(
+                err.kind(),
+                format!(
+                    "cannot derive node ID on Windows: MachineGuid in HKLM\\SOFTWARE\\Microsoft\\Cryptography is invalid ({err})"
+                ),
+            )
+        });
     }
-    if let Some(winner) = read_node_id(nexus_home)? {
-        return Ok(Some(winner));
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "cannot derive node ID: unsupported OS (expected Linux /etc/machine-id or DMI product_uuid, macOS IOPlatformUUID, or Windows MachineGuid)",
+        ))
+    }
+}
+
+/// Testable helper implementing Linux ordered fallback across machine-id and DMI `product_uuid` files.
+#[doc(hidden)]
+pub fn derive_node_id_from_linux_files(paths: &[&Path]) -> Result<String> {
+    let mut diagnostics = Vec::with_capacity(paths.len());
+    for path in paths {
+        match fs::read_to_string(path) {
+            Ok(raw) => match derive_node_id_from_machine_id(&raw) {
+                Ok(node_id) => return Ok(node_id),
+                Err(_) => diagnostics.push(format!(
+                    "{}: invalid or placeholder machine ID",
+                    path.display()
+                )),
+            },
+            Err(err) => diagnostics.push(format!("{}: {err}", path.display())),
+        }
     }
     Err(Error::new(
-        ErrorKind::TimedOut,
+        ErrorKind::NotFound,
         format!(
-            "timed out waiting for node identity initialization lock at {}",
-            lock_path.display()
+            "cannot derive node ID on Linux: no valid machine identity found (checked {})",
+            diagnostics.join("; ")
         ),
     ))
 }
 
-fn read_required_node_id(path: &Path) -> Result<String> {
-    let raw = fs::read_to_string(path)?;
-    parse_node_identity_file(path, &raw)
-}
-
-fn parse_node_identity_file(path: &Path, raw: &str) -> Result<String> {
-    let record: NodeIdentityRecord = serde_json::from_str(raw).map_err(|err| {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!("corrupt node identity file {}: {err}", path.display()),
-        )
-    })?;
-    if record.version != NODE_IDENTITY_VERSION {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "unsupported node identity version {} in {} (expected {})",
-                record.version,
-                path.display(),
-                NODE_IDENTITY_VERSION
-            ),
-        ));
-    }
-    parse_canonical_node_uuid(&record.node_id).ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "invalid nodeId {:?} in {} (expected canonical UUID)",
-                record.node_id,
-                path.display()
-            ),
-        )
-    })
-}
-
-fn sync_parent_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        if let Ok(handle) = fs::File::open(dir) {
-            if let Err(err) = handle.sync_all() {
-                if !matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) {
-                    return Err(err);
-                }
+/// Parse `"IOPlatformUUID" = "..."` from `ioreg -rd1 -c IOPlatformExpertDevice` output.
+#[doc(hidden)]
+pub fn parse_macos_io_platform_uuid(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let Some(key_pos) = line.find("\"IOPlatformUUID\"") else {
+            continue;
+        };
+        let rest = &line[key_pos + "\"IOPlatformUUID\"".len()..];
+        let Some(eq_pos) = rest.find('=') else {
+            continue;
+        };
+        let after_eq = rest[eq_pos + 1..].trim_start();
+        if let Some(after_open) = after_eq.strip_prefix('"') {
+            if let Some(end_quote) = after_open.find('"') {
+                return Some(after_open[..end_quote].to_string());
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
+    None
+}
+
+/// Parse `MachineGuid    REG_SZ    <guid>` from Windows `reg query` output.
+#[doc(hidden)]
+pub fn parse_windows_machine_guid(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "MachineGuid") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let after_key = rest.trim_start();
+        let mut parts = after_key.splitn(2, char::is_whitespace);
+        let reg_type = parts.next().unwrap_or("");
+        if !reg_type.to_ascii_uppercase().starts_with("REG_") {
+            continue;
+        }
+        let value = parts.next().unwrap_or("").trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = s.split_at(prefix.len());
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(tail)
+    } else {
+        None
+    }
 }

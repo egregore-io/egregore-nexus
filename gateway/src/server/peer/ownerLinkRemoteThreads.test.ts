@@ -127,6 +127,7 @@ async function createOwnerNode(
     db: () => db,
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     localOwnerName: () => ownerName,
     changeBus,
     reconnectInitialMs: 50,

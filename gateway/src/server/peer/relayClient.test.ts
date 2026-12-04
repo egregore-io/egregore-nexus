@@ -348,6 +348,7 @@ async function createPeerNode(
     db: () => (options.dbFactory ? options.dbFactory(db) : db),
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     localOwnerName: () => ownerName,
     allowTalkMode: options.allowTalkMode ?? true,
     relayUrl: options.relayUrl ?? "",

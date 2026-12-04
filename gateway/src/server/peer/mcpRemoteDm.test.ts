@@ -76,6 +76,7 @@ async function createNode(
     db: () => db,
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     ...(options.allowTalkMode !== undefined ? { allowTalkMode: options.allowTalkMode } : {}),
     changeBus: bus,
     reconnectInitialMs: 50,

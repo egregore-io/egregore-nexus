@@ -1383,8 +1383,7 @@ async fn collect_status() -> DaemonStatus {
         memory,
         store_error,
     ) = collect_store_status().await;
-    let node_id =
-        snapshot_node_id.or_else(|| nexus_common::read_node_id(&paths.home).ok().flatten());
+    let node_id = snapshot_node_id.or_else(|| nexus_common::derive_node_id().ok());
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
     let uptime_hint = pid.and_then(|_| file_age_hint(&paths.pid_file));
     DaemonStatus {

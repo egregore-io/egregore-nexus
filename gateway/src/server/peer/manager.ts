@@ -106,7 +106,7 @@ import {
   type PeerLinkSecretRecord,
 } from "./store";
 
-import { loadOrCreateLocalNodeId, resolveNexusHome } from "./nodeIdentity";
+import { deriveLocalNodeId, NodeIdentityUnavailableError } from "./nodeIdentity";
 
 export interface PeerLinkRequestContext {
   peerNode: string;
@@ -151,6 +151,8 @@ export interface PeerLinkManagerOptions {
   db: () => Promise<Client> | Client;
   localNodeName?: string;
   localNodeId?: string;
+  /** @internal Test hook for deterministic OS machine-ID injection without mutating host files. */
+  machineIdReader?: () => string;
   nexusHome?: string;
   localOwnerName?: () => string;
   publicUrl?: string;
@@ -244,9 +246,10 @@ export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): stri
  */
 export class PeerLinkManager {
   readonly localNodeName: string;
-  readonly localNodeId: string;
   readonly localFingerprint: string;
   readonly allowTalkMode: boolean;
+  private cachedLocalNodeId?: string;
+  private readonly resolveLocalNodeIdFn: () => string;
   private readonly getDb: () => Promise<Client> | Client;
   private readonly localOwnerNameFn: () => string;
   private readonly publicUrl?: string;
@@ -318,9 +321,12 @@ export class PeerLinkManager {
       if (!PEER_NODE_UUID_REGEX.test(cleanId)) {
         throw new Error(`invalid localNodeId: ${options.localNodeId}`);
       }
-      this.localNodeId = cleanId;
+      this.cachedLocalNodeId = cleanId;
+      this.resolveLocalNodeIdFn = () => cleanId;
     } else {
-      this.localNodeId = loadOrCreateLocalNodeId(options.nexusHome ?? resolveNexusHome());
+      const machineIdReader = options.machineIdReader;
+      this.resolveLocalNodeIdFn = () =>
+        deriveLocalNodeId(machineIdReader ? { readMachineId: machineIdReader } : undefined);
     }
     this.localOwnerNameFn = options.localOwnerName ?? resolveLocalOperatorName;
     this.localFingerprint = computePeerFingerprint(this.localNodeName);
@@ -357,6 +363,31 @@ export class PeerLinkManager {
     this.pingIntervalMs = Math.max(250, options.pingIntervalMs ?? 5_000);
     this.rosterDebounceMs = Math.max(10, options.rosterDebounceMs ?? 50);
     this.now = options.now ?? Date.now;
+  }
+
+  get localNodeId(): string {
+    return this.requireLocalNodeId();
+  }
+
+  /**
+   * Resolve the deterministic OS-derived local node UUID, or throw `PeerLinkError` (503
+   * `node_identity_unavailable`) naming the missing OS source(s).
+   */
+  requireLocalNodeId(): string {
+    if (this.cachedLocalNodeId !== undefined) {
+      return this.cachedLocalNodeId;
+    }
+    try {
+      const derived = this.resolveLocalNodeIdFn();
+      this.cachedLocalNodeId = derived;
+      return derived;
+    } catch (error) {
+      const message =
+        error instanceof NodeIdentityUnavailableError || error instanceof Error
+          ? error.message
+          : String(error);
+      throw new PeerLinkError("node_identity_unavailable", message, 503);
+    }
   }
 
   get localOwnerName(): string {
@@ -607,6 +638,7 @@ export class PeerLinkManager {
     options: { label?: string } = {},
   ): Promise<{ link: PeerLinkRow; token: string }> {
     this.assertModeAllowed(mode);
+    this.requireLocalNodeId();
     const normalized = node.trim().toLowerCase();
     if (!isValidNodeName(normalized)) {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
@@ -771,6 +803,7 @@ export class PeerLinkManager {
     } = {},
   ): Promise<{ link: PeerLinkRow }> {
     this.assertModeAllowed(mode);
+    const localNodeId = this.requireLocalNodeId();
     const normalized = node.trim().toLowerCase();
     if (!isValidNodeName(normalized)) {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
@@ -785,7 +818,7 @@ export class PeerLinkManager {
     if (expectedRemoteNodeId !== undefined && !isValidNodeUuid(expectedRemoteNodeId)) {
       throw new PeerLinkError("invalid_node_id", `invalid peer nodeId: ${options.expectedRemoteNodeId}`, 400);
     }
-    if (expectedRemoteNodeId !== undefined && expectedRemoteNodeId === this.localNodeId) {
+    if (expectedRemoteNodeId !== undefined && expectedRemoteNodeId === localNodeId) {
       throw new PeerLinkError(
         "node_id_conflict",
         `cannot link to this node's own nodeId (${expectedRemoteNodeId})`,
@@ -848,7 +881,7 @@ export class PeerLinkManager {
         token: cleanToken,
         now: this.now(),
         localNodeName: this.localNodeName,
-        localNodeId: this.localNodeId,
+        localNodeId,
       });
     } catch (error) {
       if (error instanceof PeerNodeIdConflictError) {
@@ -923,6 +956,7 @@ export class PeerLinkManager {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${input.node ?? ""}`, 400);
     }
     const grants = input.grants ?? [];
+    this.requireLocalNodeId();
     for (const grant of grants) {
       if (grant.capabilities?.includes("session.hitl")) {
         throw new PeerLinkError(
@@ -1164,6 +1198,7 @@ export class PeerLinkManager {
     let ownerName: string | undefined;
     let fingerprint: string | undefined;
     let expectedRemoteNodeId: string | undefined;
+    const localNodeId = this.requireLocalNodeId();
 
     if (input.inviteCode) {
       const decoded = decodePeerInviteCode(input.inviteCode);
@@ -1182,7 +1217,7 @@ export class PeerLinkManager {
       expectedRemoteNodeId = decoded.nodeId;
     }
 
-    if (expectedRemoteNodeId && expectedRemoteNodeId === this.localNodeId) {
+    if (expectedRemoteNodeId && expectedRemoteNodeId === localNodeId) {
       throw new PeerLinkError(
         "node_id_conflict",
         `cannot accept invite from this node's own nodeId (${expectedRemoteNodeId})`,
@@ -1637,6 +1672,7 @@ export class PeerLinkManager {
 
     let link: PeerLinkSecretRecord | null;
     try {
+      const localNodeId = this.requireLocalNodeId();
       const db = await this.getDb();
       link = await authenticateInboundPeerToken(
         db,
@@ -1646,10 +1682,19 @@ export class PeerLinkManager {
         this.localNodeName,
         {
           claimedNodeId: cleanClaimedNodeId,
-          localNodeId: this.localNodeId,
+          localNodeId,
         },
       );
     } catch (error) {
+      if (error instanceof PeerLinkError && error.code === "node_identity_unavailable") {
+        return {
+          ok: false,
+          httpStatus: 503,
+          httpText: "Service Unavailable",
+          wsCloseCode: 1011,
+          wsReason: error.message,
+        };
+      }
       if (error instanceof PeerNodeIdConflictError) {
         return {
           ok: false,
@@ -2502,6 +2547,18 @@ export class PeerLinkManager {
     if (!target || target.generation !== gen) return;
     this.clearReconnectTimer(link.node);
 
+    let localNodeId: string;
+    try {
+      localNodeId = this.requireLocalNodeId();
+    } catch (error) {
+      this.markDialStatus(link.node, gen, "error", {
+        lastError: redactPeerText(
+          error instanceof Error ? error.message : "node identity unavailable",
+        ),
+      });
+      return;
+    }
+
     let resolved: ReturnType<typeof resolvePeerTransportTarget>;
     try {
       resolved = resolvePeerTransportTarget(link.url);
@@ -2525,7 +2582,7 @@ export class PeerLinkManager {
           : {
               authorization: `Bearer ${link.tokenSecret}`,
               "x-nexus-peer-node": this.localNodeName,
-              "x-nexus-peer-node-id": this.localNodeId,
+              "x-nexus-peer-node-id": localNodeId,
             },
       maxPayload: MAX_PEER_FRAME_BYTES,
     });

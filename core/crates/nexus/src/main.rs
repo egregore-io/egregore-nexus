@@ -144,8 +144,12 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // against the same store and process-owned harness state.
     let state_dir = lifecycle_paths.home.to_string_lossy().to_string();
     let _daemon_singleton = nexus::daemon::process_guard::DaemonSingleton::acquire(&state_dir)?;
-    let node_id = nexus_common::load_or_create_node_id(&lifecycle_paths.home)?;
-    tracing::info!(%node_id, "nexus daemon node identity initialized");
+    match nexus_common::derive_node_id() {
+        Ok(node_id) => tracing::info!(%node_id, "nexus daemon node identity derived"),
+        Err(error) => {
+            tracing::warn!(%error, "nexus daemon node identity unavailable (peer linking disabled)")
+        }
+    }
     if let Some(attribution) = nexus::daemon::lifecycle::read_shutdown_attribution(&lifecycle_paths)
     {
         tracing::warn!(%attribution, "daemon shutdown attribution recorded");

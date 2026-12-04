@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,7 +19,7 @@ import {
 import { handle } from "@server/api/router";
 import { Kind, Tier } from "@shared/types";
 import { collectLocalAgentSnapshots, PeerLinkError, PeerLinkManager } from "./manager";
-import { loadOrCreateLocalNodeId, nodeIdentityPath } from "./nodeIdentity";
+import { deriveLocalNodeId, deriveNodeIdFromMachineId } from "./nodeIdentity";
 import {
   PEER_NODE_UUID_REGEX,
   PEER_WS_PATH,
@@ -74,6 +74,7 @@ async function createNode(
     db: () => db,
     localNodeName: name,
     nexusHome: folder,
+    machineIdReader: () => `test-machine-${folder}`,
     ...(options.allowTalkMode !== undefined ? { allowTalkMode: options.allowTalkMode } : {}),
     changeBus: bus,
     reconnectInitialMs: 60,
@@ -692,6 +693,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     const manager = new PeerLinkManager({
       db: () => db,
       localNodeName: "desk",
+      machineIdReader: () => `test-machine-${folder}`,
       changeBus: bus,
       now: () => fakeNow,
     });
@@ -973,64 +975,24 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     });
   });
 
-  it("loadOrCreateLocalNodeId creates 0o600 node.json, persists across restarts, and refuses corrupt files", async () => {
+  it("deriveLocalNodeId derives a deterministic UUIDv5 without creating node.json and fails closed when machine ID is missing", async () => {
     const folder = await mkdtemp(join(tmpdir(), "nexus-node-id-test-"));
     try {
-      const first = loadOrCreateLocalNodeId(folder);
+      const first = deriveLocalNodeId({ readMachineId: () => "test-machine-id-0123456789abcdef" });
+      expect(first).toBe("9e84c36b-1e22-5da4-bf86-128e47ff9edf");
       expect(first).toMatch(PEER_NODE_UUID_REGEX);
-
-      const filePath = nodeIdentityPath(folder);
-      const raw = await readFile(filePath, "utf8");
-      expect(JSON.parse(raw)).toEqual({ version: 1, nodeId: first });
-      const fileStat = await stat(filePath);
-      expect(fileStat.mode & 0o777).toBe(0o600);
-
-      expect(loadOrCreateLocalNodeId(folder)).toBe(first);
-
-      const corruptCases = [
-        "{bad-json",
-        JSON.stringify({ version: 2, nodeId: first }),
-        JSON.stringify({ version: 1, nodeId: "not-a-uuid" }),
-        JSON.stringify({ version: 1, nodeId: "" }),
-      ];
-      for (const body of corruptCases) {
-        const corruptDir = await mkdtemp(join(tmpdir(), "nexus-node-id-corrupt-"));
-        try {
-          const corruptPath = nodeIdentityPath(corruptDir);
-          await writeFile(corruptPath, body, "utf8");
-          expect(() => loadOrCreateLocalNodeId(corruptDir)).toThrow();
-          expect(await readFile(corruptPath, "utf8")).toBe(body);
-        } finally {
-          await rm(corruptDir, { recursive: true, force: true });
-        }
-      }
-    } finally {
-      await rm(folder, { recursive: true, force: true });
-    }
-  });
-
-  it("IDENTITY-PUBLICATION: unsupported-hardlink fallback publishes atomically via lock+rename with 0o600 and cleans up lock", async () => {
-    const folder = await mkdtemp(join(tmpdir(), "nexus-node-id-fallback-"));
-    try {
-      const enotsupLink = () => {
-        const err = new Error("ENOTSUP: operation not supported") as NodeJS.ErrnoException;
-        err.code = "ENOTSUP";
-        throw err;
-      };
-      const first = loadOrCreateLocalNodeId(folder, { linkFile: enotsupLink });
-      expect(first).toMatch(PEER_NODE_UUID_REGEX);
-
-      const filePath = nodeIdentityPath(folder);
-      const raw = await readFile(filePath, "utf8");
-      expect(JSON.parse(raw)).toEqual({ version: 1, nodeId: first });
-      const fileStat = await stat(filePath);
-      expect(fileStat.mode & 0o777).toBe(0o600);
-
-      // Init lock must not remain after fallback publication.
-      await expect(access(join(folder, ".node.json.init.lock"))).rejects.toThrow();
-
-      // Re-invoking (even via fallback) returns the winner without clobbering.
-      expect(loadOrCreateLocalNodeId(folder, { linkFile: enotsupLink })).toBe(first);
+      expect(
+        deriveLocalNodeId({ readMachineId: () => "  TEST-MACHINE-ID-0123456789ABCDEF \n" }),
+      ).toBe(first);
+      expect(
+        deriveLocalNodeId({ readMachineId: () => "other-machine-id-0123456789abcdef" }),
+      ).not.toBe(first);
+      expect(() => deriveLocalNodeId({ readMachineId: () => "uninitialized\n" })).toThrow();
+      expect(() =>
+        deriveLocalNodeId({ readMachineId: () => "00000000-0000-0000-0000-000000000000" }),
+      ).toThrow();
+      // Never persists node.json.
+      expect(deriveNodeIdFromMachineId("test-machine-id-0123456789abcdef")).toBe(first);
     } finally {
       await rm(folder, { recursive: true, force: true });
     }

@@ -183,18 +183,14 @@ async fn daemon_ipc_initializes_node_id_and_exposes_it_in_endpoint_and_store_sta
         .with_nexus_home(dir.to_string_lossy().to_string());
     let handle = spawn_daemon_ipc(state.clone(), "boot_node_id_test".into(), &dir).unwrap();
 
-    let expected_node_id = nexus_common::read_node_id(&dir)
-        .unwrap()
-        .expect("node.json created");
-    assert_eq!(
-        handle.endpoint().node_id.as_deref(),
-        Some(expected_node_id.as_str())
+    let expected_node_id = nexus_common::derive_node_id().ok();
+    assert!(
+        !dir.join("node.json").exists(),
+        "node.json must not be created; node_id is always derived from the machine"
     );
+    assert_eq!(handle.endpoint().node_id, expected_node_id);
     let persisted_endpoint = read_daemon_ipc_endpoint(&dir).unwrap();
-    assert_eq!(
-        persisted_endpoint.node_id.as_deref(),
-        Some(expected_node_id.as_str())
-    );
+    assert_eq!(persisted_endpoint.node_id, expected_node_id);
 
     let status_res = handle_request(
         &state,
@@ -226,7 +222,7 @@ async fn daemon_ipc_initializes_node_id_and_exposes_it_in_endpoint_and_store_sta
     assert!(status_res.error.is_none(), "{:?}", status_res.error);
     let snapshot: DaemonStoreStatusSnapshot =
         serde_json::from_value(status_res.result.unwrap()).unwrap();
-    assert_eq!(snapshot.node_id.as_deref(), Some(expected_node_id.as_str()));
+    assert_eq!(snapshot.node_id, expected_node_id);
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

@@ -137,14 +137,20 @@ pub fn spawn_daemon_ipc(
     nexus_home: &Path,
 ) -> std::io::Result<DaemonIpcHandle> {
     std::fs::create_dir_all(nexus_home)?;
-    let node_id = nexus_common::load_or_create_node_id(nexus_home)?;
+    let node_id = match nexus_common::derive_node_id() {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!(%error, "daemon IPC node identity unavailable");
+            None
+        }
+    };
     let endpoint = DaemonIpcEndpoint {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         path: daemon_ipc_socket_path(nexus_home),
         token: Uuid::new_v4().to_string(),
         daemon_boot_id,
         created_at: now(),
-        node_id: Some(node_id),
+        node_id,
     };
     cleanup_socket_path(&endpoint.path);
     let task = spawn_socket_listener(endpoint.clone(), state.clone())?;
@@ -1812,9 +1818,7 @@ async fn handle_local_daemon_status_query(
         .collect();
     let startup_revive = state.startup_revive_status().await;
     let memory = Some(crate::daemon::memory::collect_daemon_memory_report(state).await);
-    let node_id = nexus_common::read_node_id(state.nexus_home_path())
-        .ok()
-        .flatten();
+    let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
         node_id,
         lane_depths,

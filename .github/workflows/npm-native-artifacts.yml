@@ -219,7 +219,8 @@ jobs:
         run: |
           pnpm --dir gateway exec vitest run src/server/peer/peerLink.test.ts src/server/peer/sessionProxy.test.ts \
             src/server/peer/busBridge.test.ts src/server/peer/talkOnly.test.ts \
-            src/server/peer/ownerLinkRemoteThreads.test.ts src/server/store/migrations.test.ts
+            src/server/peer/ownerLinkRemoteThreads.test.ts src/server/peer/nodeIdentity.test.ts \
+            src/server/store/migrations.test.ts
       - name: Pack exactly three public packages
         shell: bash
         run: |

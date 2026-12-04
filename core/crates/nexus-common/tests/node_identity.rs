@@ -1,19 +1,20 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
 
+use nexus_common::node_identity::{
+    derive_node_id_from_linux_files, parse_macos_io_platform_uuid, parse_windows_machine_guid,
+};
 use nexus_common::{
-    load_or_create_node_id, node_identity_path, parse_canonical_node_uuid, read_node_id,
-    NODE_IDENTITY_VERSION,
+    canonicalize_machine_id, derive_node_id, derive_node_id_from_machine_id,
+    parse_canonical_node_uuid, NEXUS_NODE_ID_NAMESPACE_STR,
 };
 
-struct TempHome {
+struct TempDir {
     path: PathBuf,
 }
 
-impl TempHome {
+impl TempDir {
     fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "nexus-node-id-{label}-{}-{}",
@@ -29,124 +30,162 @@ impl TempHome {
     }
 }
 
-impl Drop for TempHome {
+impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
 #[test]
-fn load_or_create_node_id_creates_private_canonical_file_and_is_idempotent() {
-    let home = TempHome::new("create");
-    assert_eq!(read_node_id(home.path()).unwrap(), None);
+fn uuidv5_namespace_and_cross_language_parity_vector_are_pinned() {
+    assert_eq!(
+        NEXUS_NODE_ID_NAMESPACE_STR,
+        "74b636d3-9bbe-587f-8484-5d5ff381b070"
+    );
 
-    let first = load_or_create_node_id(home.path()).unwrap();
-    assert_eq!(parse_canonical_node_uuid(&first), Some(first.clone()));
+    let derived = derive_node_id_from_machine_id("test-machine-id-0123456789abcdef").unwrap();
+    assert_eq!(derived, "9e84c36b-1e22-5da4-bf86-128e47ff9edf");
+    assert_eq!(parse_canonical_node_uuid(&derived), Some(derived.clone()));
 
-    let path = node_identity_path(home.path());
-    let raw = fs::read_to_string(&path).unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(parsed["version"], NODE_IDENTITY_VERSION);
-    assert_eq!(parsed["nodeId"], first);
+    // Whitespace, uppercase, and trailing NUL canonicalize identically.
+    let noisy = derive_node_id_from_machine_id("  TEST-MACHINE-ID-0123456789ABCDEF \n\0").unwrap();
+    assert_eq!(noisy, derived);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "node.json must be mode 0600, got {mode:o}");
-    }
-
-    let second = load_or_create_node_id(home.path()).unwrap();
-    assert_eq!(second, first);
-    assert_eq!(read_node_id(home.path()).unwrap(), Some(first));
+    let other = derive_node_id_from_machine_id("test-machine-id-fedcba9876543210").unwrap();
+    assert_ne!(other, derived);
 }
 
 #[test]
-fn load_or_create_node_id_handles_concurrent_creation_without_clobbering() {
-    let home = TempHome::new("race");
-    let thread_count = 8;
-    let barrier = Arc::new(Barrier::new(thread_count));
-    let mut handles = Vec::with_capacity(thread_count);
-
-    for _ in 0..thread_count {
-        let dir = home.path().to_path_buf();
-        let gate = Arc::clone(&barrier);
-        handles.push(std::thread::spawn(move || {
-            gate.wait();
-            load_or_create_node_id(&dir).unwrap()
-        }));
-    }
-
-    let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let unique: HashSet<&String> = ids.iter().collect();
-    assert_eq!(unique.len(), 1, "all racing threads must agree on one UUID");
-    assert_eq!(read_node_id(home.path()).unwrap().as_ref(), Some(&ids[0]));
-}
-
-#[test]
-fn load_or_create_node_id_refuses_corrupt_or_invalid_files_without_regenerating() {
-    let cases = [
-        "{not-json",
-        r#"{"version":2,"nodeId":"11111111-1111-4111-8111-111111111111"}"#,
-        r#"{"version":1,"nodeId":""}"#,
-        r#"{"version":1,"nodeId":"not-a-uuid"}"#,
-        r#"{"version":1,"nodeId":"11111111111141118111111111111111"}"#,
+fn rejects_empty_short_and_known_cloned_or_placeholder_machine_ids() {
+    let invalid_cases = [
+        "",
+        "   \n\t  ",
+        "short7",
+        "00000000000000000000000000000000",
+        "00000000-0000-0000-0000-000000000000",
+        "ffffffffffffffffffffffffffffffff",
+        "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+        "uninitialized",
+        "uninitialized\n",
+        "default",
+        "unknown",
+        "none",
+        "localhost",
+        "To Be Filled By O.E.M.",
+        "Not Specified",
+        "Not Set",
+        "abc\0def123456",
     ];
 
-    for (idx, body) in cases.iter().enumerate() {
-        let home = TempHome::new(&format!("corrupt-{idx}"));
-        let path = node_identity_path(home.path());
-        fs::write(&path, body).unwrap();
-
-        let err = load_or_create_node_id(home.path()).expect_err("corrupt node.json must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    for raw in invalid_cases {
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            *body,
-            "corrupt node.json must never be overwritten"
+            canonicalize_machine_id(raw),
+            None,
+            "expected machine ID {raw:?} to be rejected"
         );
+        let err = derive_node_id_from_machine_id(raw)
+            .expect_err("placeholder/invalid machine ID must fail closed");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }
 
 #[test]
-fn unsupported_hardlink_fallback_publishes_atomically_via_lock_and_rename_without_clobbering() {
-    let home = TempHome::new("fallback-rename");
-    let thread_count = 8;
-    let barrier = Arc::new(Barrier::new(thread_count));
-    let mut handles = Vec::with_capacity(thread_count);
+fn linux_fallback_prefers_valid_sources_and_fails_closed_naming_missing_sources() {
+    let dir = TempDir::new("linux-fallback");
+    let etc_machine_id = dir.path().join("etc-machine-id");
+    let dbus_machine_id = dir.path().join("dbus-machine-id");
+    let dmi_product_uuid = dir.path().join("dmi-product-uuid");
 
-    for _ in 0..thread_count {
-        let dir = home.path().to_path_buf();
-        let gate = Arc::clone(&barrier);
-        handles.push(std::thread::spawn(move || {
-            gate.wait();
-            nexus_common::node_identity::load_or_create_node_id_with_linker(&dir, |_tmp, _dst| {
-                Err(std::io::Error::new(
-                    ErrorKind::Unsupported,
-                    "hard links unsupported on test fs",
-                ))
-            })
-            .unwrap()
-        }));
-    }
-
-    let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let unique: HashSet<&String> = ids.iter().collect();
+    // 1. Missing + uninitialized earlier sources fall back to DMI product_uuid.
+    fs::write(&etc_machine_id, "uninitialized\n").unwrap();
+    fs::write(&dmi_product_uuid, "11223344-5566-7788-99AA-BBCCDDEEFF00\n").unwrap();
+    let from_dmi =
+        derive_node_id_from_linux_files(&[&etc_machine_id, &dbus_machine_id, &dmi_product_uuid])
+            .unwrap();
     assert_eq!(
-        unique.len(),
-        1,
-        "all racing fallback threads must agree on one UUID"
+        from_dmi,
+        derive_node_id_from_machine_id("11223344-5566-7788-99aa-bbccddeeff00").unwrap()
     );
-    let path = node_identity_path(home.path());
-    assert_eq!(read_node_id(home.path()).unwrap().as_ref(), Some(&ids[0]));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "node.json must be mode 0600, got {mode:o}");
-    }
+
+    // 2. Valid dbus machine-id takes precedence over DMI product_uuid.
+    fs::write(&dbus_machine_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+    let from_dbus =
+        derive_node_id_from_linux_files(&[&etc_machine_id, &dbus_machine_id, &dmi_product_uuid])
+            .unwrap();
+    assert_eq!(
+        from_dbus,
+        derive_node_id_from_machine_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
+    );
+
+    // 3. Valid /etc/machine-id takes precedence over all later sources.
+    fs::write(&etc_machine_id, "test-machine-id-0123456789abcdef\n").unwrap();
+    let from_etc =
+        derive_node_id_from_linux_files(&[&etc_machine_id, &dbus_machine_id, &dmi_product_uuid])
+            .unwrap();
+    assert_eq!(from_etc, "9e84c36b-1e22-5da4-bf86-128e47ff9edf");
+
+    // 4. All sources missing or placeholder -> fails closed and names every checked source.
+    fs::write(&etc_machine_id, "00000000000000000000000000000000\n").unwrap();
+    fs::remove_file(&dbus_machine_id).unwrap();
+    fs::write(&dmi_product_uuid, "ffffffff-ffff-ffff-ffff-ffffffffffff\n").unwrap();
+    let err =
+        derive_node_id_from_linux_files(&[&etc_machine_id, &dbus_machine_id, &dmi_product_uuid])
+            .expect_err("all invalid/missing sources must fail closed");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    let msg = err.to_string();
+    assert!(msg.contains(&etc_machine_id.display().to_string()), "{msg}");
     assert!(
-        !home.path().join(".node.json.init.lock").exists(),
-        "init lock must be cleaned up after fallback publish"
+        msg.contains(&dbus_machine_id.display().to_string()),
+        "{msg}"
     );
+    assert!(
+        msg.contains(&dmi_product_uuid.display().to_string()),
+        "{msg}"
+    );
+}
+
+#[test]
+fn parses_macos_ioreg_and_windows_reg_query_outputs() {
+    let ioreg_sample = r#"
++-o Root  <class IORegistryEntry, id 0x100000100, retain 25>
+  {
+    "IOPlatformSystemSleepPolicy" = <...>
+    "IOPlatformUUID" = "A1B2C3D4-E5F6-4789-ABCD-0123456789EF"
+    "model" = <"Mac14,2">
+  }
+"#;
+    assert_eq!(
+        parse_macos_io_platform_uuid(ioreg_sample).as_deref(),
+        Some("A1B2C3D4-E5F6-4789-ABCD-0123456789EF")
+    );
+    assert_eq!(parse_macos_io_platform_uuid("no platform uuid"), None);
+
+    let reg_sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    12345678-90ab-cdef-1234-567890abcdef\r\n\r\n";
+    assert_eq!(
+        parse_windows_machine_guid(reg_sample).as_deref(),
+        Some("12345678-90ab-cdef-1234-567890abcdef")
+    );
+    assert_eq!(
+        parse_windows_machine_guid("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n"),
+        None
+    );
+}
+
+#[test]
+fn host_derive_node_id_is_deterministic_across_calls() {
+    match derive_node_id() {
+        Ok(first) => {
+            assert_eq!(parse_canonical_node_uuid(&first), Some(first.clone()));
+            assert_eq!(derive_node_id().unwrap(), first);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("/etc/machine-id")
+                    || msg.contains("IOPlatformUUID")
+                    || msg.contains("MachineGuid"),
+                "missing-source error must name checked OS sources: {msg}"
+            );
+        }
+    }
 }
