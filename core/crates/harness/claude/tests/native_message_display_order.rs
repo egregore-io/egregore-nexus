@@ -957,3 +957,70 @@ async fn missing_or_blank_message_id_omits_item_id_key() {
         data[0]
     );
 }
+
+/// T-1008 / T-984: after a compaction Claude Code writes an `api-request-blob` copy of the request
+/// it sends, repeating the last reply with no id. The forwarder must not send that reply again
+/// below the newer input; the next real reply still flows.
+#[tokio::test]
+async fn compaction_request_snapshot_does_not_resend_the_last_reply() {
+    let (store, sid, paths, sink) = setup("api-request-blob").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    let reply = "The scan is running in the background.";
+
+    append_lines(&transcript, &[transcript_assistant_row("msg-real", reply)]);
+    forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(emitted_texts(&sink), vec![reply.to_string()]);
+
+    append_lines(
+        &transcript,
+        &[
+            json!({"type": "system", "subtype": "compact_boundary", "sessionId": "owned",
+                "isSidechain": false, "content": "Conversation compacted"})
+            .to_string(),
+            json!({"type": "user", "sessionId": "owned", "isSidechain": false,
+                "message": {"role": "user", "content": "<task-notification>done</task-notification>"}})
+            .to_string(),
+            json!({"type": "api-request-shape", "timestamp": "2026-12-04T16:15:32.258Z"}).to_string(),
+            json!({"type": "api-request-blob", "sessionId": "owned", "hash": "h1",
+                "message": {"role": "user", "content": "This session is being continued."}})
+            .to_string(),
+            json!({"type": "api-request-blob", "sessionId": "owned", "hash": "h2",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
+            .to_string(),
+        ],
+    );
+    let poll = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll.text_events, 0);
+    assert_eq!(emitted_texts(&sink), vec![reply.to_string()]);
+
+    append_lines(
+        &transcript,
+        &[transcript_assistant_row("msg-next", "Scan finished.")],
+    );
+    forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        emitted_texts(&sink),
+        vec![reply.to_string(), "Scan finished.".to_string()]
+    );
+}
