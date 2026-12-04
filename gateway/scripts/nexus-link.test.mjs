@@ -114,8 +114,6 @@ test("help works globally and for every subcommand with exit code 0", async () =
     "show",
     "approve",
     "refuse",
-    "grant",
-    "revoke",
     "share",
     "unshare",
     "invites",
@@ -156,7 +154,7 @@ test("subprocess execution supports --help and usage exit code 1", async () => {
   assert.match(badRes.stderr, /Unknown command/);
 });
 
-test("invite resolves agent name, sends exact body, prints inviteCode/expiry/mode, and never sends local-IPC headers", async () => {
+test("invite sends exact grant-free body, prints inviteCode/expiry/mode, and never sends local-IPC headers", async () => {
   await withStubGateway(
     (req) => {
       if (req.method === "GET" && req.path === "/api/v1/members") {
@@ -197,10 +195,6 @@ test("invite resolves agent name, sends exact body, prints inviteCode/expiry/mod
           "talk",
           "--node",
           "milan",
-          "--grant",
-          "agent:claude",
-          "--grant",
-          "thread:ops",
           "--ttl",
           "15m",
           "--public-url",
@@ -214,20 +208,14 @@ test("invite resolves agent name, sends exact body, prints inviteCode/expiry/mod
       assert.match(res.stdout, /Expires:/);
       assert.doesNotMatch(res.stdout, /SECRET_LOCAL_BUS_TOKEN_DO_NOT_LEAK/);
 
-      assert.equal(requests.length, 2);
-      assert.equal(requests[0].path, "/api/v1/members");
-      assert.equal(requests[0].search, "?includeOffline=true");
-      assert.equal(requests[1].method, "POST");
-      assert.equal(requests[1].path, "/api/v1/links/invites");
-      assert.deepEqual(requests[1].body, {
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].method, "POST");
+      assert.equal(requests[0].path, "/api/v1/links/invites");
+      assert.deepEqual(requests[0].body, {
         node: "milan",
         mode: "talk",
         expiresInMs: 900_000,
         publicUrl: "https://earl.ts.net:4100",
-        grants: [
-          { subjectKind: "agent", subjectId: "a_earl_claude" },
-          { subjectKind: "thread", subjectId: "ops" },
-        ],
       });
       for (const req of requests) {
         assert.equal(req.headers["x-nexus-local-ipc-token"], undefined);
@@ -262,7 +250,7 @@ test("invite prints token and hint when inviteCode is absent", async () => {
   );
 });
 
-test("accept, approve, refuse, grant, revoke, share, unshare, invites, invite-revoke, remove hit exact routes and bodies", async () => {
+test("accept, approve, refuse, share, unshare, invites, invite-revoke, remove hit exact routes and bodies", async () => {
   await withStubGateway(
     (req) => {
       if (req.method === "GET" && req.path === "/api/v1/members") {
@@ -372,22 +360,6 @@ test("accept, approve, refuse, grant, revoke, share, unshare, invites, invite-re
       assert.equal((await runWithHome(["approve", "milan"], env)).code, 0);
       assert.equal((await runWithHome(["refuse", "milan"], env)).code, 0);
 
-      const grantByName = await runWithHome(
-        ["grant", "earl", "agent", "milan-bot", "--cap", "dm,session.read"],
-        env,
-      );
-      assert.equal(grantByName.code, 0);
-
-      const grantById = await runWithHome(["grant", "earl", "agent", "a_direct_123"], env);
-      assert.equal(grantById.code, 0);
-
-      const grantThread = await runWithHome(["grant", "earl", "thread", "ops"], env);
-      assert.equal(grantThread.code, 0);
-
-      assert.equal((await runWithHome(["revoke", "earl"], env)).code, 0);
-      assert.equal((await runWithHome(["revoke", "earl", "agent", "milan-bot"], env)).code, 0);
-      assert.equal((await runWithHome(["revoke", "earl", "thread", "ops"], env)).code, 0);
-
       assert.equal((await runWithHome(["share", "milan", "ops"], env)).code, 0);
       assert.equal((await runWithHome(["unshare", "milan", "ops"], env)).code, 0);
 
@@ -404,14 +376,6 @@ test("accept, approve, refuse, grant, revoke, share, unshare, invites, invite-re
           "POST /api/v1/links/accept",
           "POST /api/v1/links/milan/approve",
           "POST /api/v1/links/milan/refuse",
-          "GET /api/v1/members",
-          "POST /api/v1/links/earl/grants",
-          "POST /api/v1/links/earl/grants",
-          "POST /api/v1/links/earl/grants",
-          "DELETE /api/v1/links/earl/grants",
-          "GET /api/v1/members",
-          "DELETE /api/v1/links/earl/grants/agent/a_milan_bot",
-          "DELETE /api/v1/links/earl/grants/thread/ops",
           "POST /api/v1/links/milan/threads",
           "DELETE /api/v1/links/milan/threads/ops",
           "GET /api/v1/links/invites",
@@ -421,20 +385,7 @@ test("accept, approve, refuse, grant, revoke, share, unshare, invites, invite-re
       );
 
       assert.deepEqual(requests[0].body, { inviteCode: "nxinvite_payload" });
-      assert.deepEqual(requests[4].body, {
-        subjectKind: "agent",
-        subjectId: "a_milan_bot",
-        capabilities: ["dm", "session.read"],
-      });
-      assert.deepEqual(requests[5].body, {
-        subjectKind: "agent",
-        subjectId: "a_direct_123",
-      });
-      assert.deepEqual(requests[6].body, {
-        subjectKind: "thread",
-        subjectId: "ops",
-      });
-      assert.deepEqual(requests[11].body, { thread: "ops" });
+      assert.deepEqual(requests[3].body, { thread: "ops" });
     },
   );
 });
@@ -583,4 +534,16 @@ test("returns exit code 1 on usage errors and exit code 2 on HTTP errors", async
       assert.match(httpErr.stderr, /HTTP 409 \(link_refused\): peer link milan was refused/);
     },
   );
+});
+
+
+test("retired grants and invite grants fail before any network request", async () => {
+  await withStubGateway(() => { throw new Error("no request expected"); }, async ({env, requests}) => {
+    for (const args of [["grant", "peer", "agent", "bot"], ["revoke", "peer"],
+      ["invite", "--grant", "agent:bot"]]) {
+      const res = await runWithHome(args, env);
+      assert.equal(res.code, 1);
+    }
+    assert.equal(requests.length, 0);
+  });
 });

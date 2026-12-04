@@ -751,16 +751,6 @@ export const agentMemorySettingsSchema = z
     }
   });
 
-const peerGrantCapabilitySchema = z.enum([
-  "session.read",
-  "session.prompt",
-  "session.interrupt",
-  "dm",
-  "thread.read",
-  "thread.post",
-  "thread.manage",
-]);
-
 export const peerLinkUpsertSchema = z
   .object({
     node: z
@@ -801,18 +791,6 @@ export const peerInviteCreateSchema = z
     ownerName: z.string().trim().min(1).max(128).optional(),
     expiresInMs: z.number().int().min(1_000).max(7 * 24 * 60 * 60 * 1000).optional(),
     publicUrl: z.string().trim().min(1).optional(),
-    grants: z
-      .array(
-        z
-          .object({
-            subjectKind: z.enum(["agent", "thread"]),
-            subjectId: z.string().trim().min(1).max(256),
-            capabilities: z.array(peerGrantCapabilitySchema).max(16).optional(),
-          })
-          .strict(),
-      )
-      .max(64)
-      .optional(),
   })
   .strict();
 
@@ -859,14 +837,6 @@ export const peerInviteAcceptSchema = z
     }
   });
 
-export const peerGrantUpsertSchema = z
-  .object({
-    subjectKind: z.enum(["agent", "thread"]),
-    subjectId: z.string().trim().min(1).max(256),
-    capabilities: z.array(peerGrantCapabilitySchema).max(16).optional(),
-  })
-  .strict();
-
 export const peerLinkRenameSchema = z
   .object({
     label: z
@@ -893,7 +863,6 @@ export const peerRelayMemberCreateSchema = z
 export type PeerLinkUpsertBody = z.infer<typeof peerLinkUpsertSchema>;
 export type PeerInviteCreateBody = z.infer<typeof peerInviteCreateSchema>;
 export type PeerInviteAcceptBody = z.infer<typeof peerInviteAcceptSchema>;
-export type PeerGrantUpsertBody = z.infer<typeof peerGrantUpsertSchema>;
 export type PeerSharedThreadBody = z.infer<typeof peerSharedThreadSchema>;
 export type PeerRelayMemberCreateBody = z.infer<typeof peerRelayMemberCreateSchema>;
 export type SourceRegisterBody = z.infer<typeof sourceRegisterSchema>;

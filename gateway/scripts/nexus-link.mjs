@@ -52,7 +52,6 @@ Route: POST /api/v1/links/invites
 Options:
   --mode <talk|owner>         Link mode (default: server default, talk)
   --node <name>               Expected peer node slug (optional for talk invites)
-  --grant <kind:target>       Repeatable bundled grant: agent:<nameOrId> or thread:<name>
   --ttl <duration>            Expiry duration (e.g. 30s, 15m, 2h, 1d; 1s..7d)
   --public-url <url>          Public URL advertised inside the nxinvite_ code
   --json                      Print raw JSON response
@@ -86,7 +85,7 @@ Options:
 
   show: `Usage: nexus-link show <node>
 
-Show detailed peer link status, grants, shared threads, and remote agents.
+Show detailed peer link status, shared threads, and remote agents.
 Route: GET /api/v1/links/:node
 
 Options:
@@ -106,33 +105,8 @@ Options:
 
   refuse: `Usage: nexus-link refuse <node>
 
-Refuse a pending or active peer link and revoke its grants.
+Refuse a pending or active peer link.
 Route: POST /api/v1/links/:node/refuse
-
-Options:
-  --json                      Print raw JSON response
-  --cookie-file <path>        Cookie file for remote-human auth mode
-  -h, --help                  Show this help`,
-
-  grant: `Usage: nexus-link grant <node> agent <nameOrId> [--cap <cap1,cap2,...>]
-       nexus-link grant <node> thread <name> [--cap <cap1,cap2,...>]
-
-Grant a peer node revocable access to a local agent or thread.
-Agent names are resolved to agentId via GET /api/v1/members?includeOffline=true.
-Route: POST /api/v1/links/:node/grants
-
-Options:
-  --cap <caps>                Comma-separated capabilities (repeatable), e.g. dm,session.read
-  --json                      Print raw JSON response
-  --cookie-file <path>        Cookie file for remote-human auth mode
-  -h, --help                  Show this help`,
-
-  revoke: `Usage: nexus-link revoke <node>
-       nexus-link revoke <node> <agent|thread> <nameOrId>
-
-Revoke all grants for a peer node, or a single agent/thread grant.
-Routes: DELETE /api/v1/links/:node/grants
-        DELETE /api/v1/links/:node/grants/:subjectKind/:subjectId
 
 Options:
   --json                      Print raw JSON response
@@ -199,11 +173,9 @@ Commands:
   invite              Create a peer link invite code/token
   accept              Accept an nxinvite_... code from a peer
   list                List peer links
-  show <node>         Show details, grants, and shared threads for a peer link
+  show <node>         Show details and shared threads for a peer link
   approve <node>      Approve a pending inbound peer link
-  refuse <node>       Refuse a peer link and revoke its grants
-  grant               Grant a peer access to a local agent or thread
-  revoke              Revoke all grants or a specific agent/thread grant
+  refuse <node>       Refuse a peer link
   share               Share a local thread with a peer
   unshare             Unshare a thread from a peer
   invites             List peer invites
@@ -545,68 +517,6 @@ export async function requestGateway(
   return data;
 }
 
-async function resolveAgentId(baseUrl, nameOrId, { cookieAuth, fetchImpl, allowFallback = false }) {
-  const clean = nameOrId.trim();
-  if (!clean) {
-    throw new CliUsageError("agent name or id must not be empty");
-  }
-  if (looksLikeAgentId(clean)) {
-    return clean;
-  }
-
-  const membersPayload = await requestGateway(
-    baseUrl,
-    "GET",
-    "/api/v1/members?includeOffline=true",
-    { cookieAuth, fetchImpl },
-  );
-  const members = Array.isArray(membersPayload)
-    ? membersPayload
-    : membersPayload && typeof membersPayload === "object" && Array.isArray(membersPayload.members)
-      ? membersPayload.members
-      : null;
-  if (!members) {
-    throw new HttpRequestError(
-      200,
-      "invalid_members_response",
-      "Unexpected response shape from GET /api/v1/members",
-      membersPayload,
-    );
-  }
-
-  const localNamed = members.filter(
-    (m) => m && typeof m === "object" && m.remote !== true && m.name === clean,
-  );
-  const agentMatches = localNamed.filter(
-    (m) =>
-      m.kind !== "human" &&
-      m.kind !== "local.human" &&
-      m.kind !== "notification" &&
-      typeof m.agentId === "string" &&
-      m.agentId.trim().length > 0,
-  );
-
-  if (agentMatches.length === 1) {
-    return agentMatches[0].agentId.trim();
-  }
-  if (agentMatches.length > 1) {
-    const ids = agentMatches.map((m) => m.agentId).join(", ");
-    throw new CliUsageError(
-      `Ambiguous agent name "${clean}" (matches: ${ids}). Pass an explicit agentId.`,
-    );
-  }
-  if (localNamed.some((m) => m.kind === "human" || m.kind === "local.human")) {
-    throw new CliUsageError(`Member "${clean}" is a human, not a local agent.`);
-  }
-  if (allowFallback) {
-    return clean;
-  }
-  throw new HttpRequestError(
-    404,
-    "agent_not_found",
-    `Local agent "${clean}" not found in /api/v1/members.`,
-  );
-}
 
 function takeFlagValue(argv, index, flag, inlineValue, command) {
   if (inlineValue !== undefined) {
@@ -654,7 +564,7 @@ export function parseCliArgs(argv) {
 }
 
 function parseInviteOptions(args) {
-  const opts = { grants: [] };
+  const opts = {};
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     const eq = token.indexOf("=");
@@ -672,25 +582,6 @@ function parseInviteOptions(args) {
     } else if (flag === "--node") {
       const taken = takeFlagValue(args, i, "--node", inline, "invite");
       opts.node = taken.value.trim().toLowerCase();
-      i = taken.nextIndex;
-    } else if (flag === "--grant") {
-      const taken = takeFlagValue(args, i, "--grant", inline, "invite");
-      const colon = taken.value.indexOf(":");
-      if (colon <= 0 || colon === taken.value.length - 1) {
-        throw new CliUsageError(
-          `Invalid --grant "${taken.value}". Expected agent:<nameOrId> or thread:<name>.`,
-          "invite",
-        );
-      }
-      const subjectKind = taken.value.slice(0, colon).trim().toLowerCase();
-      const target = taken.value.slice(colon + 1).trim();
-      if ((subjectKind !== "agent" && subjectKind !== "thread") || !target) {
-        throw new CliUsageError(
-          `Invalid --grant "${taken.value}". Expected agent:<nameOrId> or thread:<name>.`,
-          "invite",
-        );
-      }
-      opts.grants.push({ subjectKind, target });
       i = taken.nextIndex;
     } else if (flag === "--ttl") {
       const taken = takeFlagValue(args, i, "--ttl", inline, "invite");
@@ -759,56 +650,6 @@ function parseAcceptOptions(args) {
   return opts;
 }
 
-function parseGrantOptions(args) {
-  const positionals = [];
-  const capabilities = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i];
-    const eq = token.indexOf("=");
-    const flag = eq === -1 ? token : token.slice(0, eq);
-    const inline = eq === -1 ? undefined : token.slice(eq + 1);
-
-    if (flag === "--cap") {
-      const taken = takeFlagValue(args, i, "--cap", inline, "grant");
-      const parts = taken.value
-        .split(",")
-        .map((c) => c.trim())
-        .filter(Boolean);
-      if (parts.length === 0) {
-        throw new CliUsageError("--cap requires at least one capability", "grant");
-      }
-      capabilities.push(...parts);
-      i = taken.nextIndex;
-    } else if (token.startsWith("-")) {
-      throw new CliUsageError(`Unknown option for grant: ${token}`, "grant");
-    } else {
-      positionals.push(token);
-    }
-  }
-  if (positionals.length !== 3) {
-    throw new CliUsageError(
-      "grant requires <node> <agent|thread> <nameOrId>",
-      "grant",
-    );
-  }
-  const [rawNode, rawKind, rawTarget] = positionals;
-  const node = rawNode.trim().toLowerCase();
-  const subjectKind = rawKind.trim().toLowerCase();
-  const target = rawTarget.trim();
-  if (!node || (subjectKind !== "agent" && subjectKind !== "thread") || !target) {
-    throw new CliUsageError(
-      "grant requires <node> <agent|thread> <nameOrId>",
-      "grant",
-    );
-  }
-  return {
-    node,
-    subjectKind,
-    target,
-    ...(capabilities.length > 0 ? { capabilities } : {}),
-  };
-}
-
 function assertNoFlagsAndCount(command, args, min, max, usageMsg) {
   for (const token of args) {
     if (token.startsWith("-")) {
@@ -854,11 +695,7 @@ function formatInviteResult(res) {
   lines.push(`Mode:      ${invite.mode ?? "-"}`);
   lines.push(`Node:      ${invite.node ?? "*"}`);
   lines.push(`Expires:   ${formatExpiry(invite.expiresAt)}`);
-  if (Array.isArray(invite.grants) && invite.grants.length > 0) {
-    lines.push(
-      `Grants:    ${invite.grants.map((g) => `${g.subjectKind}:${g.subjectId}`).join(", ")}`,
-    );
-  }
+
   if (typeof res?.inviteCode === "string" && res.inviteCode) {
     lines.push(`Invite code:`);
     lines.push(res.inviteCode);
@@ -921,13 +758,6 @@ function formatLinkDetail(res) {
   if (link.fingerprint) lines.push(`Fingerprint:${" "}${link.fingerprint}`);
   if (link.lastError) lines.push(`Last error: ${link.lastError}`);
 
-  const grants = Array.isArray(res?.grants) ? res.grants : [];
-  lines.push(`Grants (${grants.length}):`);
-  for (const g of grants) {
-    const caps = Array.isArray(g.capabilities) ? g.capabilities.join(",") : "";
-    lines.push(`  - ${g.subjectKind}:${g.subjectId}${caps ? ` [${caps}]` : ""}`);
-  }
-
   const threads = Array.isArray(res?.sharedThreads) ? res.sharedThreads : [];
   lines.push(`Shared threads (${threads.length}):`);
   for (const t of threads) {
@@ -951,11 +781,8 @@ function formatInvitesList(res) {
     inv.mode ?? "-",
     inv.status ?? "-",
     typeof inv.expiresAt === "number" ? new Date(inv.expiresAt).toISOString() : "-",
-    Array.isArray(inv.grants) && inv.grants.length > 0
-      ? inv.grants.map((g) => `${g.subjectKind}:${g.subjectId}`).join(",")
-      : "-",
   ]);
-  return formatTable(["INVITE_ID", "NODE", "MODE", "STATUS", "EXPIRES_AT", "GRANTS"], rows);
+  return formatTable(["INVITE_ID", "NODE", "MODE", "STATUS", "EXPIRES_AT"], rows);
 }
 
 export async function runCli(argv, io = {}) {
@@ -1049,41 +876,6 @@ export async function runCli(argv, io = {}) {
         plan = { kind: "refuse", node: node.trim().toLowerCase() };
         break;
       }
-      case "grant": {
-        plan = { kind: "grant", opts: parseGrantOptions(rest) };
-        break;
-      }
-      case "revoke": {
-        for (const token of rest) {
-          if (token.startsWith("-")) {
-            throw new CliUsageError(`Unknown option for revoke: ${token}`, "revoke");
-          }
-        }
-        if (rest.length === 1) {
-          plan = { kind: "revokeAll", node: rest[0].trim().toLowerCase() };
-        } else if (rest.length === 3) {
-          const subjectKind = rest[1].trim().toLowerCase();
-          const target = rest[2].trim();
-          if ((subjectKind !== "agent" && subjectKind !== "thread") || !target) {
-            throw new CliUsageError(
-              "revoke requires <node> or <node> <agent|thread> <nameOrId>",
-              "revoke",
-            );
-          }
-          plan = {
-            kind: "revokeOne",
-            node: rest[0].trim().toLowerCase(),
-            subjectKind,
-            target,
-          };
-        } else {
-          throw new CliUsageError(
-            "revoke requires <node> or <node> <agent|thread> <nameOrId>",
-            "revoke",
-          );
-        }
-        break;
-      }
       case "share": {
         const [node, thread] = assertNoFlagsAndCount(
           "share",
@@ -1136,20 +928,11 @@ export async function runCli(argv, io = {}) {
     switch (plan.kind) {
       case "invite": {
         const { opts } = plan;
-        const grants = [];
-        for (const grant of opts.grants) {
-          const subjectId =
-            grant.subjectKind === "agent"
-              ? await resolveAgentId(baseUrl, grant.target, reqOpts)
-              : grant.target;
-          grants.push({ subjectKind: grant.subjectKind, subjectId });
-        }
         const body = {
           ...(opts.node ? { node: opts.node } : {}),
           ...(opts.mode ? { mode: opts.mode } : {}),
           ...(opts.expiresInMs !== undefined ? { expiresInMs: opts.expiresInMs } : {}),
           ...(opts.publicUrl ? { publicUrl: opts.publicUrl } : {}),
-          ...(grants.length > 0 ? { grants } : {}),
         };
         data = await requestGateway(baseUrl, "POST", "/api/v1/links/invites", {
           ...reqOpts,
@@ -1207,52 +990,6 @@ export async function runCli(argv, io = {}) {
           reqOpts,
         );
         humanText = `Refused peer link: ${formatLinkSummary(data?.link)}`;
-        break;
-      }
-      case "grant": {
-        const { opts } = plan;
-        const subjectId =
-          opts.subjectKind === "agent"
-            ? await resolveAgentId(baseUrl, opts.target, reqOpts)
-            : opts.target;
-        const body = {
-          subjectKind: opts.subjectKind,
-          subjectId,
-          ...(opts.capabilities ? { capabilities: opts.capabilities } : {}),
-        };
-        data = await requestGateway(
-          baseUrl,
-          "POST",
-          `/api/v1/links/${encodeURIComponent(opts.node)}/grants`,
-          { ...reqOpts, body },
-        );
-        const g = data?.grant ?? {};
-        const caps = Array.isArray(g.capabilities) ? g.capabilities.join(",") : "";
-        humanText = `Granted ${g.subjectKind ?? opts.subjectKind}:${g.subjectId ?? subjectId} on ${opts.node}${caps ? ` [${caps}]` : ""}`;
-        break;
-      }
-      case "revokeAll": {
-        data = await requestGateway(
-          baseUrl,
-          "DELETE",
-          `/api/v1/links/${encodeURIComponent(plan.node)}/grants`,
-          reqOpts,
-        );
-        humanText = `Revoked ${data?.revokedCount ?? 0} grant(s) on ${plan.node}`;
-        break;
-      }
-      case "revokeOne": {
-        const subjectId =
-          plan.subjectKind === "agent"
-            ? await resolveAgentId(baseUrl, plan.target, { ...reqOpts, allowFallback: true })
-            : plan.target;
-        data = await requestGateway(
-          baseUrl,
-          "DELETE",
-          `/api/v1/links/${encodeURIComponent(plan.node)}/grants/${encodeURIComponent(plan.subjectKind)}/${encodeURIComponent(subjectId)}`,
-          reqOpts,
-        );
-        humanText = `Revoked ${plan.subjectKind}:${subjectId} on ${plan.node}`;
         break;
       }
       case "share": {

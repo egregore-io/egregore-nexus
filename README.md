@@ -248,3 +248,7 @@ Managed harness readiness and recovery use [silent daemon supervision](docs/runt
 
 For busy-input authority, adapter mechanisms and separate live qualification, see
 [Busy input delivery](docs/contracts/busy-input-delivery.md).
+
+Linked nodes can message and reply to each other's agents without peer grants. A link created
+from your invite needs no separate approval. See [peer pairing](docs/nexus-link.md) for setup
+and compatibility; Talk/Owner session controls and MCP Hub ACLs remain separate.

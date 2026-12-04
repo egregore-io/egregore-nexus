@@ -104,7 +104,6 @@ import {
   peerInvitePreviewSchema,
   peerInviteInspectSchema,
   peerInviteAcceptSchema,
-  peerGrantUpsertSchema,
   peerSharedThreadSchema,
   peerRelayMemberCreateSchema,
   mcpAclPutSchema,
@@ -2195,14 +2194,12 @@ export const getLinkDetail: Handler = async ({ deps, params }) => {
   const db = await deps.canonicalDb();
   const link = await getPeerLink(db, node);
   if (!link) return fail(404, `peer link not found: ${node}`, "not_found");
-  const [grants, sharedThreads, remoteAgents] = await Promise.all([
-    manager.listGrants(node),
+  const [sharedThreads, remoteAgents] = await Promise.all([
     listPeerSharedThreads(db, node),
     listProjectedRemoteAgents(db, { node }),
   ]);
   return ok({
     link,
-    grants,
     sharedThreads,
     remoteAgents,
     inUse: manager.getActiveSessionPresence({ node }),
@@ -2376,68 +2373,6 @@ export const postLinkAccept: Handler = async ({ deps, ...rest }) => {
   try {
     const result = await manager.acceptInvite(body);
     return ok({ ...result, localNode: manager.localNodeName }, 201);
-  } catch (error) {
-    if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code, error.extra);
-    }
-    throw error;
-  }
-};
-
-export const getLinkGrants: Handler = async ({ deps, params }) => {
-  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-  if (!manager) {
-    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
-  }
-  const node = params.node?.trim().toLowerCase() ?? "";
-  if (!node) return fail(400, "peer node name is required", "bad_request");
-  return ok({ node, grants: await manager.listGrants(node) });
-};
-
-export const postLinkGrant: Handler = async ({ deps, params, ...rest }) => {
-  const body = parseBody({ deps, params, ...rest }, peerGrantUpsertSchema);
-  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-  if (!manager) {
-    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
-  }
-  const node = params.node?.trim().toLowerCase() ?? "";
-  try {
-    const grant = await manager.grantPeerAccess(node, body.subjectKind, body.subjectId, body.capabilities);
-    return ok({ grant }, 201);
-  } catch (error) {
-    if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code, error.extra);
-    }
-    throw error;
-  }
-};
-
-export const deleteLinkGrant: Handler = async ({ deps, params }) => {
-  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-  if (!manager) {
-    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
-  }
-  const node = params.node?.trim().toLowerCase() ?? "";
-  const subjectKind = params.subjectKind === "thread" ? "thread" : params.subjectKind === "agent" ? "agent" : null;
-  const subjectId = params.subjectId?.trim() ?? "";
-  if (!node || !subjectKind || !subjectId) {
-    return fail(400, "node, subjectKind (agent|thread), and subjectId are required", "bad_request");
-  }
-  const revoked = await manager.revokePeerAccess(node, subjectKind, subjectId);
-  if (!revoked) return fail(404, `peer grant not found: ${node}/${subjectKind}/${subjectId}`, "not_found");
-  return ok({ ok: true, node, subjectKind, subjectId });
-};
-
-export const deleteLinkGrantsAll: Handler = async ({ deps, params }) => {
-  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
-  if (!manager) {
-    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
-  }
-  const node = params.node?.trim().toLowerCase() ?? "";
-  if (!node) return fail(400, "peer node name is required", "bad_request");
-  try {
-    const revokedCount = await manager.revokeAllPeerAccess(node);
-    return ok({ ok: true, node, revokedCount });
   } catch (error) {
     if (error instanceof PeerLinkError) {
       return fail(error.status, error.message, error.code, error.extra);

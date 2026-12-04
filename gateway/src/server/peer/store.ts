@@ -1034,11 +1034,31 @@ export async function setPeerLinkMetadata(
   return Number(res.rowsAffected ?? 0) > 0;
 }
 
+/** Upgrade only pending inbound rows proven to have been created by a consumed invite.
+ * Token, mode and creation timestamp bind the old row to that exact consumption; refused rows,
+ * revoked invites, rotated tokens and unrelated manually pending links remain unchanged.
+ */
+export async function approveConsumedPeerInviteLinks(db: Client, now = Date.now()): Promise<void> {
+  if (!(await peerTablesExist(db))) return;
+  await db.execute({
+    sql: `UPDATE peer_links SET approval_state = 'approved', updated_at = ?
+          WHERE direction = 'inbound' AND approval_state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM peer_invites AS invite
+              WHERE invite.token_hash = peer_links.token_hash
+                AND invite.mode = peer_links.mode
+                AND invite.consumed_at = peer_links.created_at
+                AND invite.revoked_at IS NULL
+            )`,
+    args: [now],
+  });
+}
+
 /**
  * Authenticate an inbound peer bearer token against either:
  * 1. An existing `peer_links` slot (strictly matching `claimedNode` when supplied), OR
  * 2. A valid, unrevoked, unexpired single-use `peer_invites` slot, which is atomically
- *    consumed and promoted into a durable `peer_links` row (+ initial `peer_grants`).
+ *    consumed and promoted into an approved durable `peer_links` row.
  */
 export async function authenticateInboundPeerToken(
   db: Client,
@@ -1048,6 +1068,7 @@ export async function authenticateInboundPeerToken(
   localNodeName?: string,
   options: { claimedNodeId?: string; localNodeId?: string } = {},
 ): Promise<PeerLinkSecretRecord | null> {
+  await approveConsumedPeerInviteLinks(db, now);
   const candidates = await listPeerLinkSecrets(db);
   for (const link of candidates) {
     if (!verifyPeerTokenHash(token, link.tokenHash)) continue;
@@ -1529,16 +1550,17 @@ export interface CommitFencedPeerThreadShareInput {
   expectedGeneration: number;
   expectedLocalThreadId: string;
   remoteThreadId: string;
-  requireActiveGrant: boolean;
-  hadExistingGrant: boolean;
+  /** @deprecated Ignored; grants no longer authorize messaging. */
+  requireActiveGrant?: boolean;
+  /** @deprecated Ignored; grants no longer authorize messaging. */
+  hadExistingGrant?: boolean;
   expectedLinkMode?: PeerLinkMode;
   now?: number;
 }
 
 /**
- * Atomically fence and commit a shared-thread persistence + Talk grant inside ONE write
- * transaction so a concurrent revocation, tombstone, link rotation, or thread replacement can
- * never race between pre-commit validation and SQLite persistence.
+ * Atomically fence and commit a shared-thread binding. Link rotation, refusal, unsharing,
+ * mode changes, and thread replacement cannot race validation and persistence.
  */
 export async function commitFencedPeerThreadShare(
   db: Client,
@@ -1561,6 +1583,10 @@ export async function commitFencedPeerThreadShare(
       return { ok: false, reason: "link_invalidated" };
     }
     const linkMode = parsePeerLinkMode(linkRow.mode);
+    if (input.expectedLinkMode !== undefined && linkMode !== input.expectedLinkMode) {
+      await tx.rollback();
+      return { ok: false, reason: "link_invalidated" };
+    }
 
     const tombRes = await tx.execute({
       sql: "SELECT 1 FROM peer_shared_threads WHERE thread_name = ? AND node_name = ? AND unshared_at IS NOT NULL LIMIT 1",
@@ -1579,38 +1605,6 @@ export async function commitFencedPeerThreadShare(
     if (!liveThreadId || liveThreadId !== input.expectedLocalThreadId) {
       await tx.rollback();
       return { ok: false, reason: "thread_identity_mismatch" };
-    }
-
-    const grantRes = await tx.execute({
-      sql: `SELECT thread_id, revoked_at
-            FROM peer_grants
-            WHERE node_name = ? AND subject_kind = 'thread' AND subject_id = ?
-            LIMIT 1`,
-      args: [input.node, input.threadName],
-    });
-    const grantRow = grantRes.rows[0];
-    const grantRevoked = grantRow ? optionalNumber(grantRow.revoked_at) !== undefined : false;
-    const grantThreadId = grantRow ? optionalString(grantRow.thread_id) : undefined;
-    const hasActiveGrant = Boolean(grantRow && !grantRevoked);
-
-    if (input.requireActiveGrant) {
-      if (!grantRow || grantRevoked || grantThreadId !== input.expectedLocalThreadId) {
-        await tx.rollback();
-        return { ok: false, reason: "grant_revoked" };
-      }
-    } else if (linkMode === "talk" || input.expectedLinkMode === "talk") {
-      if (grantRow && grantRevoked) {
-        await tx.rollback();
-        return { ok: false, reason: "grant_revoked" };
-      }
-      if (grantRow && grantThreadId !== input.expectedLocalThreadId) {
-        await tx.rollback();
-        return { ok: false, reason: "grant_thread_mismatch" };
-      }
-      if (input.hadExistingGrant && !grantRow) {
-        await tx.rollback();
-        return { ok: false, reason: "grant_removed" };
-      }
     }
 
     const existingShareRes = await tx.execute({
@@ -1642,29 +1636,6 @@ export async function commitFencedPeerThreadShare(
             WHERE peer_shared_threads.unshared_at IS NULL`,
       args: [input.threadName, input.node, input.expectedLocalThreadId, input.remoteThreadId, ts],
     });
-
-    if (!input.requireActiveGrant && linkMode === "talk" && !hasActiveGrant) {
-      await tx.execute({
-        sql: `INSERT INTO peer_grants
-              (node_name, subject_kind, subject_id, thread_id, capabilities_json, created_at, revoked_at)
-              VALUES (?, 'thread', ?, ?, ?, ?, NULL)
-              ON CONFLICT(node_name, subject_kind, subject_id) DO UPDATE SET
-                thread_id = CASE
-                  WHEN peer_grants.revoked_at IS NULL THEN COALESCE(peer_grants.thread_id, excluded.thread_id)
-                  ELSE excluded.thread_id
-                END,
-                capabilities_json = excluded.capabilities_json,
-                revoked_at = NULL,
-                created_at = excluded.created_at`,
-        args: [
-          input.node,
-          input.threadName,
-          input.expectedLocalThreadId,
-          JSON.stringify([...DEFAULT_TALK_THREAD_CAPABILITIES]),
-          ts,
-        ],
-      });
-    }
 
     await tx.commit();
     return { ok: true };
@@ -2197,7 +2168,7 @@ export async function listGrantedAgentIdsForPeer(db: Client, node: string): Prom
  * - Links must exist, match `expectedGeneration` (if supplied), and be `approvalState === "approved"`.
  * - `"owner"` links are authorized for all agent capabilities including `session.hitl`.
  * - `"talk"` links ALWAYS deny `session.hitl` (owner-only invariant, immune even to DB tamper)
- *   and require an active unrevoked `peer_grants` row naming the exact `agentId` + `capability`.
+ *   and retain legacy session capability policy. Messaging (`dm`) needs only an approved link.
  */
 export async function isPeerAuthorizedForAgent(
   db: Client,
@@ -2215,6 +2186,7 @@ export async function isPeerAuthorizedForAgent(
   }
   if (link.approvalState !== "approved") return false;
   if (link.mode === "owner") return true;
+  if (input.capability === "dm") return true;
   if (input.capability === "session.hitl") return false;
   const res = await db.execute({
     sql: `SELECT capabilities_json
@@ -2233,8 +2205,8 @@ export async function isPeerAuthorizedForAgent(
  * Authoritative home-side check for whether `peerNode` is permitted to access `threadName`.
  * - Links must exist, match `expectedGeneration` (if supplied), and be `approvalState === "approved"`.
  * - `"owner"` links are authorized for all thread capabilities including `thread.manage`.
- * - `"talk"` links ALWAYS deny `thread.manage` (post/read grants never confer share/member admin)
- *   and require an active unrevoked `peer_grants` row for the exact thread + `capability`.
+ * - `"talk"` links deny `thread.manage`; read/post require no per-thread grant.
+ * Immutable thread and share identities are checked separately by the operation.
  */
 export async function isPeerAuthorizedForThread(
   db: Client,
@@ -2253,17 +2225,7 @@ export async function isPeerAuthorizedForThread(
   if (link.approvalState !== "approved") return false;
   if (link.mode === "owner") return true;
   if (input.capability === "thread.manage") return false;
-  const res = await db.execute({
-    sql: `SELECT capabilities_json
-          FROM peer_grants
-          WHERE node_name = ? AND subject_kind = 'thread' AND subject_id = ? AND revoked_at IS NULL
-          LIMIT 1`,
-    args: [input.peerNode, input.threadName],
-  });
-  const row = res.rows[0];
-  if (!row) return false;
-  const caps = parseCapabilities(row.capabilities_json);
-  return caps.includes(input.capability);
+  return input.capability === "thread.read" || input.capability === "thread.post";
 }
 
 // ── single-use expiring invites ────────────────────────────────────────────────
@@ -2412,9 +2374,8 @@ export async function revokePeerInvite(db: Client, inviteId: string, now = Date.
 
 /**
  * Atomically verify & consume a single-use expiring invite token on inbound WS upgrade,
- * promoting it to a durable `peer_links` row (+ any bundled initial `peer_grants`).
- * Talk-only invites enter `approval_state = 'pending'` until the inviter approves;
- * Owner invites are immediately `'approved'`.
+ * promoting it to an approved durable `peer_links` row. Creating the invite is the host's
+ * approval; consuming it requires no second approval. Historical bundled grants are inert.
  */
 export async function consumeInboundPeerInvite(
   db: Client,
@@ -2471,9 +2432,8 @@ export async function consumeInboundPeerInvite(
     throw new PeerNodeNameConflictError(wireNode, "local_node", suggestedAlias);
   }
   const mode = parsePeerLinkMode(matched.mode);
-  const approvalState: PeerLinkApprovalState = mode === "owner" ? "approved" : "pending";
+  const approvalState: PeerLinkApprovalState = "approved";
   const tokenHash = String(matched.token_hash);
-  const grants = parseInviteGrants(matched.grants_json);
 
   const tx = await db.transaction("write");
   let node = wireNode;
@@ -2533,42 +2493,6 @@ export async function consumeInboundPeerInvite(
             VALUES (?, ?, ?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?)`,
       args: [node, linkId, wireNode, mode, approvalState, fingerprint, tokenHash, rawClaimedNodeId, now, now],
     });
-    for (const grant of grants) {
-      const rawCaps =
-        grant.capabilities && grant.capabilities.length > 0
-          ? [...new Set(grant.capabilities)]
-          : grant.subjectKind === "agent"
-            ? [...DEFAULT_TALK_AGENT_CAPABILITIES]
-            : [...DEFAULT_TALK_THREAD_CAPABILITIES];
-      const caps = rawCaps.filter((cap) => cap !== "session.hitl" && cap !== "thread.manage");
-      if (caps.length === 0) continue;
-      let grantThreadId: string | null = null;
-      if (grant.subjectKind === "thread") {
-        // Require the exact immutable threadId captured when the invite was created;
-        // never re-resolve a post-invite replacement by mutable thread name.
-        if (!grant.threadId) continue;
-        const tomb = await tx.execute({
-          sql: "SELECT 1 FROM peer_shared_threads WHERE thread_name = ? AND node_name = ? AND unshared_at IS NOT NULL LIMIT 1",
-          args: [grant.subjectId, node],
-        });
-        if (tomb.rows.length > 0) continue;
-        grantThreadId = grant.threadId;
-      }
-      await tx.execute({
-        sql: `INSERT INTO peer_grants
-              (node_name, subject_kind, subject_id, thread_id, capabilities_json, created_at, revoked_at)
-              VALUES (?, ?, ?, ?, ?, ?, NULL)
-              ON CONFLICT(node_name, subject_kind, subject_id) DO UPDATE SET
-                thread_id = CASE
-                  WHEN peer_grants.revoked_at IS NULL THEN COALESCE(peer_grants.thread_id, excluded.thread_id)
-                  ELSE excluded.thread_id
-                END,
-                capabilities_json = excluded.capabilities_json,
-                revoked_at = NULL,
-                created_at = excluded.created_at`,
-        args: [node, grant.subjectKind, grant.subjectId, grantThreadId, JSON.stringify(caps), now],
-      });
-    }
     const created = await tx.execute({
       sql: `SELECT node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint,
                    generation, token_hash, token_secret, status, roster_synced, roster_revision,

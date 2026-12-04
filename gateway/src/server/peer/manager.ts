@@ -72,31 +72,25 @@ import {
   deletePeerLink,
   generatePeerToken,
   getOrCreatePeerRelaySlot,
-  getPeerGrant,
   getPeerLink,
-  getPriorSharedThread,
   hashPeerTokenRaw,
   insertPeerLink,
   inspectInboundPeerInvite,
-  listGrantedAgentIdsForPeer,
   listInboundPeerCandidatePsks,
-  listPeerGrants,
   listPeerInvites,
   listPeerLinks,
   listPeerLinkSecrets,
   markAllPeerLinksDisconnected,
   pinPeerRemoteNodeId,
+  approveConsumedPeerInviteLinks,
   renamePeerLink,
   replacePeerRemoteAgents,
-  revokeAllPeerGrants,
-  revokePeerGrant,
   revokePeerInvite,
   rotateInboundPeerLink,
   setPeerLinkApproval,
   setPeerLinkMetadata,
   setPeerLinkStatus,
   suggestAvailableNodeAlias,
-  upsertPeerGrant,
   type PeerGrantRow,
   type PeerGrantSubjectKind,
   type PeerInviteGrantSpec,
@@ -295,9 +289,6 @@ export class PeerLinkManager {
   private busHandler?: PeerBusDeliveryHandler;
   private readonly connectListeners = new Set<(node: string) => void>();
   private readonly approvalListeners = new Set<(node: string) => Promise<void> | void>();
-  private readonly grantListeners = new Set<
-    (event: { node: string; subjectKind: PeerGrantSubjectKind; subjectId: string }) => Promise<void> | void
-  >();
   private readonly renameListeners = new Set<
     (event: { fromLabel: string; toLabel: string }) => void
   >();
@@ -430,17 +421,15 @@ export class PeerLinkManager {
     };
   }
 
+  /** Retired compatibility hook; grants no longer drive peer messaging or roster visibility. */
   onGrantChanged(
-    listener: (event: {
+    _listener: (event: {
       node: string;
       subjectKind: PeerGrantSubjectKind;
       subjectId: string;
     }) => Promise<void> | void,
   ): () => void {
-    this.grantListeners.add(listener);
-    return () => {
-      this.grantListeners.delete(listener);
-    };
+    return () => {};
   }
 
   onLinkRenamed(
@@ -523,6 +512,7 @@ export class PeerLinkManager {
     this.started = true;
     this.stopped = false;
     const db = await this.getDb();
+    await approveConsumedPeerInviteLinks(db, this.now());
     await markAllPeerLinksDisconnected(db, this.now());
 
     // Watch local projection changes so connected peers receive live roster & presence updates.
@@ -955,24 +945,11 @@ export class PeerLinkManager {
     if (normalized !== "*" && !isValidNodeName(normalized)) {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${input.node ?? ""}`, 400);
     }
-    const grants = input.grants ?? [];
     this.requireLocalNodeId();
-    for (const grant of grants) {
-      if (grant.capabilities?.includes("session.hitl")) {
-        throw new PeerLinkError(
-          "forbidden",
-          "session.hitl is owner-only and cannot be bundled in a peer invite",
-          403,
-        );
-      }
-      if (mode === "talk" && grant.capabilities?.includes("thread.manage")) {
-        throw new PeerLinkError(
-          "forbidden",
-          "thread.manage is owner-only and cannot be bundled in a talk-only invite",
-          403,
-        );
-      }
+    if (input.grants?.length) {
+      throw new PeerLinkError("peer_grants_retired", "peer invite grants have been retired", 410);
     }
+
     const ownerName = input.ownerName?.trim() || this.localOwnerName;
     const db = await this.getDb();
     if (normalized !== "*") {
@@ -1004,7 +981,6 @@ export class PeerLinkManager {
         mode,
         ownerName,
         expiresInMs: input.expiresInMs,
-        grants: mode === "talk" ? grants : [],
         now: this.now(),
       }));
     } catch (error) {
@@ -1234,7 +1210,7 @@ export class PeerLinkManager {
       );
     }
     return this.addOutboundLink(node, url, token, mode, {
-      approvalState: mode === "owner" ? "approved" : "pending",
+      approvalState: input.inviteCode || mode === "owner" ? "approved" : "pending",
       ownerName,
       fingerprint,
       expectedRemoteNodeId,
@@ -1242,7 +1218,7 @@ export class PeerLinkManager {
     });
   }
 
-  /** Approve a pending Talk-only peer link so its grants and roster immediately take effect. */
+  /** Approve an explicitly pending inbound peer link. */
   async approveLink(node: string): Promise<PeerLinkRow> {
     const normalized = node.trim().toLowerCase();
     const db = await this.getDb();
@@ -1289,7 +1265,7 @@ export class PeerLinkManager {
     return updated;
   }
 
-  /** Refuse a pending (or active) Talk-only peer link, revoking all grants and closing the socket. */
+  /** Refuse a pending or active peer link and close its current socket. */
   async refuseLink(node: string): Promise<PeerLinkRow> {
     const normalized = node.trim().toLowerCase();
     const db = await this.getDb();
@@ -1297,20 +1273,12 @@ export class PeerLinkManager {
     if (!existing) {
       throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
     }
-    const revokedGrants = await revokeAllPeerGrants(db, normalized, this.now());
     const updated = await setPeerLinkApproval(db, normalized, "refused", {
       expectedGeneration: existing.generation,
       now: this.now(),
     });
     if (!updated) {
       throw new PeerLinkError("conflict", `peer link ${normalized} changed during refusal`, 409);
-    }
-    for (const grant of revokedGrants) {
-      await this.notifyGrantChanged({
-        node: normalized,
-        subjectKind: grant.subjectKind,
-        subjectId: grant.subjectId,
-      });
     }
     this.cancelReconnect(normalized);
     this.outboundTargets.delete(normalized);
@@ -1333,140 +1301,30 @@ export class PeerLinkManager {
     return updated;
   }
 
-  /**
-   * Grant a Talk-only (or Owner) peer explicit revocable access to one local agent or thread.
-   * Rejects owner-only `session.hitl` and `thread.manage` capabilities fail-closed (`403`).
-   */
+  /** Retired compatibility APIs. Historical grant rows have no messaging authority. */
   async grantPeerAccess(
-    node: string,
-    subjectKind: PeerGrantSubjectKind,
-    subjectId: string,
-    capabilities?: readonly PeerGrantCapability[],
+    _node: string,
+    _subjectKind: PeerGrantSubjectKind,
+    _subjectId: string,
+    _capabilities?: readonly PeerGrantCapability[],
   ): Promise<PeerGrantRow> {
-    const normalized = node.trim().toLowerCase();
-    const cleanSubject = subjectId.trim();
-    if (!isValidNodeName(normalized) || !cleanSubject) {
-      throw new PeerLinkError("bad_request", "valid peer node and subjectId are required", 400);
-    }
-    const db = await this.getDb();
-    const link = await getPeerLink(db, normalized);
-    if (!link) {
-      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
-    }
-    this.assertModeAllowed(link.mode);
-    if (link.approvalState === "refused") {
-      throw new PeerLinkError("link_refused", `peer link ${normalized} was refused`, 409);
-    }
-    if (capabilities?.includes("session.hitl")) {
-      throw new PeerLinkError(
-        "forbidden",
-        "session.hitl is owner-only and cannot be granted to a peer",
-        403,
-      );
-    }
-    if (capabilities?.includes("thread.manage")) {
-      throw new PeerLinkError(
-        "forbidden",
-        "thread.manage is owner-only and cannot be granted to a talk peer",
-        403,
-      );
-    }
-    let threadId: string | undefined;
-    if (subjectKind === "agent") {
-      const exists = await db.execute({
-        sql: "SELECT 1 FROM identities WHERE agent_id = ? LIMIT 1",
-        args: [cleanSubject],
-      });
-      if (exists.rows.length === 0) {
-        throw new PeerLinkError("not_found", `local agent not found: ${cleanSubject}`, 404);
-      }
-    } else {
-      const threadRes = await db.execute({
-        sql: "SELECT thread_id FROM threads WHERE name = ? AND archived_at IS NULL LIMIT 1",
-        args: [cleanSubject],
-      });
-      const rawThreadId = threadRes.rows[0]?.thread_id;
-      threadId = typeof rawThreadId === "string" && rawThreadId.length > 0 ? rawThreadId : undefined;
-      if (!threadId) {
-        throw new PeerLinkError("not_found", `local thread not found: ${cleanSubject}`, 404);
-      }
-      const priorUnshared = await getPriorSharedThread(db, cleanSubject, normalized);
-      if (priorUnshared) {
-        throw new PeerLinkError(
-          "thread_unshared",
-          `thread ${cleanSubject} was unshared on link ${normalized} and cannot be re-shared; share a new thread instead`,
-          409,
-        );
-      }
-      const existingGrant = await getPeerGrant(db, normalized, "thread", cleanSubject);
-      if (existingGrant?.threadId && existingGrant.threadId !== threadId) {
-        throw new PeerLinkError(
-          "thread_identity_mismatch",
-          `thread grant ${cleanSubject} is pinned to ${existingGrant.threadId} and cannot be re-bound to ${threadId}`,
-          409,
-        );
-      }
-    }
-    const grant = await upsertPeerGrant(db, {
-      node: normalized,
-      subjectKind,
-      subjectId: cleanSubject,
-      ...(threadId ? { threadId } : {}),
-      capabilities,
-      now: this.now(),
-    });
-    await this.notifyGrantChanged({ node: normalized, subjectKind, subjectId: cleanSubject });
-    if (subjectKind === "agent") {
-      this.lastRosterDigestByPeer.delete(normalized);
-      await this.syncLocalRosterNow(true);
-    }
-    return grant;
+    throw new PeerLinkError("peer_grants_retired", "peer grants have been retired", 410);
   }
 
-  /** Revoke ALL active agent & thread grants for `node` immediately while keeping the link intact. */
-  async revokeAllPeerAccess(node: string): Promise<number> {
-    const normalized = node.trim().toLowerCase();
-    const db = await this.getDb();
-    const link = await getPeerLink(db, normalized);
-    if (!link) {
-      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
-    }
-    const revoked = await revokeAllPeerGrants(db, normalized, this.now());
-    for (const item of revoked) {
-      await this.notifyGrantChanged({
-        node: normalized,
-        subjectKind: item.subjectKind,
-        subjectId: item.subjectId,
-      });
-    }
-    this.lastRosterDigestByPeer.delete(normalized);
-    await this.syncLocalRosterNow(true);
-    return revoked.length;
+  async revokeAllPeerAccess(_node: string): Promise<number> {
+    throw new PeerLinkError("peer_grants_retired", "peer grants have been retired", 410);
   }
 
-  /** Revoke a peer's grant for one local agent or thread and immediately invalidate streams & roster. */
   async revokePeerAccess(
-    node: string,
-    subjectKind: PeerGrantSubjectKind,
-    subjectId: string,
+    _node: string,
+    _subjectKind: PeerGrantSubjectKind,
+    _subjectId: string,
   ): Promise<boolean> {
-    const normalized = node.trim().toLowerCase();
-    const cleanSubject = subjectId.trim();
-    const db = await this.getDb();
-    const revoked = await revokePeerGrant(db, normalized, subjectKind, cleanSubject, this.now());
-    if (revoked) {
-      await this.notifyGrantChanged({ node: normalized, subjectKind, subjectId: cleanSubject });
-    }
-    if (revoked && subjectKind === "agent") {
-      this.lastRosterDigestByPeer.delete(normalized);
-      await this.syncLocalRosterNow(true);
-    }
-    return revoked;
+    throw new PeerLinkError("peer_grants_retired", "peer grants have been retired", 410);
   }
 
-  async listGrants(node?: string): Promise<PeerGrantRow[]> {
-    const db = await this.getDb();
-    return listPeerGrants(db, node?.trim().toLowerCase());
+  async listGrants(_node?: string): Promise<PeerGrantRow[]> {
+    throw new PeerLinkError("peer_grants_retired", "peer grants have been retired", 410);
   }
 
   async renameLink(fromLabel: string, toLabel: string): Promise<PeerLinkRow> {
@@ -1970,7 +1828,7 @@ export class PeerLinkManager {
     this.sendFrame(conn.ws, { t: "bus.deliver", ...frame });
   }
 
-  /** Force an immediate grant-filtered local roster sync push to all connected peers. */
+  /** Force an immediate local roster sync push to all approved connected peers. */
   async syncLocalRosterNow(force = false): Promise<void> {
     if (this.stopped) return;
     const connected = [...this.active.values()].filter(
@@ -1988,9 +1846,6 @@ export class PeerLinkManager {
     for (const conn of connected) {
       if (!this.isCurrentGeneration(conn.node, conn.generation)) continue;
       const visibleAgents = await filterAgentsForPeer(
-        db,
-        conn.node,
-        conn.mode,
         conn.approvalState,
         allLocalAgents,
       );
@@ -3392,9 +3247,6 @@ export class PeerLinkManager {
     const allLocalAgents = await collectLocalAgentSnapshots(db);
     if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
     const visibleAgents = await filterAgentsForPeer(
-      db,
-      conn.node,
-      conn.mode,
       conn.approvalState,
       allLocalAgents,
     );
@@ -3549,20 +3401,6 @@ export class PeerLinkManager {
     }
   }
 
-  private async notifyGrantChanged(event: {
-    node: string;
-    subjectKind: PeerGrantSubjectKind;
-    subjectId: string;
-  }): Promise<void> {
-    await Promise.all(
-      [...this.grantListeners].map((listener) =>
-        Promise.resolve()
-          .then(() => listener(event))
-          .catch(() => undefined),
-      ),
-    );
-  }
-
   private async notifyLinkApproved(node: string): Promise<void> {
     await Promise.all(
       [...this.approvalListeners].map((listener) =>
@@ -3575,21 +3413,10 @@ export class PeerLinkManager {
 }
 
 async function filterAgentsForPeer(
-  db: Client,
-  peerNode: string,
-  mode: PeerLinkMode,
   approvalState: PeerLinkApprovalState,
   allLocalAgents: readonly PeerAgentSnapshot[],
 ): Promise<PeerAgentSnapshot[]> {
-  if (approvalState !== "approved") {
-    return [];
-  }
-  if (mode === "owner") {
-    return [...allLocalAgents];
-  }
-  const grantedIds = await listGrantedAgentIdsForPeer(db, peerNode);
-  if (grantedIds.size === 0) return [];
-  return allLocalAgents.filter((agent) => grantedIds.has(agent.agentId));
+  return approvalState === "approved" ? [...allLocalAgents] : [];
 }
 
 /**

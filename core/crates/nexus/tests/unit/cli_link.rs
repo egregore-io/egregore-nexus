@@ -2,12 +2,14 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::cli::Cli;
 use axum::{
     extract::State,
     http::HeaderMap,
     routing::{get, post},
     Json, Router,
 };
+use clap::Parser;
 use tempfile::TempDir;
 
 use super::*;
@@ -76,21 +78,6 @@ async fn spawn_mock_gateway(
 
     let app = Router::new()
         .route(
-            "/api/v1/members",
-            get(|State(st): State<Arc<Mutex<MockGatewayState>>>, headers: HeaderMap| async move {
-                let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
-                st.lock()
-                    .unwrap()
-                    .requests
-                    .push(("GET".into(), "/api/v1/members".into(), None, has_ipc));
-                Json(json!([
-                    { "name": "alice", "agentId": "a_alice_1", "kind": "agent", "remote": false },
-                    { "name": "alice", "agentId": "a_remote_alice", "kind": "trusted.agent", "remote": true },
-                    { "name": "earl", "kind": "human", "remote": false }
-                ]))
-            }),
-        )
-        .route(
             "/api/v1/links/invites",
             post(|State(st): State<Arc<Mutex<MockGatewayState>>>, headers: HeaderMap, Json(body): Json<Value>| async move {
                 let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
@@ -105,7 +92,7 @@ async fn spawn_mock_gateway(
                 (
                     StatusCode::CREATED,
                     Json(json!({
-                        "invite": { "inviteId": "inv_1", "mode": "talk", "node": "*", "expiresAt": 1999999999000i64, "grants": body.get("grants").cloned().unwrap_or(json!([])) },
+                        "invite": { "inviteId": "inv_1", "mode": "talk", "node": "*", "expiresAt": 1999999999000i64 },
                         "token": "nxinv_secret",
                         "inviteCode": "nxinvite_abc123"
                     })),
@@ -165,23 +152,6 @@ async fn spawn_mock_gateway(
             }),
         )
         .route(
-            "/api/v1/links/earl/grants",
-            post(|State(st): State<Arc<Mutex<MockGatewayState>>>, headers: HeaderMap, Json(body): Json<Value>| async move {
-                let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
-                st.lock().unwrap().requests.push(("POST".into(), "/api/v1/links/earl/grants".into(), Some(body.clone()), has_ipc));
-                (
-                    StatusCode::CREATED,
-                    Json(json!({
-                        "grant": { "node": "earl", "subjectKind": body["subjectKind"], "subjectId": body["subjectId"], "capabilities": ["session.read", "dm"] }
-                    })),
-                )
-            })
-            .delete(|State(st): State<Arc<Mutex<MockGatewayState>>>| async move {
-                st.lock().unwrap().requests.push(("DELETE".into(), "/api/v1/links/earl/grants".into(), None, false));
-                Json(json!({ "ok": true, "node": "earl", "revokedCount": 1 }))
-            }),
-        )
-        .route(
             "/api/v1/links/earl/approve",
             post(|| async { Json(json!({ "ok": true, "link": { "node": "earl", "mode": "talk", "direction": "inbound", "approvalState": "approved", "status": "connected" } })) }),
         )
@@ -220,7 +190,6 @@ async fn spawn_mock_gateway(
                         "approvalState": "approved",
                         "status": "connected"
                     },
-                    "grants": [],
                     "sharedThreads": [],
                     "remoteAgents": []
                 }))
@@ -238,7 +207,7 @@ async fn spawn_mock_gateway(
 }
 
 #[test]
-fn ttl_and_grant_parsers_validate_inputs() {
+fn ttl_and_url_parsers_validate_inputs() {
     assert_eq!(parse_ttl_ms("30s").unwrap(), 30_000);
     assert_eq!(parse_ttl_ms("15m").unwrap(), 900_000);
     assert_eq!(parse_ttl_ms("2h").unwrap(), 7_200_000);
@@ -247,14 +216,6 @@ fn ttl_and_grant_parsers_validate_inputs() {
     assert!(parse_ttl_ms("8d").is_err());
     assert!(parse_ttl_ms("bad").is_err());
 
-    let g = parse_grant_spec("agent:alice").unwrap();
-    assert_eq!(g.subject_kind, "agent");
-    assert_eq!(g.target, "alice");
-    assert!(parse_grant_spec("bogus:alice").is_err());
-    assert!(parse_grant_spec("agent:").is_err());
-
-    assert!(looks_like_agent_id("a_123_abc"));
-    assert!(!looks_like_agent_id("alice"));
     assert_eq!(
         mask_url("http://user:pass@127.0.0.1:4100/path?token=secret#frag"),
         "http://***:***@127.0.0.1:4100/path?token=…#…"
@@ -330,7 +291,12 @@ async fn accept_and_invite_talk_persist_setting_and_restart_on_501() {
     assert!(allow_talk_links_configured(dir.path()));
     assert_eq!(*restart_calls.lock().unwrap(), 1);
     // Never sends x-nexus-local-ipc-token to /api/v1/links*.
-    assert!(state.lock().unwrap().requests.iter().all(|(_, _, _, ipc)| !ipc));
+    assert!(state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|(_, _, _, ipc)| !ipc));
 
     // Reset server talk flag to false and verify invite --mode talk also restarts on 501.
     state.lock().unwrap().talk_enabled = false;
@@ -340,7 +306,6 @@ async fn accept_and_invite_talk_persist_setting_and_restart_on_501() {
         LinkCmd::Invite(LinkInviteArgs {
             mode: Some("talk".into()),
             node: None,
-            grants: vec!["agent:alice".into()],
             ttl: Some("15m".into()),
             public_url: None,
         }),
@@ -348,21 +313,16 @@ async fn accept_and_invite_talk_persist_setting_and_restart_on_501() {
     .await
     .unwrap();
     assert!(invite_msg.contains("nxinvite_abc123"));
+    assert!(state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, path, _, _)| path == "/api/v1/links/invites")
+        .all(|(_, _, body, _)| body
+            .as_ref()
+            .is_some_and(|body| body.get("grants").is_none())));
     assert_eq!(*restart_calls.lock().unwrap(), 2);
-
-    // Verify share <agent> <node> resolves local `alice` (ignoring remote `alice`) to `a_alice_1`.
-    let (_, share_msg) = run_with(
-        dir.path(),
-        &sync_boot,
-        LinkCmd::Share(LinkShareArgs {
-            agent: "alice".into(),
-            node: "earl".into(),
-            caps: Vec::new(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(share_msg.contains("Granted agent:a_alice_1 on earl"));
 
     // Verify 409 node_name_conflict surfaces suggested alias.
     state.lock().unwrap().conflict_on_accept = true;
@@ -504,4 +464,45 @@ async fn list_shows_short_node_id_show_prints_full_ids_and_rename_calls_api() {
                 == Some("earl-laptop")
             && !ipc
     }));
+}
+
+#[test]
+fn link_rejects_retired_grant_commands_and_invite_option() {
+    for args in [
+        vec!["nexus", "link", "grant", "earl", "agent", "alice"],
+        vec!["nexus", "link", "share", "alice", "earl"],
+        vec!["nexus", "link", "revoke", "earl"],
+        vec!["nexus", "link", "invite", "--grant", "agent:alice"],
+    ] {
+        assert!(
+            Cli::try_parse_from(args.clone()).is_err(),
+            "retired command accepted: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn link_keeps_invite_modes_lifecycle_and_explicit_thread_mapping_commands() {
+    for args in [
+        vec!["nexus", "link", "invite", "--mode", "talk"],
+        vec![
+            "nexus", "link", "invite", "--mode", "owner", "--node", "earl",
+        ],
+        vec!["nexus", "link", "accept", "nxinvite_test"],
+        vec!["nexus", "link", "list"],
+        vec!["nexus", "link", "show", "earl"],
+        vec!["nexus", "link", "approve", "earl"],
+        vec!["nexus", "link", "refuse", "earl"],
+        vec!["nexus", "link", "remove", "earl"],
+        vec!["nexus", "link", "rename", "earl", "earl-laptop"],
+        vec!["nexus", "link", "invites"],
+        vec!["nexus", "link", "invite-revoke", "inv_1"],
+        vec!["nexus", "link", "share-thread", "earl", "review"],
+        vec!["nexus", "link", "unshare", "earl", "review"],
+    ] {
+        assert!(
+            Cli::try_parse_from(args.clone()).is_ok(),
+            "supported command rejected: {args:?}"
+        );
+    }
 }

@@ -31,18 +31,12 @@ pub enum LinkCmd {
     Accept(LinkAcceptArgs),
     /// List configured peer links on the local Gateway.
     List,
-    /// Show detailed peer link status, grants, shared threads, and remote agents.
+    /// Show detailed peer link status, shared threads, and remote agents.
     Show { node: String },
     /// Approve a pending inbound peer link.
     Approve { node: String },
-    /// Refuse a pending or active peer link and revoke its grants.
+    /// Refuse a pending or active peer link.
     Refuse { node: String },
-    /// Grant a peer node revocable access to a local agent or thread.
-    Grant(LinkGrantArgs),
-    /// Share a local agent with a peer node (alias of `nexus link grant <node> agent <agent>`).
-    Share(LinkShareArgs),
-    /// Revoke all grants for a peer node, or a single agent/thread grant.
-    Revoke(LinkRevokeArgs),
     /// Remove a peer link from the local Gateway.
     Remove { node: String },
     /// Rename a peer link's local label on the local Gateway.
@@ -74,9 +68,6 @@ pub struct LinkInviteArgs {
     /// Expected peer node slug (optional for Talk invites).
     #[arg(long)]
     pub node: Option<String>,
-    /// Repeatable bundled grant (`agent:<nameOrId>` or `thread:<name>`).
-    #[arg(long = "grant", value_name = "KIND:TARGET")]
-    pub grants: Vec<String>,
     /// Expiry duration (e.g. `30s`, `15m`, `2h`, `1d`; 1s..7d).
     #[arg(long)]
     pub ttl: Option<String>,
@@ -101,46 +92,6 @@ pub struct LinkAcceptArgs {
     /// Override link mode (`talk` or `owner`).
     #[arg(long)]
     pub mode: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct LinkGrantArgs {
-    /// Peer node name.
-    pub node: String,
-    /// Subject kind (`agent` or `thread`).
-    pub subject_kind: String,
-    /// Local agent name/id or thread name.
-    pub target: String,
-    /// Comma-separated capabilities (repeatable), e.g. `dm,session.read`.
-    #[arg(long = "cap", value_name = "CAPS")]
-    pub caps: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct LinkShareArgs {
-    /// Local agent name or `a_*` id.
-    pub agent: String,
-    /// Peer node name.
-    pub node: String,
-    /// Comma-separated capabilities (repeatable), e.g. `dm,session.read`.
-    #[arg(long = "cap", value_name = "CAPS")]
-    pub caps: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct LinkRevokeArgs {
-    /// Peer node name.
-    pub node: String,
-    /// Optional subject kind (`agent` or `thread`).
-    pub subject_kind: Option<String>,
-    /// Optional agent name/id or thread name.
-    pub target: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GrantSpec {
-    subject_kind: String,
-    target: String,
 }
 
 #[derive(Debug, Clone)]
@@ -235,7 +186,9 @@ impl GatewayBootstrap for SystemGatewayBootstrap {
                 eprintln!("Starting local Nexus daemon...");
                 crate::daemon::lifecycle::ensure_running()
                     .await
-                    .map_err(|err| LinkError::Lifecycle(format!("failed to start daemon: {err}")))?;
+                    .map_err(|err| {
+                        LinkError::Lifecycle(format!("failed to start daemon: {err}"))
+                    })?;
             }
             if with_talk {
                 eprintln!("Starting local Nexus Gateway (Talk links enabled)...");
@@ -305,7 +258,10 @@ async fn run_with(
         LinkCmd::Accept(args) => handle_accept(home, bootstrap, args).await,
         LinkCmd::List => {
             let client = discover_gateway(home)?;
-            let data = client.get_link_json("/api/v1/links").await.map_err(LinkError::Http)?;
+            let data = client
+                .get_link_json("/api/v1/links")
+                .await
+                .map_err(LinkError::Http)?;
             let human = format_links_list(&data);
             Ok((data, human))
         }
@@ -325,7 +281,10 @@ async fn run_with(
                 .post_link_json(&path, &json!({}))
                 .await
                 .map_err(LinkError::Http)?;
-            let human = format!("Approved peer link: {}", format_link_summary(data.get("link")));
+            let human = format!(
+                "Approved peer link: {}",
+                format_link_summary(data.get("link"))
+            );
             Ok((data, human))
         }
         LinkCmd::Refuse { node } => {
@@ -336,77 +295,11 @@ async fn run_with(
                 .post_link_json(&path, &json!({}))
                 .await
                 .map_err(LinkError::Http)?;
-            let human = format!("Refused peer link: {}", format_link_summary(data.get("link")));
+            let human = format!(
+                "Refused peer link: {}",
+                format_link_summary(data.get("link"))
+            );
             Ok((data, human))
-        }
-        LinkCmd::Grant(args) => {
-            let node = normalize_node(&args.node, "grant")?;
-            let kind = args.subject_kind.trim().to_ascii_lowercase();
-            let target = args.target.trim().to_string();
-            if (kind != "agent" && kind != "thread") || target.is_empty() {
-                return Err(LinkError::Usage(
-                    "grant requires <node> <agent|thread> <nameOrId>".into(),
-                ));
-            }
-            let caps = parse_capabilities(&args.caps)?;
-            let client = discover_gateway(home)?;
-            run_grant(&client, &node, &kind, &target, caps).await
-        }
-        LinkCmd::Share(args) => {
-            let node = normalize_node(&args.node, "share")?;
-            let agent = args.agent.trim().to_string();
-            if agent.is_empty() {
-                return Err(LinkError::Usage("share requires <agent> <node>".into()));
-            }
-            let caps = parse_capabilities(&args.caps)?;
-            let client = discover_gateway(home)?;
-            run_grant(&client, &node, "agent", &agent, caps).await
-        }
-        LinkCmd::Revoke(args) => {
-            let node = normalize_node(&args.node, "revoke")?;
-            let client = discover_gateway(home)?;
-            match (args.subject_kind, args.target) {
-                (None, None) => {
-                    let path = format!("/api/v1/links/{}/grants", encode_component(&node));
-                    let data = client
-                        .delete_link_json(&path)
-                        .await
-                        .map_err(LinkError::Http)?;
-                    let count = data
-                        .get("revokedCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    Ok((data, format!("Revoked {count} grant(s) on {node}")))
-                }
-                (Some(raw_kind), Some(raw_target)) => {
-                    let kind = raw_kind.trim().to_ascii_lowercase();
-                    let target = raw_target.trim().to_string();
-                    if (kind != "agent" && kind != "thread") || target.is_empty() {
-                        return Err(LinkError::Usage(
-                            "revoke requires <node> or <node> <agent|thread> <nameOrId>".into(),
-                        ));
-                    }
-                    let subject_id = if kind == "agent" {
-                        resolve_local_agent_id(&client, &target, true).await?
-                    } else {
-                        target
-                    };
-                    let path = format!(
-                        "/api/v1/links/{}/grants/{}/{}",
-                        encode_component(&node),
-                        encode_component(&kind),
-                        encode_component(&subject_id)
-                    );
-                    let data = client
-                        .delete_link_json(&path)
-                        .await
-                        .map_err(LinkError::Http)?;
-                    Ok((data, format!("Revoked {kind}:{subject_id} on {node}")))
-                }
-                _ => Err(LinkError::Usage(
-                    "revoke requires <node> or <node> <agent|thread> <nameOrId>".into(),
-                )),
-            }
         }
         LinkCmd::Remove { node } => {
             let node = normalize_node(&node, "remove")?;
@@ -477,10 +370,7 @@ async fn run_with(
                 .post_link_json(&path, &json!({ "thread": clean_thread }))
                 .await
                 .map_err(LinkError::Http)?;
-            Ok((
-                data,
-                format!("Shared thread #{clean_thread} with {node}"),
-            ))
+            Ok((data, format!("Shared thread #{clean_thread} with {node}")))
         }
         LinkCmd::Unshare { node, thread } => {
             let node = normalize_node(&node, "unshare")?;
@@ -498,10 +388,7 @@ async fn run_with(
                 .delete_link_json(&path)
                 .await
                 .map_err(LinkError::Http)?;
-            Ok((
-                data,
-                format!("Unshared thread #{clean_thread} from {node}"),
-            ))
+            Ok((data, format!("Unshared thread #{clean_thread} from {node}")))
         }
     }
 }
@@ -536,30 +423,12 @@ async fn handle_invite(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut parsed_grants = Vec::with_capacity(args.grants.len());
-    for raw in &args.grants {
-        parsed_grants.push(parse_grant_spec(raw)?);
-    }
-
     let wants_talk = mode.as_deref() == Some("talk");
     if wants_talk {
         bootstrap.enable_talk_persisted(home)?;
     }
 
     let client = ensure_gateway_client(home, bootstrap, wants_talk, wants_talk).await?;
-
-    let mut grants_json = Vec::with_capacity(parsed_grants.len());
-    for g in &parsed_grants {
-        let subject_id = if g.subject_kind == "agent" {
-            resolve_local_agent_id(&client, &g.target, false).await?
-        } else {
-            g.target.clone()
-        };
-        grants_json.push(json!({
-            "subjectKind": g.subject_kind,
-            "subjectId": subject_id,
-        }));
-    }
 
     let mut body = serde_json::Map::new();
     if let Some(n) = node {
@@ -573,9 +442,6 @@ async fn handle_invite(
     }
     if let Some(url) = public_url {
         body.insert("publicUrl".into(), Value::String(url));
-    }
-    if !grants_json.is_empty() {
-        body.insert("grants".into(), Value::Array(grants_json));
     }
     let body_value = Value::Object(body);
 
@@ -685,7 +551,10 @@ async fn handle_accept(
         Err(other) => return Err(other),
     };
 
-    let human = format!("Accepted peer link: {}", format_link_summary(data.get("link")));
+    let human = format!(
+        "Accepted peer link: {}",
+        format_link_summary(data.get("link"))
+    );
     Ok((data, human))
 }
 
@@ -739,60 +608,6 @@ fn is_talk_mode_disabled(err: &GatewayHttpError) -> bool {
         && err.code.as_deref() == Some("talk_mode_disabled")
 }
 
-async fn run_grant(
-    client: &GatewayReadClient,
-    node: &str,
-    subject_kind: &str,
-    target: &str,
-    capabilities: Option<Vec<String>>,
-) -> Result<(Value, String), LinkError> {
-    let subject_id = if subject_kind == "agent" {
-        resolve_local_agent_id(client, target, false).await?
-    } else {
-        target.to_string()
-    };
-    let mut body = json!({
-        "subjectKind": subject_kind,
-        "subjectId": subject_id,
-    });
-    if let Some(caps) = capabilities {
-        body.as_object_mut()
-            .expect("json! produces object")
-            .insert("capabilities".into(), json!(caps));
-    }
-    let path = format!("/api/v1/links/{}/grants", encode_component(node));
-    let data = client
-        .post_link_json(&path, &body)
-        .await
-        .map_err(LinkError::Http)?;
-    let grant = data.get("grant");
-    let kind_out = grant
-        .and_then(|g| g.get("subjectKind"))
-        .and_then(Value::as_str)
-        .unwrap_or(subject_kind);
-    let id_out = grant
-        .and_then(|g| g.get("subjectId"))
-        .and_then(Value::as_str)
-        .unwrap_or(&subject_id);
-    let caps_out = grant
-        .and_then(|g| g.get("capabilities"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
-    let cap_suffix = if caps_out.is_empty() {
-        String::new()
-    } else {
-        format!(" [{caps_out}]")
-    };
-    let human = format!("Granted {kind_out}:{id_out} on {node}{cap_suffix}");
-    Ok((data, human))
-}
-
 fn discover_gateway(home: &Path) -> Result<GatewayReadClient, LinkError> {
     GatewayReadClient::discover_loopback(home).map_err(|err| LinkError::Usage(err.message))
 }
@@ -803,47 +618,6 @@ fn normalize_node(raw: &str, command: &str) -> Result<String, LinkError> {
         return Err(LinkError::Usage(format!("{command} requires <node>")));
     }
     Ok(clean)
-}
-
-fn parse_grant_spec(raw: &str) -> Result<GrantSpec, LinkError> {
-    let Some((raw_kind, raw_target)) = raw.split_once(':') else {
-        return Err(LinkError::Usage(format!(
-            "Invalid --grant \"{raw}\". Expected agent:<nameOrId> or thread:<name>."
-        )));
-    };
-    let subject_kind = raw_kind.trim().to_ascii_lowercase();
-    let target = raw_target.trim().to_string();
-    if (subject_kind != "agent" && subject_kind != "thread") || target.is_empty() {
-        return Err(LinkError::Usage(format!(
-            "Invalid --grant \"{raw}\". Expected agent:<nameOrId> or thread:<name>."
-        )));
-    }
-    Ok(GrantSpec {
-        subject_kind,
-        target,
-    })
-}
-
-fn parse_capabilities(raw: &[String]) -> Result<Option<Vec<String>>, LinkError> {
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let mut caps = Vec::new();
-    for entry in raw {
-        let parts: Vec<String> = entry
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if parts.is_empty() {
-            return Err(LinkError::Usage(
-                "--cap requires at least one capability".into(),
-            ));
-        }
-        caps.extend(parts);
-    }
-    Ok(Some(caps))
 }
 
 fn parse_ttl_ms(raw: &str) -> Result<u64, LinkError> {
@@ -889,113 +663,6 @@ fn parse_ttl_ms(raw: &str) -> Result<u64, LinkError> {
         )));
     }
     Ok(ms_float as u64)
-}
-
-pub(crate) fn looks_like_agent_id(value: &str) -> bool {
-    if let Some(rest) = value.strip_prefix("a_") {
-        return !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    }
-    if value.len() == 36 {
-        let parts: Vec<&str> = value.split('-').collect();
-        if parts.len() == 5
-            && [parts[0].len(), parts[1].len(), parts[2].len(), parts[3].len(), parts[4].len()]
-                == [8, 4, 4, 4, 12]
-        {
-            return parts
-                .iter()
-                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()));
-        }
-    }
-    false
-}
-
-async fn resolve_local_agent_id(
-    client: &GatewayReadClient,
-    name_or_id: &str,
-    allow_fallback: bool,
-) -> Result<String, LinkError> {
-    let clean = name_or_id.trim();
-    if clean.is_empty() {
-        return Err(LinkError::Usage(
-            "agent name or id must not be empty".into(),
-        ));
-    }
-    if looks_like_agent_id(clean) {
-        return Ok(clean.to_string());
-    }
-
-    let payload = client
-        .get_link_json("/api/v1/members?includeOffline=true")
-        .await
-        .map_err(LinkError::Http)?;
-    let members = payload
-        .as_array()
-        .or_else(|| payload.get("members").and_then(Value::as_array))
-        .ok_or_else(|| {
-            LinkError::Http(GatewayHttpError {
-                status: Some(StatusCode::OK),
-                code: Some("invalid_members_response".into()),
-                message: "Unexpected response shape from GET /api/v1/members".into(),
-                body: Some(payload.clone()),
-            })
-        })?;
-
-    let mut local_named = Vec::new();
-    for m in members {
-        let Some(obj) = m.as_object() else { continue };
-        if obj.get("remote").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if obj.get("name").and_then(Value::as_str) == Some(clean) {
-            local_named.push(obj);
-        }
-    }
-
-    let agent_matches: Vec<&str> = local_named
-        .iter()
-        .filter(|m| {
-            let kind = m.get("kind").and_then(Value::as_str).unwrap_or("");
-            !matches!(kind, "human" | "local.human" | "notification")
-        })
-        .filter_map(|m| {
-            m.get("agentId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-        })
-        .collect();
-
-    if agent_matches.len() == 1 {
-        return Ok(agent_matches[0].to_string());
-    }
-    if agent_matches.len() > 1 {
-        return Err(LinkError::Usage(format!(
-            "Ambiguous agent name \"{clean}\" (matches: {}). Pass an explicit agentId.",
-            agent_matches.join(", ")
-        )));
-    }
-    if local_named.iter().any(|m| {
-        matches!(
-            m.get("kind").and_then(Value::as_str),
-            Some("human" | "local.human")
-        )
-    }) {
-        return Err(LinkError::Usage(format!(
-            "Member \"{clean}\" is a human, not a local agent."
-        )));
-    }
-    if allow_fallback {
-        return Ok(clean.to_string());
-    }
-    Err(LinkError::Http(GatewayHttpError {
-        status: Some(StatusCode::NOT_FOUND),
-        code: Some("agent_not_found".into()),
-        message: format!("Local agent \"{clean}\" not found in /api/v1/members."),
-        body: None,
-    }))
 }
 
 pub(crate) fn mask_url(raw: &str) -> String {
@@ -1100,20 +767,18 @@ fn format_invite_result(res: &Value) -> String {
                 .unwrap_or_else(|| "unknown".into())
         ),
     ];
-    if let Some(grants) = invite.and_then(|i| i.get("grants")).and_then(Value::as_array) {
-        if !grants.is_empty() {
-            let formatted = grants
-                .iter()
-                .map(|g| format!("{}:{}", str_or(Some(g), "subjectKind", "?"), str_or(Some(g), "subjectId", "?")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            lines.push(format!("Grants:    {formatted}"));
-        }
-    }
-    if let Some(code) = res.get("inviteCode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(code) = res
+        .get("inviteCode")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         lines.push("Invite code:".into());
         lines.push(code.to_string());
-    } else if let Some(token) = res.get("token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    } else if let Some(token) = res
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("Token: {token}"));
         lines.push(
             "Hint: No inviteCode was generated because the Gateway has no publicUrl configured and --public-url was omitted. Pass --public-url <url> to generate an nxinvite_... code, or run accept with --node, --url, and --token.".into(),
@@ -1133,7 +798,11 @@ fn format_link_summary(link: Option<&Value>) -> String {
         format!("approval={}", str_or(Some(link), "approvalState", "-")),
         format!("status={}", str_or(Some(link), "status", "-")),
     ];
-    if let Some(url) = link.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(url) = link
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("url={}", mask_url(url)));
     }
     parts.join(" ")
@@ -1268,37 +937,41 @@ fn format_link_detail(res: &Value) -> String {
         format!("Connected:  {connected}"),
         format!("URL:        {url}"),
     ]);
-    if let Some(owner) = link.and_then(|l| l.get("ownerName")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(owner) = link
+        .and_then(|l| l.get("ownerName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("Owner:      {owner}"));
     }
-    if let Some(fp) = link.and_then(|l| l.get("fingerprint")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(fp) = link
+        .and_then(|l| l.get("fingerprint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("Fingerprint: {fp}"));
     }
-    if let Some(err) = link.and_then(|l| l.get("lastError")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(err) = link
+        .and_then(|l| l.get("lastError"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         lines.push(format!("Last error: {err}"));
     }
-    let grants = res.get("grants").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    lines.push(format!("Grants ({}):", grants.len()));
-    for g in grants {
-        let caps = g
-            .get("capabilities")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))
-            .unwrap_or_default();
-        let cap_suffix = if caps.is_empty() { String::new() } else { format!(" [{caps}]") };
-        lines.push(format!(
-            "  - {}:{}{}",
-            str_or(Some(g), "subjectKind", "?"),
-            str_or(Some(g), "subjectId", "?"),
-            cap_suffix
-        ));
-    }
-    let threads = res.get("sharedThreads").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let threads = res
+        .get("sharedThreads")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     lines.push(format!("Shared threads ({}):", threads.len()));
     for t in threads {
         lines.push(format!("  - {}", str_or(Some(t), "threadName", "?")));
     }
-    let remote_agents = res.get("remoteAgents").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let remote_agents = res
+        .get("remoteAgents")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     lines.push(format!("Remote agents ({}):", remote_agents.len()));
     for a in remote_agents {
         let name = a
@@ -1325,17 +998,6 @@ fn format_invites_list(res: &Value) -> String {
     let rows: Vec<Vec<String>> = invites
         .iter()
         .map(|inv| {
-            let grants = inv
-                .get("grants")
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty())
-                .map(|a| {
-                    a.iter()
-                        .map(|g| format!("{}:{}", str_or(Some(g), "subjectKind", "?"), str_or(Some(g), "subjectId", "?")))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_else(|| "-".into());
             let expires = inv
                 .get("expiresAt")
                 .and_then(Value::as_i64)
@@ -1347,12 +1009,11 @@ fn format_invites_list(res: &Value) -> String {
                 str_or(Some(inv), "mode", "-"),
                 str_or(Some(inv), "status", "-"),
                 expires,
-                grants,
             ]
         })
         .collect();
     format_table(
-        &["INVITE_ID", "NODE", "MODE", "STATUS", "EXPIRES_AT", "GRANTS"],
+        &["INVITE_ID", "NODE", "MODE", "STATUS", "EXPIRES_AT"],
         &rows,
     )
 }

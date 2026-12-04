@@ -24,24 +24,19 @@ import {
   commitPeerDmDeliveryReceipt,
   findProjectedRemoteAgent,
   getPeerDmDelivery,
-  getPeerGrant,
   getPeerLink,
   getPeerLinkByLinkId,
   getPeerLinkByRemoteNodeId,
   getPeerSharedThread,
   getPriorSharedThread,
   getRetiredPeerLabel,
-  isPeerAuthorizedForAgent,
   isPeerAuthorizedForThread,
-  listPeerGrants,
   listPeersForSharedThread,
   listPeerSharedThreads,
   listPriorSharedThreadsForPeer,
   recordPeerThreadDeliveryReceipt,
-  revokePeerGrant,
   shareThreadWithPeer,
   unshareThreadWithPeer,
-  upsertPeerGrant,
   type PeerDmDeliveryRecord,
   type PeerLinkRow,
   type PeerSharedThreadRow,
@@ -194,76 +189,36 @@ export class PeerBusBridge {
       await this.handleInboundBusDeliver(frame, ctx);
     });
     this.manager.onLinkApproved(async (node) => {
-      await this.syncGrantedThreadsForPeer(node);
+      await this.syncSharedThreadsForPeer(node);
     });
     this.manager.onPeerConnected((node) => {
-      void this.syncGrantedThreadsForPeer(node);
-    });
-    this.manager.onGrantChanged(async ({ node, subjectKind, subjectId }) => {
-      if (subjectKind !== "thread") return;
-      const db = await this.getDb();
-      const allowed = await isPeerAuthorizedForThread(db, {
-        peerNode: node,
-        threadName: subjectId,
-        capability: "thread.read",
-      });
-      if (allowed && this.manager.isPeerConnected(node)) {
-        const grant = await getPeerGrant(db, node, "thread", subjectId);
-        if (grant && !grant.revokedAt) {
-          await this.syncGrantedThread(node, subjectId, grant.threadId).catch(() => undefined);
-        }
-      } else if (!allowed && this.manager.isPeerConnected(node)) {
-        await this.unshareThread(node, subjectId).catch(() => undefined);
-      }
+      void this.syncSharedThreadsForPeer(node);
     });
   }
 
-  /**
-   * Reconcile granted threads for an approved, connected Talk peer (runs on approval, grant
-   * mutation, and every reconnect so grants installed while offline converge automatically).
-   */
-  async syncGrantedThreadsForPeer(node: string): Promise<void> {
+  /** Reconcile persisted immutable thread mappings and offline unshares on reconnect. */
+  async syncSharedThreadsForPeer(node: string): Promise<void> {
     const normalized = normalizePeerNode(node);
     if (!this.manager.isPeerConnected(normalized)) return;
     const db = await this.getDb();
     const link = await getPeerLink(db, normalized);
     if (!link || link.approvalState !== "approved") return;
     if (link.mode === "talk" && link.direction !== "inbound") return;
-    const grants = await listPeerGrants(db, normalized);
-    const activeThreadGrants = grants.filter(
-      (grant) => grant.subjectKind === "thread" && !grant.revokedAt,
-    );
-    const activeGrantedThreads = new Set<string>(
-      activeThreadGrants.map((grant) => grant.subjectId),
-    );
-    if (link.mode === "talk") {
-      const notifiedUnshare = new Set<string>();
-      const existingShares = await listPeerSharedThreads(db, normalized);
-      for (const share of existingShares) {
-        if (!activeGrantedThreads.has(share.threadName)) {
-          notifiedUnshare.add(share.threadName);
-          await this.unshareThread(normalized, share.threadName).catch(() => undefined);
-        }
-      }
-      // Reconcile any offline unshare/revoke-all tombstones so a disconnected invitee clears its side.
-      const unsharedThreads = await listPriorSharedThreadsForPeer(db, normalized);
-      for (const threadName of unsharedThreads) {
-        if (notifiedUnshare.has(threadName)) continue;
-        await this.manager
-          .callRpc(normalized, PEER_BUS_RPC_METHODS.threadShare, {
-            action: "unshare",
-            thread: threadName,
-            originNode: this.manager.localNodeName,
-          })
-          .catch(() => undefined);
-      }
+    const unsharedThreads = await listPriorSharedThreadsForPeer(db, normalized);
+    for (const threadName of unsharedThreads) {
+      await this.manager
+        .callRpcForGeneration(normalized, link.generation, PEER_BUS_RPC_METHODS.threadShare, {
+          action: "unshare",
+          thread: threadName,
+          originNode: this.manager.localNodeName,
+        })
+        .catch(() => undefined);
     }
-    for (const grant of activeThreadGrants) {
-      if (await getPriorSharedThread(db, grant.subjectId, normalized)) continue;
-      if (!grant.threadId) continue;
-      const localThreadId = await lookupLocalThreadId(db, grant.subjectId);
-      if (!localThreadId || localThreadId !== grant.threadId) continue;
-      await this.syncGrantedThread(normalized, grant.subjectId, grant.threadId).catch(() => undefined);
+    for (const share of await listPeerSharedThreads(db, normalized)) {
+      if (!share.threadId) continue;
+      const localThreadId = await lookupLocalThreadId(db, share.threadName);
+      if (localThreadId !== share.threadId) continue;
+      await this.shareThreadInternal(normalized, share.threadName, { expectedThreadId: share.threadId }).catch(() => undefined);
     }
   }
 
@@ -338,18 +293,6 @@ export class PeerBusBridge {
     return this.shareThreadInternal(node, threadName, {
       callerName,
       expectedThreadId,
-      requireActiveGrant: false,
-    });
-  }
-
-  private async syncGrantedThread(
-    node: string,
-    threadName: string,
-    expectedThreadId?: string,
-  ): Promise<{ ok: true; node: string; thread: string; threadId?: string; shared: true }> {
-    return this.shareThreadInternal(node, threadName, {
-      expectedThreadId,
-      requireActiveGrant: true,
     });
   }
 
@@ -359,10 +302,8 @@ export class PeerBusBridge {
     options: {
       callerName?: string;
       expectedThreadId?: string;
-      requireActiveGrant?: boolean;
     } = {},
   ): Promise<{ ok: true; node: string; thread: string; threadId?: string; shared: true }> {
-    const requireActiveGrant = options.requireActiveGrant === true;
     const normalized = normalizePeerNode(node);
     const cleanThread = requireThreadName(threadName);
     const db = await this.getDb();
@@ -392,7 +333,7 @@ export class PeerBusBridge {
     if (options.expectedThreadId && localThreadId !== options.expectedThreadId) {
       throw new PeerLinkError(
         "thread_identity_mismatch",
-        `thread ${cleanThread} grant is pinned to ${options.expectedThreadId} and cannot authorize ${localThreadId}`,
+        `thread ${cleanThread} is pinned to ${options.expectedThreadId} and cannot bind ${localThreadId}`,
         409,
       );
     }
@@ -402,32 +343,6 @@ export class PeerBusBridge {
       throw new PeerLinkError(
         "thread_unshared",
         `thread ${cleanThread} was unshared on link ${normalized} and cannot be re-shared; share a new thread instead`,
-        409,
-      );
-    }
-    const existingGrant =
-      requireActiveGrant || link.mode === "talk"
-        ? await getPeerGrant(db, normalized, "thread", cleanThread)
-        : undefined;
-    if (requireActiveGrant) {
-      if (!existingGrant || existingGrant.revokedAt) {
-        throw new PeerLinkError(
-          "share_revoked",
-          `thread ${cleanThread} has no active grant on link ${normalized}`,
-          409,
-        );
-      }
-      if (!existingGrant.threadId || existingGrant.threadId !== localThreadId) {
-        throw new PeerLinkError(
-          "thread_identity_mismatch",
-          `thread ${cleanThread} grant is pinned to ${existingGrant.threadId ?? "missing"} and cannot authorize ${localThreadId}`,
-          409,
-        );
-      }
-    } else if (existingGrant?.threadId && existingGrant.threadId !== localThreadId) {
-      throw new PeerLinkError(
-        "thread_identity_mismatch",
-        `thread ${cleanThread} grant is pinned to ${existingGrant.threadId} and cannot authorize ${localThreadId}`,
         409,
       );
     }
@@ -461,8 +376,8 @@ export class PeerBusBridge {
         502,
       );
     }
-    // Atomically re-fence and commit share + grant inside ONE write transaction so mid-flight
-    // revocations, tombstones, link rotations, or thread replacements fail closed without
+    // Atomically re-fence and commit the mapping so mid-flight unshares, tombstones,
+    // link rotations, or thread replacements fail closed without
     // ever racing between check and commit.
     const committed = await commitFencedPeerThreadShare(db, {
       node: normalized,
@@ -470,8 +385,6 @@ export class PeerBusBridge {
       expectedGeneration: initialLinkGeneration,
       expectedLocalThreadId: localThreadId,
       remoteThreadId,
-      requireActiveGrant,
-      hadExistingGrant: Boolean(existingGrant),
       expectedLinkMode: link.mode,
       now: this.now(),
     });
@@ -512,20 +425,13 @@ export class PeerBusBridge {
     const cleanThread = requireThreadName(threadName);
     const db = await this.getDb();
     const now = this.now();
-    const link = await getPeerLink(db, normalized);
-    const existingGrant = await getPeerGrant(db, normalized, "thread", cleanThread, {
-      includeRevoked: true,
-    });
-    const localThreadId = existingGrant?.threadId ?? (await lookupLocalThreadId(db, cleanThread));
+    const existingShare = await getPeerSharedThread(db, cleanThread, normalized);
+    const localThreadId = existingShare?.threadId ?? (await lookupLocalThreadId(db, cleanThread));
     const removed = await unshareThreadWithPeer(db, cleanThread, normalized, {
       preservePriorApproval: true,
       now,
       threadId: localThreadId,
     });
-    let grantRevoked = false;
-    if (link?.mode === "talk" && link.direction === "inbound") {
-      grantRevoked = await revokePeerGrant(db, normalized, "thread", cleanThread, now);
-    }
     if (this.manager.isPeerConnected(normalized)) {
       await this.manager
         .callRpc(normalized, PEER_BUS_RPC_METHODS.threadShare, {
@@ -535,7 +441,7 @@ export class PeerBusBridge {
         })
         .catch(() => undefined);
     }
-    if (removed || grantRevoked) {
+    if (removed) {
       this.changeBus.publish("threads");
       this.changeBus.publish(`thread-name:${cleanThread}`);
     }
@@ -748,6 +654,18 @@ export class PeerBusBridge {
           agentId: projected.agentId,
           linkExists: true,
         };
+      } else if (pinnedLink) {
+        // Reply routing already carries the original immutable peer-link witness. The
+        // sender need not appear in a roster: send its exact ID home for resolution,
+        // never resolve the display name to a possible same-name replacement.
+        const remoteName = qualified?.name ?? effectiveRequest.to.agentId;
+        target = {
+          node: pinnedLink.node,
+          remoteName,
+          qualifiedName: formatQualifiedRemoteName(remoteName, pinnedLink.node),
+          agentId: effectiveRequest.to.agentId,
+          linkExists: true,
+        };
       } else if (existing) {
         const link = await getPeerLink(db, existing.peerNode);
         target = {
@@ -839,13 +757,6 @@ export class PeerBusBridge {
       pinnedTargetAgentId = `${OPERATOR_BINDING_PREFIX}${knownPeerOwner ?? "operator"}`;
     }
     if (!pinnedTargetAgentId) {
-      if (peerLink.mode === "talk") {
-        throw new PeerLinkError(
-          "forbidden",
-          `peer ${target.node} is talk-only and requires a projected granted agent for ${target.qualifiedName}`,
-          403,
-        );
-      }
       if (cleanIdempotencyKey) {
         throw new PeerLinkError(
           "dm_target_not_found",
@@ -904,7 +815,7 @@ export class PeerBusBridge {
       );
     }
     pinnedTargetAgentId = bound.targetAgentId;
-    if (!pinnedTargetAgentId && (peerLink.mode === "talk" || cleanIdempotencyKey)) {
+    if (!pinnedTargetAgentId && cleanIdempotencyKey) {
       throw new PeerLinkError(
         "dm_recipient_unprojected",
         `idempotent DM delivery ${deliveryId} lacks a bound exact remote agentId`,
@@ -1541,14 +1452,10 @@ export class PeerBusBridge {
           return { ok: true, thread, shared: false };
         }
       }
-      if (ctx.linkMode === "talk") {
-        await revokePeerGrant(db, ctx.peerNode, "thread", thread, this.now());
-      } else {
-        await unshareThreadWithPeer(db, thread, ctx.peerNode, {
-          preservePriorApproval: true,
-          now: this.now(),
-        });
-      }
+      await unshareThreadWithPeer(db, thread, ctx.peerNode, {
+        preservePriorApproval: true,
+        now: this.now(),
+      });
       this.changeBus.publish("threads");
       this.changeBus.publish(`thread-name:${thread}`);
       return { ok: true, thread, shared: false };
@@ -1896,16 +1803,6 @@ export class PeerBusBridge {
       originThreadId,
       { updateRemoteThreadId: true },
     );
-    if (ctx.linkMode === "talk" && link.direction === "outbound") {
-      // Materialize reciprocal read/post grant on the invitee side for the freshly mirrored thread.
-      await upsertPeerGrant(db, {
-        node: ctx.peerNode,
-        subjectKind: "thread",
-        subjectId: thread,
-        threadId: pinnedThreadId,
-        now: this.now(),
-      });
-    }
     return pinnedThreadId;
   }
 
@@ -2138,21 +2035,6 @@ export class PeerBusBridge {
             404,
           );
         }
-        // On Talk-only links, require an explicit per-agent `dm` grant for this exact agentId.
-        // A node link alone NEVER authorizes arbitrary local recipients.
-        const dmAllowed = await isPeerAuthorizedForAgent(db, {
-          peerNode: ctx.peerNode,
-          agentId: resolvedTarget.agentId,
-          capability: "dm",
-          expectedGeneration: ctx.linkGeneration,
-        });
-        if (!dmAllowed) {
-          throw new PeerLinkError(
-            "forbidden",
-            `peer ${ctx.peerNode} is not granted dm access to agent ${resolvedTarget.agentId}`,
-            403,
-          );
-        }
         dmTarget = {
           kind: "agent",
           agentId: resolvedTarget.agentId,
@@ -2169,12 +2051,6 @@ export class PeerBusBridge {
           kind: "operator",
           name: this.localOperatorName(),
         };
-      } else if (link.mode === "talk") {
-        throw new PeerLinkError(
-          "forbidden",
-          `peer ${ctx.peerNode} requires an explicit per-agent dm grant for a resolved agent`,
-          403,
-        );
       } else {
         throw new PeerLinkError(
           "dm_target_not_found",

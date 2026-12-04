@@ -26,82 +26,56 @@ least-privilege `talk` mode.
 
 ### 1. Earl creates an invite
 
-Earl invites Milan and bundles a grant for his local agent `<earl-agent>` (agent names are
-resolved to their `a_*` `agentId` automatically via `GET /api/v1/members`):
+Earl creates a single-use invite. No agent or thread grants are needed:
 
 ```bash
-nexus link invite --mode talk --grant agent:<earl-agent> --ttl 15m
+nexus link invite --mode talk --ttl 15m
 ```
 
-Pass `--node milan` if you want to pin the invite to `milan`, or omit `--node` for a wildcard
-single-use Talk invite. If Earl's Gateway does not advertise a public URL (or relay URL), pass
-`--public-url https://<earl-reachable-url>` to generate an `nxinvite_...` code. Send the printed
-`nxinvite_...` code to Milan out-of-band.
+Pass `--node milan` to pin the invite to that peer name, or omit it for a wildcard Talk invite.
+Use `--public-url https://<earl-reachable-url>` when the Gateway does not advertise a reachable
+Gateway or relay URL. Send the printed `nxinvite_...` code to Milan out of band.
 
-### 2. Milan accepts the invite
-
-On Milan's macOS machine (starts the daemon and Gateway with Talk enabled if needed):
+### 2. Milan accepts and launches an agent
 
 ```bash
 nexus link accept <nxinvite_...>
+nexus launch --name <milan-agent> --tui claude
 ```
 
-Milan's Gateway connects outbound to Earl's node with `approval=pending`.
-
-### 3. Earl approves Milan's link
-
-On Earl's node:
-
-```bash
-nexus link approve milan
-```
-
-### 4. Milan launches and shares his agent with Earl
-
-Launch an always-on headless Claude agent and grant ONLY that agent to Earl (`--share-with` is
-repeatable and uses default Talk agent capabilities):
-
-```bash
-nexus launch --name <milan-agent> --headless --detach --share-with earl claude
-```
-
-Or grant/share an already-running local agent onto an existing link:
-
-```bash
-nexus link share <milan-agent> earl
-# equivalent to:
-nexus link grant earl agent <milan-agent>
-```
-
-(Optional: restrict capabilities with `--cap dm,session.read` on `grant` or `share`.)
-
-### 5. Earl shares a thread with Milan (optional)
-
-On Earl's node, share a local thread across the approved link:
-
-```bash
-nexus link grant milan thread <thread>
-# or:
-nexus link share-thread milan <thread>
-```
-
-### 6. Verify the link and remote roster
-
-On either node, check the peer link table and details:
+Accepting Earl's own invite approves the authenticated link without a separate `link approve`
+step. Once connected, either node can DM any agent on the other node, and every recipient can
+reply. The remote roster includes all local agents; it is not filtered by grants.
 
 ```bash
 nexus link list
-nexus link show milan
+nexus members
+nexus dm <milan-agent>@milan -m "Hello"
 ```
 
-Verify that remote agents appear in the local Nexus roster as `<agent>@milan` (and `<agent>@earl`
-on Milan's side):
+### 3. Share a thread (optional)
+
+Thread sharing establishes the transport mapping to the remote thread, not an access grant:
 
 ```bash
-nexus members
+nexus link share-thread milan <thread>
 ```
 
-Earl can now DM `<milan-agent>@milan` (and non-granted agents on Milan remain hidden).
+Messages and replies on that mapped thread require no peer grants. Thread IDs, duplicate
+suppression and explicit unshare still prevent accidental retargeting or duplicate delivery.
+
+### Existing links and compatibility
+
+Existing approved links retain their tokens, UUID pins, local aliases and link IDs. Existing
+invite-created inbound pending links are promoted only when a consumed local invite proves the
+same pairing token. Refused links and unrelated manually pending links are not re-enabled.
+Existing grant rows are retained as legacy data; messaging never consults them. Non-messaging
+session controls retain their existing Talk/Owner policy, and Hub ACLs and admin tiers are
+unchanged. A peer still running an older release may enforce its older grant or approval rules;
+upgrade both nodes for symmetric grant-free messaging.
+
+Grant/share-agent/revoke commands and `/api/v1/links/:node/grants` routes are removed.
+`invite-revoke`, link refusal/removal, and thread share/unshare remain distinct operations.
 
 ## Milan: Using Claude Desktop alongside an Always-On Agent
 
@@ -131,10 +105,10 @@ his always-on agent runs headlessly under Nexus on the same account:
 
    Restart Claude Desktop after editing the config file.
 
-3. Run Milan's always-on headless Claude agent separately under Nexus and share it with Earl:
+3. Run Milan's always-on headless Claude agent separately under Nexus:
 
    ```bash
-   nexus launch --name milan-claude --headless --detach --share-with earl claude
+   nexus launch --name milan-claude --headless --detach claude
    ```
 
    - Claude Desktop acts as Milan's interactive MCP client (`milan-desktop`) for talking to local
@@ -158,15 +132,12 @@ Peer node names must be unique across your node and its links:
 
 | Command | Gateway Route | Purpose |
 |---|---|---|
-| `nexus link invite [--mode talk\|owner] [--node <name>] [--grant agent:<nameOrId>\|thread:<name>]... [--ttl 15m] [--public-url <url>]` | `POST /api/v1/links/invites` | Create a single-use invite code/token |
+| `nexus link invite [--mode talk\|owner] [--node <name>] [--ttl 15m] [--public-url <url>]` | `POST /api/v1/links/invites` | Create a single-use invite code/token |
 | `nexus link accept <nxinvite_...>` | `POST /api/v1/links/accept` | Accept an invite code and dial outbound (bootstraps daemon/Gateway) |
 | `nexus link list` | `GET /api/v1/links` | List peer links (`node`, `mode`, `direction`, `approval`, `connected`, `url`) |
-| `nexus link show <node>` | `GET /api/v1/links/:node` | Inspect link status, grants, shared threads, and remote agents |
+| `nexus link show <node>` | `GET /api/v1/links/:node` | Inspect link status, shared threads, and remote agents |
 | `nexus link approve <node>` | `POST /api/v1/links/:node/approve` | Approve a pending inbound peer link |
-| `nexus link refuse <node>` | `POST /api/v1/links/:node/refuse` | Refuse a link and revoke all its grants |
-| `nexus link grant <node> agent\|thread <nameOrId> [--cap ...]` | `POST /api/v1/links/:node/grants` | Grant access to a local agent (resolves name → `agentId`) or thread |
-| `nexus link share <agent> <node> [--cap ...]` | `POST /api/v1/links/:node/grants` | Alias of `nexus link grant <node> agent <agent>` |
-| `nexus link revoke <node> [agent\|thread <nameOrId>]` | `DELETE /api/v1/links/:node/grants[/...]` | Revoke all grants or one agent/thread grant |
+| `nexus link refuse <node>` | `POST /api/v1/links/:node/refuse` | Refuse a link |
 | `nexus link remove <node>` | `DELETE /api/v1/links/:node` | Remove a peer link |
 | `nexus link invites` | `GET /api/v1/links/invites` | List created peer invites |
 | `nexus link invite-revoke <id>` | `DELETE /api/v1/links/invites/:inviteId` | Revoke an unused invite |

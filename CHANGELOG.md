@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- Linked-node DMs, replies and shared-thread messaging no longer require peer grants. Own
+  invites establish approved links directly; grant administration and launch sharing flags
+  are removed. Talk/Owner modes, Hub ACLs and local admin checks remain unchanged.
+
 ### Added
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
