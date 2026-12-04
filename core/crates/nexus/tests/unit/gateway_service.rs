@@ -7,6 +7,58 @@ use nexus::gateway_service::{
     windows_registration_script, windows_runner_script, GatewayServiceBackend, GatewayServiceSpec,
 };
 
+#[cfg(unix)]
+#[test]
+fn unix_npm_gateway_pins_node_from_the_installers_path() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use nexus::gateway_lifecycle::resolve_gateway_installation;
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().unwrap();
+    let gateway_dir = temp.path().join("npm prefix");
+    let node_dir = temp.path().join("version manager");
+    fs::create_dir(&gateway_dir).unwrap();
+    fs::create_dir(&node_dir).unwrap();
+    let gateway = gateway_dir.join("nexus-gateway");
+    let node = node_dir.join("node");
+    fs::write(&gateway, "#!/usr/bin/env node\n").unwrap();
+    fs::write(&node, "fake").unwrap();
+    for path in [&gateway, &node] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for explicit in [None, Some(gateway.clone().into_os_string())] {
+        let path = std::env::join_paths([&gateway_dir, &node_dir]).unwrap();
+        let installation = resolve_gateway_installation(explicit, Some(path), false).unwrap();
+        assert_eq!(installation.executable, node);
+        assert_eq!(installation.args, [gateway.clone().into_os_string()]);
+
+        let spec = GatewayServiceSpec {
+            executable: installation.executable,
+            args: installation.args,
+            home: temp.path().into(),
+            log: temp.path().join("gateway.log"),
+            allow_talk_links: true,
+        };
+        assert!(launchd_plist(&spec).contains(&format!(
+            "<key>ProgramArguments</key><array><string>{}</string><string>{}</string>",
+            node.display(),
+            gateway.display()
+        )));
+        assert!(systemd_unit(&spec).contains(&format!(
+            "ExecStart=\"{}\" \"{}\"",
+            node.display(),
+            gateway.display()
+        )));
+    }
+    let path = std::env::join_paths([&gateway_dir]).unwrap();
+    let missing = resolve_gateway_installation(None, Some(path), false).unwrap_err();
+    assert!(missing
+        .to_string()
+        .contains("requires Node.js on the current PATH"));
+}
+
 #[test]
 fn launchd_restart_after_rewrite_or_explicit_unload_bootstraps_without_second_stop() {
     for previously_loaded in [false, true] {

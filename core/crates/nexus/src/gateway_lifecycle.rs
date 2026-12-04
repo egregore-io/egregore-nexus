@@ -869,7 +869,7 @@ pub fn resolve_gateway_installation_with_exe(
     if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
         let executable = PathBuf::from(explicit);
         if is_runnable_file(&executable, windows) {
-            return Ok(installation_for(executable));
+            return installation_for(executable, path.as_deref(), windows);
         }
         searched.push(format!("NEXUS_GATEWAY_BIN={}", executable.display()));
         return Err(GatewayLifecycleError::not_installed_searched(&searched));
@@ -887,7 +887,7 @@ pub fn resolve_gateway_installation_with_exe(
         &["nexus-gateway"]
     };
     if let Some(candidate) = find_in_path(gateway_names, path.as_deref(), windows) {
-        return Ok(installation_for(candidate));
+        return installation_for(candidate, path.as_deref(), windows);
     }
     searched.push(describe_path_search("nexus-gateway", path.as_deref()));
 
@@ -1003,11 +1003,37 @@ fn absolutize_path(path: PathBuf) -> PathBuf {
     }
 }
 
-fn installation_for(executable: PathBuf) -> GatewayInstallation {
-    GatewayInstallation {
+fn installation_for(
+    executable: PathBuf,
+    path: Option<&OsStr>,
+    windows: bool,
+) -> Result<GatewayInstallation, GatewayLifecycleError> {
+    let executable = absolutize_path(executable);
+    if !windows && is_env_node_launcher(&executable) {
+        let node = find_in_path(&["node"], path, false).ok_or_else(|| {
+            GatewayLifecycleError::lifecycle(format!(
+                "Gateway launcher {} requires Node.js on the current PATH",
+                executable.display(),
+            ))
+        })?;
+        return Ok(GatewayInstallation {
+            executable: absolutize_path(node),
+            args: vec![executable.into_os_string()],
+        });
+    }
+    Ok(GatewayInstallation {
         executable,
         args: Vec::new(),
-    }
+    })
+}
+
+pub(crate) fn is_env_node_launcher(path: &Path) -> bool {
+    const SHEBANG: &[u8] = b"#!/usr/bin/env node\n";
+    let mut header = [0; SHEBANG.len()];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header == SHEBANG
 }
 
 fn is_runnable_file(path: &Path, windows: bool) -> bool {

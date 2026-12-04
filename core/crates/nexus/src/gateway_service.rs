@@ -213,6 +213,10 @@ pub(crate) async fn start_registered_gateway(restart: bool) -> Result<(), Gatewa
         .ensure_daemon_service()
         .await
         .map_err(GatewayLifecycleError::lifecycle)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    backend
+        .refresh_legacy_node_launcher()
+        .map_err(GatewayLifecycleError::lifecycle)?;
     #[cfg(target_os = "linux")]
     backend
         .command_checked(
@@ -266,6 +270,39 @@ impl SystemGatewayServiceBackend {
         Self {
             paths: GatewayPaths::resolve(),
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn refresh_legacy_node_launcher(&mut self) -> Result<(), String> {
+        let Ok(spec) = self.resolve_gateway() else {
+            return Ok(());
+        };
+        let [launcher] = spec.args.as_slice() else {
+            return Ok(());
+        };
+        if !crate::gateway_lifecycle::is_env_node_launcher(Path::new(launcher)) {
+            return Ok(());
+        }
+        let render = if cfg!(target_os = "macos") {
+            launchd_plist
+        } else {
+            systemd_unit
+        };
+        let legacy = GatewayServiceSpec {
+            executable: PathBuf::from(launcher),
+            args: Vec::new(),
+            ..spec.clone()
+        };
+        // Refresh only a previous Nexus-generated definition. Keep edited units
+        // and manager-specific overrides in place.
+        let Ok(current) = fs::read(self.definition_path()) else {
+            return Ok(());
+        };
+        if current == render(&legacy).as_bytes() {
+            self.write_definition(&spec)?;
+            self.enable()?;
+        }
+        Ok(())
     }
 
     fn definition_path(&self) -> PathBuf {
