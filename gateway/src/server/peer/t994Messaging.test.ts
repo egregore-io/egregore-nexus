@@ -173,7 +173,7 @@ describe("T994 linked-node messaging without peer grants", () => {
     const box = await node("box");
     await seedAgent(box.db, "agent_box_claude", "claude");
     await connect(desk, box);
-    const deps = (lane: Node) => ({ db: () => lane.db, canonicalDb: async () => lane.db,
+    const deps = (lane: Node) => ({ db: async () => { throw new Error("legacy read DB must not be queried"); }, canonicalDb: async () => lane.db,
       commands: lane.commands, peerLinks: () => lane.manager, peerBus: () => lane.bridge });
     const sent = await handle({ method: "POST", path: "/api/v1/messages", query: {}, headers: {},
       caller: caller("earl"), body: { to: { verb: "dm", name: "claude@box" }, body: "original human message" },
