@@ -1,4 +1,6 @@
-use nexus_harness_core::{native_harness_program, native_npm_runner, NativeProcessPlatform};
+use nexus_harness_core::{
+    native_harness_program, native_npm_runner, resolve_executable_in_context, NativeProcessPlatform,
+};
 
 #[test]
 fn windows_uses_native_harness_executable_names() {
@@ -43,6 +45,15 @@ fn unix_platforms_use_their_native_path_tokens() {
     assert_eq!(native_harness_program("hermes", platform), Some("hermes"));
     assert_eq!(native_harness_program("agy", platform), Some("agy"));
     assert_eq!(native_npm_runner(platform), "npx");
+}
+
+#[test]
+fn missing_claude_reports_the_separate_install_command() {
+    let program = native_harness_program("claude", NativeProcessPlatform::current()).unwrap();
+    let path = [("PATH".into(), String::new())];
+    let error = resolve_executable_in_context("claude", &[program], &[], None, &path)
+        .expect_err("an empty PATH must not find Claude Code");
+    assert!(error.contains("npm install -g @anthropic-ai/claude-code"));
 }
 
 #[test]

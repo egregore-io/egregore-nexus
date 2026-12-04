@@ -36,9 +36,6 @@
     "@egregore/nexus-cli": "0.2.3",
     "@egregore/nexus-gateway": "0.2.3"
   },
-  "optionalDependencies": {
-    "@anthropic-ai/claude-code": "2.1.336"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/egregore-io/egregore-nexus.git",

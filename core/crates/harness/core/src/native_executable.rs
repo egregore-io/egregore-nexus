@@ -196,6 +196,12 @@ fn missing_executable_message(
     path_unset: bool,
 ) -> String {
     let binary = candidate_names.first().copied().unwrap_or(display_label);
+    let install_hint = match (display_label, binary) {
+        ("claude", "claude" | "claude.exe") => {
+            "install Claude Code with `npm install -g @anthropic-ai/claude-code` (Node.js 22+) and ensure `claude` is on PATH".into()
+        }
+        _ => format!("install `{binary}` on PATH"),
+    };
     let override_hint = if override_env_keys.is_empty() {
         String::new()
     } else {
@@ -206,11 +212,11 @@ fn missing_executable_message(
     };
     if path_unset {
         format!(
-            "{display_label} executable `{binary}` could not be resolved because PATH is unset; install `{binary}` on PATH{override_hint}"
+            "{display_label} executable `{binary}` could not be resolved because PATH is unset; {install_hint}{override_hint}"
         )
     } else {
         format!(
-            "{display_label} executable `{binary}` was not found on PATH; install `{binary}` on PATH{override_hint}"
+            "{display_label} executable `{binary}` was not found on PATH; {install_hint}{override_hint}"
         )
     }
 }

@@ -74,7 +74,10 @@ test(
           name: "@egregore/nexus",
           tarballs: [cliTarball, gatewayTarball, nexusTarball],
           launcher: "node_modules/@egregore/nexus/bin/nexus.mjs",
-          absent: [],
+          absent: [
+            "node_modules/@anthropic-ai/claude-code",
+            "node_modules/@egregore/nexus/node_modules/@anthropic-ai/claude-code",
+          ],
         },
       ];
 
