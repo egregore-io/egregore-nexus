@@ -24,7 +24,9 @@ const WORKSPACE_NAMES = new Set(
     return match[1];
   }),
 );
+const PLATFORM_MANIFESTS = ["linux-x64-gnu", "linux-arm64-gnu", "darwin-x64", "darwin-arm64", "win32-x64-msvc"].map(target => `packages/nexus-cli-${target}/package.json`);
 const VERSION_FILES = [
+  ...PLATFORM_MANIFESTS,
   "core/Cargo.toml",
   "core/Cargo.lock",
   "gateway/package.json",
@@ -82,6 +84,7 @@ function fixture() {
   );
 
   for (const relative of [
+    ...PLATFORM_MANIFESTS,
     "gateway/package.json",
     "gateway/gateway/package.json",
     "gateway/webconsole/package.json",
@@ -91,6 +94,9 @@ function fixture() {
     const path = join(root, relative);
     const manifest = JSON.parse(readFileSync(path, "utf8"));
     manifest.version = "0.1.4";
+    if (relative === "packages/nexus-cli/package.json") {
+      for (const name of Object.keys(manifest.optionalDependencies ?? {})) manifest.optionalDependencies[name] = "0.1.4";
+    }
     for (const dependency of ["@egregore/nexus-cli", "@egregore/nexus-gateway"]) {
       if (manifest.dependencies?.[dependency]) manifest.dependencies[dependency] = "0.1.4";
     }
@@ -100,7 +106,7 @@ function fixture() {
   writeFileSync(
     pnpmLockPath,
     readFileSync(pnpmLockPath, "utf8").replace(
-      /('@egregore\/nexus-cli':\n\s+specifier: )[^\n]+/,
+      /('@egregore\/nexus-cli(?:-[a-z0-9-]+)?':\n\s+specifier: )[^\n]+/g,
       (_match, prefix) => `${prefix}0.1.4`,
     ),
   );
@@ -129,6 +135,13 @@ function json(root, relative) {
 }
 
 function assertSynchronized(root) {
+  const cli = json(root, "packages/nexus-cli/package.json");
+  for (const file of PLATFORM_MANIFESTS) {
+    const platform = json(root, file);
+    assert.equal(platform.version, "0.1.5");
+    assert.equal(cli.optionalDependencies[platform.name], "0.1.5");
+  }
+
   const cargo = readFileSync(join(root, "core/Cargo.toml"), "utf8");
   assert.match(cargo, /\[workspace\.package\]\nversion = "0\.1\.5"/);
   assert.doesNotMatch(cargo, /path = "[^"]+", version = "=0\.1\.0"/);
@@ -139,6 +152,7 @@ function assertSynchronized(root) {
   assert.match(lock, /name = "nexus-acceptance"\nversion = "0\.1\.5"/);
 
   for (const relative of [
+    ...PLATFORM_MANIFESTS,
     "gateway/package.json",
     "gateway/gateway/package.json",
     "gateway/webconsole/package.json",
@@ -155,6 +169,11 @@ function assertSynchronized(root) {
     readFileSync(join(root, "gateway/pnpm-lock.yaml"), "utf8"),
     /'@egregore\/nexus-cli':\n\s+specifier: 0\.1\.5/,
   );
+  for (const file of PLATFORM_MANIFESTS) {
+    const name = json(root, file).name;
+    assert.match(readFileSync(join(root, "gateway/pnpm-lock.yaml"), "utf8"),
+      new RegExp(`'${name}':\\n\\s+specifier: 0\\.1\\.5`));
+  }
 }
 
 function assertBuildBoundaries() {

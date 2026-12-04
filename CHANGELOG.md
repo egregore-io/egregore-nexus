@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Install only the matching native CLI/daemon package through exact-version npm optional
+  dependencies instead of downloading all five platforms. Preserve the native path used by
+  existing services and the 0.2.3 updater; verify platform, version and binary digest before use.
+
 - Repair existing macOS LaunchAgent and Linux systemd definitions on the first ordinary command
   after an npm upgrade, including edited service paths. Pin the Gateway's installed Node/script
   and wait for real daemon IPC readiness before completing restarts or update verification.
@@ -13,8 +17,8 @@
   sharing this protocol remain compatible.
 
 - On Linux without a systemd user manager, the complete npm package starts the daemon and Gateway
-  on first launch. Global npm install configures new Bash and Zsh terminals and installs the official
-  Claude Code npm package as an optional fallback.
+  on first launch. Global npm install configures new Bash and Zsh terminals. Harness executables, including
+  Claude Code, are installed separately.
 
 - Linked-node DMs, replies and shared-thread messaging no longer require peer grants. Own
   invites establish approved links directly; grant administration and launch sharing flags

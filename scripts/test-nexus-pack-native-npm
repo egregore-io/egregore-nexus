@@ -105,6 +105,7 @@ pack_with_evidence() {
   local target=$2
   local binary=$3
   local output=$4
+  shift 4
   local digest
   digest=$(sha256sum -- "$binary" | cut -d' ' -f1)
   PATH="$tools" NEXUS_TEST_TOOL_LOG="$TMP/tool.log" \
@@ -113,7 +114,7 @@ pack_with_evidence() {
       --binary "$binary" \
       --output "$output" \
       --version-output "nexus ${VERSION}" \
-      --expected-sha256 "$digest"
+      --expected-sha256 "$digest" "$@"
 }
 
 printf '%s\n' \
@@ -370,8 +371,126 @@ for version_case in suffix multiline; do
   test ! -e "$TMP/version-${version_case}-pack/native/win32-x64-msvc/nexus.exe"
 done
 
+# The opt-in platform package stage shares every native sanitization gate above.
+# Cross-host fixtures remain inert bytes; only the injected native binary tools run.
+make_base_tools "$TMP/linux-tools"
+write_uname "$TMP/linux-tools" Linux
+for strip_tool in strip llvm-strip; do
+  cat >"$TMP/linux-tools/$strip_tool" <<'SH'
+#!/usr/bin/env sh
+printf 'linux-strip %s\n' "$*" >>"$NEXUS_TEST_TOOL_LOG"
+for candidate do staged=$candidate; done
+printf '%s\n' 'ELF-SANITIZED' >"$staged"
+SH
+  chmod +x "$TMP/linux-tools/$strip_tool"
+done
+for objcopy_tool in objcopy llvm-objcopy; do
+  cat >"$TMP/linux-tools/$objcopy_tool" <<'SH'
+#!/usr/bin/env sh
+printf 'linux-objcopy %s\n' "$*" >>"$NEXUS_TEST_TOOL_LOG"
+SH
+  chmod +x "$TMP/linux-tools/$objcopy_tool"
+done
+for readelf_tool in readelf llvm-readelf; do
+  cat >"$TMP/linux-tools/$readelf_tool" <<'SH'
+#!/usr/bin/env sh
+printf 'linux-readelf %s\n' "$*" >>"$NEXUS_TEST_TOOL_LOG"
+printf '%s\n' ' [ 1] .text PROGBITS'
+SH
+  chmod +x "$TMP/linux-tools/$readelf_tool"
+done
+printf '%s\n' 'ELF-RUST_SYMBOL /home/private-builder/Projects/egregore-nexus' >"$TMP/linux-fixture"
+
+for target in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64 win32-x64-msvc; do
+  case "$target" in
+    linux-*) tools="$TMP/linux-tools"; binary="$TMP/linux-fixture" ;;
+    darwin-x64) tools="$TMP/apple-tools"; binary="$TMP/darwin-x64" ;;
+    darwin-arm64) tools="$TMP/llvm-tools"; binary="$TMP/darwin-arm64" ;;
+    win32-*) tools="$TMP/missing-tools"; binary="$TMP/nexus.exe" ;;
+  esac
+  original_sha=$(sha256sum -- "$binary" | cut -d' ' -f1)
+  : >"$TMP/tool.log"; rm -f "$TMP/tool.log.signed"
+  package="$TMP/platform-$target"
+  staged=$(NEXUS_TEST_APPLE_TOOLS="$TMP/apple-xcode" pack_with_evidence \
+    "$tools" "$target" "$binary" "$package" --platform-package)
+  test "$(sha256sum -- "$binary" | cut -d' ' -f1)" = "$original_sha"
+  node --input-type=module - "$package" "$staged" "$target" "$VERSION" "$original_sha" <<'JS'
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+const [root, staged, target, version, original] = process.argv.slice(2);
+const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const integrity = JSON.parse(readFileSync(join(root, "integrity.json"), "utf8"));
+const executable = target.startsWith("win32-") ? "nexus.exe" : "nexus";
+const bytes = readFileSync(join(root, "bin", executable));
+const digest = createHash("sha256").update(bytes).digest("hex");
+assert.equal(staged, resolve(root, "bin", executable));
+assert.equal(manifest.name, `@egregore/nexus-cli-${target}`);
+assert.equal(manifest.version, version);
+assert.deepEqual(manifest.os, [target.split("-")[0]]);
+assert.deepEqual(manifest.cpu, [target.split("-")[1]]);
+assert.deepEqual(manifest.libc, target.startsWith("linux-") ? ["glibc"] : undefined);
+assert.deepEqual(manifest.files, [`bin/${executable}`, "integrity.json"]);
+for (const field of ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"]) {
+  assert.equal(Object.hasOwn(manifest, field), false, field);
+}
+assert.deepEqual(integrity, { version, target, sha256: digest });
+assert.match(integrity.sha256, /^[a-f0-9]{64}$/);
+assert.deepEqual(readdirSync(root).sort(), ["LICENSE", "README.md", "bin", "integrity.json", "package.json"]);
+assert.deepEqual(readdirSync(join(root, "bin")), [executable]);
+assert.match(readFileSync(join(root, "LICENSE"), "utf8"), /Apache License/);
+if (process.platform !== "win32") assert.equal(statSync(staged).mode & 0o777, 0o755);
+if (target.startsWith("linux-")) assert.equal(bytes.toString(), "ELF-SANITIZED\n");
+if (target.startsWith("darwin-")) assert.equal(bytes.toString(), "MACHO-SANITIZED\n");
+if (target.startsWith("win32-")) assert.equal(digest, original);
+else assert.notEqual(digest, original, "metadata must hash final sanitized bytes, not evidence input");
+JS
+  case "$target" in
+    linux-*) grep -Fq 'linux-strip --strip-all' "$TMP/tool.log"; grep -Fq 'linux-objcopy --remove-section=.comment' "$TMP/tool.log" ;;
+    darwin-x64) grep -Fq 'codesign --force --sign - --timestamp=none' "$TMP/tool.log" ;;
+    darwin-arm64) grep -Fq 'llvm-strip --strip-all' "$TMP/tool.log" ;;
+  esac
+done
+
+# Refuse a dirty package assembly rather than mixing unrelated or facade files into it.
+cp "$TMP/platform-win32-x64-msvc/integrity.json" "$TMP/platform-integrity.before"
+if pack_with_evidence "$TMP/missing-tools" win32-x64-msvc "$TMP/nexus.exe" \
+  "$TMP/platform-win32-x64-msvc" --platform-package >"$TMP/platform-dirty.out" 2>"$TMP/platform-dirty.err"; then
+  echo "platform package staging must refuse a nonempty output" >&2; exit 1
+fi
+grep -Fq 'output must be absent or empty' "$TMP/platform-dirty.err"
+cmp "$TMP/platform-integrity.before" "$TMP/platform-win32-x64-msvc/integrity.json"
+
+# Version/SHA and byte-inspection refusals must occur before a platform assembly is created.
+for refusal in version sha private; do
+  candidate="$TMP/platform-refusal-$refusal.exe"
+  cp "$TMP/nexus.exe" "$candidate"
+  version_output="nexus $VERSION"
+  if [ "$refusal" = private ]; then printf '%s\n' 'MZ /Users/private-builder/Projects/private' >"$candidate"; fi
+  digest=$(sha256sum -- "$candidate" | cut -d' ' -f1)
+  if [ "$refusal" = sha ]; then digest=$(printf '%064d' 0); fi
+  if [ "$refusal" = version ]; then version_output="$version_output unexpected"; fi
+  if PATH="$TMP/missing-tools" "$ROOT/scripts/nexus-pack-native-npm" \
+    --platform-package --target win32-x64-msvc --binary "$candidate" \
+    --output "$TMP/platform-refusal-$refusal" --version-output "$version_output" --expected-sha256 "$digest" \
+    >"$TMP/platform-refusal-$refusal.out" 2>"$TMP/platform-refusal-$refusal.err"; then
+    echo "platform package $refusal failure must refuse staging" >&2; exit 1
+  fi
+  test ! -e "$TMP/platform-refusal-$refusal"
+done
+
+: >"$TMP/tool.log"; rm -f "$TMP/tool.log.signed"
+if NEXUS_TEST_SIGN_MODE=sign-fail NEXUS_TEST_APPLE_TOOLS="$TMP/apple-xcode" pack_with_evidence \
+  "$TMP/sign-sign-fail-tools" darwin-x64 "$TMP/darwin-x64" "$TMP/platform-bad-signature" --platform-package \
+  >"$TMP/platform-bad-signature.out" 2>"$TMP/platform-bad-signature.err"; then
+  echo "platform package signing failure must refuse staging" >&2; exit 1
+fi
+grep -Fq 'ad-hoc signature' "$TMP/platform-bad-signature.err"
+test ! -e "$TMP/platform-bad-signature"
+
 # The focused failure-contract suite is a required native artifact CI gate.
 grep -Fq 'scripts/test-nexus-pack-native-npm' \
   "$ROOT/.github/workflows/npm-native-artifacts.yml"
 
-echo "native npm Mach-O packaging fixtures: PASS"
+echo "native npm packaging and platform package fixtures: PASS"

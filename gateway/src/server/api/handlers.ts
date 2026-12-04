@@ -182,7 +182,7 @@ import {
   removeTransportSecret,
   setTransportSecret,
 } from "@server/transport/secrets";
-import { canObserveAgentSession } from "../../routes/api/agui.observe";
+import { canObserveAgentSession } from "../httpApi/agui.observe";
 
 /** Maximum time an authorized read may wait for its best-effort human delivery receipt. */
 const HUMAN_READ_RECEIPT_TIMEOUT_MS = 250;

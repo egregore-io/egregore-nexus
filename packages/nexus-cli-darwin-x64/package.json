@@ -1,0 +1,29 @@
+{
+  "name": "@egregore/nexus-cli-darwin-x64",
+  "version": "0.2.4",
+  "private": false,
+  "license": "Apache-2.0",
+  "description": "Egregore Nexus native CLI and daemon binary for darwin-x64.",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/nexus",
+    "integrity.json"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egregore-io/egregore-nexus.git",
+    "directory": "packages/nexus-cli-darwin-x64"
+  },
+  "homepage": "https://github.com/egregore-io/egregore-nexus#readme",
+  "bugs": {
+    "url": "https://github.com/egregore-io/egregore-nexus/issues"
+  }
+}

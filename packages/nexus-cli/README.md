@@ -21,3 +21,9 @@ does not download the missing Gateway/Webconsole. Scripts and agent sessions do 
 
 `nexus update` updates only this managed CLI/daemon installation. Gateway and Webconsole commands
 remain discoverable but report that their package is unavailable.
+
+Npm installs only the matching exact-version native optional dependency. Keep optional dependencies
+enabled. The package verifies the selected binary and materializes its historical native pathname
+for existing updater and service definitions. A fresh `--ignore-scripts` install resolves the
+optional package directly. Missing or damaged binaries fail with reinstall guidance; there is no
+automatic Cargo or all-platform download fallback. `NEXUS_NATIVE_BIN` remains an explicit override.

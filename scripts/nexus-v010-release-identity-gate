@@ -134,13 +134,27 @@ for relative in public_npm:
         failures.append(f"{relative} is not explicitly public")
 
 cli_manifest = json.loads((root / "packages/nexus-cli/package.json").read_text(encoding="utf-8"))
-if cli_manifest.get("optionalDependencies"):
-    failures.append("@egregore/nexus-cli must not publish platform implementation packages")
-if "native" not in cli_manifest.get("files", []):
-    failures.append("@egregore/nexus-cli does not include embedded native binaries")
+expected_optional = {f"@egregore/nexus-cli-{target}": version for target in native_targets}
+if cli_manifest.get("optionalDependencies") != expected_optional:
+    failures.append("@egregore/nexus-cli must exactly pin all five native optional packages")
+if "native" in cli_manifest.get("files", []):
+    failures.append("@egregore/nexus-cli must not bundle native binaries")
 for target in native_targets:
-    if (root / f"packages/nexus-cli-{target}").exists():
-        failures.append(f"separate native npm package still exists: {target}")
+    relative = f"packages/nexus-cli-{target}/package.json"
+    manifest = json.loads((root / relative).read_text(encoding="utf-8"))
+    platform, cpu = target.split("-")[:2]
+    if manifest.get("name") != f"@egregore/nexus-cli-{target}" or manifest.get("version") != version:
+        failures.append(f"{relative}: platform name/version drift")
+    if manifest.get("os") != [platform] or manifest.get("cpu") != [cpu]:
+        failures.append(f"{relative}: platform selector drift")
+    if platform == "linux" and manifest.get("libc") != ["glibc"]:
+        failures.append(f"{relative}: glibc selector is required")
+    if manifest.get("scripts") or manifest.get("dependencies") or manifest.get("optionalDependencies"):
+        failures.append(f"{relative}: native package must be binary-only without install hooks")
+    if manifest.get("private") or manifest.get("publishConfig", {}).get("access") != "public":
+        failures.append(f"{relative}: platform package must be explicitly public")
+    if manifest.get("license") != "Apache-2.0" or manifest.get("files") != ["bin/nexus.exe" if platform == "win32" else "bin/nexus", "integrity.json"]:
+        failures.append(f"{relative}: platform package file/license contract drift")
 
 gateway_manifest = json.loads((root / "gateway/package.json").read_text(encoding="utf-8"))
 if gateway_manifest.get("dependencies", {}).get("@egregore/nexus-cli") != version:

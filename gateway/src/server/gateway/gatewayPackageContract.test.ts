@@ -21,9 +21,17 @@ describe("public gateway package contract", () => {
     expect(manifest.bin?.["nexus-link"]).toBe("scripts/nexus-link.mjs");
     expect(manifest.bin?.["nexus-webui"]).toBe("webconsole/bin/nexus-webui.mjs");
     expect(manifest.dependencies?.["@egregore/nexus-cli"]).toBe(version);
+    expect(Object.keys(manifest.dependencies)).toEqual(["@egregore/nexus-cli"]);
+    expect(manifest.optionalDependencies).toEqual(Object.fromEntries([
+      "linux-x64-gnu", "linux-arm64-gnu", "darwin-x64", "darwin-arm64", "win32-x64-msvc",
+    ].map(target => [`@libsql/${target}`, "0.5.29"])));
+    for (const dependency of ["react", "@tanstack/react-router", "@libsql/client", "libsql", "ws", "zod"]) {
+      expect(manifest.devDependencies[dependency]).toBeDefined();
+    }
     expect(manifest.files).toEqual([
-      "scripts/sqlite-worker.mjs",
       "dist-gateway/headless.mjs",
+      "dist-gateway/sqlite-worker.mjs",
+      "dist-gateway/THIRD_PARTY_NOTICES.txt",
       "scripts/gateway-serve-impl.mjs",
       "scripts/gateway-serve.mjs",
       "scripts/nexus-gateway.mjs",
@@ -34,7 +42,7 @@ describe("public gateway package contract", () => {
       "webconsole/dist",
     ]);
     expect(manifest.scripts?.prepack).toContain("webconsole:build");
-    expect(manifest.scripts?.["build:gateway-package"]).toContain("esbuild");
+    expect(manifest.scripts?.["build:gateway-package"]).toContain("scripts/build-gateway-package.mjs");
 
     const bin = join(root, manifest.bin["nexus-gateway"]);
     await access(bin, constants.X_OK);
