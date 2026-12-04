@@ -372,7 +372,82 @@ impl Store {
         if self.object_exists("table", "agent_runtimes").await? {
             self.upgrade_model_report(MigrationFault::None).await?;
         }
+        if self.object_exists("table", "agents").await? {
+            self.ensure_agent_metadata_revision_column().await?;
+        }
+        self.normalize_legacy_harness_token().await?;
         self.ensure_ephemeral_stream_schema().await
+    }
+
+    /// Upgrade prototype launch tokens without rewriting native ids, sidecars or
+    /// historical JSON. Optional tables cover full, identity and transport stores.
+    /// A provider-key collision rolls back every field; it never merges owners.
+    async fn normalize_legacy_harness_token(&self) -> Result<(), NexusError> {
+        let tx = self.begin_write_txn("canonical_harness_token").await?;
+        let mut rows_migrated = 0;
+        for (table, column) in [
+            ("sessions", "agent"),
+            ("agents", "default_harness"),
+            ("agent_runtimes", "harness"),
+            ("identity_sessions", "harness"),
+            ("initial_prompt_deliveries", "harness"),
+            ("transcript_archive", "harness"),
+            ("native_thread_bindings", "provider"),
+        ] {
+            let exists = {
+                let mut rows = tx
+                    .query(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        libsql::params![table],
+                    )
+                    .await?;
+                rows.next().await.map_err(store_err)?.is_some()
+            };
+            if !exists {
+                continue;
+            }
+            let kind_filter = if table == "native_thread_bindings" {
+                " AND kind = 'harness'"
+            } else {
+                ""
+            };
+            // Identifiers are the fixed schema names above, never caller input.
+            let sql = format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2{kind_filter}");
+            match tx
+                .execute(&sql, libsql::params!["agy", "antigravity"])
+                .await
+            {
+                Ok(changed) => rows_migrated += changed,
+                Err(error) => return rollback_error(tx, error).await,
+            }
+        }
+        tx.commit().await?;
+        if rows_migrated > 0 {
+            // Startup defaults to ERROR-only tracing. Keep this breaking-token
+            // upgrade visible there too, without emitting two notices when INFO is on.
+            if tracing::enabled!(tracing::Level::INFO) {
+                tracing::info!(
+                    rows_migrated,
+                    "migrated harness token antigravity to agy; manual reversal is documented in docs/adding-a-harness.md"
+                );
+            } else {
+                eprintln!("nexus-store: migrated {rows_migrated} harness-token rows antigravity to agy; manual reversal is documented in docs/adding-a-harness.md");
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_agent_metadata_revision_column(&self) -> Result<(), NexusError> {
+        if !self.column_exists("agents", "metadata_revision").await? {
+            self.conn
+                .execute(
+                    "ALTER TABLE agents ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0",
+                    (),
+                )
+                .await
+                .map_err(store_err)?;
+        }
+        Ok(())
     }
 
     async fn validate_model_report_schema(&self) -> Result<(), NexusError> {
@@ -1050,7 +1125,7 @@ pub async fn migrate_identity_with_fault(
         .to_str()
         .ok_or_else(|| NexusError::Invalid("identity database path is not valid UTF-8".into()))?;
     let store = Store::open(location).await?;
-    match store.schema_marker().await? {
+    let result = match store.schema_marker().await? {
         Some(marker) if marker == IDENTITY_SCHEMA_NAME => {
             store.validate_legacy_identity_schema().await?;
             store.upgrade_identity_provider(fault).await?;
@@ -1083,7 +1158,12 @@ pub async fn migrate_identity_with_fault(
         }
         Some(marker) => Err(unsupported_schema(&marker)),
         None => Err(unsupported_schema("missing identity schema marker")),
+    };
+    result?;
+    if fault == MigrationFault::None && store.object_exists("table", "agents").await? {
+        store.ensure_agent_metadata_revision_column().await?;
     }
+    Ok(())
 }
 
 /// One validator for ordinary reopen and transactional upgrade; consumes both schema cursors

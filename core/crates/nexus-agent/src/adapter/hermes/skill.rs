@@ -210,6 +210,581 @@ pub fn write_hermes_mcp_config(ctx: &LaunchCtx) {
     }
 }
 
+fn ctx_env_value<'a>(ctx: &'a LaunchCtx, key: &str) -> Option<&'a str> {
+    ctx.env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn safe_hermes_dir_component(raw: &str) -> String {
+    let safe: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "session".to_string()
+    } else {
+        safe
+    }
+}
+
+const HERMES_SOURCE_LINKED_FILES: &[&str] = &[".env", "auth.json", "auth.lock", "state.db"];
+
+fn homes_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.exists() && b.exists() {
+        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            return ca == cb;
+        }
+    }
+    false
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "refusing symlink or non-directory at {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("create isolated Hermes ACP home {dir:?}: {e}"))?;
+        }
+        Err(err) => {
+            return Err(format!("inspect Hermes ACP directory {dir:?}: {err}"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 Hermes ACP directory {dir:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn reject_existing_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing symlink or non-regular file at {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("inspect Hermes path {}: {err}", path.display())),
+    }
+}
+
+fn resolve_source_hermes_home(ctx: &LaunchCtx) -> PathBuf {
+    if let Some(h) = ctx_env_value(ctx, "NEXUS_HERMES_SOURCE_HOME")
+        .or_else(|| ctx_env_value(ctx, "HERMES_HOME"))
+    {
+        return PathBuf::from(h);
+    }
+    if let Ok(h) = std::env::var("NEXUS_HERMES_SOURCE_HOME") {
+        if !h.trim().is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    if let Ok(h) = std::env::var("HERMES_HOME") {
+        if !h.trim().is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    if let Some(home) = ctx_env_value(ctx, "HOME") {
+        return Path::new(home).join(".hermes");
+    }
+    hermes_home()
+}
+
+/// Write an isolated launch-local `config.yaml` under `isolated_home` copying only non-`mcp_servers`
+/// top-level keys from `source_home/config.yaml` (if present) and configuring strictly the single
+/// `mcp_servers.nexus` entry (`<nexus_exe> mcp-proxy`, `enabled: true`).
+///
+/// Never mutates `source_home/config.yaml` (`~/.hermes/config.yaml`), rejects symlinks at
+/// `isolated_home/config.yaml`, enforces `0700` on `isolated_home` and `0600` on `config.yaml`,
+/// and writes zero tokens.
+pub fn write_isolated_hermes_acp_config(
+    source_home: Option<&Path>,
+    isolated_home: &Path,
+    nexus_exe: &str,
+) -> Result<(), String> {
+    if let Some(source) = source_home {
+        if homes_refer_to_same_dir(source, isolated_home) {
+            return Err(format!(
+                "isolated Hermes ACP home {} must not equal source home {}",
+                isolated_home.display(),
+                source.display()
+            ));
+        }
+    }
+    ensure_private_dir(isolated_home)?;
+
+    let mut root = serde_yaml::Mapping::new();
+    if let Some(source) = source_home {
+        let source_cfg = source.join("config.yaml");
+        if source_cfg.is_file() {
+            let raw = std::fs::read_to_string(&source_cfg)
+                .map_err(|e| format!("read source Hermes config.yaml {source_cfg:?}: {e}"))?;
+            if !raw.trim().is_empty() {
+                let parsed: serde_yaml::Value = serde_yaml::from_str(&raw)
+                    .map_err(|e| format!("parse source Hermes config.yaml {source_cfg:?}: {e}"))?;
+                if let Some(mapping) = parsed.as_mapping() {
+                    for (k, v) in mapping {
+                        if k.as_str() == Some("mcp_servers") {
+                            continue;
+                        }
+                        root.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let nexus_entry = serde_yaml::to_value(serde_json::json!({
+        "command": nexus_exe,
+        "args": ["mcp-proxy"],
+        "enabled": true,
+    }))
+    .map_err(|e| format!("build Hermes mcp_servers.nexus YAML: {e}"))?;
+    let mut servers = serde_yaml::Mapping::new();
+    servers.insert(
+        serde_yaml::Value::String(nexus_common::MCP_HUB_ENTRY_NAME.to_string()),
+        nexus_entry,
+    );
+    root.insert(
+        serde_yaml::Value::String("mcp_servers".to_string()),
+        serde_yaml::Value::Mapping(servers),
+    );
+
+    let rendered = serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
+        .map_err(|e| format!("serialize isolated Hermes config.yaml: {e}"))?;
+    let cfg_path = isolated_home.join("config.yaml");
+    reject_existing_symlink(&cfg_path)?;
+    nexus_common::write_private_file_atomic(&cfg_path, rendered.trim_start_matches("---\n"))
+        .map_err(|e| format!("write isolated Hermes config.yaml {cfg_path:?}: {e}"))?;
+    Ok(())
+}
+
+/// Preserve live source-home credentials (`.env`, `auth.json`, `auth.lock`) and native session
+/// database (`state.db`) inside `isolated_home` via symlinks without duplicating secrets on disk
+/// or mutating source files.
+///
+/// Matches installed Hermes `hermes_cli/auth.py::_auth_lock_path()` (`auth.json` -> `auth.lock`).
+/// When `source_home/auth.json` exists and `source_home/auth.lock` has not yet been created,
+/// atomically initializes `source_home/auth.lock` (`0600`) so multiple isolated homes share the
+/// exact same lock inode from the first refresh onward.
+///
+/// Never overwrites an existing regular file at `isolated_home/state.db` (so an already-created
+/// isolated DB is never clobbered), while refreshing stale symlinks to point at `source_home`.
+pub fn link_source_hermes_state_and_auth(
+    source_home: &Path,
+    isolated_home: &Path,
+) -> Result<(), String> {
+    if homes_refer_to_same_dir(source_home, isolated_home) {
+        return Err(format!(
+            "isolated Hermes ACP home {} must not equal source home {}",
+            isolated_home.display(),
+            source_home.display()
+        ));
+    }
+    ensure_private_dir(isolated_home)?;
+
+    #[cfg(not(unix))]
+    {
+        for name in HERMES_SOURCE_LINKED_FILES {
+            let source_path = source_home.join(name);
+            match std::fs::symlink_metadata(&source_path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "Hermes ACP source-home state/credential preservation ({}) requires Unix symlink support",
+                        source_path.display()
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "inspect Hermes source file {}: {err}",
+                        source_path.display()
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let abs_source_home = if source_home.is_absolute() {
+            source_home.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| {
+                    format!("resolve current working directory for Hermes source home: {e}")
+                })?
+                .join(source_home)
+        };
+        // If `auth.json` exists in `source_home`, ensure `auth.lock` exists there too (mode 0600)
+        // so concurrent isolated homes always lock the shared source `auth.lock` inode.
+        if abs_source_home.join("auth.json").exists() {
+            let lock_path = abs_source_home.join("auth.lock");
+            if let Err(err) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&lock_path)
+            {
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!(
+                        "initialize shared Hermes auth.lock {}: {err}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+        for name in HERMES_SOURCE_LINKED_FILES {
+            let source_path = abs_source_home.join(name);
+            let source_meta = match std::fs::symlink_metadata(&source_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "inspect Hermes source file {}: {err}",
+                        source_path.display()
+                    ));
+                }
+            };
+            if !(source_meta.file_type().is_file() || source_meta.file_type().is_symlink()) {
+                continue;
+            }
+
+            let dest_path = isolated_home.join(name);
+            match std::fs::symlink_metadata(&dest_path) {
+                Ok(dest_meta) => {
+                    if dest_meta.file_type().is_symlink() {
+                        if let Ok(existing_target) = std::fs::read_link(&dest_path) {
+                            if existing_target == source_path {
+                                continue;
+                            }
+                        }
+                        std::fs::remove_file(&dest_path).map_err(|e| {
+                            format!(
+                                "replace stale Hermes symlink {}: {e}",
+                                dest_path.display()
+                            )
+                        })?;
+                    } else if dest_meta.file_type().is_file() {
+                        // Never overwrite an existing regular file (e.g. an already-created
+                        // isolated state.db).
+                        continue;
+                    } else {
+                        return Err(format!(
+                            "refusing non-regular file at Hermes destination {}",
+                            dest_path.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "inspect Hermes destination {}: {err}",
+                        dest_path.display()
+                    ));
+                }
+            }
+
+            std::os::unix::fs::symlink(&source_path, &dest_path).map_err(|e| {
+                format!(
+                    "symlink Hermes {} -> {}: {e}",
+                    dest_path.display(),
+                    source_path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Prepare a launch-local isolated `HERMES_HOME` for headless Hermes ACP with `mcp_hub`.
+///
+/// Copies only non-`mcp_servers` top-level keys from the source `HERMES_HOME/config.yaml` (if
+/// present), writes strictly `mcp_servers.nexus` (`<nexus_exe> mcp-proxy`), preserves live
+/// source-home `.env`, `auth.json`, `.auth.lock`, and `state.db` via symlinks, installs the
+/// `nexus-bus` skill inside the isolated directory, and NEVER touches `$HOME/.hermes/config.yaml`.
+pub fn prepare_isolated_hermes_acp_home(
+    ctx: &LaunchCtx,
+    hub: &nexus_common::McpHubLaunchConfig,
+    nexus_exe: &str,
+) -> Result<PathBuf, String> {
+    hub.validate()?;
+    let source_home = resolve_source_hermes_home(ctx);
+    let id_hint = ctx_env_value(ctx, "NEXUS_SESSION_ID")
+        .or_else(|| ctx_env_value(ctx, "NEXUS_AGENT_ID"))
+        .or(ctx.bus_name.as_deref())
+        .map(safe_hermes_dir_component)
+        .unwrap_or_else(|| format!("acp-{}", std::process::id()));
+    let mut isolated_home = if let Some(nexus_home) = ctx_env_value(ctx, "NEXUS_HOME") {
+        PathBuf::from(nexus_home).join("hermes-acp").join(&id_hint)
+    } else {
+        std::env::temp_dir().join("nexus-hermes-acp").join(&id_hint)
+    };
+    if homes_refer_to_same_dir(&source_home, &isolated_home) {
+        isolated_home = isolated_home.join("nexus-acp-isolated");
+    }
+
+    write_isolated_hermes_acp_config(Some(&source_home), &isolated_home, nexus_exe)?;
+    link_source_hermes_state_and_auth(&source_home, &isolated_home)?;
+
+    if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL") && !env_flag("NEXUS_SKIP_AGENT_SKILL_INSTALL")
+    {
+        let _ = install_bus_skill_in_home(&isolated_home);
+    }
+    if let Some(cwd) = &ctx.cwd {
+        if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
+            && !env_flag("NEXUS_SKIP_AGENT_HOOK_INSTALL")
+        {
+            write_script(cwd);
+        }
+    }
+    Ok(isolated_home)
+}
+
+fn resolve_existing_hermes_managed_dir(ctx: &LaunchCtx) -> Option<PathBuf> {
+    if let Some(dir) = ctx_env_value(ctx, "HERMES_MANAGED_DIR") {
+        let p = PathBuf::from(dir);
+        return p.is_dir().then_some(p);
+    }
+    if let Ok(dir) = std::env::var("HERMES_MANAGED_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return p.is_dir().then_some(p);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let default_managed = Path::new("/etc/hermes");
+        if default_managed.is_dir() {
+            return Some(default_managed.to_path_buf());
+        }
+    }
+    None
+}
+
+fn yaml_deep_merge(base: &mut serde_yaml::Mapping, overlay: serde_yaml::Mapping) {
+    for (k, v) in overlay {
+        match (base.get_mut(&k), v) {
+            (
+                Some(serde_yaml::Value::Mapping(base_map)),
+                serde_yaml::Value::Mapping(overlay_map),
+            ) => {
+                yaml_deep_merge(base_map, overlay_map);
+            }
+            (_, other) => {
+                base.insert(k, other);
+            }
+        }
+    }
+}
+
+/// Write a launch-local `HERMES_MANAGED_DIR/config.yaml` leaf overlay that suppresses migrated
+/// global MCP servers (`enabled: false`) and registers `mcp_servers.nexus` (`<nexus_exe> mcp-proxy`
+/// with `${NEXUS_MCP_URL}` / `${NEXUS_MCP_TOKEN}` runtime env expansion — zero raw tokens on disk),
+/// while preserving any pre-existing effective managed policy (`config.yaml` and read-only `.env`).
+///
+/// Leaves `HERMES_HOME` untouched so `.env`, `auth.json`, `auth.lock`, `state.db`, plugins, and
+/// `~/.hermes/config.yaml` remain 100% native and unmutated.
+pub fn write_hermes_acp_managed_overlay(
+    existing_managed_dir: Option<&Path>,
+    overlay_dir: &Path,
+    hub: &nexus_common::McpHubLaunchConfig,
+    nexus_exe: &str,
+) -> Result<(), String> {
+    hub.validate()?;
+    if let Some(existing) = existing_managed_dir {
+        if homes_refer_to_same_dir(existing, overlay_dir) {
+            return Err(format!(
+                "Hermes ACP managed overlay dir {} must not equal existing managed dir {}",
+                overlay_dir.display(),
+                existing.display()
+            ));
+        }
+    }
+    ensure_private_dir(overlay_dir)?;
+
+    let mut root = serde_yaml::Mapping::new();
+    if let Some(existing) = existing_managed_dir {
+        let existing_cfg = existing.join("config.yaml");
+        if existing_cfg.is_file() {
+            let raw = std::fs::read_to_string(&existing_cfg)
+                .map_err(|e| format!("read existing Hermes managed config.yaml {existing_cfg:?}: {e}"))?;
+            if !raw.trim().is_empty() {
+                let parsed: serde_yaml::Value = serde_yaml::from_str(&raw).map_err(|e| {
+                    format!("parse existing Hermes managed config.yaml {existing_cfg:?}: {e}")
+                })?;
+                if let Some(mapping) = parsed.as_mapping() {
+                    root = mapping.clone();
+                }
+            }
+        }
+        let existing_env = existing.join(".env");
+        if existing_env.exists() {
+            #[cfg(unix)]
+            {
+                let abs_env = if existing_env.is_absolute() {
+                    existing_env
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| format!("resolve cwd for Hermes managed .env: {e}"))?
+                        .join(existing_env)
+                };
+                let dest_env = overlay_dir.join(".env");
+                match std::fs::symlink_metadata(&dest_env) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if std::fs::read_link(&dest_env).ok().as_deref() != Some(abs_env.as_path()) {
+                            std::fs::remove_file(&dest_env).map_err(|e| {
+                                format!("replace stale Hermes managed .env symlink {}: {e}", dest_env.display())
+                            })?;
+                            std::os::unix::fs::symlink(&abs_env, &dest_env).map_err(|e| {
+                                format!("symlink Hermes managed .env {}: {e}", dest_env.display())
+                            })?;
+                        }
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "refusing non-symlink file at Hermes managed overlay .env {}",
+                            dest_env.display()
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        std::os::unix::fs::symlink(&abs_env, &dest_env).map_err(|e| {
+                            format!("symlink Hermes managed .env {}: {e}", dest_env.display())
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "inspect Hermes managed overlay .env {}: {err}",
+                            dest_env.display()
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(format!(
+                    "preserving existing Hermes managed .env ({}) without copying secrets requires Unix symlink support",
+                    existing_env.display()
+                ));
+            }
+        }
+    }
+
+    let mut mcp_overlay = serde_yaml::Mapping::new();
+    // Pass NEXUS_MCP_URL and NEXUS_MCP_TOKEN via `${VAR}` placeholders expanded at runtime by
+    // Hermes (`hermes_cli/config.py::_expand_env_vars`) so `tools/mcp_tool.py::_build_safe_env`
+    // forwards them to `nexus mcp-proxy` while writing zero raw tokens to disk.
+    let nexus_entry = serde_yaml::to_value(serde_json::json!({
+        "command": nexus_exe,
+        "args": ["mcp-proxy"],
+        "env": {
+            nexus_common::NEXUS_MCP_URL_ENV: format!("${{{}}}", nexus_common::NEXUS_MCP_URL_ENV),
+            nexus_common::NEXUS_MCP_TOKEN_ENV: format!("${{{}}}", nexus_common::NEXUS_MCP_TOKEN_ENV),
+        },
+        "url": serde_json::Value::Null,
+        "enabled": true,
+    }))
+    .map_err(|e| format!("build Hermes managed mcp_servers.nexus YAML: {e}"))?;
+    mcp_overlay.insert(
+        serde_yaml::Value::String(nexus_common::MCP_HUB_ENTRY_NAME.to_string()),
+        nexus_entry,
+    );
+    for suppressed in hub.suppressed_servers_for_launch() {
+        let disabled = serde_yaml::to_value(serde_json::json!({ "enabled": false }))
+            .map_err(|e| format!("build Hermes managed suppression YAML for {suppressed}: {e}"))?;
+        mcp_overlay.insert(serde_yaml::Value::String(suppressed), disabled);
+    }
+
+    let mut overlay_root = serde_yaml::Mapping::new();
+    overlay_root.insert(
+        serde_yaml::Value::String("mcp_servers".to_string()),
+        serde_yaml::Value::Mapping(mcp_overlay),
+    );
+    yaml_deep_merge(&mut root, overlay_root);
+
+    let rendered = serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
+        .map_err(|e| format!("serialize Hermes managed overlay config.yaml: {e}"))?;
+    let cfg_path = overlay_dir.join("config.yaml");
+    reject_existing_symlink(&cfg_path)?;
+    nexus_common::write_private_file_atomic(&cfg_path, rendered.trim_start_matches("---\n"))
+        .map_err(|e| format!("write Hermes managed overlay config.yaml {cfg_path:?}: {e}"))?;
+    Ok(())
+}
+
+/// Prepare a launch-local `HERMES_MANAGED_DIR` overlay for headless Hermes ACP with `mcp_hub`.
+///
+/// Leaves `HERMES_HOME` completely untouched (preserving native `.env`, `auth.json`, `auth.lock`,
+/// `state.db`, plugins, and unmutated `~/.hermes/config.yaml`), preserves any pre-existing
+/// effective managed policy (`HERMES_MANAGED_DIR` / `/etc/hermes`), and writes strictly the
+/// `mcp_servers` leaf overrides (`nexus` + `enabled: false` for suppressed servers).
+pub fn prepare_hermes_acp_managed_overlay(
+    ctx: &LaunchCtx,
+    hub: &nexus_common::McpHubLaunchConfig,
+    nexus_exe: &str,
+) -> Result<PathBuf, String> {
+    hub.validate()?;
+    let source_home = resolve_source_hermes_home(ctx);
+    let existing_managed = resolve_existing_hermes_managed_dir(ctx);
+    let id_hint = ctx_env_value(ctx, "NEXUS_SESSION_ID")
+        .or_else(|| ctx_env_value(ctx, "NEXUS_AGENT_ID"))
+        .or(ctx.bus_name.as_deref())
+        .map(safe_hermes_dir_component)
+        .unwrap_or_else(|| format!("acp-{}", std::process::id()));
+    let mut overlay_dir = if let Some(nexus_home) = ctx_env_value(ctx, "NEXUS_HOME") {
+        PathBuf::from(nexus_home).join("hermes-acp").join(&id_hint)
+    } else {
+        std::env::temp_dir().join("nexus-hermes-acp").join(&id_hint)
+    };
+    if homes_refer_to_same_dir(&source_home, &overlay_dir)
+        || existing_managed
+            .as_deref()
+            .is_some_and(|m| homes_refer_to_same_dir(m, &overlay_dir))
+    {
+        overlay_dir = overlay_dir.join("nexus-acp-managed");
+    }
+
+    write_hermes_acp_managed_overlay(existing_managed.as_deref(), &overlay_dir, hub, nexus_exe)?;
+    if let Some(cwd) = &ctx.cwd {
+        if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
+            && !env_flag("NEXUS_SKIP_AGENT_HOOK_INSTALL")
+        {
+            write_script(cwd);
+        }
+    }
+    Ok(overlay_dir)
+}
+
 const BOOTSTRAP_REGISTER_SH: &str = r#"#!/usr/bin/env bash
 set -u
 

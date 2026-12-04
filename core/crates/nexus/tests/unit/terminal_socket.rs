@@ -1,0 +1,467 @@
+use super::*;
+use nexus_pty::{PtySession, ScreenModelBackend};
+use portable_pty::{CommandBuilder, PtySize};
+use std::time::Duration;
+use tokio::net::UnixStream;
+
+async fn connect_and_drain_initial(
+    endpoint: &TerminalSocketEndpoint,
+    session: &SessionId,
+) -> UnixStream {
+    let mut stream = UnixStream::connect(&endpoint.path).await.unwrap();
+    write_terminal_frame(&mut stream, TerminalFrame::Auth(endpoint.token.clone()))
+        .await
+        .unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(3), read_terminal_frame(&mut stream))
+        .await
+        .expect("timed out waiting for Hello")
+        .unwrap();
+    assert_eq!(
+        hello,
+        TerminalFrame::Hello {
+            session_id: session.0.clone()
+        }
+    );
+    // Drain initial snapshot Resize + Output.
+    let first = tokio::time::timeout(Duration::from_secs(3), read_terminal_frame(&mut stream))
+        .await
+        .expect("timed out waiting for initial Resize")
+        .unwrap();
+    assert!(matches!(first, TerminalFrame::Resize { cols: 80, rows: 24 }));
+    let second = tokio::time::timeout(Duration::from_secs(3), read_terminal_frame(&mut stream))
+        .await
+        .expect("timed out waiting for initial Output")
+        .unwrap();
+    assert!(matches!(second, TerminalFrame::Output(_)));
+    stream
+}
+
+async fn expect_resize_frame(stream: &mut UnixStream, expected_cols: u16, expected_rows: u16) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match read_terminal_frame(stream).await.unwrap() {
+                TerminalFrame::Resize { cols, rows }
+                    if cols == expected_cols && rows == expected_rows =>
+                {
+                    return;
+                }
+                TerminalFrame::Output(_) => continue,
+                other => panic!(
+                    "expected Resize({expected_cols}, {expected_rows}), got {other:?}"
+                ),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Resize frame");
+}
+
+#[tokio::test]
+async fn multi_client_resize_broadcasts_and_same_size_reclaim_echoes() {
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t548-socket-test-{}",
+        std::process::id()
+    ));
+    let dir_str = dir.to_string_lossy().to_string();
+    let _env = crate::cli::ambient::TestEnvGuard::new(&[(
+        "NEXUS_TERMINAL_MANIFEST_DIR",
+        Some(dir_str.as_str()),
+    )]);
+
+    let pty = PtySession::spawn(
+        CommandBuilder::new("cat"),
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let backend = ScreenModelBackend::wrap(Arc::new(pty.clone()));
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId("s_t548_multi_resize".to_string());
+    let endpoint = registry.bind(session.clone(), backend.clone()).unwrap();
+
+    let mut client_a = connect_and_drain_initial(&endpoint, &session).await;
+    let mut client_b = connect_and_drain_initial(&endpoint, &session).await;
+
+    // Client A resizes to 120x40 -> both A and B receive Resize(120, 40).
+    write_terminal_frame(
+        &mut client_a,
+        TerminalFrame::Resize {
+            cols: 120,
+            rows: 40,
+        },
+    )
+    .await
+    .unwrap();
+    expect_resize_frame(&mut client_a, 120, 40).await;
+    expect_resize_frame(&mut client_b, 120, 40).await;
+    assert_eq!(backend.current_size(), Some((120, 40)));
+
+    // Client B resizes to 118x39 -> backend updates and A receives Resize(118, 39).
+    write_terminal_frame(
+        &mut client_b,
+        TerminalFrame::Resize {
+            cols: 118,
+            rows: 39,
+        },
+    )
+    .await
+    .unwrap();
+    expect_resize_frame(&mut client_b, 118, 39).await;
+    expect_resize_frame(&mut client_a, 118, 39).await;
+    assert_eq!(backend.current_size(), Some((118, 39)));
+
+    // Same-size reclaim: Client B sends Resize(118, 39) again -> echo still broadcasts!
+    write_terminal_frame(
+        &mut client_b,
+        TerminalFrame::Resize {
+            cols: 118,
+            rows: 39,
+        },
+    )
+    .await
+    .unwrap();
+    expect_resize_frame(&mut client_b, 118, 39).await;
+    expect_resize_frame(&mut client_a, 118, 39).await;
+    assert_eq!(backend.current_size(), Some((118, 39)));
+
+    registry.unbind(&session);
+    let _ = pty.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct Writer;
+
+impl nexus_pty::TerminalWriter for Writer {
+    fn write_bytes(&self, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct Rawbackend {
+    output: broadcast::Sender<Vec<u8>>,
+}
+
+impl Rawbackend {
+    fn new() -> Arc<Self> {
+        let (output, _) = broadcast::channel(64);
+        Arc::new(Self { output })
+    }
+
+    fn emit(&self, bytes: &[u8]) {
+        self.output.send(bytes.to_vec()).unwrap();
+    }
+}
+
+impl TerminalBackend for Rawbackend {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: Arc::new(Writer),
+        }
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((80, 24))
+    }
+}
+
+struct Atomicbackend {
+    raw: Arc<Rawbackend>,
+    state: Mutex<Vec<u8>>,
+}
+
+impl Atomicbackend {
+    fn publish_locked(&self, state: &mut Vec<u8>, bytes: &[u8]) {
+        state.extend_from_slice(bytes);
+        self.raw.emit(bytes);
+    }
+}
+
+impl TerminalBackend for Atomicbackend {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        let attachment = self.raw.attach();
+        // Reproduce the OLD attach-then-snapshot race deterministically: these bytes enter
+        // both the subscribed stream and the subsequently captured snapshot.
+        self.publish_locked(&mut self.state.lock().unwrap(), b"raced-once\r\n");
+        attachment
+    }
+
+    fn attach_with_snapshot(
+        &self,
+    ) -> Result<
+        (
+            nexus_pty::TerminalAttachment,
+            Option<nexus_pty::TerminalSnapshot>,
+        ),
+        String,
+    > {
+        let mut state = self.state.lock().unwrap();
+        let attachment = self.raw.attach();
+        let seed = nexus_pty::TerminalSnapshot {
+            cols: 80,
+            rows: 24,
+            bytes: state.clone(),
+        };
+        // Output produced AFTER this seed is already queued on the returned reader. It must
+        // be preserved, rather than discarded by a post-snapshot receiver drain.
+        self.publish_locked(&mut state, b"raced-once\r\n");
+        Ok((attachment, Some(seed)))
+    }
+
+    fn snapshot(&self) -> Option<nexus_pty::TerminalSnapshot> {
+        Some(nexus_pty::TerminalSnapshot {
+            cols: 80,
+            rows: 24,
+            bytes: self.state.lock().unwrap().clone(),
+        })
+    }
+
+    fn requires_initial_snapshot(&self) -> bool {
+        true
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+async fn client_case(
+    backend: Arc<dyn TerminalBackend>,
+) -> (UnixStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(handle_terminal_client(
+        server,
+        SessionId("s_t944".into()),
+        "fixture-token".into(),
+        backend,
+        Arc::new(HoldCtrlCGuard),
+        Arc::new(AtomicBool::new(true)),
+    ));
+    write_terminal_frame(&mut client, TerminalFrame::Auth("fixture-token".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Hello {
+            session_id: "s_t944".into()
+        }
+    );
+    (client, task)
+}
+
+async fn frame_case(client: &mut UnixStream) -> TerminalFrame {
+    tokio::time::timeout(Duration::from_secs(2), read_terminal_frame(client))
+        .await
+        .expect("T944 terminal frame must arrive without an output gap")
+        .unwrap()
+}
+
+async fn close_case(client: UnixStream, task: tokio::task::JoinHandle<std::io::Result<()>>) {
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("disconnected terminal task must exit")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
+    let backend = Arc::new(Atomicbackend {
+        raw: Rawbackend::new(),
+        state: Mutex::new(b"seed\r\n".to_vec()),
+    });
+    let (mut client, task) = client_case(backend.clone()).await;
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Resize { cols: 80, rows: 24 }
+    );
+    let mut observed = Vec::new();
+    for _ in 0..2 {
+        let TerminalFrame::Output(bytes) = frame_case(&mut client).await else {
+            panic!("snapshot and its live suffix must be output");
+        };
+        observed.extend(bytes);
+    }
+    backend.publish_locked(&mut backend.state.lock().unwrap(), b"after-boundary\r\n");
+    let TerminalFrame::Output(bytes) = frame_case(&mut client).await else {
+        panic!("later output must retain the same live reader");
+    };
+    observed.extend(bytes);
+    close_case(client, task).await;
+    assert_eq!(
+        observed, b"seed\r\nraced-once\r\nafter-boundary\r\n",
+        "one seed plus its exact live suffix must contain every byte exactly once"
+    );
+}
+
+#[tokio::test]
+async fn raw_backend_without_snapshot_keeps_its_live_stream() {
+    let backend = Rawbackend::new();
+    let (mut client, task) = client_case(backend.clone()).await;
+    // Hello precedes the backend attachment. Raw-only backends have no seed frame to fence
+    // that cut, so wait on the actual subscription rather than racing the task scheduler.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.output.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("raw terminal subscription was not installed");
+    backend.emit(b"raw-live-only");
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Output(b"raw-live-only".to_vec())
+    );
+    close_case(client, task).await;
+}
+
+struct Unsupportedsnapshotbackend(Arc<Rawbackend>);
+
+impl TerminalBackend for Unsupportedsnapshotbackend {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        self.0.attach()
+    }
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+    fn snapshot(&self) -> Option<nexus_pty::TerminalSnapshot> {
+        Some(nexus_pty::TerminalSnapshot {
+            cols: 80,
+            rows: 24,
+            bytes: b"unfenced".to_vec(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn snapshot_backend_without_atomic_authority_is_refused() {
+    let backend = Arc::new(Unsupportedsnapshotbackend(Rawbackend::new()));
+    let (mut client, task) = client_case(backend).await;
+    let frame = frame_case(&mut client).await;
+    close_case(client, task).await;
+    assert_eq!(
+        frame,
+        TerminalFrame::Error("terminal screen unavailable".into())
+    );
+}
+
+struct Resumereader(Arc<nexus_pty::ReaderPauseGate>);
+impl Drop for Resumereader {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
+#[tokio::test]
+async fn actual_screen_wrapper_preserves_output_received_before_its_reader_applies_it() {
+    let inner = Rawbackend::new();
+    let gate = Arc::new(nexus_pty::ReaderPauseGate::new());
+    let _resume_on_failure = Resumereader(gate.clone());
+    gate.pause();
+    let screen = ScreenModelBackend::wrap_with_reader_gate_for_test(
+        inner.clone(),
+        nexus_pty::RepaintWitness::SettledFrame,
+        gate.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), gate.wait_until_paused())
+        .await
+        .unwrap();
+    inner.emit(b"pending-before-attach");
+    let (mut client, task) = client_case(screen.clone()).await;
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Resize { cols: 80, rows: 24 }
+    );
+    let TerminalFrame::Output(seed) = frame_case(&mut client).await else {
+        panic!("a real screen wrapper must provide a coherent seed");
+    };
+    assert!(!String::from_utf8_lossy(&seed).contains("pending-before-attach"));
+    gate.resume();
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Output(b"pending-before-attach".to_vec()),
+        "raw publication before attach is still a live suffix when the screen parser lagged"
+    );
+    inner.emit(b"-after-attach");
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Output(b"-after-attach".to_vec())
+    );
+    close_case(client, task).await;
+}
+
+struct Laggingbackend(Arc<Rawbackend>);
+
+impl TerminalBackend for Laggingbackend {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        let attachment = self.0.attach();
+        // Overflow before returning, so the socket's FIRST recv must report Lagged. Its
+        // retained newest bytes deliberately look valid; they cannot repair the missing prefix.
+        for _ in 0..8 {
+            self.0.emit(b"untrusted-later-continuation");
+        }
+        attachment
+    }
+
+    fn attach_with_snapshot(
+        &self,
+    ) -> Result<
+        (
+            nexus_pty::TerminalAttachment,
+            Option<nexus_pty::TerminalSnapshot>,
+        ),
+        String,
+    > {
+        Ok((self.attach(), self.snapshot()))
+    }
+
+    fn snapshot(&self) -> Option<nexus_pty::TerminalSnapshot> {
+        Some(nexus_pty::TerminalSnapshot {
+            cols: 80,
+            rows: 24,
+            bytes: b"coherent-seed".to_vec(),
+        })
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn lagged_viewer_errors_and_closes_without_forwarding_a_raw_continuation() {
+    let (output, _) = broadcast::channel(2);
+    let backend = Arc::new(Laggingbackend(Arc::new(Rawbackend { output })));
+    let (mut client, task) = client_case(backend).await;
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Resize { cols: 80, rows: 24 }
+    );
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Output(b"coherent-seed".to_vec())
+    );
+    let lost = frame_case(&mut client).await;
+    assert_eq!(
+        lost,
+        TerminalFrame::Error("terminal output lost; reconnect for a coherent screen".into()),
+        "lag must refuse all later continuation bytes, never skip to the retained tail"
+    );
+    let end = tokio::time::timeout(Duration::from_secs(2), read_terminal_frame(&mut client))
+        .await
+        .expect("lagged viewer must close its output half");
+    assert!(
+        end.is_err(),
+        "no raw continuation may follow the terminal error"
+    );
+    close_case(client, task).await;
+}

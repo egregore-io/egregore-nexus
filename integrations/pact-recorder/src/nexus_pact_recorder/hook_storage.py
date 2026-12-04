@@ -1,0 +1,902 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Dedicated-process hook evidence; manifest v4 with batched commits & bounded segment rotation."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from .hook_codec import (KIND, encode_batch_records, multi_batch_identity, recording_identity,
+                         source_identity)
+from .native import EvidenceRecorder, load_native, native_call
+from .pipeline import Pipeline, RECEIPT_KIND
+from .pipeline_codec import _token, validate_binding
+from .protocol import (MAX_FRAME_BYTES, MAX_ROWS, RecorderError, checkpoint as validate_checkpoint,
+                       decode_json, encode_response, fields, identifier, require, validate_batch,
+                       validate_receipt, validate_version)
+from .storage import (Journal, MAX_JOURNAL_BYTES, Ownership, atomic_json, check_ancestors,
+                      check_path, read_json, sync_directory)
+
+DEFAULT_MAX_SEGMENT_BYTES = 32 * 1024 * 1024  # 32 MiB per active .pact segment
+DEFAULT_MAX_SEGMENTS: int | None = None  # Permanent archive by default: never auto-delete .pact segments unless explicitly configured
+MAX_EVICTED_IDS = 16_384  # Strictly bounds segments.json well under MAX_JOURNAL_BYTES (~2.4 MiB worst case)
+MAX_EVICTED_EPOCHS = 256
+MAX_EVICTED_GENERATIONS = 256
+SEGMENTS_FILENAME = "segments.json"
+ROTATION_FILENAME = "rotation.json"
+NEXT_SEGMENT_NAME = "session.next.pact"
+_SEGMENT_RE = re.compile(r"segment-([0-9]{6})\.pact\Z")
+_SEGMENTS_REQUIRED_FIELDS = {"version", "recording_id", "source", "root_file_identity",
+                             "active_file_identity", "active_base_revision", "next_segment_index", "segments"}
+_SEGMENTS_OPTIONAL_FIELDS = {"evicted_batch_ids", "evicted_record_ids", "evicted_truncated",
+                             "evicted_watermarks", "evicted_epoch_floor",
+                             "evicted_generations", "evicted_generations_truncated"}
+_SEGMENT_REQUIRED_FIELDS = {"index", "filename", "file_identity", "base_revision", "revision_count"}
+_SEGMENT_OPTIONAL_FIELDS = {"batch_revisions", "record_ids"}
+_ROTATION_REQUIRED_FIELDS = {"version", "recording_id", "source", "root_file_identity",
+                             "old_file_identity", "old_revision", "old_base_revision",
+                             "sealed_index", "sealed_filename", "new_file_identity",
+                             "new_base_revision", "prior_segments", "max_segments"}
+_ROTATION_OPTIONAL_FIELDS = {"old_generation"}
+_BATCH_FRAME_LIMIT = MAX_FRAME_BYTES - 512 * 1024  # Headroom for batch envelope + pending.json
+
+
+def _valid_file_identity(value: Any) -> None:
+    validate_version({"file_identity": value, "branch_id": "main", "generation": 0, "revision": 0})
+
+
+def _is_manifest_record_id(row_id: str) -> bool:
+    # Event manifests are "hook_<64-hex>"; chunk rows append "_<index>".
+    return row_id.startswith("hook_") and "_" not in row_id[5:]
+
+
+def _extract_monotonic_watermark(checkpoint: str | None) -> tuple[str, int] | None:
+    """Parse a structured monotonic consumer watermark {'hotcache_epoch': str, 'seq': int}."""
+    if checkpoint is None:
+        return None
+    try:
+        parsed = json.loads(checkpoint)
+    except Exception:
+        return None
+    if type(parsed) is not dict:
+        return None
+    epoch = parsed.get("hotcache_epoch")
+    seq = parsed.get("seq")
+    if type(epoch) is str and 0 < len(epoch) <= 128 and type(seq) is int and seq > 0:
+        return epoch, seq
+    return None
+
+
+def _scan_segment_index(
+    path: Path,
+    expected_file_identity: str,
+    expected_source: str,
+    expected_revision: int,
+) -> tuple[dict[str, int], list[str], dict[str, int], set[str]]:
+    """Scan RECEIPT_KIND rows of a segment read-only once to build in-memory & eviction metadata."""
+    native = load_native()
+    handle = native_call(native.open_handle, path, "main")
+    try:
+        info = native_call(handle.info)
+        require(info.get("source_file_identity") == expected_file_identity
+                and info.get("branch_id") == "main"
+                and info.get("revision") == expected_revision, "binding_mismatch")
+        batch_revisions: dict[str, int] = {}
+        record_ids: list[str] = []
+        seen_records: set[str] = set()
+        watermarks: dict[str, int] = {}
+        generations: set[str] = set()
+        cursor = None
+        while True:
+            page = native_call(handle.extensions, kind=RECEIPT_KIND, cursor=cursor,
+                               direction="after", limit=200, at_revision=expected_revision)
+            require(type(page) is dict and page.get("schema") == "pact.extension.page.v1"
+                    and type(page.get("rows")) is list, "receipt_mismatch")
+            rows = page["rows"]
+            if not rows:
+                break
+            for row in rows:
+                payload = row.get("record", {}).get("payload", {})
+                if payload.get("source") != expected_source:
+                    continue
+                bid = payload.get("batch_id")
+                rev = payload.get("revision")
+                rids = payload.get("row_ids")
+                identifier(bid)
+                require(type(rev) is int and 0 < rev <= expected_revision, "receipt_mismatch")
+                require(type(rids) is list and len(rids) > 0, "receipt_mismatch")
+                batch_revisions[bid] = rev
+                wm = _extract_monotonic_watermark(payload.get("checkpoint"))
+                if wm is not None:
+                    ep, seq = wm
+                    if seq > watermarks.get(ep, 0):
+                        watermarks[ep] = seq
+                first_manifest = None
+                for rid in rids:
+                    identifier(rid)
+                    if _is_manifest_record_id(rid):
+                        if first_manifest is None:
+                            first_manifest = rid
+                        if rid not in seen_records:
+                            seen_records.add(rid)
+                            record_ids.append(rid)
+                if first_manifest is not None:
+                    ext = native_call(handle.extension, first_manifest, at_revision=rev)
+                    gen = ext.get("record", {}).get("payload", {}).get("generation") if type(ext) is dict else None
+                    if type(gen) is str and gen:
+                        generations.add(gen)
+            if not page.get("has_after"):
+                break
+            cursor = page.get("after_cursor")
+            require(cursor is not None, "receipt_mismatch")
+        return batch_revisions, record_ids, watermarks, generations
+    finally:
+        native_call(handle.close)
+
+
+def _check_fields_with_optional(value: Any, required: set[str], optional: set[str]) -> None:
+    require(type(value) is dict, "corrupt_state")
+    keys = set(value.keys())
+    require(required.issubset(keys) and keys.issubset(required | optional), "corrupt_state")
+
+
+def validate_segment_entry(entry: Any, *, directory: Path | None = None) -> dict:
+    _check_fields_with_optional(entry, _SEGMENT_REQUIRED_FIELDS, _SEGMENT_OPTIONAL_FIELDS)
+    require(type(entry["index"]) is int and entry["index"] >= 1, "corrupt_state")
+    expected_name = f"segment-{entry['index']:06d}.pact"
+    require(entry["filename"] == expected_name, "corrupt_state")
+    _valid_file_identity(entry["file_identity"])
+    require(type(entry["base_revision"]) is int and 0 <= entry["base_revision"] < 2**53, "corrupt_state")
+    require(type(entry["revision_count"]) is int and 0 < entry["revision_count"] < 2**53, "corrupt_state")
+    if "batch_revisions" in entry:
+        br = entry["batch_revisions"]
+        require(type(br) is dict, "corrupt_state")
+        for bid, rev in br.items():
+            identifier(bid)
+            require(type(rev) is int and 0 < rev <= entry["revision_count"], "corrupt_state")
+    if "record_ids" in entry:
+        rids = entry["record_ids"]
+        require(type(rids) is list, "corrupt_state")
+        for rid in rids:
+            identifier(rid)
+    if directory is not None:
+        check_path(directory / "pact" / expected_name)
+    return entry
+
+
+def validate_segments_manifest(
+    value: Any,
+    directory: Path,
+    recording_id: str,
+    source: str,
+    active_manifest: dict,
+    *,
+    check_files: bool = True,
+) -> dict:
+    _check_fields_with_optional(value, _SEGMENTS_REQUIRED_FIELDS, _SEGMENTS_OPTIONAL_FIELDS)
+    require(type(value["version"]) is int and value["version"] == 1, "corrupt_state")
+    require(value["recording_id"] == recording_id and value["source"] == source, "binding_mismatch")
+    _valid_file_identity(value["root_file_identity"])
+    _valid_file_identity(value["active_file_identity"])
+    require(value["active_file_identity"] == active_manifest["file_identity"], "binding_mismatch")
+    require(type(value["active_base_revision"]) is int and 0 <= value["active_base_revision"] < 2**53,
+            "corrupt_state")
+    require(type(value["next_segment_index"]) is int and value["next_segment_index"] >= 1, "corrupt_state")
+    for list_key in ("evicted_batch_ids", "evicted_record_ids"):
+        if list_key in value:
+            items = value[list_key]
+            require(type(items) is list and len(items) <= MAX_EVICTED_IDS, "corrupt_state")
+            for item in items:
+                identifier(item)
+    if "evicted_truncated" in value:
+        require(type(value["evicted_truncated"]) is bool, "corrupt_state")
+    if "evicted_watermarks" in value:
+        wm = value["evicted_watermarks"]
+        require(type(wm) is dict and len(wm) <= MAX_EVICTED_EPOCHS, "corrupt_state")
+        for ep, seq in wm.items():
+            require(type(ep) is str and 0 < len(ep) <= 128 and type(seq) is int and seq > 0, "corrupt_state")
+    if "evicted_epoch_floor" in value and value["evicted_epoch_floor"] is not None:
+        floor = value["evicted_epoch_floor"]
+        require(type(floor) is str and 0 < len(floor) <= 128, "corrupt_state")
+    if "evicted_generations" in value:
+        gens = value["evicted_generations"]
+        require(type(gens) is list and len(gens) <= MAX_EVICTED_GENERATIONS, "corrupt_state")
+        for g in gens:
+            _token(g)
+    if "evicted_generations_truncated" in value:
+        require(type(value["evicted_generations_truncated"]) is bool, "corrupt_state")
+    segments = value["segments"]
+    require(type(segments) is list, "corrupt_state")
+    prev_index = 0
+    prev_end: int | None = None
+    for entry in segments:
+        validate_segment_entry(entry, directory=directory if check_files else None)
+        require(entry["index"] > prev_index and entry["index"] < value["next_segment_index"], "corrupt_state")
+        if prev_end is not None:
+            require(entry["base_revision"] == prev_end, "corrupt_state")
+        prev_index = entry["index"]
+        prev_end = entry["base_revision"] + entry["revision_count"]
+    if segments:
+        require(prev_end == value["active_base_revision"], "corrupt_state")
+    else:
+        require(value["active_base_revision"] >= 0, "corrupt_state")
+    return value
+
+
+def _cleanup_orphan_segments(pact_dir: Path, keep_filenames: set[str]) -> None:
+    removed = False
+    for child in pact_dir.iterdir():
+        if _SEGMENT_RE.fullmatch(child.name) and child.name not in keep_filenames:
+            try:
+                check_path(child)
+                child.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
+    if removed:
+        sync_directory(pact_dir)
+
+
+def _append_bounded_ids(existing: list[str], additions: list[str], *, cap: int | None = None) -> tuple[list[str], bool]:
+    limit = MAX_EVICTED_IDS if cap is None else cap
+    seen = set(existing)
+    combined = list(existing)
+    for item in additions:
+        if item not in seen:
+            seen.add(item)
+            combined.append(item)
+    if len(combined) > limit:
+        return combined[-limit:], True
+    return combined, False
+
+
+def _strip_segment_metadata(entry: dict) -> dict:
+    """Keep segments.json/rotation.json strictly O(max_segments) with zero per-segment ID bloat."""
+    return {
+        "index": entry["index"],
+        "filename": entry["filename"],
+        "file_identity": entry["file_identity"],
+        "base_revision": entry["base_revision"],
+        "revision_count": entry["revision_count"],
+    }
+
+
+def _apply_rotation_files(directory: Path, rot: dict) -> None:
+    """Idempotently finish file renames + bounded manifest/segments commits from rotation.json."""
+    pact_dir = directory / "pact"
+    session_path = pact_dir / "session.pact"
+    next_path = pact_dir / NEXT_SEGMENT_NAME
+    sealed_path = pact_dir / rot["sealed_filename"]
+    if next_path.exists() or next_path.is_symlink():
+        check_path(next_path)
+        if not sealed_path.exists() and not sealed_path.is_symlink():
+            check_path(session_path)
+            os.replace(session_path, sealed_path)
+            sync_directory(pact_dir)
+        os.replace(next_path, session_path)
+        sync_directory(pact_dir)
+    check_path(session_path)
+
+    segments_path = directory / SEGMENTS_FILENAME
+    already_committed_segments = False
+    prior_evicted_batches: list[str] = []
+    prior_evicted_records: list[str] = []
+    prior_evicted_truncated = False
+    prior_evicted_watermarks: dict[str, int] = {}
+    prior_evicted_epoch_floor: str | None = None
+    prior_evicted_generations: list[str] = []
+    prior_evicted_generations_truncated = False
+
+    if segments_path.exists() and not segments_path.is_symlink():
+        existing_segs = read_json(segments_path, limit=MAX_JOURNAL_BYTES)
+        if (
+            type(existing_segs) is dict
+            and existing_segs.get("next_segment_index") == rot["sealed_index"] + 1
+            and existing_segs.get("active_file_identity") == rot["new_file_identity"]
+        ):
+            already_committed_segments = True
+            kept_segments = [_strip_segment_metadata(seg) for seg in existing_segs.get("segments", [])]
+        else:
+            prior_evicted_batches = list(existing_segs.get("evicted_batch_ids", []))
+            prior_evicted_records = list(existing_segs.get("evicted_record_ids", []))
+            prior_evicted_truncated = bool(existing_segs.get("evicted_truncated", False))
+            prior_evicted_watermarks = dict(existing_segs.get("evicted_watermarks", {}))
+            prior_evicted_epoch_floor = existing_segs.get("evicted_epoch_floor")
+            prior_evicted_generations = list(existing_segs.get("evicted_generations", []))
+            prior_evicted_generations_truncated = bool(existing_segs.get("evicted_generations_truncated", False))
+
+    if not already_committed_segments:
+        check_path(sealed_path)
+        sealed_entry = {
+            "index": rot["sealed_index"],
+            "filename": rot["sealed_filename"],
+            "file_identity": rot["old_file_identity"],
+            "base_revision": rot["old_base_revision"],
+            "revision_count": rot["old_revision"],
+        }
+        all_segments = [*[_strip_segment_metadata(s) for s in rot["prior_segments"]], sealed_entry]
+        max_segments_cfg = rot["max_segments"]
+        if max_segments_cfg is None:
+            kept_segments = all_segments
+            evicted_segments = []
+        else:
+            max_sealed = max(0, max_segments_cfg - 1)
+            kept_segments = all_segments[-max_sealed:] if max_sealed > 0 else []
+            evicted_segments = all_segments[:len(all_segments) - len(kept_segments)]
+
+        evicted_batches = prior_evicted_batches
+        evicted_records = prior_evicted_records
+        evicted_truncated = prior_evicted_truncated
+        evicted_watermarks = dict(prior_evicted_watermarks)
+        evicted_epoch_floor = prior_evicted_epoch_floor
+        evicted_generations = prior_evicted_generations
+        evicted_generations_truncated = prior_evicted_generations_truncated
+
+        for seg in evicted_segments:
+            seg_file = pact_dir / seg["filename"]
+            if seg_file.exists():
+                br, rids, wms, gens = _scan_segment_index(
+                    seg_file, seg["file_identity"], rot["source"], seg["revision_count"],
+                )
+                evicted_batches, trunc_b = _append_bounded_ids(evicted_batches, list(br.keys()))
+                evicted_records, trunc_r = _append_bounded_ids(evicted_records, rids)
+                evicted_truncated = evicted_truncated or trunc_b or trunc_r
+                for ep, seq in wms.items():
+                    if seq > evicted_watermarks.get(ep, 0):
+                        evicted_watermarks[ep] = seq
+                if len(evicted_watermarks) > MAX_EVICTED_EPOCHS:
+                    ordered = sorted(evicted_watermarks.keys())
+                    dropped = ordered[:-MAX_EVICTED_EPOCHS]
+                    keep_keys = ordered[-MAX_EVICTED_EPOCHS:]
+                    max_dropped = dropped[-1]
+                    if evicted_epoch_floor is None or max_dropped > evicted_epoch_floor:
+                        evicted_epoch_floor = max_dropped
+                    evicted_watermarks = {k: evicted_watermarks[k] for k in keep_keys}
+                    evicted_truncated = True
+                if not gens and type(rot.get("old_generation")) is str:
+                    gens = {rot["old_generation"]}
+                evicted_generations, trunc_g = _append_bounded_ids(
+                    evicted_generations, sorted(gens), cap=MAX_EVICTED_GENERATIONS,
+                )
+                evicted_generations_truncated = evicted_generations_truncated or trunc_g
+
+        segments_doc = {
+            "version": 1,
+            "recording_id": rot["recording_id"],
+            "source": rot["source"],
+            "root_file_identity": rot["root_file_identity"],
+            "active_file_identity": rot["new_file_identity"],
+            "active_base_revision": rot["new_base_revision"],
+            "next_segment_index": rot["sealed_index"] + 1,
+            "segments": kept_segments,
+            "evicted_batch_ids": evicted_batches,
+            "evicted_record_ids": evicted_records,
+            "evicted_truncated": evicted_truncated,
+            "evicted_watermarks": evicted_watermarks,
+            "evicted_epoch_floor": evicted_epoch_floor,
+            "evicted_generations": evicted_generations,
+            "evicted_generations_truncated": evicted_generations_truncated,
+        }
+        atomic_json(segments_path, segments_doc)
+
+    new_manifest = {
+        "version": HookEvidenceRecorder.manifest_version,
+        "recording_id": rot["recording_id"],
+        "source": rot["source"],
+        "native_path": str(session_path),
+        "file_identity": rot["new_file_identity"],
+        "branch_id": "main",
+    }
+    atomic_json(directory / "manifest.json", new_manifest)
+    rotation_path = directory / ROTATION_FILENAME
+    if rotation_path.exists():
+        rotation_path.unlink()
+        sync_directory(directory)
+    _cleanup_orphan_segments(pact_dir, {seg["filename"] for seg in kept_segments})
+
+
+def _recover_interrupted_rotation(directory: Path, recording_id: str, source: str) -> None:
+    """Finish any crash-interrupted rotation before HookEvidenceRecorder opens."""
+    if not directory.exists() or directory.is_symlink():
+        return
+    rotation_path = directory / ROTATION_FILENAME
+    next_path = directory / "pact" / NEXT_SEGMENT_NAME
+    has_rotation = rotation_path.exists() or rotation_path.is_symlink()
+    has_next = next_path.exists() or next_path.is_symlink()
+    if not has_rotation and not has_next:
+        return
+    check_ancestors(directory)
+    check_path(directory, directory=True)
+    check_path(directory / "pact", directory=True)
+    ownership = Ownership(directory)
+    try:
+        if has_rotation:
+            rot = read_json(rotation_path, limit=MAX_JOURNAL_BYTES)
+            _check_fields_with_optional(rot, _ROTATION_REQUIRED_FIELDS, _ROTATION_OPTIONAL_FIELDS)
+            require(type(rot["version"]) is int and rot["version"] == 1
+                    and rot["recording_id"] == recording_id and rot["source"] == source, "corrupt_state")
+            _valid_file_identity(rot["root_file_identity"])
+            _valid_file_identity(rot["old_file_identity"])
+            _valid_file_identity(rot["new_file_identity"])
+            require(type(rot["old_revision"]) is int and rot["old_revision"] > 0
+                    and type(rot["old_base_revision"]) is int and rot["old_base_revision"] >= 0
+                    and type(rot["sealed_index"]) is int and rot["sealed_index"] >= 1
+                    and rot["sealed_filename"] == f"segment-{rot['sealed_index']:06d}.pact"
+                    and type(rot["new_base_revision"]) is int
+                    and rot["new_base_revision"] == rot["old_base_revision"] + rot["old_revision"]
+                    and (rot["max_segments"] is None or (type(rot["max_segments"]) is int and rot["max_segments"] >= 1))
+                    and type(rot["prior_segments"]) is list, "corrupt_state")
+            for seg in rot["prior_segments"]:
+                validate_segment_entry(seg, directory=None)
+            _apply_rotation_files(directory, rot)
+        elif has_next:
+            check_path(next_path)
+            next_path.unlink()
+            sync_directory(directory / "pact")
+    finally:
+        ownership.close()
+
+
+class HookEvidenceRecorder(EvidenceRecorder):
+    manifest_version = 4
+    automatic_maintenance = False
+
+
+class HookRecorder(Pipeline):
+    """Hook evidence writer with multi-event batches, optional checkpoints, and bounded rotation."""
+
+    def __init__(
+        self,
+        recorder: HookEvidenceRecorder,
+        binding: dict,
+        generation: str,
+        *,
+        max_segment_bytes: int | None = DEFAULT_MAX_SEGMENT_BYTES,
+        max_segments: int | None = DEFAULT_MAX_SEGMENTS,
+    ):
+        require(max_segment_bytes is None or (type(max_segment_bytes) is int and max_segment_bytes >= 1024))
+        require(max_segments is None or (type(max_segments) is int and max_segments >= 1))
+        self.recorder = recorder
+        self.binding = binding
+        self.generation = generation
+        self.max_segment_bytes = max_segment_bytes
+        self.max_segments = max_segments
+        self._sealed_batches: dict[str, tuple[dict, int]] = {}
+        self._sealed_records: set[str] = set()
+        self._evicted_batches: set[str] = set()
+        self._evicted_records: set[str] = set()
+        self._evicted_truncated: bool = False
+        self._evicted_watermarks: dict[str, int] = {}
+        self._evicted_epoch_floor: str | None = None
+        self._evicted_generations: set[str] = set()
+        self._evicted_generations_truncated: bool = False
+        self._refresh_segment_index()
+
+    @classmethod
+    def open(
+        cls,
+        root: Path,
+        binding: dict,
+        generation: str,
+        *,
+        create: bool,
+        max_segment_bytes: int | None = DEFAULT_MAX_SEGMENT_BYTES,
+        max_segments: int | None = DEFAULT_MAX_SEGMENTS,
+    ):
+        validate_binding(binding)
+        _token(generation)
+        require(type(create) is bool)
+        require(max_segment_bytes is None or (type(max_segment_bytes) is int and max_segment_bytes >= 1024))
+        require(max_segments is None or (type(max_segments) is int and max_segments >= 1))
+        binding = decode_json(encode_response(binding))
+        rec_id = recording_identity(binding)
+        src_id = source_identity(binding)
+        if not create:
+            _recover_interrupted_rotation(Path(root) / rec_id, rec_id, src_id)
+        recorder = HookEvidenceRecorder.open(root, rec_id, src_id, create=create)
+        return cls(
+            recorder,
+            binding,
+            generation,
+            max_segment_bytes=max_segment_bytes,
+            max_segments=max_segments,
+        )
+
+    def _indexed_receipt(
+        self,
+        handle,
+        revision: int,
+        *,
+        expected_file_identity: str | None = None,
+    ) -> tuple[dict, dict]:
+        """Verify indexed receipt while permitting consumer checkpoints (str | None)."""
+        page = native_call(handle.extensions, kind=RECEIPT_KIND, direction="before", limit=1,
+                           at_revision=revision)
+        require(type(page) is dict and page.get("schema") == "pact.extension.page.v1"
+                and page.get("branch_id") == "main" and page.get("kind") == RECEIPT_KIND
+                and type(page.get("rows")) is list and len(page["rows"]) == 1, "receipt_mismatch")
+        row = page["rows"][0]
+        require(type(row) is dict and type(row.get("revision")) is int and row["revision"] == revision
+                and row.get("branch_id") == "main" and type(row.get("ordinal")) is int,
+                "receipt_mismatch")
+        record = row.get("record")
+        require(type(record) is dict and record.get("schema") == RECEIPT_KIND
+                and record.get("kind") == RECEIPT_KIND, "receipt_mismatch")
+        payload = record.get("payload")
+        fields(payload, {"schema", "file_identity", "generation", "branch_id", "revision", "transaction_id",
+                         "source", "batch_id", "request_digest", "previous_checkpoint", "checkpoint", "row_ids"})
+        require(payload["schema"] == RECEIPT_KIND, "receipt_mismatch")
+        validate_checkpoint(payload["previous_checkpoint"])
+        receipt = {"version": {key: payload[key] for key in ("file_identity", "generation", "branch_id", "revision")},
+                   **{key: payload[key] for key in ("transaction_id", "source", "batch_id", "request_digest",
+                                                    "checkpoint", "row_ids")}}
+        validate_receipt(receipt)
+        require(receipt["version"]["revision"] == revision and row.get("transaction_id") == receipt["transaction_id"]
+                and row["ordinal"] == len(receipt["row_ids"]), "receipt_mismatch")
+        if expected_file_identity is None:
+            self.recorder._receipt(receipt)
+        else:
+            require(receipt["version"]["file_identity"] == expected_file_identity
+                    and receipt["version"]["branch_id"] == "main"
+                    and receipt["source"] == self.recorder.source, "native_binding_mismatch")
+        return receipt, payload
+
+    def _load_segments_state(self) -> tuple[str, int, int, list[dict], dict[str, Any]]:
+        directory = self.recorder.directory
+        segments_path = directory / SEGMENTS_FILENAME
+        if not segments_path.exists() and not segments_path.is_symlink():
+            return self.recorder.binding["file_identity"], 0, 1, [], {}
+        segs = read_json(segments_path, limit=MAX_JOURNAL_BYTES)
+        validate_segments_manifest(segs, directory, directory.name, self.recorder.source, self.recorder.binding)
+        return (
+            segs["root_file_identity"],
+            segs["active_base_revision"],
+            segs["next_segment_index"],
+            list(segs["segments"]),
+            segs,
+        )
+
+    def _refresh_segment_index(self) -> None:
+        self._sealed_batches.clear()
+        self._sealed_records.clear()
+        self._evicted_batches.clear()
+        self._evicted_records.clear()
+        self._evicted_truncated = False
+        self._evicted_watermarks.clear()
+        self._evicted_epoch_floor = None
+        self._evicted_generations.clear()
+        self._evicted_generations_truncated = False
+        directory = self.recorder.directory
+        segments_path = directory / SEGMENTS_FILENAME
+        if not segments_path.exists() and not segments_path.is_symlink():
+            return
+        _, _, _, segments, segs = self._load_segments_state()
+        self._evicted_batches.update(segs.get("evicted_batch_ids", []))
+        self._evicted_records.update(segs.get("evicted_record_ids", []))
+        self._evicted_truncated = bool(segs.get("evicted_truncated", False))
+        self._evicted_watermarks.update(segs.get("evicted_watermarks", {}))
+        self._evicted_epoch_floor = segs.get("evicted_epoch_floor")
+        self._evicted_generations.update(segs.get("evicted_generations", []))
+        self._evicted_generations_truncated = bool(segs.get("evicted_generations_truncated", False))
+        for seg in segments:
+            br, rids, _, _ = _scan_segment_index(
+                directory / "pact" / seg["filename"],
+                seg["file_identity"],
+                self.recorder.source,
+                seg["revision_count"],
+            )
+            for bid, rev in br.items():
+                self._sealed_batches[bid] = (seg, rev)
+            self._sealed_records.update(rids)
+
+    def _prove_sealed_batch(
+        self,
+        seg: dict,
+        local_rev: int,
+        batch_id: str,
+        expected_records: list[dict],
+        checkpoint: str | None,
+    ) -> dict:
+        """Prove exact payload, checkpoint, and predecessor against a retained sealed segment."""
+        seg_path = self.recorder.directory / "pact" / seg["filename"]
+        check_path(seg_path)
+        native = load_native()
+        handle = native_call(native.open_handle, seg_path, "main")
+        try:
+            info = native_call(handle.info)
+            require(info.get("source_file_identity") == seg["file_identity"]
+                    and info.get("branch_id") == "main"
+                    and info.get("revision") == seg["revision_count"]
+                    and 0 < local_rev <= info["revision"], "receipt_mismatch")
+            indexed, payload = self._indexed_receipt(
+                handle, local_rev, expected_file_identity=seg["file_identity"],
+            )
+            require(indexed["batch_id"] == batch_id, "receipt_mismatch")
+            if local_rev > 1:
+                predecessor, _ = self._indexed_receipt(
+                    handle, local_rev - 1, expected_file_identity=seg["file_identity"],
+                )
+                require(payload["previous_checkpoint"] == predecessor["checkpoint"], "receipt_mismatch")
+            else:
+                require(payload["previous_checkpoint"] is None, "receipt_mismatch")
+            records = []
+            for ordinal, row_id in enumerate(indexed["row_ids"]):
+                row = native_call(handle.extension, row_id, at_revision=local_rev)
+                require(type(row) is dict and type(row.get("revision")) is int and row["revision"] == local_rev
+                        and type(row.get("ordinal")) is int and row["ordinal"] == ordinal
+                        and row.get("branch_id") == indexed["version"]["branch_id"]
+                        and row.get("transaction_id") == indexed["transaction_id"]
+                        and type(row.get("record")) is dict and row["record"].get("record_id") == row_id,
+                        "receipt_mismatch")
+                records.append(row["record"])
+            require(encode_response(records) == encode_response(expected_records), "idempotency_conflict")
+            require(indexed["checkpoint"] == checkpoint, "idempotency_conflict")
+            return {"status": "already_committed", "receipt": indexed}
+        finally:
+            native_call(handle.close)
+
+    def _maybe_rotate(self, state: dict) -> bool:
+        if self.max_segment_bytes is None:
+            return False
+        old_revision = state["version"]["revision"]
+        if old_revision <= 0:
+            return False
+        if self.recorder.journal is not None and self.recorder.journal.read() is not None:
+            return False
+        size = check_path(self.recorder.path).st_size
+        if size < self.max_segment_bytes:
+            return False
+
+        directory = self.recorder.directory
+        pact_dir = directory / "pact"
+        next_path = pact_dir / NEXT_SEGMENT_NAME
+        root_identity, old_base_rev, next_index, prior_segments, _ = self._load_segments_state()
+        sealed_filename = f"segment-{next_index:06d}.pact"
+
+        if next_path.exists() or next_path.is_symlink():
+            check_path(next_path)
+            next_path.unlink()
+            sync_directory(pact_dir)
+
+        native = load_native()
+        new_writer = native_call(native.open_append_writer, next_path, branch_id="main", derived_depth=True)
+        try:
+            require(callable(getattr(new_writer, "set_automatic_maintenance", None)), "native_unavailable")
+            native_call(new_writer.set_automatic_maintenance, False)
+            os.chmod(next_path, 0o600)
+            sync_directory(pact_dir)
+            new_version = native_call(new_writer.version)
+            validate_version(new_version)
+            require(new_version["branch_id"] == "main" and new_version["revision"] == 0,
+                    "native_binding_mismatch")
+            new_file_identity = new_version["file_identity"]
+        finally:
+            native_call(new_writer.close)
+
+        rot = {
+            "version": 1,
+            "recording_id": directory.name,
+            "source": self.recorder.source,
+            "root_file_identity": root_identity,
+            "old_file_identity": self.recorder.binding["file_identity"],
+            "old_revision": old_revision,
+            "old_base_revision": old_base_rev,
+            "old_generation": self.generation,
+            "sealed_index": next_index,
+            "sealed_filename": sealed_filename,
+            "new_file_identity": new_file_identity,
+            "new_base_revision": old_base_rev + old_revision,
+            "prior_segments": [_strip_segment_metadata(s) for s in prior_segments],
+            "max_segments": self.max_segments,
+        }
+        atomic_json(directory / ROTATION_FILENAME, rot)
+
+        # Keep ownership lock held across writer swap so no competing writer can enter.
+        old_writer, self.recorder.writer = self.recorder.writer, None
+        native_call(old_writer.close)
+
+        _apply_rotation_files(directory, rot)
+
+        reopened = native_call(native.open_append_writer, self.recorder.path, branch_id="main", derived_depth=True)
+        try:
+            require(callable(getattr(reopened, "set_automatic_maintenance", None)), "native_unavailable")
+            native_call(reopened.set_automatic_maintenance, False)
+            require(str(reopened.path) == str(self.recorder.path), "native_binding_mismatch")
+            reopened_version = native_call(reopened.version)
+            validate_version(reopened_version)
+            require(reopened_version["file_identity"] == new_file_identity
+                    and reopened_version["branch_id"] == "main"
+                    and reopened_version["revision"] == 0, "native_binding_mismatch")
+        except Exception:
+            try:
+                native_call(reopened.close)
+            except Exception:
+                pass
+            raise
+
+        info = check_path(self.recorder.path)
+        new_manifest = read_json(directory / "manifest.json", limit=16_384)
+        self.recorder._validate_manifest(new_manifest, directory, directory.name, self.recorder.source)
+        self.recorder.writer = reopened
+        self.recorder.binding = new_manifest
+        self.recorder.journal = Journal(directory, new_manifest)
+        self.recorder.file_stat = (info.st_dev, info.st_ino)
+        self.recorder.status()
+        self._refresh_segment_index()
+        return True
+
+    def _split_batches(self, events: list[dict]) -> list[tuple[list[dict], list[dict]]]:
+        """Split oversized batches cleanly so every native transaction fits MAX_ROWS and frame cap."""
+        normalized, all_records = encode_batch_records(self.binding, events, self.generation)
+        if len(all_records) <= MAX_ROWS:
+            try:
+                encode_response(all_records, limit=_BATCH_FRAME_LIMIT)
+                return [(normalized, all_records)]
+            except RecorderError:
+                if len(normalized) == 1:
+                    # Single event still validated against full MAX_FRAME_BYTES below.
+                    return [(normalized, all_records)]
+        chunks: list[tuple[list[dict], list[dict]]] = []
+        cur_events: list[dict] = []
+        cur_records: list[dict] = []
+        cur_bytes = 2
+        for ev in normalized:
+            ev_events, ev_records = encode_batch_records(self.binding, [ev], self.generation)
+            ev_bytes = len(encode_response(ev_records))
+            if cur_events and (len(cur_records) + len(ev_records) > MAX_ROWS
+                               or cur_bytes + ev_bytes > _BATCH_FRAME_LIMIT):
+                chunks.append((cur_events, cur_records))
+                cur_events, cur_records, cur_bytes = [], [], 2
+            cur_events.extend(ev_events)
+            cur_records.extend(ev_records)
+            cur_bytes += ev_bytes + 1
+        if cur_events:
+            chunks.append((cur_events, cur_records))
+        return chunks
+
+    def _retry_batch_proof(self, receipt: dict, expected_records: list[dict]) -> tuple[list[dict], str | None]:
+        """Prove committed content and capture original previous_checkpoint for exact retry."""
+        self.recorder._receipt(receipt)
+        revision = receipt["version"]["revision"]
+        require(revision > 0, "receipt_mismatch")
+        native = load_native()
+        handle = native_call(native.open_handle, self.recorder.path, "main")
+        try:
+            info = native_call(handle.info)
+            require(info.get("source_file_identity") == receipt["version"]["file_identity"]
+                    and info.get("branch_id") == "main" and type(info.get("revision")) is int
+                    and info["revision"] >= revision, "receipt_mismatch")
+            indexed, payload = self._indexed_receipt(handle, revision)
+            require(encode_response(indexed) == encode_response(receipt), "receipt_mismatch")
+            if revision > 1:
+                predecessor, _ = self._indexed_receipt(handle, revision - 1)
+                require(payload["previous_checkpoint"] == predecessor["checkpoint"], "receipt_mismatch")
+            else:
+                require(payload["previous_checkpoint"] is None, "receipt_mismatch")
+            records = []
+            for ordinal, row_id in enumerate(receipt["row_ids"]):
+                row = native_call(handle.extension, row_id, at_revision=revision)
+                require(type(row) is dict and type(row.get("revision")) is int and row["revision"] == revision
+                        and type(row.get("ordinal")) is int and row["ordinal"] == ordinal
+                        and row.get("branch_id") == receipt["version"]["branch_id"]
+                        and row.get("transaction_id") == receipt["transaction_id"]
+                        and type(row.get("record")) is dict and row["record"].get("record_id") == row_id,
+                        "receipt_mismatch")
+                records.append(row["record"])
+            require(encode_response(records) == encode_response(expected_records), "idempotency_conflict")
+            return records, payload["previous_checkpoint"]
+        finally:
+            native_call(handle.close)
+
+    def _assert_provably_new_after_rollover(self, admission_checkpoint: str | None) -> None:
+        """Fail-closed admission rule once bounded evicted tombstones have rolled over.
+
+        When self._evicted_truncated is True, an identity missing from active, retained sealed,
+        and remembered tombstones cannot be distinguished from a forgotten evicted identity
+        unless it carries either:
+          1. A structured monotonic watermark {'hotcache_epoch': E, 'seq': S} with S strictly
+             greater than the highest evicted seq for E (or a brand-new epoch E), OR
+          2. A fresh writer generation not present in self._evicted_generations (when generation
+             tracking has not truncated).
+        """
+        if not self._evicted_truncated:
+            return
+        watermark = _extract_monotonic_watermark(admission_checkpoint)
+        if watermark is not None:
+            epoch, seq = watermark
+            if self._evicted_epoch_floor is not None and epoch <= self._evicted_epoch_floor:
+                raise RecorderError(
+                    "proof_horizon_exceeded",
+                    "Batch epoch falls at or below the evicted epoch floor.",
+                )
+            evicted_floor = self._evicted_watermarks.get(epoch)
+            if evicted_floor is None or seq > evicted_floor:
+                return
+            raise RecorderError(
+                "proof_horizon_exceeded",
+                "Batch watermark falls at or below the evicted proof horizon.",
+            )
+        if not self._evicted_generations_truncated and self.generation not in self._evicted_generations:
+            return
+        raise RecorderError(
+            "proof_horizon_exceeded",
+            "Evicted tombstone horizon rolled over; unverifiable replay refused without newer watermark or generation.",
+        )
+
+    def _commit_single_batch(
+        self,
+        normalized: list[dict],
+        records: list[dict],
+        checkpoint: str | None,
+        *,
+        admission_checkpoint: str | None = None,
+    ) -> dict:
+        state = self.recorder.status()
+        batch_id = multi_batch_identity(self.binding, normalized)
+        manifest_ids = [row["record_id"] for row in records if row.get("kind") == KIND]
+
+        # 1. Active segment lookup (exact retry / conflict inside current session.pact).
+        receipt = native_call(self.recorder.writer.lookup, self.recorder.source, batch_id)
+        if receipt is None:
+            # 2. Retained sealed segments lookup & exact proof (zero mutation to active head).
+            sealed_hit = self._sealed_batches.get(batch_id)
+            if sealed_hit is not None:
+                seg_entry, local_rev = sealed_hit
+                return self._prove_sealed_batch(seg_entry, local_rev, batch_id, records, checkpoint)
+            # 3. Fail closed when identity is in remembered evicted tombstones.
+            if batch_id in self._evicted_batches or any(rid in self._evicted_records for rid in manifest_ids):
+                raise RecorderError(
+                    "proof_horizon_exceeded",
+                    "Batch identity falls outside the retained segment proof horizon.",
+                )
+            # 4. Refuse regrouped reuse of an event identity already committed in a sealed segment.
+            if any(rid in self._sealed_records for rid in manifest_ids):
+                raise RecorderError(
+                    "idempotency_conflict",
+                    "Event identity already committed in a retained sealed segment.",
+                )
+            # 5. Enforce fail-closed rollover admission rule once bounded tombstones have truncated.
+            self._assert_provably_new_after_rollover(
+                checkpoint if checkpoint is not None else admission_checkpoint,
+            )
+            # 6. Fresh batch: rotate before appending if active segment crossed threshold.
+            if self._maybe_rotate(state):
+                state = self.recorder.status()
+                receipt = native_call(self.recorder.writer.lookup, self.recorder.source, batch_id)
+
+        previous_checkpoint = state["latest_receipt"]["checkpoint"] if state["latest_receipt"] is not None else None
+        if receipt is not None:
+            records, previous_checkpoint = self._retry_batch_proof(receipt, records)
+            require(receipt["checkpoint"] == checkpoint, "idempotency_conflict")
+        batch = {
+            "source": self.recorder.source,
+            "batch_id": batch_id,
+            "expected": state["version"],
+            "previous_checkpoint": previous_checkpoint,
+            "checkpoint": checkpoint,
+            "records": records,
+        }
+        validate_batch(batch)
+        encode_response(batch)
+        return self.recorder.append(batch)
+
+    def record_batch(self, events: list[dict], *, checkpoint: str | None = None) -> dict:
+        require(type(events) is list and len(events) > 0)
+        validate_checkpoint(checkpoint)
+        sub_batches = self._split_batches(events)
+        result = None
+        for index, (sub_events, sub_records) in enumerate(sub_batches):
+            sub_checkpoint = checkpoint if index == len(sub_batches) - 1 else None
+            result = self._commit_single_batch(
+                sub_events,
+                sub_records,
+                sub_checkpoint,
+                admission_checkpoint=checkpoint,
+            )
+        return result  # type: ignore[return-value]
+
+    def record(self, event: dict, *, checkpoint: str | None = None) -> dict:
+        return self.record_batch([event], checkpoint=checkpoint)

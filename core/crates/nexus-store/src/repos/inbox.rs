@@ -3,8 +3,7 @@
 //! dead-letter branch. `injecting` is the durable one-attempt claim immediately before crossing the
 //! external harness boundary; app-server/ACP acceptance alone does not prove delivery. Terminal
 //! errors are never automatically re-drained, and an `injecting` row found after restart becomes
-//! `delivery_outcome_unknown` until an operator explicitly requeues it. The durable message copy
-//! always stays in `messages`.
+//! `delivery_outcome_unknown`. The durable unknown record is separate from dead letters.
 //!
 //! Rows carry both the concrete runtime session that was rung and, when known, the stable agent id.
 //! Drains therefore accept either the exact live session snapshot or the current active runtime for
@@ -406,20 +405,8 @@ impl<'a> Inbox<'a> {
         message: &MessageId,
         recipient: &SessionId,
     ) -> Result<u64, NexusError> {
-        let agent_id = self.agent_id_for_runtime(recipient).await?;
-        self.store
-            .conn
-            .execute(
-                "UPDATE in_flight SET state = 'injecting', \
-                 attempt_count = attempt_count + 1, attempt_started_at = ?3, failed_at = NULL, \
-                 error_code = NULL, error_reason = NULL, error_details_json = NULL, \
-                 delivered_at = NULL, acked_at = NULL \
-                 WHERE message_id = ?1 AND state = 'notified' \
-                 AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4))",
-                params![message.0.clone(), recipient.0.clone(), now(), agent_id],
-            )
+        self.mark_batch_injecting(std::slice::from_ref(message), recipient)
             .await
-            .map_err(store_err)
     }
 
     /// Atomically claim one complete notification batch before crossing the harness boundary.
@@ -445,7 +432,8 @@ impl<'a> Inbox<'a> {
         let ids_json = serde_json::to_string(&ids).map_err(store_msg)?;
         let agent_id = self.agent_id_for_runtime(recipient).await?;
         let expected = messages.len().min(i64::MAX as usize) as i64;
-        self.store
+        let changed = self
+            .store
             .conn
             .execute(
                 "UPDATE in_flight SET state = 'injecting', \
@@ -460,10 +448,29 @@ impl<'a> Inbox<'a> {
                           AND candidate.state = 'notified' \
                           AND (candidate.recipient_session = ?2 OR \
                                (?4 IS NOT NULL AND candidate.recipient_agent_id = ?4))) = ?5",
-                params![ids_json, recipient.0.clone(), now(), agent_id, expected],
+                params![
+                    ids_json.as_str(),
+                    recipient.0.clone(),
+                    now(),
+                    agent_id.as_deref(),
+                    expected
+                ],
             )
             .await
-            .map_err(store_err)
+            .map_err(store_err)?;
+        if changed > 0 && self.store.has_split_authority() {
+            if let Err(error) = DeliveryObligations::new(self.store)
+                .mark_injecting(&ids_json, &recipient.0, agent_id.as_deref())
+                .await
+            {
+                // No external call was admitted. Put back only this claim.
+                for id in messages {
+                    self.restore_deferred_pre_entry(id, recipient).await?;
+                }
+                return Err(error);
+            }
+        }
+        Ok(changed)
     }
 
     /// Restore a native-steer claim after the harness explicitly rejected it because the active
@@ -480,6 +487,11 @@ impl<'a> Inbox<'a> {
         recipient: &SessionId,
     ) -> Result<u64, NexusError> {
         let agent_id = self.agent_id_for_runtime(recipient).await?;
+        if self.store.has_split_authority() {
+            DeliveryObligations::new(self.store)
+                .restore_not_submitted(&message.0, &recipient.0)
+                .await?;
+        }
         self.store
             .conn
             .execute(
@@ -492,6 +504,17 @@ impl<'a> Inbox<'a> {
             )
             .await
             .map_err(store_err)
+    }
+
+    /// Return an `injecting` row to `notified` ONLY when pre-entry delivery was explicitly
+    /// deferred before any payload was submitted to the harness (for example, active human typing
+    /// or an uncertain/unreadable headed composer). Post-submit errors must NEVER call this.
+    pub async fn restore_deferred_pre_entry(
+        &self,
+        message: &MessageId,
+        recipient: &SessionId,
+    ) -> Result<u64, NexusError> {
+        self.restore_rejected_steer(message, recipient).await
     }
 
     /// Mark a successful model turn delivered after a durable `injecting` claim.
@@ -607,6 +630,9 @@ impl<'a> Inbox<'a> {
         reason: &str,
         details_json: Option<&str>,
     ) -> Result<u64, NexusError> {
+        if code == DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE {
+            self.audit_unknown(message, recipient, reason).await?;
+        }
         let agent_id = self.agent_id_for_runtime(recipient).await?;
         let changed = self
             .store
@@ -634,6 +660,34 @@ impl<'a> Inbox<'a> {
                 .await?;
         }
         Ok(changed)
+    }
+
+    async fn audit_unknown(
+        &self,
+        message: &MessageId,
+        recipient: &SessionId,
+        reason: &str,
+    ) -> Result<(), NexusError> {
+        let harness = AgentRuntimes::new(self.store)
+            .find_by_runtime_id(&recipient.0)
+            .await?
+            .map(|row| row.harness);
+        let harness = match harness {
+            Some(harness) => harness,
+            None => Sessions::new(self.store)
+                .find_by_session_id(recipient)
+                .await?
+                .and_then(|row| row.agent)
+                .unwrap_or_else(|| "unknown".into()),
+        };
+        crate::repos::daemon_state::record_delivery_unknown(
+            self.store,
+            &message.0,
+            &recipient.0,
+            &harness,
+            reason,
+        )
+        .await
     }
 
     async fn agent_id_for_runtime(
@@ -688,7 +742,8 @@ impl<'a> Inbox<'a> {
                  attempt_count, delivered_at, acked_at, failed_at, error_code, error_reason, \
                  error_details_json FROM in_flight WHERE message_id = ?1 \
                  AND (recipient_session = ?2 OR (?3 IS NOT NULL AND recipient_agent_id = ?3)) \
-                 AND state IN ('delivered','acked','error') ORDER BY rowid DESC LIMIT 1",
+                 AND state IN ('delivered','acked','error') \
+                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid DESC LIMIT 1",
                 params![message.0.clone(), recipient.0.clone(), agent_id],
             )
             .await
@@ -713,7 +768,8 @@ impl<'a> Inbox<'a> {
                  attempt_count, delivered_at, acked_at, failed_at, error_code, error_reason, \
                  error_details_json FROM in_flight WHERE (recipient_session = ?1 OR \
                  (?2 IS NOT NULL AND recipient_agent_id = ?2)) \
-                 AND state IN ('delivered','acked','error') ORDER BY rowid",
+                 AND state IN ('delivered','acked','error') \
+                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid",
                 params![recipient.0.clone(), agent_id],
             )
             .await
@@ -740,7 +796,8 @@ impl<'a> Inbox<'a> {
                  attempt_count, delivered_at, acked_at, failed_at, error_code, error_reason, \
                  error_details_json FROM in_flight WHERE in_flight_id IN \
                  (SELECT value FROM json_each(?1)) \
-                 AND state IN ('delivered','acked','error') ORDER BY rowid",
+                 AND state IN ('delivered','acked','error') \
+                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid",
                 params![ids_json],
             ).await.map_err(store_err)?;
             while let Some(row) = rows.next().await.map_err(store_err)? {
@@ -861,24 +918,34 @@ impl<'a> Inbox<'a> {
         reason: &str,
     ) -> Result<u64, NexusError> {
         let agent_id = self.agent_id_for_runtime(recipient).await?;
-        self.store
+        let mut rows = self
+            .store
             .conn
-            .execute(
-                "UPDATE in_flight SET state = 'error', failed_at = ?2, error_code = ?3, \
-                 error_reason = ?4, error_details_json = ?5, delivered_at = NULL, acked_at = NULL \
-                 WHERE state = 'injecting' AND (recipient_session = ?1 \
-                 OR (?6 IS NOT NULL AND recipient_agent_id = ?6))",
-                params![
-                    recipient.0.clone(),
-                    now(),
-                    DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE,
-                    reason,
-                    "{\"source\":\"harness_exit\"}",
-                    agent_id
-                ],
+            .query(
+                "SELECT message_id FROM in_flight WHERE state = 'injecting' AND
+                 (recipient_session = ?1 OR (?2 IS NOT NULL AND recipient_agent_id = ?2))",
+                params![recipient.0.clone(), agent_id],
             )
             .await
-            .map_err(store_err)
+            .map_err(store_err)?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            ids.push(MessageId(get_text(&row, 0)?));
+        }
+        drop(rows);
+        let mut changed = 0;
+        for id in ids {
+            changed += self
+                .mark_delivery_error(
+                    &id,
+                    recipient,
+                    DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE,
+                    reason,
+                    Some(r#"{"source":"harness_exit"}"#),
+                )
+                .await?;
+        }
+        Ok(changed)
     }
 
     /// Per-message ack (DM split-ack): move one delivered row to `acked` and return affected rows.
@@ -935,7 +1002,7 @@ impl<'a> Inbox<'a> {
                          delivered_at = NULL, acked_at = NULL \
                          WHERE state = 'injecting' AND in_flight_id IN ( \
                            SELECT value FROM json_each(?1) \
-                         ) RETURNING in_flight_id",
+                         ) RETURNING in_flight_id, message_id, recipient_session",
                         params![
                             candidates_json,
                             failed_at,
@@ -945,9 +1012,13 @@ impl<'a> Inbox<'a> {
                         ],
                     )
                     .await?;
-                let mut updated = HashSet::new();
+                let mut updated = Vec::new();
                 while let Some(row) = rows.next().await.map_err(store_err)? {
-                    updated.insert(get_text(&row, 0)?);
+                    updated.push((
+                        get_text(&row, 0)?,
+                        MessageId(get_text(&row, 1)?),
+                        SessionId(get_opt_text(&row, 2)?.unwrap_or_else(|| "unknown".into())),
+                    ));
                 }
                 Ok(updated)
             }
@@ -955,11 +1026,15 @@ impl<'a> Inbox<'a> {
             match result {
                 Ok(updated) => {
                     txn.commit().await?;
-                    recovered.extend(
-                        candidates
-                            .into_iter()
-                            .filter(|candidate| updated.contains(candidate)),
-                    );
+                    for (id, message, session) in updated {
+                        self.audit_unknown(
+                            &message,
+                            &session,
+                            "delivery outcome unknown after restart",
+                        )
+                        .await?;
+                        recovered.push(id);
+                    }
                 }
                 Err(error) => {
                     txn.rollback(&error).await?;
@@ -1423,7 +1498,7 @@ impl<'a> Inbox<'a> {
             .query(
                 "SELECT COUNT(*), MIN(m.created_at) \
                  FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
-                 WHERE f.state = 'error'",
+                 WHERE f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown'",
                 (),
             )
             .await
@@ -1460,7 +1535,7 @@ impl<'a> Inbox<'a> {
                          m.topic, m.summary, m.body, m.provenance, m.project, m.created_at,
                          f.delivery_timing, f.recipient_agent_id, f.recipient_session, f.attempt_count
                          FROM in_flight f JOIN messages m ON m.message_id = f.message_id
-                         WHERE f.in_flight_id = ?1 AND f.state = 'error'",
+                         WHERE f.in_flight_id = ?1 AND f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown'",
                         params![id.clone()],
                     ).await?;
                     let row = rows.next().await.map_err(store_err)?
@@ -1567,7 +1642,7 @@ impl<'a> Inbox<'a> {
                 let mut rows = txn
                     .query(
                         "SELECT in_flight_id FROM in_flight \
-                         WHERE state = 'error' AND in_flight_id = ?1",
+                         WHERE state = 'error' AND error_code IS NOT 'delivery_outcome_unknown' AND in_flight_id = ?1",
                         params![id.clone()],
                     )
                     .await?;
@@ -1648,7 +1723,7 @@ fn dead_letter_select_sql(with_target: bool, with_since: bool) -> &'static str {
              f.attempt_count, f.error_code, f.error_reason, f.error_details_json, m.body \
              FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
              LEFT JOIN sessions s ON s.session_id = f.recipient_session \
-             WHERE f.state = 'error' AND m.created_at >= ?2 \
+             WHERE f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown' AND m.created_at >= ?2 \
              AND (?1 = f.recipient_session OR ?1 = f.recipient_agent_id OR ?1 = s.name) \
              ORDER BY m.created_at ASC, f.rowid ASC, f.in_flight_id ASC LIMIT ?3"
         }
@@ -1659,7 +1734,7 @@ fn dead_letter_select_sql(with_target: bool, with_since: bool) -> &'static str {
              f.attempt_count, f.error_code, f.error_reason, f.error_details_json, m.body \
              FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
              LEFT JOIN sessions s ON s.session_id = f.recipient_session \
-             WHERE f.state = 'error' \
+             WHERE f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown' \
              AND (?1 = f.recipient_session OR ?1 = f.recipient_agent_id OR ?1 = s.name) \
              ORDER BY m.created_at ASC, f.rowid ASC, f.in_flight_id ASC LIMIT ?2"
         }
@@ -1670,7 +1745,7 @@ fn dead_letter_select_sql(with_target: bool, with_since: bool) -> &'static str {
              f.attempt_count, f.error_code, f.error_reason, f.error_details_json, m.body \
              FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
              LEFT JOIN sessions s ON s.session_id = f.recipient_session \
-             WHERE f.state = 'error' AND m.created_at >= ?1 \
+             WHERE f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown' AND m.created_at >= ?1 \
              ORDER BY m.created_at ASC, f.rowid ASC, f.in_flight_id ASC LIMIT ?2"
         }
         (false, false) => {
@@ -1680,7 +1755,7 @@ fn dead_letter_select_sql(with_target: bool, with_since: bool) -> &'static str {
              f.attempt_count, f.error_code, f.error_reason, f.error_details_json, m.body \
              FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
              LEFT JOIN sessions s ON s.session_id = f.recipient_session \
-             WHERE f.state = 'error' \
+             WHERE f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown' \
              ORDER BY m.created_at ASC, f.rowid ASC, f.in_flight_id ASC LIMIT ?1"
         }
     }

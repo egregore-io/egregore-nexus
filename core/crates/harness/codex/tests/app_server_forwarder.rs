@@ -93,6 +93,7 @@ async fn forwarder_emits_text_then_turn_end() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![],
     })
@@ -209,6 +210,7 @@ async fn forwarder_suppresses_completed_agent_message_after_streamed_delta() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -347,6 +349,7 @@ async fn forwarder_preserves_native_text_item_id_across_interleaved_tool_call() 
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })
@@ -474,6 +477,7 @@ async fn forwarder_publishes_tool_call_observations_once_per_item_phase() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })

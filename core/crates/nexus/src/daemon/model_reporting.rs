@@ -437,6 +437,18 @@ pub(crate) enum ModelPurgeError {
     },
 }
 
+fn committed_purge_agent(result: &Result<SelectedIdentityPurge, ModelPurgeError>) -> Option<&str> {
+    match result {
+        Ok(SelectedIdentityPurge::Purged(receipt))
+        | Err(ModelPurgeError::AfterStore {
+            receipt: SelectedIdentityPurge::Purged(receipt),
+            ..
+        }) => receipt.agent_id(),
+        // Selection changes, unavailable outcomes and uncertain/failed commits are not facts.
+        _ => None,
+    }
+}
+
 struct Inner {
     store: Arc<Store>,
     events: Arc<dyn EventSink>,
@@ -617,6 +629,13 @@ impl OwnerCell {
             .is_some_and(|cell| {
                 cell.key.token == self.key.token && !cell.state.lock().unwrap().closed
             })
+    }
+}
+
+impl ModelObserverHandle {
+    /// Compare private durable ownership without exposing the captured token.
+    pub(crate) fn owns_durable_token(&self, token: &str) -> bool {
+        self.cell.key.token == token && self.cell.current()
     }
 }
 
@@ -964,6 +983,19 @@ impl ModelReporting {
                 let result = inner
                     .run_identity_purge(&selected, agent.as_deref(), &pairs, &captured, &fence)
                     .await;
+                if let Some(agent_id) = committed_purge_agent(&result) {
+                    // This retained task owns the exact committed identity receipt. Publish
+                    // before fallible transport cleanup, even if the RPC waiter was cancelled.
+                    inner
+                        .events
+                        .project(nexus_contracts::GatewayProjectionEffect {
+                            event_id: format!("identity.removed:{}", uuid::Uuid::new_v4()),
+                            occurred_at: nexus_common::now(),
+                            kind: nexus_contracts::GatewayProjectionKind::IdentityRemoved,
+                            payload: serde_json::json!({ "agentId": agent_id }),
+                        })
+                        .await;
+                }
                 let result = match (mode, result) {
                     (PurgeMode::Full, Ok(receipt @ SelectedIdentityPurge::Purged(_))) => {
                         inner
@@ -1066,6 +1098,21 @@ impl ModelReporting {
         runtime: SessionId,
         profile: &nexus_agent::adapter::AdapterModelReportingProfile,
     ) -> Result<ModelObserverHandle, NexusError> {
+        self.reserve_adapter_for_resume(agent, runtime, profile, false)
+    }
+
+    pub(crate) fn reserve_adapter_for_resume(
+        &self,
+        agent: AgentId,
+        runtime: SessionId,
+        profile: &nexus_agent::adapter::AdapterModelReportingProfile,
+        restoring_configured_model: bool,
+    ) -> Result<ModelObserverHandle, NexusError> {
+        if restoring_configured_model && !profile.restores_configured_model() {
+            return Err(invalid(
+                "adapter has not enabled configured-model restoration",
+            ));
+        }
         self.reserve_profile(
             agent,
             runtime,
@@ -1077,6 +1124,7 @@ impl ModelReporting {
             },
             profile.telemetry().cloned(),
             Some(profile.identity().clone()),
+            restoring_configured_model,
         )
     }
 
@@ -1088,7 +1136,15 @@ impl ModelReporting {
         capabilities: ModelCapabilityProfile,
         telemetry: Option<AdapterTelemetryReportingProfile>,
     ) -> Result<ModelObserverHandle, NexusError> {
-        self.reserve_profile(agent, runtime, backend, capabilities, telemetry, None)
+        self.reserve_profile(
+            agent,
+            runtime,
+            backend,
+            capabilities,
+            telemetry,
+            None,
+            false,
+        )
     }
 
     pub(crate) fn reserve_native(
@@ -1108,6 +1164,7 @@ impl ModelReporting {
             },
             profile.telemetry().cloned(),
             Some(profile.identity().clone()),
+            false,
         )
     }
 
@@ -1119,6 +1176,7 @@ impl ModelReporting {
         capabilities: ModelCapabilityProfile,
         telemetry: Option<AdapterTelemetryReportingProfile>,
         profile_identity: Option<nexus_contracts::model_report::ModelProfileIdentity>,
+        restoring_configured_model: bool,
     ) -> Result<ModelObserverHandle, NexusError> {
         validate_id(&agent.0)?;
         validate_id(&runtime.0)?;
@@ -1154,7 +1212,14 @@ impl ModelReporting {
             backend,
             observer_active: false,
             report_revision: 1,
-            configured: unknown(capabilities.configured),
+            configured: if restoring_configured_model {
+                ModelEvidenceSlot::Unknown {
+                    capability: capabilities.configured,
+                    reason: Some(ModelUnknownReason::ObserverReplaced),
+                }
+            } else {
+                unknown(capabilities.configured)
+            },
             turn_selected: unknown(capabilities.turn_selected),
             response_reported: unknown(capabilities.response_reported),
             telemetry: telemetry
@@ -1236,6 +1301,18 @@ impl ModelReporting {
         let result = wait_outcome(handle.cell.claimed.subscribe()).await;
         cancellation.completed = true;
         result
+    }
+
+    pub(crate) fn has_live_observer(&self, runtime: &SessionId) -> bool {
+        let registry = self.inner.registry.lock().unwrap();
+        if !registry.ready || registry.shutdown {
+            return false;
+        }
+        registry
+            .slots
+            .get(runtime)
+            .and_then(|slot| slot.current.lock().unwrap().upgrade())
+            .is_some_and(|cell| !cell.state.lock().unwrap().closed)
     }
 
     pub(crate) fn activate(&self, handle: &ModelObserverHandle, root: &str) -> bool {

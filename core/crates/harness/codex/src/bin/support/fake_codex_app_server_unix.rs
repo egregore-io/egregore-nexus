@@ -132,6 +132,73 @@ fn error_frame(id: &Value, message: &str, data: Option<Value>) -> String {
     .unwrap()
 }
 
+fn input_parts_text(parts: Option<&Value>) -> String {
+    let Some(items) = parts.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}
+
+fn append_rollout_user_message(thread_id: &str, message: &str) {
+    if std::env::var_os("FAKE_CODEX_NO_ROLLOUT").is_some() || message.is_empty() {
+        return;
+    }
+    let Ok(codex_home) = std::env::var("CODEX_HOME") else {
+        return;
+    };
+    let sessions_dir = std::path::Path::new(&codex_home).join("sessions");
+    if std::fs::create_dir_all(&sessions_dir).is_err() {
+        return;
+    }
+    let safe_id: String = thread_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let rollout_path = sessions_dir.join(format!("rollout-{safe_id}.jsonl"));
+    use std::io::Write as _;
+    let needs_meta = !rollout_path.exists();
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rollout_path)
+    else {
+        return;
+    };
+    let now = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns());
+    if needs_meta {
+        let meta = json!({
+            "timestamp": now,
+            "type": "session_meta",
+            "payload": { "id": thread_id }
+        });
+        let _ = writeln!(file, "{meta}");
+    }
+    let entry = json!({
+        "timestamp": now,
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": message
+        }
+    });
+    let _ = writeln!(file, "{entry}");
+    let _ = file.flush();
+}
+
 #[path = "../../../tests/support/fake_steer_gate.rs"]
 mod steer_gate;
 use steer_gate::{steer_gate_action, SteerGateAction};
@@ -260,15 +327,24 @@ where
                 let _ = out_tx.send(response_frame(&id, json!({})));
             }
             "thread/start" => {
+                static NEXT_THREAD_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 let start_result = std::env::var("FAKE_CODEX_START_RESPONSE")
                     .ok()
                     .map(|raw| {
                         serde_json::from_str::<Value>(&raw)
                             .expect("FAKE_CODEX_START_RESPONSE: invalid JSON")
                     })
-                    .unwrap_or_else(
-                        || json!({"thread":{"id":"fake-thread","sessionId":"fake-thread"}}),
-                    );
+                    .unwrap_or_else(|| {
+                        if std::env::var_os("FAKE_CODEX_UNIQUE_THREADS").is_some() {
+                            let n =
+                                NEXT_THREAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let id = format!("fake-thread-{n}");
+                            json!({"thread":{"id":id,"sessionId":id}})
+                        } else {
+                            json!({"thread":{"id":"fake-thread","sessionId":"fake-thread"}})
+                        }
+                    });
                 let thread_id = start_result["thread"]["id"]
                     .as_str()
                     .unwrap_or("fake-thread")
@@ -433,6 +509,16 @@ where
                                 }
                             }
                         }
+                        if m == "item/completed"
+                            && p.get("item")
+                                .and_then(|item| item.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("userMessage")
+                        {
+                            let msg =
+                                input_parts_text(p.get("item").and_then(|i| i.get("content")));
+                            append_rollout_user_message(&thread_id, &msg);
+                        }
                         let frame = notification_frame(m, &p);
                         for sub in &subs {
                             let _ = sub.tx.send(frame.clone());
@@ -528,6 +614,10 @@ where
                                     }),
                                 )
                             } else {
+                                let msg = input_parts_text(
+                                    req.get("params").and_then(|p| p.get("input")),
+                                );
+                                append_rollout_user_message(thread_id, &msg);
                                 notification_frame(
                                     "item/completed",
                                     &json!({
@@ -541,6 +631,53 @@ where
                                 let _ = tx.send(receipt.clone());
                             }
                         }
+                    }
+                }
+            }
+            "turn/interrupt" => {
+                if std::env::var_os("FAKE_CODEX_INTERRUPT_ERROR").is_some() {
+                    let _ = out_tx.send(error_frame(
+                        &id,
+                        "simulated native turn/interrupt refusal",
+                        None,
+                    ));
+                    continue;
+                }
+                let thread_id = req
+                    .get("params")
+                    .and_then(|p| p.get("threadId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("fake-thread")
+                    .to_string();
+                let turn_id = req
+                    .get("params")
+                    .and_then(|p| p.get("turnId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("t1")
+                    .to_string();
+                let _ = out_tx.send(response_frame(&id, json!({})));
+                // The ACK above is only acceptance. Hold the independent native terminal so
+                // tests can prove the owner remains until actual settlement.
+                if let (Ok(entered), Ok(release)) = (
+                    std::env::var("FAKE_CODEX_INTERRUPT_ENTERED"),
+                    std::env::var("FAKE_CODEX_INTERRUPT_RELEASE"),
+                ) {
+                    std::fs::write(entered, b"entered")?;
+                    while !std::path::Path::new(&release).exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                if std::env::var_os("FAKE_CODEX_INTERRUPT_NO_SETTLE").is_none() {
+                    let reg = registry.lock().await;
+                    let completed = notification_frame(
+                        "turn/completed",
+                        &json!({
+                            "threadId": thread_id,
+                            "turn": { "id": turn_id, "status": "interrupted" }
+                        }),
+                    );
+                    for sub in reg.iter().filter(|s| s.thread_id == thread_id) {
+                        let _ = sub.tx.send(completed.clone());
                     }
                 }
             }
@@ -587,6 +724,14 @@ pub(super) async fn run() {
         if let Ok(cwd) = std::env::current_dir() {
             let _ = std::fs::write(path, cwd.to_string_lossy().as_bytes());
         }
+    }
+    if let Ok(path) = std::env::var("FAKE_CODEX_ARGV_PROBE") {
+        let argv: Vec<String> = std::env::args().collect();
+        let _ = std::fs::write(path, serde_json::to_string(&argv).unwrap_or_default());
+    }
+    if let Ok(path) = std::env::var("FAKE_CODEX_ENV_PROBE") {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        let _ = std::fs::write(path, serde_json::to_string(&env).unwrap_or_default());
     }
 
     #[cfg(unix)]

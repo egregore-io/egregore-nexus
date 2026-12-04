@@ -7,12 +7,38 @@
 //! verbatim. A harness overrides only when it needs a compatibility sidecar such as Codex's
 //! `resume <thread>` app-server metadata.
 
+use std::sync::Arc;
 use thiserror::Error;
 
+pub mod hooks;
 pub mod native_executable;
 pub mod native_resume;
 
-pub use native_resume::{NativeResumeEvidence, NativeResumePlan, NativeResumeStore};
+pub use hooks::{
+    AcpMapping, CapabilitySupport, DecisionAuditRecord, DecisionCancelReason,
+    DecisionLifecycleState, DetectedScreenApproval, DetectedScreenElicitation,
+    ElicitationBrokerPort, ElicitationDecisionOutcome, ElicitationRequestRecord,
+    HarnessHookCapabilities, HarnessHookRecord, HarnessMode, HookBaseKind, HookCapabilityEntry,
+    HookDecisionPort, HookKind, HookPortError, HookRecordPort, LiveScreenSubagentRow,
+    LiveScreenSubagentSnapshot, NativeElicitationResolution, NativeElicitationSignal,
+    OneShotPermissionResponder, OperatorInputObservation, OperatorInputProbe,
+    PermissionDecisionOutcome, PermissionOptionKindSpec, PermissionOptionSpec,
+    PermissionRequestRecord, RecordReceipt, ScreenApprovalDetector, ScreenElicitationFence,
+    ScreenWriteStep, SynchronousHookTranslator, TranslatedHookRequest,
+    DEFAULT_PERMISSION_DEADLINE_MS, DEFAULT_SYNCHRONOUS_HOOK_DEADLINE_MS,
+    HOOK_CONTRACT_SCHEMA_VERSION, MAX_SYNCHRONOUS_HOOK_DEADLINE_MS,
+};
+pub use native_executable::{
+    first_non_empty_env_in_context, harness_bin_env_vars, is_executable_file,
+    native_acp_adapter_names, resolve_acp_cmd_override, resolve_executable_in_context,
+    resolve_explicit_override_in_context, resolve_harness_executable_in_context,
+    resolve_opencode_executable, resolve_opencode_executable_for,
+    resolve_opencode_executable_in_context, OpenCodeNativeTarget, AGY_BIN_ENV_VARS,
+    CLAUDE_BIN_ENV_VARS, CODEX_BIN_ENV_VARS, HERMES_BIN_ENV_VARS, OPENCODE_BIN_ENV_VARS,
+};
+pub use native_resume::{
+    select_exact_native_resume_key, NativeResumeEvidence, NativeResumePlan, NativeResumeStore,
+};
 
 /// Process naming convention used when resolving provider-owned harness executables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +77,8 @@ pub fn native_harness_program(
         ("opencode", NativeProcessPlatform::Windows) => Some("opencode.exe"),
         ("hermes", NativeProcessPlatform::Unix) => Some("hermes"),
         ("hermes", NativeProcessPlatform::Windows) => Some("hermes.exe"),
+        ("agy", NativeProcessPlatform::Unix) => Some("agy"),
+        ("agy", NativeProcessPlatform::Windows) => Some("agy.exe"),
         _ => None,
     }
 }
@@ -181,6 +209,8 @@ pub enum SlashCommandAction {
     InjectVerbatim,
     /// Execute the runtime's native context-compaction operation.
     NativeCompact,
+    /// Queue a model selection on the exact headed session before its next turn.
+    QueueModelSwitch,
 }
 
 /// Headed runtime family used by the daemon/gateway composition layer.
@@ -199,6 +229,8 @@ pub enum HeadedRuntimeKind {
     OpenCodePlugin,
     /// Hermes gateway bridge.
     HermesGateway,
+    /// Antigravity's native hooks/transcript bridge.
+    AntigravityNative,
 }
 
 /// How a harness consumes a stored native resume key during attach revive.
@@ -245,6 +277,15 @@ impl HarnessLaunchSpec {
 
 /// Harness launch contract shared by the daemon, CLI, and harness crates.
 pub trait Harness: Send + Sync {
+    /// Read-only prerequisites for resurrecting a stopped runtime. A hold is not a failed
+    /// launch: callers retry without spawning or consuming the launch-attempt budget.
+    /// Implementations return bounded, credential-free reason codes, never vendor errors.
+    fn revive_readiness(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// TUI program token, for example `claude` or `codex`.
     ///
     /// Harness kinds that do not support headed launch may return an empty string; callers should
@@ -328,6 +369,16 @@ pub trait Harness: Send + Sync {
         ResumeStyle::Unsupported
     }
 
+    /// Whether a headed launch whose native argv equals a stored runtime's [`ResumeStyle::Flag`]
+    /// revive tail (the shape `nexus resume` / `nexus attach` submit) revives that runtime in
+    /// place under its Nexus session id instead of minting a fresh one.
+    ///
+    /// Harnesses that resolve the owner of a requested native key on their own launch path keep
+    /// the default.
+    fn resume_launch_revives_in_place(&self) -> bool {
+        false
+    }
+
     /// Validate runtime-scoped native evidence and describe a safe resume operation.
     ///
     /// The caller gathers evidence and validates Nexus ownership; the concrete harness owns
@@ -362,6 +413,29 @@ pub trait Harness: Send + Sync {
         _args: &'a [String],
     ) -> Result<Option<&'a str>, HarnessError> {
         Ok(None)
+    }
+
+    /// Whether `args` contains a harness-native resume or conversation-reuse flag/subcommand.
+    ///
+    /// Used to reject `--initial-prompt` on non-fresh launches without assuming short flags like
+    /// `-c` mean the same thing across unrelated CLIs (for example Codex uses `-c` for config
+    /// overrides rather than `--continue`).
+    fn is_resume_or_reuse_tail(&self, args: &[String]) -> bool {
+        if self
+            .requested_native_resume_key(args)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return true;
+        }
+        args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "resume" | "continue" | "--resume" | "--continue" | "--session" | "-s"
+            ) || arg.starts_with("--resume=")
+                || arg.starts_with("--session=")
+        })
     }
 
     /// Operator-facing description of the stored key named in revive errors,
@@ -424,6 +498,20 @@ pub trait Harness: Send + Sync {
             harness: self.agent_token().to_string(),
             command: command.display_name(),
         })
+    }
+
+    /// Declare this harness's verified hook capabilities for `mode`.
+    ///
+    /// The default is fail-closed [`HarnessHookCapabilities::unavailable`]: zero declared
+    /// capabilities, causing zero subprocesses, keypresses, or writes for unsupported paths.
+    fn hook_capabilities(&self, mode: HarnessMode) -> HarnessHookCapabilities {
+        HarnessHookCapabilities::unavailable(self.agent_token(), mode)
+    }
+
+    /// Return a synchronous request-hook translator when this harness bridges headed request hooks
+    /// (e.g. `PermissionRequest`, `Elicitation`) to the daemon decision broker.
+    fn synchronous_hook_translator(&self) -> Option<Arc<dyn SynchronousHookTranslator>> {
+        None
     }
 }
 

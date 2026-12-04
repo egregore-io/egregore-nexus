@@ -93,6 +93,7 @@ async fn check_native_model_binding(resume: bool) {
                 codex_home: Some(dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![(
                     if resume {
@@ -173,6 +174,7 @@ async fn native_model_cancelled_setup_closes_before_any_late_response() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_RESUME_RESPONSE".into(), payload.to_string()),
@@ -245,6 +247,7 @@ async fn native_model_old_setup_reply_cannot_borrow_new_same_process_binding() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             ("FAKE_CODEX_RESUME_RESPONSES".into(), responses.to_string()),
@@ -412,6 +415,7 @@ async fn replacement_waits_for_registered_child_retirement_before_same_path_adop
         codex_home: Some(dir.join("home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![
             (
@@ -509,6 +513,7 @@ async fn assert_same_directory_retirement(listening: bool) {
                         codex_home: Some(dir.join("home")),
                         model: None,
                         bus_mcp: None,
+                        mcp_hub: None,
                         cwd: None,
                         env: vec![
                             (
@@ -559,6 +564,7 @@ async fn assert_same_directory_retirement(listening: bool) {
                 codex_home: Some(dir.join("home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -616,6 +622,7 @@ async fn kill_before_handle_publication_revokes_old_setup_without_harming_replac
                         codex_home: Some(old_dir.join("home")),
                         model: None,
                         bus_mcp: None,
+                        mcp_hub: None,
                         cwd: None,
                         env: vec![
                             (
@@ -655,6 +662,7 @@ async fn kill_before_handle_publication_revokes_old_setup_without_harming_replac
                 codex_home: Some(new_dir.join("home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -702,6 +710,7 @@ async fn launch_discovers_rollout_binds_transport_and_forwards_notifications() {
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -783,6 +792,7 @@ async fn fresh_launch_can_create_and_bind_an_injectable_thread_immediately() {
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: Some(session_dir.clone()),
                 env: vec![],
             },
@@ -823,6 +833,7 @@ async fn launch_reports_discovered_thread_id_for_persistence() {
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -876,6 +887,7 @@ async fn launch_with_known_thread_rebinds_existing_bound_session_when_thread_dif
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -906,6 +918,7 @@ async fn launch_with_known_thread_rebinds_existing_bound_session_when_thread_dif
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -952,6 +965,7 @@ async fn launch_with_known_thread_id_binds_from_existing_codex_home() {
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -999,6 +1013,7 @@ async fn launch_with_known_thread_returns_only_after_transport_binding() {
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![("FAKE_CODEX_RESUME_DELAY_MS".into(), "250".into())],
             },
@@ -1021,4 +1036,1080 @@ async fn launch_with_known_thread_returns_only_after_transport_binding() {
     assert!(bridge.kill(&session));
     let _ = std::fs::remove_dir_all(&session_dir);
     let _ = std::fs::remove_dir_all(&external_session_dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn publish_revive_fences_on_thread_discovered_callback_on_retire_with_unretired_mirror() {
+    for retire_first in [false, true] {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(std::path::PathBuf::from(format!(
+            "/tmp/nx-r4-{}-{retire_first}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir(&dir.0).unwrap();
+        write_rollout(&dir.0, "r4-revive-thread");
+        let bridge = CodexBridge::new();
+        let session = SessionId("s_r4_callback".into());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let u = bridge
+            .spawn_unpublished_revive(
+                SupervisorOpts {
+                    codex_exe: FAKE_BIN.into(),
+                    session_dir: dir.0.clone(),
+                    codex_home: Some(dir.0.join("codex-home")),
+                    model: None,
+                    bus_mcp: None,
+                    mcp_hub: None,
+                    cwd: None,
+                    env: vec![],
+                },
+                Arc::new(RecSink::default()),
+                BridgeLaunchOptions {
+                    known_thread_id: Some("r4-revive-thread".into()),
+                    on_thread_discovered: Some(Arc::new(move |_, _| {
+                        let count = count.clone();
+                        Box::pin(async move {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        })
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        bridge.publish_revive(session.clone(), u).await.unwrap();
+        // No await/yield between publication and retirement: callback's first poll is still pending.
+        if retire_first {
+            assert!(bridge.kill(&session));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let observed = calls.load(std::sync::atomic::Ordering::SeqCst);
+        if !retire_first {
+            assert!(bridge.kill(&session));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            observed,
+            usize::from(!retire_first),
+            "retired={retire_first}: retired binding must not start a late thread persistence callback"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn check_group_cleanup_after_exit(drop_bridge: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = tempdir("group-exit");
+    let wrapper = dir.join("with-child");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nsleep 45 &\necho $! > \"$DESCENDANT_FILE\"\nexec \"$FAKE_SERVER\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bridge = CodexBridge::new();
+    let session = SessionId("external-root-exit".into());
+    let descendant_file = dir.join("descendant");
+    bridge
+        .launch_with_options(
+            session.clone(),
+            SupervisorOpts {
+                codex_exe: wrapper.to_str().unwrap().into(),
+                session_dir: dir.clone(),
+                codex_home: Some(dir.join("home")),
+                mcp_hub: None,
+                cwd: None,
+                bus_mcp: None,
+                model: None,
+                env: vec![
+                    ("FAKE_SERVER".into(), FAKE_BIN.into()),
+                    (
+                        "DESCENDANT_FILE".into(),
+                        descendant_file.to_str().unwrap().into(),
+                    ),
+                ],
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let root = bridge.process_ledger(&session).unwrap().os_pid;
+    let child: u32 = std::fs::read_to_string(descendant_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let state = || {
+        let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let group = fields.nth(1)?.parse::<u32>().ok()?;
+        (group == root).then_some(state)
+    };
+    assert!(matches!(state(), Some(s) if s != 'Z'));
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &root.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let transport = bridge.transport();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while transport.owned_process_alive(&session) != Some(false) {
+        assert!(
+            Instant::now() < deadline,
+            "external root exit was not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if drop_bridge {
+        drop(bridge);
+    } else {
+        assert!(bridge.kill_and_wait(&session).await);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while matches!(state(), Some(s) if s != 'Z') && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let leaked = matches!(state(), Some(s) if s != 'Z');
+    if leaked {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &child.to_string()])
+            .status();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        !leaked,
+        "same-group descendant survived retirement after the root exit probe"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{root}")).exists(),
+        "owned root must be reaped"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_cleans_group_after_external_root_exit() {
+    check_group_cleanup_after_exit(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn drop_cleans_group_after_external_root_exit() {
+    check_group_cleanup_after_exit(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_codex_app_server_isolates_threads_refuses_foreign_auth_and_survives_single_agent_kill(
+) {
+    let root = tempdir("t624-shared");
+    let shared_dir = nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(&root);
+    let codex_home_a = root.join("codex-home-main");
+    let codex_home_foreign = root.join("codex-home-foreign");
+    let cwd_a = root.join("workspace-alpha");
+    let cwd_b = root.join("workspace-beta");
+    for d in [&shared_dir, &codex_home_a, &codex_home_foreign, &cwd_a, &cwd_b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let req_log = root.join("requests.jsonl");
+    let argv_probe = root.join("argv.json");
+    let env_probe = root.join("env.json");
+    let cwd_probe = root.join("cwd.txt");
+
+    let bridge = CodexBridge::new();
+    let s_alpha = SessionId("s_shared_alpha".into());
+    let s_beta = SessionId("s_shared_beta".into());
+    let s_foreign = SessionId("s_shared_foreign".into());
+    let s_nocwd = SessionId("s_shared_nocwd".into());
+
+    // Fail-closed: shared launch without explicit cwd is refused before starting any server.
+    let nocwd_err = bridge
+        .launch_with_options(
+            s_nocwd.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_dir.clone(),
+                codex_home: Some(codex_home_a.clone()),
+                model: None,
+                bus_mcp: None,
+                cwd: None,
+                env: vec![("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into())],
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("shared launch without cwd must fail closed");
+    assert!(
+        nocwd_err.to_string().contains("cwd"),
+        "expected cwd refusal error, got: {nocwd_err}"
+    );
+
+    let shared_test_env = |name: &str, sid: &str, key: &str| {
+        vec![
+            ("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into()),
+            ("FAKE_CODEX_UNIQUE_THREADS".into(), "1".into()),
+            (
+                "FAKE_CODEX_REQUEST_LOG".into(),
+                req_log.to_string_lossy().into(),
+            ),
+            (
+                "FAKE_CODEX_ARGV_PROBE".into(),
+                argv_probe.to_string_lossy().into(),
+            ),
+            (
+                "FAKE_CODEX_ENV_PROBE".into(),
+                env_probe.to_string_lossy().into(),
+            ),
+            (
+                "FAKE_CODEX_CWD_PROBE".into(),
+                cwd_probe.to_string_lossy().into(),
+            ),
+            ("NEXUS_NAME".into(), name.into()),
+            ("NEXUS_SESSION_ID".into(), sid.into()),
+            ("NEXUS_AGENT_ID".into(), format!("a_{name}")),
+            ("NEXUS_PROJECT".into(), "default".into()),
+            ("NEXUS_CLIENT_KEY".into(), key.into()),
+            ("NEXUS_AGENT".into(), "codex".into()),
+            ("NEXUS_TIER".into(), String::new()),
+            ("NEXUS_HOME".into(), root.to_string_lossy().into()),
+        ]
+    };
+
+    let sock_a = bridge
+        .launch_with_options(
+            s_alpha.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_dir.clone(),
+                codex_home: Some(codex_home_a.clone()),
+                model: Some("gpt-5-alpha".into()),
+                bus_mcp: Some(nexus_harness_codex::BusMcp {
+                    command: "/usr/bin/nexus".into(),
+                    args: vec![
+                        "mcp".into(),
+                        "--as".into(),
+                        "alpha".into(),
+                        "--client-key".into(),
+                        "key-alpha".into(),
+                    ],
+                }),
+                cwd: Some(cwd_a.clone()),
+                env: shared_test_env("alpha", &s_alpha.0, "key-alpha"),
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch alpha on shared server");
+
+    let sock_b = bridge
+        .launch_with_options(
+            s_beta.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_dir.clone(),
+                codex_home: Some(codex_home_a.clone()),
+                model: Some("gpt-5-beta".into()),
+                bus_mcp: Some(nexus_harness_codex::BusMcp {
+                    command: "/usr/bin/nexus".into(),
+                    args: vec![
+                        "mcp".into(),
+                        "--as".into(),
+                        "beta".into(),
+                        "--client-key".into(),
+                        "key-beta".into(),
+                    ],
+                }),
+                cwd: Some(cwd_b.clone()),
+                env: shared_test_env("beta", &s_beta.0, "key-beta"),
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                launch_args: vec!["--ask-for-approval".into(), "on-request".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch beta on SAME shared server");
+
+    // Both agents MUST share the exact same socket and OS PID, with distinct threads.
+    assert_eq!(sock_a, sock_b);
+    let pid_a = bridge
+        .process_ledger(&s_alpha)
+        .expect("alpha ledger")
+        .os_pid;
+    let pid_b = bridge.process_ledger(&s_beta).expect("beta ledger").os_pid;
+    assert_eq!(pid_a, pid_b, "alpha and beta must share ONE app-server PID");
+    assert!(bridge.is_shared_session(&s_alpha));
+    assert!(bridge.is_shared_session(&s_beta));
+    let tid_a = bridge
+        .transport()
+        .bound_thread_id(&s_alpha)
+        .expect("alpha thread");
+    let tid_b = bridge
+        .transport()
+        .bound_thread_id(&s_beta)
+        .expect("beta thread");
+    assert_ne!(tid_a, tid_b, "alpha and beta must get distinct threads");
+
+    // Verify ZERO per-agent identity leaked into the shared server process argv, env, or cwd.
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&argv_probe).unwrap()).unwrap();
+    let argv_joined = argv.join(" ");
+    assert!(!argv_joined.contains("key-alpha"));
+    assert!(!argv_joined.contains("gpt-5-alpha"));
+    assert!(!argv_joined.contains("developer_instructions"));
+    assert!(!argv_joined.contains("mcp_servers.nexus-bus"));
+    let proc_env: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&std::fs::read_to_string(&env_probe).unwrap()).unwrap();
+    for forbidden in [
+        "NEXUS_NAME",
+        "NEXUS_SESSION_ID",
+        "NEXUS_AGENT_ID",
+        "NEXUS_CLIENT_KEY",
+        "NEXUS_PROJECT",
+        "NEXUS_TIER",
+    ] {
+        assert!(
+            !proc_env.contains_key(forbidden),
+            "shared server process must NOT inherit per-agent env {forbidden}"
+        );
+    }
+    assert_eq!(
+        std::fs::canonicalize(std::fs::read_to_string(&cwd_probe).unwrap().trim()).unwrap(),
+        std::fs::canonicalize(&shared_dir).unwrap(),
+        "shared server cwd must be shared_dir, not agent alpha workspace"
+    );
+
+    // Verify per-thread thread/start params carry distinct isolated cwd, model, policy,
+    // developerInstructions, mcp_servers.nexus-bus, and shell_environment_policy.set!
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(&req_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["method"] == "thread/start")
+        .collect();
+    assert_eq!(requests.len(), 2, "expected 2 thread/start requests");
+    let p_a = &requests[0]["params"];
+    let p_b = &requests[1]["params"];
+    assert_eq!(p_a["cwd"].as_str(), Some(cwd_a.to_str().unwrap()));
+    assert_eq!(p_b["cwd"].as_str(), Some(cwd_b.to_str().unwrap()));
+    assert_eq!(p_a["model"].as_str(), Some("gpt-5-alpha"));
+    assert_eq!(p_b["model"].as_str(), Some("gpt-5-beta"));
+    assert_eq!(p_a["approvalPolicy"].as_str(), Some("never"));
+    assert_eq!(p_b["approvalPolicy"].as_str(), Some("on-request"));
+    assert!(p_a["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .contains("You are alpha"));
+    assert!(p_b["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .contains("You are beta"));
+    assert_eq!(
+        p_a["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"].as_str(),
+        Some("key-alpha")
+    );
+    assert_eq!(
+        p_b["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"].as_str(),
+        Some("key-beta")
+    );
+    assert!(p_a["config"]["mcp_servers"]["nexus-bus"]["args"]
+        .to_string()
+        .contains("key-alpha"));
+    assert!(p_b["config"]["mcp_servers"]["nexus-bus"]["args"]
+        .to_string()
+        .contains("key-beta"));
+
+    // Fail-closed CODEX_HOME auth isolation: foreign CODEX_HOME MUST be refused!
+    let auth_err = bridge
+        .launch_with_options(
+            s_foreign.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_dir.clone(),
+                codex_home: Some(codex_home_foreign.clone()),
+                model: None,
+                bus_mcp: None,
+                cwd: Some(cwd_a.clone()),
+                env: shared_test_env("foreign", &s_foreign.0, "key-foreign"),
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("foreign CODEX_HOME must be refused fail-closed on shared server");
+    assert!(
+        auth_err.to_string().contains("CODEX_HOME"),
+        "expected CODEX_HOME auth refusal, got: {auth_err}"
+    );
+
+    // Single-agent kill_and_wait MUST NOT kill the shared server or disrupt sibling beta!
+    assert!(bridge.kill_and_wait(&s_alpha).await);
+    assert!(!bridge.has(&s_alpha));
+    assert!(bridge.has(&s_beta));
+    assert_eq!(
+        bridge.transport().owned_process_alive(&s_beta),
+        Some(true),
+        "shared server must stay alive after killing only sibling alpha"
+    );
+    assert!(
+        nexus_common::process_ids::runtime_process_ids_for_pid(pid_a).is_some(),
+        "shared app-server OS process must survive single-agent kill"
+    );
+
+    // Clean daemon shutdown of non-scoped shared server terminates it cleanly.
+    bridge.finalize_for_shutdown().await;
+    assert!(
+        nexus_common::process_ids::runtime_process_ids_for_pid(pid_a).is_none(),
+        "finalize_for_shutdown must terminate non-scoped shared server"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_sibling() {
+    let root = tempdir("t624-active");
+    let shared_dir = root.join("codex-app-server");
+    let cwd_a = root.join("work-alpha");
+    let cwd_b = root.join("work-beta");
+    let codex_home = root.join("codex-home");
+    for d in [&shared_dir, &cwd_a, &cwd_b, &codex_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let req_log = root.join("requests.jsonl");
+    // Script a long-running native turn that emits `turn/started` + delta WITHOUT `turn/completed`
+    // so alpha remains actively running until explicitly interrupted by `kill_and_wait`.
+    let active_script = serde_json::json!([
+        { "method": "turn/started", "params": { "threadId": "THREAD_ID", "turn": { "id": "t1" } } },
+        { "method": "item/agentMessage/delta", "params": { "threadId": "THREAD_ID", "turnId": "t1", "itemId": "i1", "delta": "working" } }
+    ])
+    .to_string();
+
+    let mut base_env: Vec<(String, String)> = vec![
+        (
+            "FAKE_CODEX_REQUEST_LOG".into(),
+            req_log.display().to_string(),
+        ),
+        ("FAKE_CODEX_SCRIPT".into(), active_script),
+        ("FAKE_CODEX_UNIQUE_THREADS".into(), "1".into()),
+        ("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS".into(), "1".into()),
+    ];
+    let make_env = |name: &str, sid: &str, key: &str| {
+        let mut env = base_env.clone();
+        env.extend([
+            ("NEXUS_NAME".into(), name.into()),
+            ("NEXUS_SESSION_ID".into(), sid.into()),
+            ("NEXUS_CLIENT_KEY".into(), key.into()),
+        ]);
+        env
+    };
+
+    let bridge = CodexBridge::new();
+    let s_alpha = SessionId("s_shared_kill_alpha".into());
+    let s_beta = SessionId("s_shared_kill_beta".into());
+    let sink_alpha = Arc::new(RecSink::default());
+    let sink_beta = Arc::new(RecSink::default());
+
+    bridge
+        .launch_with_options(
+            s_alpha.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_dir.clone(),
+                codex_home: Some(codex_home.clone()),
+                model: None,
+                bus_mcp: None,
+                cwd: Some(cwd_a.clone()),
+                env: make_env("alpha", &s_alpha.0, "key-alpha"),
+            },
+            sink_alpha.clone(),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch alpha on shared server");
+
+    bridge
+        .launch_with_options(
+            s_beta.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_dir.clone(),
+                codex_home: Some(codex_home.clone()),
+                model: None,
+                bus_mcp: None,
+                cwd: Some(cwd_b.clone()),
+                env: make_env("beta", &s_beta.0, "key-beta"),
+            },
+            sink_beta.clone(),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch beta on shared server");
+
+    let pid_shared = bridge
+        .process_ledger(&s_alpha)
+        .expect("shared ledger")
+        .os_pid;
+    let tid_alpha = bridge
+        .transport()
+        .bound_thread_id(&s_alpha)
+        .expect("alpha thread id");
+    let tid_beta = bridge
+        .transport()
+        .bound_thread_id(&s_beta)
+        .expect("beta thread id");
+    assert_ne!(tid_alpha, tid_beta, "fixture must bind two native threads");
+
+    // Start a long-running native turn on alpha directly on the shared socket.
+    let sock_path = shared_dir.join("codex.sock");
+    let driver = CodexAppServerClient::connect(&sock_path, "test-driver")
+        .await
+        .expect("connect driver client to shared server");
+    driver
+        .turn_start(&tid_alpha, "long running alpha task")
+        .await
+        .expect("start active turn on alpha");
+
+    // Wait until alpha's tracker observes the active native turn `t1` while beta remains idle.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !bridge.transport().active_turn_sessions().contains(&s_alpha) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "alpha never observed active native turn"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !bridge.transport().active_turn_sessions().contains(&s_beta),
+        "beta must remain idle"
+    );
+
+    // Explicit kill_and_wait on alpha MUST interrupt alpha's active native turn, await terminal
+    // settlement, return true, and preserve beta + the shared server!
+    assert!(
+        bridge.kill_and_wait(&s_alpha).await,
+        "kill_and_wait must confirm native turn retirement on alpha"
+    );
+    assert!(!bridge.has(&s_alpha));
+    assert!(bridge.has(&s_beta));
+    assert_eq!(bridge.transport().owned_process_alive(&s_beta), Some(true));
+    assert!(
+        nexus_common::process_ids::runtime_process_ids_for_pid(pid_shared).is_some(),
+        "shared app-server OS process must survive sibling alpha active-turn kill"
+    );
+
+    // Verify exact `turn/interrupt` targeted ONLY alpha's `(threadId, turnId)` and NEVER beta.
+    let interrupts: Vec<serde_json::Value> = std::fs::read_to_string(&req_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["method"] == "turn/interrupt")
+        .collect();
+    assert_eq!(interrupts.len(), 1, "expected exactly 1 turn/interrupt");
+    assert_eq!(
+        interrupts[0]["params"]["threadId"].as_str(),
+        Some(tid_alpha.as_str())
+    );
+    assert_eq!(interrupts[0]["params"]["turnId"].as_str(), Some("t1"));
+    assert_ne!(
+        interrupts[0]["params"]["threadId"].as_str(),
+        Some(tid_beta.as_str())
+    );
+
+    // Verify beta remains live and able to start a native turn on the surviving shared server.
+    driver
+        .turn_start(&tid_beta, "beta still works")
+        .await
+        .expect("beta turn_start must succeed after alpha kill");
+
+    // Now test fail-closed behavior when native `turn/interrupt` is refused on a second shared server.
+    bridge.finalize_for_shutdown().await;
+    let root_err = tempdir("t624-shared-kill-failclosed");
+    let shared_err_dir = root_err.join("codex-app-server");
+    let cwd_err = root_err.join("work");
+    let home_err = root_err.join("codex-home");
+    for d in [&shared_err_dir, &cwd_err, &home_err] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    base_env.push(("FAKE_CODEX_INTERRUPT_ERROR".into(), "1".into()));
+    let bridge_err = CodexBridge::new();
+    let s_refused = SessionId("s_shared_kill_refused".into());
+    let mut err_env = base_env;
+    err_env.extend([
+        ("NEXUS_NAME".into(), "refused".into()),
+        ("NEXUS_SESSION_ID".into(), s_refused.0.clone()),
+        ("NEXUS_CLIENT_KEY".into(), "key-refused".into()),
+    ]);
+    bridge_err
+        .launch_with_options(
+            s_refused.clone(),
+            SupervisorOpts {
+                mcp_hub: None,
+                codex_exe: FAKE_BIN.into(),
+                session_dir: shared_err_dir.clone(),
+                codex_home: Some(home_err.clone()),
+                model: None,
+                bus_mcp: None,
+                cwd: Some(cwd_err.clone()),
+                env: err_env,
+            },
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                create_thread_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launch refused-interrupt session");
+    let tid_refused = bridge_err
+        .transport()
+        .bound_thread_id(&s_refused)
+        .expect("refused thread id");
+    let driver_err =
+        CodexAppServerClient::connect(&shared_err_dir.join("codex.sock"), "test-driver-err")
+            .await
+            .expect("connect error driver");
+    driver_err
+        .turn_start(&tid_refused, "stuck active turn")
+        .await
+        .expect("start stuck turn");
+    let deadline_err = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !bridge_err
+        .transport()
+        .active_turn_sessions()
+        .contains(&s_refused)
+    {
+        assert!(tokio::time::Instant::now() < deadline_err);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !bridge_err.kill_and_wait(&s_refused).await,
+        "kill_and_wait MUST fail closed (false) when native turn/interrupt is refused"
+    );
+    assert!(
+        bridge_err.has(&s_refused),
+        "a refused retirement must retain its captured owner for retry"
+    );
+    assert!(bridge_err.transport().is_bound(&s_refused));
+    assert!(bridge_err
+        .transport()
+        .active_turn_sessions()
+        .contains(&s_refused));
+    assert_eq!(
+        bridge_err.transport().owned_process_alive(&s_refused),
+        Some(true)
+    );
+
+    bridge_err.finalize_for_shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(root_err);
+}
+
+#[cfg(unix)]
+struct SharedRetirementFixture {
+    root: std::path::PathBuf,
+    bridge: CodexBridge,
+    alpha: SessionId,
+    beta: SessionId,
+    alpha_thread: String,
+    beta_thread: String,
+    pid: u32,
+}
+
+#[cfg(unix)]
+impl SharedRetirementFixture {
+    async fn new(tag: &str, gate_start: bool) -> Self {
+        let root = tempdir(tag);
+        let shared = root.join("codex-app-server");
+        let home = root.join("codex-home");
+        let work_a = root.join("alpha");
+        let work_b = root.join("beta");
+        for path in [&shared, &home, &work_a, &work_b] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let script = serde_json::json!([
+            {"method":"turn/started", "params":{"threadId":"THREAD_ID", "turn":{"id":"t1"}}},
+            {"method":"item/agentMessage/delta", "params":{"threadId":"THREAD_ID", "turnId":"t1", "itemId":"i1", "delta":"working"}}
+        ]).to_string();
+        let mut env = vec![
+            ("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into()),
+            ("FAKE_CODEX_UNIQUE_THREADS".into(), "1".into()),
+            ("FAKE_CODEX_SCRIPT".into(), script),
+            ("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS".into(), "1".into()),
+            (
+                "FAKE_CODEX_REQUEST_LOG".into(),
+                root.join("requests.jsonl").display().to_string(),
+            ),
+            (
+                "FAKE_CODEX_INTERRUPT_ENTERED".into(),
+                root.join("interrupt-entered").display().to_string(),
+            ),
+            (
+                "FAKE_CODEX_INTERRUPT_RELEASE".into(),
+                root.join("interrupt-release").display().to_string(),
+            ),
+        ];
+        if gate_start {
+            env.extend([
+                (
+                    "FAKE_CODEX_TURN_ENTERED".into(),
+                    root.join("start-entered").display().to_string(),
+                ),
+                (
+                    "FAKE_CODEX_TURN_RELEASE".into(),
+                    root.join("start-release").display().to_string(),
+                ),
+            ]);
+        }
+        let bridge = CodexBridge::new();
+        let alpha = SessionId(format!("s_{tag}_alpha"));
+        let beta = SessionId(format!("s_{tag}_beta"));
+        for (session, cwd) in [(&alpha, &work_a), (&beta, &work_b)] {
+            bridge
+                .launch_with_options(
+                    session.clone(),
+                    SupervisorOpts {
+                        mcp_hub: None,
+                        codex_exe: FAKE_BIN.into(),
+                        session_dir: shared.clone(),
+                        codex_home: Some(home.clone()),
+                        model: None,
+                        bus_mcp: None,
+                        cwd: Some(cwd.clone()),
+                        env: env.clone(),
+                    },
+                    Arc::new(RecSink::default()),
+                    BridgeLaunchOptions {
+                        create_thread_if_missing: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let alpha_thread = bridge.transport().bound_thread_id(&alpha).unwrap();
+        let beta_thread = bridge.transport().bound_thread_id(&beta).unwrap();
+        assert_ne!(alpha_thread, beta_thread);
+        let pid = bridge.process_ledger(&alpha).unwrap().os_pid;
+        assert_eq!(bridge.process_ledger(&beta).unwrap().os_pid, pid);
+        Self {
+            root,
+            bridge,
+            alpha,
+            beta,
+            alpha_thread,
+            beta_thread,
+            pid,
+        }
+    }
+
+    async fn wait_file(&self, name: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !self.root.join(name).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("native gate {name} was never entered"));
+    }
+
+    fn release(&self, name: &str) {
+        std::fs::write(self.root.join(name), b"release").unwrap();
+    }
+
+    async fn wait_active(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !self
+                .bridge
+                .transport()
+                .active_turn_sessions()
+                .contains(&self.alpha)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("native alpha turn must become visible to its captured owner");
+    }
+
+    fn assert_owner_and_peer_retained(&self) {
+        assert!(
+            self.bridge.has(&self.alpha),
+            "unsettled retirement lost alpha owner"
+        );
+        assert!(
+            self.bridge.transport().is_bound(&self.alpha),
+            "unsettled retirement detached alpha input binding"
+        );
+        self.assert_peer_alive();
+    }
+
+    fn assert_peer_alive(&self) {
+        assert!(self.bridge.has(&self.beta));
+        assert!(self.bridge.transport().is_bound(&self.beta));
+        assert_eq!(
+            self.bridge.transport().owned_process_alive(&self.beta),
+            Some(true)
+        );
+        assert!(nexus_common::process_ids::runtime_process_ids_for_pid(self.pid).is_some());
+    }
+
+    fn assert_exact_alpha_interrupt(&self) {
+        let rows: Vec<serde_json::Value> =
+            std::fs::read_to_string(self.root.join("requests.jsonl"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|row: &serde_json::Value| row["method"] == "turn/interrupt")
+                .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "retirement must send exactly one native interrupt"
+        );
+        assert_eq!(rows[0]["params"]["threadId"], self.alpha_thread);
+        assert_eq!(rows[0]["params"]["turnId"], "t1");
+        assert_ne!(rows[0]["params"]["threadId"], self.beta_thread);
+    }
+
+    async fn finish(&self) {
+        self.assert_peer_alive();
+        assert!(!self.bridge.has(&self.alpha));
+        assert!(!self.bridge.transport().is_bound(&self.alpha));
+        self.assert_exact_alpha_interrupt();
+        // Exercise beta's real native connection after alpha's interrupt/settlement.
+        let driver = CodexAppServerClient::connect(
+            &self.root.join("codex-app-server/codex.sock"),
+            "r3-peer-proof",
+        )
+        .await
+        .unwrap();
+        driver
+            .turn_start(&self.beta_thread, "beta remains usable")
+            .await
+            .unwrap();
+        self.bridge.finalize_for_shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SharedRetirementFixture {
+    fn drop(&mut self) {
+        // Keep assertion failures from leaving this private fake app-server alive.
+        self.release("start-release");
+        self.release("interrupt-release");
+        self.bridge.kill_all();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_sync_kill_interrupts_active_exact_owner_before_detaching() {
+    let fixture = SharedRetirementFixture::new("r3-sync", false).await;
+    let driver = CodexAppServerClient::connect(
+        &fixture.root.join("codex-app-server/codex.sock"),
+        "r3-active-driver",
+    )
+    .await
+    .unwrap();
+    driver
+        .turn_start(&fixture.alpha_thread, "active alpha")
+        .await
+        .unwrap();
+    fixture.wait_active().await;
+    assert!(
+        fixture.bridge.kill(&fixture.alpha),
+        "kill acknowledges scheduling, not native completion"
+    );
+    fixture.wait_file("interrupt-entered").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    fixture.assert_owner_and_peer_retained();
+    assert!(fixture
+        .bridge
+        .transport()
+        .active_turn_sessions()
+        .contains(&fixture.alpha));
+    fixture.release("interrupt-release");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while fixture.bridge.has(&fixture.alpha) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("scheduled kill never completed native retirement");
+    fixture.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_kill_waits_for_admitted_start_response_then_interrupts_and_settles() {
+    let fixture = SharedRetirementFixture::new("r3-start", true).await;
+    let prompt = tokio::spawn({
+        let transport = fixture.bridge.transport();
+        let alpha = fixture.alpha.clone();
+        async move {
+            transport
+                .prompt(&alpha, "admitted operator prompt".into())
+                .await
+        }
+    });
+    fixture.wait_file("start-entered").await;
+    assert!(
+        !prompt.is_finished(),
+        "fake gate must hold the native turn/start response"
+    );
+    let mut retirement = tokio::spawn({
+        let bridge = fixture.bridge.clone();
+        let alpha = fixture.alpha.clone();
+        async move { bridge.kill_and_wait(&alpha).await }
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut retirement)
+            .await
+            .is_err(),
+        "a native-admitted start cannot be declared idle before its response/started evidence"
+    );
+    fixture.assert_owner_and_peer_retained();
+    fixture.release("start-release");
+    fixture.wait_file("interrupt-entered").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    fixture.assert_owner_and_peer_retained();
+    assert!(
+        !retirement.is_finished(),
+        "RPC acknowledgement without settlement cannot retire the owner"
+    );
+    fixture.release("interrupt-release");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), retirement)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), prompt)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_cancelled_admitted_start_never_reports_false_idle_retirement() {
+    let fixture = SharedRetirementFixture::new("r3-cancel", true).await;
+    let prompt = tokio::spawn({
+        let transport = fixture.bridge.transport();
+        let alpha = fixture.alpha.clone();
+        async move {
+            transport
+                .prompt(&alpha, "cancel caller after native admission".into())
+                .await
+        }
+    });
+    fixture.wait_file("start-entered").await;
+    prompt.abort();
+    assert!(prompt.await.unwrap_err().is_cancelled());
+    let mut retirement = tokio::spawn({
+        let bridge = fixture.bridge.clone();
+        let alpha = fixture.alpha.clone();
+        async move { bridge.kill_and_wait(&alpha).await }
+    });
+    let refused_early =
+        match tokio::time::timeout(std::time::Duration::from_millis(100), &mut retirement).await {
+            Ok(outcome) => {
+                assert!(
+                    !outcome.unwrap(),
+                    "cancelled caller is not proof the native start never happened"
+                );
+                true
+            }
+            Err(_) => false,
+        };
+    fixture.assert_owner_and_peer_retained();
+    fixture.release("start-release");
+    fixture.wait_active().await;
+    if refused_early {
+        retirement = tokio::spawn({
+            let bridge = fixture.bridge.clone();
+            let alpha = fixture.alpha.clone();
+            async move { bridge.kill_and_wait(&alpha).await }
+        });
+    }
+    fixture.wait_file("interrupt-entered").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    fixture.assert_owner_and_peer_retained();
+    fixture.release("interrupt-release");
+    assert!(
+        !tokio::time::timeout(std::time::Duration::from_secs(5), retirement)
+            .await
+            .unwrap()
+            .unwrap(),
+        "native terminal cannot invent the cancelled caller's missing correlated start receipt"
+    );
+    fixture.assert_owner_and_peer_retained();
+    fixture.assert_exact_alpha_interrupt();
+    assert!(
+        !fixture
+            .bridge
+            .transport()
+            .active_turn_sessions()
+            .contains(&fixture.alpha),
+        "the exact native terminal must settle even while its uncertain receipt stays fenced"
+    );
+    assert!(fixture
+        .bridge
+        .transport()
+        .prompt(&fixture.alpha, "must remain fenced".into())
+        .await
+        .is_err());
+    // Conservative retirement refusal retains alpha's observer/binding; use whole-fixture
+    // shutdown rather than pretending a single-agent detach succeeded.
+    let driver = CodexAppServerClient::connect(
+        &fixture.root.join("codex-app-server/codex.sock"),
+        "r3-cancel-peer-proof",
+    )
+    .await
+    .unwrap();
+    driver
+        .turn_start(&fixture.beta_thread, "beta remains usable")
+        .await
+        .unwrap();
+    fixture.bridge.finalize_for_shutdown().await;
 }

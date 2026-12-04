@@ -129,8 +129,16 @@ function messageKeys(message: CanonicalGatewayMessage): string[] {
   return [...new Set(keys)];
 }
 
+export function publishCanonicalMessageKeys(
+  changeBus: GatewayChangeBus | undefined,
+  message: CanonicalGatewayMessage,
+): void {
+  if (!changeBus) return;
+  for (const key of messageKeys(message)) changeBus.publish(key);
+}
+
 export async function insertCanonicalMessage(
-  db: Client,
+  db: Pick<Client, "execute">,
   message: CanonicalGatewayMessage,
   changeBus?: GatewayChangeBus,
 ): Promise<"inserted" | "duplicate"> {
@@ -155,7 +163,7 @@ export async function insertCanonicalMessage(
     ],
   });
   if (result.rowsAffected === 0) return "duplicate";
-  for (const key of messageKeys(message)) changeBus?.publish(key);
+  publishCanonicalMessageKeys(changeBus, message);
   return "inserted";
 }
 

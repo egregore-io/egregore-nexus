@@ -35,6 +35,9 @@ fn revive_seed_prefers_persisted_claude_paths_and_session() {
         hook_cursor: 0,
         transcript_cursor: 0,
         message_delta_cursor: 0,
+        hook_file_id: None,
+        transcript_file_id: None,
+        message_delta_file_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -506,5 +509,54 @@ async fn diagnostic_lookup_reports_duplicate_claude_resume_hints() {
             && err.to_string().contains("s_claude_first")
             && err.to_string().contains("s_claude_second"),
         "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn persists_and_updates_configured_model_and_effort_for_revive() {
+    let store = store().await;
+    let repo = ClaudeRuntimeStateRepo::new(&store);
+    let runtime = SessionId("s_claude_model_effort".into());
+
+    repo.upsert_launch(ClaudeRuntimeLaunch {
+        runtime_id: runtime.clone(),
+        bridge_dir: PathBuf::from("/tmp/s_claude_model_effort/bridge"),
+        claude_session_id: Some("native-sid".into()),
+        launch_cwd: PathBuf::from("/work/project"),
+        transcript_path: None,
+        bridge_pid: None,
+        hook_pids_json: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.find_configured_model_effort(&runtime).await.unwrap(),
+        (None, None)
+    );
+
+    repo.set_configured_model_effort(&runtime, Some("opus"), Some("high"), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.find_configured_model_effort(&runtime).await.unwrap(),
+        (Some("opus".into()), Some("high".into()))
+    );
+
+    // Non-replacing update with None effort preserves existing effort.
+    repo.set_configured_model_effort(&runtime, Some("sonnet"), None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.find_configured_model_effort(&runtime).await.unwrap(),
+        (Some("sonnet".into()), Some("high".into()))
+    );
+
+    // Replacing update (confirmed switch to model without effort) clears stored effort.
+    repo.set_configured_model_effort(&runtime, Some("haiku"), None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.find_configured_model_effort(&runtime).await.unwrap(),
+        (Some("haiku".into()), None)
     );
 }

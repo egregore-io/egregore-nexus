@@ -2,5 +2,6 @@
 "i64" = "number"
 "u32" = "number"
 "f32" = "number"
+"NullableBoolean" = "boolean | null"
 # serde_json::Value (JSON-RPC params/result) → unconstrained JSON.
 "Value" = "any"

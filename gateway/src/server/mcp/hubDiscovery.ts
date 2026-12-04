@@ -1,0 +1,109 @@
+// Locates the per-machine MCP hub's control endpoint for the Gateway.
+//
+// Seam (same as the daemon's launcher in core/crates/nexus/src/daemon/mcp_hub_client.rs):
+//   1. Env override: `NEXUS_MCP_HUB_URL` (hub control base URL, e.g. http://127.0.0.1:4102)
+//      plus `NEXUS_MCP_HUB_ADMIN_TOKEN_FILE` (path of the hub admin token file).
+//   2. Otherwise the hub's discovery record `$NEXUS_HOME/mcp-hub/hub.json`
+//      (`adminBaseUrl`, `adminTokenPath`, `ready`), written by `nexus mcp-hub run`.
+//
+// The admin token is read from its file on every resolution so a restarted hub (new token)
+// is picked up without restarting the Gateway. The token value is never logged and never
+// leaves this process except as the hub's own Authorization header.
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+
+export interface McpHubEndpoint {
+  /** Loopback control base URL, without a trailing slash (e.g. `http://127.0.0.1:4102`). */
+  baseUrl: string;
+  /** Hub admin bearer token. Secret: never log, never return to clients. */
+  adminToken: string;
+}
+
+/** Returns the hub endpoint, or `null` when no hub is configured/discoverable. */
+export type McpHubEndpointResolver = () => Promise<McpHubEndpoint | null>;
+
+export const MCP_HUB_URL_ENV = "NEXUS_MCP_HUB_URL";
+export const MCP_HUB_ADMIN_TOKEN_FILE_ENV = "NEXUS_MCP_HUB_ADMIN_TOKEN_FILE";
+const MAX_SMALL_FILE_BYTES = 64 * 1024;
+
+/** True only for `http://` loopback URLs (127.0.0.1, localhost, [::1]) with no userinfo. */
+export function isLoopbackHttpUrl(raw: string): boolean {
+  if (!raw || /[\s\u0000-\u001f\u007f]/.test(raw)) return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:") return false;
+  if (url.username || url.password) return false;
+  return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+}
+
+function normalizeBaseUrl(raw: string): string | null {
+  if (!isLoopbackHttpUrl(raw)) return null;
+  const url = new URL(raw);
+  let path = url.pathname.replace(/\/+$/, "");
+  if (path.endsWith("/mcp")) path = path.slice(0, -"/mcp".length);
+  return `${url.protocol}//${url.host}${path}`;
+}
+
+async function readSmallFile(path: string): Promise<string | null> {
+  try {
+    const raw = await readFile(path, "utf8");
+    return raw.length > MAX_SMALL_FILE_BYTES ? null : raw;
+  } catch {
+    return null;
+  }
+}
+
+async function readAdminToken(path: string): Promise<string | null> {
+  const raw = await readSmallFile(path);
+  if (raw === null) return null;
+  const token = raw.trim();
+  if (!token || /[\u0000-\u001f\u007f\s]/.test(token)) return null;
+  return token;
+}
+
+export interface DiscoveryOptions {
+  env?: NodeJS.ProcessEnv;
+  /** Overrides `$NEXUS_HOME`; defaults to the env value or `~/.nexus`. */
+  nexusHome?: string;
+}
+
+/** Build the production resolver over env override → `$NEXUS_HOME/mcp-hub/hub.json`. */
+export function createMcpHubDiscovery(options: DiscoveryOptions = {}): McpHubEndpointResolver {
+  return async () => {
+    const env = options.env ?? process.env;
+    const overrideUrl = env[MCP_HUB_URL_ENV]?.trim();
+    const overrideTokenFile = env[MCP_HUB_ADMIN_TOKEN_FILE_ENV]?.trim();
+    if (overrideUrl || overrideTokenFile) {
+      if (!overrideUrl || !overrideTokenFile) return null;
+      const baseUrl = normalizeBaseUrl(overrideUrl);
+      const adminToken = baseUrl ? await readAdminToken(overrideTokenFile) : null;
+      return baseUrl && adminToken ? { baseUrl, adminToken } : null;
+    }
+
+    const home = options.nexusHome ?? (env.NEXUS_HOME?.trim() || join(homedir(), ".nexus"));
+    const discoveryPath = join(home, "mcp-hub", "hub.json");
+    const raw = await readSmallFile(discoveryPath);
+    if (raw === null) return null;
+    let doc: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      doc = parsed as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (doc.ready === false) return null;
+    const baseUrl = typeof doc.adminBaseUrl === "string" ? normalizeBaseUrl(doc.adminBaseUrl) : null;
+    if (!baseUrl) return null;
+    const tokenPathRaw = typeof doc.adminTokenPath === "string" ? doc.adminTokenPath.trim() : "";
+    if (!tokenPathRaw) return null;
+    const tokenPath = isAbsolute(tokenPathRaw) ? tokenPathRaw : join(dirname(discoveryPath), tokenPathRaw);
+    const adminToken = await readAdminToken(tokenPath);
+    return adminToken ? { baseUrl, adminToken } : null;
+  };
+}

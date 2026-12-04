@@ -7,8 +7,15 @@ import type { Client } from "@libsql/client";
 
 import type { ReadDb } from "@drizzle/client";
 import type { HumanReadDeliveryMarker } from "@server/delivery/humanRead";
-import type { Ack, SendRequest, Kind, Locality, Tier } from "@shared/types";
+import type { Ack, SendRequest, Kind, Locality, Tier, RuntimeSubagentSummary } from "@shared/types";
 import type { SourceRow, SourceSecretRow } from "@server/read/queries";
+import type { PeerBusBridge } from "@server/peer/busBridge";
+import type { PeerLinkManager } from "@server/peer/manager";
+import type { PeerRelay } from "@server/peer/relay";
+import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
+import type { ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
+import type { McpHubClient } from "@server/mcp/hubClient";
+import type { McpAclStore, McpRoleResolver } from "@server/mcp/acl";
 
 /** Credential facet that produced the gateway caller Principal. */
 export type CredentialFacet =
@@ -33,6 +40,8 @@ export interface GatewayCallerIdentity {
   tier?: Tier;
   scopes?: PrincipalScope[];
   credentialFacet?: CredentialFacet;
+  /** Whether a human session cookie was created on a direct loopback socket without proxy headers. */
+  sessionLocality?: "local" | "remote";
   sessionId?: string;
   agentId?: string;
   runtimeId?: string;
@@ -128,6 +137,7 @@ export interface ApiRequest {
 export interface ApiResponse {
   status: number;
   body: unknown;
+  headers?: Record<string, string>;
 }
 
 /**
@@ -152,6 +162,15 @@ export interface TransportCapabilityProvider {
  * targets swappable.
  */
 export interface ApiDeps {
+  sendNowAvailable?: () => Promise<boolean>;
+  /** Best-effort daemon query returning live subagents keyed by runtimeId. */
+  fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
+  /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
+  daemonQuery?: <T = unknown>(
+    method: string,
+    params?: unknown,
+    caller?: GatewayCallerIdentity,
+  ) => Promise<T>;
   /** Shared secret used only at the public notification HMAC edge. Empty/unset disables ingress. */
   notifyHmacSecret?: string;
   /** Epoch-ms clock for timestamp freshness checks; injectable for deterministic tests. */
@@ -164,8 +183,54 @@ export interface ApiDeps {
   sourceRegistry?: SourceRegistryReader;
   /** Read-only diagnostics for the Gateway-owned message-hook service. */
   hooks?: HookDiagnosticsReader;
+  /** Daemon hook-decisions relay client for live/pending HITL queries. */
+  hookDecisions?: HookDecisionsClient;
+  /** Read-only live resilience status for the Gateway-owned hook service. */
+  hookStatus?: () => {
+    status: "ok" | "degraded";
+    lastError: string | null;
+    since: number | null;
+    consecutiveFailures: number;
+    pendingReceipts: number;
+    abandonedReceipts?: number;
+    blockingGate?: {
+      status: "ok" | "degraded";
+      registeredHooks: number;
+      activeLanes: number;
+      pendingEvents: number;
+      pendingVerdictWrites: number;
+      totals: {
+        allowed: number;
+        modified: number;
+        blocked: number;
+        timedOut: number;
+        errored: number;
+        aclSkipped: number;
+      };
+      lastError: string | null;
+    };
+  } | undefined;
+  /** Read-only live status for the Gateway-owned daemon projection consumer. */
+  projectionStatus?: () => {
+    status: "ok" | "degraded";
+    lastError: string | null;
+    since: number | null;
+    throughSeq: number | null;
+    daemonEpoch: string | null;
+    consecutiveFailures: number;
+  } | undefined;
   /** Live process-local transport host registry; absent means no configured host. */
   transportStates?: () => readonly TransportCapabilityProvider[];
+  /** Live process-local peer link manager for two-node Gateway links. */
+  peerLinks?: () => PeerLinkManager | undefined;
+  /** Live process-local peer bus bridge for cross-node DMs and shared threads. */
+  peerBus?: () => PeerBusBridge | undefined;
+  /** Live process-local byte-splice peer relay (opt-in via NEXUS_PEER_RELAY=1). */
+  peerRelay?: () => PeerRelay | undefined;
+  /** Authoritative daemon reply-context resolver for implicit `{ verb: "reply" }` sends. */
+  resolveReplyTarget?: (
+    caller: GatewayCallerIdentity,
+  ) => Promise<ResolvedDaemonReplyTarget | null>;
   /**
    * Lazy provider for the read-only Drizzle handle (display/query). Constructed
    * ONLY when a read handler calls it — never eagerly per request.
@@ -179,6 +244,18 @@ export interface ApiDeps {
    * `in_flight` rows without adding writes to `server/read`.
    */
   humanReads?: HumanReadDeliveryMarker;
+  /**
+   * Per-machine MCP hub seam for the `/mcp/providers` proxy and hub tools on `/api/mcp`.
+   * Absent means no hub is wired; those routes answer 503.
+   */
+  mcpHub?: McpHubClient;
+  /**
+   * MCP access-control list read per request (and written by `PUT /mcp/acl`). Absent means
+   * the seeded default document is enforced and the `/mcp/acl` routes answer 503.
+   */
+  mcpAcl?: McpAclStore;
+  /** Current role of a local agent caller, for `role:` ACL entries; absent = no roles. */
+  mcpRoles?: McpRoleResolver;
 }
 
 /** What every handler receives: the request, the deps, and matched path params. */
@@ -195,14 +272,34 @@ export type Handler = (ctx: HandlerCtx) => Promise<ApiResponse> | ApiResponse;
 // ── result helpers ────────────────────────────────────────────────────────────
 
 /** A 2xx JSON result (defaults to 200). */
-export function ok(body: unknown, status = 200): ApiResponse {
-  return { status, body };
+export function ok(
+  body: unknown,
+  status = 200,
+  headers?: Record<string, string>,
+): ApiResponse {
+  return headers ? { status, body, headers } : { status, body };
 }
 
-/** A structured error result. The body is a flat `{ error: { code, message } }`
+/** A structured error result. The body is a flat `{ error: { code, message, ... } }`
  *  — never a stack, never internal detail. */
-export function fail(status: number, message: string, code?: string): ApiResponse {
-  return { status, body: { error: { code: code ?? httpCodeName(status), message } } };
+export function fail(
+  status: number,
+  message: string,
+  code?: string,
+  extra?: Record<string, unknown>,
+  headers?: Record<string, string>,
+): ApiResponse {
+  return {
+    status,
+    body: {
+      error: {
+        code: code ?? httpCodeName(status),
+        message,
+        ...(extra ?? {}),
+      },
+    },
+    ...(headers ? { headers } : {}),
+  };
 }
 
 function httpCodeName(status: number): string {
@@ -217,6 +314,8 @@ function httpCodeName(status: number): string {
       return "not_found";
     case 409:
       return "conflict";
+    case 412:
+      return "precondition_failed";
     case 422:
       return "unprocessable";
     case 500:
@@ -224,6 +323,29 @@ function httpCodeName(status: number): string {
     default:
       return status >= 500 ? "server_error" : "client_error";
   }
+}
+
+export function extractPreconditionDetails(
+  details: unknown,
+): { currentRevision?: number; etag?: string } | undefined {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return undefined;
+  const record = details as Record<string, unknown>;
+  const inner =
+    record.data && typeof record.data === "object" && !Array.isArray(record.data)
+      ? (record.data as Record<string, unknown>)
+      : record;
+  const currentRevision =
+    typeof inner.currentRevision === "number" && Number.isInteger(inner.currentRevision)
+      ? inner.currentRevision
+      : undefined;
+  const etag =
+    typeof inner.etag === "string" && inner.etag.length > 0
+      ? inner.etag
+      : currentRevision !== undefined
+        ? `"${currentRevision}"`
+        : undefined;
+  if (currentRevision === undefined && etag === undefined) return undefined;
+  return { currentRevision, etag };
 }
 
 /**

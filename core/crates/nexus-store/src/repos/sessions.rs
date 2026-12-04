@@ -648,7 +648,7 @@ impl<'a> Sessions<'a> {
             .await?;
         let result = async {
             let identity_matches = "(agent_id = ?2 OR (agent_id IS NULL AND ?2 IS NULL))";
-            let stale = "COALESCE(presence, 'offline') <> 'offline' \
+            let stale = "presence IN ('online', 'busy') \
                          AND ?3 - COALESCE(last_heartbeat, created_at) > ?4";
             let mut rows = txn
                 .query(
@@ -1420,11 +1420,32 @@ impl<'a> Sessions<'a> {
         &self,
         name: &str,
     ) -> Result<Option<SessionRow>, NexusError> {
+        self.find_unique_by_name_where("WHERE name = ?1", name).await
+    }
+
+    /// Exact-first [`Self::find_unique_by_name_any_project`] with case-insensitive fallback,
+    /// failing closed if multiple sessions match case-insensitively.
+    pub async fn find_unique_by_name_any_project_case_insensitive(
+        &self,
+        name: &str,
+    ) -> Result<Option<SessionRow>, NexusError> {
+        if let Some(exact) = self.find_unique_by_name_any_project(name).await? {
+            return Ok(Some(exact));
+        }
+        self.find_unique_by_name_where("WHERE LOWER(name) = LOWER(?1)", name)
+            .await
+    }
+
+    async fn find_unique_by_name_where(
+        &self,
+        where_clause: &str,
+        name: &str,
+    ) -> Result<Option<SessionRow>, NexusError> {
         let mut rows = self
             .store
             .conn
             .query(
-                &format!("{SELECT} WHERE name = ?1 ORDER BY created_at LIMIT 2"),
+                &format!("{SELECT} {where_clause} ORDER BY created_at LIMIT 2"),
                 params![name],
             )
             .await
@@ -1593,7 +1614,9 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    /// Return raw non-offline rows whose heartbeat/birth timestamp is older than the TTL.
+    /// Return raw `online`/`busy` rows whose heartbeat/birth timestamp is older than the TTL.
+    /// Degraded states (`not_responding`, `needs_setup`) are excluded so heartbeat expiry never
+    /// silently collapses them to `offline`.
     /// Daemon reconciliation uses this list to route every transition through its complete
     /// presence writer, preserving ordered status emission as well as store convergence.
     pub async fn stale_online_rows(
@@ -1606,7 +1629,7 @@ impl<'a> Sessions<'a> {
             .conn
             .query(
                 &format!(
-                    "{SELECT} WHERE COALESCE(presence, 'offline') <> 'offline' \
+                    "{SELECT} WHERE presence IN ('online', 'busy') \
                      AND ?1 - COALESCE(last_heartbeat, created_at) > ?2"
                 ),
                 params![now_ms, ttl_ms],

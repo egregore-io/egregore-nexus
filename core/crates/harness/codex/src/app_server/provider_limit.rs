@@ -93,6 +93,51 @@ fn classify_structured_payload(
     })
 }
 
+/// Optional native attribution accompanies some structured model failures.
+/// Do not infer an identifier from the free-form error message.
+pub(super) fn refusal_model(payload: &Value) -> Option<String> {
+    let (info, context) = find_codex_error_info(payload)?;
+    string_field(context, &["model"])
+        .or_else(|| string_field(info, &["model"]))
+        .or_else(|| string_field(payload, &["model"]))
+}
+
+/// Preserve field presence: a malformed supplied turn id is not an omitted id.
+pub(super) fn refusal_turn(payload: &Value) -> Option<&Value> {
+    let (info, context) = find_codex_error_info(payload)?;
+    [context, info, payload]
+        .into_iter()
+        .find_map(|value| value.get("turnId").or_else(|| value.get("turn_id")))
+}
+
+/// A JSON-RPC rejection belongs to its exact in-flight native request. Message
+/// text, transport failures and generic RPC errors cannot establish entitlement.
+pub(super) fn rpc_model_not_found(error: &CodexRpcError) -> bool {
+    let CodexRpcError::Rpc {
+        data: Some(data), ..
+    } = error
+    else {
+        return false;
+    };
+    find_codex_error_info(data)
+        .and_then(|(info, _)| codex_error_code(info))
+        .as_deref()
+        == Some("model_not_found")
+}
+
+/// Only a structured, terminal model-not-found failure is evidence that the selected model failed.
+pub(super) fn model_not_found(note: &super::Notification) -> bool {
+    let error = match note.method.as_str() {
+        "error" if !turn_error_will_retry(&note.params) => &note.params,
+        "turn/completed" if note.params["turn"]["status"] == "failed" => &note.params["turn"],
+        _ => return false,
+    };
+    find_codex_error_info(error)
+        .and_then(|(info, _)| codex_error_code(info))
+        .as_deref()
+        == Some("model_not_found")
+}
+
 fn find_codex_error_info(value: &Value) -> Option<(&Value, &Value)> {
     if let Some(info) = value
         .get("codexErrorInfo")

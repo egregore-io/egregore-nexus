@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
-use nexus::daemon::pty_supervisor::PtySupervisor;
+use nexus::daemon::pty_supervisor::{PtyBackend, PtySupervisor};
 use nexus::daemon::AppState;
 use nexus_common::Config;
 use nexus_contracts::events::WsEvent;
@@ -240,7 +240,7 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 serde_json::json!({"thread":{"id":"fake-thread","path":"/fixture/rollout.jsonl","ephemeral":true,"turns":[{"id":"t1","items":[]}]}}),
             ] {
                 let before = std::fs::read_to_string(&requests).unwrap().matches("thread/read").count();
-                std::fs::write(&saved, invalid.to_string()).unwrap();
+                replace_atomically(&saved, &invalid.to_string());
                 tokio::time::timeout(std::time::Duration::from_secs(3), async {
                     while std::fs::read_to_string(&requests).unwrap().matches("thread/read").count() < before + 2 {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -248,7 +248,7 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 }).await.unwrap();
                 assert!(!viewer.exists(), "invalid saved history must not unlock attach: {invalid}");
             }
-            std::fs::write(&saved, valid.to_string()).unwrap();
+            replace_atomically(&saved, &valid.to_string());
             let spawned = launch.await.unwrap().unwrap();
             assert_eq!(spawned.session_id, row.session_id);
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -322,6 +322,17 @@ impl EventSink for RecSink {
     async fn emit(&self, event: WsEvent) {
         self.0.lock().await.push(event);
     }
+}
+
+/// Replace a file the fake app-server may be reading at the same moment. `std::fs::write`
+/// truncates before writing, so a concurrent `thread/read` could parse an empty or partial
+/// file and the fake would stop serving that connection. A same-directory rename swaps in the
+/// complete contents in one step.
+#[cfg(unix)]
+fn replace_atomically(path: &std::path::Path, contents: &str) {
+    let staged = path.with_extension("json.staged");
+    std::fs::write(&staged, contents).unwrap();
+    std::fs::rename(&staged, path).unwrap();
 }
 
 fn tempdir(tag: &str) -> std::path::PathBuf {
@@ -478,11 +489,10 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
     let bin = root.join("bin");
     let cwd = root.join("work");
     let state = root.join("state");
-    let parent = state.join("codex-sessions");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&cwd).unwrap();
-    std::fs::create_dir_all(&parent).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o775)).unwrap();
     let fake_codex = bin.join("codex");
     // exec keeps each fake to one directly owned child; there are no shell-loop descendants.
     std::fs::write(
@@ -503,7 +513,11 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
         ("existing-shared", Some(0o775), 0o775),
     ] {
         let session = SessionId(format!("s_{name}"));
-        let leaf = parent.join(&session.0);
+        let case_state = state.join(name);
+        std::fs::create_dir_all(&case_state).unwrap();
+        std::fs::set_permissions(&case_state, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let leaf =
+            nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(&case_state);
         if let Some(mode) = existing_mode {
             std::fs::create_dir(&leaf).unwrap();
             std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -526,7 +540,7 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
             Arc::new(RecSink::default()),
             fake_codex.to_str().unwrap(),
             None,
-            state.to_str().unwrap(),
+            case_state.to_str().unwrap(),
             None,
             Vec::new(),
             &[],
@@ -536,11 +550,11 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
             None,
         ));
         let leaf_mode = std::fs::metadata(&leaf).unwrap().permissions().mode() & 0o777;
-        let parent_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        let parent_mode = std::fs::metadata(&case_state).unwrap().permissions().mode() & 0o777;
         let backend = owner.0.pty_backend_kind(&session);
         drop(owner);
         launched.expect("actual headed Codex production launch with hermetic fake");
-        assert_eq!(backend, Some("raw"));
+        assert_eq!(backend, Some("mux"));
         assert_eq!(
             parent_mode, 0o775,
             "preexisting parent must remain unchanged"
@@ -548,45 +562,80 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
         assert_eq!(
             format!("{leaf_mode:04o}"),
             format!("{expected_mode:04o}"),
-            "{name} session leaf mode under umask 0002",
+            "{name} shared codex-app-server dir mode under umask 0002",
         );
     }
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule() {
-    let root = std::env::temp_dir().join(format!(
-        "nx-cap-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos()
-    ));
-    let fake_bin_dir = root.join("bin");
-    let work = root.join("work");
-    let home = root.join("home");
-    std::fs::create_dir_all(&fake_bin_dir).expect("create fake bin dir");
-    std::fs::create_dir_all(&work).expect("create work dir");
-    std::fs::create_dir_all(&home).expect("create home dir");
-    let fake_command = write_fake_codex_command(&fake_bin_dir);
-    // Replay captured setup metadata through the actual native client, not requested argv.
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/model_reporting/native.json")).unwrap();
-    let native = fixture["rows"]["codex.headed"]["events"][0]["payload"].clone();
-    let native_root = native["thread"]["id"].as_str().unwrap();
-    let script = std::fs::read_to_string(&fake_command).unwrap();
-    std::fs::write(&fake_command, script.replacen("#!/bin/sh\n", &format!(
-        "#!/bin/sh\nexport FAKE_CODEX_START_RESPONSE='{}'\nexport FAKE_CODEX_RESUME_RESPONSE='{}'\n", native, native), 1)).unwrap();
+#[test]
+fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule() {
+    const FIXTURE: &str = "NEXUS_CODEX_CAP_FIXTURE";
+    let Some(root) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+        let root = tempfile::Builder::new()
+            .prefix("nx-cap-")
+            .tempdir()
+            .expect("create isolated fixture root");
+        // Run in an isolated child with a short scratch NEXUS_HOME so inherited env (such as
+        // nightly's long NEXUS_HOME under ~/.cache/nexus-nightly-scratch/nexus, which pushes
+        // app-server.sock past Unix SUN_LEN, or a live ~/.nexus) and parallel tests never collide.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path().join("h"))
+        .env("CODEX_HOME", root.path().join("h/.codex"))
+        .env("NEXUS_HOME", root.path().join("nx"))
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .env(FIXTURE, root.path());
+        for passthrough in [
+            "NEXUS_MODEL_PROJECTION_FIXTURE_DIR",
+            "NEXUS_MODEL_PROJECTION_RUN_ID",
+        ] {
+            if let Some(value) = std::env::var_os(passthrough) {
+                cmd.env(passthrough, value);
+            }
+        }
+        let output = cmd.output().expect("run isolated codex capsule test");
+        assert!(
+            output.status.success(),
+            "isolated fresh headed Codex launch failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    };
 
-    let path = format!(
-        "{}:{}",
-        fake_bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let _path = EnvGuard::set("PATH", path);
-    let _home = EnvGuard::set("HOME", &home);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async move {
+        let fake_bin_dir = root.join("bin");
+        let work = root.join("work");
+        let home = root.join("h");
+        std::fs::create_dir_all(&fake_bin_dir).expect("create fake bin dir");
+        std::fs::create_dir_all(&work).expect("create work dir");
+        std::fs::create_dir_all(&home).expect("create home dir");
+        let fake_command = write_fake_codex_command(&fake_bin_dir);
+        // Replay captured setup metadata through the actual native client, not requested argv.
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/model_reporting/native.json")).unwrap();
+        let native = fixture["rows"]["codex.headed"]["events"][0]["payload"].clone();
+        let native_root = native["thread"]["id"].as_str().unwrap();
+        let script = std::fs::read_to_string(&fake_command).unwrap();
+        std::fs::write(&fake_command, script.replacen("#!/bin/sh\n", &format!(
+            "#!/bin/sh\nexport FAKE_CODEX_START_RESPONSE='{}'\nexport FAKE_CODEX_RESUME_RESPONSE='{}'\n", native, native), 1)).unwrap();
+
+        let path = format!(
+            "{}:{}",
+            fake_bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _path = EnvGuard::set("PATH", path);
+        let _home = EnvGuard::set("HOME", &home);
     let mut usage: serde_json::Value = serde_json::from_str(include_str!(
         "../../harness/codex/tests/fixtures/codex-token-usage.json"
     ))
@@ -961,6 +1010,7 @@ async fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_ca
         &resumed,
         &stopped_frame.expect("actual offline projection after resumed native owner"),
     );
+    });
 }
 
 #[cfg(unix)]
@@ -989,9 +1039,10 @@ async fn codex_remote_viewer_runs_in_daemon_owned_raw_pty() {
             },
             &[],
         )
-        .expect("raw Codex viewer should spawn");
+        .await
+        .expect("mux Codex viewer should spawn");
 
-    assert_eq!(supervisor.pty_backend_kind(&session), Some("raw"));
+    assert_eq!(supervisor.pty_backend_kind(&session), Some("mux"));
     assert!(
         supervisor.terminal_endpoint(&session).is_some(),
         "raw Codex viewer should expose the local terminal socket"
@@ -1103,8 +1154,9 @@ async fn codex_restart_adopts_live_app_server_without_spawning_a_duplicate() {
         "daemon restart must adopt a live app-server instead of replacing it"
     );
     assert_eq!(
-        restarted_state.app_server_pid, None,
-        "an adopted app-server remains owned by the process that launched it"
+        restarted_state.app_server_pid,
+        Some(owner_pid),
+        "adopted app-server must record the exact surviving app-server PID rather than spawning a replacement"
     );
     assert!(
         nexus_common::process_ids::runtime_process_ids_for_pid(
@@ -1155,6 +1207,7 @@ async fn bridge_emits_text_update_after_rollout_discovery() {
                 codex_home: Some(session_dir.join("codex-home")),
                 model: None,
                 bus_mcp: None,
+                mcp_hub: None,
                 cwd: None,
                 env: vec![],
             },
@@ -1206,4 +1259,210 @@ async fn bridge_emits_text_update_after_rollout_discovery() {
 
     assert!(bridge.kill(&session));
     let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[cfg(unix)]
+#[path = "support/shared_codex_stop_fixture.rs"]
+mod shared_codex_stop_fixture;
+
+/// Isolate terminal sockets/manifests and native fake processes from the operator environment.
+#[cfg(unix)]
+#[test]
+fn shared_codex_supervisor_stop_preserves_refused_owner_and_cleans_only_settled_alpha() {
+    run_shared_codex_wrapper_cases(
+        "shared_codex_supervisor_stop_preserves_refused_owner_and_cleans_only_settled_alpha",
+        &[
+            "async-refused",
+            "async-settled",
+            "sync-refused",
+            "sync-settled",
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_codex_stop_succeeds_when_companion_viewer_already_exited() {
+    run_shared_codex_wrapper_cases(
+        "shared_codex_stop_succeeds_when_companion_viewer_already_exited",
+        &["async-dead-viewer"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_codex_direct_shutdown_detach_waits_for_native_stop_and_preserves_refusals() {
+    run_shared_codex_wrapper_cases(
+        "shared_codex_direct_shutdown_detach_waits_for_native_stop_and_preserves_refusals",
+        &["detach-refused", "detach-settled"],
+    );
+}
+
+#[cfg(unix)]
+fn run_shared_codex_wrapper_cases(test_name: &str, cases: &[&str]) {
+    const FIXTURE: &str = "NEXUS_R4_WRAPPER_HOME";
+    const CASE: &str = "NEXUS_R4_WRAPPER_CASE";
+    let Some(home) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+        for &case in cases {
+            let root = tempfile::Builder::new()
+                .prefix("nx-r4-home-")
+                .tempdir()
+                .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path().join("home"))
+                .env("NEXUS_HOME", root.path().join("nexus"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("NEXUS_NO_SYSTEMD_SCOPE", "1")
+                .env("NEXUS_NO_AUTOSTART", "1")
+                .env(FIXTURE, root.path())
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    for path in [
+        home.join("home"),
+        home.join("nexus"),
+        home.join("data"),
+        home.join("config"),
+        home.join("state"),
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let case = std::env::var(CASE).unwrap();
+    assert!(
+        cases.contains(&case.as_str()),
+        "private wrapper case does not belong to this exact test"
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use shared_codex_stop_fixture::SharedCodexStopFixture;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let supervisor = Arc::new(PtySupervisor::new());
+        let refused = case.ends_with("refused");
+        let fixture = SharedCodexStopFixture::new(supervisor.clone(), FAKE_BIN, refused).await;
+        fixture.start_alpha().await;
+        fixture.assert_alpha_retained();
+        match case.as_str() {
+            "async-refused" => {
+                let stopped = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    supervisor.kill_and_wait(&fixture.alpha),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    !stopped,
+                    "viewer kill(true) must not mask native shared-turn refusal"
+                );
+                fixture.assert_alpha_retained();
+                fixture.assert_exact_alpha_interrupt();
+            }
+            "async-settled" => {
+                let mut stopped = tokio::spawn({
+                    let supervisor = supervisor.clone();
+                    let alpha = fixture.alpha.clone();
+                    async move { supervisor.kill_and_wait(&alpha).await }
+                });
+                fixture.wait_interrupt_ack().await;
+                fixture.assert_alpha_retained();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), &mut stopped)
+                        .await
+                        .is_err(),
+                    "native ACK is not native terminal settlement"
+                );
+                fixture.release_interrupt();
+                assert!(tokio::time::timeout(Duration::from_secs(5), stopped)
+                    .await
+                    .unwrap()
+                    .unwrap());
+                fixture.assert_alpha_removed();
+            }
+            "sync-refused" => {
+                assert!(
+                    supervisor.kill(&fixture.alpha),
+                    "sync wrapper acknowledges scheduling only"
+                );
+                fixture.wait_interrupt().await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                fixture.assert_alpha_retained();
+                fixture.assert_exact_alpha_interrupt();
+            }
+            "sync-settled" => {
+                assert!(
+                    supervisor.kill(&fixture.alpha),
+                    "sync wrapper acknowledges scheduling only"
+                );
+                fixture.wait_interrupt_ack().await;
+                fixture.assert_alpha_retained();
+                fixture.release_interrupt();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while fixture.alpha_viewer.kills.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("scheduled wrapper never cleaned the settled native owner");
+                fixture.assert_alpha_removed();
+            }
+            "async-dead-viewer" => {
+                // Native Codex remains active after its companion viewer has already exited.
+                fixture.alpha_viewer.alive.store(false, Ordering::SeqCst);
+                assert_eq!(PtyBackend::is_alive(fixture.alpha_viewer.as_ref()), Some(false));
+                let mut stopped = tokio::spawn({
+                    let supervisor = supervisor.clone(); let alpha = fixture.alpha.clone();
+                    async move { supervisor.kill_and_wait(&alpha).await }
+                });
+                fixture.wait_interrupt_ack().await;
+                fixture.assert_alpha_bindings_retained();
+                assert!(!fixture.alpha_viewer.alive.load(Ordering::SeqCst));
+                assert!(tokio::time::timeout(Duration::from_millis(100), &mut stopped).await.is_err(),
+                    "a dead viewer is not proof that its still-active native Codex turn settled");
+                fixture.release_interrupt();
+                assert!(tokio::time::timeout(Duration::from_secs(5), stopped).await.unwrap().unwrap(),
+                    "confirmed native stop plus already-dead viewer must not be reported as refusal");
+                fixture.assert_dead_alpha_removed();
+            }
+            "detach-refused" => {
+                let detached = tokio::time::timeout(Duration::from_secs(5),
+                    supervisor.detach_for_shutdown(&fixture.alpha, false)).await.unwrap();
+                assert!(!detached, "non-survivable direct detach must propagate native refusal");
+                fixture.assert_alpha_retained();
+                fixture.assert_exact_alpha_interrupt();
+            }
+            "detach-settled" => {
+                let mut detached = tokio::spawn({
+                    let supervisor = supervisor.clone(); let alpha = fixture.alpha.clone();
+                    async move { supervisor.detach_for_shutdown(&alpha, false).await }
+                });
+                fixture.wait_interrupt_ack().await;
+                fixture.assert_alpha_retained();
+                assert!(tokio::time::timeout(Duration::from_millis(100), &mut detached).await.is_err(),
+                    "non-survivable direct detach cannot destroy the viewer on an ACK alone");
+                fixture.release_interrupt();
+                assert!(tokio::time::timeout(Duration::from_secs(5), detached).await.unwrap().unwrap());
+                fixture.assert_alpha_removed();
+            }
+            _ => panic!("unknown private wrapper case"),
+        }
+        fixture.assert_peer_alive();
+        fixture.close().await;
+    });
 }

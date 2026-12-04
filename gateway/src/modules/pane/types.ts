@@ -37,6 +37,8 @@ export interface PaneMessage {
   chip: ChipLabel;
   /** Avatar presence dot (omitted for the operator's own messages). */
   presence?: PresenceValue;
+  /** Home node when the author is remote (`name@node`); shown as a node badge. */
+  node?: string;
   /** "you" rows use the inverted operator avatar. */
   isYou?: boolean;
   time?: string;

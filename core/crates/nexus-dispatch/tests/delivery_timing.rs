@@ -47,7 +47,7 @@ fn idle_targets_start_normally_for_every_public_timing() {
 }
 
 #[test]
-fn interrupt_uses_native_steer_then_atomic_interrupt_and_send() {
+fn immediate_mail_uses_only_non_destructive_native_steer() {
     assert_eq!(
         delivery_action(
             DeliveryTiming::Interrupt,
@@ -62,7 +62,7 @@ fn interrupt_uses_native_steer_then_atomic_interrupt_and_send() {
             true,
             SteerCapability::InterruptAndSend,
         ),
-        DeliveryAction::InterruptAndSend,
+        DeliveryAction::WaitForTurnBoundary,
     );
 }
 
@@ -93,4 +93,19 @@ fn yield_and_tool_loop_policies_wait_for_an_authoritative_boundary() {
             DeliveryAction::WaitForFinalTurnCompletion,
         );
     }
+}
+
+/// A binding can disappear after its queue opt-in was read. Its replacement advertising an
+/// interrupt-only capability must not turn an ordinary message into a cancellation request.
+#[test]
+fn lost_native_queue_binding_never_falls_back_to_interrupting_the_main_turn() {
+    assert_eq!(
+        delivery_action_with_native_queue(
+            DeliveryTiming::Interrupt,
+            true,
+            SteerCapability::InterruptAndSend,
+            false,
+        ),
+        DeliveryAction::WaitForTurnBoundary,
+    );
 }

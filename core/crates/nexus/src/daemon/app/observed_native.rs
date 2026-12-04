@@ -87,6 +87,43 @@ impl ModelObservationSink for ClaudeResponseObserver {
     }
 }
 
+struct AntigravityResponseObserver {
+    handle: Arc<ModelObserverHandle>,
+    coordinator: Arc<crate::daemon::model_reporting::ModelReporting>,
+}
+
+impl ModelObservationSink for AntigravityResponseObserver {
+    fn accepts_profile(
+        &self,
+        profile: &nexus_contracts::model_report::ModelProfileIdentity,
+    ) -> bool {
+        self.handle.accepts_profile(profile)
+    }
+    fn bind_native_root(&self, root: &str) -> bool {
+        self.handle.bind_native_root(root)
+    }
+    fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
+        use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
+        let activates = update.field == ModelEvidenceField::ResponseReported
+            && matches!(&update.value, ModelEvidenceValue::Observed(_));
+        let root = update.native_session_id.clone();
+        if !self.handle.observe(update) {
+            return false;
+        }
+        if activates && !self.coordinator.activate(&self.handle, &root) {
+            self.handle.revoke();
+            return false;
+        }
+        true
+    }
+    fn revoke(&self) {
+        self.handle.revoke();
+    }
+    fn observe_telemetry(&self, update: nexus_contracts::telemetry::NativeTelemetryUpdate) -> bool {
+        self.handle.observe_telemetry(update)
+    }
+}
+
 pub(super) struct NativeObservation {
     handle: Arc<ModelObserverHandle>,
     reporting: NativeModelReporting,
@@ -314,72 +351,11 @@ impl AppState {
             .await;
     }
 
-    /// Dispatch a captured resurrection descriptor without rereading or changing its ownership.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn respawn_stored_terminal(
-        &self,
-        supervisor: &PtySupervisor,
-        row: &SessionRow,
-        name: &str,
-        client_key: &str,
-        kind: &HarnessId,
-        backend: &str,
-        nexus_exe: &str,
-        cwd: &str,
-        tail: &[String],
-        reporting: Option<NativeModelReporting>,
-    ) -> Result<(), nexus_pty::PtyError> {
-        let size = portable_pty::PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        let events = self.loop_wiring.as_ref().map(|w| w.events());
-        let bell = self.loop_wiring.as_ref().map(|w| w.bell());
-        if backend == "pty" {
-            supervisor
-                .launch_headed_raw_pty_observed(
-                    &row.session_id,
-                    kind,
-                    row.agent_id.as_deref().unwrap_or(name),
-                    Some(name),
-                    &row.project,
-                    client_key,
-                    nexus_exe,
-                    cwd,
-                    size,
-                    tail,
-                    events,
-                    bell,
-                    reporting,
-                )
-                .await
-        } else {
-            supervisor
-                .launch_headed_pty_observed(
-                    &row.session_id,
-                    kind,
-                    row.agent_id.as_deref().unwrap_or(name),
-                    Some(name),
-                    &row.project,
-                    client_key,
-                    nexus_exe,
-                    cwd,
-                    size,
-                    tail,
-                    events,
-                    bell,
-                    reporting,
-                )
-                .await
-        }
-    }
-
     pub(super) async fn prepare_gateway_resume(
         &self,
         row: &SessionRow,
         profile: NativeModelReportingProfile,
+        explicit_root: Option<&str>,
     ) -> Result<NativeObservation, ContractError> {
         let runtime = AgentRuntimes::new(&self.store)
             .find_by_runtime_id(&row.session_id.0)
@@ -395,31 +371,160 @@ impl AppState {
                 "captured session and runtime agent bindings disagree",
             ));
         }
-        let report = runtime
-            .model_report
-            .as_ref()
-            .filter(|report| report.backend == *profile.backend())
-            .ok_or_else(|| {
-                invalid("cannot resume observed gateway without captured native model source")
-            })?;
-        let nexus_contracts::ModelEvidenceSlot::Observed { observation, .. } = &report.configured
-        else {
-            return Err(invalid(
-                "cannot resume observed gateway without exact native root evidence",
-            ));
+        let prior_root = match runtime.model_report.as_ref() {
+            None => None,
+            Some(report) if report.backend != *profile.backend() => {
+                return Err(invalid(
+                    "cannot resume observed gateway without captured native model source",
+                ));
+            }
+            Some(report) => match &report.configured {
+                nexus_contracts::ModelEvidenceSlot::Observed { observation, .. } => {
+                    let root = observation
+                        .native_session_id
+                        .as_deref()
+                        .ok_or_else(|| invalid("captured native root is missing"))?;
+                    Some(root.to_string())
+                }
+                _ => None,
+            },
         };
-        let root = observation
-            .native_session_id
-            .as_deref()
-            .ok_or_else(|| invalid("captured native root is missing"))?;
+        if matches!((explicit_root, prior_root.as_deref()), (Some(expected),Some(observed)) if expected != observed)
+        {
+            return Err(invalid(
+                "stored conversation disagrees with captured gateway native root",
+            ));
+        }
+        let prior_root = explicit_root.map(str::to_owned).or(prior_root);
         let mut captured =
             self.reserve_native_observation(&runtime.agent_id, &row.session_id, profile)?;
-        if !captured.handle.bind_native_root(root) {
-            return Err(invalid("captured native root changed before resume"));
+        if let Some(root) = prior_root.as_deref() {
+            if !captured.handle.bind_native_root(root) {
+                return Err(invalid("captured native root changed before resume"));
+            }
         }
         captured.defer_gateway_activation(self)?;
         captured.commit(self).await?;
         Ok(captured)
+    }
+
+    /// Re-attach a freshly claimed model observer to an already-live headed runtime ONLY when
+    /// its durable runtime is active and its previous observer was revoked/closed (for example
+    /// after stale-presence offline reconciliation). A healthy live observer is untouched.
+    pub(crate) async fn ensure_live_headed_model_observer(&self, session: &SessionId) {
+        if self.model_reporting.has_live_observer(session) {
+            return;
+        }
+        let Some(supervisor) = self.pty.clone() else {
+            return;
+        };
+        let Ok(Some(runtime)) = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&session.0)
+            .await
+        else {
+            return;
+        };
+        if !runtime.active || runtime.stopped_at.is_some() {
+            return;
+        }
+        if supervisor.codex_transport().is_bound(session) {
+            let transport = supervisor.codex_transport();
+            let Ok(mut obs) = self.reserve_native_observation(
+                &runtime.agent_id,
+                session,
+                nexus_harness_codex::app_server::model_reporting::profile(),
+            ) else {
+                return;
+            };
+            if obs.commit(self).await.is_err() {
+                return;
+            }
+            if transport
+                .reattach_model_reporting(session, obs.reporting())
+                .is_some()
+            {
+                if let Err(error) = obs.activate_codex(self, &transport).await {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        harness = %runtime.harness,
+                        error = ?error,
+                        "failed to activate re-attached app-server model observer"
+                    );
+                }
+            }
+            return;
+        }
+        if supervisor.has_opencode_plugin(session)
+            && supervisor.transport().is_harness_alive(session) == Some(true)
+        {
+            let Ok(mut obs) = self.reserve_native_observation(
+                &runtime.agent_id,
+                session,
+                supervisor.plugin_model_profile(),
+            ) else {
+                return;
+            };
+            if obs.commit(self).await.is_err() {
+                return;
+            }
+            if supervisor
+                .reattach_opencode_plugin_model(session, obs.reporting())
+                .is_some()
+            {
+                if let Err(error) = obs.activate_plugin(self, &supervisor).await {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        harness = %runtime.harness,
+                        error = ?error,
+                        "failed to activate re-attached plugin model observer"
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(owner) = supervisor.existing_claude_turn_completion(session) {
+            if owner.has_live_model_reporting() || !owner.prepare_model_reporting_reattach() {
+                return;
+            }
+            let Ok(paths) = claude_native_paths_for_runtime(&self.store, session).await else {
+                return;
+            };
+            if let Err(error) = self
+                .attach_claude_model_reporting(session, &owner, &paths)
+                .await
+            {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    session = %session,
+                    harness = %runtime.harness,
+                    error = %error,
+                    "failed to re-attach native bridge model reporting on live runtime"
+                );
+            }
+            return;
+        }
+        if let Some(owner) = supervisor.existing_antigravity_turn_completion(session) {
+            if owner.has_live_model_reporting() || !owner.prepare_model_reporting_reattach() {
+                return;
+            }
+            let Ok(paths) = antigravity_native_paths_for_runtime(&self.store, session).await else {
+                return;
+            };
+            if let Err(error) = self
+                .attach_antigravity_model_reporting(session, &owner, &paths)
+                .await
+            {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    session = %session,
+                    harness = %runtime.harness,
+                    error = %error,
+                    "failed to re-attach native bridge model reporting on live runtime"
+                );
+            }
+        }
     }
 
     pub(super) async fn attach_claude_model_reporting(
@@ -476,6 +581,58 @@ impl AppState {
         }
         observation.armed = false;
         source_setup.disarm();
+        Ok(())
+    }
+
+    pub(super) async fn attach_antigravity_model_reporting(
+        &self,
+        session: &SessionId,
+        owner: &Arc<crate::daemon::antigravity_native_forwarder::AntigravityTurnCompletion>,
+        paths: &nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths,
+    ) -> Result<(), ContractError> {
+        let source = owner
+            .capture_stored_model_source(&self.store, session, paths)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        let _transition = self.store.lock_presence_transition().await;
+        let runtime = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&session.0)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .ok_or_else(|| {
+                invalid("captured native runtime disappeared before reporting attachment")
+            })?;
+        if !runtime.active || runtime.stopped_at.is_some() {
+            return Err(invalid(
+                "captured native runtime is not live at reporting attachment",
+            ));
+        }
+        let mut observation = self.reserve_native_observation(
+            &runtime.agent_id,
+            session,
+            nexus_harness_antigravity::native::model_reporting::profile(),
+        )?;
+        observation.commit(self).await?;
+        let reporting = observation
+            .reporting
+            .profile()
+            .clone()
+            .capture(Arc::new(AntigravityResponseObserver {
+                handle: observation.handle.clone(),
+                coordinator: self.model_reporting.clone(),
+            }))
+            .map_err(|e| e.to_contract_error())?;
+        let accepted = self.pty.as_ref().and_then(|supervisor| {
+            supervisor.with_antigravity_owner(session, owner, || {
+                owner.attach_model_reporting(reporting, source)
+            })
+        });
+        if accepted != Some(true) {
+            return Err(invalid(
+                "captured native owner or reporting source changed before attachment",
+            ));
+        }
+        observation.armed = false;
         Ok(())
     }
 

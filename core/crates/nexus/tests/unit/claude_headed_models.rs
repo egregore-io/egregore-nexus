@@ -1,0 +1,1097 @@
+use super::*;
+
+fn seeded_claude_catalog() -> nexus_harness_claude::native::model_catalog::ModelCatalog {
+    nexus_harness_claude::native::model_catalog::ModelCatalog::parse_initialize_stream(
+        &serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "1",
+                "response": {
+                    "models": [
+                        {
+                            "value": "default",
+                            "displayName": "Default (recommended)",
+                            "description": "Opus 4.6",
+                            "resolvedModel": "claude-opus-4-6",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        {
+                            "value": "opus",
+                            "displayName": "Opus 4.6",
+                            "description": "Most capable model",
+                            "resolvedModel": "claude-opus-4-6",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        {
+                            "value": "sonnet",
+                            "displayName": "Sonnet 4.6",
+                            "resolvedModel": "claude-sonnet-4-6",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high"]
+                        },
+                        {
+                            "value": "haiku",
+                            "displayName": "Haiku 4.5",
+                            "resolvedModel": "claude-haiku-4-5-20251001",
+                            "supportsEffort": false
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+fn seeded_completion(native_session: Option<String>, hook_log: Option<PathBuf>) -> Arc<ClaudeTurnCompletion> {
+    let completion = Arc::new(ClaudeTurnCompletion::new(native_session, hook_log));
+    completion.seed_model_catalog(Some(seeded_claude_catalog()));
+    completion
+}
+
+impl ClaudeNativeHarness {
+    // These transport-only controls assume an authorized caller. The Store-backed
+    // controls below enter through AppState and use the production authority.
+    async fn fixture_acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        crate::daemon::services::acp_session::MODEL_SWITCH_CHECK
+            .scope(Arc::new(|| Ok(())), self.acp_call(method, params))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn claude_headed_model_catalog_discovery_is_read_only_and_fails_closed_when_unavailable() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completion = seeded_completion(Some("native".into()), None);
+    let input = ClaudeNativeHarness {
+        input: Arc::new(ClaudeSourceInput(calls.clone())),
+        completion,
+    };
+    let state = input.acp_state().await.unwrap();
+    assert_eq!(state["backend"], "headed");
+    assert_eq!(state["modelCatalog"]["source"], "claude.cli.initialize");
+    assert_eq!(state["modelCatalog"]["effortAvailability"], "available");
+    let options = state["modelCatalog"]["options"].as_array().unwrap();
+    assert_eq!(state["modelCatalog"]["globalDefaultRisk"], true);
+    let opus = options
+        .iter()
+        .find(|option| option["modelId"] == "opus")
+        .unwrap();
+    assert_eq!(opus["alias"], true);
+    assert_eq!(opus["resolvedModelId"], "claude-opus-4-6");
+    assert_eq!(opus["effortAvailability"], "available");
+    assert_eq!(
+        opus["efforts"],
+        serde_json::json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    let haiku = options
+        .iter()
+        .find(|option| option["modelId"] == "haiku")
+        .unwrap();
+    assert_eq!(haiku["effortAvailability"], "unsupported");
+    assert_eq!(haiku["efforts"], serde_json::json!([]));
+    assert!(state["session"].is_null());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Zero concrete-effort options with an unavailable option -> catalog effortAvailability is
+    // unavailable with an explicit reason while model switching stays available.
+    let unavailable_efforts_catalog =
+        nexus_harness_claude::native::model_catalog::ModelCatalog::parse_initialize_stream(
+            &serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "1",
+                    "response": {
+                        "models": [
+                            {
+                                "value": "claude-custom-v2",
+                                "displayName": "Custom Model v2",
+                                "supportsEffort": true
+                            },
+                            {
+                                "value": "haiku",
+                                "displayName": "Haiku 4.5",
+                                "supportsEffort": false
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let unavailable_efforts_completion =
+        Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    unavailable_efforts_completion.seed_model_catalog(Some(unavailable_efforts_catalog));
+    let unavailable_efforts = ClaudeNativeHarness {
+        input: Arc::new(ClaudeSourceInput(calls.clone())),
+        completion: unavailable_efforts_completion,
+    };
+    let unavailable_efforts_state = unavailable_efforts.acp_state().await.unwrap();
+    assert_eq!(
+        unavailable_efforts_state["modelCatalog"]["effortAvailability"],
+        "unavailable"
+    );
+    assert_eq!(
+        unavailable_efforts_state["modelCatalog"]["effortReason"],
+        "native_effort_levels_unavailable"
+    );
+    assert_eq!(
+        unavailable_efforts_state["methods"],
+        serde_json::json!([nexus_contracts::headed_models::QUEUE_MODEL_SWITCH])
+    );
+    let unavailable_opts = unavailable_efforts_state["modelCatalog"]["options"]
+        .as_array()
+        .unwrap();
+    let custom = unavailable_opts
+        .iter()
+        .find(|option| option["modelId"] == "claude-custom-v2")
+        .unwrap();
+    assert_eq!(custom["effortAvailability"], "unavailable");
+    assert_eq!(custom["efforts"], serde_json::json!([]));
+    let haiku_only = unavailable_opts
+        .iter()
+        .find(|option| option["modelId"] == "haiku")
+        .unwrap();
+    assert_eq!(haiku_only["effortAvailability"], "unsupported");
+    assert_eq!(haiku_only["efforts"], serde_json::json!([]));
+
+    // Probe failure fails closed: null catalog, no methods, explicit reason, no hard-coded fallback.
+    let failed_completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    failed_completion.seed_model_catalog(None);
+    let failed = ClaudeNativeHarness {
+        input: Arc::new(ClaudeSourceInput(calls.clone())),
+        completion: failed_completion,
+    };
+    let failed_state = failed.acp_state().await.unwrap();
+    assert!(failed_state["modelCatalog"].is_null());
+    assert_eq!(failed_state["methods"], serde_json::json!([]));
+    assert_eq!(failed_state["reason"], "native_model_catalog_unavailable");
+    assert_eq!(
+        failed
+            .fixture_acp_call(
+                "_nexus/session/queue_model_switch",
+                serde_json::json!({"sessionId":"s","modelId":"opus"}),
+            )
+            .await
+            .unwrap_err()
+            .code,
+        -32602
+    );
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_rejects_non_catalog_commands_and_unoffered_effort() {
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(ClaudeSourceInput(Arc::new(AtomicUsize::new(0)))),
+        completion: seeded_completion(Some("native".into()), None),
+    };
+    let method = "_nexus/session/queue_model_switch";
+    for params in [
+        serde_json::json!({"sessionId":"s","modelId":"opus\n/clear"}),
+        serde_json::json!({"sessionId":"s","modelId":"haiku","effort":"high"}),
+        serde_json::json!({"sessionId":"s","modelId":"opus","effort":"not-offered"}),
+    ] {
+        assert_eq!(
+            harness
+                .fixture_acp_call(method, params)
+                .await
+                .unwrap_err()
+                .code,
+            -32602
+        );
+    }
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["requested"].is_null());
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_waits_for_an_idle_boundary_then_native_confirmation() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completion = seeded_completion(Some("native".into()), None);
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(ClaudeSourceInput(calls.clone())),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "in progress", 1)],
+        Some(1),
+        true,
+    );
+    let result = harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["modelSwitch"]["requested"]["modelId"], "opus");
+    assert!(result["modelSwitch"]["sent"].is_null());
+    assert!(result["modelSwitch"]["confirmed"].is_null());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    completion.invalidate();
+    assert!(harness.send_turn("replacement").await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Default)]
+struct ModelTerminal {
+    writes: Mutex<Vec<String>>,
+    draft: Mutex<String>,
+    after_capture: Mutex<Option<(nexus_pty::SlashCommandStep, Box<dyn FnOnce() + Send>)>>,
+}
+
+#[async_trait]
+impl HarnessInput for ModelTerminal {
+    async fn send_turn(&self, text: &str) -> Result<(), String> {
+        self.writes.lock().unwrap().push(text.into());
+        Err("fixture received user prompt".into())
+    }
+
+    fn slash_command_surface(&self) -> nexus_pty::CommandSurface {
+        let draft = self.draft.lock().unwrap();
+        if draft.is_empty() {
+            nexus_pty::CommandSurface::EmptyComposer
+        } else if draft.as_str() == "Switch model?" {
+            nexus_pty::CommandSurface::Confirmation
+        } else {
+            nexus_pty::CommandSurface::Other
+        }
+    }
+
+    fn begin_checked_slash_command_step(
+        &self,
+        command: &str,
+        step: nexus_pty::SlashCommandStep,
+        _expected_human_seq: Option<u64>,
+        _expected_mux_viewer_seq: u64,
+        admit: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
+        let mut draft = self.draft.lock().unwrap();
+        let screen = format!("──────────────\n❯ {draft}\n──────────────");
+        let mut after_capture = self.after_capture.lock().unwrap();
+        if after_capture.as_ref().is_some_and(|(at, _)| *at == step) {
+            (after_capture.take().unwrap().1)();
+        }
+        let matched = step.write_if_matching(&screen, command, |bytes| {
+            admit()?;
+            self.writes
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(bytes).into());
+            *draft = if bytes == b"\r" {
+                "Switch model?".into()
+            } else {
+                command.into()
+            };
+            Ok(())
+        })?;
+        Ok(matched.then_some(nexus_pty::PendingAutomatedWrite::Ready(Ok(()))))
+    }
+}
+
+fn switch_hook(root: &str, requested: &str, offset: u64) -> ClaudeHookRecord {
+    parse_hook_record(
+        &serde_json::json!({"event":"PostModelSwitch","payload":{
+            "session_id":root,"source":"command","requested_model":requested,"to_model":"opaque-native-model"
+        }}),
+        offset,
+    )
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_holds_prompt_for_fresh_matching_post_switch_hook() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = Arc::new(ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    });
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "previous", 1)],
+        Some(1),
+        true,
+    );
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    // The terminal command is gated on Stop. A simultaneous prompt must wait for
+    // native confirmation or receive an explicit error without writing its text.
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    completion.observe_hooks(&[native_hook("Stop", "previous", 2)], Some(2), true);
+    let task = tokio::spawn({
+        let harness = harness.clone();
+        async move { harness.send_turn("next").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    completion.observe_hooks(
+        &[
+            switch_hook("native", "opus", 1),
+            switch_hook("native", "sonnet", 3),
+        ],
+        Some(3),
+        true,
+    );
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["confirmed"].is_null());
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model opus", "\r"]
+    );
+    *terminal.draft.lock().unwrap() = String::new();
+    completion.observe_hooks(&[switch_hook("native", "opus", 4)], Some(4), true);
+    let switch = &harness.acp_state().await.unwrap()["modelSwitch"];
+    assert_eq!(switch["confirmed"]["modelId"], "opaque-native-model");
+    assert_eq!(switch["confirmed"]["requestedModelId"], "opus");
+    assert_eq!(switch["confirmed"]["source"], "claude.hook.PostModelSwitch");
+    let result = task.await.unwrap().unwrap_err();
+    if result.contains("needs_confirmation_in_terminal") {
+        // An explicit refusal before acceptance permits the caller to retry once confirmed.
+        assert_eq!(
+            harness.send_turn("next").await.unwrap_err(),
+            "fixture received user prompt"
+        );
+    } else {
+        assert_eq!(result, "fixture received user prompt");
+    }
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model opus", "\r", "next"]
+    );
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_never_writes_another_prompt_into_unverified_dialog() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    *terminal.draft.lock().unwrap() = "Switch model?".into();
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    assert!(harness
+        .send_turn("do not type me")
+        .await
+        .unwrap_err()
+        .contains("needs_confirmation_in_terminal"));
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    let switch = &harness.acp_state().await.unwrap()["modelSwitch"];
+    assert!(switch["sent"].is_null());
+    assert_eq!(switch["reason"], "needs_confirmation_in_terminal");
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_rejects_new_target_while_prior_dialog_is_unsettled() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(&[native_hook("UserPromptSubmit", "old", 1)], Some(1), true);
+    let queue = |alias| {
+        harness.fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":alias}),
+        )
+    };
+    queue("opus").await.unwrap();
+    queue("haiku").await.unwrap();
+    completion.observe_hooks(&[native_hook("Stop", "old", 2)], Some(2), true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_object() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model haiku", "\r"]
+    );
+    let old_requested = harness.acp_state().await.unwrap()["modelSwitch"]["requested"].clone();
+    let error = queue("sonnet").await.unwrap_err();
+    assert!(error.message.contains("model_switch_in_progress"));
+    let rejected = harness.acp_state().await.unwrap()["modelSwitch"]["rejected"].clone();
+    assert_eq!(rejected["bindingId"], old_requested["bindingId"]);
+    assert_ne!(rejected["requestId"], old_requested["requestId"]);
+    assert_eq!(
+        harness.acp_state().await.unwrap()["modelSwitch"]["requested"],
+        old_requested
+    );
+    assert!(harness.send_turn("held").await.is_err());
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model haiku", "\r"]
+    );
+    *terminal.draft.lock().unwrap() = String::new();
+    // Dismissing the old confirmation does not replay the refused call.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["reason"]
+            != "terminal_confirmation_closed_without_native_evidence"
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model haiku", "\r"]
+    );
+    let fresh = queue("sonnet").await.unwrap()["modelSwitch"]["requested"].clone();
+    assert_eq!(fresh["bindingId"], old_requested["bindingId"]);
+    assert!(fresh["requestId"].as_u64().unwrap() > rejected["requestId"].as_u64().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["sent"]["requestId"]
+            != fresh["requestId"]
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model haiku", "\r", "/model sonnet", "\r"]
+    );
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["confirmed"].is_null());
+    completion.invalidate();
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_reports_rejection_without_displacing_valid_request() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(ModelTerminal::default()),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(&[native_hook("UserPromptSubmit", "old", 1)], Some(1), true);
+    let queue = |alias| {
+        harness.fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":alias}),
+        )
+    };
+    queue("opus").await.unwrap();
+    assert!(queue("foreign").await.is_err());
+    let switch = &harness.acp_state().await.unwrap()["modelSwitch"];
+    assert_eq!(switch["requested"]["modelId"], "opus");
+    assert_eq!(switch["rejected"]["modelId"], "foreign");
+    assert_eq!(switch["rejected"]["reason"], "model_not_offered");
+    completion.invalidate();
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_failed_input_cannot_wait_forever_for_its_submit_hook() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(ClaudeSourceInput(Arc::new(AtomicUsize::new(0)))),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    assert_eq!(
+        harness.send_turn("failed").await.unwrap_err(),
+        "input reached"
+    );
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    assert!(harness
+        .send_turn("next")
+        .await
+        .unwrap_err()
+        .contains("model switch pending: waiting_for_idle"));
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
+    completion.invalidate();
+}
+
+#[tokio::test]
+async fn claude_headed_model_interrupt_open_turn_before_queued_switch_is_staged() {
+    struct InterruptOnly(Arc<AtomicUsize>);
+    #[async_trait]
+    impl HarnessInput for InterruptOnly {
+        async fn send_turn(&self, _: &str) -> Result<(), String> {
+            panic!("no prompt or command late write");
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completion = seeded_completion(Some("native".into()), None);
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(InterruptOnly(calls.clone())),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "stalled", 1)],
+        Some(1),
+        true,
+    );
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    harness.interrupt_active_turn().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
+
+    // T-937: once the foreground ended, a queued model cannot be staged by Stop. Hold the
+    // actual lane so the independent model worker cannot stage it during this refusal check.
+    let held = completion.lock_input().await;
+    completion.observe_hooks(&[native_hook("Stop", "stalled", 2)], Some(2), true);
+    assert!(!completion.can_interrupt_before_queued_model());
+    assert!(!completion.model_switch_quiet());
+    let mut stop = Box::pin(harness.interrupt_active_turn());
+    let refused = match futures::poll!(stop.as_mut()) {
+        std::task::Poll::Ready(Err(error)) => error,
+        other => panic!("Stop must refuse a pending model immediately without awaiting its lane: {other:?}"),
+    };
+    drop(stop);
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&refused).is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "refusal sends no extra interrupt");
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
+    completion.invalidate();
+    drop(held);
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_needs_bound_root_without_requiring_a_response() {
+    let completion = seeded_completion(None, None);
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(ModelTerminal::default()),
+        completion: completion.clone(),
+    };
+    let starting = harness.acp_state().await.unwrap();
+    assert!(starting["nativeSessionId"].is_null());
+    assert_eq!(starting["reason"], "awaiting_native_session");
+    assert_eq!(starting["methods"], serde_json::json!([]));
+    assert!(starting["modelCatalog"].is_null());
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    let ready = harness.acp_state().await.unwrap();
+    assert_eq!(ready["nativeSessionId"], "native");
+    assert_eq!(ready["modelCatalog"]["source"], "claude.cli.initialize");
+    assert_eq!(
+        ready["methods"],
+        serde_json::json!([nexus_contracts::headed_models::QUEUE_MODEL_SWITCH])
+    );
+}
+
+#[path = "deferred_authority.rs"]
+mod deferred_authority;
+
+#[tokio::test]
+async fn claude_headed_model_switch_waits_for_unread_native_activity() {
+    let hook_dir = tempfile::tempdir().unwrap();
+    let hook_path = hook_dir.path().join("hooks.jsonl");
+    let completion = seeded_completion(Some("native".into()), Some(hook_path.clone()));
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    std::fs::write(&hook_path, [0]).unwrap();
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    std::fs::write(&hook_path, [0, 0]).unwrap();
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    {
+        let _lane = completion.lock_input().await;
+        let error = completion
+            .before_model_sensitive_input(terminal.as_ref())
+            .await
+            .unwrap_err();
+        assert!(error.contains("waiting_for_idle"), "{error}");
+    }
+    assert_eq!(
+        harness.acp_state().await.unwrap()["modelSwitch"]["reason"],
+        "waiting_for_idle"
+    );
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    completion.observe_hooks(&[native_hook("UserPromptSubmit", "held", 2)], Some(2), true);
+    {
+        let _lane = completion.lock_input().await;
+        let error = completion
+            .before_model_sensitive_input(terminal.as_ref())
+            .await
+            .unwrap_err();
+        assert!(error.contains("waiting_for_idle"), "{error}");
+    }
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    std::fs::write(&hook_path, [0, 0, 0]).unwrap();
+    completion.observe_hooks(&[native_hook("Stop", "", 3)], Some(3), true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*terminal.writes.lock().unwrap(), ["/model opus", "\r"]);
+    completion.invalidate();
+}
+
+#[tokio::test]
+async fn claude_headed_model_switch_rejects_an_unwritten_command_without_holding_prompts() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    *terminal.draft.lock().unwrap() = "operator draft".into();
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    let initial = harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"sonnet"}),
+        )
+        .await
+        .unwrap();
+    let requested = &initial["modelSwitch"]["requested"];
+    let rejected = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let facts = &harness.acp_state().await.unwrap()["modelSwitch"];
+            assert!(facts["sent"].is_null());
+            if facts["rejected"].is_object() {
+                break facts["rejected"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rejected["bindingId"], requested["bindingId"]);
+    assert_eq!(rejected["requestId"], requested["requestId"]);
+    assert_eq!(rejected["reason"], "model_command_not_sent");
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    assert_eq!(*terminal.draft.lock().unwrap(), "operator draft");
+    assert!(completion.model_switch_quiet());
+}
+
+#[tokio::test]
+async fn claude_headed_statusline_reported_active_effort_and_effort_only_switch() {
+    use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
+    use nexus_harness_claude::native::statusline_capture::StatuslineSnapshot;
+
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    completion.observe_statusline(Some(&StatuslineSnapshot {
+        observed_at: 1000,
+        payload: serde_json::json!({
+            "session_id": "native",
+            "model": {"id": "claude-opus-4-6", "display_name": "Opus 4.6"},
+            "effort": {"level": "medium"}
+        }),
+    }));
+    let state = harness.acp_state().await.unwrap();
+    assert_eq!(state["reportedActive"]["kind"], "configured");
+    assert_eq!(state["reportedActive"]["modelId"], "claude-opus-4-6");
+    assert_eq!(state["reportedActive"]["effort"], "medium");
+    assert_eq!(state["reportedActive"]["choiceId"], "opus");
+    assert_eq!(state["reportedActive"]["source"], "claude.statusline");
+    assert_eq!(state["reportedActive"]["observedAt"], 1000);
+    assert_eq!(state["reportedActive"]["nativeSessionId"], "native");
+
+    // Effort-only switch on already-active opus: skips /model and writes only /effort xhigh!
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId": "s", "modelId": "opus", "effort": "xhigh"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/effort xhigh", "\r"]
+    );
+    *terminal.draft.lock().unwrap() = String::new();
+    let fresh_ts = nexus_common::now() + 5000;
+    completion.observe_statusline(Some(&StatuslineSnapshot {
+        observed_at: fresh_ts,
+        payload: serde_json::json!({
+            "session_id": "native",
+            "model": {"id": "claude-opus-4-6", "display_name": "Opus 4.6"},
+            "effort": {"level": "xhigh"}
+        }),
+    }));
+    let after = harness.acp_state().await.unwrap();
+    assert_eq!(after["modelSwitch"]["confirmed"]["modelId"], "claude-opus-4-6");
+    assert_eq!(after["modelSwitch"]["confirmed"]["effort"], "xhigh");
+    assert_eq!(after["modelSwitch"]["confirmed"]["source"], "claude.statusline");
+    assert_eq!(after["reportedActive"]["effort"], "xhigh");
+
+    // Switching to a model snapshot without effort clears reportedActive.effort (strict same-snapshot).
+    completion.observe_statusline(Some(&StatuslineSnapshot {
+        observed_at: fresh_ts + 1000,
+        payload: serde_json::json!({
+            "session_id": "native",
+            "model": {"id": "claude-haiku-4-5-20251001", "display_name": "Haiku 4.5"}
+        }),
+    }));
+    let haiku_state = harness.acp_state().await.unwrap();
+    assert_eq!(haiku_state["reportedActive"]["modelId"], "claude-haiku-4-5-20251001");
+    assert_eq!(haiku_state["reportedActive"]["choiceId"], "haiku");
+    assert!(haiku_state["reportedActive"].get("effort").is_none());
+
+    // Combined model + effort switch from haiku -> sonnet + high: /model sonnet -> confirm -> /effort high -> confirm.
+    terminal.writes.lock().unwrap().clear();
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId": "s", "modelId": "sonnet", "effort": "high"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while terminal.writes.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model sonnet", "\r"]
+    );
+    *terminal.draft.lock().unwrap() = String::new();
+    completion.observe_hooks(&[switch_hook("native", "sonnet", 2)], Some(2), true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while terminal.writes.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.writes.lock().unwrap().as_slice(),
+        ["/model sonnet", "\r", "/effort high", "\r"]
+    );
+    *terminal.draft.lock().unwrap() = String::new();
+    completion.observe_statusline(Some(&StatuslineSnapshot {
+        observed_at: fresh_ts + 10_000,
+        payload: serde_json::json!({
+            "session_id": "native",
+            "model": {"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+            "effort": {"level": "high"}
+        }),
+    }));
+    let final_state = harness.acp_state().await.unwrap();
+    assert_eq!(final_state["modelSwitch"]["confirmed"]["requestedModelId"], "sonnet");
+    assert_eq!(final_state["modelSwitch"]["confirmed"]["effort"], "high");
+    assert_eq!(final_state["reportedActive"]["choiceId"], "sonnet");
+    assert_eq!(final_state["reportedActive"]["effort"], "high");
+    completion.invalidate();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_headed_model_catalog_retries_after_backoff_and_serializes_concurrent_probes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let count_path = dir.path().join("probe-count.txt");
+    let mode_path = dir.path().join("probe-mode.txt");
+    let fake_cli = dir.path().join("fake-claude");
+    let ok_response = serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "1",
+            "response": {
+                "models": [
+                    {
+                        "value": "opus",
+                        "displayName": "Opus 4.6",
+                        "resolvedModel": "claude-opus-4-6",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "medium", "high"]
+                    }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let script = format!(
+        "#!/usr/bin/env sh\n\
+         echo x >> '{}'\n\
+         mode=$(cat '{}' 2>/dev/null || echo fail)\n\
+         if [ \"$mode\" != \"ok\" ]; then\n\
+           exit 1\n\
+         fi\n\
+         IFS= read -r _line\n\
+         printf '%s\\n' '{}'\n",
+        count_path.display(),
+        mode_path.display(),
+        ok_response.replace('\'', "'\"'\"'"),
+    );
+    std::fs::write(&fake_cli, script).unwrap();
+    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&mode_path, "fail").unwrap();
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    completion.set_probe_context(
+        nexus_harness_claude::native::model_catalog::ClaudeProbeContext {
+            cwd: Some(dir.path().to_path_buf()),
+            env: vec![(
+                "NEXUS_CLAUDE_BIN".into(),
+                fake_cli.to_string_lossy().into_owned(),
+            )],
+        },
+    );
+    completion.set_model_catalog_retry_backoff(
+        Duration::from_millis(120),
+        Duration::from_millis(480),
+    );
+    let probe_count = || {
+        std::fs::read_to_string(&count_path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 1. Initial failure does not poison the binding forever, and suppresses immediate callers
+    //    during the backoff window.
+    assert!(completion.discover_model_catalog().await.is_none());
+    assert_eq!(probe_count(), 1);
+    let (a, b, c, d) = tokio::join!(
+        completion.discover_model_catalog(),
+        completion.discover_model_catalog(),
+        completion.discover_model_catalog(),
+        completion.discover_model_catalog(),
+    );
+    assert!(a.is_none() && b.is_none() && c.is_none() && d.is_none());
+    assert_eq!(probe_count(), 1);
+
+    // 2. Once the first 120ms backoff elapses, a retry runs; a second failure doubles backoff to 240ms.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(completion.discover_model_catalog().await.is_none());
+    assert_eq!(probe_count(), 2);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(completion.discover_model_catalog().await.is_none());
+    assert_eq!(
+        probe_count(),
+        2,
+        "exponential backoff (240ms) must suppress probe at 50ms"
+    );
+
+    // 3. After the 240ms backoff elapses, 4 concurrent callers serialize into ONE probe and cache success.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    std::fs::write(&mode_path, "ok").unwrap();
+    let (r1, r2, r3, r4) = tokio::join!(
+        completion.discover_model_catalog(),
+        completion.discover_model_catalog(),
+        completion.discover_model_catalog(),
+        completion.discover_model_catalog(),
+    );
+    assert!(r1.is_some() && r2.is_some() && r3.is_some() && r4.is_some());
+    assert_eq!(
+        probe_count(),
+        3,
+        "concurrent callers must serialize to a single probe"
+    );
+
+    // 4. Subsequent failure in the CLI does not evict the cached catalog.
+    std::fs::write(&mode_path, "fail").unwrap();
+    let cached = completion.discover_model_catalog().await;
+    assert!(cached.is_some());
+    assert_eq!(probe_count(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_headed_slash_confirmation_fences_external_mux_input_with_held_notice_pump() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = format!("s_slash_fence_{}", std::process::id());
+    let sock = nexus_mux::mux_socket_path(dir.path(), &sid);
+    let token = "tok-slash-fence".to_owned();
+    let capture = dir.path().join("pty_input_capture.txt");
+
+    let dialog = concat!(
+        "\\033[2J\\033[H",
+        "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\\r\\n",
+        "  Switch model?\\r\\n",
+        "  Your next response will be slower and use more tokens\\r\\n\\r\\n",
+        "  This conversation is cached for the current model. Switching to Opus 4.6\\r\\n",
+        "  means the full history gets re-read.\\r\\n\\r\\n",
+        "  ❯ 1. Yes, switch to Opus 4.6\\r\\n",
+        "    2. No, go back\\r\\n\\r\\n",
+        "  Enter to confirm · Esc to cancel\\r\\n",
+    );
+    let mut cfg =
+        nexus_mux::MuxHostConfig::new(&sid, dir.path(), &sock, &token, "/bin/sh");
+    cfg.args = vec![
+        "-c".into(),
+        format!(
+            "printf '{dialog}'; stty raw -echo; exec cat > '{}'",
+            capture.display()
+        ),
+    ];
+    cfg.cols = 80;
+    cfg.rows = 24;
+    cfg.cwd = Some(dir.path().to_path_buf());
+
+    let hooks = nexus_mux::host::MuxHostTestHooks {
+        subscriber_queue_cap: Some(64),
+        pause_daemon_writer: None,
+        daemon_queue_full_notify: None,
+    };
+    let (pump_pause_tx, pump_pause_rx) = tokio::sync::watch::channel(false);
+    let harness = nexus_pty::MuxHarness::spawn_in_process_with_pump_pause_for_test(
+        cfg,
+        hooks,
+        Some(pump_pause_rx),
+    )
+    .await
+    .expect("spawn in-process mux host");
+    let model = nexus_pty::ScreenModelBackend::wrap(Arc::new(harness.clone()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !(model.input_screen_available()
+        && model
+            .contents_for_input()
+            .is_some_and(|s| s.contains("Enter to confirm · Esc to cancel")))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for coherent Switch model? dialog"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let completion = seeded_completion(Some("native".into()), None);
+    let raw_input = ClaudeRawPtyInput {
+        input: Arc::new(harness.clone()),
+        terminal: model.clone(),
+        completion,
+    };
+    let hints = seeded_claude_catalog()
+        .find("default")
+        .unwrap()
+        .confirmation_hints();
+
+    // 1. Negative control (held notice pump): pause daemon event pump and advance mux-host
+    //    viewer input from an external Driver client. Local mirror still sees mux_viewer_seq == 0.
+    pump_pause_tx.send_replace(true);
+    tokio::task::yield_now().await;
+    let (driver, _, _, _driver_ev) =
+        nexus_mux::MuxClient::connect(&sock, &token, nexus_mux::ClientRole::Driver)
+            .await
+            .expect("connect external driver");
+    driver.send_input(b"DRIVER_KEY".to_vec()).await.unwrap();
+    let driver_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !std::fs::read(&capture)
+        .map(|b| b == b"DRIVER_KEY")
+        .unwrap_or(false)
+    {
+        assert!(
+            std::time::Instant::now() < driver_deadline,
+            "timed out waiting for external driver bytes in PTY"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(model.human_input_snapshot().mux_viewer_seq, 0);
+    assert!(harness.is_coherent());
+
+    let err = raw_input
+        .checked_slash_command_step_with_hints(
+            "/model default",
+            &hints,
+            nexus_pty::SlashCommandStep::Confirm,
+            &mut || Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("human input interrupted") && err.contains("expected mux_viewer_seq=0, current=1"),
+        "expected strict mux_viewer_seq fence rejection, got: {err}"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        std::fs::read(&capture).unwrap(),
+        b"DRIVER_KEY",
+        "rejected slash confirmation must write ZERO bytes and never fall back to ordinary Input"
+    );
+    assert_eq!(model.human_input_snapshot().mux_viewer_seq, 1);
+
+    // 2. Uncontested positive control: resume pump, then confirm at the updated watermark.
+    pump_pause_tx.send_replace(false);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(model.human_input_snapshot().mux_viewer_seq, 1);
+    let confirmed = raw_input
+        .checked_slash_command_step_with_hints(
+            "/model default",
+            &hints,
+            nexus_pty::SlashCommandStep::Confirm,
+            &mut || Ok(()),
+        )
+        .await
+        .expect("uncontested slash confirmation must succeed");
+    assert!(confirmed);
+    let confirm_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !std::fs::read(&capture)
+        .map(|b| b == b"DRIVER_KEY\r")
+        .unwrap_or(false)
+    {
+        assert!(
+            std::time::Instant::now() < confirm_deadline,
+            "timed out waiting for uncontested confirmation CR byte in PTY"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    drop(driver);
+    drop(raw_input);
+    drop(model);
+    harness.kill().unwrap();
+}

@@ -12,16 +12,67 @@ import type {
 
 import type { CanonicalProjectionEvent } from "../projection/apply";
 import { callDaemonQuery, type DaemonIpcCaller } from "../daemon/ipc";
+import {
+  formatErrorForLog,
+  sanitizeStatusErrorClass,
+  type SafeStatusErrorClass,
+} from "../store/storageErrors";
+import {
+  countAfterCommitObligations,
+  DEFAULT_AFTER_COMMIT_OBLIGATION_PAGE_SIZE,
+  listAfterCommitObligations,
+  settleAfterCommitObligationByMessageId,
+  type AfterCommitObligationCursor,
+  type AfterCommitObligationRecord,
+  type AfterCommitObligationState,
+} from "../store/repos/afterCommitObligations";
 import { isPlainObject, mergeHookMetadata } from "./merge";
-import { HookAuditStore, type HookReceiptRecord } from "./store";
+import { HookAuditStore, type HookReceiptRecord, type MergeAttemptReservation } from "./store";
+import {
+  HotCacheConsumerRunner,
+  type HotCacheStore,
+} from "../recording/hotCacheSqlite";
 
-export type AfterReceiptStatus = "ignored" | "pending" | "completed";
+const AFTER_RECEIPT_HOTCACHE_LANE = "after-receipt";
+
+const DEFAULT_RETRY_INITIAL_DELAY_MS = 250;
+const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
+const DEFAULT_MAX_MERGE_ATTEMPTS = 20;
+const MAX_MERGE_PROGRESS_ENTRIES = 10_000;
+const DAEMON_RPC_NOT_FOUND_CODE = -32003;
+
+interface MergeProgress {
+  mergeAttempts: number;
+  pendingAbandonReason?: string;
+  pendingAckedAt?: number;
+}
+
+export type AfterReceiptStatus = "ignored" | "pending" | "completed" | "abandoned";
+
+export interface HookReceiptStatus {
+  status: "ok" | "degraded";
+  lastError: SafeStatusErrorClass | null;
+  since: number | null;
+  consecutiveFailures: number;
+  pendingCount: number;
+  abandonedCount: number;
+}
 
 export interface AfterReceiptProcessorOptions {
   execute(request: HookAfterReceiptRequest): Promise<HookAfterReceiptResult>;
   mergeDaemon(request: MessageMetadataMergeRequest): Promise<unknown>;
   now?: () => number;
   generation?: () => string;
+  /** Initial backoff delay in ms for runtime pending-receipt retries. Default: 250. */
+  retryInitialDelayMs?: number;
+  /** Capped maximum backoff delay in ms for runtime pending-receipt retries. Default: 15000. */
+  retryMaxDelayMs?: number;
+  /** Maximum transient daemon-merge attempts before marking a receipt abandoned. Default: 20. */
+  maxMergeAttempts?: number;
+  /** Soft cap for non-essential entries in the in-memory merge settlement cache. Default: 10000. */
+  maxMergeProgressEntries?: number;
+  /** Optional HotCacheStore for raw-first non-blocking after-receipt cursor consumption. */
+  hotCache?: HotCacheStore;
 }
 
 const gatewayCaller: DaemonIpcCaller = {
@@ -43,7 +94,25 @@ export function createDaemonHookMetadataMerger(options: { nexusHome?: string } =
 export class AfterReceiptProcessor {
   readonly #audit: HookAuditStore;
   readonly #now: () => number;
+  readonly #admitted = new Set<Promise<unknown>>();
   readonly #running = new Map<string, Promise<AfterReceiptStatus>>();
+  readonly #mergeProgress = new Map<string, MergeProgress>();
+  readonly #retryInitialDelayMs: number;
+  readonly #retryMaxDelayMs: number;
+  readonly #maxMergeAttempts: number;
+  readonly #maxMergeProgressEntries: number;
+  #retryTimer?: ReturnType<typeof setTimeout>;
+  #retryInFlight?: Promise<number>;
+  #hotCacheConsumer?: HotCacheConsumerRunner;
+  #closed = false;
+  readonly #state: HookReceiptStatus = {
+    status: "ok",
+    lastError: null,
+    since: null,
+    consecutiveFailures: 0,
+    pendingCount: 0,
+    abandonedCount: 0,
+  };
 
   constructor(
     private readonly db: Client,
@@ -51,48 +120,309 @@ export class AfterReceiptProcessor {
   ) {
     this.#audit = new HookAuditStore(db);
     this.#now = options.now ?? Date.now;
+    this.#retryInitialDelayMs = Math.max(
+      1,
+      options.retryInitialDelayMs ?? DEFAULT_RETRY_INITIAL_DELAY_MS,
+    );
+    this.#retryMaxDelayMs = Math.max(
+      this.#retryInitialDelayMs,
+      options.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS,
+    );
+    const configuredMax = options.maxMergeAttempts ?? DEFAULT_MAX_MERGE_ATTEMPTS;
+    this.#maxMergeAttempts = Number.isFinite(configuredMax)
+      ? Math.max(1, Math.trunc(configuredMax))
+      : DEFAULT_MAX_MERGE_ATTEMPTS;
+    const configuredCacheMax = options.maxMergeProgressEntries ?? MAX_MERGE_PROGRESS_ENTRIES;
+    this.#maxMergeProgressEntries = Number.isFinite(configuredCacheMax)
+      ? Math.max(1, Math.trunc(configuredCacheMax))
+      : MAX_MERGE_PROGRESS_ENTRIES;
   }
 
-  async accept(event: CanonicalProjectionEvent): Promise<AfterReceiptStatus> {
-    if (event.kind !== "message.accepted") return "ignored";
+  status(): HookReceiptStatus {
+    return { ...this.#state };
+  }
+
+  /** Start the non-blocking (`blocking: false`) after-receipt HotCache consumer when attached. */
+  async start(): Promise<void> {
+    const hotCache = this.options.hotCache;
+    if (!hotCache || hotCache.isClosed || this.#hotCacheConsumer || this.#closed) return;
+    this.#hotCacheConsumer = new HotCacheConsumerRunner({
+      store: hotCache,
+      spec: {
+        id: "after-receipt",
+        blocking: false,
+        lanes: (laneKey) => laneKey === AFTER_RECEIPT_HOTCACHE_LANE,
+      },
+      flushIntervalMs: 0,
+      onBatch: async ({ rows }) => {
+        for (const row of rows) {
+          if (this.#closed) return;
+          let parsed: { messageId?: string; invocationId?: string; original?: HookMessage };
+          try {
+            parsed = JSON.parse(row.payload.toString("utf8"));
+          } catch {
+            continue;
+          }
+          if (!parsed.messageId || !parsed.invocationId || !parsed.original) continue;
+          const task = this.#acceptAdmitted(parsed.messageId, parsed.invocationId, parsed.original);
+          this.#admitted.add(task);
+          void task.then(
+            () => this.#admitted.delete(task),
+            () => this.#admitted.delete(task),
+          );
+          await task;
+        }
+      },
+    });
+    await this.#hotCacheConsumer.start();
+  }
+
+  accept(event: CanonicalProjectionEvent): Promise<AfterReceiptStatus> {
+    if (event.kind !== "message.accepted") return Promise.resolve("ignored");
+    if (this.#closed) return Promise.reject(new Error("after_receipt processor is closed"));
     const messageId = requiredString(event.payload, "messageId");
     const invocationId = receiptInvocationId(event.eventId, messageId);
     const original = projectionMessage(event.payload);
-    await this.#audit.beginEvaluation({
-      evaluationId: invocationId,
-      messageId,
-      event: "after_receipt",
-      registryGeneration: this.options.generation?.() ?? "projection-v1",
-      originalMessage: original,
-      startedAt: this.#now(),
-    });
-    await this.#audit.claimReceipt(messageId, invocationId, this.#now());
-    return this.#exclusive(messageId, () => this.#process(messageId));
+    const hotCache = this.options.hotCache;
+    if (hotCache && !hotCache.isClosed && this.#hotCacheConsumer) {
+      hotCache.append({
+        laneKey: AFTER_RECEIPT_HOTCACHE_LANE,
+        eventKind: "after_receipt",
+        invocationId,
+        payload: { messageId, invocationId, original },
+      });
+      return Promise.resolve("pending");
+    }
+    // Register admitted work synchronously before the first await so close() owns and joins
+    // the evaluation/claim prefix as well as active hook execution.
+    const task = this.#acceptAdmitted(messageId, invocationId, original);
+    this.#admitted.add(task);
+    void task.then(
+      () => this.#admitted.delete(task),
+      () => this.#admitted.delete(task),
+    );
+    return task;
+  }
+
+  async #acceptAdmitted(
+    messageId: string,
+    invocationId: string,
+    original: HookMessage,
+  ): Promise<AfterReceiptStatus> {
+    try {
+      await this.#audit.beginEvaluation({
+        evaluationId: invocationId,
+        messageId,
+        event: "after_receipt",
+        registryGeneration: this.options.generation?.() ?? "projection-v1",
+        originalMessage: original,
+        startedAt: this.#now(),
+      });
+      await this.#audit.claimReceipt(messageId, invocationId, this.#now());
+    } catch (error) {
+      this.#recordFailure(error, "hook_receipt_error", "accept.claim", messageId);
+      this.#scheduleRetry();
+      throw error;
+    }
+    // Durable ownership has transferred to hook_pipeline_evaluations + hook_receipt_completion;
+    // settle any matching durable projection after-commit obligation (best-effort; idempotent).
+    await this.#safeSettleAfterCommitObligation(messageId);
+    if (this.#closed) {
+      await this.#refreshCounts(1);
+      return "pending";
+    }
+    let status: AfterReceiptStatus;
+    try {
+      status = await this.#exclusive(messageId, () => this.#process(messageId));
+    } catch (error) {
+      this.#recordFailure(error, "hook_receipt_error", "accept.process", messageId);
+      await this.#refreshCounts(1);
+      this.#scheduleRetry();
+      throw error;
+    }
+    if (status === "pending") {
+      await this.#refreshCounts(1);
+      this.#scheduleRetry();
+    } else if (status === "completed" || status === "abandoned") {
+      await this.#refreshAfterTerminal(status === "abandoned");
+    }
+    return status;
   }
 
   async retryPending(): Promise<number> {
+    return this.#triggerRetryPass(true);
+  }
+
+  #triggerRetryPass(includeFailedObligations: boolean): Promise<number> {
+    if (this.#closed) return Promise.resolve(0);
+    if (this.#retryInFlight) return this.#retryInFlight;
+    const run = this.#runRetryPass(includeFailedObligations).finally(() => {
+      if (this.#retryInFlight === run) this.#retryInFlight = undefined;
+    });
+    this.#retryInFlight = run;
+    return run;
+  }
+
+  async #runRetryPass(includeFailedObligations: boolean): Promise<number> {
+    const obligationStates: readonly AfterCommitObligationState[] = includeFailedObligations
+      ? ["pending", "failed"]
+      : ["pending"];
+    const pageSize = DEFAULT_AFTER_COMMIT_OBLIGATION_PAGE_SIZE;
     let completed = 0;
-    for (const receipt of await this.#audit.pendingReceipts()) {
-      if (await this.#exclusive(receipt.messageId, () => this.#process(receipt.messageId)) === "completed") {
-        completed += 1;
+    let hadFailure = false;
+    const handledMessages = new Set<string>();
+    let cursor: AfterCommitObligationCursor | undefined;
+
+    for (;;) {
+      if (this.#closed) return completed;
+      let page: AfterCommitObligationRecord[];
+      try {
+        page = await listAfterCommitObligations(this.db, {
+          states: obligationStates,
+          kind: "message.accepted",
+          limit: pageSize,
+          after: cursor,
+        });
+      } catch (error) {
+        this.#recordFailure(error, "hook_receipt_error", "retry.obligations");
+        this.#scheduleRetry();
+        return completed;
       }
+      if (page.length === 0) break;
+
+      for (const obligation of page) {
+        if (this.#closed) return completed;
+        if (obligation.messageId) handledMessages.add(obligation.messageId);
+        try {
+          const result = await this.accept(obligation.event);
+          if (result === "completed") completed += 1;
+          else if (result === "pending") hadFailure = true;
+        } catch {
+          // accept() already recorded diagnostics and scheduled retry as appropriate.
+          hadFailure = true;
+        }
+      }
+
+      if (page.length < pageSize) break;
+      const last = page[page.length - 1]!;
+      cursor = {
+        createdAt: last.createdAt,
+        seq: last.seq,
+        eventId: last.eventId,
+      };
+    }
+
+    let pending: HookReceiptRecord[];
+    try {
+      pending = await this.#audit.pendingReceipts();
+    } catch (error) {
+      this.#recordFailure(error, "hook_receipt_error");
+      this.#scheduleRetry();
+      return completed;
+    }
+    for (const receipt of pending) {
+      if (this.#closed) return completed;
+      if (handledMessages.has(receipt.messageId)) continue;
+      try {
+        const result = await this.#exclusive(receipt.messageId, () => this.#process(receipt.messageId));
+        if (result === "completed") completed += 1;
+        else if (result === "pending") hadFailure = true;
+      } catch (error) {
+        hadFailure = true;
+        this.#recordFailure(error, "hook_receipt_error");
+      }
+    }
+    if (this.#closed) return completed;
+    try {
+      const [remaining, abandonedCount, remainingPendingObligations, remainingFailedObligations] =
+        await Promise.all([
+          this.#audit.pendingReceipts(),
+          this.#audit.abandonedReceiptCount(),
+          countAfterCommitObligations(this.db, {
+            states: ["pending"],
+            kind: "message.accepted",
+          }),
+          countAfterCommitObligations(this.db, {
+            states: ["failed"],
+            kind: "message.accepted",
+          }),
+        ]);
+      const totalUnsettled =
+        remaining.length + remainingPendingObligations + remainingFailedObligations;
+      this.#state.pendingCount = totalUnsettled;
+      this.#state.abandonedCount = abandonedCount;
+      if (totalUnsettled === 0 && !hadFailure) {
+        this.#clearDegraded();
+      } else if (totalUnsettled > 0) {
+        if (this.#state.status !== "degraded") {
+          this.#state.status = "degraded";
+          this.#state.lastError ??= "hook_receipt_error";
+          this.#state.since ??= this.#now();
+          this.#state.consecutiveFailures = Math.max(1, this.#state.consecutiveFailures);
+        }
+        if (remaining.length > 0 || remainingPendingObligations > 0) {
+          this.#scheduleRetry();
+        }
+      }
+    } catch (error) {
+      this.#recordFailure(error, "hook_receipt_error");
+      this.#scheduleRetry();
     }
     return completed;
   }
 
   async settled(): Promise<void> {
-    await Promise.allSettled([...this.#running.values()]);
+    if (this.#hotCacheConsumer) {
+      await this.#hotCacheConsumer.drain().catch(() => undefined);
+    }
+    while (
+      this.#admitted.size > 0
+      || this.#running.size > 0
+      || this.#retryInFlight !== undefined
+    ) {
+      await Promise.allSettled([
+        ...this.#admitted,
+        ...this.#running.values(),
+        ...(this.#retryInFlight ? [this.#retryInFlight] : []),
+      ]);
+    }
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    if (this.#retryTimer) {
+      clearTimeout(this.#retryTimer);
+      this.#retryTimer = undefined;
+    }
+    if (this.#hotCacheConsumer) {
+      await this.#hotCacheConsumer.stop().catch(() => undefined);
+      this.#hotCacheConsumer = undefined;
+    }
+    await this.settled();
+    this.#mergeProgress.clear();
   }
 
   async #process(messageId: string): Promise<AfterReceiptStatus> {
+    if (this.#closed) return "pending";
     const receipt = await this.#audit.receipt(messageId);
-    if (!receipt) return "ignored";
-    if (receipt.state === "completed") return "completed";
+    if (!receipt) {
+      this.#mergeProgress.delete(messageId);
+      return "ignored";
+    }
+    if (receipt.state === "completed") {
+      this.#mergeProgress.delete(messageId);
+      return "completed";
+    }
+    if (receipt.state === "abandoned") {
+      this.#mergeProgress.delete(messageId);
+      return "abandoned";
+    }
     if (receipt.state === "merge_pending") return this.#mergeDaemon(receipt);
 
     const evaluation = await this.#audit.evaluation(messageId, "after_receipt");
     if (!evaluation) {
-      await this.#audit.failReceipt(messageId, "after_receipt evaluation is missing");
+      await this.#safeFailReceipt(messageId, "after_receipt evaluation is missing");
+      this.#recordFailure(new Error("after_receipt evaluation is missing"), "hook_receipt_error");
       return "pending";
     }
     await this.#audit.startReceiptAttempt(messageId);
@@ -110,7 +440,8 @@ export class AfterReceiptProcessor {
       }
     } catch (error) {
       const message = errorMessage(error);
-      await this.#audit.failReceipt(messageId, message);
+      this.#recordFailure(error, "hook_receipt_error");
+      await this.#safeFailReceipt(messageId, message);
       return "pending";
     }
 
@@ -119,7 +450,8 @@ export class AfterReceiptProcessor {
     try {
       await this.#completeGatewayMetadata(messageId, patch, executedBy);
     } catch (error) {
-      await this.#audit.failReceipt(messageId, errorMessage(error));
+      this.#recordFailure(error, "hook_receipt_error");
+      await this.#safeFailReceipt(messageId, errorMessage(error));
       return "pending";
     }
     const completed = await this.#audit.receipt(messageId);
@@ -165,21 +497,363 @@ export class AfterReceiptProcessor {
 
   async #mergeDaemon(receipt: HookReceiptRecord): Promise<AfterReceiptStatus> {
     if (!receipt.metadataPatch) {
-      await this.#audit.failReceipt(receipt.messageId, "after_receipt metadata patch is missing");
+      await this.#safeFailReceipt(receipt.messageId, "after_receipt metadata patch is missing");
+      this.#recordFailure(new Error("after_receipt metadata patch is missing"), "hook_merge_error");
       return "pending";
     }
+    const progress = this.#mergeProgress.get(receipt.messageId);
+    const priorMergeAttempts = Math.max(receipt.mergeAttempts, progress?.mergeAttempts ?? 0);
+
+    // If a prior merge RPC already succeeded and only the durable ack failed with transient
+    // storage contention, finish durable ack without making another daemon RPC.
+    if (progress?.pendingAckedAt !== undefined) {
+      const persisted = await this.#safeAcknowledgeReceiptMerge(
+        receipt.messageId,
+        progress.pendingAckedAt,
+        priorMergeAttempts,
+      );
+      if (!persisted) return "pending";
+      this.#mergeProgress.delete(receipt.messageId);
+      return "completed";
+    }
+
+    // Strict RPC cap invariant: if this receipt already hit terminal abandon or exhausted its
+    // durable merge budget, NEVER invoke mergeDaemon again — only retry the durable abandon transition.
+    if (progress?.pendingAbandonReason !== undefined || priorMergeAttempts >= this.#maxMergeAttempts) {
+      const reason =
+        progress?.pendingAbandonReason
+        ?? `merge_retry_exhausted: hook_merge_error (attempts=${priorMergeAttempts})`;
+      this.#setMergeProgress(receipt.messageId, {
+        mergeAttempts: priorMergeAttempts,
+        pendingAbandonReason: reason,
+      });
+      const persisted = await this.#safeAbandonReceiptMerge(
+        receipt.messageId,
+        reason,
+        priorMergeAttempts,
+      );
+      if (!persisted) return "pending";
+      this.#mergeProgress.delete(receipt.messageId);
+      process.stderr.write(
+        `[gateway:hooks:receipt] abandoned merge after ${priorMergeAttempts} attempts: ${formatErrorForLog(
+          new Error(reason),
+          {
+            component: "hooks.receipt",
+            operation: "merge.abandon_deferred",
+            entityId: receipt.messageId,
+            fallbackClass: "hook_merge_error",
+          },
+        )}\n`,
+      );
+      return "abandoned";
+    }
+
+    // Durable pre-dispatch budget reservation: increment merge_attempts in SQLite BEFORE
+    // issuing the native merge RPC so the budget survives post-response checkpoint failures
+    // AND clean processor replacements. If reservation cannot persist (e.g. SQLITE_BUSY),
+    // NEVER issue an unaccounted RPC.
+    const reservation = await this.#safeReserveReceiptMergeAttempt(
+      receipt.messageId,
+      this.#maxMergeAttempts,
+    );
+    if (!reservation) return "pending";
+    if (!reservation.admitted) {
+      if (reservation.state === "completed") {
+        this.#mergeProgress.delete(receipt.messageId);
+        return "completed";
+      }
+      if (reservation.state === "abandoned") {
+        this.#mergeProgress.delete(receipt.messageId);
+        return "abandoned";
+      }
+      if (
+        reservation.state === "merge_pending"
+        && reservation.mergeAttempts >= this.#maxMergeAttempts
+      ) {
+        const reason = `merge_retry_exhausted: hook_merge_error (attempts=${reservation.mergeAttempts})`;
+        this.#setMergeProgress(receipt.messageId, {
+          mergeAttempts: reservation.mergeAttempts,
+          pendingAbandonReason: reason,
+        });
+        const persisted = await this.#safeAbandonReceiptMerge(
+          receipt.messageId,
+          reason,
+          reservation.mergeAttempts,
+        );
+        if (!persisted) return "pending";
+        this.#mergeProgress.delete(receipt.messageId);
+        return "abandoned";
+      }
+      return "pending";
+    }
+
+    const nextMergeAttempts = reservation.mergeAttempts;
+
     try {
       await this.options.mergeDaemon({
         messageId: receipt.messageId,
         invocationId: receipt.invocationId,
         metadata: receipt.metadataPatch,
       });
-      await this.#audit.acknowledgeReceiptMerge(receipt.messageId, this.#now());
-      return "completed";
     } catch (error) {
-      await this.#audit.failReceiptMerge(receipt.messageId, errorMessage(error));
+      if (isTerminalMessageNotFoundError(error, receipt.messageId)) {
+        const reason = `message_not_found: message:${safeReasonId(receipt.messageId)}`;
+        this.#setMergeProgress(receipt.messageId, {
+          mergeAttempts: nextMergeAttempts,
+          pendingAbandonReason: reason,
+        });
+        const persisted = await this.#safeAbandonReceiptMerge(
+          receipt.messageId,
+          reason,
+          nextMergeAttempts,
+        );
+        if (!persisted) return "pending";
+        this.#mergeProgress.delete(receipt.messageId);
+        process.stderr.write(
+          `[gateway:hooks:receipt] abandoned permanent not-found merge: ${formatErrorForLog(error, {
+            component: "hooks.receipt",
+            operation: "merge.abandon_not_found",
+            entityId: receipt.messageId,
+            fallbackClass: "hook_merge_error",
+          })}\n`,
+        );
+        return "abandoned";
+      }
+      if (nextMergeAttempts >= this.#maxMergeAttempts) {
+        const errorClass = sanitizeStatusErrorClass(error, "hook_merge_error");
+        const reason = `merge_retry_exhausted: ${errorClass} (attempts=${nextMergeAttempts})`;
+        this.#setMergeProgress(receipt.messageId, {
+          mergeAttempts: nextMergeAttempts,
+          pendingAbandonReason: reason,
+        });
+        const persisted = await this.#safeAbandonReceiptMerge(
+          receipt.messageId,
+          reason,
+          nextMergeAttempts,
+        );
+        if (!persisted) return "pending";
+        this.#mergeProgress.delete(receipt.messageId);
+        process.stderr.write(
+          `[gateway:hooks:receipt] abandoned merge after ${nextMergeAttempts} attempts: ${formatErrorForLog(error, {
+            component: "hooks.receipt",
+            operation: "merge.abandon_exhausted",
+            entityId: receipt.messageId,
+            fallbackClass: "hook_merge_error",
+          })}\n`,
+        );
+        return "abandoned";
+      }
+      this.#recordFailure(error, "hook_merge_error", "merge", receipt.messageId);
+      await this.#safeFailReceiptMerge(receipt.messageId, errorMessage(error), nextMergeAttempts);
       return "pending";
     }
+
+    const ackedAt = this.#now();
+    const persisted = await this.#safeAcknowledgeReceiptMerge(
+      receipt.messageId,
+      ackedAt,
+      nextMergeAttempts,
+    );
+    if (!persisted) {
+      this.#setMergeProgress(receipt.messageId, {
+        mergeAttempts: nextMergeAttempts,
+        pendingAckedAt: ackedAt,
+      });
+      return "pending";
+    }
+    this.#mergeProgress.delete(receipt.messageId);
+    return "completed";
+  }
+
+  #setMergeProgress(messageId: string, progress: MergeProgress): void {
+    if (!this.#mergeProgress.has(messageId) && this.#mergeProgress.size >= this.#maxMergeProgressEntries) {
+      for (const [key, entry] of this.#mergeProgress) {
+        if (entry.pendingAbandonReason === undefined && entry.pendingAckedAt === undefined) {
+          this.#mergeProgress.delete(key);
+          break;
+        }
+      }
+      // NEVER evict an entry that is the sole owner of an unpersisted successful-merge ACK
+      // or pending terminal abandon transition; it is cleared once SQLite persists it.
+    }
+    this.#mergeProgress.set(messageId, progress);
+  }
+
+  async #safeReserveReceiptMergeAttempt(
+    messageId: string,
+    maxMergeAttempts: number,
+  ): Promise<MergeAttemptReservation | null> {
+    try {
+      return await this.#audit.reserveReceiptMergeAttempt(messageId, maxMergeAttempts);
+    } catch (error) {
+      this.#recordFailure(error, "hook_merge_error", "merge.reserve", messageId);
+      return null;
+    }
+  }
+
+  async #safeFailReceipt(messageId: string, message: string): Promise<void> {
+    try {
+      await this.#audit.failReceipt(messageId, message);
+    } catch (secondaryError) {
+      process.stderr.write(
+        `[gateway:hooks:receipt] persist receipt failure: ${formatErrorForLog(secondaryError, {
+          component: "hooks.receipt",
+          operation: "failReceipt",
+          entityId: messageId,
+          fallbackClass: "hook_receipt_error",
+        })}\n`,
+      );
+    }
+  }
+
+  async #safeFailReceiptMerge(
+    messageId: string,
+    message: string,
+    mergeAttempts?: number,
+  ): Promise<void> {
+    try {
+      await this.#audit.failReceiptMerge(messageId, message, mergeAttempts);
+    } catch (secondaryError) {
+      process.stderr.write(
+        `[gateway:hooks:receipt] persist merge failure: ${formatErrorForLog(secondaryError, {
+          component: "hooks.receipt",
+          operation: "failReceiptMerge",
+          entityId: messageId,
+          fallbackClass: "hook_merge_error",
+        })}\n`,
+      );
+    }
+  }
+
+  async #safeAbandonReceiptMerge(
+    messageId: string,
+    reason: string,
+    mergeAttempts: number,
+  ): Promise<boolean> {
+    try {
+      await this.#audit.abandonReceiptMerge(messageId, reason, mergeAttempts);
+      return true;
+    } catch (secondaryError) {
+      this.#recordFailure(secondaryError, "hook_merge_error", "abandonReceiptMerge", messageId);
+      return false;
+    }
+  }
+
+  async #safeSettleAfterCommitObligation(messageId: string): Promise<void> {
+    try {
+      await settleAfterCommitObligationByMessageId(this.db, messageId);
+    } catch (secondaryError) {
+      process.stderr.write(
+        `[gateway:hooks:receipt] settle projection obligation: ${formatErrorForLog(secondaryError, {
+          component: "hooks.receipt",
+          operation: "settleObligation",
+          entityId: messageId,
+          fallbackClass: "hook_receipt_error",
+        })}\n`,
+      );
+    }
+  }
+
+  async #safeAcknowledgeReceiptMerge(
+    messageId: string,
+    acknowledgedAt: number,
+    mergeAttempts: number,
+  ): Promise<boolean> {
+    try {
+      await this.#audit.acknowledgeReceiptMerge(messageId, acknowledgedAt, mergeAttempts);
+      return true;
+    } catch (secondaryError) {
+      this.#recordFailure(secondaryError, "hook_merge_error", "acknowledgeReceiptMerge", messageId);
+      return false;
+    }
+  }
+
+  #recordFailure(
+    error: unknown,
+    fallback: SafeStatusErrorClass,
+    operation = "process",
+    entityId?: string,
+  ): void {
+    const shortClass = sanitizeStatusErrorClass(error, fallback);
+    this.#state.status = "degraded";
+    this.#state.lastError = shortClass;
+    this.#state.since ??= this.#now();
+    this.#state.consecutiveFailures += 1;
+    process.stderr.write(
+      `[gateway:hooks:receipt] degraded (attempt ${this.#state.consecutiveFailures}): ${formatErrorForLog(error, {
+        component: "hooks.receipt",
+        operation,
+        ...(entityId ? { entityId } : {}),
+        fallbackClass: fallback,
+      })}\n`,
+    );
+  }
+
+  #clearDegraded(): void {
+    this.#state.status = "ok";
+    this.#state.lastError = null;
+    this.#state.since = null;
+    this.#state.consecutiveFailures = 0;
+    this.#state.pendingCount = 0;
+    if (this.#retryTimer) {
+      clearTimeout(this.#retryTimer);
+      this.#retryTimer = undefined;
+    }
+  }
+
+  async #refreshCounts(minPending: number): Promise<void> {
+    try {
+      const [pending, abandonedCount] = await Promise.all([
+        this.#audit.pendingReceipts(),
+        this.#audit.abandonedReceiptCount(),
+      ]);
+      this.#state.pendingCount = Math.max(minPending, pending.length);
+      this.#state.abandonedCount = abandonedCount;
+    } catch {
+      this.#state.pendingCount = Math.max(minPending, this.#state.pendingCount);
+    }
+  }
+
+  async #refreshAfterTerminal(abandoned: boolean): Promise<void> {
+    if (!abandoned && this.#state.status === "ok" && this.#state.pendingCount === 0) return;
+    try {
+      const [pending, abandonedCount, pendingObligations, failedObligations] = await Promise.all([
+        this.#audit.pendingReceipts(),
+        this.#audit.abandonedReceiptCount(),
+        countAfterCommitObligations(this.db, {
+          states: ["pending"],
+          kind: "message.accepted",
+        }),
+        countAfterCommitObligations(this.db, {
+          states: ["failed"],
+          kind: "message.accepted",
+        }),
+      ]);
+      const totalUnsettled = pending.length + pendingObligations + failedObligations;
+      this.#state.pendingCount = totalUnsettled;
+      this.#state.abandonedCount = abandonedCount;
+      if (totalUnsettled === 0) this.#clearDegraded();
+    } catch {
+      // Leave current state intact; next retry pass will refresh.
+    }
+  }
+
+  #scheduleRetry(): void {
+    if (this.#closed || this.#retryTimer) return;
+    const exponent = Math.min(Math.max(0, this.#state.consecutiveFailures - 1), 20);
+    const delay = Math.min(
+      this.#retryInitialDelayMs * (2 ** exponent),
+      this.#retryMaxDelayMs,
+    );
+    this.#retryTimer = setTimeout(() => {
+      this.#retryTimer = undefined;
+      if (this.#closed || (this.db as { closed?: boolean }).closed) return;
+      void this.#triggerRetryPass(false).catch((error) => {
+        this.#recordFailure(error, "hook_receipt_error");
+        this.#scheduleRetry();
+      });
+    }, delay);
+    this.#retryTimer.unref?.();
   }
 
   #exclusive(messageId: string, run: () => Promise<AfterReceiptStatus>): Promise<AfterReceiptStatus> {
@@ -299,4 +973,28 @@ function firstString(...values: unknown[]): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Match ONLY the daemon's exact terminal missing-message error for this receipt's
+ * messageId (`NexusError::NotFound("message:<id>")`, RPC code -32003). Generic
+ * "not found", mismatched message IDs, wrong RPC/SQLite/POSIX codes, and transport
+ * errors stay transient.
+ */
+function isTerminalMessageNotFoundError(error: unknown, messageId: string): boolean {
+  if (!messageId) return false;
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    if (code !== undefined && code !== DAEMON_RPC_NOT_FOUND_CODE) {
+      return false;
+    }
+  }
+  const message = errorMessage(error).trim();
+  const prefix = "not found:";
+  if (!message.toLowerCase().startsWith(prefix)) return false;
+  return message.slice(prefix.length).trim() === `message:${messageId}`;
+}
+
+function safeReasonId(value: string): string {
+  return value.replace(/[^A-Za-z0-9_.:/-]/g, "").slice(0, 96);
 }

@@ -35,6 +35,8 @@ export type ModelReportBackend = string;
  */
 export type NotifyTarget = NotifyTargetWire;
 
+export type ProcessingProgramResult = ProcessingProgramResultWire;
+
 /**
  * A command-envelope request id — a number or a string (the two id forms JSON-RPC allows).
  * `#[serde(untagged)]` so it serializes as a bare `7` or `"abc"` on the wire.
@@ -152,6 +154,44 @@ export interface AckResponse {
 /** Bulk ack (threads): ack all listed in one call. */
 export interface AckThreadsRequest {
 	messageIds: MessageId[];
+}
+
+/** How a pending hook decision was resolved. */
+export enum DecisionResolvedBy {
+	Tui = "tui",
+	Lens = "lens",
+	Policy = "policy",
+	Timeout = "timeout",
+	Cancelled = "cancelled",
+	/** The native harness resolved the question with unknown cause. */
+	Native = "native",
+}
+
+/** Body-free diagnostics from a native question resolution. */
+export interface NativeResolutionEvidence {
+	trackerContinuous: boolean;
+	/** Absent (or null) when the input history for the full ask-to-resolve interval is unavailable. */
+	keyInputAfterAsk?: boolean | null;
+	/**
+	 * Whether the native resolution reported an empty answers map; absent (or null) when it
+	 * reported none (the standard `serverRequest/resolved` notification carries only IDs).
+	 */
+	emptyAnswers?: boolean | null;
+	elapsedMs: number;
+}
+
+/** Settlement payload of `acp.request.settled` and its durable tombstone. */
+export interface AcpRequestSettledEvent {
+	requestId: string;
+	agentId: string;
+	sessionId: string;
+	runtimeId: string;
+	/** `settled`, `dismissed`, `expired`, or `delivery_unknown`. */
+	state: string;
+	resolvedBy: DecisionResolvedBy;
+	selectedOptionId?: string;
+	settledAtMs: number;
+	nativeEvidence?: NativeResolutionEvidence;
 }
 
 /**
@@ -302,6 +342,8 @@ export enum Presence {
 	Online = "online",
 	Busy = "busy",
 	Offline = "offline",
+	NeedsSetup = "needs_setup",
+	NotResponding = "not_responding",
 }
 
 export enum TokenUsageScope {
@@ -417,6 +459,63 @@ export interface RuntimeModelReport {
 	telemetry?: RuntimeTelemetryReport;
 }
 
+/** Daemon-owned supervision state, independent of harness presence and model evidence. */
+export enum RuntimeSupervisionState {
+	Watching = "watching",
+	Restarting = "restarting",
+	Backoff = "backoff",
+	Capped = "capped",
+	Disabled = "disabled",
+}
+
+/** Closed public diagnostics for supervision; never arbitrary subprocess error text. */
+export enum RuntimeSupervisionReason {
+	UnexpectedExit = "unexpected_exit",
+	Crash = "crash",
+	ReviveFailed = "revive_failed",
+	DaemonRestart = "daemon_restart",
+	OperatorStop = "operator_stop",
+	RetryLimit = "retry_limit",
+	NeedsSetup = "needs_setup",
+	InvalidResume = "invalid_resume",
+	AgentDisabled = "agent_disabled",
+	DisabledByConfig = "disabled_by_config",
+	Replaced = "replaced",
+}
+
+/**
+ * Bounded observation of the daemon's durable supervision episode, not restart authority.
+ * Attempt counters and retry times are reported by the daemon, never inferred by clients.
+ */
+export interface RuntimeSupervisionReport {
+	revision: number;
+	state: RuntimeSupervisionState;
+	restartAttempts: number;
+	attemptLimit: number;
+	updatedAtMs: number;
+	nextRetryAtMs?: number;
+	reason?: RuntimeSupervisionReason;
+}
+
+/** Backing runtime family of a tracked child subagent or worker. */
+export enum RuntimeSubagentKind {
+	ClaudeSubagent = "claude_subagent",
+	CodexThread = "codex_thread",
+	CodexExec = "codex_exec",
+	AgySubagent = "agy_subagent",
+}
+
+/** Live subagent or spawned worker currently attached to a runtime. */
+export interface RuntimeSubagentSummary {
+	id: string;
+	who: string;
+	kind: RuntimeSubagentKind;
+	task?: string;
+	startedAt: number;
+	model?: string;
+	live: boolean;
+}
+
 /** Runtime summary for the current process/session representing a durable agent. */
 export interface AgentRuntimeSummary {
 	/** The disposable runtime id. In the first pass this is the Nexus `SessionId`. */
@@ -432,6 +531,10 @@ export interface AgentRuntimeSummary {
 	lastHeartbeat?: number;
 	/** Independent native model evidence, absent until a model observer publishes a report. */
 	modelReport?: RuntimeModelReport;
+	/** Independent daemon supervision evidence; absent on unreported/unmanaged runtimes. */
+	supervisionReport?: RuntimeSupervisionReport;
+	/** Live subagents and worker processes attributed to this active runtime. */
+	subagents?: RuntimeSubagentSummary[];
 }
 
 /** One durable agent identity with its current runtime snapshot when available. */
@@ -849,6 +952,8 @@ export interface CommandQueueEntry {
 	errorCode?: number;
 	/** Computed by the read authority from the authenticated requester and stored caller. */
 	correlationOwned?: boolean;
+	/** The harness has admitted the text into its own queue. The matching user-input event is separate. */
+	nativeQueued?: boolean;
 }
 
 /** Atomic pending-queue mutation selected by the UI. */
@@ -953,6 +1058,8 @@ export interface CommandQueueTransition {
 	mode: string;
 	revision: number;
 	correlationOwned?: boolean;
+	/** The harness has admitted the text into its own queue. The matching user-input event is separate. */
+	nativeQueued?: boolean;
 }
 
 /**
@@ -984,6 +1091,18 @@ export interface ConsumeRequest {
 	timeoutMs?: number;
 	/** Cap on messages drained in one drop (None = DRAIN_LIMIT). */
 	max?: number;
+}
+
+export enum CoreProcessingDispositionKind {
+	Stored = "stored",
+	NativeAccepted = "native_accepted",
+	Rejected = "rejected",
+}
+
+/** Produced by Core, never by a Python content handler. Receipts are destination-specific. */
+export interface CoreProcessingDisposition {
+	kind: CoreProcessingDispositionKind;
+	receipt: Record<string, unknown>;
 }
 
 /** `nexus thread new <name>` — create a named thread, optional initial members. */
@@ -1061,9 +1180,25 @@ export interface DaemonIpcResponse {
 	error?: RpcError;
 }
 
+/** Conflict or detached response for an offer without a live target. */
+export interface DecisionAlreadySettled {
+	error: string;
+	requestId: string;
+	state: string;
+	resolvedBy: DecisionResolvedBy;
+	settledAtMs: number;
+	nativeEvidence?: NativeResolutionEvidence;
+}
+
 /** `nexus thread delete <name>` — remove a thread registry and its memberships. */
 export interface DeleteThreadRequest {
 	name: string;
+	/**
+	 * Optional durable thread identity fence. When supplied, deletion succeeds only if the named
+	 * thread currently has this exact `thread_id`; otherwise the write fails with `CONFLICT`
+	 * (HTTP 409) and performs zero mutations.
+	 */
+	expectedThreadId?: string;
 }
 
 /** Developer event classes for [`DeveloperEventEnvelope`]. */
@@ -1216,6 +1351,7 @@ export interface GatewayProjectionAck {
 export enum GatewayProjectionKind {
 	IdentityUpserted = "identity.upserted",
 	IdentityRemoved = "identity.removed",
+	IdentityMetadataUpdated = "identity.metadata.updated",
 	RuntimeUpserted = "runtime.upserted",
 	RuntimeStopped = "runtime.stopped",
 	ThreadDeclared = "thread.declared",
@@ -1226,6 +1362,8 @@ export enum GatewayProjectionKind {
 	DeliverySettled = "delivery.settled",
 	NotificationEmitted = "notification.emitted",
 	PresenceChanged = "presence.changed",
+	RuntimeSubagentsChanged = "runtime.subagents.changed",
+	RuntimeSupervisionChanged = "runtime.supervision.changed",
 }
 
 /**
@@ -1451,6 +1589,13 @@ export interface InterruptRequest {
 /** Response emitted only after the adapter accepted the interrupt. */
 export interface InterruptResponse {
 	interrupted: boolean;
+	/**
+	 * Set to `Some(true)` when Nexus held the interrupt (e.g. agent idle or repeat cooldown)
+	 * to avoid terminating the vendor CLI process.
+	 */
+	held?: boolean;
+	/** Machine-readable reason when `held == Some(true)` (e.g. `"idle"`, `"repeat_cooldown"`). */
+	reason?: string;
 	/** Actual runtime binding selected by the router. */
 	sessionId?: SessionId;
 }
@@ -1508,6 +1653,8 @@ export interface MemberSummary {
 	 * `transport_unreachable` | `operator_fossil_sweep`).
 	 */
 	deadReason?: string;
+	/** Live subagents and worker processes attributed to this member's active runtime. */
+	subagents?: RuntimeSubagentSummary[];
 }
 
 /** `GET /members` / `nexus members` response. */
@@ -1589,16 +1736,23 @@ export interface MetadataGetRequest {
 export interface MetadataResponse {
 	entity: MetadataEntityKind;
 	id: string;
+	agentId?: string;
 	metadata: any;
+	revision?: number;
+	etag?: string;
 }
 
-/** Set/replace the metadata bag for one project-scoped entity. */
+/** Set, replace, or merge-patch the metadata bag for one globally stable entity. */
 export interface MetadataSetRequest {
 	entity: MetadataEntityKind;
 	/** Entity id. For threads and agents this may be the public name; messages/sessions use ids. */
 	id: string;
-	/** Opaque JSON payload. Nexus stores and returns it without interpreting its shape. */
+	/** Opaque JSON payload. For agents this is an RFC 7396 JSON Merge Patch by default unless `replace` is `true`. */
 	metadata: any;
+	/** Optional optimistic concurrency revision fence (`If-Match` / `expectedRevision`). */
+	expectedRevision?: number;
+	/** Optional full-replace opt-in; agent metadata writes default to RFC 7396 JSON Merge Patch when omitted or `false`. */
+	replace?: boolean;
 }
 
 /**
@@ -1679,6 +1833,184 @@ export interface NotifySendRequest {
 	idempotencyKey?: string;
 }
 
+export enum ProcessingProtocol {
+	V1 = "nexus.processing/v1",
+}
+
+export enum ProcessingEvent {
+	Input = "agent.input",
+	Output = "agent.output",
+}
+
+export interface ProcessingBinding {
+	agentId: string;
+	runtimeId: string;
+	sessionId: string;
+}
+
+/**
+ * What kind of ACP activity an `agent.update` carries — 1:1 with the renderable ACP
+ * `session/update` variants the daemon forwards (the full-stream pass-through). The UI interprets
+ * the loosely-typed `data` payload per `kind`.
+ *
+ * snake_case on the wire: `text` / `thinking` / `tool_call` / `plan` / `commands`.
+ */
+export enum AgentUpdateKind {
+	/** A streamed chunk of the agent's reply text (`AgentMessageChunk`). `data`: `{"text": …}`. */
+	Text = "text",
+	/** A streamed chunk of the agent's internal reasoning (`AgentThoughtChunk`). `data`: `{"text": …}`. */
+	Thinking = "thinking",
+	/**
+	 * A tool call started or updated (`ToolCall` / `ToolCallUpdate`). `data`: a [`ToolCallData`]
+	 * value (C-TOOL v1, docs/tool-call-contract.md); the UI merges successive updates by `id`.
+	 */
+	ToolCall = "tool_call",
+	/** The agent's execution plan (`Plan`). `data`: `{"entries": […]}`. */
+	Plan = "plan",
+	/**
+	 * The harness's own advertised slash commands (`AvailableCommandsUpdate`). `data`:
+	 * `{"commands": [{name, description}, …]}`.
+	 */
+	Commands = "commands",
+	/**
+	 * A user-role turn the harness received, echoed back by ACP as `UserMessageChunk`. `data`:
+	 * `{"text": …}`. This is the operator's own typed input (or a daemon-injected `<nexus-batch>`
+	 * turn) — surfacing it makes the web `/agent/<name>:<session_id>` view and the `nexus attach`
+	 * TUI mirror each other: what you type on one shows on both, because it rides the SAME ACP
+	 * session stream. Faithful to "what the harness saw."
+	 */
+	UserInput = "user_input",
+	/**
+	 * Turn complete — the harness emitted its terminal boundary (for example ACP
+	 * `session/prompt` returned `StopReason`, Codex emitted `turn/completed`, or OpenCode reported
+	 * `session.idle`). Direct/legacy ACP display paths may infer this UI lifecycle marker from
+	 * stream quiescence, but durable bus settlement never treats silence as completion evidence.
+	 * Carries no content (`data`: `{}`); the gateway maps it to AG-UI `RUN_FINISHED` so the web
+	 * console can close the streaming row.
+	 */
+	TurnEnd = "turn_end",
+	/**
+	 * The harness is compacting (or has compacted) the agent's context (T-395). `data`:
+	 * `{"operationId": …, "phase": "started" | "ended" | "cleared", "source": …, "trigger"?:
+	 * "auto" | "manual", "startedAt"?, "endedAt"?, "preTokens"?, "postTokens"?, "durationMs"?, "detail"?}`.
+	 * One `operationId` spans an episode's start and end; `cleared` retires an episode that never
+	 * recorded an end; its optional `detail` is the harness's own words when it refused (for example
+	 * "Not enough messages to compact."). The Gateway carries it to clients as AG-UI CUSTOM
+	 * `nexus.compaction`.
+	 */
+	Compaction = "compaction",
+}
+
+export enum ProcessingInputPurpose {
+	Prompt = "prompt",
+	BusDelivery = "bus_delivery",
+	InitialPrompt = "initial_prompt",
+}
+
+export interface ProcessingDocument {
+	kind: AgentUpdateKind;
+	data: Record<string, unknown>;
+	purpose?: ProcessingInputPurpose;
+}
+
+export enum ProcessingAction {
+	Continue = "continue",
+	RejectInput = "reject_input",
+}
+
+export interface ProcessingResolution {
+	document: ProcessingDocument;
+	action: ProcessingAction;
+	rejectionReason?: string;
+}
+
+/**
+ * Gateway-owned preparation. The digest covers the entire object except preparedDigest.
+ * The original observation is retained distinctly from derived content.
+ */
+export interface PreparedProcessing {
+	protocol: ProcessingProtocol;
+	invocationId: string;
+	generation: string;
+	event: ProcessingEvent;
+	binding: ProcessingBinding;
+	originalDocument: ProcessingDocument;
+	resolution: ProcessingResolution;
+	handlerApplied: boolean;
+	preparedDigest: string;
+}
+
+export enum ProcessingRequirement {
+	Disabled = "disabled",
+	Required = "required",
+}
+
+/** Absence of a connected Gateway must not be interpreted as Disabled. */
+export interface ProcessingCapabilities {
+	version: number;
+	generation: string;
+	input: ProcessingRequirement;
+	output: ProcessingRequirement;
+}
+
+export interface ProcessingDestinationReceipt {
+	destinationId: string;
+	receipt: Record<string, unknown>;
+}
+
+export enum ProcessingFailureCode {
+	Unavailable = "unavailable",
+	Backpressure = "backpressure",
+	InvalidRequest = "invalid_request",
+	InvalidResult = "invalid_result",
+	IdentityMismatch = "identity_mismatch",
+	IntegrityFailure = "integrity_failure",
+	InputRejected = "input_rejected",
+}
+
+export interface ProcessingFailure {
+	code: ProcessingFailureCode;
+}
+
+/** Separate phase, called only after Core's write/native disposition exists. */
+export interface ProcessingFinishRequest {
+	protocol: ProcessingProtocol;
+	requestId: string;
+	invocationId: string;
+	generation: string;
+	preparedDigest: string;
+	binding: ProcessingBinding;
+	core: CoreProcessingDisposition;
+}
+
+export interface ProcessingFinishResponse {
+	protocol: ProcessingProtocol;
+	requestId: string;
+	invocationId: string;
+	generation: string;
+	preparedDigest: string;
+	binding: ProcessingBinding;
+	destinations: ProcessingDestinationReceipt[];
+}
+
+export interface ProcessingProgramResponse {
+	protocol: ProcessingProtocol;
+	requestId: string;
+	invocationId: string;
+	generation: string;
+	result: ProcessingProgramResultWire;
+}
+
+export interface ProcessingRequest {
+	protocol: ProcessingProtocol;
+	requestId: string;
+	invocationId: string;
+	generation: string;
+	event: ProcessingEvent;
+	binding: ProcessingBinding;
+	document: ProcessingDocument;
+}
+
 /** A project scope label exposed for compatibility with older clients. */
 export interface Project {
 	projectId: ProjectId;
@@ -1747,6 +2079,12 @@ export interface PushResponse {
 	messageId?: MessageId;
 	/** Number of committed recipient delivery rows. This does not claim harness completion. */
 	queuedTo: number;
+}
+
+export interface QueuedModelSwitchParams {
+	sessionId: string;
+	modelId: string;
+	effort?: string;
 }
 
 /**
@@ -1911,6 +2249,14 @@ export interface Response {
 	error?: RpcError;
 }
 
+/**
+ * Resume one registered canonical Nexus session using only its stored conversation and
+ * transport. This is an operator lifecycle action, never a fresh launch or native-id lookup.
+ */
+export interface ReviveRequest {
+	sessionId: SessionId;
+}
+
 /** `nexus admin route <notif> --to <name|thread>` — ad-hoc, one-shot forward (NOT a standing rule). */
 export interface RouteForwardRequest {
 	/** The notification message id to forward. */
@@ -1952,6 +2298,16 @@ export interface RuntimeSubscribeFrame {
 	t: RuntimeSubscribeTag;
 	subscriptionId: string;
 	agentId: AgentId;
+}
+
+/**
+ * A committed supervision observation for one exact durable runtime owner.
+ * It carries no native liveness or model-evidence fields.
+ */
+export interface RuntimeSupervisionChangedPayload {
+	agentId: AgentId;
+	runtimeId: SessionId;
+	supervisionReport: RuntimeSupervisionReport;
 }
 
 export enum RuntimeUnavailableTag {
@@ -2124,8 +2480,6 @@ export interface SpawnRequest {
 	 * (multiplexer-owned; survives daemon restarts). `None` resolves via
 	 * [`SpawnRequest::resolved_backend`]: the operator's configured default
 	 * (`launch_backend` in `nexus.toml` / `NEXUS_LAUNCH_BACKEND`), else `"pty"`.
-	 * Hermes always resolves to `"tmux"` — its gateway bridge is
-	 * welded to the tmux viewer profile.
 	 */
 	backend?: string;
 }
@@ -2133,6 +2487,31 @@ export interface SpawnRequest {
 /** Spawn result. */
 export interface SpawnResponse {
 	sessionId: SessionId;
+}
+
+/** Per-candidate outcome reported in [`StartupReviveStatus`]. */
+export interface StartupReviveCandidateSummary {
+	runtimeId: string;
+	agentId: string;
+	state: string;
+	attempts: number;
+	noticeStatus: string;
+	reasonCode?: string;
+}
+
+/** Read-only startup-revive visibility surfaced on daemon status. */
+export interface StartupReviveStatus {
+	bootEpoch: string;
+	enabled: boolean;
+	degradedReason?: string;
+	pending: number;
+	inProgress: number;
+	respawned: number;
+	adopted: number;
+	skipped: number;
+	failed: number;
+	noticePending: number;
+	candidates?: StartupReviveCandidateSummary[];
 }
 
 /** The self-set state for `nexus status` (CLI §6). `paused` is a self-pause hold. */
@@ -2237,6 +2616,8 @@ export interface ThreadHeaderResponse {
 
 /** One thread in a list (`nexus threads`). Name + members + last activity. */
 export interface ThreadSummary {
+	/** Stable durable thread identity (`threads.thread_id`), omitted only in legacy payloads. */
+	threadId?: string;
 	name: string;
 	topic?: string;
 	description?: string;
@@ -2350,49 +2731,6 @@ export interface Whoami {
 	presence: Presence;
 }
 
-/**
- * What kind of ACP activity an `agent.update` carries — 1:1 with the renderable ACP
- * `session/update` variants the daemon forwards (the full-stream pass-through). The UI interprets
- * the loosely-typed `data` payload per `kind`.
- *
- * snake_case on the wire: `text` / `thinking` / `tool_call` / `plan` / `commands`.
- */
-export enum AgentUpdateKind {
-	/** A streamed chunk of the agent's reply text (`AgentMessageChunk`). `data`: `{"text": …}`. */
-	Text = "text",
-	/** A streamed chunk of the agent's internal reasoning (`AgentThoughtChunk`). `data`: `{"text": …}`. */
-	Thinking = "thinking",
-	/**
-	 * A tool call started or updated (`ToolCall` / `ToolCallUpdate`). `data`: a [`ToolCallData`]
-	 * value (C-TOOL v1, docs/tool-call-contract.md); the UI merges successive updates by `id`.
-	 */
-	ToolCall = "tool_call",
-	/** The agent's execution plan (`Plan`). `data`: `{"entries": […]}`. */
-	Plan = "plan",
-	/**
-	 * The harness's own advertised slash commands (`AvailableCommandsUpdate`). `data`:
-	 * `{"commands": [{name, description}, …]}`.
-	 */
-	Commands = "commands",
-	/**
-	 * A user-role turn the harness received, echoed back by ACP as `UserMessageChunk`. `data`:
-	 * `{"text": …}`. This is the operator's own typed input (or a daemon-injected `<nexus-batch>`
-	 * turn) — surfacing it makes the web `/agent/<name>:<session_id>` view and the `nexus attach`
-	 * TUI mirror each other: what you type on one shows on both, because it rides the SAME ACP
-	 * session stream. Faithful to "what the harness saw."
-	 */
-	UserInput = "user_input",
-	/**
-	 * Turn complete — the harness emitted its terminal boundary (for example ACP
-	 * `session/prompt` returned `StopReason`, Codex emitted `turn/completed`, or OpenCode reported
-	 * `session.idle`). Direct/legacy ACP display paths may infer this UI lifecycle marker from
-	 * stream quiescence, but durable bus settlement never treats silence as completion evidence.
-	 * Carries no content (`data`: `{}`); the gateway maps it to AG-UI `RUN_FINISHED` so the web
-	 * console can close the streaming row.
-	 */
-	TurnEnd = "turn_end",
-}
-
 /** Per-recipient delivery state machine (backend §2.1 / §4 `in_flight.state`). */
 export enum DeliveryState {
 	Pending = "pending",
@@ -2476,8 +2814,8 @@ export type DaemonIpcCallWire =
 export type WsEventWire =
 	| { type: "message.created"; messageId: MessageId }
 	| { type: "message.delivered"; messageId: MessageId; recipient: SessionId }
-	| { type: "agent.update"; sessionId: SessionId; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input"; data: unknown }
-	| { type: "child_agent.update"; sessionId: SessionId; child: ChildStream; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input"; sourceRef: string; data: unknown }
+	| { type: "agent.update"; sessionId: SessionId; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction"; data: unknown }
+	| { type: "child_agent.update"; sessionId: SessionId; child: ChildStream; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction"; sourceRef: string; data: unknown }
 	| { type: "agent.status"; sessionId: SessionId; presence: Presence; paused: boolean }
 	| { type: "agent.spawned"; sessionId: SessionId; name: string; agentId?: string | null }
 	| { type: "agent.removed"; sessionId: SessionId; name: string }
@@ -2486,3 +2824,10 @@ export type WsEventWire =
 	| { type: "topic.published"; topic: string; messageId: MessageId }
 	| { type: "notification.received"; notifId: MessageId; routedTo: string[] }
 	| { type: "developer.event"; event: DeveloperEventEnvelope };
+// Direct local handler result. Internally tagged serde variants need this mirror
+// because typeshare 1.13 cannot generate that representation. Regenerate, never
+// hand-edit contracts.gen.ts. Handler output contains no receipts or binding.
+export type ProcessingProgramResultWire =
+  | { action: "continue" }
+  | { action: "replace"; document: ProcessingDocument }
+  | { action: "reject_input"; reason: string };

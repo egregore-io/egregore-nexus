@@ -1,0 +1,6 @@
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "_nexus/session/queue_model_switch",
+  "params": { "sessionId": "s_target", "modelId": "gpt-astra", "effort": "high" }
+}

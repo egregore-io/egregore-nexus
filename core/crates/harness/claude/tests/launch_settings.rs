@@ -13,6 +13,23 @@ impl Drop for Restore {
     }
 }
 
+fn write_fake_claude(root: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("fake-claude");
+        std::fs::write(&path, "#!/bin/sh\necho '2.1.334 (Claude Code)'\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+    #[cfg(not(unix))]
+    {
+        let path = root.join("fake-claude.cmd");
+        std::fs::write(&path, "@echo off\r\necho 2.1.334 (Claude Code)\r\n").unwrap();
+        path
+    }
+}
+
 #[tokio::test]
 async fn preservation_claude_new_and_load_have_launch_only_settings() {
     let root = std::env::temp_dir().join(format!(
@@ -55,14 +72,22 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     std::env::set_var("NEXUS_CLAUDE_ACP_CMD", "node");
     std::env::set_var("NEXUS_CLAUDE_ACP_ARGS", &fixture);
+    let fake_claude = write_fake_claude(&root);
     let requests = root.join("requests.jsonl");
     for (resume, explicit) in [(false, false), (true, false), (false, true), (true, true)] {
         let adapter = ClaudeAdapter::new(LaunchCtx {
             cwd: Some(root.to_string_lossy().into_owned()),
-            env: vec![("CLAUDE_MODEL_CONFIG".into(), serde_json::json!({"modelOverrides":{"sonnet":"fixture-bedrock-model"},"availableModels":["sonnet"]}).to_string()), (
-                "FIXTURE_REQUESTS".into(),
-                requests.to_string_lossy().into_owned(),
-            )],
+            env: vec![
+                ("CLAUDE_MODEL_CONFIG".into(), serde_json::json!({"modelOverrides":{"sonnet":"fixture-bedrock-model"},"availableModels":["sonnet"]}).to_string()),
+                (
+                    "FIXTURE_REQUESTS".into(),
+                    requests.to_string_lossy().into_owned(),
+                ),
+                (
+                    "CLAUDE_CODE_EXECUTABLE".into(),
+                    fake_claude.to_string_lossy().into_owned(),
+                ),
+            ],
             session_meta: explicit.then(|| serde_json::json!({"fixture":"caller-metadata", "claudeCode":{"options":{"tools":["Read"],"settings":{"permissions":{"deny":["Edit"]},"modelOverrides":{"sonnet":"explicit-model"},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"fixture-user-hook"}]}]}}}}}).as_object().unwrap().clone()),
             ..Default::default()
         });
@@ -131,10 +156,17 @@ async fn invalid_claude_inline_configuration_fails_without_spawn_or_secret_conte
             .as_nanos()
     ));
     std::fs::create_dir_all(&root).unwrap();
+    let fake_claude = write_fake_claude(&root);
     for raw in ["{secret-fixture", "null", "[]"] {
         let adapter = ClaudeAdapter::new(LaunchCtx {
             cwd: Some(root.to_string_lossy().into_owned()),
-            env: vec![("CLAUDE_MODEL_CONFIG".into(), raw.into())],
+            env: vec![
+                ("CLAUDE_MODEL_CONFIG".into(), raw.into()),
+                (
+                    "CLAUDE_CODE_EXECUTABLE".into(),
+                    fake_claude.to_string_lossy().into_owned(),
+                ),
+            ],
             ..Default::default()
         });
         for error in [

@@ -1,1429 +1,1546 @@
-//! [`TmuxHarness`] — run a native harness (claude/codex) inside a detached **tmux** session and
-//! deliver turns through tmux's input buffer and terminal rendering.
+//! Headed TUI composer inspection, draft-preservation, and setup/dialog detection.
 //!
-//! [`send_turn`](TmuxHarness::send_turn) follows omnigent's `inject_user_message` sequence:
-//! readiness, bracketed paste, and verified submission.
-//!   1. Wait for the tmux session to exist, then for claude's input box to render (poll
-//!      `capture-pane` for the prompt glyph) — keystrokes sent into the boot gap are dropped.
-//!   2. Clear any stale draft: `send-keys C-a` (Home) then `C-k` (kill-to-end).
-//!   3. Deliver the payload via `load-buffer` (a temp file) + `paste-buffer -p` (bracketed paste),
-//!      NOT `send-keys` argv — tmux caps a single client→server command at ~16KB. Interior `\n`
-//!      become CR so the TUI keeps the paste as data, and a trailing newline absorbs a trailing `\`.
-//!   4. Verified submit: poll `capture-pane` until the draft is visible (paste committed), send
-//!      `Enter`, then poll that the draft left the box — re-sending `Enter` while it hasn't — and
-//!      fail loud if it never submits.
+//! Operates directly on `nexus_mux::MuxScreen` (`alacritty_terminal`) frames without
+//! shelling out to external terminal multiplexers.
 
-use std::io::Read as _;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use nexus_mux::MuxScreen;
 
-use tokio::sync::broadcast;
-
-// ── Tunables (ported from omnigent's claude_native_bridge constants) ──────────────────────────────
-
-/// Per-`tmux` subprocess timeout. omnigent: `_TMUX_SEND_TIMEOUT_S`.
-const TMUX_CMD_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long to wait for the input box to render before injecting. omnigent: `_TMUX_READY_TIMEOUT_S`.
-const PROMPT_READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Poll cadence while waiting on readiness / draft visibility. omnigent: `_CLAUDE_READY_POLL_INTERVAL_S`.
-const READY_POLL_INTERVAL: Duration = Duration::from_millis(150);
-/// Let the TUI commit a paste before the separate submit Enter. omnigent: `_PASTE_SETTLE_S`.
-const PASTE_SETTLE: Duration = Duration::from_millis(100);
-/// How long to wait for the pasted draft to land in the input box. omnigent: `_PASTE_COMMIT_TIMEOUT_S`.
-const PASTE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// After the submit Enter, how long to keep verifying the draft left the box. omnigent: `_SUBMIT_VERIFY_TIMEOUT_S`.
-const SUBMIT_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Minimum spacing between repeated submit Enters during verification. omnigent: `_SUBMIT_RETRY_INTERVAL_S`.
-const SUBMIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-/// claude renders this glyph in its input box once interactive. omnigent: `_CLAUDE_PROMPT_GLYPH`.
+/// Primary prompt glyph rendered in the composer once interactive.
 const CLAUDE_PROMPT_GLYPH: &str = "❯";
-/// Trailing non-empty lines to scan for the prompt glyph. Claude can leave several footer/status
-/// lines after compaction, so the tail must be wide enough to catch the live input box without
-/// treating old scrollback as ready.
-/// omnigent: `_PROMPT_SCAN_TAIL_LINES` (widened for Nexus compaction recovery).
+/// Trailing non-empty lines to scan for the prompt glyph. Post-compaction footers can leave
+/// several status lines below the composer, so the tail must be wide enough to catch the live
+/// input box without treating old scrollback as ready.
 const PROMPT_SCAN_TAIL_LINES: usize = 12;
-/// claude collapses large pastes into this placeholder in the input box. omnigent: `_PASTED_PLACEHOLDER_PREFIX`.
+/// Collapse placeholder rendered for large pastes in the input box.
 const PASTED_PLACEHOLDER_PREFIX: &str = "[Pasted text";
-/// Chars of the draft's first line to match against the captured pane. omnigent: `_DRAFT_NEEDLE_MAX_CHARS`.
-const DRAFT_NEEDLE_MAX_CHARS: usize = 24;
-/// The tmux buffer name our paste rides in.
-const PASTE_BUFFER: &str = "nexus-paste";
 
+/// Result of inspecting a headed TUI composer for an active human draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposerDraftState {
+    /// Composer prompt is rendered and empty (after stripping dim placeholder hints).
+    Empty,
+    /// Composer holds a complete, readable draft whose exact text can be saved and restored.
+    Readable(String),
+    /// Composer holds a draft or state that cannot be read with certainty (collapsed paste
+    /// marker, missing bottom border with multi-line content, or unreadable screen state).
+    Uncertain(String),
+}
+
+/// What a headed composer shows after the driver's own paste.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TuiSubmitStrategy {
+pub enum ComposerInk {
+    /// No live composer is visible: a dialog or question covers it, or the screen is unreadable.
+    Hidden,
+    /// The composer is empty (including any queue-edit hint shown under a queued row).
+    Empty,
+    /// The composer holds ink.
+    Ink,
+    /// The full and dim-stripped captures disagree for now; read again.
+    Unclear,
+}
+
+/// Prompt-readiness and draft-verification strategy for interactive TUIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuiSubmitStrategy {
     Claude,
+    Antigravity,
 }
 
 impl TuiSubmitStrategy {
-    fn prompt_rendered(self, pane: &str) -> bool {
+    pub(crate) fn mode_hint_row(self, screen: &MuxScreen) -> Option<u16> {
+        match self {
+            Self::Claude => None,
+            Self::Antigravity => agy_mode_hint_row(screen),
+        }
+    }
+
+    /// Whether the interactive composer prompt is rendered in the visible tail of `pane`.
+    pub fn prompt_rendered(self, pane: &str) -> bool {
         match self {
             Self::Claude => claude_prompt_rendered(pane),
+            Self::Antigravity => {
+                let Some(composer) = self.locate_composer_region(pane) else {
+                    return false;
+                };
+                // A long closed composer can extend beyond the usual prompt scan window;
+                // anchor on its bottom edge when closed, or on the prompt row itself when open.
+                let anchor_idx = if composer.closed {
+                    composer.end_idx
+                } else {
+                    composer.prompt_idx
+                };
+                pane.lines()
+                    .skip(anchor_idx + 1)
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+                    < PROMPT_SCAN_TAIL_LINES
+            }
         }
     }
 
-    fn submit_needle(self, content: &str) -> String {
+    /// Inspect active UI chrome (composer placeholder / footer / top detail header, never
+    /// scrollback/body text) to determine whether the terminal is showing the agent's main
+    /// conversation or a subagent's transcript / details view.
+    pub fn inspect_terminal_view(
+        self,
+        full_pane: &str,
+        non_dim_pane: &str,
+    ) -> crate::TerminalViewState {
         match self {
-            Self::Claude => claude_submit_needle(content),
+            Self::Claude => {
+                let composer = self.locate_composer_region(full_pane);
+                let composer_is_empty = composer.as_ref().is_some_and(|full| {
+                    self.inspect_composer_draft(full_pane, non_dim_pane)
+                        == ComposerDraftState::Empty
+                        || is_composer_region_empty(&full.region)
+                });
+                crate::subagent_view::inspect_composer_footer_subagent_view(
+                    full_pane,
+                    composer.as_ref(),
+                    composer_is_empty,
+                )
+            }
+            Self::Antigravity => crate::subagent_view::inspect_breadcrumb_header_subagent_view(
+                full_pane,
+                self.locate_composer_region(full_pane).as_ref(),
+            ),
         }
     }
 
-    fn draft_in_input_box(self, pane: &str, needle: &str) -> bool {
-        match self {
-            Self::Claude => claude_draft_in_input_box(pane, needle),
-        }
-    }
-}
-
-struct PipeRelay {
-    tx: broadcast::Sender<Vec<u8>>,
-    stop: Arc<AtomicBool>,
-    path: PathBuf,
-}
-
-impl PipeRelay {
-    fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.tx.subscribe()
-    }
-}
-
-impl Drop for PipeRelay {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-#[derive(Clone)]
-struct TmuxTerminal {
-    /// `tmux` binary (resolved from PATH at launch, e.g. `/home/<user>/.local/bin/tmux`).
-    tmux_bin: String,
-    /// Per-session private socket path (`-S`), so sessions never collide on the default server and
-    /// teardown can't take out an unrelated tmux. Mirrors omnigent's per-terminal socket.
-    socket: PathBuf,
-    /// tmux session name (`-s`), also the `has-session`/`kill-session` target.
-    session_name: String,
-    /// Pane target for send/capture, e.g. `nexus-<id>:0.0`.
-    target: String,
-    /// Where temp paste files are written (the harness cwd; private + always present).
-    scratch_dir: PathBuf,
-    /// Shared pane-output stream for terminal/web attachments. `tmux pipe-pane -o` only attaches
-    /// the first pipe; cache the broadcast sender so repeated terminal attaches subscribe to the
-    /// same relay instead of creating dead side files.
-    pipe_relay: Arc<Mutex<Option<PipeRelay>>>,
-}
-
-/// A native harness running inside a detached tmux session on a per-session private socket.
-///
-/// Composes a tmux terminal backend with a harness-specific TUI submit/readiness strategy. The
-/// operator attaches by running [`attach_argv`](TmuxHarness::attach_argv) (a real
-/// `tmux … attach -t <session>`), not through the daemon PTY WS.
-#[derive(Clone)]
-pub struct TmuxHarness {
-    terminal: TmuxTerminal,
-    submit_strategy: TuiSubmitStrategy,
-}
-
-impl TmuxHarness {
-    /// Launch `program args…` inside a fresh detached tmux session sized `w`×`h`, in `cwd`.
+    /// Detect an interactive operator-action screen (such as harness sign-in / OAuth login)
+    /// blocking prompt readiness.
     ///
-    /// The pane runs `cd <cwd> && exec <program> <args…>` so the harness replaces the shell (a clean
-    /// process, and the pane dies with it). On a per-session private socket (`-S`). Returns once
-    /// `tmux new-session` succeeds; readiness (input box rendered) is awaited lazily on the first
-    /// [`send_turn`].
-    pub fn launch(
-        session_name: &str,
-        program: &str,
-        args: &[String],
-        cwd: &str,
-        w: u16,
-        h: u16,
-    ) -> Result<TmuxHarness, String> {
-        Self::launch_with_env(session_name, program, args, cwd, w, h, &[])
+    /// Inspects `screen` ONLY when `!self.prompt_rendered(screen)` so normal conversation text
+    /// mentioning "sign in" or "login" while the composer prompt is rendered never false-positives.
+    pub fn detect_operator_action(self, screen: &str) -> Option<&'static str> {
+        if self.prompt_rendered(screen) {
+            return None;
+        }
+        detect_sign_in_screen(self, screen)
     }
 
-    /// Launch `program args…` in tmux with explicit per-runtime environment overrides.
+    /// Whether the bottom composer currently contains non-empty draft text.
     ///
-    /// The pane first unsets inherited Nexus identity and harness-home variables, then exports the
-    /// supplied overrides. This prevents a headed harness from inheriting another agent's
-    /// `NEXUS_*`/`CODEX_*` state from the daemon or operator shell.
-    pub fn launch_with_env(
-        session_name: &str,
-        program: &str,
-        args: &[String],
-        cwd: &str,
-        w: u16,
-        h: u16,
-        overrides: &[(String, String)],
-    ) -> Result<TmuxHarness, String> {
-        let tmux_bin = resolve_tmux();
-        // Private socket beside the harness cwd-derived scratch: unique per session name.
-        let socket = std::env::temp_dir().join(format!("nexus-tmux-{session_name}.sock"));
-        let scratch_dir = PathBuf::from(cwd);
-
-        // Build the in-pane command. `exec` so the harness is the pane's process (no lingering
-        // shell), and each argv element is single-quote-escaped so flag values with JSON/spaces
-        // survive the shell.
-        let mut env = tmux_headed_env_defaults();
-        env.extend_from_slice(overrides);
-        let shell_cmd = tmux_launch_shell_command(program, args, cwd, &env);
-
-        let out = Command::new(&tmux_bin)
-            .args(tmux_new_session_args(
-                &socket,
-                session_name,
-                w,
-                h,
-                &shell_cmd,
-            ))
-            .output()
-            .map_err(|e| format!("tmux new-session spawn failed: {e}"))?;
-        if !out.status.success() {
-            let detail = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("tmux new-session failed: {}", detail.trim()));
-        }
-
-        // Resolve the REAL pane target. The window/pane indices are NOT necessarily `0.0`: a user's
-        // tmux.conf may set `base-index`/`pane-base-index` to 1 (observed on this host → `<sess>:1.1`),
-        // and a hardcoded `:0.0` makes every `capture-pane`/`send-keys` fail with "can't find window",
-        // so readiness never resolves and nothing is injected. Ask tmux for the canonical target.
-        let target = resolve_pane_target(&tmux_bin, &socket, session_name)?;
-
-        Ok(TmuxHarness {
-            terminal: TmuxTerminal {
-                tmux_bin,
-                socket,
-                session_name: session_name.to_string(),
-                target,
-                scratch_dir,
-                pipe_relay: Arc::new(Mutex::new(None)),
-            },
-            submit_strategy: TuiSubmitStrategy::Claude,
+    /// Pass dim-stripped screen text (`ScreenModelBackend::non_dim_contents`) so dimmed
+    /// placeholder hints are ignored while real typed drafts are preserved.
+    pub fn has_human_draft(self, pane: &str) -> bool {
+        self.locate_composer_region(pane).is_some_and(|located| {
+            !is_composer_region_empty(&located.region)
+                && !is_never_draft_hint_or_footer(
+                    self,
+                    &normalize_extracted_composer_draft(&located.region),
+                )
         })
     }
 
-    /// Adopt an already-running Nexus tmux harness after a daemon restart.
-    ///
-    /// Launches use a deterministic private socket path and session name, so the new daemon can
-    /// reconstruct the small [`TmuxHarness`] handle without relaunching or touching the pane
-    /// process. This restores turn injection for live headed sessions that outlived the daemon.
-    pub fn adopt(session_name: &str, cwd: &str) -> Result<TmuxHarness, String> {
-        let tmux_bin = resolve_tmux();
-        let socket = std::env::temp_dir().join(format!("nexus-tmux-{session_name}.sock"));
-        let socket_s = socket.to_string_lossy().into_owned();
-        let out = Command::new(&tmux_bin)
-            .args(["-S", &socket_s, "has-session", "-t", session_name])
-            .output()
-            .map_err(|e| format!("tmux has-session spawn failed: {e}"))?;
-        if !out.status.success() {
-            let detail = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "tmux session {session_name} is not running on {socket_s}: {}",
-                detail.trim()
-            ));
+    /// Inspect the bottom composer and classify it as empty, readable with certainty, or
+    /// uncertain (collapsed paste, truncated/unbounded composer, or unreadable screen).
+    pub fn inspect_composer_draft(self, full_pane: &str, non_dim_pane: &str) -> ComposerDraftState {
+        let Some(full) = self.locate_composer_region(full_pane) else {
+            return ComposerDraftState::Uncertain("composer prompt could not be located".into());
+        };
+        if let Some(reason) = uncertain_composer_marker(&full.region) {
+            return ComposerDraftState::Uncertain(reason.to_string());
         }
-        let target = resolve_pane_target(&tmux_bin, &socket, session_name)?;
-        Ok(TmuxHarness {
-            terminal: TmuxTerminal {
-                tmux_bin,
-                socket,
-                session_name: session_name.to_string(),
-                target,
-                scratch_dir: PathBuf::from(cwd),
-                pipe_relay: Arc::new(Mutex::new(None)),
-            },
-            submit_strategy: TuiSubmitStrategy::Claude,
-        })
-    }
-
-    /// The `tmux … attach -t <session>` argv an operator (or `nexus attach`) runs to take over the
-    /// harness's real terminal. Carries the private socket so it finds the right server.
-    pub fn attach_argv(&self) -> Vec<String> {
-        self.terminal.attach_argv()
-    }
-
-    /// Private tmux socket path for this harness.
-    pub fn socket_path(&self) -> &std::path::Path {
-        self.terminal.socket_path()
-    }
-
-    /// Private tmux session name for this harness.
-    pub fn session_name(&self) -> &str {
-        self.terminal.session_name()
-    }
-
-    /// Whether the tmux session still exists (`has-session` exits 0).
-    pub fn has_session(&self) -> bool {
-        self.terminal.has_session()
-    }
-
-    /// Return the PID of the process currently attached to the harness pane.
-    ///
-    /// This is the root process Nexus launched with `exec <program> ...`; callers combine it with
-    /// `/proc/<pid>/stat` to persist an exact process ledger for crash-time orphan cleanup.
-    pub fn pane_pid(&self) -> Option<u32> {
-        self.terminal.pane_pid()
-    }
-
-    /// The current visible contents of the harness pane (`capture-pane -p`). Never errors — a
-    /// transient failure during boot means "not ready yet", returned as `""`.
-    pub fn capture_pane(&self) -> String {
-        self.terminal.capture_pane()
-    }
-
-    /// Stream the pane's raw PTY output as a `broadcast::Receiver<Vec<u8>>`.
-    ///
-    /// Uses `tmux pipe-pane -o` to hook the pane's raw output (ANSI sequences included — exactly
-    /// what [`nexus_pty::screen_text::ScreenText`] expects) into a temp output file. A dedicated
-    /// thread reads that file incrementally (blocking `read`, re-reading on zero-byte returns to
-    /// simulate tail-follow) and sends each chunk into a `broadcast::channel`. Callers subscribe
-    /// with `rx = pipe_output()` and pass the receiver to `spawn_pty_reply_reader`.
-    ///
-    /// The temp file is named `nexus-pipe-<session>-<nanos>.bin` and placed in `scratch_dir`
-    /// (the harness cwd). It accumulates pane output for the session's lifetime; the relay task
-    /// stays alive for later web-terminal reconnects.
-    ///
-    /// `pipe-pane -o` toggles piping on, so this method installs it once and returns fresh
-    /// subscribers from the cached broadcast sender on later calls.
-    pub fn pipe_output(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.terminal.pipe_output()
-    }
-
-    /// Write raw terminal-client bytes into the tmux pane.
-    ///
-    /// This is for interactive terminal bytes, not Nexus turn injection. Printable runs are sent as
-    /// literals; common control sequences are mapped to tmux key names so xterm.js basics work
-    /// without the Claude-specific prompt-readiness machinery.
-    pub fn write_terminal_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        self.terminal.write_terminal_bytes(bytes)
-    }
-
-    /// Resize the tmux window that owns this harness pane.
-    pub fn resize_terminal(&self, cols: u16, rows: u16) -> Result<(), String> {
-        self.terminal.resize_terminal(cols, rows)
-    }
-
-    /// Hard-stop: kill the tmux session (terminates the harness and the pane).
-    pub fn kill(&self) -> Result<(), String> {
-        self.terminal.kill()
-    }
-
-    // ── delivery (omnigent inject_user_message port) ─────────────────────────────────────────────
-
-    /// Deliver `content` as one verified, submitted turn. See the module docs for the sequence.
-    pub(crate) fn inject(&self, content: &str) -> Result<(), String> {
-        // (1) Wait for claude's input box to render. Keystrokes typed into the boot gap are dropped.
-        self.wait_for_prompt_ready()?;
-
-        // (2) Clear any leftover draft: C-a (Home) then C-k (kill-to-end). C-u only clears backwards.
-        self.terminal
-            .run_tmux(&["send-keys", "-t", &self.terminal.target, "C-a"])?;
-        self.terminal
-            .run_tmux(&["send-keys", "-t", &self.terminal.target, "C-k"])?;
-
-        // (3) Deliver via a file-backed tmux buffer + bracketed paste (NOT send-keys argv — ~16KB
-        //     cap). Trailing "\n" absorbs a trailing "\" so it can't escape the submit Enter.
-        let payload = paste_payload_bytes(&format!("{content}\n"));
-        let paste_path = self.write_paste_file(&payload)?;
-        let paste_path_str = paste_path.to_string_lossy().into_owned();
-        let load = self
-            .terminal
-            .run_tmux(&["load-buffer", "-b", PASTE_BUFFER, &paste_path_str]);
-        let paste = load.and_then(|()| {
-            self.terminal.run_tmux(&[
-                "paste-buffer",
-                "-p", // bracketed-paste markers — the TUI keeps newlines as data
-                "-d", // drop the buffer after pasting (no stale server-side copies)
-                "-b",
-                PASTE_BUFFER,
-                "-t",
-                &self.terminal.target,
-            ])
-        });
-        let _ = std::fs::remove_file(&paste_path);
-        paste?;
-
-        // (4) Verified submit. Wait until the draft is visibly committed before sending Enter, then
-        //     verify it left the box (re-sending Enter while it hasn't), else fail loud.
-        let needle = self.submit_strategy.submit_needle(content);
-        let mut draft_seen = false;
-        let deadline = Instant::now() + PASTE_COMMIT_TIMEOUT;
-        while Instant::now() < deadline {
-            if self
-                .submit_strategy
-                .draft_in_input_box(&self.capture_pane(), &needle)
-            {
-                draft_seen = true;
-                break;
-            }
-            std::thread::sleep(READY_POLL_INTERVAL);
+        if full.overflowed {
+            return ComposerDraftState::Uncertain(
+                "composer draft appears truncated or scrolled".into(),
+            );
         }
-        std::thread::sleep(PASTE_SETTLE);
-        self.terminal
-            .run_tmux(&["send-keys", "-t", &self.terminal.target, "Enter"])?;
-        if !draft_seen {
-            // The draft was never observed, so its absence proves nothing — submit blind as before.
-            return Ok(());
-        }
-        let deadline = Instant::now() + SUBMIT_VERIFY_TIMEOUT;
-        let mut last_enter = Instant::now();
-        while Instant::now() < deadline {
-            std::thread::sleep(READY_POLL_INTERVAL);
-            if !self
-                .submit_strategy
-                .draft_in_input_box(&self.capture_pane(), &needle)
-            {
-                return Ok(());
-            }
-            if last_enter.elapsed() >= SUBMIT_RETRY_INTERVAL {
-                self.terminal
-                    .run_tmux(&["send-keys", "-t", &self.terminal.target, "Enter"])?;
-                last_enter = Instant::now();
-            }
-        }
-        Err(format!(
-            "harness did not accept the submitted turn within {}s (draft still in the input box); \
-             the message was not delivered",
-            SUBMIT_VERIFY_TIMEOUT.as_secs()
-        ))
-    }
-
-    /// Block until the harness's input box is ready for keystrokes (prompt glyph in the pane tail).
-    fn wait_for_prompt_ready(&self) -> Result<(), String> {
-        let deadline = Instant::now() + PROMPT_READY_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.submit_strategy.prompt_rendered(&self.capture_pane()) {
-                return Ok(());
-            }
-            std::thread::sleep(READY_POLL_INTERVAL);
-        }
-        Err(format!(
-            "harness terminal did not become ready within {}s (input prompt never rendered)",
-            PROMPT_READY_TIMEOUT.as_secs()
-        ))
-    }
-
-    fn write_paste_file(&self, payload: &[u8]) -> Result<PathBuf, String> {
-        let name = format!("nexus-paste-{}-{}.bin", std::process::id(), nanos());
-        let path = self.terminal.scratch_dir.join(name);
-        std::fs::write(&path, payload).map_err(|e| format!("write paste file failed: {e}"))?;
-        Ok(path)
-    }
-}
-
-impl TmuxTerminal {
-    fn attach_argv(&self) -> Vec<String> {
-        vec![
-            self.tmux_bin.clone(),
-            "-2".into(),
-            "-S".into(),
-            self.socket.to_string_lossy().into_owned(),
-            "attach".into(),
-            "-t".into(),
-            self.session_name.clone(),
-        ]
-    }
-
-    fn socket_path(&self) -> &std::path::Path {
-        &self.socket
-    }
-
-    fn session_name(&self) -> &str {
-        &self.session_name
-    }
-
-    fn has_session(&self) -> bool {
-        self.run_tmux_raw(&["has-session", "-t", &self.session_name])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    fn pane_pid(&self) -> Option<u32> {
-        let out = self
-            .run_tmux_raw(&["display-message", "-p", "-t", &self.target, "#{pane_pid}"])
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .ok()
-    }
-
-    fn capture_pane(&self) -> String {
-        match self.run_tmux_raw(&["capture-pane", "-t", &self.target, "-p"]) {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            _ => String::new(),
-        }
-    }
-
-    /// Like [`capture_pane`](Self::capture_pane) but with `-e`: inline escape sequences, so
-    /// colors/attributes survive. Used to seed screen state, never for prompt-glyph scraping.
-    fn capture_pane_escapes(&self) -> String {
-        match self.run_tmux_raw(&["capture-pane", "-e", "-t", &self.target, "-p"]) {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            _ => String::new(),
-        }
-    }
-
-    /// The pane's current winsize (columns, rows) — the terminal's authoritative size.
-    fn pane_size(&self) -> Option<(u16, u16)> {
-        let out = self
-            .run_tmux_raw(&[
-                "display-message",
-                "-p",
-                "-t",
-                &self.target,
-                "#{pane_width} #{pane_height}",
-            ])
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_whitespace();
-        let cols = parts.next()?.parse::<u16>().ok()?;
-        let rows = parts.next()?.parse::<u16>().ok()?;
-        Some((cols, rows))
-    }
-
-    /// The pane's cursor position (column, row), 0-indexed.
-    fn cursor_position(&self) -> Option<(u16, u16)> {
-        let out = self
-            .run_tmux_raw(&[
-                "display-message",
-                "-p",
-                "-t",
-                &self.target,
-                "#{cursor_x} #{cursor_y}",
-            ])
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_whitespace();
-        let col = parts.next()?.parse::<u16>().ok()?;
-        let row = parts.next()?.parse::<u16>().ok()?;
-        Some((col, row))
-    }
-
-    /// A coherent repaint of the current pane a fresh terminal parser can start from: home +
-    /// clear, the visible screen with escapes and CRLF line endings, then the real cursor
-    /// position. The old plain `capture_pane` seed fed `\n`-only colorless text straight into
-    /// engines — a staircase paint with a wrong cursor (part of the historical attach garble).
-    fn seed_screen_bytes(&self) -> Vec<u8> {
-        let captured = self.capture_pane_escapes();
-        if captured.is_empty() {
-            return Vec::new();
-        }
-        let mut bytes = b"\x1b[H\x1b[2J".to_vec();
-        let lines: Vec<&str> = captured.trim_end_matches('\n').split('\n').collect();
-        bytes.extend(lines.join("\r\n").into_bytes());
-        if let Some((col, row)) = self.cursor_position() {
-            bytes.extend(format!("\x1b[{};{}H", row + 1, col + 1).into_bytes());
-        }
-        bytes
-    }
-
-    fn pipe_output(&self) -> broadcast::Receiver<Vec<u8>> {
-        let mut relay = self.pipe_relay.lock().unwrap();
-        if let Some(relay) = relay.as_ref() {
-            return relay.subscribe();
+        if !panes_correspond_for_composer(full_pane, non_dim_pane, &full) {
+            return ComposerDraftState::Uncertain(
+                "full and dim-stripped screen captures diverged".into(),
+            );
         }
 
-        let (tx, rx) = broadcast::channel::<Vec<u8>>(1024);
-
-        // Create the temp output file. tmux pipe-pane appends raw pane output to it.
-        let name = format!("nexus-pipe-{}-{}.bin", self.session_name, nanos());
-        let pipe_path = self.scratch_dir.join(name);
-        // Touch the file so tmux can open it immediately.
-        let _ = std::fs::write(&pipe_path, b"");
-
-        // Replayed adoption snapshot: after a daemon restart, the tmux pane can already contain
-        // the live harness prompt before the new daemon reattaches `pipe-pane`. `pipe-pane` only
-        // emits future bytes, so seed the stream with the current visible pane once; otherwise web
-        // terminal attach renders blank until the harness prints again. Coherent form (clear +
-        // escapes + CRLF + cursor) so parsers/engines start from a correct screen.
-        let seed = self.seed_screen_bytes();
-        if !seed.is_empty() {
-            let _ = tx.send(seed);
+        // Slice `non_dim_pane` at the exact live `prompt_idx` found in `full_pane` rather than
+        // re-scanning with `rposition`. When the live prompt glyph (`>` / `❯`) is dimmed (SGR 2),
+        // `DimMaskFilter` masks it to `' '`, and a fresh `rposition` would walk up into scrollback
+        // and misread a previously submitted user message as a live draft.
+        let (non_dim_region, non_dim_closed) = self.composer_region_from(
+            non_dim_pane,
+            full.prompt_idx,
+            full.prompt_prefix_chars,
+            full.end_idx,
+        );
+        if let Some(reason) = uncertain_composer_marker(&non_dim_region) {
+            return ComposerDraftState::Uncertain(reason.to_string());
         }
 
-        // Run `tmux pipe-pane -t <target> -o 'cat >> <path>'`.
-        // The shell command appends the pane's raw output (ANSI bytes) to the file.
-        let pipe_cmd = format!("cat >> {}", sh_quote(&pipe_path.to_string_lossy()));
-        let _ = self.run_tmux(&["pipe-pane", "-t", &self.target, "-o", &pipe_cmd]);
-
-        let stop = Arc::new(AtomicBool::new(false));
-        *relay = Some(PipeRelay {
-            tx: tx.clone(),
-            stop: stop.clone(),
-            path: pipe_path.clone(),
-        });
-        spawn_pipe_output_relay(pipe_path, tx, stop, Arc::downgrade(&self.pipe_relay));
-
-        rx
-    }
-
-    fn write_terminal_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        for action in terminal_input_actions(bytes) {
-            match action {
-                TerminalInputAction::Literal(text) => {
-                    self.run_tmux(&["send-keys", "-t", &self.target, "-l", &text])?;
-                }
-                TerminalInputAction::Key(key) => {
-                    self.run_tmux(&["send-keys", "-t", &self.target, key])?;
-                }
-            }
+        if is_composer_region_empty(&full.region) || is_composer_region_empty(&non_dim_region) {
+            return ComposerDraftState::Empty;
         }
-        Ok(())
-    }
 
-    fn resize_terminal(&self, cols: u16, rows: u16) -> Result<(), String> {
-        self.run_tmux(&[
-            "resize-window",
-            "-t",
-            &self.session_name,
-            "-x",
-            &cols.to_string(),
-            "-y",
-            &rows.to_string(),
-        ])
-    }
+        let has_extra_lines = non_dim_region.contains('\n');
+        if has_extra_lines && (!full.closed || !non_dim_closed) {
+            return ComposerDraftState::Uncertain(
+                "composer bottom border missing; multi-line draft may be truncated or scrolled"
+                    .into(),
+            );
+        }
 
-    fn kill(&self) -> Result<(), String> {
-        self.run_tmux(&["kill-session", "-t", &self.session_name])
-    }
-
-    /// Run `tmux -S <socket> <args…>`, mapping non-zero/timeout to `Err`.
-    fn run_tmux(&self, args: &[&str]) -> Result<(), String> {
-        let out = self.run_tmux_raw(args)?;
-        if out.status.success() {
-            Ok(())
+        let draft = normalize_extracted_composer_draft(&non_dim_region);
+        if draft.is_empty()
+            || is_never_draft_hint_or_footer(self, &draft)
+            || (self == Self::Claude
+                && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
+                    full_pane,
+                    full.prompt_idx,
+                    full.end_idx,
+                ))
+        {
+            ComposerDraftState::Empty
         } else {
-            let detail = String::from_utf8_lossy(&out.stderr);
-            let detail = if detail.trim().is_empty() {
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
-            } else {
-                detail.trim().to_string()
-            };
-            Err(format!(
-                "tmux {} failed: {}",
-                args.first().copied().unwrap_or(""),
-                detail
-            ))
+            ComposerDraftState::Readable(draft)
         }
     }
 
-    /// Run a tmux command and return the raw `Output` (caller inspects status). Enforces the per-cmd
-    /// timeout by spawning + waiting; tmux client commands are near-instant, so a hang means a wedged
-    /// server — we kill it rather than block the daemon.
-    fn run_tmux_raw(&self, args: &[&str]) -> Result<std::process::Output, String> {
-        let socket = self.socket.to_string_lossy().into_owned();
-        let mut child = Command::new(&self.tmux_bin)
-            .arg("-S")
-            .arg(&socket)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("tmux spawn failed: {e}"))?;
-        let deadline = Instant::now() + TMUX_CMD_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_status)) => return child.wait_with_output().map_err(|e| e.to_string()),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!(
-                            "tmux command timed out after {}s",
-                            TMUX_CMD_TIMEOUT.as_secs()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => return Err(format!("tmux wait failed: {e}")),
+    /// A native dialog that owns the keyboard (a permission or question with numbered options,
+    /// a selection list, an approval prompt), whether or not the hook-decision broker tracks it.
+    /// No key may be written while one is visible. `pane` is the full visible screen.
+    pub fn blocking_dialog(self, pane: &str) -> Option<&'static str> {
+        match self {
+            Self::Claude => nexus_harness_claude::native::input_recovery::blocking_dialog(pane),
+            Self::Antigravity => {
+                let lines: Vec<_> = pane.lines().collect();
+                let Some(composer) = self.closed_composer(pane) else {
+                    let tail = lines.len().saturating_sub(24);
+                    return agy_dialog_marker(&lines[tail..].join("\n"));
+                };
+                // Dialog chrome can replace the input or appear beside a still-painted
+                // composer. Exclude the editable text, and retain the chrome on a shared rule row.
+                let above = &lines[..composer.prompt_idx];
+                let start = above
+                    .iter()
+                    .rposition(|line| line.trim().is_empty())
+                    .map_or(0, |row| row + 1)
+                    .max(above.len().saturating_sub(PROMPT_SCAN_TAIL_LINES));
+                agy_dialog_marker(&above[start..].join("\n")).or_else(|| {
+                    let below = lines.get(composer.end_idx..).unwrap_or_default();
+                    agy_dialog_marker(&below.join("\n"))
+                })
             }
         }
     }
-}
 
-fn spawn_pipe_output_relay(
-    relay_path: PathBuf,
-    relay_tx: broadcast::Sender<Vec<u8>>,
-    stop: Arc<AtomicBool>,
-    relay_state: Weak<Mutex<Option<PipeRelay>>>,
-) {
-    std::thread::spawn(move || {
-        use std::io::Seek;
-        let mut f = match std::fs::OpenOptions::new().read(true).open(&relay_path) {
-            Ok(f) => f,
-            Err(_) => {
-                clear_cached_pipe_relay(&relay_state, &relay_path);
-                return;
+    pub(crate) fn composer_has_focus(self, screen: &MuxScreen) -> bool {
+        if self == Self::Claude {
+            // This composer uses its existing screen and key-fence checks.
+            return true;
+        }
+        let pane = screen.full_text();
+        let Some(composer) = self.closed_composer(&pane) else {
+            return false;
+        };
+        if !self.prompt_rendered(&pane)
+            || self.detect_operator_action(&pane).is_some()
+            || self.blocking_dialog(&pane).is_some()
+        {
+            return false;
+        }
+        let (cols, rows) = screen.size();
+        if !screen.cursor_visible() {
+            // Ink/React TUIs hide the hardware cursor (?25l) and paint a software reverse-video
+            // cursor inside the focused composer while repainting ticking timers/footers below it
+            // (leaving the hidden hardware cursor parked outside the composer). Require a software
+            // inverse-video cell inside the live composer region as positive focus evidence.
+            let mut logical_row = 0usize;
+            let mut logical_start = 0u16;
+            for r in 0..rows {
+                if (composer.prompt_idx..composer.end_idx).contains(&logical_row) {
+                    for c in 0..cols {
+                        if screen.cell_is_inverse(r, c) {
+                            let logical_col =
+                                usize::from(c) + usize::from(r - logical_start) * usize::from(cols);
+                            if logical_row != composer.prompt_idx
+                                || logical_col >= composer.prompt_prefix_chars
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if !screen.row_wrapped(r) {
+                    logical_row += 1;
+                    logical_start = r + 1;
+                }
+            }
+            return false;
+        }
+        // The screen text joins soft-wrapped rows. Locate the visible hardware cursor in that same view.
+        let (row, col) = screen.cursor_position();
+        let previous_rows = (0..row).filter(|&row| !screen.row_wrapped(row));
+        let logical_start = previous_rows.clone().next_back().map_or(0, |row| row + 1);
+        let logical_row = previous_rows.count();
+        let logical_col =
+            usize::from(col) + usize::from(row - logical_start) * usize::from(cols);
+        (composer.prompt_idx..composer.end_idx).contains(&logical_row)
+            && (logical_row != composer.prompt_idx || logical_col >= composer.prompt_prefix_chars)
+    }
+
+    /// After a width nudge, require both composer edges to reach the current right margin.
+    /// Check physical rows so a soft-wrapped warning sharing the opening rule is preserved.
+    pub(crate) fn has_full_width_composer(self, screen: &MuxScreen) -> bool {
+        let (cols, rows) = screen.size();
+        let Some(last_col) = cols.checked_sub(1) else {
+            return false;
+        };
+        let pane = screen.full_text();
+        let Some(composer) = self.closed_composer(&pane) else {
+            return false;
+        };
+        let Some(opening_idx) = composer.prompt_idx.checked_sub(1) else {
+            return false;
+        };
+        let lines: Vec<_> = pane.lines().collect();
+        let opening = lines[opening_idx];
+        let prompt = lines[composer.prompt_idx];
+        let closing = lines[composer.end_idx];
+        let pure_rule_borders = matches!(self, Self::Claude);
+        let has_borders = if pure_rule_borders {
+            let opening_ok = if composer.overflowed {
+                is_overflow_top_border(opening)
+            } else {
+                prompt.starts_with(CLAUDE_PROMPT_GLYPH)
+                    && opening.starts_with("────────")
+                    && opening.chars().all(|ch| ch == '─')
+            };
+            opening_ok && closing.starts_with("────────") && closing.chars().all(|ch| ch == '─')
+        } else {
+            true // The locator verifies the opening rule and prompt.
+        };
+        if !has_borders
+            || lines[composer.end_idx + 1..]
+                .iter()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+                >= PROMPT_SCAN_TAIL_LINES
+        {
+            return false;
+        }
+        let end_rows = logical_line_end_rows(screen, rows, cols);
+        let Some(&opening_row) = end_rows.get(opening_idx) else {
+            return false;
+        };
+        let Some(&closing_row) = end_rows.get(composer.end_idx) else {
+            return false;
+        };
+        if closing_row > 0 && screen.row_wrapped(closing_row - 1) {
+            return false;
+        }
+        if pure_rule_borders && opening_row > 0 && screen.row_wrapped(opening_row - 1) {
+            return false;
+        }
+        let opening_reaches_margin = screen.cell_char(opening_row, last_col) == Some('─');
+        let closing_reaches_margin = screen.cell_char(closing_row, last_col).is_some_and(|ch| {
+            if pure_rule_borders {
+                ch == '─'
+            } else {
+                !ch.is_whitespace()
+            }
+        });
+        opening_reaches_margin && closing_reaches_margin
+    }
+
+    /// What the live composer shows after our own paste. The caller saw it empty before the
+    /// paste and no real keystroke has arrived since, so any ink in it is that paste, however
+    /// the TUI renders it: inline, as one or several `[Pasted text #N ...]` placeholders,
+    /// placeholder plus inline text, partially or scrolled.
+    pub fn composer_ink(self, full_pane: &str, non_dim_pane: &str) -> ComposerInk {
+        if self.blocking_dialog(full_pane).is_some() || !self.prompt_rendered(full_pane) {
+            return ComposerInk::Hidden;
+        }
+        let Some(full) = self.locate_composer_region(full_pane) else {
+            return ComposerInk::Hidden;
+        };
+        // Fixed-border composers always render a bottom rule; an unclosed region means there
+        // is no live composer. Scrolling composers may push the bottom rule off-screen.
+        if self == Self::Claude && !full.closed {
+            return ComposerInk::Hidden;
+        }
+        if uncertain_composer_marker(&full.region).is_some() {
+            return ComposerInk::Ink;
+        }
+        if is_composer_region_empty(&full.region) {
+            return ComposerInk::Empty;
+        }
+        if !panes_correspond_for_composer(full_pane, non_dim_pane, &full) {
+            return ComposerInk::Unclear;
+        }
+        let (non_dim_region, _) = self.composer_region_from(
+            non_dim_pane,
+            full.prompt_idx,
+            full.prompt_prefix_chars,
+            full.end_idx,
+        );
+        if uncertain_composer_marker(&non_dim_region).is_some() {
+            return ComposerInk::Ink;
+        }
+        if is_composer_region_empty(&non_dim_region)
+            || (self == Self::Claude
+                && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
+                    full_pane,
+                    full.prompt_idx,
+                    full.end_idx,
+                ))
+        {
+            return ComposerInk::Empty;
+        }
+        ComposerInk::Ink
+    }
+
+    /// What the live composer shows after our own paste of `written`.
+    ///
+    /// Same contract as [`Self::composer_ink`], except that an unmasked default-foreground
+    /// placeholder or footer string is still treated as `ComposerInk::Empty` when it does NOT
+    /// match `written` (or an owned residual subset/line/prefix/suffix of `written`), while an
+    /// authored `written` payload — including partial line-oriented cleanup residuals left on
+    /// screen — whose literal text matches a known mode hint or footer chrome string is preserved
+    /// as `ComposerInk::Ink` (T-665).
+    pub fn composer_ink_for_paste(
+        self,
+        full_pane: &str,
+        non_dim_pane: &str,
+        written: &str,
+    ) -> ComposerInk {
+        let ink = self.composer_ink(full_pane, non_dim_pane);
+        if ink != ComposerInk::Ink {
+            return ink;
+        }
+        let Some(full) = self.locate_composer_region(full_pane) else {
+            return ComposerInk::Hidden;
+        };
+        if uncertain_composer_marker(&full.region).is_some() {
+            return ComposerInk::Ink;
+        }
+        let (non_dim_region, _) = self.composer_region_from(
+            non_dim_pane,
+            full.prompt_idx,
+            full.prompt_prefix_chars,
+            full.end_idx,
+        );
+        if uncertain_composer_marker(&non_dim_region).is_some() {
+            return ComposerInk::Ink;
+        }
+        let rendered = normalize_extracted_composer_draft(&non_dim_region);
+        if is_never_draft_hint_or_footer(self, &rendered)
+            && !composer_text_matches_written(&rendered, written)
+        {
+            return ComposerInk::Empty;
+        }
+        ComposerInk::Ink
+    }
+
+    /// Whether the live composer holds exactly `written`, compared without whitespace so the
+    /// TUI's soft wrapping is no difference, or one sole collapsed paste placeholder. This is
+    /// only what the screen shows; ownership is the caller's: it saw the composer empty before
+    /// its own paste and no keystroke has arrived since.
+    pub fn composer_holds_paste(self, pane: &str, written: &str) -> bool {
+        let Some(located) = self.locate_composer_region(pane) else {
+            return false;
+        };
+        if !located.closed {
+            return false;
+        }
+        let rendered = located.region.replace('\u{a0}', " ");
+        let rendered = rendered.trim();
+        if sole_paste_placeholder(rendered) {
+            return true;
+        }
+        let ink = |text: &str| {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        let written = ink(written);
+        if located.overflowed {
+            let shown = ink(rendered);
+            return !written.is_empty() && !shown.is_empty() && written.ends_with(&shown);
+        }
+        !written.is_empty() && ink(rendered) == written
+    }
+
+    /// Whether our paste of `written` is still in the live composer after the operator typed
+    /// into it: a collapsed `[Pasted text #N ...]` placeholder, our whole text (compared without
+    /// whitespace, so soft wrapping is no difference) followed by theirs, or, only in a composer
+    /// scrolled past the screen (no bottom border), our first and last nonblank lines both still
+    /// there. False when the composer cannot be located or our text was removed or altered.
+    pub fn composer_keeps_paste(self, pane: &str, written: &str) -> bool {
+        let Some(located) = self.locate_composer_region(pane) else {
+            return false;
+        };
+        let region = located.region.replace('\u{a0}', " ");
+        if region.contains("[Pasted text #") {
+            return true;
+        }
+        let ink = |text: &str| {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        let ours = ink(written);
+        if ours.is_empty() {
+            return false;
+        }
+        let shown = ink(&region);
+        if shown.starts_with(&ours) {
+            return true;
+        }
+        if located.overflowed {
+            let last = written.lines().map(ink).rfind(|line| !line.is_empty());
+            return last.is_some_and(|line| shown.contains(&line));
+        }
+        if located.closed {
+            return false;
+        }
+        let lines: Vec<String> = written
+            .lines()
+            .map(ink)
+            .filter(|line| !line.is_empty())
+            .collect();
+        match (lines.first(), lines.last()) {
+            (Some(first), Some(last)) => shown.contains(first) && shown.contains(last),
+            _ => false,
+        }
+    }
+
+    /// Whether the live composer shows `written` anywhere in it (compared without whitespace) or
+    /// a collapsed `[Pasted text #N ...]` placeholder that may stand for it. Only what the screen
+    /// shows, never who put it there.
+    pub fn composer_shows_text(self, pane: &str, written: &str) -> bool {
+        let Some(located) = self.locate_composer_region(pane) else {
+            return false;
+        };
+        let region = located.region.replace('\u{a0}', " ");
+        if region.contains("[Pasted text #") {
+            return true;
+        }
+        let ink = |text: &str| {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        let ours = ink(written);
+        !ours.is_empty() && ink(&region).contains(&ours)
+    }
+
+    /// Whether the bottom composer currently shows our pasted turn (matching either a large-paste
+    /// placeholder or the normalized leading/trailing needle of the text we pasted).
+    pub fn contains_pasted_draft(self, pane: &str, first: &str, last: &str) -> bool {
+        let Some(located) = self.locate_composer_region(pane) else {
+            return false;
+        };
+        let region = located.region;
+        if region.contains(PASTED_PLACEHOLDER_PREFIX) || region.contains("[Pasted") {
+            return true;
+        }
+        (!first.is_empty() && region.contains(first)) || (!last.is_empty() && region.contains(last))
+    }
+
+    /// A complete current composer containing exactly the writer's text, or one sole native
+    /// paste placeholder. This is only a view fingerprint: ownership also requires a witnessed
+    /// empty-to-paste transition, unchanged input generation and the captured native owner.
+    /// Never use the permissive prefix/placeholder matcher above as recovery authority.
+    pub fn owned_bus_paste(
+        self,
+        view: &crate::bus_paste::PasteView,
+        written: &str,
+    ) -> Option<String> {
+        let observed = self.observe_owned_bus_paste(view, written)?;
+        observed.initial_enter_ready.then_some(observed.fingerprint)
+    }
+
+    /// Revalidate the exact owned draft for the delayed Enter.
+    pub fn owned_bus_paste_for_recovery(
+        self,
+        view: &crate::bus_paste::PasteView,
+        written: &str,
+    ) -> Option<String> {
+        self.observe_owned_bus_paste(view, written)
+            .map(|observed| observed.fingerprint)
+    }
+
+    /// Sample ownership and the state of the advisory expansion hint together.
+    pub fn observe_owned_bus_paste(
+        self,
+        view: &crate::bus_paste::PasteView,
+        written: &str,
+    ) -> Option<crate::bus_paste::OwnedBusPaste> {
+        let pane = &view.full;
+        if !view.output_coherent || !self.prompt_rendered(pane) || written.is_empty() {
+            return None;
+        }
+        let located = self.locate_composer_region(pane)?;
+        if !located.closed || located.prompt_idx >= located.end_idx {
+            return None;
+        }
+        if (view.cursor_row as usize) < located.prompt_idx
+            || (view.cursor_row as usize) >= located.end_idx
+        {
+            return None;
+        }
+        let mut lines: Vec<_> = pane.lines().collect();
+        let prompt = lines.get(located.prompt_idx)?.trim_start();
+        let open = (0..located.prompt_idx)
+            .rev()
+            .find(|idx| !lines[*idx].trim().is_empty())?;
+        let border = lines[open].trim();
+        let bordered_prompt = match self {
+            Self::Antigravity => is_caret_prompt_line(prompt) && agy_opening_rule(border),
+            Self::Claude => {
+                prompt.starts_with(CLAUDE_PROMPT_GLYPH)
+                    && border.starts_with("────────")
+                    && border.chars().all(|ch| ch == '─')
             }
         };
-        let mut buf = [0u8; 4096];
-        loop {
-            if stop.load(Ordering::Acquire) {
-                clear_cached_pipe_relay(&relay_state, &relay_path);
-                break;
-            }
-            if relay_tx.receiver_count() == 0
-                && clear_unobserved_cached_pipe_relay(&relay_state, &relay_path)
-            {
-                break;
-            }
-            match f.read(&mut buf) {
-                Ok(0) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Ok(n) => {
-                    let _ = relay_tx.send(buf[..n].to_vec());
-                }
-                Err(_) => {
-                    // Seek to end on transient error to stay in sync with the writer.
-                    let _ = f.seek(std::io::SeekFrom::End(0));
-                    std::thread::sleep(Duration::from_millis(10));
+        if !bordered_prompt {
+            return None;
+        }
+        // An old composer can survive a partial modal redraw. Reject known blocking chrome
+        // outside the owned input, even if its old cursor/text still look plausible. Ambiguous
+        // historical blocking text deliberately refuses recovery rather than risking a key.
+        let has_native_wait_chrome = self == Self::Claude;
+        let background_status = has_native_wait_chrome
+            .then(|| (0..open).rev().find(|&idx| !lines[idx].trim().is_empty()))
+            .flatten()
+            .filter(|&idx| {
+                nexus_harness_claude::native::input_recovery::is_background_wait_status(lines[idx])
+            });
+        let hint = has_native_wait_chrome
+            .then(|| {
+                (located.end_idx + 1..lines.len())
+                    .find(|&idx| lines[idx].trim() == "paste again to expand")
+            })
+            .flatten();
+        let outside = lines
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| (*idx < open || *idx > located.end_idx) && Some(*idx) != hint)
+            .map(|(_, line)| *line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lower = outside.to_ascii_lowercase();
+        if has_native_wait_chrome
+            && nexus_harness_claude::native::input_recovery::blocks_owned_paste_recovery(&outside)
+        {
+            return None;
+        }
+        if detect_sign_in_screen(self, &outside).is_some()
+            || [
+                "needs approval for",
+                "requesting permission for:",
+                "run this command?",
+                "requires approval",
+                "waiting for approval",
+                "approval required",
+                "permission request",
+                "do you want to proceed?",
+                "ctrl+k approve",
+                "compacting conversation",
+                "compacting context",
+            ]
+            .iter()
+            .any(|text| lower.contains(text))
+        {
+            return None;
+        }
+        // Current native input chrome uses one NBSP after the glyph. Preserve payload spaces;
+        // normalize only that single glyph separator. The full fingerprint below remains exact.
+        let region = located
+            .region
+            .strip_prefix('\u{a0}')
+            .map(|tail| format!(" {tail}"))
+            .unwrap_or_else(|| located.region.clone());
+        let rendered = normalize_extracted_composer_draft(&region);
+        let normalized = written.replace("\r\n", "\n").replace('\r', "\n");
+        let exact = rendered == normalized.trim_end_matches('\n');
+        // TUIs paint a trailing blank cursor cell after a collapsed paste. Only one complete
+        // placeholder may occupy the region; whitespace is retained in the immutable witness.
+        let placeholder = sole_paste_placeholder(rendered.trim());
+        if !exact && !placeholder {
+            return None;
+        }
+        // Preserve the complete visible frame, including chrome above the composer. A new
+        // unknown dialog or subagent card must not inherit the old root's key authority merely
+        // because it left that composer intact. This deliberately refuses unrelated redraws too.
+        if let Some(idx) = background_status {
+            lines[idx] = "Waiting for background agents to finish";
+            let mut task_rows = false;
+            for line in &mut lines[located.end_idx + 1..] {
+                if line.trim() == "● main" {
+                    task_rows = true;
+                } else if task_rows {
+                    let Some(task) =
+                        nexus_harness_claude::native::input_recovery::background_task_without_elapsed(line)
+                    else { break };
+                    *line = task;
                 }
             }
         }
-        let _ = std::fs::remove_file(&relay_path);
-    });
+        // The native composer paints the expansion hint and its non-interactive mode/shortcut
+        // advice in the same footer row. Preserve that row's position.
+        let footer = located.end_idx + 1;
+        if (hint == Some(footer))
+            || (has_native_wait_chrome
+                && lines.get(footer).is_some_and(|line| {
+                    nexus_harness_claude::native::input_recovery::is_permission_mode_advice(line)
+                }))
+        {
+            lines[footer] = "";
+        }
+        let fingerprint = if has_native_wait_chrome {
+            lines.join("\n").trim_end_matches('\n').to_owned()
+        } else {
+            pane.clone()
+        };
+        Some(crate::bus_paste::OwnedBusPaste {
+            fingerprint,
+            initial_enter_ready: hint.is_none(),
+        })
+    }
+
+    fn closed_composer(self, pane: &str) -> Option<LocatedComposerRegion> {
+        self.locate_composer_region(pane)
+            .filter(|composer| composer.closed)
+    }
+
+    fn locate_composer_region(self, pane: &str) -> Option<LocatedComposerRegion> {
+        let lines: Vec<&str> = pane.lines().collect();
+        let (prompt_idx, prompt_prefix_chars, first_tail, overflowed) = match self {
+            Self::Claude => {
+                // The live composer's prompt row: the last row that starts with the glyph directly
+                // under a rule, or an overflowed top border hiding the prompt row. Continuation
+                // rows may quote `❯` (a paste of a terminal screen); they are composer text, not
+                // another prompt row.
+                let normal = (1..lines.len()).rev().find(|&idx| {
+                    lines[idx].starts_with(CLAUDE_PROMPT_GLYPH)
+                        && is_horizontal_rule_line(lines[idx - 1])
+                });
+                let overflow = locate_overflow_composer(&lines);
+                match (normal, overflow) {
+                    (Some(n_idx), Some((o_top, _))) if o_top > n_idx => {
+                        (o_top + 1, 0, lines[o_top + 1], true)
+                    }
+                    (None, Some((o_top, _))) => (o_top + 1, 0, lines[o_top + 1], true),
+                    (Some(idx), _) => {
+                        let tail = &lines[idx][CLAUDE_PROMPT_GLYPH.len()..];
+                        (idx, 1, tail, false)
+                    }
+                    (None, None) => {
+                        let idx = lines
+                            .iter()
+                            .rposition(|l| l.contains(CLAUDE_PROMPT_GLYPH))?;
+                        let (before, tail) = lines[idx].rsplit_once(CLAUDE_PROMPT_GLYPH)?;
+                        (idx, before.chars().count() + 1, tail, false)
+                    }
+                }
+            }
+            Self::Antigravity => {
+                let idx = (1..lines.len()).rev().find(|&idx| {
+                    is_caret_prompt_line(lines[idx]) && agy_opening_rule(lines[idx - 1])
+                })?;
+                let trimmed = lines[idx].trim_start();
+                let leading_ws_chars = lines[idx].chars().count() - trimmed.chars().count();
+                let tail = trimmed.strip_prefix('>').unwrap_or("");
+                (idx, leading_ws_chars + 1, tail, false)
+            }
+        };
+        let mut region = String::from(first_tail);
+        let mut found_closing_border = false;
+        let mut end_idx = lines.len();
+        for (offset, line) in lines[prompt_idx + 1..].iter().enumerate() {
+            if self.closing_rule(line) {
+                found_closing_border = true;
+                end_idx = prompt_idx + 1 + offset;
+                break;
+            }
+            region.push('\n');
+            region.push_str(line);
+        }
+        Some(LocatedComposerRegion {
+            prompt_idx,
+            prompt_prefix_chars,
+            end_idx,
+            region,
+            closed: found_closing_border,
+            overflowed,
+        })
+    }
+
+    fn closing_rule(self, line: &str) -> bool {
+        match self {
+            Self::Claude => is_horizontal_rule_line(line),
+            Self::Antigravity => line.starts_with("────────"),
+        }
+    }
+
+    fn composer_region_from(
+        self,
+        pane: &str,
+        prompt_idx: usize,
+        prompt_prefix_chars: usize,
+        max_end_idx: usize,
+    ) -> (String, bool) {
+        let lines: Vec<&str> = pane.lines().collect();
+        let first_tail = match lines.get(prompt_idx) {
+            None => "",
+            Some(line) => match self {
+                Self::Claude => {
+                    if prompt_prefix_chars == 0 {
+                        line
+                    } else if let Some(tail) = line.strip_prefix(CLAUDE_PROMPT_GLYPH) {
+                        tail
+                    } else if let Some((_, tail)) = line.rsplit_once(CLAUDE_PROMPT_GLYPH) {
+                        tail
+                    } else {
+                        slice_after_char_col(line, prompt_prefix_chars)
+                    }
+                }
+                Self::Antigravity => {
+                    if is_caret_prompt_line(line) {
+                        line.trim_start().strip_prefix('>').unwrap_or("")
+                    } else {
+                        slice_after_char_col(line, prompt_prefix_chars)
+                    }
+                }
+            },
+        };
+        let mut region = String::from(first_tail);
+        let mut found_closing_border = false;
+        if prompt_idx + 1 < lines.len() {
+            let scan_end = max_end_idx.min(lines.len());
+            for line in &lines[prompt_idx + 1..scan_end] {
+                if self.closing_rule(line) {
+                    found_closing_border = true;
+                    break;
+                }
+                region.push('\n');
+                region.push_str(line);
+            }
+            if !found_closing_border
+                && lines
+                    .get(max_end_idx)
+                    .is_some_and(|line| self.closing_rule(line))
+            {
+                found_closing_border = true;
+            }
+        }
+        (region, found_closing_border)
+    }
 }
 
-fn clear_cached_pipe_relay(
-    relay_state: &Weak<Mutex<Option<PipeRelay>>>,
-    relay_path: &std::path::Path,
+fn logical_line_end_rows(screen: &MuxScreen, rows: u16, _cols: u16) -> Vec<u16> {
+    let mut end_rows = Vec::with_capacity(usize::from(rows));
+    let mut wrapping = false;
+    for row in 0..rows {
+        let has_contents = !screen.row_text(row).is_empty();
+        if !has_contents && wrapping {
+            end_rows.push(row - 1);
+        }
+        let row_wrapped = screen.row_wrapped(row);
+        if !row_wrapped {
+            end_rows.push(row);
+        }
+        wrapping = row_wrapped;
+    }
+    if wrapping && rows > 0 {
+        end_rows.push(rows - 1);
+    }
+    end_rows
+}
+
+fn sole_paste_placeholder(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("[Pasted text #") else {
+        return false;
+    };
+    let Some((id, rest)) = rest.split_once(" +") else {
+        return false;
+    };
+    let Some(lines) = rest.strip_suffix(" lines]") else {
+        return false;
+    };
+    let decimal =
+        |s: &str| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit());
+    decimal(id) && decimal(lines)
+}
+
+pub(crate) struct LocatedComposerRegion {
+    pub(crate) prompt_idx: usize,
+    pub(crate) prompt_prefix_chars: usize,
+    pub(crate) end_idx: usize,
+    pub(crate) region: String,
+    pub(crate) closed: bool,
+    overflowed: bool,
+}
+
+fn panes_correspond_for_composer(
+    full_pane: &str,
+    non_dim_pane: &str,
+    full: &LocatedComposerRegion,
 ) -> bool {
-    let Some(relay_state) = relay_state.upgrade() else {
-        return true;
-    };
-    let Ok(mut relay) = relay_state.lock() else {
-        return true;
-    };
-    if relay
-        .as_ref()
-        .map(|relay| relay.path.as_path() == relay_path)
-        .unwrap_or(false)
+    let full_lines: Vec<&str> = full_pane.lines().collect();
+    let non_dim_lines: Vec<&str> = non_dim_pane.lines().collect();
+
+    if non_dim_pane.trim().is_empty() {
+        return false;
+    }
+
+    if non_dim_lines
+        .iter()
+        .skip(full_lines.len())
+        .any(|line| !line.trim().is_empty())
     {
-        relay.take();
+        return false;
+    }
+
+    if full.closed
+        && !non_dim_lines
+            .get(full.end_idx)
+            .is_some_and(|line| is_horizontal_rule_line(line))
+    {
+        return false;
+    }
+
+    for (idx, full_line) in full_lines.iter().enumerate() {
+        let nd_line = non_dim_lines.get(idx).copied().unwrap_or("");
+        if is_horizontal_rule_line(full_line) && !is_horizontal_rule_line(nd_line) {
+            return false;
+        }
+        if is_overflow_top_border(full_line) && nd_line.chars().filter(|&ch| ch == '─').count() < 6
+        {
+            return false;
+        }
+        if !is_non_ws_subsequence(nd_line, full_line) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_non_ws_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay = haystack.chars().filter(|ch| !ch.is_whitespace());
+    for ch in needle.chars().filter(|ch| !ch.is_whitespace()) {
+        if !hay.any(|h| h == ch) {
+            return false;
+        }
+    }
+    true
+}
+
+fn slice_after_char_col(line: &str, col: usize) -> &str {
+    match line.char_indices().nth(col) {
+        Some((byte_idx, _)) => &line[byte_idx..],
+        None => "",
+    }
+}
+
+fn is_composer_region_empty(region: &str) -> bool {
+    region.trim().is_empty()
+}
+
+fn uncertain_composer_marker(region: &str) -> Option<&'static str> {
+    if region.contains('\u{fffd}') {
+        return Some("composer contains unreadable replacement characters");
+    }
+    if region.contains(PASTED_PLACEHOLDER_PREFIX)
+        || region.contains("[Pasted ")
+        || region.contains("[Pasted#")
+        || region.contains("[Image #")
+        || region.contains("[Attachment")
+    {
+        return Some("composer contains a collapsed paste or attachment placeholder");
+    }
+    let lower = region.to_ascii_lowercase();
+    if lower.contains("lines hidden") || lower.contains("more lines") || lower.contains("... (+") {
+        return Some("composer draft appears truncated or scrolled");
+    }
+    None
+}
+
+fn normalize_extracted_composer_draft(region: &str) -> String {
+    let mut lines: Vec<&str> = region.split('\n').collect();
+    if let Some(first) = lines.first_mut() {
+        *first = first.strip_prefix(' ').unwrap_or(first);
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+
+fn is_menu_option_rest(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\u{a0}']);
+    if rest.starts_with(['✔', '✓', '●', '○', '◉', '☐', '☑']) {
         return true;
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=2).contains(&digits) && rest[digits..].starts_with(". ")
+}
+
+fn is_claude_menu_cursor_line(line: &str) -> bool {
+    let trimmed = line.trim_matches([' ', '\u{a0}', '│']);
+    let Some(rest) = trimmed.strip_prefix(CLAUDE_PROMPT_GLYPH) else {
+        return false;
+    };
+    is_menu_option_rest(rest)
+}
+
+fn footer_shows_not_logged_in(lines: &[&str]) -> bool {
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("not logged in") || lower.contains("please run /login")
+    })
+}
+
+fn is_overflow_top_border(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("───")
+        || !trimmed.ends_with("───")
+        || trimmed.chars().filter(|&ch| ch == '─').count() < 6
+    {
+        return false;
+    }
+    let inner = trimmed.trim_matches('─').trim();
+    let Some(after_arrow) = inner.strip_prefix('↑') else {
+        return false;
+    };
+    if !after_arrow.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let after_ws = after_arrow.trim_start();
+    let digits = after_ws.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && &after_ws[digits..] == " more"
+}
+
+fn locate_overflow_composer(lines: &[&str]) -> Option<(usize, usize)> {
+    for top_idx in (0..lines.len()).rev() {
+        if !is_overflow_top_border(lines[top_idx]) {
+            continue;
+        }
+        let end_idx = lines[top_idx + 1..]
+            .iter()
+            .position(|line| is_horizontal_rule_line(line))
+            .map(|offset| top_idx + 1 + offset)?;
+        if end_idx <= top_idx + 1 {
+            continue;
+        }
+        let footer = &lines[end_idx + 1..];
+        if footer_shows_not_logged_in(footer)
+            || footer.iter().filter(|l| !l.trim().is_empty()).count() >= PROMPT_SCAN_TAIL_LINES
+        {
+            continue;
+        }
+        return Some((top_idx, end_idx));
+    }
+    None
+}
+
+/// Whether the glyph-prompt input box is rendered in the tail of `pane`.
+fn claude_prompt_rendered(pane: &str) -> bool {
+    let lines: Vec<&str> = pane.lines().collect();
+
+    // 1. Live bordered composer: `❯` directly under a horizontal rule `────`, or an overflowed
+    //    top border (`─── ↑ N more ───`) with a closing rule and short footer.
+    let normal = (1..lines.len()).rev().find(|&idx| {
+        lines[idx].starts_with(CLAUDE_PROMPT_GLYPH) && is_horizontal_rule_line(lines[idx - 1])
+    });
+    let overflow = locate_overflow_composer(&lines);
+    match (normal, overflow) {
+        (Some(n_idx), Some((_, o_end))) if o_end > n_idx => return true,
+        (None, Some(_)) => return true,
+        (Some(prompt_idx), _) => {
+            let end_idx = lines[prompt_idx + 1..]
+                .iter()
+                .position(|line| is_horizontal_rule_line(line))
+                .map(|offset| prompt_idx + 1 + offset);
+            let anchor = end_idx.unwrap_or(prompt_idx);
+            let footer = &lines[anchor + 1..];
+            if footer_shows_not_logged_in(footer) {
+                return false;
+            }
+            return footer.iter().filter(|line| !line.trim().is_empty()).count()
+                < PROMPT_SCAN_TAIL_LINES;
+        }
+        (None, None) => {}
+    }
+
+    // 2. Borderless synthetic `❯ ` prompt fixtures (must NOT match onboarding/menu cursors or
+    //    unauthenticated footers).
+    let non_empty: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(idx, line)| (idx, *line))
+        .collect();
+    let start = non_empty.len().saturating_sub(PROMPT_SCAN_TAIL_LINES);
+    let Some(&(prompt_idx, prompt_line)) = non_empty[start..]
+        .iter()
+        .rev()
+        .find(|(_, line)| line.contains(CLAUDE_PROMPT_GLYPH))
+    else {
+        return false;
+    };
+    if is_claude_menu_cursor_line(prompt_line) {
+        return false;
+    }
+    if footer_shows_not_logged_in(&lines[prompt_idx + 1..]) {
+        return false;
+    }
+    let after_glyph = prompt_line
+        .rsplit_once(CLAUDE_PROMPT_GLYPH)
+        .map(|(_, tail)| tail.trim())
+        .unwrap_or("");
+    if !after_glyph.is_empty()
+        && nexus_harness_claude::native::input_recovery::has_onboarding_chrome(pane)
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn is_horizontal_rule_line(line: &str) -> bool {
+    line.chars().filter(|ch| *ch == '─').count() >= 8
+}
+
+fn is_caret_prompt_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed == ">" || trimmed.starts_with("> ") || trimmed.starts_with(">\u{a0}")
+}
+
+fn agy_footer_prefix(footer: &str) -> bool {
+    footer.starts_with("? for shortcuts") || footer.starts_with("esc to cancel")
+}
+
+fn agy_prompt_span_above(screen: &MuxScreen, border: u16) -> Option<u16> {
+    let mut prompt_row = border.checked_sub(1)?;
+    while prompt_row > 0 && screen.row_wrapped(prompt_row - 1) {
+        prompt_row -= 1;
+    }
+    if prompt_row == 0
+        || !is_caret_prompt_line(&screen.row_text(prompt_row))
+        || !agy_opening_rule(&screen.row_text(prompt_row - 1))
+    {
+        return None;
+    }
+    Some(prompt_row)
+}
+
+fn agy_composer_hint_span(
+    screen: &MuxScreen,
+    last_border: u16,
+    is_border: &impl Fn(String) -> bool,
+) -> Option<(u16, u16)> {
+    if let Some(prompt_row) = agy_prompt_span_above(screen, last_border) {
+        return Some((prompt_row, last_border));
+    }
+    let prev_border = (0..last_border).rfind(|r| is_border(screen.row_text(*r)))?;
+    let tray_rows = usize::from(last_border - prev_border - 1);
+    if !(1..PROMPT_SCAN_TAIL_LINES).contains(&tray_rows) {
+        return None;
+    }
+    let mut tray_lines = Vec::with_capacity(tray_rows);
+    for r in (prev_border + 1)..last_border {
+        let line = screen.row_text(r);
+        if is_caret_prompt_line(&line) {
+            return None;
+        }
+        tray_lines.push(line);
+    }
+    let tray = tray_lines.join("\n");
+    if tray.trim().is_empty() || agy_dialog_marker(&tray).is_some() {
+        return None;
+    }
+    let prompt_row = agy_prompt_span_above(screen, prev_border)?;
+    Some((prompt_row, prev_border))
+}
+
+const AGY_MODE_HINTS: [&str; 4] = [
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "Plan mode: research & plan only (shift+tab to cycle)",
+    "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "Ask mode: ask before edits & commands (shift+tab to cycle)",
+];
+
+fn collapse_hint_whitespace(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.replace('\u{a0}', " ").split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
+}
+
+fn composer_text_matches_written(rendered: &str, written: &str) -> bool {
+    let strip_ws = |text: &str| {
+        text.chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+    };
+    let actual = strip_ws(rendered);
+    if actual.is_empty() {
+        return false;
+    }
+    let expected = strip_ws(written);
+    if expected.is_empty() {
+        return false;
+    }
+    if expected == actual || expected.starts_with(&actual) || expected.ends_with(&actual) {
+        return true;
+    }
+    let written_lines: Vec<String> = written
+        .replace('\r', "\n")
+        .split('\n')
+        .map(strip_ws)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for start in 0..written_lines.len() {
+        if written_lines[start].starts_with(&actual) || written_lines[start].ends_with(&actual) {
+            return true;
+        }
+        let mut slice = String::new();
+        for line in &written_lines[start..] {
+            slice.push_str(line);
+            if slice == actual {
+                return true;
+            }
+            if slice.len() >= actual.len() {
+                break;
+            }
+        }
+    }
+    let rendered_lines: Vec<String> = rendered
+        .replace('\r', "\n")
+        .split('\n')
+        .map(strip_ws)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if rendered_lines.len() > 1 {
+        let mut cursor = 0usize;
+        let all_match_in_order = rendered_lines.iter().all(|r_line| {
+            let Some(rel) = written_lines[cursor..].iter().position(|w_line| {
+                w_line == r_line || w_line.starts_with(r_line) || w_line.ends_with(r_line)
+            }) else {
+                return false;
+            };
+            cursor += rel + 1;
+            true
+        });
+        if all_match_in_order {
+            return true;
+        }
     }
     false
 }
 
-fn clear_unobserved_cached_pipe_relay(
-    relay_state: &Weak<Mutex<Option<PipeRelay>>>,
-    relay_path: &std::path::Path,
-) -> bool {
-    let Some(relay_state) = relay_state.upgrade() else {
-        return true;
+fn is_agy_mode_hint_template(collapsed: &str) -> bool {
+    let Some((prefix, _)) = collapsed.split_once(" mode:") else {
+        return false;
     };
-    let Ok(mut relay) = relay_state.lock() else {
-        return true;
-    };
-    let Some(current) = relay.as_ref() else {
-        return true;
-    };
-    if current.path.as_path() != relay_path {
+    !prefix.is_empty()
+        && prefix.starts_with(|ch: char| ch.is_ascii_uppercase())
+        && prefix
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        && collapsed.ends_with("(shift+tab to cycle)")
+}
+
+fn is_agy_mode_hint_text(collapsed: &str) -> bool {
+    if !collapsed.contains(" mode:") {
         return false;
     }
-    if current.tx.receiver_count() != 0 {
+    let prefix_candidate = collapsed
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim_end();
+    if !prefix_candidate.is_empty()
+        && prefix_candidate.contains(" mode:")
+        && AGY_MODE_HINTS
+            .iter()
+            .any(|known| known.starts_with(prefix_candidate))
+    {
+        return true;
+    }
+    is_agy_mode_hint_template(collapsed)
+}
+
+/// Stricter Antigravity mode-hint check for text-only classification (without a footer color
+/// witness): accepts exact known mode hints (including soft/hard-wrapped copies), explicitly
+/// ellipsis-truncated prefixes of known hints, or a single-line `<Mode> mode: ... (shift+tab to cycle)`
+/// placeholder. Never matches arbitrary multiline drafts or bare `"Auto mode:"` user text.
+fn is_agy_never_draft_mode_hint(raw_text: &str, collapsed: &str) -> bool {
+    if !collapsed.contains(" mode:") {
         return false;
     }
-    relay.take();
-    true
-}
-
-fn resolve_pane_target(
-    tmux_bin: &str,
-    socket: &std::path::Path,
-    session_name: &str,
-) -> Result<String, String> {
-    let out = Command::new(tmux_bin)
-        .args([
-            "-S",
-            &socket.to_string_lossy(),
-            "list-panes",
-            "-t",
-            session_name,
-            "-F",
-            "#{session_name}:#{window_index}.#{pane_index}",
-        ])
-        .output()
-        .map_err(|e| format!("tmux list-panes spawn failed: {e}"))?;
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        let detail = if detail.trim().is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        } else {
-            detail.trim().to_string()
-        };
-        return Err(format!("tmux list-panes failed: {detail}"));
+    if AGY_MODE_HINTS.iter().any(|known| collapsed == *known) {
+        return true;
     }
-    let first = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    Ok(first.unwrap_or_else(|| session_name.to_string()))
-}
-
-#[async_trait::async_trait]
-impl crate::HarnessInput for TmuxHarness {
-    /// Deliver `text` as one submitted turn. The verified-submit sequence is blocking + poll-based
-    /// (it shells to `tmux` and sleeps between captures), so it runs on a blocking thread to keep the
-    /// async runtime free.
-    async fn send_turn(&self, text: &str) -> Result<(), String> {
-        // SAFETY of the borrow: `inject` only reads `&self` fields and shells out; we hold a 'static
-        // future by cloning the small identity into a worker. Simpler: run synchronously on a blocking
-        // thread via `spawn_blocking` over a cheap clone.
-        let this = self.cheap_clone();
-        let text = text.to_string();
-        tokio::task::spawn_blocking(move || this.inject(&text))
-            .await
-            .map_err(|e| format!("send_turn worker panicked: {e}"))?
-    }
-
-    async fn interrupt_active_turn(&self) -> Result<(), String> {
-        let this = self.cheap_clone();
-        tokio::task::spawn_blocking(move || {
-            this.terminal
-                .run_tmux(&["send-keys", "-t", &this.terminal.target, "C-c"])
-        })
-        .await
-        .map_err(|e| format!("interrupt worker panicked: {e}"))?
-    }
-
-    fn is_alive(&self) -> bool {
-        self.has_session()
-    }
-}
-
-impl TmuxHarness {
-    /// A field-by-field clone for moving into a blocking worker (all fields are cheap owned data).
-    fn cheap_clone(&self) -> TmuxHarness {
-        TmuxHarness {
-            terminal: self.terminal.clone(),
-            submit_strategy: self.submit_strategy,
+    if collapsed.ends_with('…') || collapsed.ends_with("...") {
+        let prefix_candidate = collapsed
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim_end();
+        if !prefix_candidate.is_empty()
+            && prefix_candidate.contains(" mode:")
+            && AGY_MODE_HINTS
+                .iter()
+                .any(|known| known.starts_with(prefix_candidate))
+        {
+            return true;
         }
     }
+    !raw_text.contains('\n') && is_agy_mode_hint_template(collapsed)
 }
 
-impl crate::TerminalWriter for TmuxHarness {
-    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        self.write_terminal_bytes(bytes)
+fn has_footer_column_suffix(rest: &str) -> bool {
+    rest.is_empty()
+        || rest.starts_with("  ")
+        || rest.starts_with('\t')
+        || rest.starts_with(" · ")
+}
+
+fn is_never_draft_footer_line(raw_line: &str) -> bool {
+    let normalized = raw_line.replace('\u{a0}', " ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-}
-
-impl crate::TerminalBackend for TmuxHarness {
-    fn attach(&self) -> crate::TerminalAttachment {
-        crate::TerminalAttachment {
-            reader: self.pipe_output(),
-            writer: Arc::new(self.clone()),
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "? for shortcuts",
+        "esc to cancel",
+        "esc to interrupt",
+        "shift+tab to cycle",
+    ] {
+        if lower
+            .strip_prefix(prefix)
+            .is_some_and(has_footer_column_suffix)
+        {
+            return true;
         }
     }
-
-    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        self.resize_terminal(cols, rows)
+    if lower == "(shift+tab to cycle)" {
+        return true;
     }
-
-    fn current_size(&self) -> Option<(u16, u16)> {
-        self.terminal.pane_size()
-    }
+    let collapsed = collapse_hint_whitespace(trimmed);
+    let collapsed_lower = collapsed.to_ascii_lowercase();
+    collapsed.starts_with("⏵⏵ ") && collapsed_lower.ends_with("(shift+tab to cycle)")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TerminalInputAction {
-    Literal(String),
-    Key(&'static str),
-}
-
-fn terminal_input_actions(bytes: &[u8]) -> Vec<TerminalInputAction> {
-    let mut out = Vec::new();
-    let mut literal = Vec::new();
-    let flush_literal = |literal: &mut Vec<u8>, out: &mut Vec<TerminalInputAction>| {
-        if !literal.is_empty() {
-            out.push(TerminalInputAction::Literal(
-                String::from_utf8_lossy(literal).into_owned(),
-            ));
-            literal.clear();
-        }
-    };
-
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' | b'\n' => {
-                flush_literal(&mut literal, &mut out);
-                out.push(TerminalInputAction::Key("Enter"));
-                i += 1;
-            }
-            0x7f => {
-                flush_literal(&mut literal, &mut out);
-                out.push(TerminalInputAction::Key("BSpace"));
-                i += 1;
-            }
-            0x03 => {
-                flush_literal(&mut literal, &mut out);
-                out.push(TerminalInputAction::Key("C-c"));
-                i += 1;
-            }
-            0x1b if bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2).is_some() => {
-                let key = match bytes[i + 2] {
-                    b'A' => Some("Up"),
-                    b'B' => Some("Down"),
-                    b'C' => Some("Right"),
-                    b'D' => Some("Left"),
-                    _ => None,
-                };
-                if let Some(key) = key {
-                    flush_literal(&mut literal, &mut out);
-                    out.push(TerminalInputAction::Key(key));
-                    i += 3;
-                } else {
-                    literal.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                literal.push(b);
-                i += 1;
-            }
-        }
-    }
-    flush_literal(&mut literal, &mut out);
-    out
-}
-
-/// Reap orphan PTY backend servers left by a previous (unclean) daemon shutdown.
+/// Treat harness mode-hint placeholders and footer/shortcut chrome rows as never-draft so
+/// draft preservation never captures and re-pastes TUI chrome into a live composer (T-665).
 ///
-/// The current production backend is tmux: each harness runs on a private socket
-/// `<tmpdir>/nexus-tmux-*.sock`; we `kill-server` on each and remove the stale socket file.
-/// Best-effort, called on daemon boot so orphaned native harness processes never pile up across
-/// restarts. Returns the number of sockets reaped.
-pub fn reap_orphan_pty_backends() -> usize {
-    let dir = std::env::temp_dir();
-    let tmux = resolve_tmux();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 0;
-    };
-    let mut reaped = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if !(name.starts_with("nexus-tmux-") && name.ends_with(".sock")) {
+/// Only matches exact/column-separated chrome lines and never collapses arbitrary multiline
+/// user prose across newlines (so e.g. `esc to cancel\nplease preserve this actual draft` or
+/// `? for shortcuts: document the handler` remain real human drafts).
+fn is_never_draft_hint_or_footer(strategy: TuiSubmitStrategy, text: &str) -> bool {
+    let collapsed = collapse_hint_whitespace(text);
+    if collapsed.is_empty() {
+        return true;
+    }
+    if strategy == TuiSubmitStrategy::Antigravity
+        && is_agy_never_draft_mode_hint(text, &collapsed)
+    {
+        return true;
+    }
+    let mut has_non_empty = false;
+    for line in text.lines() {
+        let line_collapsed = collapse_hint_whitespace(line);
+        if line_collapsed.is_empty() {
             continue;
         }
-        // Best-effort: kill the server on this private socket, then drop the (now-dead) socket file.
-        let _ = std::process::Command::new(&tmux)
-            .arg("-S")
-            .arg(&path)
-            .arg("kill-server")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::fs::remove_file(&path);
-        reaped += 1;
-    }
-    reaped
-}
-
-// ── pure helpers (ported from omnigent; unit-tested below) ────────────────────────────────────────
-
-/// Resolve the `tmux` binary: prefer `~/.local/bin/tmux` (the 3.5a install on this host), else PATH.
-fn resolve_tmux() -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let local = PathBuf::from(&home).join(".local/bin/tmux");
-        if local.is_file() {
-            return local.to_string_lossy().into_owned();
+        has_non_empty = true;
+        let is_chrome = is_never_draft_footer_line(line)
+            || (strategy == TuiSubmitStrategy::Antigravity
+                && is_agy_never_draft_mode_hint(line, &line_collapsed));
+        if !is_chrome {
+            return false;
         }
     }
-    "tmux".to_string()
+    has_non_empty
 }
 
-/// Defaults for headed tmux panes so TUIs render with color even if the daemon shell is bland.
-fn tmux_headed_env_defaults() -> Vec<(String, String)> {
-    vec![
-        ("TERM".to_string(), "screen-256color".to_string()),
-        ("COLORTERM".to_string(), "truecolor".to_string()),
-    ]
-}
-
-fn tmux_new_session_args(
-    socket: &std::path::Path,
-    session_name: &str,
-    w: u16,
-    h: u16,
-    shell_cmd: &str,
-) -> Vec<String> {
-    vec![
-        "-2".into(),
-        "-S".into(),
-        socket.to_string_lossy().into_owned(),
-        "new-session".into(),
-        "-d".into(),
-        "-s".into(),
-        session_name.into(),
-        "-x".into(),
-        w.to_string(),
-        "-y".into(),
-        h.to_string(),
-        "sh".into(),
-        "-c".into(),
-        shell_cmd.into(),
-    ]
-}
-
-/// Single-quote-escape for `sh -c`: wrap in `'…'`, and turn any interior `'` into `'\''`.
-fn sh_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
+/// Some headed TUIs paint their empty mode hint in a muted non-default foreground without SGR 2.
+/// A typed or pasted copy uses the default input foreground and is left unmasked.
+fn agy_mode_hint_row(screen: &MuxScreen) -> Option<u16> {
+    let (cols, rows) = screen.size();
+    let last_non_empty = (0..rows).rfind(|r| !screen.row_text(*r).trim().is_empty())?;
+    let is_border = |text: String| text.starts_with("────────") && text.chars().all(|c| c == '─');
+    // Status text can wrap onto several physical rows. The composer bottom rule
+    // (or the composer closing rule above a running-task/subagent tray) owns the
+    // hint, while the footer row below the divider may also supply the foreground witness.
+    let last_border = (0..=last_non_empty).rfind(|r| is_border(screen.row_text(*r)))?;
+    let (prompt_row, bottom) = agy_composer_hint_span(screen, last_border, &is_border)?;
+    let (physical_rows, _) = screen.physical_rows();
+    let mut prompt = String::new();
+    for r in prompt_row..bottom {
+        if let Some(row_str) = physical_rows.get(usize::from(r)) {
+            prompt.push_str(row_str);
         }
     }
-    out.push('\'');
-    out
-}
-
-/// Build the shell command passed to `tmux new-session`.
-///
-/// This is public for integration tests; production callers should use [`TmuxHarness::launch`] or
-/// [`TmuxHarness::launch_with_env`] so socket/session bookkeeping stays correct.
-#[doc(hidden)]
-pub fn tmux_launch_shell_command(
-    program: &str,
-    args: &[String],
-    cwd: &str,
-    env: &[(String, String)],
-) -> String {
-    let mut shell_cmd = String::from(
-        "for v in $(env | sed -n 's/=.*//p' | grep -E '^(NEXUS_|CODEX_|CLAUDE_CONFIG_DIR$|HERMES_HOME$|OPENCODE_HOME$|OPENCODE_CONFIG_DIR$)' || true); do unset \"$v\"; done; ",
-    );
-    shell_cmd.push_str("unset NO_COLOR; ");
-    for (key, value) in env {
-        if safe_env_key(key) {
-            shell_cmd.push_str("export ");
-            shell_cmd.push_str(key);
-            shell_cmd.push('=');
-            shell_cmd.push_str(&sh_quote(value));
-            shell_cmd.push_str("; ");
+    let hint = prompt
+        .strip_prefix("> ")
+        .or_else(|| prompt.strip_prefix(">\u{a0}"))?;
+    let collapsed = collapse_hint_whitespace(hint);
+    let all_hint_cells_match = |ref_row: u16, ref_col: u16| {
+        (prompt_row..bottom).all(|r| {
+            let start_col = if r == prompt_row { 2 } else { 0 };
+            (start_col..cols).all(|col| {
+                screen.cell_is_inverse(r, col)
+                    || screen.cell_blank_or_matches_non_default_fg(r, col, ref_row, ref_col)
+            })
+        })
+    };
+    if last_border + 1 <= last_non_empty {
+        let footer_row = last_border + 1;
+        let footer = screen.row_text(footer_row);
+        if agy_footer_prefix(footer.trim_start())
+            && is_agy_mode_hint_text(&collapsed)
+            && (0..cols)
+                .find(|&col| {
+                    screen
+                        .cell_char(footer_row, col)
+                        .is_some_and(|ch| !ch.is_whitespace())
+                })
+                .is_some_and(|footer_fg_col| {
+                    screen.cell_has_non_default_fg(footer_row, footer_fg_col)
+                        && all_hint_cells_match(footer_row, footer_fg_col)
+                })
+        {
+            return Some(prompt_row);
         }
     }
-    shell_cmd.push_str("cd ");
-    shell_cmd.push_str(&sh_quote(cwd));
-    shell_cmd.push_str(" && exec ");
-    shell_cmd.push_str(&sh_quote(program));
-    for a in args {
-        shell_cmd.push(' ');
-        shell_cmd.push_str(&sh_quote(a));
+    // Also mask genuine muted/non-default-fg mode hints when paired with a non-standard
+    // footer (such as `subagent 5m22s`) or no footer at all, while leaving default-fg
+    // user input or owned pastes untouched.
+    if !is_agy_never_draft_mode_hint(hint, &collapsed) {
+        return None;
     }
-    shell_cmd
-}
-
-fn safe_env_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-        && !key.as_bytes()[0].is_ascii_digit()
-}
-
-/// Monotonic-ish nanos for unique temp file names.
-fn nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
-/// Whether claude's input prompt is rendered: scan the last [`PROMPT_SCAN_TAIL_LINES`] non-empty
-/// lines for the glyph (restricting to the tail avoids matching the glyph in scrollback).
-fn claude_prompt_rendered(pane: &str) -> bool {
-    let non_empty: Vec<&str> = pane.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = non_empty.len().saturating_sub(PROMPT_SCAN_TAIL_LINES);
-    non_empty[start..]
-        .iter()
-        .any(|l| l.contains(CLAUDE_PROMPT_GLYPH))
-}
-
-/// A short marker for spotting the draft in the input box: the first non-empty line of `content`
-/// (after CRLF normalization), truncated at the first control char and to [`DRAFT_NEEDLE_MAX_CHARS`].
-fn claude_submit_needle(content: &str) -> String {
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    for line in normalized.split('\n') {
-        // Truncate at the first control char (the TUI renders those differently).
-        let mut cut = line.len();
-        for (idx, ch) in line.char_indices() {
-            if (ch as u32) < 0x20 {
-                cut = idx;
-                break;
+    let mut ref_cell = None;
+    'find_ref: for r in prompt_row..bottom {
+        let start_col = if r == prompt_row { 2 } else { 0 };
+        for col in start_col..cols {
+            if !screen.cell_is_inverse(r, col)
+                && screen
+                    .cell_char(r, col)
+                    .is_some_and(|ch| !ch.is_whitespace())
+            {
+                ref_cell = Some((r, col));
+                break 'find_ref;
             }
         }
-        let trimmed = line[..cut].trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().take(DRAFT_NEEDLE_MAX_CHARS).collect();
-        }
     }
-    String::new()
+    let (ref_row, ref_col) = ref_cell?;
+    (screen.cell_has_non_default_fg(ref_row, ref_col) && all_hint_cells_match(ref_row, ref_col))
+        .then_some(prompt_row)
 }
 
-/// Whether the pasted draft is still visible in the input box: look only at the LAST glyph line (the
-/// live input box sits at the bottom, below the transcript echo) and check for the needle or the
-/// large-paste placeholder after the glyph.
-fn claude_draft_in_input_box(pane: &str, needle: &str) -> bool {
-    let last_glyph_line = pane.lines().rfind(|l| l.contains(CLAUDE_PROMPT_GLYPH));
-    let Some(line) = last_glyph_line else {
-        return false;
-    };
-    let tail = line
-        .rsplit_once(CLAUDE_PROMPT_GLYPH)
-        .map(|(_, t)| t)
-        .unwrap_or("");
-    if tail.contains(PASTED_PLACEHOLDER_PREFIX) {
+// vt100 can join the last soft-wrapped warning line and the top rule into one logical
+// line. The rule belongs to the composer even when text precedes its horizontal run.
+fn agy_opening_rule(line: &str) -> bool {
+    let line = line.trim_end();
+    line.len() - line.trim_end_matches('─').len() >= "────────".len()
+}
+
+fn agy_dialog_marker(chrome: &str) -> Option<&'static str> {
+    nexus_harness_claude::native::input_recovery::dialog_marker(chrome).or_else(|| {
+        let lower = chrome.to_ascii_lowercase();
+        [
+            "allow this command?",
+            "do you trust",
+            "accept this file edit?",
+            "allow creation of this file?",
+            "allow access to this file?",
+            "run this command?",
+            "allow calling this tool?",
+            "allow sandbox bypass for command execution?",
+            "allow administrator elevation?",
+            "allow remote debugging?",
+            "do you want to proceed?",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        .then_some("a native dialog is open")
+    })
+}
+
+fn has_shared_setup_screen(lower: &str) -> bool {
+    let has_shared_needle = [
+        "please sign in",
+        "sign in with",
+        "sign in to",
+        "sign in required",
+        "login required",
+        "please log in",
+        "log in to",
+        "not logged in",
+        "not authenticated",
+        "authentication required",
+        "authenticate with",
+        "enter authorization code",
+        "enter verification code",
+        "paste code here",
+        "do you trust the files in this folder?",
+        "do you trust the contents of this directory?",
+        "yes, i trust this folder",
+        "quick safety check",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if has_shared_needle {
         return true;
     }
-    !needle.is_empty() && tail.contains(needle)
+
+    lower.lines().any(|line| {
+        let trimmed = line
+            .trim()
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ' ' && c != '/');
+        matches!(
+            trimmed,
+            "sign in" | "log in" | "authenticate" | "login" | "/login"
+        )
+    })
 }
 
-/// Encode text as the `load-buffer` payload: normalize line endings, map `\n`/`\r`→CR (`0x0d`),
-/// `\t`→`0x09`, DROP other control bytes (a stray ESC would prematurely close the bracketed paste),
-/// pass everything else through as UTF-8. `paste-buffer -p` adds the bracketed-paste markers itself.
-fn paste_payload_bytes(text: &str) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut body = Vec::with_capacity(normalized.len());
-    for ch in normalized.chars() {
-        match ch {
-            '\n' => body.push(0x0d),
-            '\t' => body.push(0x09),
-            c if (c as u32) < 0x20 => {} // drop other control bytes
-            c => {
-                let mut buf = [0u8; 4];
-                body.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+/// Whether an app-server terminal screen shows an interactive ready composer prompt (not a
+/// setup/auth menu, numbered selection cursor, or transient loading/signing-in screen).
+pub fn codex_prompt_rendered(screen: &str) -> bool {
+    nexus_harness_codex::setup_screen::prompt_rendered(screen)
+}
+
+/// Detect an interactive setup, onboarding, folder-trust, or sign-in screen for an app-server
+/// terminal session.
+pub fn detect_codex_setup_screen(screen: &str) -> Option<&'static str> {
+    nexus_harness_codex::setup_screen::is_setup_screen(screen).then_some(crate::WAITING_FOR_SETUP)
+}
+
+/// Detect an interactive setup, onboarding, folder-trust, or sign-in screen when the composer
+/// prompt is NOT rendered.
+fn detect_sign_in_screen(strategy: TuiSubmitStrategy, screen: &str) -> Option<&'static str> {
+    let lower = screen.to_ascii_lowercase();
+    if has_shared_setup_screen(&lower) {
+        return Some(crate::WAITING_FOR_SETUP);
+    }
+
+    match strategy {
+        TuiSubmitStrategy::Antigravity => {
+            if lower.contains("accounts.google.com") || lower.contains("sign in with google") {
+                return Some(crate::WAITING_FOR_SETUP);
+            }
+        }
+        TuiSubmitStrategy::Claude => {
+            if nexus_harness_claude::native::input_recovery::has_setup_screen_lower(&lower) {
+                return Some(crate::WAITING_FOR_SETUP);
             }
         }
     }
-    body
+
+    None
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paste_payload_maps_newlines_to_cr_and_drops_control_bytes() {
-        // CRLF + lone CR coalesce to a single CR each; tab survives; a stray ESC is dropped.
-        let out = paste_payload_bytes("a\r\nb\rc\td\x1be");
-        assert_eq!(out, vec![b'a', 0x0d, b'b', 0x0d, b'c', 0x09, b'd', b'e']);
-    }
-
-    #[test]
-    fn prompt_rendered_only_matches_glyph_in_the_tail() {
-        // Glyph buried in scrollback (followed by >PROMPT_SCAN_TAIL_LINES non-empty lines) is NOT
-        // "ready".
-        let scrollback = format!(
-            "{CLAUDE_PROMPT_GLYPH} old\n{}",
-            (0..=PROMPT_SCAN_TAIL_LINES)
-                .map(|idx| format!("l{idx}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        assert!(!claude_prompt_rendered(&scrollback));
-        // Glyph in the live input box at the bottom IS ready.
-        let live = format!("transcript line\n\n{CLAUDE_PROMPT_GLYPH} ");
-        assert!(claude_prompt_rendered(&live));
-    }
-
-    #[test]
-    fn prompt_rendered_tolerates_post_compaction_footer_noise() {
-        let mut pane = format!("compact summary\n{CLAUDE_PROMPT_GLYPH} ");
-        for line in [
-            "esc to interrupt",
-            "ctrl-r to expand",
-            "tokens compacted",
-            "session resumed",
-            "nexus hook ready",
-            "status: idle",
-        ] {
-            pane.push('\n');
-            pane.push_str(line);
-        }
-        assert!(
-            claude_prompt_rendered(&pane),
-            "post-compaction status/footer lines should not hide the live prompt"
-        );
-    }
-
-    #[test]
-    fn claude_submit_needle_takes_first_nonempty_line_truncated() {
-        assert_eq!(
-            TuiSubmitStrategy::Claude.submit_needle("  \n  fix the bug \nmore"),
-            "fix the bug"
-        );
-        // Truncated at the first control char.
-        assert_eq!(
-            TuiSubmitStrategy::Claude.submit_needle("hello\tworld"),
-            "hello"
-        );
-        // Capped at DRAFT_NEEDLE_MAX_CHARS.
-        let long = "x".repeat(50);
-        assert_eq!(
-            TuiSubmitStrategy::Claude.submit_needle(&long).len(),
-            DRAFT_NEEDLE_MAX_CHARS
-        );
-        assert_eq!(TuiSubmitStrategy::Claude.submit_needle("   \n   "), "");
-    }
-
-    #[test]
-    fn claude_draft_in_input_box_uses_last_glyph_line_and_placeholder() {
-        let needle = "fix the bug";
-        // Transcript echo of the glyph above, live draft below → matched on the LAST glyph line only.
-        let pane = format!(
-            "{CLAUDE_PROMPT_GLYPH} fix the bug (submitted, in transcript)\n\
-             some response\n\
-             {CLAUDE_PROMPT_GLYPH} fix the bug"
-        );
-        assert!(TuiSubmitStrategy::Claude.draft_in_input_box(&pane, needle));
-        // After submit the box is empty → not present.
-        let empty = format!("response\n{CLAUDE_PROMPT_GLYPH} ");
-        assert!(!TuiSubmitStrategy::Claude.draft_in_input_box(&empty, needle));
-        // Large paste collapses to the placeholder.
-        let placeholder =
-            format!("{CLAUDE_PROMPT_GLYPH} {PASTED_PLACEHOLDER_PREFIX} #1 +400 lines]");
-        assert!(TuiSubmitStrategy::Claude.draft_in_input_box(&placeholder, needle));
-    }
-
-    #[test]
-    fn sh_quote_escapes_interior_single_quotes() {
-        assert_eq!(sh_quote("a b"), "'a b'");
-        assert_eq!(sh_quote("it's"), "'it'\\''s'");
-    }
-
-    #[test]
-    fn tmux_headed_env_defaults_force_color_term() {
-        let env = tmux_headed_env_defaults();
-        assert_eq!(
-            env,
-            vec![
-                ("TERM".to_string(), "screen-256color".to_string()),
-                ("COLORTERM".to_string(), "truecolor".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn attach_argv_carries_socket_and_session() {
-        // Build a harness without launching tmux (just exercise the pure argv builder).
-        let h = TmuxHarness {
-            terminal: TmuxTerminal {
-                tmux_bin: "tmux".into(),
-                socket: PathBuf::from("/tmp/x.sock"),
-                session_name: "nexus-s_1".into(),
-                target: "nexus-s_1:0.0".into(),
-                scratch_dir: PathBuf::from("/tmp"),
-                pipe_relay: Arc::new(Mutex::new(None)),
-            },
-            submit_strategy: TuiSubmitStrategy::Claude,
-        };
-        assert_eq!(
-            h.attach_argv(),
-            vec![
-                "tmux",
-                "-2",
-                "-S",
-                "/tmp/x.sock",
-                "attach",
-                "-t",
-                "nexus-s_1"
-            ]
-        );
-        assert_eq!(h.socket_path(), PathBuf::from("/tmp/x.sock").as_path());
-        assert_eq!(h.session_name(), "nexus-s_1");
-    }
-
-    #[test]
-    fn terminal_input_actions_map_common_xterm_bytes() {
-        assert_eq!(
-            terminal_input_actions(b"abc\r\x7f\x1b[A"),
-            vec![
-                TerminalInputAction::Literal("abc".into()),
-                TerminalInputAction::Key("Enter"),
-                TerminalInputAction::Key("BSpace"),
-                TerminalInputAction::Key("Up"),
-            ]
-        );
-    }
-
-    #[test]
-    fn tmux_new_session_args_force_256color_client() {
-        let args = tmux_new_session_args(
-            &PathBuf::from("/tmp/x.sock"),
-            "nexus-s_1",
-            80,
-            24,
-            "sh -c 'printf hi'",
-        );
-        assert_eq!(
-            args,
-            vec![
-                "-2",
-                "-S",
-                "/tmp/x.sock",
-                "new-session",
-                "-d",
-                "-s",
-                "nexus-s_1",
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "sh",
-                "-c",
-                "sh -c 'printf hi'",
-            ]
-        );
-    }
-
-    /// Test the file-read→broadcast relay mechanism of `pipe_output` in isolation.
-    ///
-    /// We bypass the tmux subprocess entirely: write known bytes directly to the temp file that the
-    /// relay task reads, and assert those bytes arrive on the broadcast receiver. This validates the
-    /// incrementally-reading relay loop without requiring a real tmux session.
-    #[tokio::test]
-    async fn pipe_output_relay_broadcasts_bytes_written_to_the_pipe_file() {
-        use std::io::Write as _;
-        use tokio::sync::broadcast;
-
-        // Create the relay plumbing directly through the same helper used by pipe_output.
-        let pipe_path = std::env::temp_dir().join(format!("nexus-pipe-relay-test-{}.bin", nanos()));
-        std::fs::write(&pipe_path, b"").expect("touch pipe file");
-
-        let (tx, mut rx) = broadcast::channel::<Vec<u8>>(64);
-        let stop = Arc::new(AtomicBool::new(false));
-        let relay_state = Arc::new(Mutex::new(Some(PipeRelay {
-            tx: tx.clone(),
-            stop: stop.clone(),
-            path: pipe_path.clone(),
-        })));
-        spawn_pipe_output_relay(
-            pipe_path.clone(),
-            tx.clone(),
-            stop,
-            Arc::downgrade(&relay_state),
-        );
-
-        // Write known bytes to the file (simulating tmux pipe-pane appending pane output).
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&pipe_path)
-                .expect("append to pipe file");
-            f.write_all(b"hello from pipe\r\n").expect("write");
-            f.flush().expect("flush");
-        }
-
-        // The relay task must deliver the bytes to the broadcast receiver within 2 s.
-        let payload = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut buf = Vec::new();
-            loop {
-                match rx.recv().await {
-                    Ok(chunk) => {
-                        buf.extend_from_slice(&chunk);
-                        if String::from_utf8_lossy(&buf).contains("hello from pipe") {
-                            return Some(buf);
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        })
-        .await
-        .expect("relay must deliver bytes within 2 s");
-
-        assert!(
-            payload.is_some(),
-            "relay must deliver 'hello from pipe' to the broadcast"
-        );
-        drop(rx);
-        let cleaned = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if relay_state.lock().unwrap().is_none() && !pipe_path.exists() {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or(false);
-        drop(tx);
-        assert!(
-            cleaned,
-            "relay must clear cached state and remove the pipe file when receivers drop"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn adopted_pipe_output_replays_existing_pane_contents() {
-        let session_name = format!("nexus-adopt-pipe-{}", nanos());
-        let cwd = std::env::temp_dir().join(format!("nexus-adopt-pipe-cwd-{}", nanos()));
-        std::fs::create_dir_all(&cwd).expect("create cwd");
-        let cwd_s = cwd.to_string_lossy().into_owned();
-        let harness =
-            TmuxHarness::launch(&session_name, "cat", &[], &cwd_s, 80, 24).expect("launch cat");
-        harness
-            .write_terminal_bytes(b"POST_RESTART_VISIBLE\r")
-            .expect("write marker");
-
-        let pane_has_marker = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if harness.capture_pane().contains("POST_RESTART_VISIBLE") {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or(false);
-        assert!(
-            pane_has_marker,
-            "cat pane must show the pre-adoption marker"
-        );
-
-        let adopted = TmuxHarness::adopt(&session_name, &cwd_s).expect("adopt existing tmux");
-        let mut rx = adopted.pipe_output();
-        let replayed = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut buf = Vec::new();
-            while let Ok(chunk) = rx.recv().await {
-                buf.extend_from_slice(&chunk);
-                if String::from_utf8_lossy(&buf).contains("POST_RESTART_VISIBLE") {
-                    return true;
-                }
-            }
-            false
-        })
-        .await
-        .unwrap_or(false);
-
-        let _ = harness.kill();
-        assert!(
-            replayed,
-            "adopted terminal stream must replay the current pane so web attach renders after restart"
-        );
-    }
-}
+#[path = "../tests/unit/tmux.rs"]
+mod tests;

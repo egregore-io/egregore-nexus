@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import type { GatewayCallerIdentity } from "../api/http";
+import { ACP_SEAM_OPEN_FIELD, connectAcpChannel, type AcpChannelSelector, type DaemonAcpChannel } from "../acp/daemonChannel";
 
 const PROTOCOL_VERSION = 1;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -81,6 +83,7 @@ export interface DaemonIpcCallOptions {
   nexusHome?: string;
   requestId?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface DaemonIpcCommandOptions extends DaemonIpcCallOptions {
@@ -88,14 +91,215 @@ export interface DaemonIpcCommandOptions extends DaemonIpcCallOptions {
   idempotencyKey?: string;
 }
 
+export interface ResolvedLocalCaller {
+  agentId?: string | null;
+  name: string;
+  project: string;
+  sessionId: string;
+  kind: DaemonCallerKind;
+  locality: DaemonCallerLocality;
+  tier: DaemonCallerTier;
+}
+
+export type ResolvedDaemonReplyTarget =
+  | {
+      kind: "dm";
+      toName: string;
+      toAgentId?: string;
+      messageId?: string;
+    }
+  | {
+      kind: "post";
+      thread: string;
+      threadId?: string;
+      messageId?: string;
+    };
+
+/** Verify a local HTTP request's daemon IPC boot token in constant time. */
+export async function verifyDaemonIpcToken(
+  presentedToken: string,
+  options: { nexusHome?: string; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const clean = presentedToken.trim();
+  if (!clean) return false;
+  try {
+    const nexusHome = options.nexusHome ?? resolveNexusHome();
+    const endpoint = await readEndpoint(nexusHome, options.signal);
+    const expected = Buffer.from(endpoint.token, "utf8");
+    const actual = Buffer.from(clean, "utf8");
+    if (expected.length === 0 || expected.length !== actual.length) return false;
+    return timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve a local agent's registered `clientKey` authoritatively via the daemon. */
+export async function resolveLocalCallerByClientKey(
+  clientKey: string,
+  options: DaemonIpcCallOptions = {},
+): Promise<ResolvedLocalCaller | null> {
+  const clean = clientKey.trim();
+  if (!clean) return null;
+  try {
+    const resolved = await callDaemonQuery<ResolvedLocalCaller>(
+      "local.caller.resolve",
+      { clientKey: clean },
+      {
+        name: "operator",
+        project: "default",
+        sessionId: "local-operator",
+        runtimeId: "local-operator",
+        kind: "human",
+        locality: "local",
+        tier: "admin",
+      },
+      options,
+    );
+    if (!resolved || typeof resolved.name !== "string" || !resolved.name.trim()) {
+      return null;
+    }
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the authenticated caller's authoritative implicit `reply` target from the daemon's
+ * `reply_contexts` / `last_inbound` cursor via `local.reply.target`.
+ */
+export async function resolveDaemonReplyTarget(
+  caller: GatewayCallerIdentity,
+  options: DaemonIpcCallOptions = {},
+): Promise<ResolvedDaemonReplyTarget | null> {
+  const delegatedCaller = toDaemonIpcCaller(caller);
+  let raw: unknown;
+  try {
+    raw = await callDaemonQuery<unknown>(
+      "local.reply.target",
+      { caller: delegatedCaller },
+      {
+        name: "operator",
+        project: delegatedCaller.project,
+        sessionId: "local-operator",
+        runtimeId: "local-operator",
+        kind: "human",
+        locality: "local",
+        tier: "admin",
+      },
+      options,
+    );
+  } catch (error) {
+    if (error instanceof DaemonIpcError && error.code === -32003) {
+      return null;
+    }
+    throw error;
+  }
+  return parseResolvedDaemonReplyTarget(raw);
+}
+
+function toDaemonIpcCaller(caller: GatewayCallerIdentity): DaemonIpcCaller {
+  const name = caller.name.trim();
+  const project = caller.project.trim() || "default";
+  const sessionId = nonEmptyString(caller.sessionId);
+  const runtimeId = nonEmptyString(caller.runtimeId);
+  const agentId = nonEmptyString(caller.agentId);
+  const clientKey = nonEmptyString(caller.clientKey);
+  const access = nonEmptyString(caller.access);
+  const principalId = nonEmptyString(caller.principalId);
+  return {
+    ...(name ? { name } : {}),
+    project,
+    ...(sessionId ? { sessionId } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(runtimeId ? { runtimeId } : {}),
+    ...(clientKey ? { clientKey } : {}),
+    kind: caller.kind ?? "human",
+    locality: caller.locality ?? "local",
+    ...(access ? { access } : {}),
+    ...(principalId ? { principalId } : {}),
+    tier: caller.tier ?? "agent",
+  };
+}
+
+function parseResolvedDaemonReplyTarget(value: unknown): ResolvedDaemonReplyTarget | null {
+  const unwrapped =
+    isRecord(value) && "target" in value ? value.target : value;
+  if (unwrapped === null || unwrapped === undefined) {
+    return null;
+  }
+  if (!isRecord(unwrapped)) {
+    throw new DaemonIpcError("daemon returned a non-object reply target");
+  }
+  const messageId = nonEmptyString(unwrapped.messageId);
+  if (unwrapped.kind === "dm") {
+    const toName = nonEmptyString(unwrapped.toName);
+    const toAgentId = nonEmptyString(unwrapped.toAgentId);
+    if (!toName) {
+      throw new DaemonIpcError("daemon reply target DM is missing toName");
+    }
+    return {
+      kind: "dm",
+      toName,
+      ...(toAgentId ? { toAgentId } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  }
+  if (unwrapped.kind === "post") {
+    const thread = nonEmptyString(unwrapped.thread);
+    const threadId = nonEmptyString(unwrapped.threadId);
+    if (!thread) {
+      throw new DaemonIpcError("daemon reply target post is missing thread");
+    }
+    return {
+      kind: "post",
+      thread,
+      ...(threadId ? { threadId } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  }
+  throw new DaemonIpcError("daemon returned an unsupported reply target kind");
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** Return the boot epoch advertised by the daemon's current local IPC endpoint. */
 export async function readDaemonBootId(options: DaemonIpcCallOptions = {}): Promise<string> {
   const nexusHome = options.nexusHome ?? resolveNexusHome();
-  const endpoint = await readEndpoint(nexusHome);
+  options.signal?.throwIfAborted();
+  const endpoint = await readEndpoint(nexusHome, options.signal);
   if (typeof endpoint.daemonBootId !== "string" || !endpoint.daemonBootId) {
     throw new DaemonIpcError("daemon IPC endpoint manifest is missing daemonBootId");
   }
   return endpoint.daemonBootId;
+}
+
+/** Dedicated live channel, not the one-response command exchange or a retrying consumer. */
+export async function openDaemonAcpChannel(
+  target: AcpChannelSelector,
+  caller: DaemonIpcCaller,
+  options: DaemonIpcCallOptions & { intent?: "initial-launch-authentication"; contextDescriptor?: boolean } = {},
+): Promise<DaemonAcpChannel> {
+  if (options.intent !== undefined && options.intent !== "initial-launch-authentication") throw new TypeError("invalid ACP channel intent");
+  // Initial-launch channels have no descriptor seam; never request one there.
+  if (options.contextDescriptor && options.intent !== undefined) throw new TypeError("ACP descriptor seam is not available for initial launch");
+  options.signal?.throwIfAborted();
+  const endpoint = await readEndpoint(options.nexusHome ?? resolveNexusHome(), options.signal);
+  options.signal?.throwIfAborted();
+  const request: DaemonIpcRequest = {
+    version: PROTOCOL_VERSION, token: endpoint.token,
+    requestId: options.requestId ?? `acp_${randomUUID()}`, caller,
+    call: { mode: "query", method: "agent.acp.channel.open", params: { protocolVersion: 1, ...target, access: "control", ...(options.intent === undefined ? {} : { intent: options.intent }),
+      ...(options.contextDescriptor ? { [ACP_SEAM_OPEN_FIELD]: true } : {}) } },
+  };
+  return connectAcpChannel(endpoint.path, request, target, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal);
 }
 
 export class DaemonIpcError extends Error {
@@ -168,8 +372,9 @@ async function callDaemon<T>(
   caller: DaemonIpcCaller,
   options: DaemonIpcCallOptions,
 ): Promise<T> {
+  options.signal?.throwIfAborted();
   const nexusHome = options.nexusHome ?? resolveNexusHome();
-  const endpoint = await readEndpoint(nexusHome);
+  const endpoint = await readEndpoint(nexusHome, options.signal);
   const requestId = options.requestId ?? `rpc_${randomUUID()}`;
   const response = await exchange(endpoint, {
     version: PROTOCOL_VERSION,
@@ -177,7 +382,7 @@ async function callDaemon<T>(
     requestId,
     caller,
     call,
-  }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal);
   if (response.version !== PROTOCOL_VERSION) {
     throw new DaemonIpcError(
       `unsupported daemon IPC response version ${response.version}; expected ${PROTOCOL_VERSION}`,
@@ -198,11 +403,11 @@ async function callDaemon<T>(
   return response.result as T;
 }
 
-async function readEndpoint(nexusHome: string): Promise<DaemonIpcEndpoint> {
+async function readEndpoint(nexusHome: string, signal?: AbortSignal): Promise<DaemonIpcEndpoint> {
   const manifest = path.join(nexusHome, ENDPOINT_MANIFEST);
   let raw: string;
   try {
-    raw = await readFile(manifest, "utf8");
+    raw = await readFile(manifest, { encoding: "utf8", signal });
   } catch (error) {
     throw new DaemonIpcError(
       `Nexus daemon IPC endpoint is unavailable; start the daemon (${errorMessage(error)})`,
@@ -232,7 +437,9 @@ async function exchange(
   endpoint: DaemonIpcEndpoint,
   request: DaemonIpcRequest,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<DaemonIpcResponse> {
+  signal?.throwIfAborted();
   const payload = Buffer.from(JSON.stringify(request), "utf8");
   if (payload.length > MAX_FRAME_BYTES) {
     throw new DaemonIpcError(`daemon IPC request frame too large: ${payload.length}`);
@@ -251,10 +458,14 @@ async function exchange(
     ) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", abort);
       socket.destroy();
       if (error) reject(error);
       else resolve(response as DaemonIpcResponse);
     };
+    const abort = () => finish(new DaemonIpcError("daemon IPC request cancelled; mutation outcome may be unknown"));
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) { abort(); return; }
     socket.setTimeout(timeoutMs, () => {
       finish(new DaemonIpcError(
         `daemon IPC request timed out after ${timeoutMs}ms: ${request.requestId}`,

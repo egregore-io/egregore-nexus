@@ -38,6 +38,7 @@ const MATERIALIZER_REAP_CHUNK: i64 = 5_000;
 pub(crate) struct RetentionPolicyState {
     last_reap_at_ms: i64,
     last_delivery_timeout_at_ms: i64,
+    last_memory_trim_at_ms: i64,
     was_over_size_threshold: bool,
 }
 
@@ -210,6 +211,21 @@ impl RetentionPolicyState {
         }
         due
     }
+
+    fn should_run_memory_hygiene(&mut self, interval_ms: i64, ts: i64) -> bool {
+        if interval_ms <= 0 {
+            return false;
+        }
+        if self.last_memory_trim_at_ms == 0 {
+            self.last_memory_trim_at_ms = ts;
+            return false;
+        }
+        if ts.saturating_sub(self.last_memory_trim_at_ms) >= interval_ms {
+            self.last_memory_trim_at_ms = ts;
+            return true;
+        }
+        false
+    }
 }
 
 /// Parse `NEXUS_REAP_INTERVAL`. Bare numbers are milliseconds; suffixes `ms`, `s`, `m`, `h`,
@@ -261,6 +277,12 @@ pub(crate) async fn maybe_reap_operational_tables(
         let mutation = sweep_delivery_timeouts(state, ts, policy.delivery_timeout_ttl_ms).await?;
         sweep.delivery_timeouts = mutation.count;
     }
+    let trim_interval_ms = crate::daemon::memory::memory_trim_interval_ms_from_env(
+        std::env::var("NEXUS_MEMORY_TRIM_INTERVAL_MS")
+            .ok()
+            .as_deref(),
+    );
+    let periodic_trim_due = run_state.should_run_memory_hygiene(trim_interval_ms, ts);
     let db_size_bytes = match main_db_size_bytes(&state.store).await {
         Ok(size) => size,
         Err(err) => {
@@ -269,6 +291,9 @@ pub(crate) async fn maybe_reap_operational_tables(
         }
     };
     if !run_state.should_run(policy, ts, db_size_bytes) {
+        if periodic_trim_due {
+            let _ = crate::daemon::memory::run_memory_hygiene(&state.store).await;
+        }
         return if sweep.total() > 0 {
             log_retention_sweep(sweep, policy);
             Ok(Some(sweep))
@@ -280,6 +305,9 @@ pub(crate) async fn maybe_reap_operational_tables(
     sweep.add(reap_operational_tables_with_presence(&state.store, policy, ts, Some(state)).await?);
     if sweep.total() > 0 {
         log_retention_sweep(sweep, policy);
+    }
+    if periodic_trim_due || sweep.total() > 0 {
+        let _ = crate::daemon::memory::run_memory_hygiene(&state.store).await;
     }
     Ok(Some(sweep))
 }
@@ -443,6 +471,8 @@ async fn reap_operational_tables_with_presence(
             delete_sidecar_for_stopped_runtimes(store, "opencode_runtime_state", cutoff).await?;
         sweep.runtime_sidecars +=
             delete_sidecar_for_stopped_runtimes(store, "hermes_runtime_state", cutoff).await?;
+        sweep.runtime_sidecars +=
+            delete_sidecar_for_stopped_runtimes(store, "antigravity_runtime_state", cutoff).await?;
     }
 
     sweep.producer_identities = store
@@ -835,6 +865,7 @@ mod tests {
         let mut state = RetentionPolicyState {
             last_reap_at_ms: 1_000,
             last_delivery_timeout_at_ms: 0,
+            last_memory_trim_at_ms: 0,
             was_over_size_threshold: false,
         };
 
@@ -1214,6 +1245,7 @@ mod tests {
         let mut retention_state = RetentionPolicyState {
             last_reap_at_ms: ts,
             last_delivery_timeout_at_ms: 0,
+            last_memory_trim_at_ms: 0,
             was_over_size_threshold: false,
         };
 

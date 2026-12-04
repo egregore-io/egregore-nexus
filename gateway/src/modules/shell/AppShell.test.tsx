@@ -9,6 +9,7 @@ import {
 } from "@tanstack/react-router";
 
 import { AppProviders } from "@app/providers";
+import { useUiPrefsStore } from "@app/uiPrefs";
 
 import { AppShell } from "./AppShell";
 
@@ -132,5 +133,34 @@ describe("AppShell — structural frame", () => {
     expect(
       screen.getByRole("complementary", { name: "Details" }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("AppShell — collapsed rail keeps the conversation column", () => {
+  afterEach(() => {
+    useUiPrefsStore.setState((state) => ({ collapsed: { ...state.collapsed, rail: false, ctx: false } }));
+  });
+
+  it("keeps the conversation in the middle track and the details panel on the right", async () => {
+    useUiPrefsStore.setState((state) => ({ collapsed: { ...state.collapsed, rail: true, ctx: false } }));
+    renderShell("/dm/a_echo");
+    const main = await screen.findByRole("main", { name: "Conversation" });
+    expect(await within(main).findByTestId("view-/dm/$agent")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
+    // Explicit placement: without it, auto-placement put <main> in the 0-width rail track and
+    // the details panel in the wide middle track.
+    expect(main.style.gridColumn).toBe("2");
+    const details = screen.getByRole("complementary", { name: "Details" });
+    expect(details.style.gridColumn).toBe("3");
+    const grid = main.parentElement!;
+    expect(grid.style.gridTemplateColumns).toBe("0 minmax(0, 1fr) var(--ctx-w)");
+  });
+
+  it("uses the same placement with the rail open", async () => {
+    renderShell("/");
+    const main = await screen.findByRole("main", { name: "Conversation" });
+    expect(screen.getByRole("navigation", { name: "Primary" })).toBeInTheDocument();
+    expect(main.style.gridColumn).toBe("2");
+    expect(screen.getByRole("complementary", { name: "Details" }).style.gridColumn).toBe("3");
   });
 });

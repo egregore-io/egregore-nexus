@@ -8,7 +8,7 @@
 //! revokes the DM allowance on the next send.
 
 use nexus_common::NexusError;
-use nexus_contracts::enums::Tier;
+use nexus_contracts::enums::{Locality, Tier};
 use nexus_contracts::ports::Caller;
 use nexus_store::repos::{AgentGroups, Threads};
 use nexus_store::Store;
@@ -37,6 +37,10 @@ impl<'a> MessagePolicy<'a> {
             Resolved::LocalOperatorDm(_) => Ok(()),
             Resolved::Thread(thread_id, _) => {
                 if caller.tier == Tier::Admin {
+                    return Ok(());
+                }
+                if caller.locality == Locality::Trusted && caller.access.as_deref() == Some("peer")
+                {
                     return Ok(());
                 }
                 if Threads::new(self.store)

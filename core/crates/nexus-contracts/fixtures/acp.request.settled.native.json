@@ -1,0 +1,14 @@
+{
+  "requestId": "codex-q:rt_example:1:1",
+  "agentId": "a_example",
+  "sessionId": "s_example",
+  "runtimeId": "rt_example",
+  "state": "dismissed",
+  "resolvedBy": "native",
+  "settledAtMs": 1760000120000,
+  "nativeEvidence": {
+    "trackerContinuous": false,
+    "emptyAnswers": true,
+    "elapsedMs": 120000
+  }
+}

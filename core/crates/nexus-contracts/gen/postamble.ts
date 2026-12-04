@@ -53,8 +53,8 @@ export type DaemonIpcCallWire =
 export type WsEventWire =
 	| { type: "message.created"; messageId: MessageId }
 	| { type: "message.delivered"; messageId: MessageId; recipient: SessionId }
-	| { type: "agent.update"; sessionId: SessionId; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input"; data: unknown }
-	| { type: "child_agent.update"; sessionId: SessionId; child: ChildStream; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input"; sourceRef: string; data: unknown }
+	| { type: "agent.update"; sessionId: SessionId; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction"; data: unknown }
+	| { type: "child_agent.update"; sessionId: SessionId; child: ChildStream; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction"; sourceRef: string; data: unknown }
 	| { type: "agent.status"; sessionId: SessionId; presence: Presence; paused: boolean }
 	| { type: "agent.spawned"; sessionId: SessionId; name: string; agentId?: string | null }
 	| { type: "agent.removed"; sessionId: SessionId; name: string }
@@ -63,3 +63,10 @@ export type WsEventWire =
 	| { type: "topic.published"; topic: string; messageId: MessageId }
 	| { type: "notification.received"; notifId: MessageId; routedTo: string[] }
 	| { type: "developer.event"; event: DeveloperEventEnvelope };
+// Direct local handler result. Internally tagged serde variants need this mirror
+// because typeshare 1.13 cannot generate that representation. Regenerate, never
+// hand-edit contracts.gen.ts. Handler output contains no receipts or binding.
+export type ProcessingProgramResultWire =
+  | { action: "continue" }
+  | { action: "replace"; document: ProcessingDocument }
+  | { action: "reject_input"; reason: string };

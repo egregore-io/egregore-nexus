@@ -6,69 +6,396 @@
 //! forwards newly appended hook JSONL into the shared [`EventSink`]. That keeps `/agent/<name>`
 //! observe streams live without scraping the full-screen Claude TUI.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use nexus_contracts::{
+    codes, headed_models::QueuedModelSwitchParams, ContractError, RuntimeSubagentKind,
+    RuntimeSubagentSummary,
+};
+use nexus_harness_claude::native::model_catalog::{ClaudeProbeContext, ModelCatalog};
+use nexus_harness_claude::native::model_switch::{SwitchControl, MANUAL};
+use nexus_pty::{HarnessInput, PendingAutomatedWrite, PtyError, SlashCommandStep};
+use serde_json::{json, Value};
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use nexus_common::input_receipt::{
+    carries_expected_ids, normalize_line_endings, queue_carries_expected_ids, queue_preview_prefix,
+    record_ids, row_is_fresh_for_pending, sha256_hex_parts, unique_queue_prefix, InputReceiptKind,
+    RowIdentityFence, RowTimestamp,
+};
 use nexus_common::NexusError;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_dispatch::Bell;
-use nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths;
-use nexus_harness_claude::native::forwarder::{
-    forward_once_with_observations, ClaudeForwarderStats, ClaudeHookObservationSink,
-    ClaudeToolObservationSink,
+use nexus_harness_claude::native::{
+    bridge::ClaudeNativeBridgePaths,
+    forwarder::{
+        file_identity, forward_once_with_observations, ClaudeForwarderStats,
+        ClaudeHookObservationSink, ClaudeToolObservationSink,
+    },
+    hooks::{hook_log_path, identity_path, message_delta_log_path, statusline_path},
+    model_reporting::{
+        CapturedClaudeResponseSource, ClaudeResponseModel, ClaudeTranscriptCheckpoint,
+        ClaudeTranscriptRead,
+    },
+    receipt::{matches_local_command, matches_submitted_prompt},
+    statusline::decode as decode_statusline,
+    statusline_capture::StatuslineSnapshot,
+    transcript::{ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow},
+    turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
 };
-use nexus_harness_claude::native::hooks::{hook_log_path, message_delta_log_path};
-use nexus_harness_claude::native::model_reporting::{
-    CapturedClaudeResponseSource, ClaudeResponseModel, ClaudeTranscriptCheckpoint,
-    ClaudeTranscriptRead,
-};
-use nexus_harness_claude::native::receipt::matches_submitted_prompt;
-use nexus_harness_claude::native::transcript::ClaudeHookRecord;
 use nexus_harness_claude::storage::ClaudeRuntimeStateRepo;
 use nexus_pty::TurnAcceptanceObserver;
 use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
 
+use super::adopted_idle::{AdoptedIdleProof, Boundary};
+
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
+use crate::daemon::subagents::RuntimeSubagentRegistry;
 use crate::daemon::transcript_archive::archive_claude_once;
 
 /// Default polling cadence for launch-local Claude hook JSONL files.
 pub const DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS: u64 = 250;
+/// Fast polling cadence while an active prompt delivery awaits its receipt confirmation.
+const FAST_RECEIPT_POLL: Duration = Duration::from_millis(25);
+const FAST_STOP_OBSERVATION_WINDOW: Duration = Duration::from_secs(2);
+/// Bounded cadence for off-hot-path full-prefix transcript verification.
+const DEFAULT_FULL_PREFIX_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
+/// Per-step read chunk size for rate-limited background full-prefix verification.
+const FULL_PREFIX_VERIFY_STEP_BYTES: usize = 256 * 1024;
+/// Pause between background verification chunks to keep I/O and CPU bounded.
+const FULL_PREFIX_VERIFY_STEP_PAUSE: Duration = Duration::from_millis(10);
+
+/// Operator prompts Claude has queued natively and whose hook is still owed, per binding.
+/// Beyond this a new queued admission is refused before any write; admitted ones are never
+/// evicted to make room.
+pub(crate) const MAX_RETAINED_NATIVE_QUEUE_INPUTS: usize = 16;
+pub(crate) const CLAUDE_NATIVE_QUEUE_FULL: &str =
+    "Claude native queue receipt capacity reached; input was not submitted";
+/// A transcript-accepted input stays registered this long so the same submit's late hook is
+/// absorbed instead of echoed a second time.
+const TRANSCRIPT_ACCEPTED_RETENTION: Duration = Duration::from_secs(60);
+/// A retained queue receipt whose input no longer shows in Claude's native queue while no turn
+/// is open is an orphan once this long has passed: Claude takes a queued input at the turn
+/// boundary and its submit hook can take several seconds, so a shorter grace could drop a live
+/// one. Orphans come from the operator editing the queue (Up, Esc), Claude merging queued
+/// inputs into one submit, or a hook that never arrives.
+#[cfg(not(test))]
+const RETAINED_QUEUE_ORPHAN_GRACE: Duration = Duration::from_secs(30);
+
+/// While Claude's turn state is not known idle (a turn open, adopted, or hooks unread), a retained
+/// queue receipt whose input has shown in no native queue row for this long is an orphan too:
+/// a queued input shows its row until it is taken, so this long without one means it was taken
+/// (and its record missed) or removed. Resolved as outcome unknown, never replayed, so the row
+/// never stays in limbo.
+#[cfg(not(test))]
+const RETAINED_QUEUE_UNKNOWN_TURN_GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// A model switch request waits at most this long for the input lane (a held delivery can keep
+/// it with no deadline); the request is then refused for retry, and the worker rechecks.
+#[cfg(not(test))]
+const MODEL_QUEUE_LANE_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a queued-input settlement rechecks for orphans between notifications.
+#[cfg(not(test))]
+const QUEUED_SETTLEMENT_RECHECK: Duration = Duration::from_secs(5);
+#[cfg(all(test))]
+use tests::{
+    MODEL_QUEUE_LANE_WAIT, QUEUED_SETTLEMENT_RECHECK, RETAINED_QUEUE_ORPHAN_GRACE,
+    RETAINED_QUEUE_UNKNOWN_TURN_GRACE,
+};
 
 /// Binding-owned native activity and receipt facts, ingested before presentation awaits.
 /// Compatibility waiters retain terminal counters; observed inputs instead await their own
 /// record-provenance receipt, callback completion, and matching terminal fact.
 pub struct ClaudeTurnCompletion {
     owner: uuid::Uuid,
-    input_lane: tokio::sync::Mutex<()>,
+    /// Held through one input's write and receipt; owned so a delivery that holds after its
+    /// paste can keep it while it settles in the background.
+    input_lane: Arc<tokio::sync::Mutex<()>>,
+    pub(super) raw_write_lane: Mutex<()>,
     adopting: bool,
+    resume_root: Option<String>,
     hook_log: Mutex<Option<PathBuf>>,
+    /// Live transcript `.jsonl` `(path, file_id, file_len)` updated on every forwarder pass.
+    transcript_source: Mutex<Option<(PathBuf, Option<String>, u64)>>,
+    transcript_row_fence: Mutex<RowIdentityFence>,
     activity: Mutex<ClaudeActivity>,
     generation: AtomicU64,
     notify: tokio::sync::Notify,
     submission_generation: AtomicU64,
     submission_notify: tokio::sync::Notify,
+    receipt_poll_wake: tokio::sync::Notify,
     model_source_notify: tokio::sync::Notify,
     next_accepted_input_id: AtomicU64,
     accepted_inputs: Mutex<VecDeque<PendingAcceptedInput>>,
+    /// Operator prompts waiting for the input lane. Bus input that has not pasted yet yields.
+    operator_waiting: std::sync::atomic::AtomicUsize,
+    operator_notify: tokio::sync::Notify,
+    /// Open native question or permission request for this session (hook-decision broker).
+    question_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Whether Claude's native queue shows any entry above its composer (`None`: the screen
+    /// cannot be read).
+    queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>>>,
+    /// Whether Claude's composer shows a given text (or a collapsed paste placeholder that may
+    /// stand for it): a retained queue receipt whose text is back in the composer is not gone.
+    composer_probe: Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
+    /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
+    /// (its earlier attempt ended with nothing submitted and its command is backing off).
+    operator_retry_until: Mutex<Option<std::time::Instant>>,
+    /// Counts held bus deliveries that ended with their paste taken back and released the input
+    /// lane after their batch was put back for retry. A bus input that waited for the lane across
+    /// one defers, so the put-back batch keeps its place.
+    bus_lane_putbacks: Arc<AtomicU64>,
+    /// Optional daemon setup-screen monitor kick triggered on `SessionStart`.
+    setup_kick: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    subagents: Mutex<Option<ClaudeSubagentTracker>>,
+    /// Per-binding discovered Claude CLI model + effort catalog (cached on success; transient
+    /// failures use serialized exponential backoff).
+    model_catalog: tokio::sync::Mutex<ModelCatalogCache>,
+    /// Launch context (`cwd` + `env`) used to probe the installed Claude CLI.
+    probe_context: Mutex<ClaudeProbeContext>,
+    /// Optional persistence callback invoked once when a model/effort switch is confirmed.
+    persist_model_effort: Mutex<Option<Arc<dyn Fn(String, Option<String>) + Send + Sync>>>,
+}
+
+const MODEL_CATALOG_RETRY_BASE: Duration = Duration::from_secs(10);
+const MODEL_CATALOG_RETRY_MAX: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+struct ModelCatalogCache {
+    cached: Option<ModelCatalog>,
+    consecutive_failures: u32,
+    retry_not_before: Option<Instant>,
+    retry_base: Duration,
+    retry_max: Duration,
+}
+
+impl Default for ModelCatalogCache {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            consecutive_failures: 0,
+            retry_not_before: None,
+            retry_base: MODEL_CATALOG_RETRY_BASE,
+            retry_max: MODEL_CATALOG_RETRY_MAX,
+        }
+    }
+}
+
+impl ModelCatalogCache {
+    fn record_failure(&mut self, now: Instant) {
+        let shift = self.consecutive_failures.min(31);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let delay = self
+            .retry_base
+            .saturating_mul(factor)
+            .min(self.retry_max);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.retry_not_before = Some(now + delay);
+    }
+}
+
+/// Active model + effort decoded from one exact `statusline.json` snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatuslineActiveModel {
+    pub native_session_id: String,
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub effort: Option<String>,
+    pub observed_at: i64,
+}
+
+#[derive(Clone)]
+struct ClaudeSubagentTracker {
+    runtime_id: String,
+    agent_id: Option<String>,
+    registry: Arc<RuntimeSubagentRegistry>,
 }
 
 struct ClaudeActivity {
+    model_switch: SwitchControl,
+    model_switch_worker: bool,
+    next_model_screen_check: Option<std::time::Instant>,
     revision: u64,
     valid_owner: bool,
     native_session: Option<String>,
+    resume_seed_unconfirmed: bool,
     offset: u64,
     unknown: bool,
     ambiguous: bool,
     open: Option<ClaudeHookRecord>,
+    transcript_turn: ClaudeTurnAncestry,
+    /// Root native input time never moves backward within the captured source lifetime. This
+    /// survives per-prompt ancestry resets so an old copied root cannot reanchor a newer input.
+    transcript_input_at_ms: Option<u64>,
+    fast_observation_until: Option<tokio::time::Instant>,
+    adopted_idle: Option<AdoptedIdleProof>,
     model_reporting_attached: bool,
+    model_source_generation: u64,
     model_reporting: Option<ClaudeModelReporter>,
     model_source_state: ModelSourceState,
+    statusline_active: Option<StatuslineActiveModel>,
+    last_persisted_switch_id: Option<u64>,
+}
+
+/// Only one hook-open prompt's post-admission root ancestry. Capacity exhaustion fails closed;
+/// no node eviction can turn an old native message into a fresh interruption witness.
+#[derive(Default)]
+struct ClaudeTurnAncestry {
+    prompt_id: Option<String>,
+    nodes: HashMap<String, ClaudeTurnAncestor>,
+    bytes: usize,
+    exhausted: bool,
+}
+
+struct ClaudeTurnAncestor {
+    at_ms: u64,
+    message_id: Option<String>,
+}
+
+impl ClaudeTurnAncestry {
+    fn insert(&mut self, record: &ClaudeNativeTurnRecord, message_id: Option<&str>) {
+        if self.nodes.contains_key(&record.record_id) {
+            self.exhausted = true;
+            return;
+        }
+        let bytes = record.record_id.len() + message_id.map_or(0, str::len);
+        if self.nodes.len() >= 4096 || bytes > 262_144usize.saturating_sub(self.bytes) {
+            self.exhausted = true;
+            return;
+        }
+        self.bytes += bytes;
+        self.nodes.insert(
+            record.record_id.clone(),
+            ClaudeTurnAncestor {
+                at_ms: record.at_ms,
+                message_id: message_id.map(str::to_owned),
+            },
+        );
+    }
+}
+
+/// Called only after exact-source continuity has been checked. Native text never creates a
+/// terminal boundary; only a structured harness record matching current hook+message ancestry can.
+fn observe_native_turn_records(
+    state: &mut ClaudeActivity,
+    records: &[(ClaudeNativeTurnRecord, u64)],
+    terminal_tail_complete: bool,
+    observation_owner: uuid::Uuid,
+) -> Vec<ClaudeHookRecord> {
+    let mut ended = Vec::new();
+    for (record, _) in records {
+        if !state.valid_owner
+            || state.resume_seed_unconfirmed
+            || state.native_session.as_deref() != Some(&record.native_session_id)
+        {
+            continue;
+        }
+        if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
+            if state
+                .transcript_input_at_ms
+                .is_some_and(|at| record.at_ms < at)
+            {
+                continue;
+            }
+            state.transcript_input_at_ms = Some(record.at_ms);
+        }
+        let Some(open) = state.open.as_ref() else {
+            if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
+                // A new native input can precede its submit hook. An older interruption must
+                // not leave a verified-idle projection across that newly accepted prompt.
+                state.unknown = true;
+                state.revision = state.revision.saturating_add(1);
+            }
+            continue;
+        };
+        let Some(prompt_id) = open.prompt_id.as_deref() else {
+            continue;
+        };
+        match &record.kind {
+            ClaudeNativeTurnRecordKind::Input {
+                prompt_id: input_prompt,
+            } => {
+                if input_prompt != prompt_id {
+                    // The native input is ahead of hook ingestion. Drop old ancestry rather
+                    // than letting its later interruption close work accepted for a new prompt.
+                    state.transcript_turn = ClaudeTurnAncestry {
+                        exhausted: state.transcript_turn.exhausted,
+                        ..Default::default()
+                    };
+                    state.unknown = true;
+                    continue;
+                }
+                if state.transcript_turn.prompt_id.as_deref() != Some(prompt_id) {
+                    state.transcript_turn = ClaudeTurnAncestry {
+                        prompt_id: Some(prompt_id.to_owned()),
+                        exhausted: state.transcript_turn.exhausted,
+                        ..Default::default()
+                    };
+                } else if !state.transcript_turn.nodes.contains_key(&record.record_id) {
+                    // Two distinct native roots for one prompt ID are ambiguous, not a reset.
+                    state.transcript_turn.exhausted = true;
+                }
+                state.transcript_turn.insert(record, None);
+            }
+            ClaudeNativeTurnRecordKind::Assistant { .. }
+            | ClaudeNativeTurnRecordKind::Link
+            | ClaudeNativeTurnRecordKind::Interrupted { .. } => {
+                let ancestry = &mut state.transcript_turn;
+                if ancestry.exhausted || ancestry.prompt_id.as_deref() != Some(prompt_id) {
+                    continue;
+                }
+                if ancestry.nodes.contains_key(&record.record_id) {
+                    ancestry.exhausted = true;
+                    continue;
+                }
+                let Some(parent) = record
+                    .parent_record_id
+                    .as_ref()
+                    .and_then(|parent| ancestry.nodes.get(parent))
+                else {
+                    continue;
+                };
+                if record.at_ms < parent.at_ms {
+                    continue;
+                }
+                match &record.kind {
+                    ClaudeNativeTurnRecordKind::Interrupted {
+                        prompt_id: interrupted_prompt,
+                        message_id,
+                    } if terminal_tail_complete
+                        && interrupted_prompt == prompt_id
+                        && parent.message_id.as_ref() == Some(message_id)
+                        && open.hook_at_ms.is_some_and(|at| record.at_ms >= at) =>
+                    {
+                        ended.push(open.clone());
+                        state.open = None;
+                        state.unknown = false;
+                        state.ambiguous = false;
+                        state.transcript_turn = ClaudeTurnAncestry::default();
+                        state.revision = state.revision.saturating_add(1);
+                        tracing::info!(target: "nexus::stop_timing",
+                            phase="stop.claude_native_interruption", at_ms=nexus_common::now(),
+                            native_at_ms=record.at_ms, observation_owner=%observation_owner,
+                            observation_revision=state.revision,
+                            "matched structured native interruption ended current foreground turn");
+                    }
+                    ClaudeNativeTurnRecordKind::Assistant { message_id } => {
+                        ancestry.insert(record, Some(message_id))
+                    }
+                    ClaudeNativeTurnRecordKind::Link => ancestry.insert(record, None),
+                    _ => {}
+                }
+            }
+        }
+    }
+    ended
 }
 
 enum ModelSourceState {
@@ -85,6 +412,7 @@ pub(crate) enum ClaudeModelSource {
         after_offset: u64,
         root: Option<String>,
         stored: Option<(String, PathBuf)>,
+        allow_resume_rotation: bool,
     },
 }
 
@@ -115,6 +443,7 @@ struct ClaudeModelReporter {
     message_bytes: usize,
     usage_messages: HashSet<String>,
     usage_message_bytes: usize,
+    last_statusline: Option<(i64, Value)>,
 }
 
 impl Drop for ClaudeModelReporter {
@@ -132,14 +461,42 @@ impl Default for ClaudeTurnCompletion {
 struct PendingAcceptedInput {
     id: u64,
     text: String,
+    receipt_kind: InputReceiptKind,
     observer: Arc<dyn TurnAcceptanceObserver>,
     accepted: Arc<AtomicBool>,
     owner: uuid::Uuid,
     native_session: Option<String>,
     after_offset: u64,
+    transcript_after_offset: u64,
+    transcript_file_id: Option<String>,
     receipt: Option<ClaudeHookRecord>,
     accepting: bool,
+    retained_after_queue_admission: bool,
     terminal: Arc<AtomicBool>,
+    /// Wall-clock registration time (Unix nanoseconds), the baseline for transcript receipts.
+    registered_at_ns: i128,
+    /// A transcript row of one native submit was credited to this input.
+    transcript_credited: bool,
+    /// The hook of the submit already credited from the transcript was absorbed.
+    hook_absorbed: bool,
+    accepted_at: Option<std::time::Instant>,
+    /// First time a retained, unaccepted queue receipt was seen with no native queue row and
+    /// no open turn.
+    orphan_since: Option<std::time::Instant>,
+    /// Our paste is in the composer and our own Enter has not submitted it yet: no receipt may
+    /// bind (an identical submit under way, such as a human-queued copy dequeued, is foreign),
+    /// unless a human key landed after the paste. `Some` (with a probe of whether a human key landed after the paste) while it waits.
+    awaiting_enter: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Retained as a bus input's queue receipt: bus backlog has its own capacity and never
+    /// takes an operator prompt's.
+    bus_queue: bool,
+}
+
+impl PendingAcceptedInput {
+    /// Our paste waits for our own Enter and no human key landed after it: no receipt binds.
+    fn awaits_our_enter(&self) -> bool {
+        self.awaiting_enter.as_ref().is_some_and(|keyed| !keyed())
+    }
 }
 
 /// RAII ownership for one programmatic input awaiting its native `UserPromptSubmit` fact.
@@ -150,14 +507,128 @@ pub struct ClaudeAcceptedInputRegistration {
     id: u64,
     accepted: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
+    remove_on_drop: bool,
 }
 
 impl ClaudeAcceptedInputRegistration {
+    /// Exact caller-bound native receipt, visible before its asynchronous acceptance callback.
+    /// A different input's submission generation cannot satisfy this probe.
+    pub(crate) fn receipt_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let completion = self.completion.clone();
+        let accepted = self.accepted.clone();
+        let id = self.id;
+        let owner = completion.owner_id();
+        Arc::new(move || {
+            accepted.load(Ordering::SeqCst)
+                || completion
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| {
+                        pending.id == id && pending.owner == owner && pending.receipt.is_some()
+                    })
+        })
+    }
+
     pub fn was_accepted(&self) -> bool {
         self.accepted.load(Ordering::SeqCst)
     }
 
-    /// Operator input settles at the exact native submit callback, including native queuing.
+    /// See [`ClaudeTurnCompletion::abandon_prompt_write`].
+    pub(crate) fn abandon_prompt_write(&self, marked: std::time::Instant) {
+        self.completion.abandon_prompt_write(marked);
+    }
+
+    /// See [`ClaudeTurnCompletion::reserve_operator_retry`].
+    pub(crate) fn reserve_operator_retry(&self, hold: Duration) {
+        self.completion.reserve_operator_retry(hold);
+    }
+
+    /// Settlement for a natively queued input: resolves once its own submit record accepted it,
+    /// or with outcome unknown once that can no longer happen (binding replaced, or the input
+    /// left Claude's queue without a record). Take it before
+    /// [`retain_after_queue_admission`](Self::retain_after_queue_admission).
+    pub(crate) fn queued_settlement(&self) -> nexus_contracts::NativeQueueSettlement {
+        let completion = self.completion.clone();
+        let accepted = self.accepted.clone();
+        let id = self.id;
+        Box::pin(async move {
+            loop {
+                let changed = completion.notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if accepted.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if !completion.is_current() {
+                    return Err(nexus_pty::headed_delivery_uncertain_error(
+                        "native binding was replaced while the input was queued; delivery outcome unknown",
+                    ));
+                }
+                completion.sweep_retained_queue_receipts();
+                let present = completion
+                    .accepted_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| pending.id == id);
+                if !present {
+                    return if accepted.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(nexus_pty::headed_delivery_uncertain_error(
+                            "the queued input left Claude's native queue without a submit record; delivery outcome unknown",
+                        ))
+                    };
+                }
+                tokio::select! {
+                    () = &mut changed => {}
+                    () = tokio::time::sleep(QUEUED_SETTLEMENT_RECHECK) => {}
+                }
+            }
+        })
+    }
+
+    /// Keep the registration bound to the eventual hook after a native queue receipt (an
+    /// operator prompt's; see [`retain_bus_after_queue_admission`](Self::retain_bus_after_queue_admission)).
+    pub(crate) fn retain_after_queue_admission(
+        self,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        self.retain_queued(false)
+    }
+
+    /// [`retain_after_queue_admission`](Self::retain_after_queue_admission) for bus input: it
+    /// counts against the bus capacity, never the operator's.
+    pub(crate) fn retain_bus_after_queue_admission(
+        self,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        self.retain_queued(true)
+    }
+
+    fn retain_queued(
+        mut self,
+        bus: bool,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        use nexus_contracts::OperatorPromptAdmission;
+        let state = self.completion.activity.lock().unwrap();
+        let mut inputs = self.completion.accepted_inputs.lock().unwrap();
+        let pending = inputs.iter_mut().find(|pending| {
+            pending.id == self.id && pending.native_session == state.native_session
+        });
+        let Some(pending) = pending.filter(|_| state.valid_owner) else {
+            return Err("native binding was replaced".into());
+        };
+        if self.was_accepted() {
+            return Ok(OperatorPromptAdmission::Submitted);
+        }
+        pending.retained_after_queue_admission = true;
+        pending.bus_queue = bus;
+        self.remove_on_drop = false;
+        Ok(OperatorPromptAdmission::NativeQueued)
+    }
+
+    /// Operator input settles at the exact native submit callback.
     /// This neither closes an earlier turn nor claims that the queued work has finished.
     pub(crate) async fn wait_accepted(&self, timeout: Duration) -> Result<(), String> {
         tokio::time::timeout(timeout, async {
@@ -200,7 +671,33 @@ impl ClaudeAcceptedInputRegistration {
 
 impl Drop for ClaudeAcceptedInputRegistration {
     fn drop(&mut self) {
-        self.completion.remove_accepted_input(self.id);
+        if self.remove_on_drop {
+            self.completion.remove_accepted_input(self.id);
+        }
+    }
+}
+
+fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
+    let record = nexus_harness_claude::native::transcript::parse_hook_record(value, 0);
+    if !record.valid || record.session_id.as_deref() != Some(root) {
+        return Boundary::Uncertain;
+    }
+    match record.kind.as_deref() {
+        Some("UserPromptSubmit") => Boundary::Start(record.prompt_id),
+        Some("Stop" | "StopFailure") => Boundary::Stop(record.prompt_id),
+        Some("SessionStart")
+            if matches!(
+                value["payload"]["source"].as_str(),
+                Some("resume" | "startup")
+            ) =>
+        {
+            Boundary::Resume
+        }
+        Some(
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
+            | "Notification" | "SubagentStart" | "SubagentStop",
+        ) => Boundary::Activity,
+        _ => Boundary::Uncertain,
     }
 }
 
@@ -212,37 +709,364 @@ impl ClaudeTurnCompletion {
             .map_or(0, |m| m.len());
         Self {
             owner: uuid::Uuid::new_v4(),
-            input_lane: tokio::sync::Mutex::new(()),
+            input_lane: Arc::new(tokio::sync::Mutex::new(())),
+            raw_write_lane: Mutex::new(()),
             adopting: false,
+            resume_root: None,
             hook_log: Mutex::new(hook_log),
+            transcript_source: Mutex::new(None),
+            transcript_row_fence: Mutex::new(RowIdentityFence::default()),
             activity: Mutex::new(ClaudeActivity {
+                model_switch: Default::default(),
+                model_switch_worker: false,
+                next_model_screen_check: None,
                 revision: 0,
                 valid_owner: true,
                 native_session,
+                resume_seed_unconfirmed: false,
                 offset,
                 unknown: true,
                 ambiguous: false,
                 open: None,
+                transcript_turn: ClaudeTurnAncestry::default(),
+                transcript_input_at_ms: None,
+                fast_observation_until: None,
+                adopted_idle: None,
                 model_reporting_attached: false,
+                model_source_generation: 0,
                 model_reporting: None,
                 model_source_state: ModelSourceState::Legacy,
+                statusline_active: None,
+                last_persisted_switch_id: None,
             }),
             generation: AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
             submission_generation: AtomicU64::new(0),
             submission_notify: tokio::sync::Notify::new(),
+            receipt_poll_wake: tokio::sync::Notify::new(),
             model_source_notify: tokio::sync::Notify::new(),
             next_accepted_input_id: AtomicU64::new(0),
             accepted_inputs: Mutex::new(VecDeque::new()),
+            operator_waiting: std::sync::atomic::AtomicUsize::new(0),
+            operator_notify: tokio::sync::Notify::new(),
+            question_probe: Mutex::new(None),
+            queue_probe: Mutex::new(None),
+            composer_probe: Mutex::new(None),
+            operator_retry_until: Mutex::new(None),
+            bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
+            setup_kick: Mutex::new(None),
+            subagents: Mutex::new(None),
+            model_catalog: tokio::sync::Mutex::new(ModelCatalogCache::default()),
+            probe_context: Mutex::new(ClaudeProbeContext::default()),
+            persist_model_effort: Mutex::new(None),
         }
+    }
+
+    /// Attach a setup-screen monitor kick notified whenever a `SessionStart` hook arrives.
+    pub(crate) fn set_setup_kick(&self, kick: Arc<tokio::sync::Notify>) {
+        *self.setup_kick.lock().unwrap() = Some(kick);
+    }
+
+    fn kick_setup_monitor(&self) {
+        if let Some(kick) = self.setup_kick.lock().unwrap().clone() {
+            kick.notify_one();
+        }
+    }
+
+    /// Construct a respawn owner seeded with the `--resume <id>` argument. Until the fresh
+    /// `SessionStart` after the pre-respawn hook offset confirms the active session ID, a single
+    /// unambiguous fresh `SessionStart` may supersede the seed (for example on resume rotation).
+    pub(crate) fn for_resume(resume_seed: Option<String>, hook_log: Option<PathBuf>) -> Self {
+        let instance = Self {
+            resume_root: resume_seed.clone(),
+            ..Self::new(resume_seed, hook_log)
+        };
+        {
+            let mut state = instance.activity.lock().unwrap();
+            state.resume_seed_unconfirmed = state.native_session.is_some();
+        }
+        instance
     }
 
     pub fn is_current(&self) -> bool {
         self.activity.lock().unwrap().valid_owner
     }
 
-    pub(crate) async fn lock_input(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.input_lane.lock().await
+    pub(crate) async fn lock_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.input_lane.clone().lock_owned().await
+    }
+
+    /// See the `bus_lane_putbacks` field.
+    pub(crate) fn bus_lane_putbacks(&self) -> Arc<AtomicU64> {
+        self.bus_lane_putbacks.clone()
+    }
+
+    /// Operator input (Stop, send now, compact) takes the input lane ahead of bus input that
+    /// has not pasted yet. The returned ticket is held until the operator owns the lane. A
+    /// retried Lens prompt's reserved place is kept: only a Lens prompt ends it
+    /// ([`lock_operator_prompt_input`](Self::lock_operator_prompt_input)).
+    pub(crate) async fn lock_operator_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_operator_lane(false).await
+    }
+
+    /// Explicit Stop never waits behind a delivery. If the lane is held, its caller may use
+    /// the existing raw-key fence after separately proving the model-switch state is quiet.
+    /// This does not consume a retried prompt's reserved place or enqueue another waiter.
+    pub(crate) fn try_lock_operator_input(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.input_lane.clone().try_lock_owned().ok()
+    }
+
+    /// A Lens prompt takes the input lane as [`lock_operator_input`](Self::lock_operator_input);
+    /// a retried prompt has its lane again, so the reserved place ends.
+    pub(crate) async fn lock_operator_prompt_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_operator_lane(true).await
+    }
+
+    async fn lock_operator_lane(&self, prompt: bool) -> tokio::sync::OwnedMutexGuard<()> {
+        struct Ticket<'a>(&'a ClaudeTurnCompletion);
+        impl Drop for Ticket<'_> {
+            fn drop(&mut self) {
+                self.0.operator_waiting.fetch_sub(1, Ordering::SeqCst);
+                self.0.operator_notify.notify_waiters();
+            }
+        }
+        self.operator_waiting.fetch_add(1, Ordering::SeqCst);
+        let ticket = Ticket(self);
+        let lane = self.input_lane.clone().lock_owned().await;
+        if prompt {
+            // A Lens prompt being retried has its lane again: its reserved place ends.
+            self.operator_retry_until.lock().unwrap().take();
+        }
+        drop(ticket);
+        lane
+    }
+
+    /// Keep the next operator prompt's place ahead of bus input for `hold`: a Lens prompt whose
+    /// held delivery ended with nothing submitted is put back to pending with a backoff, and
+    /// bus input must not take the lane first meanwhile. Ends when a Lens prompt takes the
+    /// lane; a shorter hold never cuts a longer one short.
+    pub(crate) fn reserve_operator_retry(&self, hold: Duration) {
+        extend_reserve(&self.operator_retry_until, hold);
+        self.operator_notify.notify_waiters();
+    }
+
+    /// How long a retried Lens prompt's reserved place still lasts.
+    fn operator_retry_remaining(&self) -> Option<Duration> {
+        let mut reserved = self.operator_retry_until.lock().unwrap();
+        let left = reserved
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+            .filter(|left| !left.is_zero());
+        if left.is_none() {
+            *reserved = None;
+        }
+        left
+    }
+
+    /// Bus input lane: yields to every operator prompt that is waiting (or keeps its place for a
+    /// retry), before and after it acquires the lane. Never held while waiting for the harness
+    /// to become idle.
+    pub(crate) async fn lock_bus_input(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        loop {
+            loop {
+                let released = self.operator_notify.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                let reserved = self.operator_retry_remaining();
+                if self.operator_waiting.load(Ordering::SeqCst) == 0 && reserved.is_none() {
+                    break;
+                }
+                match reserved {
+                    Some(left) => {
+                        tokio::select! {
+                            () = released => {}
+                            () = tokio::time::sleep(left) => {}
+                        }
+                    }
+                    None => released.await,
+                }
+            }
+            let lane = self.input_lane.clone().lock_owned().await;
+            if !self.operator_waiting() {
+                return lane;
+            }
+        }
+    }
+
+    pub(crate) fn set_question_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.question_probe.lock().unwrap() = Some(probe);
+    }
+
+    /// The harness UI is asking a question or permission for this session.
+    pub(crate) fn question_open(&self) -> bool {
+        let probe = self.question_probe.lock().unwrap().clone();
+        probe.is_some_and(|probe| probe())
+    }
+
+    /// An operator prompt is waiting for the input lane and has not been written yet (or a
+    /// retried one keeps its place: [`reserve_operator_retry`](Self::reserve_operator_retry)).
+    pub(crate) fn operator_waiting(&self) -> bool {
+        self.operator_waiting.load(Ordering::SeqCst) > 0
+            || self.operator_retry_remaining().is_some()
+    }
+
+    pub(crate) fn set_queue_rows_probe(
+        &self,
+        probe: Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>,
+    ) {
+        *self.queue_probe.lock().unwrap() = Some(probe);
+    }
+
+    fn native_queue_rows(&self) -> Option<Vec<String>> {
+        let probe = self.queue_probe.lock().unwrap().clone();
+        probe.and_then(|probe| probe())
+    }
+
+    pub(crate) fn has_unique_queue_prefix(&self, written: &str, prefix: &str) -> bool {
+        let inputs = self.accepted_inputs.lock().unwrap();
+        let pending = inputs.iter().filter(|pending| {
+            pending.owner == self.owner
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.transcript_credited
+        });
+        unique_queue_prefix(
+            written,
+            prefix,
+            pending.map(|pending| pending.text.as_str()),
+        )
+    }
+
+    pub(crate) fn set_composer_probe(&self, probe: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        *self.composer_probe.lock().unwrap() = Some(probe);
+    }
+
+    /// Claude's composer shows `text` (or a paste placeholder that may stand for it).
+    fn composer_shows(&self, text: &str) -> bool {
+        let probe = self.composer_probe.lock().unwrap().clone();
+        probe.is_some_and(|probe| probe(text))
+    }
+
+    /// Drop retained queue receipts whose input can no longer be in Claude's native queue: no
+    /// queue row is visible above a readable composer, for [`RETAINED_QUEUE_ORPHAN_GRACE`] (known
+    /// idle) or [`RETAINED_QUEUE_UNKNOWN_TURN_GRACE`]. No time counts while a question or
+    /// permission is open, while the composer or its queue cannot be read (a dialog in its place,
+    /// an unreadable frame), or while the composer shows the input's text again (Claude's Esc or
+    /// the operator's Up can move queued input back into it): the input may still be delivered.
+    /// Their settlements resolve as outcome unknown. Returns whether any was dropped.
+    pub(crate) fn sweep_retained_queue_receipts(&self) -> bool {
+        // Known idle: the short grace. An unknown or adopted turn may still hold the queue.
+        // Unknown or busy, the grace is far longer: see [`RETAINED_QUEUE_UNKNOWN_TURN_GRACE`].
+        let rows = if self.question_open() {
+            None
+        } else {
+            self.native_queue_rows()
+        };
+        let queue_keeps = |kind: &InputReceiptKind, text: &str| {
+            rows.as_ref().is_none_or(|rows| match kind {
+                InputReceiptKind::BusEnvelope { expected_ids } if !expected_ids.is_empty() => {
+                    // Keep an admitted receipt while its preview may still be present. A
+                    // subsequent registration with the same prefix can make the row ambiguous.
+                    rows.iter().any(|row| {
+                        queue_carries_expected_ids(expected_ids, row)
+                            || queue_preview_prefix(text, row).is_some()
+                    })
+                }
+                InputReceiptKind::BusEnvelope { .. } | InputReceiptKind::ExactPrompt => {
+                    !rows.is_empty()
+                }
+            })
+        };
+        // Read before the registry lock: the probe reads the screen.
+        let back_in_composer: Vec<u64> = if rows.is_some() {
+            self.accepted_inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|pending| {
+                    pending.owner == self.owner && pending.retained_after_queue_admission
+                })
+                .map(|pending| {
+                    (
+                        pending.id,
+                        pending.receipt_kind.clone(),
+                        pending.text.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter(|(_, kind, text)| !queue_keeps(kind, text) && self.composer_shows(text))
+                .map(|(id, _, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let grace = if self.bus_idle() {
+            RETAINED_QUEUE_ORPHAN_GRACE
+        } else {
+            RETAINED_QUEUE_UNKNOWN_TURN_GRACE
+        };
+        let now = std::time::Instant::now();
+        let removed = {
+            let mut inputs = self.accepted_inputs.lock().unwrap();
+            let before = inputs.len();
+            inputs.retain_mut(|pending| {
+                if pending.owner != self.owner
+                    || !pending.retained_after_queue_admission
+                    || pending.accepting
+                    || pending.accepted.load(Ordering::SeqCst)
+                    // Its own record arrived; only the acceptance callback is pending.
+                    || pending.receipt.is_some()
+                {
+                    return true;
+                }
+                if queue_keeps(&pending.receipt_kind, &pending.text)
+                    || back_in_composer.contains(&pending.id)
+                {
+                    pending.orphan_since = None;
+                    return true;
+                }
+                let since = *pending.orphan_since.get_or_insert(now);
+                now.duration_since(since) < grace
+            });
+            inputs.len() < before
+        };
+        if removed {
+            self.notify.notify_waiters();
+        }
+        removed
+    }
+
+    /// Check before any native write while holding the input lane used for queue admission.
+    /// The cap counts only while Claude shows a native queue row (or the screen is unknown):
+    /// receipts for inputs no longer queued expire instead of refusing every later prompt.
+    /// Operator prompts count only operator receipts: bus backlog never refuses a Lens prompt.
+    pub(crate) fn native_queue_is_full(&self) -> bool {
+        self.queue_capacity_reached(false)
+    }
+
+    /// The bus input's own capacity ([`native_queue_is_full`](Self::native_queue_is_full)).
+    pub(crate) fn bus_native_queue_is_full(&self) -> bool {
+        self.queue_capacity_reached(true)
+    }
+
+    fn queue_capacity_reached(&self, bus: bool) -> bool {
+        self.sweep_retained_queue_receipts();
+        if self.native_queue_rows().is_some_and(|rows| rows.is_empty()) {
+            return false;
+        }
+        self.accepted_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|pending| {
+                pending.owner == self.owner
+                    && pending.retained_after_queue_admission
+                    && pending.bus_queue == bus
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .count()
+            >= MAX_RETAINED_NATIVE_QUEUE_INPUTS
     }
 
     pub(crate) fn begin_model_source(&self) -> ClaudeModelSourceGuard<'_> {
@@ -268,13 +1092,42 @@ impl ClaudeTurnCompletion {
 
     /// Initial source readiness only, not prompt delivery or model evidence. Legacy owners do
     /// not wait. Cancellation/timeout revokes the captured pending claim, never a replacement.
+    #[allow(dead_code)]
     pub(crate) async fn wait_for_model_source(&self, budget: Duration) -> Result<(), String> {
+        self.wait_for_model_source_with_setup_probe(budget, || None)
+            .await
+    }
+
+    /// Initial source readiness with setup/sign-in screen awareness.
+    ///
+    /// If `setup_probe` observes an interactive setup/sign-in/onboarding screen before or while
+    /// waiting on `ModelSourceState::Pending` (a fresh headed launch does not emit
+    /// `SessionStart` until onboarding completes), this defers immediately with
+    /// `headed_operator_action_deferred_error(action)` and disarms the guard WITHOUT calling
+    /// `fail_pending_model_source`, keeping `ModelSourceState::Pending` intact so `SessionStart`
+    /// resolves it to `Ready` once setup completes.
+    pub(crate) async fn wait_for_model_source_with_setup_probe<F>(
+        &self,
+        budget: Duration,
+        mut setup_probe: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut() -> Option<&'static str>,
+    {
+        if let Some(action) = setup_probe() {
+            return Err(nexus_pty::headed_operator_action_deferred_error(action));
+        }
         let guard = ClaudeModelSourceGuard {
             owner: self,
             armed: true,
         };
         let deadline = tokio::time::Instant::now() + budget;
+        let poll_slice = Duration::from_millis(DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS.min(200));
         loop {
+            if let Some(action) = setup_probe() {
+                guard.disarm();
+                return Err(nexus_pty::headed_operator_action_deferred_error(action));
+            }
             let changed = self.model_source_notify.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -302,16 +1155,43 @@ impl ClaudeTurnCompletion {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
+                if let Some(action) = setup_probe() {
+                    guard.disarm();
+                    return Err(nexus_pty::headed_operator_action_deferred_error(action));
+                }
                 self.fail_pending_model_source("native response source readiness timed out");
                 return Err("native response source readiness timed out".into());
             }
             // Coordinator close has no native notification subscription. Bound that detection
-            // by the existing forwarder cadence, without resampling source authority here.
+            // by the existing forwarder cadence (capped at 200ms so newly painted setup screens
+            // defer promptly), without resampling source authority here.
             tokio::select! {
                 _ = &mut changed => {},
-                _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS))) => {},
+                _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + poll_slice)) => {},
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_model_source_pending_for_test(&self) {
+        let mut state = self.activity.lock().unwrap();
+        state.model_source_state = ModelSourceState::Pending;
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_model_source_ready_for_test(&self) {
+        let mut state = self.activity.lock().unwrap();
+        state.model_source_state = ModelSourceState::Ready;
+        drop(state);
+        self.model_source_notify.notify_waiters();
+    }
+
+    #[doc(hidden)]
+    pub fn is_model_source_pending_for_test(&self) -> bool {
+        matches!(
+            self.activity.lock().unwrap().model_source_state,
+            ModelSourceState::Pending
+        )
     }
 
     pub(crate) fn attach_model_reporting(
@@ -329,7 +1209,10 @@ impl ClaudeTurnCompletion {
         {
             return false;
         }
+        state.transcript_turn = ClaudeTurnAncestry::default();
+        state.transcript_input_at_ms = None;
         state.model_reporting_attached = true;
+        state.model_source_generation = state.model_source_generation.wrapping_add(1);
         state.model_source_state = ModelSourceState::Pending;
         state.model_reporting = Some(ClaudeModelReporter {
             reporting,
@@ -340,6 +1223,7 @@ impl ClaudeTurnCompletion {
             message_bytes: 0,
             usage_messages: HashSet::new(),
             usage_message_bytes: 0,
+            last_statusline: None,
         });
         self.resolve_model_source(&mut state);
         !matches!(state.model_source_state, ModelSourceState::Unavailable(_))
@@ -354,14 +1238,27 @@ impl ClaudeTurnCompletion {
         if !state.valid_owner {
             return Err(std::io::Error::other("captured native owner was replaced"));
         }
-        let (root, offset) = (state.native_session.clone(), state.offset);
+        let (root, offset, allow_resume_rotation) = (
+            state.native_session.clone(),
+            state.offset,
+            state.resume_seed_unconfirmed,
+        );
         drop(state);
-        let selected = nexus_harness_claude::native::model_reporting::capture_response_source(
-            &paths.hook_log_path,
-            offset,
-            root.as_deref(),
-            stored_source,
-        )?;
+        let selected = if allow_resume_rotation {
+            nexus_harness_claude::native::model_reporting::capture_response_source_for_resume(
+                &paths.hook_log_path,
+                offset,
+                root.as_deref(),
+                stored_source,
+            )?
+        } else {
+            nexus_harness_claude::native::model_reporting::capture_response_source(
+                &paths.hook_log_path,
+                offset,
+                root.as_deref(),
+                stored_source,
+            )?
+        };
         Ok(match selected {
             Some(source) => ClaudeModelSource::Ready(source),
             None => ClaudeModelSource::Pending {
@@ -369,6 +1266,7 @@ impl ClaudeTurnCompletion {
                 after_offset: offset,
                 root,
                 stored: stored_source.map(|(root, path)| (root.into(), path.to_owned())),
+                allow_resume_rotation,
             },
         })
     }
@@ -394,6 +1292,31 @@ impl ClaudeTurnCompletion {
         })
     }
 
+    pub fn attach_subagent_registry(
+        &self,
+        runtime_id: impl Into<String>,
+        agent_id: Option<String>,
+        registry: Arc<RuntimeSubagentRegistry>,
+    ) {
+        let runtime_id = runtime_id.into();
+        if let Some(aid) = agent_id.as_deref() {
+            registry.bind_agent(&runtime_id, aid);
+        }
+        *self.subagents.lock().unwrap() = Some(ClaudeSubagentTracker {
+            runtime_id,
+            agent_id,
+            registry,
+        });
+    }
+
+    pub fn clear_tracked_subagents(&self) {
+        if let Some(tracker) = self.subagents.lock().unwrap().clone() {
+            tracker
+                .registry
+                .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::ClaudeSubagent);
+        }
+    }
+
     pub(crate) fn close_model_reporting(&self) {
         let mut state = self.activity.lock().unwrap();
         state.model_reporting.take();
@@ -404,6 +1327,74 @@ impl ClaudeTurnCompletion {
         }
         drop(state);
         self.model_source_notify.notify_waiters();
+    }
+
+    pub(crate) fn has_live_model_reporting(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && state.model_reporting.as_ref().is_some_and(|reporter| {
+                reporter
+                    .reporting
+                    .sink()
+                    .accepts_profile(reporter.reporting.profile().identity())
+            })
+    }
+
+    fn snapshot_model_checkpoint(&self) -> Option<(u64, ClaudeTranscriptCheckpoint)> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let checkpoint = state
+            .model_reporting
+            .as_ref()
+            .and_then(|reporter| reporter.source.as_ref())
+            .filter(|cp| !cp.is_missing() && cp.byte_floor() > 0)?
+            .clone();
+        Some((state.model_source_generation, checkpoint))
+    }
+
+    fn revoke_model_reporting_if_generation(&self, generation: u64) {
+        let mut state = self.activity.lock().unwrap();
+        if state.model_source_generation == generation {
+            state.model_reporting.take();
+        }
+    }
+
+    /// Run a full-prefix continuity check against the currently active transcript checkpoint and
+    /// revoke model reporting fail-closed if it disagrees. Returns `true` if verified (or no
+    /// active checkpoint), `false` if a mismatch caused revocation.
+    pub fn verify_model_source_full_prefix(&self) -> bool {
+        let Some((generation, checkpoint)) = self.snapshot_model_checkpoint() else {
+            return true;
+        };
+        if checkpoint.verify_full_prefix() {
+            return true;
+        }
+        self.revoke_model_reporting_if_generation(generation);
+        false
+    }
+
+    pub(crate) fn prepare_model_reporting_reattach(&self) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return false;
+        }
+        let still_live = state.model_reporting.as_ref().is_some_and(|reporter| {
+            reporter
+                .reporting
+                .sink()
+                .accepts_profile(reporter.reporting.profile().identity())
+        });
+        if still_live {
+            return false;
+        }
+        state.model_reporting.take();
+        state.model_reporting_attached = false;
+        if matches!(state.model_source_state, ModelSourceState::Unavailable(_)) {
+            state.model_source_state = ModelSourceState::Legacy;
+        }
+        true
     }
 
     // Called only under captured activity exclusion. Never resolves another completion owner.
@@ -430,16 +1421,26 @@ impl ClaudeTurnCompletion {
                     after_offset,
                     ref root,
                     ref stored,
+                    allow_resume_rotation,
                 } => {
-                    let result =
+                    let stored_ref = stored
+                        .as_ref()
+                        .map(|(root, path)| (root.as_str(), path.as_path()));
+                    let result = if allow_resume_rotation {
+                        nexus_harness_claude::native::model_reporting::capture_response_source_for_resume(
+                            hook_path,
+                            after_offset,
+                            root.as_deref(),
+                            stored_ref,
+                        )
+                    } else {
                         nexus_harness_claude::native::model_reporting::capture_response_source(
                             hook_path,
                             after_offset,
                             root.as_deref(),
-                            stored
-                                .as_ref()
-                                .map(|(root, path)| (root.as_str(), path.as_path())),
-                        );
+                            stored_ref,
+                        )
+                    };
                     if matches!(result, Ok(None)) {
                         reporter.pending = Some(pending);
                     }
@@ -450,16 +1451,18 @@ impl ClaudeTurnCompletion {
         match selected {
             Ok(None) => return,
             Ok(Some(source))
-                if state
-                    .native_session
-                    .as_deref()
-                    .is_none_or(|root| root == source.root())
+                if (state.resume_seed_unconfirmed
+                    || state
+                        .native_session
+                        .as_deref()
+                        .is_none_or(|root| root == source.root()))
                     && reporter.reporting.sink().bind_native_root(source.root()) =>
             {
-                if state.native_session.is_none() {
+                if state.native_session.as_deref() != Some(source.root()) {
                     state.native_session = Some(source.root().into());
                     state.revision += 1;
                 }
+                state.resume_seed_unconfirmed = false;
                 let source = source.into_checkpoint();
                 reporter.offset = source.byte_floor();
                 reporter.source = Some(source);
@@ -516,6 +1519,7 @@ impl ClaudeTurnCompletion {
         self.activity.lock().unwrap().unknown
     }
     pub fn invalidate(&self) {
+        let _raw_write = self.raw_write_lane.lock().unwrap();
         let mut state = self.activity.lock().unwrap();
         if state.valid_owner {
             state.valid_owner = false;
@@ -524,9 +1528,15 @@ impl ClaudeTurnCompletion {
         // Revoke under the same activity exclusion as native model dispatch. No late current
         // owner lookup, async wait, or change to the native input/terminal policy.
         state.model_reporting.take();
+        self.accepted_inputs
+            .lock()
+            .unwrap()
+            .retain(|pending| !pending.retained_after_queue_admission);
         drop(state);
+        self.clear_tracked_subagents();
         self.notify.notify_waiters();
         self.submission_notify.notify_waiters();
+        self.receipt_poll_wake.notify_waiters();
         self.model_source_notify.notify_waiters();
     }
     pub(crate) fn attach_resume_identity(&self, native_session: Option<String>) {
@@ -536,6 +1546,59 @@ impl ClaudeTurnCompletion {
             state.native_session = native_session;
         }
     }
+    /// Use the completed baseline of the pane this binding adopted for bus admission only.
+    /// Historical events must not signal live completion or authorize model changes.
+    pub(crate) fn seed_adopted_idle(&self, path: &Path) {
+        self.capture_adopted_idle(path, None);
+    }
+
+    fn capture_adopted_idle(&self, path: &Path, observed_len: Option<u64>) {
+        let (root, revision, len) = {
+            let state = self.activity.lock().unwrap();
+            let Some(root) = state.native_session.as_ref() else {
+                return;
+            };
+            if (!self.adopting && self.resume_root.as_ref() != Some(root))
+                || !state.valid_owner
+                || !state.unknown
+                || state.open.is_some()
+                || state.ambiguous
+            {
+                return;
+            }
+            (
+                root.clone(),
+                state.revision,
+                observed_len.unwrap_or(state.offset),
+            )
+        };
+        let Some(proof) =
+            AdoptedIdleProof::capture(path, len, |event| classify_adopted_hook(event, &root))
+        else {
+            return;
+        };
+        let mut state = self.activity.lock().unwrap();
+        if state.valid_owner
+            && state.revision == revision
+            && self.hook_log.lock().unwrap().as_deref() == Some(path)
+            && proof.is_current()
+        {
+            state.adopted_idle = Some(proof);
+        }
+    }
+
+    pub(super) fn bus_idle(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && state.open.is_none()
+            && !state.ambiguous
+            && (!state.unknown
+                || state
+                    .adopted_idle
+                    .as_ref()
+                    .is_some_and(AdoptedIdleProof::is_current))
+    }
+
     pub(crate) fn attach_hook_source(&self, path: PathBuf) {
         let mut state = self.activity.lock().unwrap();
         if !state.valid_owner {
@@ -543,6 +1606,7 @@ impl ClaudeTurnCompletion {
         }
         let mut source = self.hook_log.lock().unwrap();
         if source.as_ref() != Some(&path) {
+            state.adopted_idle = None;
             state.revision += 1;
             // Adoption can resolve a non-default sidecar path only after an awaited store read.
             // Historical bytes at that newly attached source cannot establish fresh activity.
@@ -563,6 +1627,27 @@ impl ClaudeTurnCompletion {
     }
     pub fn snapshot(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Promptly reread native facts after an explicit Stop without asserting that the native
+    /// turn ended. The finite window only changes poll cadence and never manufactures idle.
+    pub(crate) fn request_fast_observation_poll(&self) {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        state.fast_observation_until =
+            Some(tokio::time::Instant::now() + FAST_STOP_OBSERVATION_WINDOW);
+        drop(state);
+        self.receipt_poll_wake.notify_one();
+    }
+
+    fn fast_poll_active(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && state
+                .fast_observation_until
+                .is_some_and(|until| tokio::time::Instant::now() < until)
     }
 
     pub fn signal(&self) {
@@ -602,6 +1687,23 @@ impl ClaudeTurnCompletion {
         self.submission_notify.notify_waiters();
     }
 
+    pub(crate) fn submission_notify_handle(&self) -> &tokio::sync::Notify {
+        &self.submission_notify
+    }
+
+    pub(crate) fn has_in_flight_receipt_wait(&self) -> bool {
+        self.accepted_inputs.lock().unwrap().iter().any(|pending| {
+            !pending.retained_after_queue_admission
+                && !pending.awaits_our_enter()
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.terminal.load(Ordering::SeqCst)
+        })
+    }
+
+    fn receipt_poll_wake(&self) -> &tokio::sync::Notify {
+        &self.receipt_poll_wake
+    }
+
     pub async fn wait_for_submission_after(
         &self,
         observed: u64,
@@ -633,9 +1735,43 @@ impl ClaudeTurnCompletion {
         text: impl Into<String>,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> ClaudeAcceptedInputRegistration {
+        self.register_accepted_input_with_kind(text, observer, InputReceiptKind::exact_prompt())
+    }
+
+    pub fn register_bus_accepted_input(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> ClaudeAcceptedInputRegistration {
+        let text = text.into();
+        let kind = InputReceiptKind::bus_from_envelope(&text);
+        self.register_accepted_input_with_kind(text, observer, kind)
+    }
+
+    pub fn register_accepted_input_with_kind(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        receipt_kind: InputReceiptKind,
+    ) -> ClaudeAcceptedInputRegistration {
         let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
         let accepted = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(AtomicBool::new(false));
+        let registered_at_ns = nexus_common::time::now_ns();
+        let (transcript_after_offset, transcript_file_id) = {
+            let source = self.transcript_source.lock().unwrap().clone();
+            match source {
+                Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        (meta.len(), Some(file_identity(&meta)))
+                    }
+                    Ok(_) => (cached_len, cached_id),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+                    Err(_) => (cached_len, cached_id),
+                },
+                None => (0, None),
+            }
+        };
         let state = self.activity.lock().unwrap();
         let after_offset = self
             .hook_log
@@ -644,26 +1780,90 @@ impl ClaudeTurnCompletion {
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or(state.offset, |m| m.len().max(state.offset));
-        self.accepted_inputs
-            .lock()
-            .unwrap()
-            .push_back(PendingAcceptedInput {
-                id,
-                text: text.into(),
-                observer,
-                accepted: accepted.clone(),
-                owner: self.owner,
-                native_session: state.native_session.clone(),
-                after_offset,
-                receipt: None,
-                accepting: false,
-                terminal: terminal.clone(),
-            });
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        prune_transcript_accepted(&mut inputs);
+        inputs.push_back(PendingAcceptedInput {
+            id,
+            text: text.into(),
+            receipt_kind,
+            observer,
+            accepted: accepted.clone(),
+            owner: self.owner,
+            native_session: state.native_session.clone(),
+            after_offset,
+            transcript_after_offset,
+            transcript_file_id,
+            receipt: None,
+            accepting: false,
+            retained_after_queue_admission: false,
+            terminal: terminal.clone(),
+            registered_at_ns,
+            transcript_credited: false,
+            hook_absorbed: false,
+            accepted_at: None,
+            orphan_since: None,
+            awaiting_enter: None,
+            bus_queue: false,
+        });
+        drop(inputs);
+        drop(state);
+        self.receipt_poll_wake.notify_waiters();
         ClaudeAcceptedInputRegistration {
             completion: self.clone(),
             id,
             accepted,
             terminal,
+            remove_on_drop: true,
+        }
+    }
+
+    /// The composer driver is about to paste `written`: no receipt binds to its registration
+    /// until [`release_receipts_after_enter`](Self::release_receipts_after_enter).
+    pub(crate) fn hold_receipts_until_enter(
+        &self,
+        written: &str,
+        keyed: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.with_driven_input(written, |pending| pending.awaiting_enter = Some(keyed));
+    }
+
+    /// The composer driver is about to press its first Enter for `written`: from now on a
+    /// receipt may bind, but only one recorded after this moment (hook log offset and transcript
+    /// time move up to now), never an identical submit that was already under way.
+    pub(crate) fn release_receipts_after_enter(&self, written: &str) {
+        let state = self.activity.lock().unwrap();
+        let offset = self
+            .hook_log
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(state.offset, |m| m.len().max(state.offset));
+        let now_ns = nexus_common::time::now_ns();
+        drop(state);
+        self.with_driven_input(written, |pending| {
+            if pending.awaiting_enter.take().is_some() {
+                pending.after_offset = pending.after_offset.max(offset);
+                pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
+            }
+        });
+        self.receipt_poll_wake.notify_waiters();
+    }
+
+    /// The newest pending registration the composer driver is delivering as `written` (not yet
+    /// receipted, not a retained queue receipt).
+    fn with_driven_input(&self, written: &str, change: impl FnOnce(&mut PendingAcceptedInput)) {
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if let Some(pending) = inputs.iter_mut().rev().find(|pending| {
+            pending.owner == self.owner
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.transcript_credited
+                && !pending.retained_after_queue_admission
+                && !pending.accepted.load(Ordering::SeqCst)
+                && matches_submitted_prompt(&pending.text, written)
+        }) {
+            change(pending);
         }
     }
 
@@ -675,30 +1875,217 @@ impl ClaudeTurnCompletion {
     }
 
     pub async fn accept_native_user_input(&self, record: &ClaudeHookRecord) -> bool {
-        let (observer, accepted) = {
-            let state = self.activity.lock().unwrap();
-            if !state.valid_owner {
-                return false;
-            }
-            let mut inputs = self.accepted_inputs.lock().unwrap();
-            let Some(pending) = inputs.iter_mut().find(|pending| {
-                pending.owner == self.owner
-                    && pending.receipt.as_ref() == Some(record)
-                    && !pending.accepting
-            }) else {
-                return false;
-            };
-            pending.accepting = true;
-            (pending.observer.clone(), pending.accepted.clone())
-        };
-        observer.accepted().await;
-        if !self.is_current() {
-            return true;
+        // Hooks confirm turn lifecycle and suppress duplicate UserInput display echoes, but never
+        // confirm prompt delivery; only the session `.jsonl` entry confirms delivery.
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return false;
         }
-        accepted.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
-        true
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let mut any = false;
+        let mut index = 0;
+        while index < inputs.len() {
+            let pending = &mut inputs[index];
+            if pending.owner == self.owner
+                && pending.receipt.as_ref() == Some(record)
+                && !pending.hook_absorbed
+            {
+                pending.hook_absorbed = true;
+                any = true;
+                if pending.transcript_credited && pending.retained_after_queue_admission {
+                    inputs.remove(index);
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        any
     }
+
+    /// Confirm registered inputs ONLY from Claude's session `.jsonl` (`user` and `queued_command`
+    /// prompt entries) written strictly after the pre-paste transcript snapshot.
+    pub async fn accept_transcript_inputs(&self, rows: &[TranscriptUserInput]) {
+        let converted: Vec<TranscriptUserInputRow> = rows
+            .iter()
+            .cloned()
+            .map(|input| {
+                let raw_timestamp = input
+                    .at_ms
+                    .and_then(|ms| i128::try_from(ms).ok())
+                    .map(|ms| nexus_common::time::format_rfc3339_ns(ms * 1_000_000));
+                let timestamp = input.at_ms.map(RowTimestamp::from_millis);
+                TranscriptUserInputRow {
+                    input,
+                    uuid: None,
+                    raw_timestamp,
+                    timestamp,
+                }
+            })
+            .collect();
+        self.accept_transcript_input_rows(&converted).await;
+    }
+
+    /// Confirm registered inputs from the native session `.jsonl` with `uuid` and sub-second
+    /// timestamp provenance across same-file appends, file rotations, and persistent replay fences.
+    pub async fn accept_transcript_input_rows(&self, rows: &[TranscriptUserInputRow]) {
+        let current_file_id = self
+            .transcript_source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, fid, _)| fid.clone());
+        for row in rows {
+            let ids = record_ids(&row.input.text);
+            let row_identity = claude_row_identity(row, current_file_id.as_deref());
+            let claims = {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return;
+                }
+                let (exact_consumed_before, bus_consumed_before) = {
+                    let fence = self.transcript_row_fence.lock().unwrap();
+                    (
+                        fence.is_exact_consumed(&row_identity),
+                        fence.is_bus_consumed(&row_identity),
+                    )
+                };
+                let mut inputs = self.accepted_inputs.lock().unwrap();
+                prune_transcript_accepted(&mut inputs);
+                let mut claims = Vec::new();
+                let mut exact_claimed = false;
+                let mut bus_claimed = false;
+                // Prefer entries that already saw a matching hook when multiple identical
+                // registrations exist, then unhooked entries.
+                for has_hook in [true, false] {
+                    for pending in inputs.iter_mut() {
+                        if pending.owner != self.owner
+                            || pending.transcript_credited
+                            || pending.accepting
+                            || pending.receipt.is_some() != has_hook
+                            || pending.awaits_our_enter()
+                        {
+                            continue;
+                        }
+                        if !row_is_fresh_for_pending(
+                            pending.transcript_file_id.as_deref(),
+                            pending.transcript_after_offset,
+                            pending.registered_at_ns,
+                            current_file_id.as_deref(),
+                            row.input.end_offset,
+                            row.timestamp,
+                        ) {
+                            continue;
+                        }
+                        let (entry_is_bus, expected_ids) = match &pending.receipt_kind {
+                            InputReceiptKind::BusEnvelope { expected_ids }
+                                if !expected_ids.is_empty() =>
+                            {
+                                (true, Some(expected_ids.as_slice()))
+                            }
+                            _ => (false, None),
+                        };
+                        let blocked_by_fence = if entry_is_bus {
+                            bus_consumed_before
+                        } else {
+                            exact_consumed_before || exact_claimed
+                        };
+                        if blocked_by_fence {
+                            continue;
+                        }
+                        // A slash command such as /clear can rotate the native session.
+                        let local =
+                            !entry_is_bus && matches_local_command(&pending.text, &row.input.text);
+                        if !local
+                            && pending.native_session.is_some()
+                            && row.input.session_id.is_some()
+                            && pending.native_session != row.input.session_id
+                        {
+                            continue;
+                        }
+                        let matched = if let Some(expected_ids) = expected_ids {
+                            carries_expected_ids(expected_ids, &ids)
+                        } else {
+                            local || matches_submitted_prompt(&pending.text, &row.input.text)
+                        };
+                        if !matched {
+                            continue;
+                        }
+                        if entry_is_bus {
+                            bus_claimed = true;
+                        } else {
+                            exact_claimed = true;
+                        }
+                        pending.transcript_credited = true;
+                        pending.accepting = true;
+                        if local {
+                            pending.hook_absorbed = true;
+                        }
+                        claims.push((
+                            pending.id,
+                            pending.observer.clone(),
+                            pending.accepted.clone(),
+                        ));
+                    }
+                }
+                if exact_claimed || bus_claimed {
+                    let mut fence = self.transcript_row_fence.lock().unwrap();
+                    if exact_claimed {
+                        fence.record_exact(row_identity.clone());
+                    }
+                    if bus_claimed {
+                        fence.record_bus(row_identity);
+                    }
+                }
+                claims
+            };
+            for (id, observer, accepted) in claims {
+                observer.accepted().await;
+                if !self.is_current() {
+                    return;
+                }
+                {
+                    let mut inputs = self.accepted_inputs.lock().unwrap();
+                    accepted.store(true, Ordering::SeqCst);
+                    if let Some(pending) = inputs.iter_mut().find(|pending| pending.id == id) {
+                        pending.accepted_at = Some(std::time::Instant::now());
+                    }
+                }
+                self.signal_submission();
+                self.notify.notify_waiters();
+            }
+        }
+    }
+}
+
+fn claude_row_identity(row: &TranscriptUserInputRow, file_id: Option<&str>) -> String {
+    if row.uuid.is_some() || row.raw_timestamp.is_some() {
+        sha256_hex_parts(&[
+            "claude-row",
+            row.uuid.as_deref().unwrap_or(""),
+            row.raw_timestamp.as_deref().unwrap_or(""),
+            row.input.session_id.as_deref().unwrap_or(""),
+            normalize_line_endings(&row.input.text).as_ref(),
+        ])
+    } else {
+        sha256_hex_parts(&[
+            "claude-pos",
+            file_id.unwrap_or("none"),
+            &row.input.end_offset.to_string(),
+            row.input.session_id.as_deref().unwrap_or(""),
+            normalize_line_endings(&row.input.text).as_ref(),
+        ])
+    }
+}
+
+/// Drop accepted queue receipts once their other record (hook or transcript row) is no longer
+/// expected.
+fn prune_transcript_accepted(inputs: &mut VecDeque<PendingAcceptedInput>) {
+    inputs.retain(|pending| {
+        !(pending.retained_after_queue_admission
+            && pending
+                .accepted_at
+                .is_some_and(|at| at.elapsed() >= TRANSCRIPT_ACCEPTED_RETENTION))
+    });
 }
 
 #[async_trait]
@@ -724,7 +2111,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         path: &std::path::Path,
         records: &[(ClaudeResponseModel, u64)],
         source: Option<&ClaudeTranscriptRead>,
-        _complete: bool,
+        complete: bool,
     ) {
         use nexus_contracts::model_report::ModelEvidenceValue;
         let mut state = self.activity.lock().unwrap();
@@ -743,11 +2130,34 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if source.is_none() && checkpoint.is_missing() && checkpoint.matches_path(path) {
             return;
         }
-        let Some(source) = source.filter(|source| source.continues(checkpoint)) else {
+        // Pre-emission verification barrier: whenever any new model/telemetry candidate exists
+        // beyond `reporter.offset`, synchronously verify 100% of `0..checkpoint.byte_floor()`
+        // before admitting or emitting anything. Pure non-model appends emit nothing and check
+        // handle/path/bounds metadata while keeping all historical block hashes intact for the
+        // next pre-emission barrier.
+        let (turn_records, native_turn_tail_complete) = source.map_or_else(
+            || (Vec::new(), false),
+            |source| source.native_turn_records_after(reporter.offset),
+        );
+        // Ordinary ancestry links require only existing metadata continuity. A NEW terminal
+        // candidate uses the same full-prefix barrier as model evidence, once, before admission.
+        // No rate-limited scrub pauses or historical rescans are added to empty fast polls.
+        let has_new_candidates = records.iter().any(|(_, offset)| *offset > reporter.offset)
+            || turn_records.iter().any(|(record, _)| {
+                matches!(record.kind, ClaudeNativeTurnRecordKind::Interrupted { .. })
+            });
+        let Some(source) = source.filter(|source| {
+            if has_new_candidates {
+                source.continues(checkpoint)
+            } else {
+                source.continues_metadata(checkpoint)
+            }
+        }) else {
             state.model_reporting.take();
             return;
         };
         let mut revoke = false;
+        let mut observed_models = Vec::new();
         for (record, offset) in records {
             if *offset <= reporter.offset {
                 continue;
@@ -830,13 +2240,83 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 break;
             }
             if observed {
+                if let Ok(Some(model)) = &record.model {
+                    observed_models.push((
+                        model.as_str(),
+                        record.transcript_start,
+                        record.native_reported_at,
+                    ));
+                }
                 reporter.message_bytes += record.native_message_id.len();
                 reporter.messages.insert(record.native_message_id.clone());
             }
         }
-        reporter.source = Some(source.checkpoint());
+        if !revoke {
+            if source.start_offset() <= reporter.offset {
+                let scanned_end = source.scanned_end().min(source.len());
+                if scanned_end > reporter.offset {
+                    reporter.offset = scanned_end;
+                }
+            }
+            reporter.source = Some(source.checkpoint_continuing(checkpoint));
+        }
+        let native_turn_authority = !revoke
+            && !turn_records.is_empty()
+            && root
+                .as_deref()
+                .is_some_and(|root| reporter.reporting.sink().bind_native_root(root));
+        // A capped/partial read cannot prove that a newer user input is absent from the tail.
+        // It may retain ancestry, but never turns the current owner idle.
+        let terminal_tail_complete =
+            native_turn_tail_complete && complete && source.scanned_end() >= source.len();
+        if !revoke && !terminal_tail_complete {
+            // A corrupt FIRST record yields no typed candidates while the model watermark can
+            // still advance over a hidden input. Retain uncertainty even without native authority.
+            state.transcript_turn.exhausted = true;
+            if !state.unknown {
+                state.unknown = true;
+                state.revision = state.revision.saturating_add(1);
+            }
+        }
+        if native_turn_authority {
+            let ended = observe_native_turn_records(
+                &mut state,
+                &turn_records,
+                terminal_tail_complete,
+                self.owner,
+            );
+            if !ended.is_empty() {
+                let inputs = self.accepted_inputs.lock().unwrap();
+                for pending in inputs.iter() {
+                    if pending.receipt.as_ref().is_some_and(|receipt| {
+                        ended.iter().any(|open| {
+                            receipt.session_id == open.session_id
+                                && receipt.prompt_id == open.prompt_id
+                                && receipt.end_offset <= open.end_offset
+                        })
+                    }) {
+                        pending.terminal.store(true, Ordering::SeqCst);
+                    }
+                }
+                self.signal();
+            }
+        }
+        let mut persist = None;
+        if let Some(root) = &root {
+            for (model, offset, at) in observed_models {
+                if state.model_switch.observe_response(root, model, offset, at) {
+                    state.revision += 1;
+                    self.notify.notify_waiters();
+                    persist = Self::take_confirmed_for_persist(&mut state).or(persist);
+                }
+            }
+        }
         if revoke {
             state.model_reporting.take();
+        }
+        drop(state);
+        if let Some((model, effort)) = persist {
+            self.notify_model_effort_persisted(model, effort);
         }
     }
 
@@ -846,6 +2326,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             return;
         }
         self.resolve_model_source(&mut state);
+        state.model_switch.hook_len = file_len.filter(|len| complete && *len >= state.offset);
         if file_len.is_none_or(|len| len < state.offset) {
             state.revision +=
                 u64::from(!state.unknown || (!state.ambiguous && state.open.is_some()));
@@ -854,12 +2335,16 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             // A truncated source cannot close established work, even after cursor rewind.
             return;
         }
+        let mut resumed = false;
+        let mut subagent_actions: Vec<SubagentHookAction> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for record in records {
             if record.end_offset <= state.offset {
                 continue;
             }
             state.revision += 1;
+            resumed = false;
+            state.adopted_idle = None;
             state.offset = record.end_offset;
             if !record.valid {
                 state.unknown = true;
@@ -874,8 +2359,18 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 && state.native_session != record.session_id
             {
                 state.native_session = record.session_id.clone();
+                state.transcript_input_at_ms = None;
+                state.transcript_turn = ClaudeTurnAncestry::default();
+                state.resume_seed_unconfirmed = false;
+                state.statusline_active = None;
+                state.last_persisted_switch_id = None;
                 state.open = None;
                 state.ambiguous = false;
+                subagent_actions.push(SubagentHookAction::ClearAll);
+                inputs.retain(|pending| {
+                    !pending.retained_after_queue_admission
+                        || pending.native_session == record.session_id
+                });
                 for pending in inputs.iter_mut() {
                     if pending.owner == self.owner && pending.native_session.is_none() {
                         pending.native_session = record.session_id.clone();
@@ -887,23 +2382,56 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 state.ambiguous = true;
                 continue;
             }
+            state.model_switch.observe_hook(record);
             match record.kind.as_deref() {
                 Some("UserPromptSubmit") => {
+                    // Ancestry can be empty precisely because a malformed native gap poisoned
+                    // it. Only a genuinely new hook prompt, not a duplicate of the current hook,
+                    // may replace that poisoned turn with a fresh admission context.
+                    let ancestry_prompt_changes =
+                        state.transcript_turn.prompt_id.as_ref() != record.prompt_id.as_ref();
+                    let current_hook_changes =
+                        state.open.as_ref().and_then(|open| open.prompt_id.as_ref())
+                            != record.prompt_id.as_ref();
+                    if ancestry_prompt_changes
+                        && (!state.transcript_turn.exhausted || current_hook_changes)
+                    {
+                        state.transcript_turn = ClaudeTurnAncestry::default();
+                    }
                     state.ambiguous |= state.open.is_some();
                     state.open = Some(record.clone());
                     state.unknown = state.ambiguous;
                     self.signal_submission();
-                    if let Some(pending) = inputs.iter_mut().find(|p| {
-                        p.owner == self.owner
-                            && p.native_session == record.session_id
-                            && p.after_offset < record.end_offset
-                            && p.receipt.is_none()
-                            && record
-                                .prompt
-                                .as_deref()
-                                .is_some_and(|prompt| matches_submitted_prompt(&p.text, prompt))
-                    }) {
-                        pending.receipt = Some(record.clone());
+                    if let Some(prompt) = record.prompt.as_deref() {
+                        let ids = record_ids(prompt);
+                        for pending in inputs.iter_mut().filter(|pending| {
+                            pending.owner == self.owner
+                                && pending.native_session == record.session_id
+                                && pending.after_offset < record.end_offset
+                                && pending.receipt.is_none()
+                                && !pending.hook_absorbed
+                                && !pending.awaits_our_enter()
+                        }) {
+                            let (entry_is_bus, matched) = match &pending.receipt_kind {
+                                InputReceiptKind::BusEnvelope { expected_ids }
+                                    if !expected_ids.is_empty() =>
+                                {
+                                    (true, carries_expected_ids(expected_ids, &ids))
+                                }
+                                InputReceiptKind::BusEnvelope { .. }
+                                | InputReceiptKind::ExactPrompt => (
+                                    false,
+                                    matches_submitted_prompt(&pending.text, prompt)
+                                        || matches_local_command(&pending.text, prompt),
+                                ),
+                            };
+                            if matched {
+                                pending.receipt = Some(record.clone());
+                                if !entry_is_bus {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 Some("Stop" | "StopFailure") => {
@@ -938,6 +2466,45 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 Some("SessionStart") if state.open.is_some() => {
                     state.unknown = true;
                     state.ambiguous = true;
+                    self.kick_setup_monitor();
+                }
+                Some("SessionStart") => {
+                    resumed = self.resume_root.as_ref() == state.native_session.as_ref()
+                        && self.resume_root.is_some();
+                    self.kick_setup_monitor();
+                }
+                Some("SubagentStart") => {
+                    if let Some(agent_id) = record.agent_id.as_deref().filter(|s| !s.is_empty()) {
+                        let id = format!("claude-subagent-{agent_id}");
+                        let who = record
+                            .agent_type
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "subagent".to_string());
+                        let started_at = record
+                            .hook_at_ms
+                            .and_then(|ms| i64::try_from(ms).ok())
+                            .unwrap_or_else(nexus_common::now);
+                        subagent_actions.push(SubagentHookAction::Upsert {
+                            summary: RuntimeSubagentSummary {
+                                id,
+                                who,
+                                kind: RuntimeSubagentKind::ClaudeSubagent,
+                                task: record.task.clone(),
+                                started_at,
+                                model: record.model.clone(),
+                                live: true,
+                            },
+                            transcript_path: record.agent_transcript_path.clone(),
+                        });
+                    }
+                }
+                Some("SubagentStop") => {
+                    if let Some(agent_id) = record.agent_id.as_deref().filter(|s| !s.is_empty()) {
+                        subagent_actions.push(SubagentHookAction::Remove(format!(
+                            "claude-subagent-{agent_id}"
+                        )));
+                    }
                 }
                 _ => {}
             }
@@ -946,10 +2513,169 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             state.revision += u64::from(!state.unknown);
             state.unknown = true;
         }
+        let persist = Self::take_confirmed_for_persist(&mut state);
+        drop(inputs);
+        drop(state);
+        if let Some((model, effort)) = persist {
+            self.notify_model_effort_persisted(model, effort);
+        }
+        if !subagent_actions.is_empty() {
+            if let Some(tracker) = self.subagents.lock().unwrap().clone() {
+                apply_subagent_hook_actions(&tracker, subagent_actions);
+            }
+        }
+        if resumed && complete {
+            let source = self.hook_log.lock().unwrap().clone();
+            if let (Some(path), Some(len)) = (source, file_len) {
+                self.capture_adopted_idle(&path, Some(len));
+            }
+        }
         self.notify.notify_waiters();
     }
     async fn accept_input(&self, record: &ClaudeHookRecord) -> bool {
         self.accept_native_user_input(record).await
+    }
+    fn observe_transcript_source(&self, path: &Path, file_id: Option<&str>, file_len: u64) {
+        *self.transcript_source.lock().unwrap() =
+            Some((path.to_path_buf(), file_id.map(str::to_owned), file_len));
+    }
+    async fn observe_transcript_inputs(&self, inputs: &[TranscriptUserInput]) {
+        self.accept_transcript_inputs(inputs).await;
+    }
+    async fn observe_transcript_input_rows(&self, inputs: &[TranscriptUserInputRow]) {
+        self.accept_transcript_input_rows(inputs).await;
+    }
+    fn observe_statusline(&self, snapshot: Option<&StatuslineSnapshot>) {
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let mut wake = false;
+        let mut persist = None;
+        {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                return;
+            }
+            let Some(root) = state.native_session.clone() else {
+                return;
+            };
+            let Some(decoded) = decode_statusline(&snapshot.payload, &root, snapshot.observed_at)
+            else {
+                return;
+            };
+            // Keep `reportedActive.effort` strictly correlated with this exact snapshot's
+            // `model.id`: never carry over an effort from a different snapshot or model.
+            if let Some(model) = decoded.model.as_ref() {
+                let next_active = StatuslineActiveModel {
+                    native_session_id: root.clone(),
+                    model_id: model.model_id.clone(),
+                    display_name: model.display_name.clone(),
+                    effort: model.effort.clone(),
+                    observed_at: snapshot.observed_at,
+                };
+                if state.statusline_active.as_ref() != Some(&next_active) {
+                    state.statusline_active = Some(next_active);
+                    state.revision += 1;
+                }
+            }
+            if state.model_switch.observe_statusline(
+                &root,
+                decoded.model.as_ref().map(|m| m.model_id.as_str()),
+                decoded.effort.as_deref(),
+                snapshot.observed_at,
+            ) {
+                state.revision += 1;
+                wake = true;
+                persist = Self::take_confirmed_for_persist(&mut state);
+            }
+            let mut revoke_reporter = false;
+            if let Some(reporter) = state.model_reporting.as_mut() {
+                let duplicate = reporter
+                    .last_statusline
+                    .as_ref()
+                    .is_some_and(|(at, payload)| {
+                        *at == snapshot.observed_at && *payload == snapshot.payload
+                    });
+                if !duplicate {
+                    if let Some(telemetry_profile) = reporter.reporting.profile().telemetry() {
+                        let supports_context = telemetry_profile.context().capability()
+                            == nexus_contracts::ModelEvidenceCapability::Supported;
+                        let supports_quota = telemetry_profile.quota().capability()
+                            == nexus_contracts::ModelEvidenceCapability::Supported;
+                        if supports_context || supports_quota {
+                            if !reporter.reporting.sink().bind_native_root(&root) {
+                                revoke_reporter = true;
+                            } else {
+                                for update in decoded.updates {
+                                    let allowed = match &update {
+                                        nexus_contracts::telemetry::NativeTelemetryUpdate::Context { .. } => {
+                                            supports_context
+                                        }
+                                        nexus_contracts::telemetry::NativeTelemetryUpdate::Quota { .. } => {
+                                            supports_quota
+                                        }
+                                        nexus_contracts::telemetry::NativeTelemetryUpdate::Usage { .. } => {
+                                            false
+                                        }
+                                    };
+                                    if !allowed {
+                                        continue;
+                                    }
+                                    if !reporter.reporting.sink().observe_telemetry(update) {
+                                        revoke_reporter = true;
+                                        break;
+                                    }
+                                }
+                                if !revoke_reporter {
+                                    reporter.last_statusline =
+                                        Some((snapshot.observed_at, snapshot.payload.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if revoke_reporter {
+                state.model_reporting.take();
+            }
+        }
+        if let Some((model, effort)) = persist {
+            self.notify_model_effort_persisted(model, effort);
+        }
+        if wake {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn observe_local_command_output(
+        &self,
+        session_id: &str,
+        output: &str,
+        at_ms: Option<i64>,
+        record_offset: Option<u64>,
+    ) {
+        let mut wake = false;
+        let mut persist = None;
+        {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner || state.native_session.as_deref() != Some(session_id) {
+                return;
+            }
+            if state
+                .model_switch
+                .observe_effort_command_output(session_id, output, at_ms, record_offset)
+            {
+                state.revision += 1;
+                wake = true;
+                persist = Self::take_confirmed_for_persist(&mut state);
+            }
+        }
+        if let Some((model, effort)) = persist {
+            self.notify_model_effort_persisted(model, effort);
+        }
+        if wake {
+            self.notify.notify_waiters();
+        }
     }
 }
 
@@ -998,22 +2724,73 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
     tool_events: Option<Arc<dyn ClaudeToolObservationSink>>,
     completion: Option<Arc<ClaudeTurnCompletion>>,
 ) -> tokio::task::JoinHandle<()> {
-    struct ModelLifetime(Option<Arc<ClaudeTurnCompletion>>);
+    struct ModelLifetime {
+        completion: Option<Arc<ClaudeTurnCompletion>>,
+        scrub_cancel: Arc<AtomicBool>,
+    }
     impl Drop for ModelLifetime {
         fn drop(&mut self) {
-            if let Some(owner) = &self.0 {
+            self.scrub_cancel.store(true, Ordering::SeqCst);
+            if let Some(owner) = &self.completion {
                 owner.close_model_reporting();
+                owner.clear_tracked_subagents();
             }
         }
     }
+    struct ScrubInFlightGuard(Arc<AtomicBool>);
+    impl Drop for ScrubInFlightGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
     // Construct outside the future: cancellation before its first poll must close admission too.
-    let model_lifetime = ModelLifetime(completion.clone());
+    let scrub_cancel = Arc::new(AtomicBool::new(false));
+    let model_lifetime = ModelLifetime {
+        completion: completion.clone(),
+        scrub_cancel: scrub_cancel.clone(),
+    };
     tokio::spawn(async move {
         let _model_lifetime = model_lifetime;
         let delay = Duration::from_millis(poll_ms.max(1));
+        let scrub_in_flight = Arc::new(AtomicBool::new(false));
+        let mut last_full_verify = std::time::Instant::now();
         loop {
             if completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
+            }
+            // Bounded-rate off-hot-path full-prefix verification: runs at most one non-overlapping
+            // chunked scrub per `DEFAULT_FULL_PREFIX_VERIFY_INTERVAL` and fails closed if any
+            // byte in `0..checkpoint.byte_floor()` disagrees with the retained checkpoint.
+            if let Some(owner) = &completion {
+                if last_full_verify.elapsed() >= DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
+                    && !scrub_in_flight.swap(true, Ordering::SeqCst)
+                {
+                    if let Some((generation, checkpoint)) = owner.snapshot_model_checkpoint() {
+                        last_full_verify = std::time::Instant::now();
+                        let owner = owner.clone();
+                        let session_for_log = session.clone();
+                        let cancel = scrub_cancel.clone();
+                        let in_flight = scrub_in_flight.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _guard = ScrubInFlightGuard(in_flight);
+                            if checkpoint.verify_full_prefix_rate_limited(
+                                FULL_PREFIX_VERIFY_STEP_BYTES,
+                                FULL_PREFIX_VERIFY_STEP_PAUSE,
+                                &cancel,
+                            ) == Some(false)
+                            {
+                                tracing::warn!(
+                                    target: "nexus::claude_native_forwarder",
+                                    session = %session_for_log,
+                                    "native transcript full-prefix continuity mismatch detected off hot path; revoking model reporting fail-closed"
+                                );
+                                owner.revoke_model_reporting_if_generation(generation);
+                            }
+                        });
+                    } else {
+                        scrub_in_flight.store(false, Ordering::SeqCst);
+                    }
+                }
             }
             match forward_once_with_observations(
                 store.clone(),
@@ -1047,8 +2824,13 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                     }
                 }
                 Err(error) => {
-                    if let Some(owner) = &completion {
-                        owner.close_model_reporting();
+                    // Only true identity ambiguity revokes model reporting fail-closed; transient
+                    // SQLite/store errors (e.g. SQLITE_BUSY on cursor updates) must retry on the
+                    // next poll without permanently leaving `observerActive: false`.
+                    if matches!(error, NexusError::Ambiguous(_)) {
+                        if let Some(owner) = &completion {
+                            owner.close_model_reporting();
+                        }
                     }
                     tracing::warn!(
                         target: "nexus::claude_native_forwarder",
@@ -1058,19 +2840,35 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                     );
                 }
             }
-            tokio::time::sleep(delay).await;
+            if let Some(owner) = completion.as_ref() {
+                if owner.has_in_flight_receipt_wait() || owner.fast_poll_active() {
+                    tokio::time::sleep(delay.min(FAST_RECEIPT_POLL)).await;
+                } else {
+                    let wake = owner.receipt_poll_wake().notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if !owner.has_in_flight_receipt_wait()
+                        && !owner.fast_poll_active()
+                        && owner.is_current()
+                    {
+                        let _ = tokio::time::timeout(delay, wake).await;
+                    }
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
         }
     })
 }
 
 /// Gateway-backed, observation-only sink for Claude native tool-call phases.
-pub(crate) struct GatewayClaudeToolObservationSink {
+pub struct GatewayClaudeToolObservationSink {
     publisher: GatewayStreamPublisher,
     agent_name: String,
 }
 
 impl GatewayClaudeToolObservationSink {
-    pub(crate) fn new(publisher: GatewayStreamPublisher, agent_name: String) -> Self {
+    pub fn new(publisher: GatewayStreamPublisher, agent_name: String) -> Self {
         Self {
             publisher,
             agent_name,
@@ -1080,8 +2878,15 @@ impl GatewayClaudeToolObservationSink {
 
 impl ClaudeToolObservationSink for GatewayClaudeToolObservationSink {
     fn publish_tool_call(&self, session: &SessionId, observation: ToolCallObservation) {
-        self.publisher
-            .publish_tool_call_observation(session, &self.agent_name, observation);
+        self.publisher.publish_tool_call_observation_retaining_pre(
+            session,
+            &self.agent_name,
+            observation,
+        );
+    }
+
+    fn reset_tool_call_dedupe(&self, session: &SessionId) {
+        self.publisher.reset_tool_call_dedupe(session);
     }
 }
 
@@ -1132,74 +2937,870 @@ fn paths_from_bridge_dir(bridge_dir: PathBuf) -> ClaudeNativeBridgePaths {
         settings_path: bridge_dir.join("settings.json"),
         hook_log_path: hook_log_path(&bridge_dir),
         message_delta_log_path: message_delta_log_path(&bridge_dir),
-        identity_path: nexus_harness_claude::native::hooks::identity_path(&bridge_dir),
+        identity_path: identity_path(&bridge_dir),
+        statusline_path: statusline_path(&bridge_dir),
         bridge_dir,
     }
 }
 
 fn default_nexus_state_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".nexus")
+    nexus_common::resolve_nexus_home()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+enum SubagentHookAction {
+    ClearAll,
+    Upsert {
+        summary: RuntimeSubagentSummary,
+        transcript_path: Option<String>,
+    },
+    Remove(String),
+}
 
-    #[test]
-    fn claude_lifecycle_stats_rearm_delivery() {
-        assert!(should_ring_delivery_for_stats(ClaudeForwarderStats {
-            session_start_events: 1,
-            ..Default::default()
-        }));
-        assert!(should_ring_delivery_for_stats(ClaudeForwarderStats {
-            turn_end_events: 1,
-            ..Default::default()
-        }));
-        assert!(should_ring_delivery_for_stats(ClaudeForwarderStats {
-            compaction_events: 1,
-            ..Default::default()
-        }));
-        assert!(should_ring_delivery_for_stats(ClaudeForwarderStats {
-            user_input_events: 1,
-            ..Default::default()
-        }));
-        assert!(!should_ring_delivery_for_stats(ClaudeForwarderStats {
-            text_events: 1,
-            ..Default::default()
-        }));
+fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<SubagentHookAction>) {
+    for action in actions {
+        match action {
+            SubagentHookAction::ClearAll => {
+                tracker
+                    .registry
+                    .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::ClaudeSubagent);
+            }
+            SubagentHookAction::Upsert {
+                summary,
+                transcript_path,
+            } => {
+                let id = summary.id.clone();
+                let needs_enrichment = summary.task.is_none() || summary.model.is_none();
+                tracker
+                    .registry
+                    .upsert(&tracker.runtime_id, tracker.agent_id.as_deref(), summary);
+                if needs_enrichment {
+                    if let Some(path) = transcript_path {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let registry = tracker.registry.clone();
+                            let runtime_id = tracker.runtime_id.clone();
+                            handle.spawn_blocking(move || {
+                                let (task, model) = read_subagent_transcript_head(Path::new(&path));
+                                registry.update_metadata_if_present(&runtime_id, &id, task, model);
+                            });
+                        }
+                    }
+                }
+            }
+            SubagentHookAction::Remove(id) => {
+                tracker.registry.remove(&tracker.runtime_id, &id);
+            }
+        }
+    }
+}
+
+fn read_subagent_transcript_head(path: &Path) -> (Option<String>, Option<String>) {
+    use std::io::Read as _;
+    const MAX_HEAD_BYTES: usize = 16 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (None, None);
+    };
+    if !meta.file_type().is_file() {
+        return (None, None);
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let mut buf = Vec::with_capacity(MAX_HEAD_BYTES.min(meta.len() as usize));
+    if file
+        .take(MAX_HEAD_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut task: Option<String> = None;
+    let mut model: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if task.is_none() {
+            let is_user = value.get("type").and_then(Value::as_str) == Some("user")
+                || value.pointer("/message/role").and_then(Value::as_str) == Some("user");
+            if is_user {
+                let raw = value
+                    .pointer("/message/content")
+                    .or_else(|| value.get("content"))
+                    .and_then(|content| {
+                        content.as_str().map(str::to_owned).or_else(|| {
+                            content.as_array().and_then(|items| {
+                                items.iter().find_map(|item| {
+                                    item.get("text").and_then(Value::as_str).map(str::to_owned)
+                                })
+                            })
+                        })
+                    });
+                if let Some(raw_text) = raw {
+                    let cleaned = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !cleaned.is_empty() {
+                        task = Some(if cleaned.chars().count() > 160 {
+                            let mut s: String = cleaned.chars().take(159).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            cleaned
+                        });
+                    }
+                }
+            }
+        }
+        if model.is_none() {
+            model = value
+                .pointer("/message/model")
+                .or_else(|| value.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if task.is_some() && model.is_some() {
+            break;
+        }
+    }
+    (task, model)
+}
+
+/// Set a reserved place to last at least `hold` from now (never shortened).
+pub(crate) fn extend_reserve(reserved: &Mutex<Option<std::time::Instant>>, hold: Duration) {
+    let until = std::time::Instant::now() + hold;
+    let mut reserved = reserved.lock().unwrap();
+    if reserved.is_none_or(|at| at < until) {
+        *reserved = Some(until);
+    }
+}
+
+#[cfg(all(test))]
+#[path = "../../tests/unit/claude_native_forwarder.rs"]
+mod tests;
+
+impl ClaudeTurnCompletion {
+    pub(crate) fn set_probe_context(&self, ctx: ClaudeProbeContext) {
+        *self.probe_context.lock().unwrap() = ctx;
     }
 
-    #[test]
-    fn claude_lifecycle_stats_select_archive_event() {
-        assert_eq!(
-            archive_event_for_stats(ClaudeForwarderStats {
-                session_start_events: 1,
-                ..Default::default()
-            }),
-            Some("SessionStart".to_string())
-        );
-        assert_eq!(
-            archive_event_for_stats(ClaudeForwarderStats {
-                turn_end_events: 1,
-                ..Default::default()
-            }),
-            Some("Stop".to_string())
-        );
-        assert_eq!(
-            archive_event_for_stats(ClaudeForwarderStats {
-                compaction_events: 1,
-                turn_end_events: 1,
-                ..Default::default()
-            }),
-            Some("Compact".to_string())
-        );
-        assert_eq!(
-            archive_event_for_stats(ClaudeForwarderStats {
-                user_input_events: 1,
-                ..Default::default()
-            }),
-            None
-        );
+    #[doc(hidden)]
+    pub(crate) fn seed_model_catalog(&self, catalog: Option<ModelCatalog>) {
+        let mut cache = self
+            .model_catalog
+            .try_lock()
+            .expect("seed_model_catalog must not race with an active catalog probe");
+        match catalog {
+            Some(catalog) => {
+                cache.cached = Some(catalog);
+                cache.consecutive_failures = 0;
+                cache.retry_not_before = None;
+            }
+            None => {
+                cache.cached = None;
+                cache.record_failure(Instant::now());
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn set_model_catalog_retry_backoff(&self, base: Duration, max: Duration) {
+        let mut cache = self
+            .model_catalog
+            .try_lock()
+            .expect("set_model_catalog_retry_backoff must not race with an active catalog probe");
+        cache.retry_base = base;
+        cache.retry_max = max;
+    }
+
+    pub(crate) async fn discover_model_catalog(&self) -> Option<ModelCatalog> {
+        let mut cache = self.model_catalog.lock().await;
+        if let Some(catalog) = cache.cached.as_ref() {
+            return Some(catalog.clone());
+        }
+        let now = Instant::now();
+        if cache
+            .retry_not_before
+            .is_some_and(|not_before| now < not_before)
+        {
+            return None;
+        }
+        let ctx = self.probe_context.lock().unwrap().clone();
+        match nexus_harness_claude::native::model_catalog::discover(&ctx).await {
+            Some(catalog) => {
+                cache.cached = Some(catalog.clone());
+                cache.consecutive_failures = 0;
+                cache.retry_not_before = None;
+                Some(catalog)
+            }
+            None => {
+                cache.record_failure(Instant::now());
+                None
+            }
+        }
+    }
+
+    pub(crate) fn set_model_effort_persister(
+        &self,
+        persister: Arc<dyn Fn(String, Option<String>) + Send + Sync>,
+    ) {
+        *self.persist_model_effort.lock().unwrap() = Some(persister);
+    }
+
+    fn take_confirmed_for_persist(state: &mut ClaudeActivity) -> Option<(String, Option<String>)> {
+        let root = state.native_session.as_deref()?;
+        let (request_id, model, effort) = state.model_switch.confirmed_selection(root)?;
+        if state.last_persisted_switch_id == Some(request_id) {
+            return None;
+        }
+        state.last_persisted_switch_id = Some(request_id);
+        Some((model, effort))
+    }
+
+    fn notify_model_effort_persisted(&self, model: String, effort: Option<String>) {
+        if let Some(cb) = self.persist_model_effort.lock().unwrap().clone() {
+            cb(model, effort);
+        }
+    }
+
+    pub(crate) fn switch_state(&self) -> (u64, Option<String>, Value) {
+        let state = self.activity.lock().unwrap();
+        (
+            state.revision,
+            state.native_session.clone(),
+            state.model_switch.json(),
+        )
+    }
+
+    pub(crate) fn switch_state_with_active(
+        &self,
+    ) -> (
+        u64,
+        Option<String>,
+        Value,
+        Option<StatuslineActiveModel>,
+        Option<String>,
+    ) {
+        let state = self.activity.lock().unwrap();
+        let root = state.native_session.clone();
+        let confirmed_choice = root
+            .as_deref()
+            .and_then(|r| state.model_switch.last_confirmed_choice(r))
+            .map(str::to_owned);
+        (
+            state.revision,
+            root,
+            state.model_switch.json(),
+            state.statusline_active.clone(),
+            confirmed_choice,
+        )
+    }
+
+    pub(crate) fn can_interrupt_before_queued_model(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && !state.unknown
+            && !state.ambiguous
+            && state.open.is_some()
+            && state.model_switch.queued_command().is_some()
+            && !state.model_switch.blocked_by_old_command()
+            && !state.model_switch.check_composer
+    }
+
+    /// No model switch is queued, staged, waiting on its confirmation or on a composer check: an
+    /// interrupt key written without the input lane cannot land inside one.
+    pub(crate) fn model_switch_quiet(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        !state.model_switch.blocks_prompt()
+            && !state.model_switch.blocked_by_old_command()
+            && !state.model_switch.check_composer
+    }
+
+    fn transcript_source_snapshot(&self) -> Option<(PathBuf, Option<String>, u64)> {
+        self.transcript_source.lock().unwrap().clone()
+    }
+
+    fn transcript_floor(state: &ClaudeActivity) -> Option<u64> {
+        state
+            .model_reporting
+            .as_ref()?
+            .source
+            .as_ref()?
+            .current_byte_floor()
+    }
+
+    fn transcript_floor_with_source(
+        state: &ClaudeActivity,
+        source: Option<&(PathBuf, Option<String>, u64)>,
+    ) -> Option<u64> {
+        if let Some(floor) = Self::transcript_floor(state) {
+            return Some(floor);
+        }
+        let (path, _, cached_len) = source?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => Some(meta.len()),
+            Ok(_) => Some(*cached_len),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+            Err(_) => Some(*cached_len),
+        }
+    }
+
+    fn hook_length(&self, state: &ClaudeActivity) -> Option<u64> {
+        let path = self.hook_log.lock().unwrap();
+        match path.as_ref() {
+            Some(path) => std::fs::metadata(path).ok().map(|meta| meta.len()),
+            None => state.model_switch.hook_len,
+        }
+    }
+
+    pub(crate) async fn queue_model(
+        self: &Arc<Self>,
+        input: Arc<dyn HarnessInput>,
+        catalog: &ModelCatalog,
+        params: QueuedModelSwitchParams,
+    ) -> Result<Value, ContractError> {
+        let check = super::services::acp_session::capture_configure_check()?;
+        // A held delivery can keep the lane with no deadline: never wait it out here; the
+        // caller retries.
+        let _lane = tokio::time::timeout(MODEL_QUEUE_LANE_WAIT, self.lock_input())
+            .await
+            .map_err(|_| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: nexus_pty::headed_pre_entry_deferred_error(
+                    "the input lane is busy with another delivery; the model switch was not queued, retry",
+                ),
+            })?;
+        let invalid = |message: &str| ContractError {
+            code: codes::INVALID_PARAMS,
+            message: message.into(),
+        };
+        let transcript_source = self.transcript_source_snapshot();
+        {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                return Err(invalid("native binding was replaced"));
+            }
+            let root = state
+                .native_session
+                .clone()
+                .ok_or_else(|| invalid("native session identity is unavailable"))?;
+            let after_offset = self
+                .hook_length(&state)
+                .unwrap_or(state.offset)
+                .max(state.offset);
+            let transcript_floor =
+                Self::transcript_floor_with_source(&state, transcript_source.as_ref());
+            let active_model_id = state
+                .statusline_active
+                .as_ref()
+                .filter(|active| active.native_session_id == root)
+                .map(|active| active.model_id.clone());
+            let explicit_choice = state
+                .model_switch
+                .last_confirmed_choice(&root)
+                .map(str::to_owned);
+            let active_choice_id = active_model_id
+                .as_deref()
+                .and_then(|active| catalog.resolve_choice_id(active, explicit_choice.as_deref()));
+            state.revision += 1;
+            if !state.model_switch.queue(
+                root,
+                params,
+                catalog,
+                active_model_id.as_deref(),
+                active_choice_id.as_deref(),
+                after_offset,
+                transcript_floor,
+                check,
+            )? {
+                return Ok(json!({"modelSwitch":state.model_switch.json()}));
+            }
+            if state.model_switch_worker {
+                self.notify.notify_waiters();
+                return Ok(json!({"modelSwitch":state.model_switch.json()}));
+            }
+            state.model_switch_worker = true;
+        }
+        let owner = self.clone();
+        // The task owns this captured binding. Replacement wakes the task and revokes
+        // its emission authority. The caller canceling after acceptance cannot replay a write.
+        tokio::spawn(async move {
+            loop {
+                let changed = owner.notify.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    // Bounded, so a worker whose binding was replaced while a held delivery kept
+                    // the lane ends instead of waiting on it.
+                    let Ok(_lane) =
+                        tokio::time::timeout(MODEL_QUEUE_LANE_WAIT, owner.lock_input()).await
+                    else {
+                        let mut state = owner.activity.lock().unwrap();
+                        if !state.valid_owner {
+                            state.model_switch_worker = false;
+                            return;
+                        }
+                        continue;
+                    };
+                    if !owner.dispatch_model(&*input).await {
+                        owner.confirm_model_dialog(&*input).await;
+                        let mut state = owner.activity.lock().unwrap();
+                        if state.valid_owner && state.model_switch.blocked_by_old_command() {
+                            Self::observe_model_dialog(&mut state, &*input);
+                        }
+                        if !state.valid_owner
+                            || (!state.model_switch.blocked_by_old_command()
+                                && state.model_switch.queued_command().is_none())
+                        {
+                            state.model_switch_worker = false;
+                            return;
+                        }
+                    }
+                }
+                // Periodically recheck the native dialog while this binding owns one.
+                // Hook notifications usually wake the lane first.
+                tokio::select! { _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+            }
+        });
+        Ok(json!({"modelSwitch":self.switch_state().2}))
+    }
+
+    fn observe_model_dialog(state: &mut ClaudeActivity, input: &dyn HarnessInput) {
+        // The hook forwarder wakes the lane frequently. A tmux screen read is
+        // a child process, so sample at most every two seconds in the background.
+        let now = std::time::Instant::now();
+        if state
+            .next_model_screen_check
+            .is_some_and(|deadline| now < deadline)
+        {
+            return;
+        }
+        state.next_model_screen_check = Some(now + Duration::from_secs(2));
+        if state
+            .model_switch
+            .terminal_surface(input.slash_command_surface())
+        {
+            state.revision += 1;
+        }
+    }
+
+    async fn confirm_model_dialog(&self, input: &dyn HarnessInput) {
+        let pending = {
+            // Binding retirement and attached interrupts acquire this lane first.
+            let _write = self.raw_write_lane.lock().unwrap();
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner || !state.model_switch.blocked_by_old_command() {
+                return;
+            }
+            let Some(terminal) = input.operator_prompt_screen() else {
+                return;
+            };
+            let Some(root) = state.native_session.as_deref() else {
+                return;
+            };
+            let Some((command, generation)) = state.model_switch.confirmation_command(root) else {
+                return;
+            };
+            if state.open.is_some()
+                || state.ambiguous
+                || state.model_switch.hook_len.is_none()
+                || self.hook_length(&state) != state.model_switch.hook_len
+                || terminal.daemon_keys_quiet_remaining().is_some()
+                || !terminal.input_screen_available()
+            {
+                return;
+            }
+            let surface = input.slash_command_surface();
+            let step = match surface {
+                nexus_pty::CommandSurface::Confirmation => SlashCommandStep::Confirm,
+                nexus_pty::CommandSurface::ModelPicker => SlashCommandStep::CancelPicker,
+                _ => return,
+            };
+            let hints = state.model_switch.confirmation_hints();
+            let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+            let enqueued = input.begin_checked_slash_command_step_with_hints(
+                &command,
+                &hints,
+                step,
+                Some(generation),
+                expected_mux_viewer_seq,
+                &mut || {
+                    let allowed = state.model_switch.claim_confirmation();
+                    state.revision += 1;
+                    if allowed {
+                        // Record the dialog before the key can remove its last visible frame.
+                        state.model_switch.terminal_surface(surface);
+                        Ok(())
+                    } else {
+                        Err("model switch authority check failed".into())
+                    }
+                },
+            );
+            let Ok(Some(pending)) = enqueued else {
+                return;
+            };
+            (pending, step)
+        };
+        let (pending, step) = pending;
+        if pending.wait().await.is_ok() && step == SlashCommandStep::CancelPicker {
+            let mut state = self.activity.lock().unwrap();
+            if state.valid_owner {
+                state.model_switch.mark_picker_cancelled();
+            }
+        }
+    }
+
+    // Screen capture can block. Both terminal backends invoke this check after
+    // matching the composer, immediately before writing the draft or Enter.
+    fn begin_model_step(
+        state: &mut ClaudeActivity,
+        input: &dyn HarnessInput,
+        command: &str,
+        step: SlashCommandStep,
+        expected_human_seq: Option<u64>,
+        expected_mux_viewer_seq: u64,
+    ) -> Result<Option<PendingAutomatedWrite>, String> {
+        input.begin_checked_slash_command_step(
+            command,
+            step,
+            expected_human_seq,
+            expected_mux_viewer_seq,
+            &mut || {
+                if state.model_switch.check_authority() {
+                    Ok(())
+                } else {
+                    state.revision += 1;
+                    Err("model switch authority check failed".into())
+                }
+            },
+        )
+    }
+
+    /// Called with the input lane held. True means to keep waiting for a native boundary.
+    async fn dispatch_model(&self, input: &dyn HarnessInput) -> bool {
+        let transcript_source = self.transcript_source_snapshot();
+        let (command, generation, pending_stage) = {
+            let mut state = self.activity.lock().unwrap();
+            let Some(command) = state.model_switch.queued_command() else {
+                return false;
+            };
+            if !state.valid_owner {
+                return false;
+            }
+            if state.model_switch.blocked_by_old_command() {
+                Self::observe_model_dialog(&mut state, input);
+                if state.model_switch.blocked_by_old_command() {
+                    return true;
+                }
+            }
+            if state.open.is_some()
+                || state
+                    .model_switch
+                    .awaiting_submit
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+            {
+                return true;
+            }
+            let hook_len = self.hook_length(&state);
+            // An unread native hook may establish an open turn. Keep the command
+            // unwritten until the observed boundary and file length agree.
+            let startup = state.model_switch.startup_offset == Some(state.offset) && !self.adopting;
+            let fresh =
+                state.model_switch.hook_len.is_some() && hook_len == state.model_switch.hook_len;
+            let safe = fresh
+                && state.model_switch.awaiting_submit.is_none()
+                && !state.ambiguous
+                && (!state.unknown || startup);
+            if !safe {
+                let waiting = state.model_switch.wait_for_stage();
+                if !waiting {
+                    state.revision += 1;
+                }
+                return waiting;
+            }
+            let floor = hook_len.unwrap_or(state.offset).max(state.offset);
+            let transcript_floor =
+                Self::transcript_floor_with_source(&state, transcript_source.as_ref());
+            state
+                .model_switch
+                .observation_floor(floor, transcript_floor);
+            let terminal = input.operator_prompt_screen();
+            let snapshot = terminal.map(|screen| screen.human_input_snapshot());
+            let generation = snapshot.map(|s| s.seq);
+            let expected_mux_viewer_seq = snapshot.map_or(0, |s| s.mux_viewer_seq);
+            let result = Self::begin_model_step(
+                &mut state,
+                input,
+                &command,
+                SlashCommandStep::Stage,
+                generation,
+                expected_mux_viewer_seq,
+            );
+            match result {
+                Ok(None) => {
+                    let surface = input.slash_command_surface();
+                    if matches!(
+                        surface,
+                        nexus_pty::CommandSurface::Confirmation
+                            | nexus_pty::CommandSurface::ModelPicker
+                    ) {
+                        // A pre-existing modal is a hold, never authority to press a key.
+                        state.model_switch.manual();
+                        state.model_switch.staged();
+                        state.model_switch.terminal_surface(surface);
+                        state.revision += 1;
+                        return false;
+                    }
+                    let waiting = state.model_switch.wait_for_stage();
+                    if !waiting {
+                        state.revision += 1;
+                    }
+                    return waiting;
+                }
+                Err(_) => {
+                    // A transport failure may have written part of the command.
+                    // If authorization failed, the check has already retired the request.
+                    state.model_switch.manual();
+                    state.model_switch.staged();
+                    state.revision += 1;
+                    return false;
+                }
+                Ok(Some(pending)) => (command, generation, pending),
+            }
+        };
+        match pending_stage.wait().await {
+            Ok(()) => {
+                let mut state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return false;
+                }
+                state.model_switch.manual();
+                state.model_switch.staged();
+                state.revision += 1;
+            }
+            Err(PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_)) => {
+                // Host rejected the write strictly before writing any bytes to the PTY.
+                let mut state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return false;
+                }
+                let waiting = state.model_switch.wait_for_stage();
+                if !waiting {
+                    state.revision += 1;
+                }
+                return waiting;
+            }
+            Err(_) => {
+                let mut state = self.activity.lock().unwrap();
+                if state.valid_owner {
+                    state.model_switch.manual();
+                    state.model_switch.staged();
+                    state.revision += 1;
+                }
+                return false;
+            }
+        }
+        // Submit exactly once, only after seeing the entire command in the same composer's
+        // editable line. The following prompt stays blocked until a matching native hook.
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let pending_submit = {
+                let mut state = self.activity.lock().unwrap();
+                let fresh = state.model_switch.hook_len.is_some()
+                    && self.hook_length(&state) == state.model_switch.hook_len;
+                if !state.valid_owner || state.open.is_some() || state.ambiguous || !fresh {
+                    return false;
+                }
+                let floor = state.model_switch.hook_len.unwrap();
+                if state.model_switch.reason() != Some(MANUAL) || state.model_switch.sent() {
+                    return false;
+                }
+                if !state.model_switch.check_authority() {
+                    state.revision += 1;
+                    return false;
+                }
+                let terminal = input.operator_prompt_screen();
+                let snapshot = terminal.map(|screen| screen.human_input_snapshot());
+                if let Some((snap, expected_seq)) = snapshot.zip(generation) {
+                    if snap.seq != expected_seq {
+                        return false;
+                    }
+                }
+                let expected_mux_viewer_seq = snapshot.map_or(0, |s| s.mux_viewer_seq);
+                let result = Self::begin_model_step(
+                    &mut state,
+                    input,
+                    &command,
+                    SlashCommandStep::Submit,
+                    generation,
+                    expected_mux_viewer_seq,
+                );
+                match result {
+                    Ok(None) => {
+                        if let Some((screen, expected_seq)) = terminal.zip(generation) {
+                            if screen.human_input_snapshot().seq != expected_seq {
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(Some(pending)) => (pending, floor),
+                    Err(_) => return false,
+                }
+            };
+            let (pending, floor) = pending_submit;
+            if pending.wait().await.is_ok() {
+                let transcript_source = self.transcript_source_snapshot();
+                let mut state = self.activity.lock().unwrap();
+                if state.valid_owner {
+                    let transcript_floor =
+                        Self::transcript_floor_with_source(&state, transcript_source.as_ref());
+                    state
+                        .model_switch
+                        .observation_floor(floor, transcript_floor);
+                    state.model_switch.sent_once(floor);
+                    state.model_switch.record_submission_generation(generation);
+                    state.next_model_screen_check = None;
+                    state.revision += 1;
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Caller holds the prompt lane. Decline this prompt before acceptance if Claude
+    /// still requires terminal interaction. A caller can submit it after confirmation.
+    pub(crate) async fn before_model_sensitive_input(
+        &self,
+        input: &dyn HarnessInput,
+    ) -> Result<(), String> {
+        if self.dispatch_model(input).await {
+            let state = self.activity.lock().unwrap();
+            let reason = state.model_switch.reason().unwrap_or("waiting_for_idle");
+            if reason == MANUAL {
+                return Err(model_confirmation_hold());
+            }
+            // Nothing was written: the input is retried after the switch runs at idle.
+            return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                "model switch pending: {reason}; input was not submitted"
+            )));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let changed = self.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return Err("native binding was replaced".into());
+                }
+                if !state.model_switch.blocks_prompt() && !state.model_switch.check_composer {
+                    return Ok(());
+                }
+                let surface = input.slash_command_surface();
+                if state.model_switch.terminal_surface(surface) {
+                    state.revision += 1;
+                }
+                if !state.model_switch.blocks_prompt() && !state.model_switch.check_composer {
+                    return Ok(());
+                }
+                if matches!(
+                    surface,
+                    nexus_pty::CommandSurface::Confirmation
+                        | nexus_pty::CommandSurface::ModelPicker
+                ) || !state.model_switch.sent()
+                {
+                    break;
+                }
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                break;
+            }
+        }
+        let state = self.activity.lock().unwrap();
+        if state.model_switch.reason() == Some(MANUAL) {
+            return Err(model_confirmation_hold());
+        }
+        let reason = state
+            .model_switch
+            .reason()
+            .unwrap_or("waiting_for_composer");
+        Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+            "model switch pending: {reason}; input was not submitted"
+        )))
+    }
+
+    /// A PTY write can return before the forwarder sees UserPromptSubmit. Never enter
+    /// /model in that gap. The admission flag only affects a subsequent model request.
+    pub(crate) fn mark_prompt_write(&self) -> PromptWriteGuard<'_> {
+        let marked = std::time::Instant::now();
+        self.activity.lock().unwrap().model_switch.awaiting_submit = Some(marked);
+        PromptWriteGuard {
+            owner: self,
+            written: false,
+            marked,
+        }
+    }
+
+    /// A write marked by [`PromptWriteGuard::written_pending`] ended with nothing written: undo
+    /// its mark as the guard's drop would have, unless a later write has marked since.
+    pub(crate) fn abandon_prompt_write(&self, marked: std::time::Instant) {
+        let mut state = self.activity.lock().unwrap();
+        if state.model_switch.awaiting_submit != Some(marked) {
+            return;
+        }
+        state.model_switch.awaiting_submit = None;
+        state.model_switch.startup_offset = None;
+        state.model_switch.hook_len = None;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Claude's `/model` confirmation is a question in the terminal: hold the input, unwritten,
+/// until it settles.
+pub(crate) fn model_confirmation_hold() -> String {
+    nexus_pty::headed_pre_entry_deferred_error(format!(
+        "{}: model switch {MANUAL}; input was not submitted",
+        nexus_pty::WAITING_ON_A_QUESTION
+    ))
+}
+
+pub(crate) struct PromptWriteGuard<'a> {
+    owner: &'a ClaudeTurnCompletion,
+    written: bool,
+    marked: std::time::Instant,
+}
+
+impl PromptWriteGuard<'_> {
+    pub(crate) fn written(mut self) {
+        self.written = true;
+    }
+
+    /// The write goes on in the background and may still end with nothing written: keep the
+    /// mark for now and return it for [`ClaudeTurnCompletion::abandon_prompt_write`].
+    pub(crate) fn written_pending(mut self) -> std::time::Instant {
+        self.written = true;
+        self.marked
+    }
+}
+
+impl Drop for PromptWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.written {
+            let mut state = self.owner.activity.lock().unwrap();
+            state.model_switch.awaiting_submit = None;
+            // An errored or canceled writer may have staged part of a draft. Its old
+            // idle observation cannot authorize a subsequent model command.
+            state.model_switch.startup_offset = None;
+            state.model_switch.hook_len = None;
+            self.owner.notify.notify_waiters();
+        }
     }
 }

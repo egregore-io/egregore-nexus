@@ -7,8 +7,10 @@
 //! transcript assistant records because current Claude hook UUIDs and transcript model ids occupy
 //! different namespaces.
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nexus_common::NexusError;
 use nexus_contracts::events::{ChildResolution, ChildStream, WsEvent};
@@ -21,17 +23,22 @@ use serde_json::{json, Value};
 
 use crate::native::bridge::ClaudeNativeBridgePaths;
 use crate::native::codec::{
-    compaction_event, text_event, tool_event, tool_observation, turn_boundary_event,
-    user_input_event, ClaudeNativeEvent,
+    text_event_with_item_id, tool_event, tool_observation, turn_boundary_event,
+    unresolved_text_pairing_event, user_input_event, ClaudeNativeEvent,
+};
+use crate::native::compaction::{
+    now_ms, settle as settle_compaction, CompactionSignals, HookCompactionSignal,
+    TranscriptCompactionSignal,
 };
 use crate::native::message_delta::parse_message_display_value;
 use crate::native::model_reporting::ClaudeTranscriptRead;
 use crate::native::transcript::{
-    parse_hook_record, parse_transcript_value, AssistantText, ClaudeHookRecord, ClaudeToolUpdate,
-    TranscriptRecord,
+    parse_hook_record, parse_transcript_value, transcript_user_input_row, AssistantText,
+    ClaudeHookRecord, ClaudeToolUpdate, CompactionPhase, TranscriptRecord, TranscriptUserInputRow,
 };
 use crate::storage::{
-    ClaudeChildCursor, ClaudeChildStreamsRepo, ClaudeRuntimeState, ClaudeRuntimeStateRepo,
+    ClaudeChildCursor, ClaudeChildStreamsRepo, ClaudeRuntimeInitialCursors, ClaudeRuntimeLaunch,
+    ClaudeRuntimeState, ClaudeRuntimeStateRepo,
 };
 
 /// Subagent transcript files one child pass will serve; the rest are served by later passes,
@@ -45,6 +52,431 @@ const MAX_CHILD_BYTES_PER_FILE_PASS: u64 = 256 * 1024;
 const MAX_CHILD_RECORDS_PER_FILE_PASS: usize = 256;
 /// Bytes of a subagent file's first line read to establish its source generation.
 const MAX_CHILD_META_LINE_BYTES: u64 = 64 * 1024;
+/// Maximum forwarder polls to hold a gapped `MessageDisplay` message waiting for missing lower
+/// indices before flushing buffered chunks in index order (~2s at the default 250ms poll cadence).
+const MAX_MESSAGE_REORDER_WAIT_POLLS: usize = 8;
+/// Maximum wall-clock duration to hold a gapped `MessageDisplay` message before flushing.
+const MAX_MESSAGE_REORDER_WAIT: Duration = Duration::from_secs(2);
+/// Maximum out-of-order chunks buffered for a single message before forcing an ordered flush.
+const MAX_PENDING_CHUNKS_PER_MESSAGE: usize = 128;
+/// Maximum concurrent tracked `MessageDisplay` messages per runtime session.
+const MAX_TRACKED_MESSAGES_PER_SESSION: usize = 64;
+/// Maximum completed `MessageDisplay` message ids remembered per runtime session for late dedup.
+const MAX_COMPLETED_MESSAGES_PER_SESSION: usize = 64;
+/// Maximum runtime sessions tracked in the process-local `MessageDisplay` reorder registry.
+const MAX_TRACKED_MESSAGE_SESSIONS: usize = 256;
+/// Bounded bytes read per pass from `hooks.jsonl` or `message_display.jsonl`.
+const MAX_HOOK_BYTES_PER_PASS: usize = 256 * 1024;
+/// Bounded records parsed per pass from `hooks.jsonl` or `message_display.jsonl`.
+#[doc(hidden)]
+pub const MAX_HOOK_RECORDS_PER_PASS: usize = 256;
+/// Bounded bytes read per pass from the Claude transcript JSONL.
+const MAX_TRANSCRIPT_BYTES_PER_PASS: usize = 256 * 1024;
+/// Bounded records parsed per pass from the Claude transcript JSONL.
+const MAX_TRANSCRIPT_RECORDS_PER_PASS: usize = 256;
+/// Single-record ceiling when one JSON object exceeds the per-pass byte budget.
+const MAX_SINGLE_RECORD_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded `(tool_use_id, phase)` keys retained per session for transcript tool-update dedupe.
+const MAX_DEDUPED_TOOL_PHASES_PER_SESSION: usize = 1024;
+/// Bounded number of sessions retained in the process-local tool-phase dedupe registry.
+const MAX_TOOL_DEDUPE_SESSIONS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ToolUpdatePhase {
+    Start,
+    Result,
+}
+
+struct SessionToolPhaseDedupe {
+    transcript_path: PathBuf,
+    seen: HashSet<(String, ToolUpdatePhase)>,
+    order: VecDeque<(String, ToolUpdatePhase)>,
+}
+
+impl SessionToolPhaseDedupe {
+    fn new(transcript_path: PathBuf) -> Self {
+        Self {
+            transcript_path,
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn admit(&mut self, update: &ClaudeToolUpdate) -> bool {
+        let (id, phase) = match update {
+            ClaudeToolUpdate::Start { id, .. } => (id.as_str(), ToolUpdatePhase::Start),
+            ClaudeToolUpdate::Result { id, .. } => (id.as_str(), ToolUpdatePhase::Result),
+        };
+        if id.is_empty() {
+            return true;
+        }
+        let key = (id.to_owned(), phase);
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.seen.len() > MAX_DEDUPED_TOOL_PHASES_PER_SESSION {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct ToolPhaseDedupeRegistry {
+    sessions: HashMap<SessionId, SessionToolPhaseDedupe>,
+    order: VecDeque<SessionId>,
+}
+
+impl ToolPhaseDedupeRegistry {
+    fn clear(&mut self, session: &SessionId) {
+        self.sessions.remove(session);
+        self.order.retain(|candidate| candidate != session);
+    }
+
+    fn filter_updates(
+        &mut self,
+        session: &SessionId,
+        transcript_path: &Path,
+        updates: &[ClaudeToolUpdate],
+    ) -> Vec<ClaudeToolUpdate> {
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        if !self.sessions.contains_key(session) {
+            self.sessions.insert(
+                session.clone(),
+                SessionToolPhaseDedupe::new(transcript_path.to_path_buf()),
+            );
+            self.order.push_back(session.clone());
+            while self.sessions.len() > MAX_TOOL_DEDUPE_SESSIONS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.sessions.remove(&oldest);
+            }
+        }
+        let entry = self
+            .sessions
+            .get_mut(session)
+            .expect("session dedupe entry inserted above");
+        if entry.transcript_path != transcript_path {
+            entry.transcript_path = transcript_path.to_path_buf();
+            entry.seen.clear();
+            entry.order.clear();
+        }
+        updates
+            .iter()
+            .filter(|update| entry.admit(update))
+            .cloned()
+            .collect()
+    }
+}
+
+fn tool_phase_dedupe_registry() -> &'static Mutex<ToolPhaseDedupeRegistry> {
+    static REGISTRY: OnceLock<Mutex<ToolPhaseDedupeRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(ToolPhaseDedupeRegistry::default()))
+}
+
+fn clear_tool_phase_dedupe(session: &SessionId) {
+    tool_phase_dedupe_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear(session);
+}
+
+fn filter_admitted_tool_updates(
+    session: &SessionId,
+    transcript_path: &Path,
+    updates: &[ClaudeToolUpdate],
+) -> Vec<ClaudeToolUpdate> {
+    tool_phase_dedupe_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .filter_updates(session, transcript_path, updates)
+}
+
+const MAX_DEFERRED_HOOKS_POINTER_BYTES: usize = 8 * 1024;
+const DEFERRED_HOOKS_FILE: &str = "deferred_hooks.json";
+static DEFERRED_HOOKS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeferredHooksRange {
+    transcript_path: String,
+    transcript_file_id: Option<String>,
+    hook_file_id: String,
+    start_offset: u64,
+    end_offset: u64,
+}
+
+impl DeferredHooksRange {
+    fn from_json_slice(raw: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(raw).ok()?;
+        let obj = value.as_object()?;
+        let transcript_path = obj.get("transcriptPath")?.as_str()?.to_string();
+        let transcript_file_id = match obj.get("transcriptFileId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return None,
+        };
+        let hook_file_id = obj.get("hookFileId")?.as_str()?.to_string();
+        let start_offset = obj.get("startOffset")?.as_u64()?;
+        let end_offset = obj.get("endOffset")?.as_u64()?;
+        Some(Self {
+            transcript_path,
+            transcript_file_id,
+            hook_file_id,
+            start_offset,
+            end_offset,
+        })
+    }
+
+    fn to_json_bytes(&self) -> Result<Vec<u8>, NexusError> {
+        let value = serde_json::json!({
+            "transcriptPath": self.transcript_path,
+            "transcriptFileId": self.transcript_file_id,
+            "hookFileId": self.hook_file_id,
+            "startOffset": self.start_offset,
+            "endOffset": self.end_offset,
+        });
+        serde_json::to_vec(&value).map_err(|e| {
+            NexusError::Internal(format!("serialize claude deferred hooks range: {e}"))
+        })
+    }
+}
+
+struct DeferredHookRead {
+    values: Vec<Value>,
+    records: Vec<ClaudeHookRecord>,
+    start_offsets: Vec<u64>,
+    next_offset: u64,
+    complete: bool,
+}
+
+fn deferred_hooks_path(bridge_dir: &Path) -> PathBuf {
+    bridge_dir.join(DEFERRED_HOOKS_FILE)
+}
+
+fn clear_deferred_hooks_file(bridge_dir: &Path) {
+    let _ = std::fs::remove_file(deferred_hooks_path(bridge_dir));
+}
+
+fn clear_deferred_hooks_file_checked(bridge_dir: &Path) -> Result<(), NexusError> {
+    let path = deferred_hooks_path(bridge_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(NexusError::Internal(format!(
+            "remove claude deferred hooks file {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn load_deferred_hooks_range(
+    bridge_dir: &Path,
+    transcript_path: &Path,
+    transcript_file_id: Option<&str>,
+    hook_file_id: Option<&str>,
+) -> Result<Option<DeferredHooksRange>, NexusError> {
+    let path = deferred_hooks_path(bridge_dir);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(NexusError::Internal(format!(
+                "stat claude deferred hooks file {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_DEFERRED_HOOKS_POINTER_BYTES as u64 {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    let raw = std::fs::read(&path).map_err(|e| {
+        NexusError::Internal(format!(
+            "read claude deferred hooks file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let Some(range) = DeferredHooksRange::from_json_slice(&raw) else {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    };
+    let expected_path = transcript_path.to_string_lossy();
+    let valid_transcript = range.transcript_path == expected_path.as_ref()
+        && transcript_file_id.is_some()
+        && range.transcript_file_id.as_deref() == transcript_file_id;
+    let valid_hook_file = hook_file_id.is_some_and(|fid| range.hook_file_id == fid);
+    if !valid_transcript || !valid_hook_file || range.start_offset >= range.end_offset {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    Ok(Some(range))
+}
+
+fn read_deferred_hook_range_bounded(
+    hook_path: &Path,
+    expected_hook_file_id: &str,
+    start_offset: u64,
+    replay_end: u64,
+) -> Result<DeferredHookRead, NexusError> {
+    if start_offset >= replay_end {
+        return Ok(DeferredHookRead {
+            values: Vec::new(),
+            records: Vec::new(),
+            start_offsets: Vec::new(),
+            next_offset: replay_end,
+            complete: true,
+        });
+    }
+    let meta = match std::fs::symlink_metadata(hook_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DeferredHookRead {
+                values: Vec::new(),
+                records: Vec::new(),
+                start_offsets: Vec::new(),
+                next_offset: replay_end,
+                complete: true,
+            });
+        }
+        Err(e) => {
+            return Err(NexusError::Internal(format!(
+                "stat claude deferred hook log {}: {e}",
+                hook_path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file()
+        || file_identity(&meta) != expected_hook_file_id
+        || meta.len() < replay_end
+    {
+        return Ok(DeferredHookRead {
+            values: Vec::new(),
+            records: Vec::new(),
+            start_offsets: Vec::new(),
+            next_offset: replay_end,
+            complete: true,
+        });
+    }
+
+    let remaining = usize::try_from(replay_end - start_offset).unwrap_or(usize::MAX);
+    let initial_limit = remaining.min(MAX_HOOK_BYTES_PER_PASS);
+    let bytes = read_bounded_slice(hook_path, start_offset, initial_limit)?;
+    let (mut parsed, mut consumed, mut stream_done) =
+        parse_json_stream_bounded_with_spans(&bytes, start_offset, MAX_HOOK_RECORDS_PER_PASS);
+    if parsed.is_empty() && !stream_done && bytes.len() >= MAX_HOOK_BYTES_PER_PASS {
+        let wider_limit = remaining.min(MAX_SINGLE_RECORD_BYTES);
+        let wider = read_bounded_slice(hook_path, start_offset, wider_limit)?;
+        let (v, c, done) = parse_json_stream_bounded_with_spans(&wider, start_offset, 1);
+        parsed = v;
+        consumed = c;
+        stream_done = done;
+    }
+
+    if consumed == 0 {
+        return Ok(DeferredHookRead {
+            values: Vec::new(),
+            records: Vec::new(),
+            start_offsets: Vec::new(),
+            next_offset: replay_end,
+            complete: true,
+        });
+    }
+    let next_offset = start_offset.saturating_add(consumed as u64).min(replay_end);
+    let complete = stream_done && next_offset >= replay_end;
+    let mut values = Vec::with_capacity(parsed.len());
+    let mut records = Vec::with_capacity(parsed.len());
+    let mut start_offsets = Vec::with_capacity(parsed.len());
+    for (value, rec_start, rec_end) in parsed {
+        records.push(parse_hook_record(&value, rec_end));
+        values.push(value);
+        start_offsets.push(rec_start);
+    }
+    Ok(DeferredHookRead {
+        values,
+        records,
+        start_offsets,
+        next_offset,
+        complete,
+    })
+}
+
+fn write_deferred_hooks_file(
+    bridge_dir: &Path,
+    range: &DeferredHooksRange,
+) -> Result<(), NexusError> {
+    let bytes = range.to_json_bytes()?;
+    if bytes.len() > MAX_DEFERRED_HOOKS_POINTER_BYTES {
+        return Err(NexusError::Internal(format!(
+            "claude deferred hooks range exceeds {} bytes",
+            MAX_DEFERRED_HOOKS_POINTER_BYTES
+        )));
+    }
+    let path = deferred_hooks_path(bridge_dir);
+    let parent = path.parent().ok_or_else(|| {
+        NexusError::Internal(format!(
+            "claude deferred hooks path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        NexusError::Internal(format!(
+            "create claude deferred hooks dir {}: {e}",
+            parent.display()
+        ))
+    })?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DEFERRED_HOOKS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".deferred-hooks-{}-{nanos}-{seq}.tmp",
+        std::process::id()
+    ));
+    let write_res = {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut file| {
+                    file.write_all(&bytes)?;
+                    file.sync_all()
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &bytes)
+        }
+    };
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NexusError::Internal(format!(
+            "write claude deferred hooks file {}: {err}",
+            tmp.display()
+        )));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NexusError::Internal(format!(
+            "rename claude deferred hooks file {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 /// Counts returned from one forwarder pass.
 ///
@@ -66,6 +498,10 @@ pub struct ClaudeForwarderStats {
     /// Child passes that failed (read or cursor errors). The parent's pass, cursors and stats
     /// are unaffected; the child pass retries next time.
     pub child_errors: usize,
+    /// Equal-text pairings between a transcript fallback and a later-completed held
+    /// `MessageDisplay` occurrence where both candidate origins were preserved without claiming
+    /// a definite duplicate.
+    pub unresolved_text_pairings: usize,
 }
 
 /// Observation-only sink for Claude native tool-call phases.
@@ -76,6 +512,9 @@ pub struct ClaudeForwarderStats {
 pub trait ClaudeToolObservationSink: Send + Sync {
     /// Publish one native tool-call observation for `session`.
     fn publish_tool_call(&self, session: &SessionId, observation: ToolCallObservation);
+    /// Clear any per-session tool-call dedupe state when the runtime binds a new native
+    /// transcript or its transcript file is replaced/truncated.
+    fn reset_tool_call_dedupe(&self, _session: &SessionId) {}
 }
 
 /// Native hook facts are ingested synchronously before any presentation await. Acceptance
@@ -99,6 +538,39 @@ pub trait ClaudeHookObservationSink: Send + Sync {
     }
     async fn accept_input(&self, _record: &ClaudeHookRecord) -> bool {
         false
+    }
+    /// Report the live transcript `.jsonl` path, file identity, and byte length on every pass
+    /// (including unchanged passes) so pending inputs can snapshot the pre-paste byte offset.
+    fn observe_transcript_source(&self, _path: &Path, _file_id: Option<&str>, _file_len: u64) {}
+    /// Root transcript `user` rows read in this pass, in append order: Claude's own record of
+    /// what it took as input. A receipt for an input whose `UserPromptSubmit` hook is missing,
+    /// including a local slash command, which Claude records only here.
+    async fn observe_transcript_inputs(
+        &self,
+        _inputs: &[crate::native::transcript::TranscriptUserInput],
+    ) {
+    }
+    /// Variant of [`observe_transcript_inputs`](Self::observe_transcript_inputs) carrying native
+    /// `uuid` and RFC 3339 sub-second precision metadata for R1 rotation freshness checks.
+    async fn observe_transcript_input_rows(&self, rows: &[TranscriptUserInputRow]) {
+        let legacy: Vec<_> = rows.iter().map(|row| row.input.clone()).collect();
+        self.observe_transcript_inputs(&legacy).await;
+    }
+    /// Launch-local Claude `statusLine` context-window and rate-limit snapshot captured on disk.
+    fn observe_statusline(
+        &self,
+        _snapshot: Option<&crate::native::statusline_capture::StatuslineSnapshot>,
+    ) {
+    }
+    /// Root transcript `local_command` stdout/stderr output (e.g. `"Set effort level to high"`),
+    /// paired with the record's transcript byte `end_offset` when read from a transcript file.
+    fn observe_local_command_output(
+        &self,
+        _session_id: &str,
+        _output: &str,
+        _at_ms: Option<i64>,
+        _record_offset: Option<u64>,
+    ) {
     }
 }
 
@@ -132,20 +604,156 @@ pub async fn forward_once_with_observations(
     tool_observations: Option<Arc<dyn ClaudeToolObservationSink>>,
     hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
 ) -> Result<ClaudeForwarderStats, NexusError> {
+    forward_pass(
+        store,
+        session,
+        paths,
+        events,
+        tool_observations,
+        hooks,
+        None,
+    )
+    .await
+}
+
+/// Synchronization points for integration tests of a single real pass.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwarderPassPoint {
+    /// The cutoff has been sampled. The hook log has not been opened.
+    HorizonSampled,
+    /// The hook log's readable length is fixed. Record parsing has not started.
+    HookPrefixCaptured,
+    /// The hook read has finished and the resolved transcript is about to be read.
+    BeforeTranscriptRead,
+}
+
+/// Test seam for a fixed hook horizon and synchronous callbacks at the read boundaries.
+/// Callbacks run on the blocking file readers. Production passes leave the probe unset.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ForwarderPassProbe {
+    pub horizon_ms: u64,
+    pub on_point: Arc<dyn Fn(ForwarderPassPoint) + Send + Sync>,
+}
+
+/// Drive the same pass as `forward_once` with deterministic read timing for integration tests.
+#[doc(hidden)]
+pub async fn forward_once_with_pass_probe(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: ClaudeNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    probe: ForwarderPassProbe,
+) -> Result<ClaudeForwarderStats, NexusError> {
+    forward_pass(store, session, paths, events, None, None, Some(probe)).await
+}
+
+async fn forward_pass(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: ClaudeNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    tool_observations: Option<Arc<dyn ClaudeToolObservationSink>>,
+    hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
+    probe: Option<ForwarderPassProbe>,
+) -> Result<ClaudeForwarderStats, NexusError> {
     let repo = ClaudeRuntimeStateRepo::new(&store);
-    let state = repo.find_by_runtime_id(&session).await?;
-    let state_ref = state.as_ref();
+    let mut state = repo.find_by_runtime_id(&session).await?;
     let mut stats = ClaudeForwarderStats::default();
 
+    // Defensive reattach guard: if the boot-scoped sidecar row is absent on the first pass while
+    // bridge logs already exist on disk (e.g. daemon reboot + tmux adoption), seed cursors to EOF
+    // so historical prompts and deltas are never replayed as live events.
+    if state.is_none() {
+        let hook_path = paths.hook_log_path.clone();
+        let delta_path = paths.message_delta_log_path.clone();
+        let ((hook_eof, hook_fid), (delta_eof, delta_fid)) =
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, NexusError>((
+                    file_end_offset_and_id(&hook_path)?,
+                    file_end_offset_and_id(&delta_path)?,
+                ))
+            })
+            .await
+            .map_err(|e| NexusError::Internal(format!("join claude seed stat: {e}")))??;
+        if hook_eof > 0 || delta_eof > 0 {
+            let launch_cwd = paths
+                .bridge_dir
+                .parent()
+                .map(|p| p.join("cwd"))
+                .unwrap_or_else(|| paths.bridge_dir.clone());
+            repo.upsert_launch_with_initial_cursors(
+                ClaudeRuntimeLaunch {
+                    runtime_id: session.clone(),
+                    bridge_dir: paths.bridge_dir.clone(),
+                    claude_session_id: None,
+                    launch_cwd,
+                    transcript_path: Some(default_transcript_path(&paths)),
+                    bridge_pid: None,
+                    hook_pids_json: None,
+                },
+                ClaudeRuntimeInitialCursors {
+                    hook_cursor: hook_eof.max(0),
+                    hook_file_id: hook_fid,
+                    transcript_cursor: 0,
+                    transcript_file_id: None,
+                    message_delta_cursor: delta_eof.max(0),
+                    message_delta_file_id: delta_fid,
+                },
+            )
+            .await?;
+            state = repo.find_by_runtime_id(&session).await?;
+        }
+    }
+
+    let state_ref = state.as_ref();
     let producer_ids = ProducerIdentities::new(&store);
 
-    let (message_values, message_cursor) = read_new_json_values(
-        &paths.message_delta_log_path,
-        cursor(state_ref, CursorKind::MessageDelta),
-    )?;
+    let delta_start = cursor(state_ref, CursorKind::MessageDelta);
+    let stored_delta_file_id = state_ref.and_then(|s| s.message_delta_file_id.clone());
+    let delta_path = paths.message_delta_log_path.clone();
+    let delta_read = tokio::task::spawn_blocking(move || {
+        read_json_records_bounded(
+            &delta_path,
+            delta_start,
+            stored_delta_file_id.as_deref(),
+            BridgeJsonLog::MessageDisplay,
+        )
+    })
+    .await
+    .map_err(|e| NexusError::Internal(format!("join claude message_delta read: {e}")))??;
+    let message_cursor = delta_read.cursor;
+    let message_reset = delta_read.reset;
+    let message_file_id = delta_read.file_id;
+    let message_values: Vec<_> = delta_read
+        .values
+        .into_iter()
+        .map(|(value, _, _)| value)
+        .collect();
 
     let hook_start = cursor(state_ref, CursorKind::Hook);
-    let hook_read = match read_json_records(&paths.hook_log_path, hook_start) {
+    let stored_hook_file_id = state_ref.and_then(|s| s.hook_file_id.clone());
+    let hook_path = paths.hook_log_path.clone();
+    let hook_probe = probe.clone();
+    let (hook_read, horizon_candidate) = match tokio::task::spawn_blocking(move || {
+        let horizon_candidate = hook_probe
+            .as_ref()
+            .map_or_else(now_ms, |probe| probe.horizon_ms);
+        if let Some(probe) = &hook_probe {
+            (probe.on_point)(ForwarderPassPoint::HorizonSampled);
+        }
+        read_json_records_bounded(
+            &hook_path,
+            hook_start,
+            stored_hook_file_id.as_deref(),
+            BridgeJsonLog::Hooks(hook_probe.as_ref()),
+        )
+        .map(|read| (read, horizon_candidate))
+    })
+    .await
+    .map_err(|e| NexusError::Internal(format!("join claude hook read: {e}")))?
+    {
         Ok(read) => read,
         Err(error) => {
             if let Some(hooks) = &hooks {
@@ -155,23 +763,28 @@ pub async fn forward_once_with_observations(
         }
     };
     let hook_cursor = hook_read.cursor;
+    let hook_reset = hook_read.reset;
+    let hook_file_id = hook_read.file_id;
+    let hook_horizon_ms = hook_read.complete.then_some(horizon_candidate);
     let hook_records: Vec<_> = hook_read
         .values
         .iter()
-        .map(|(value, offset)| parse_hook_record(value, *offset))
+        .map(|(value, _, end_offset)| parse_hook_record(value, *end_offset))
         .collect();
     if let Some(hooks) = &hooks {
         hooks.observe_hooks(&hook_records, hook_read.file_len, hook_read.complete);
     }
-    let hook_values: Vec<_> = hook_read
-        .values
-        .into_iter()
-        .map(|(value, _)| value)
-        .collect();
+    let mut hook_values = Vec::with_capacity(hook_read.values.len());
+    let mut hook_starts = Vec::with_capacity(hook_read.values.len());
+    for (value, start_offset, _) in hook_read.values {
+        hook_values.push(value);
+        hook_starts.push(start_offset);
+    }
 
     let ResolvedTail {
         transcript_path,
         start_cursor: transcript_start_cursor,
+        stored_file_id: stored_transcript_file_id,
         rebound: transcript_rebound,
         owned_sessions,
     } = resolve_transcript_tail(
@@ -183,34 +796,65 @@ pub async fn forward_once_with_observations(
         &hook_values,
     )
     .await?;
-    if transcript_rebound {
-        producer_ids.clear_runtime(&session.0).await?;
-    }
     // The bridge belongs to the runtime. Records that name a Claude session this runtime never
     // started are stray and are dropped; they never stall the owner's stream.
-    let (hook_values, hook_records) =
-        retain_owned_hooks(hook_values, hook_records, &owned_sessions);
+    let (hook_values, hook_records, hook_starts) =
+        retain_owned_hooks_with_starts(hook_values, hook_records, hook_starts, &owned_sessions);
     let message_values = retain_owned_values(message_values, &owned_sessions);
-    count_hook_session_starts(&hook_values, &mut stats);
-    emit_hook_user_inputs(
-        &session,
-        events.as_ref(),
-        &hook_values,
-        &hook_records,
-        hooks.as_deref(),
-        &mut stats,
-    )
-    .await;
-    emit_hook_tool_observations(&session, tool_observations.as_deref(), &hook_values);
-    let StreamedMessages {
-        text: message_text,
-        completed_message_ids,
-    } = emit_message_deltas(&session, events.as_ref(), &message_values, &mut stats).await;
-    for id in completed_message_ids {
-        producer_ids.admit_streamed(&session.0, &id).await?;
+    let current_root = owned_sessions.last().cloned();
+    // Isolate old-generation hook tool observations from the new generation on a rebind poll:
+    // evaluate old-session hooks against the superseded generation's dedupe state before resetting,
+    // and defer only current-generation hooks until after both rebind and transcript-file resets.
+    let (old_gen_tool_hooks, new_gen_tool_hooks) =
+        split_hook_tool_generations(&hook_values, transcript_rebound, current_root.as_deref());
+    if transcript_rebound {
+        emit_hook_tool_observations(&session, tool_observations.as_deref(), &old_gen_tool_hooks);
+        producer_ids.clear_runtime(&session.0).await?;
+        clear_message_reorder_state(&session, &paths.message_delta_log_path);
+        clear_tool_phase_dedupe(&session);
+        clear_deferred_hooks_file(&paths.bridge_dir);
+        if let Some(sink) = tool_observations.as_deref() {
+            sink.reset_tool_call_dedupe(&session);
+        }
+    } else if message_reset {
+        clear_message_reorder_state(&session, &paths.message_delta_log_path);
     }
+    if hook_reset {
+        clear_deferred_hooks_file(&paths.bridge_dir);
+    }
+    count_hook_session_starts(&hook_values, &mut stats);
+    let mut compaction_signals = CompactionSignals {
+        rebound: transcript_rebound,
+        hook_horizon_ms,
+        ..CompactionSignals::default()
+    };
+    // T-395: record compaction hook signals once from fresh hook log records in exact log order,
+    // independent of whether a prompt/Stop hook is deferred behind a capped transcript backlog.
+    record_hook_compaction_signals(&hook_values, &mut compaction_signals);
 
-    let transcript_read = match read_json_records(&transcript_path, transcript_start_cursor) {
+    let model_floor = hooks
+        .as_ref()
+        .and_then(|h| h.model_byte_floor(&transcript_path));
+    let has_model_observer = hooks.is_some();
+    let tpath_for_read = transcript_path.clone();
+    let stored_tid_for_read = stored_transcript_file_id.clone();
+    let transcript_read = match tokio::task::spawn_blocking(move || {
+        if let Some(probe) = &probe {
+            (probe.on_point)(ForwarderPassPoint::BeforeTranscriptRead);
+        }
+        read_transcript_records_bounded(
+            &tpath_for_read,
+            transcript_start_cursor,
+            stored_tid_for_read.as_deref(),
+            model_floor,
+            has_model_observer,
+            MAX_TRANSCRIPT_BYTES_PER_PASS,
+            MAX_TRANSCRIPT_RECORDS_PER_PASS,
+        )
+    })
+    .await
+    .map_err(|e| NexusError::Internal(format!("join claude transcript read: {e}")))?
+    {
         Ok(read) => read,
         Err(error) => {
             if let Some(hooks) = &hooks {
@@ -220,42 +864,246 @@ pub async fn forward_once_with_observations(
         }
     };
     if let Some(hooks) = &hooks {
-        let models: Vec<_> = if let Some((source, floor)) = transcript_read
-            .source
-            .as_ref()
-            .zip(hooks.model_byte_floor(&transcript_path))
+        if !transcript_read.unchanged
+            && (transcript_read.reset || transcript_read.source.is_some() || model_floor.is_none())
         {
-            source.response_models_after(floor)
-        } else {
-            transcript_read
-                .values
-                .iter()
-                .filter_map(|(value, offset)| {
-                    parse_transcript_value(value)?
-                        .response_model
-                        .map(|model| (model, *offset))
-                })
-                .collect()
-        };
-        hooks.observe_models(
-            &transcript_path,
-            &models,
-            transcript_read.source.as_ref(),
-            transcript_read.complete,
-        );
+            let models: Vec<_> = if transcript_read.reset {
+                Vec::new()
+            } else if let Some((source, floor)) = transcript_read.source.as_ref().zip(model_floor) {
+                source.response_models_after(floor)
+            } else {
+                transcript_read
+                    .values
+                    .iter()
+                    .filter_map(|(value, offset)| {
+                        parse_transcript_value(value)?
+                            .response_model
+                            .map(|model| (model, *offset))
+                    })
+                    .collect()
+            };
+            hooks.observe_models(
+                &transcript_path,
+                &models,
+                transcript_read.source.as_ref(),
+                transcript_read.complete,
+            );
+        }
+        let sl_path = paths.statusline_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::native::statusline_capture::read_snapshot(&sl_path)
+        })
+        .await
+        {
+            Ok(Ok(snapshot)) => hooks.observe_statusline(snapshot.as_ref()),
+            Ok(Err(error)) => tracing::debug!(
+                target: "nexus::claude_native_forwarder",
+                session = %session,
+                error = %error,
+                "ignoring unreadable Claude statusline snapshot"
+            ),
+            Err(error) => tracing::debug!(
+                target: "nexus::claude_native_forwarder",
+                session = %session,
+                error = %error,
+                "Claude statusline snapshot read task failed"
+            ),
+        }
     }
+    compaction_signals.transcript_complete = transcript_read.display_complete;
+    compaction_signals.transcript_had_records = !transcript_read.values.is_empty();
     let transcript_cursor = transcript_read.cursor;
+    let transcript_reset = transcript_read.reset;
+    let transcript_file_id = transcript_read.file_id;
+    let transcript_file_len = transcript_read.file_len;
+    if transcript_reset {
+        clear_tool_phase_dedupe(&session);
+        clear_deferred_hooks_file(&paths.bridge_dir);
+        if let Some(sink) = tool_observations.as_deref() {
+            sink.reset_tool_call_dedupe(&session);
+        }
+    }
+    // Publish current-generation hook tool observations after any same-pass transcript replacement
+    // reset so old-generation dedupe state is cleared without wiping admissions from this pass.
+    emit_hook_tool_observations(&session, tool_observations.as_deref(), &new_gen_tool_hooks);
     // Sidechain rows never enter the parent path: they are the subagent's, even when Claude
     // writes them into the root transcript. They go to the child lane with their native marks.
-    let (transcript_values, sidechain_values): (Vec<_>, Vec<_>) =
+    let (transcript_values_with_offsets, sidechain_values): (Vec<_>, Vec<_>) =
         transcript_read.values.into_iter().partition(|(value, _)| {
             parse_transcript_value(value).is_none_or(|record| record.sidechain.is_none())
         });
-    let transcript_values: Vec<_> = transcript_values
+    if let Some(hooks) = &hooks {
+        hooks.observe_transcript_source(
+            &transcript_path,
+            transcript_file_id.as_deref(),
+            transcript_file_len,
+        );
+    }
+    let (transcript_values, transcript_end_offsets): (Vec<Value>, Vec<u64>) =
+        transcript_values_with_offsets.into_iter().unzip();
+    // Replay any deferred hook byte range from `hooks.jsonl` ahead of fresh hooks so an unread
+    // older transcript backlog (>256 records / >256 KiB) drains before a new `UserPromptSubmit`
+    // hook accepts and captures its watermark. Persisting only an O(1) byte-range pointer into
+    // `hooks.jsonl` avoids payload overflow / early acceptance for arbitrarily large or numerous
+    // deferred hooks, replays bounded per-pass slices, and survives process restarts cleanly.
+    let has_transcript_backlog = transcript_file_id.is_some() && !transcript_read.display_complete;
+    let hook_start_u64 = u64::try_from(hook_start.max(0)).unwrap_or(0);
+    let hook_cursor_u64 = u64::try_from(hook_cursor.max(0)).unwrap_or(0);
+    let prior_range = if transcript_rebound || transcript_reset || hook_reset {
+        None
+    } else {
+        let bridge_dir_for_load = paths.bridge_dir.clone();
+        let tpath_for_load = transcript_path.clone();
+        let tfid_for_load = transcript_file_id.clone();
+        let hfid_for_load = hook_file_id.clone();
+        tokio::task::spawn_blocking(move || {
+            load_deferred_hooks_range(
+                &bridge_dir_for_load,
+                &tpath_for_load,
+                tfid_for_load.as_deref(),
+                hfid_for_load.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| NexusError::Internal(format!("join claude deferred hooks load: {e}")))??
+    };
+    let had_prior_deferred = prior_range.is_some();
+    let (
+        prior_values,
+        prior_records,
+        prior_starts,
+        prior_next_offset,
+        prior_replay_end,
+        prior_complete,
+    ) = if let Some(ref range) = prior_range {
+        // Clamp replay end to the committed `hook_start` cursor: if a prior pass crashed
+        // after saving `deferred_hooks.json` but before committing `hook_cursor`, fresh
+        // `hook_read` already owns bytes `>= hook_start`.
+        let replay_end = range.end_offset.min(hook_start_u64);
+        let hook_path_for_replay = paths.hook_log_path.clone();
+        let expected_hfid = range.hook_file_id.clone();
+        let start_offset = range.start_offset;
+        let read = tokio::task::spawn_blocking(move || {
+            read_deferred_hook_range_bounded(
+                &hook_path_for_replay,
+                &expected_hfid,
+                start_offset,
+                replay_end,
+            )
+        })
+        .await
+        .map_err(|e| NexusError::Internal(format!("join claude deferred hooks replay: {e}")))??;
+        let (vals, recs, starts) = retain_owned_hooks_with_starts(
+            read.values,
+            read.records,
+            read.start_offsets,
+            &owned_sessions,
+        );
+        (
+            vals,
+            recs,
+            starts,
+            read.next_offset,
+            replay_end,
+            read.complete,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), 0, 0, true)
+    };
+    if !prior_records.is_empty() {
+        if let Some(hooks) = &hooks {
+            hooks.observe_hooks(
+                &prior_records,
+                hook_read.file_len,
+                prior_complete && hook_read.complete,
+            );
+        }
+    }
+
+    // When the deferred range itself spans multiple bounded hook pages (`!prior_complete`), emit
+    // only the leading deferred page on this pass and leave any fresh hooks on disk in
+    // `[hook_start_u64, hook_cursor_u64)` after the unread deferred tail so log order is preserved.
+    let mut combined_values =
+        Vec::with_capacity(prior_values.len() + if prior_complete { hook_values.len() } else { 0 });
+    let mut combined_records = Vec::with_capacity(
+        prior_records.len()
+            + if prior_complete {
+                hook_records.len()
+            } else {
+                0
+            },
+    );
+    let mut combined_starts =
+        Vec::with_capacity(prior_starts.len() + if prior_complete { hook_starts.len() } else { 0 });
+    let mut seen_deferred_offsets: std::collections::HashSet<u64> =
+        std::collections::HashSet::with_capacity(prior_records.len());
+    for ((value, record), start) in prior_values
         .into_iter()
-        .map(|(value, _)| value)
-        .collect();
-    let current_root = owned_sessions.last().cloned();
+        .zip(prior_records)
+        .zip(prior_starts)
+    {
+        seen_deferred_offsets.insert(record.end_offset);
+        combined_values.push(value);
+        combined_records.push(record);
+        combined_starts.push(start);
+    }
+    if prior_complete {
+        for ((value, record), start) in hook_values.into_iter().zip(hook_records).zip(hook_starts) {
+            if seen_deferred_offsets.contains(&record.end_offset) {
+                continue;
+            }
+            combined_values.push(value);
+            combined_records.push(record);
+            combined_starts.push(start);
+        }
+    }
+    // Preserve interleaved UserPromptSubmit / Stop order across multi-turn hook batches while
+    // still letting the active (last) turn's assistant text precede its trailing Stop boundary.
+    let combined_split = combined_values
+        .iter()
+        .rposition(|value| {
+            parse_transcript_value(value).is_some_and(|record| record.user_prompt.is_some())
+        })
+        .map_or(0, |idx| idx + 1);
+
+    // With one fresh prompt and no unread transcript, publish the prompt before
+    // the streamed reply. Keep transcript-watermark ordering for older or
+    // multi-turn batches, where an earlier reply may belong before the prompt.
+    let emit_prompt_before_display = combined_split > 0
+        && !message_values.is_empty()
+        && transcript_values.is_empty()
+        && !has_transcript_backlog
+        && !had_prior_deferred
+        && !combined_values[..combined_split - 1].iter().any(|value| {
+            parse_transcript_value(value)
+                .is_some_and(|record| record.user_prompt.is_some() || record.boundary.is_some())
+        });
+    if emit_prompt_before_display {
+        emit_hook_prefix(
+            &session,
+            events.as_ref(),
+            &combined_values[..combined_split],
+            &combined_records[..combined_split],
+            hooks.as_deref(),
+            &mut stats,
+        )
+        .await;
+    }
+
+    let StreamedMessages {
+        text: message_text,
+        completed_message_ids,
+    } = emit_message_deltas(
+        &session,
+        &paths.message_delta_log_path,
+        events.as_ref(),
+        &message_values,
+        &mut stats,
+    )
+    .await;
+    for id in completed_message_ids {
+        producer_ids.admit_streamed(&session.0, &id).await?;
+    }
     emit_main_transcript_sidechain(
         &session,
         events.as_ref(),
@@ -265,25 +1113,125 @@ pub async fn forward_once_with_observations(
         &mut stats,
     )
     .await;
-    emit_transcript_records(
-        &session,
-        events.as_ref(),
-        &transcript_values,
-        message_text.as_deref(),
-        &producer_ids,
-        tool_observations.as_deref(),
-        &mut stats,
-    )
-    .await?;
-    emit_hook_lifecycle_records(&session, events.as_ref(), &hook_values, &mut stats).await;
+    let emitted_prefix_end = if emit_prompt_before_display {
+        combined_split
+    } else {
+        emit_transcript_records(
+            &session,
+            events.as_ref(),
+            &transcript_path,
+            &paths.message_delta_log_path,
+            &combined_values[..combined_split],
+            &combined_records[..combined_split],
+            &transcript_values,
+            &transcript_end_offsets,
+            message_text.as_deref(),
+            &producer_ids,
+            tool_observations.as_deref(),
+            hooks.as_deref(),
+            has_transcript_backlog,
+            &mut stats,
+            &mut compaction_signals,
+        )
+        .await?
+    };
+    let next_deferred_span: Option<(u64, u64)> = if emitted_prefix_end < combined_split {
+        let start = combined_starts[emitted_prefix_end];
+        let end = if !prior_complete {
+            if hook_cursor_u64 > hook_start_u64 {
+                hook_cursor_u64
+            } else {
+                prior_replay_end
+            }
+        } else {
+            combined_records
+                .last()
+                .map_or(0, |record| record.end_offset)
+        };
+        (start < end).then_some((start, end))
+    } else {
+        emit_hook_lifecycle_records(
+            &session,
+            events.as_ref(),
+            &combined_values[combined_split..],
+            &mut stats,
+        )
+        .await;
+        if !prior_complete {
+            let end = if hook_cursor_u64 > hook_start_u64 {
+                hook_cursor_u64
+            } else {
+                prior_replay_end
+            };
+            (prior_next_offset < end).then_some((prior_next_offset, end))
+        } else {
+            None
+        }
+    };
+    // Persist or clear `deferred_hooks.json` BEFORE compaction settlement and cursor commit so any
+    // write/rename failure propagates and leaves `hook_cursor` at a retryable offset.
+    if let Some((start_offset, end_offset)) = next_deferred_span {
+        let Some(current_hook_file_id) = hook_file_id.clone() else {
+            return Err(NexusError::Internal(
+                "claude hook log identity unavailable while persisting deferred hooks".to_string(),
+            ));
+        };
+        let next_range = DeferredHooksRange {
+            transcript_path: transcript_path.to_string_lossy().into_owned(),
+            transcript_file_id: transcript_file_id.clone(),
+            hook_file_id: current_hook_file_id,
+            start_offset,
+            end_offset,
+        };
+        if prior_range.as_ref() != Some(&next_range) || hook_cursor != hook_start {
+            let bridge_dir_for_save = paths.bridge_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                write_deferred_hooks_file(&bridge_dir_for_save, &next_range)
+            })
+            .await
+            .map_err(|e| NexusError::Internal(format!("join claude deferred hooks save: {e}")))??;
+        }
+    } else if had_prior_deferred {
+        let bridge_dir_for_clear = paths.bridge_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            clear_deferred_hooks_file_checked(&bridge_dir_for_clear)
+        })
+        .await
+        .map_err(|e| NexusError::Internal(format!("join claude deferred hooks clear: {e}")))??;
+    }
+    for event in settle_compaction(&paths.bridge_dir, &session.0, compaction_signals) {
+        emit_claude_event(&session, events.as_ref(), event).await;
+        stats.compaction_events += 1;
+    }
 
-    repo.set_cursors(
-        &session,
-        Some(hook_cursor),
-        Some(transcript_cursor),
-        Some(message_cursor),
-    )
-    .await?;
+    let cursors_changed = hook_reset
+        || transcript_reset
+        || message_reset
+        || hook_cursor != hook_start
+        || transcript_cursor != transcript_start_cursor
+        || message_cursor != delta_start
+        || (hook_file_id.is_some()
+            && state_ref.and_then(|s| s.hook_file_id.as_deref()) != hook_file_id.as_deref())
+        || (transcript_file_id.is_some()
+            && stored_transcript_file_id.as_deref() != transcript_file_id.as_deref())
+        || (message_file_id.is_some()
+            && state_ref.and_then(|s| s.message_delta_file_id.as_deref())
+                != message_file_id.as_deref());
+    if cursors_changed {
+        repo.set_cursors_with_tracking(
+            &session,
+            Some(hook_cursor),
+            hook_reset,
+            hook_file_id.as_deref(),
+            Some(transcript_cursor),
+            transcript_reset,
+            transcript_file_id.as_deref(),
+            Some(message_cursor),
+            message_reset,
+            message_file_id.as_deref(),
+        )
+        .await?;
+    }
 
     // The child pass runs after the parent's cursors are committed and never fails the parent's
     // pass: its errors are counted and logged, and it retries on the next pass.
@@ -341,6 +1289,7 @@ fn string_from(value: &Value, fields: &[&str]) -> Option<String> {
 struct ResolvedTail {
     transcript_path: PathBuf,
     start_cursor: i64,
+    stored_file_id: Option<String>,
     rebound: bool,
     owned_sessions: Vec<String>,
 }
@@ -384,8 +1333,13 @@ async fn resolve_transcript_tail(
     // A batch that names only sessions the runtime does not know, without a `SessionStart`,
     // means the start was consumed before its id was persisted. The full hook log is the
     // runtime's own record: its latest `SessionStart` decides.
+    let stored_file_id = state.and_then(|s| s.transcript_file_id.clone());
+    let stored_path_check = stored_path.clone();
+    let stored_transcript_missing =
+        tokio::task::spawn_blocking(move || !stored_path_check.exists())
+            .await
+            .unwrap_or(false);
     let batch_ids = distinct_claude_session_ids(message_values, hook_values);
-    let stored_transcript_missing = !stored_path.exists();
     let batch_disowns_current = !batch_ids.is_empty()
         && current_session
             .as_deref()
@@ -394,8 +1348,15 @@ async fn resolve_transcript_tail(
         .as_deref()
         .and_then(|current| latest_transcript_path_for(message_values, hook_values, current))
         .map(PathBuf::from);
-    if stored_transcript_missing || batch_disowns_current {
-        let (all_hook_values, _) = read_new_json_values(&paths.hook_log_path, 0)?;
+    if (stored_transcript_missing && stored_path != default_path)
+        || (stored_transcript_missing && current_session.is_none())
+        || batch_disowns_current
+    {
+        let hook_log_for_scan = paths.hook_log_path.clone();
+        let all_hook_values =
+            tokio::task::spawn_blocking(move || read_json_values_tail_scan(&hook_log_for_scan))
+                .await
+                .map_err(|e| NexusError::Internal(format!("join claude hook scan: {e}")))??;
         if let Some(latest_started) = last_session_start_id(&all_hook_values) {
             if current_session.as_deref() != Some(latest_started.as_str()) {
                 current_session = Some(latest_started);
@@ -433,6 +1394,7 @@ async fn resolve_transcript_tail(
         return Ok(ResolvedTail {
             transcript_path: stored_path,
             start_cursor: cursor(state, CursorKind::Transcript),
+            stored_file_id,
             rebound,
             owned_sessions,
         });
@@ -442,6 +1404,7 @@ async fn resolve_transcript_tail(
         return Ok(ResolvedTail {
             transcript_path: discovered_path,
             start_cursor: cursor(state, CursorKind::Transcript),
+            stored_file_id,
             rebound,
             owned_sessions,
         });
@@ -450,12 +1413,32 @@ async fn resolve_transcript_tail(
     // A new transcript file (first discovery, or a fork that copied the history) starts at its
     // current end: what it already holds was either forwarded from the previous file or never
     // this runtime's live output.
-    let start_cursor = transcript_end_offset(&discovered_path)?;
+    let discovered_for_stat = discovered_path.clone();
+    let (start_cursor, discovered_file_id) =
+        tokio::task::spawn_blocking(move || file_end_offset_and_id(&discovered_for_stat))
+            .await
+            .map_err(|e| NexusError::Internal(format!("join claude transcript stat: {e}")))??;
     repo.set_transcript_path_and_cursor(session, discovered_path.clone(), start_cursor)
         .await?;
+    if let Some(fid) = discovered_file_id.as_deref() {
+        repo.set_cursors_with_tracking(
+            session,
+            None,
+            false,
+            None,
+            Some(start_cursor),
+            true,
+            Some(fid),
+            None,
+            false,
+            None,
+        )
+        .await?;
+    }
     Ok(ResolvedTail {
         transcript_path: discovered_path,
         start_cursor,
+        stored_file_id: discovered_file_id,
         rebound: true,
         owned_sessions,
     })
@@ -519,18 +1502,25 @@ fn distinct_claude_session_ids(message_values: &[Value], hook_values: &[Value]) 
     out
 }
 
-/// Keep hook records (and their parsed provenance, index-aligned) that carry no Claude session
-/// id or one this runtime owns.
-fn retain_owned_hooks(
+/// Keep hook records (with their parsed provenance and start byte offsets, index-aligned) that
+/// carry no Claude session id or one this runtime owns.
+fn retain_owned_hooks_with_starts(
     values: Vec<Value>,
     records: Vec<ClaudeHookRecord>,
+    starts: Vec<u64>,
     owned: &[String],
-) -> (Vec<Value>, Vec<ClaudeHookRecord>) {
-    values
-        .into_iter()
-        .zip(records)
-        .filter(|(value, _)| is_owned_record(value, owned))
-        .unzip()
+) -> (Vec<Value>, Vec<ClaudeHookRecord>, Vec<u64>) {
+    let mut out_values = Vec::with_capacity(values.len());
+    let mut out_records = Vec::with_capacity(records.len());
+    let mut out_starts = Vec::with_capacity(starts.len());
+    for ((value, record), start) in values.into_iter().zip(records).zip(starts) {
+        if is_owned_record(&value, owned) {
+            out_values.push(value);
+            out_records.push(record);
+            out_starts.push(start);
+        }
+    }
+    (out_values, out_records, out_starts)
 }
 
 fn retain_owned_values(values: Vec<Value>, owned: &[String]) -> Vec<Value> {
@@ -547,58 +1537,736 @@ fn is_owned_record(value: &Value, owned: &[String]) -> bool {
     }
 }
 
-async fn emit_message_deltas(
-    session: &SessionId,
-    events: &dyn EventSink,
-    values: &[Value],
-    stats: &mut ClaudeForwarderStats,
-) -> StreamedMessages {
-    let mut text = String::new();
-    let mut completed_message_ids: Vec<String> = Vec::new();
-    for delta in values.iter().filter_map(parse_message_display_value) {
-        text.push_str(&delta.delta);
-        if delta.final_chunk {
-            if let Some(id) = delta.message_id {
-                if !completed_message_ids.contains(&id) {
-                    completed_message_ids.push(id);
+/// Partition owned hook records into superseded-generation hooks (evaluated before resetting
+/// tool-call dedupe on a rebind poll) and current-generation hooks (evaluated after reset).
+///
+/// Once the runtime is bound to a native Claude session (`current_root.is_some()`), hooks missing
+/// a native `session_id` cannot be attributed by log position or poll boundary (a delayed
+/// old-session hook can land on the rebind poll or a subsequent poll after `SessionStart(B)`), so
+/// they are excluded from hook tool observations rather than allowed to claim the bound session's
+/// dedupe keys; identified transcript rows remain authoritative.
+fn split_hook_tool_generations(
+    hook_values: &[Value],
+    rebound: bool,
+    current_root: Option<&str>,
+) -> (Vec<Value>, Vec<Value>) {
+    if !rebound {
+        let new_gen = match current_root {
+            Some(root) => hook_values
+                .iter()
+                .filter(|value| record_session_id(value).as_deref() == Some(root))
+                .cloned()
+                .collect(),
+            None => hook_values.to_vec(),
+        };
+        return (Vec::new(), new_gen);
+    }
+    let mut old_gen = Vec::new();
+    let mut new_gen = Vec::new();
+    for value in hook_values {
+        match record_session_id(value) {
+            Some(session_id) if current_root.is_some_and(|root| session_id != root) => {
+                old_gen.push(value.clone());
+            }
+            Some(_) => {
+                new_gen.push(value.clone());
+            }
+            None => {}
+        }
+    }
+    (old_gen, new_gen)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionBufferKey {
+    session_id: String,
+    log_path: PathBuf,
+}
+
+const MAX_FALLBACK_TEXTS_PER_SESSION: usize = 64;
+
+struct PendingMessage {
+    first_seen_seq: u64,
+    last_touched_seq: u64,
+    next_expected_index: u64,
+    chunks: BTreeMap<u64, String>,
+    final_seen: bool,
+    emitted_any: bool,
+    wait_polls: usize,
+    wait_started: Option<Instant>,
+}
+
+struct TranscriptFallbackOccurrence {
+    seq: u64,
+    text: String,
+    transcript_message_id: Option<String>,
+}
+
+struct UnresolvedFallbackPairing {
+    seq: u64,
+    text: String,
+    hook_message_id: String,
+    transcript_message_id: Option<String>,
+}
+
+#[derive(Default)]
+struct SessionMessageBuffer {
+    last_touched_seq: u64,
+    next_msg_seq: u64,
+    messages: HashMap<String, PendingMessage>,
+    completed_order: VecDeque<String>,
+    completed_set: HashSet<String>,
+    /// Unsuppressed non-empty assistant transcript texts rendered while at least one
+    /// `MessageDisplay` message was held waiting for a missing lower chunk.
+    fallback_texts: VecDeque<TranscriptFallbackOccurrence>,
+}
+
+impl SessionMessageBuffer {
+    fn mark_completed(&mut self, message_id: String) {
+        if self.completed_set.insert(message_id.clone()) {
+            self.completed_order.push_back(message_id);
+            while self.completed_order.len() > MAX_COMPLETED_MESSAGES_PER_SESSION {
+                if let Some(evicted) = self.completed_order.pop_front() {
+                    self.completed_set.remove(&evicted);
                 }
             }
         }
     }
-    if text.is_empty() {
-        return StreamedMessages {
-            text: None,
-            completed_message_ids: Vec::new(),
-        };
+
+    fn record_fallback_text(&mut self, transcript_message_id: Option<&str>, text: &str) {
+        if self.messages.is_empty() || text.is_empty() {
+            return;
+        }
+        self.next_msg_seq = self.next_msg_seq.saturating_add(1);
+        let seq = self.next_msg_seq;
+        self.fallback_texts.push_back(TranscriptFallbackOccurrence {
+            seq,
+            text: text.to_string(),
+            transcript_message_id: transcript_message_id.map(str::to_owned),
+        });
+        while self.fallback_texts.len() > MAX_FALLBACK_TEXTS_PER_SESSION {
+            self.fallback_texts.pop_front();
+        }
     }
-    emit_claude_event(session, events, text_event(text.clone())).await;
-    stats.text_events += 1;
+
+    fn consume_matching_fallback(
+        &mut self,
+        first_seen_seq: u64,
+        assembled_text: &str,
+    ) -> Option<TranscriptFallbackOccurrence> {
+        if assembled_text.is_empty() {
+            return None;
+        }
+        let pos = self
+            .fallback_texts
+            .iter()
+            .position(|entry| entry.seq > first_seen_seq && entry.text == assembled_text)?;
+        self.fallback_texts.remove(pos)
+    }
+}
+
+#[derive(Default)]
+struct MessageReorderRegistry {
+    next_session_seq: u64,
+    sessions: HashMap<SessionBufferKey, SessionMessageBuffer>,
+}
+
+fn message_reorder_registry() -> &'static Mutex<MessageReorderRegistry> {
+    static REGISTRY: OnceLock<Mutex<MessageReorderRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(MessageReorderRegistry::default()))
+}
+
+fn clear_message_reorder_state(session: &SessionId, log_path: &Path) {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: log_path.to_path_buf(),
+    };
+    let mut registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.sessions.remove(&key);
+}
+
+/// Record an unsuppressed non-empty assistant transcript group rendered while one or more
+/// `MessageDisplay` messages are held waiting for missing lower chunks. We never retire a held
+/// message eagerly by suffix, age, or `final` flag; instead, if a held message later assembles
+/// its complete text and byte-matches a recorded fallback occurrence, we keep a single visible
+/// text without polluting `ProducerIdentities` and emit an explicit unresolved-pairing record
+/// preserving both candidate origins.
+fn record_transcript_fallback_text(
+    session: &SessionId,
+    log_path: &Path,
+    transcript_message_id: Option<&str>,
+    text: &str,
+) {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: log_path.to_path_buf(),
+    };
+    let mut registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(session_buf) = registry.sessions.get_mut(&key) else {
+        return;
+    };
+    session_buf.record_fallback_text(transcript_message_id, text);
+}
+
+struct EmittedMessageUnit {
+    seq: u64,
+    item_id: Option<String>,
+    text: String,
+    completed_id: Option<String>,
+}
+
+fn collect_ordered_message_deltas(
+    key: &SessionBufferKey,
+    values: &[Value],
+    now: Instant,
+) -> (
+    Vec<(Option<String>, String)>,
+    Vec<String>,
+    Vec<UnresolvedFallbackPairing>,
+) {
+    let mut registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.next_session_seq = registry.next_session_seq.saturating_add(1);
+    let session_seq = registry.next_session_seq;
+
+    let mut emissions: Vec<EmittedMessageUnit> = Vec::new();
+    let mut unresolved_pairings: Vec<UnresolvedFallbackPairing> = Vec::new();
+
+    {
+        let session_buf = registry.sessions.entry(key.clone()).or_default();
+        session_buf.last_touched_seq = session_seq;
+
+        // Advance the bounded wait counter for any message that was already waiting on a gap
+        // from an earlier poll.
+        for msg in session_buf.messages.values_mut() {
+            if !msg.chunks.is_empty() {
+                msg.wait_polls = msg.wait_polls.saturating_add(1);
+            }
+        }
+
+        for delta in values.iter().filter_map(parse_message_display_value) {
+            match (delta.message_id, delta.index) {
+                (Some(message_id), Some(index)) => {
+                    if session_buf.completed_set.contains(&message_id) {
+                        continue;
+                    }
+                    session_buf.next_msg_seq = session_buf.next_msg_seq.saturating_add(1);
+                    let seq = session_buf.next_msg_seq;
+                    let msg =
+                        session_buf
+                            .messages
+                            .entry(message_id)
+                            .or_insert_with(|| PendingMessage {
+                                first_seen_seq: seq,
+                                last_touched_seq: seq,
+                                next_expected_index: 0,
+                                chunks: BTreeMap::new(),
+                                final_seen: false,
+                                emitted_any: false,
+                                wait_polls: 0,
+                                wait_started: None,
+                            });
+                    msg.last_touched_seq = seq;
+                    if index >= msg.next_expected_index {
+                        msg.chunks.entry(index).or_insert(delta.delta);
+                        if msg.wait_started.is_none() {
+                            msg.wait_started = Some(now);
+                            msg.wait_polls = 0;
+                        }
+                    }
+                    if delta.final_chunk {
+                        msg.final_seen = true;
+                    }
+                }
+                (message_id, _) => {
+                    session_buf.next_msg_seq = session_buf.next_msg_seq.saturating_add(1);
+                    let seq = session_buf.next_msg_seq;
+                    let item_id = message_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    emissions.push(EmittedMessageUnit {
+                        seq,
+                        item_id,
+                        text: delta.delta,
+                        completed_id: delta.final_chunk.then_some(message_id).flatten(),
+                    });
+                }
+            }
+        }
+
+        let mut ordered_ids: Vec<(u64, String)> = session_buf
+            .messages
+            .iter()
+            .map(|(id, msg)| (msg.first_seen_seq, id.clone()))
+            .collect();
+        ordered_ids.sort_by_key(|(seq, _)| *seq);
+
+        let mut finished_ids = Vec::new();
+        for (first_seen_seq, message_id) in ordered_ids {
+            let (piece_text, finished, complete_from_start) = {
+                let Some(msg) = session_buf.messages.get_mut(&message_id) else {
+                    continue;
+                };
+                let mut piece_text = String::new();
+                let mut drained_contiguous = false;
+                if let Some(&max_index) = msg.chunks.keys().next_back() {
+                    let expected_len = max_index
+                        .checked_sub(msg.next_expected_index)
+                        .and_then(|diff| diff.checked_add(1));
+                    let is_contiguous = expected_len == Some(msg.chunks.len() as u64);
+                    let wait_elapsed = msg.wait_polls >= MAX_MESSAGE_REORDER_WAIT_POLLS
+                        || msg.wait_started.is_some_and(|started| {
+                            now.saturating_duration_since(started) >= MAX_MESSAGE_REORDER_WAIT
+                        });
+                    let chunk_cap_reached = msg.chunks.len() >= MAX_PENDING_CHUNKS_PER_MESSAGE;
+
+                    if is_contiguous || wait_elapsed || chunk_cap_reached {
+                        drained_contiguous = is_contiguous;
+                        let drained = std::mem::take(&mut msg.chunks);
+                        for (_, piece) in drained {
+                            piece_text.push_str(&piece);
+                        }
+                        msg.next_expected_index = max_index.saturating_add(1);
+                        msg.wait_polls = 0;
+                        msg.wait_started = None;
+                    }
+                }
+                let finished = msg.chunks.is_empty() && msg.final_seen;
+                let complete_from_start = finished && drained_contiguous && !msg.emitted_any;
+                if !piece_text.is_empty() {
+                    msg.emitted_any = true;
+                }
+                (piece_text, finished, complete_from_start)
+            };
+            if finished {
+                finished_ids.push(message_id.clone());
+            }
+            if complete_from_start {
+                if let Some(fallback) =
+                    session_buf.consume_matching_fallback(first_seen_seq, &piece_text)
+                {
+                    // Identical bytes could be either a transcript echo or a distinct equal-text
+                    // reply. Keep one visible text and omit from ProducerIdentities (so unrelated
+                    // transcript-only replies are not swallowed), while exposing the unresolved
+                    // pairing with both preserved candidate origins.
+                    unresolved_pairings.push(UnresolvedFallbackPairing {
+                        seq: first_seen_seq,
+                        text: piece_text,
+                        hook_message_id: message_id,
+                        transcript_message_id: fallback.transcript_message_id,
+                    });
+                    continue;
+                }
+            }
+            if !piece_text.is_empty() || finished {
+                let item_id = Some(message_id.clone()).filter(|id| !id.trim().is_empty());
+                emissions.push(EmittedMessageUnit {
+                    seq: first_seen_seq,
+                    item_id,
+                    text: piece_text,
+                    completed_id: finished.then_some(message_id),
+                });
+            }
+        }
+
+        for message_id in finished_ids {
+            session_buf.messages.remove(&message_id);
+            session_buf.mark_completed(message_id);
+        }
+
+        // Bound tracked active messages per session.
+        while session_buf.messages.len() > MAX_TRACKED_MESSAGES_PER_SESSION {
+            let Some(oldest_id) = session_buf
+                .messages
+                .iter()
+                .min_by_key(|(_, msg)| msg.last_touched_seq)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = session_buf.messages.remove(&oldest_id) {
+                let mut evicted_text = String::new();
+                for (_, piece) in evicted.chunks {
+                    evicted_text.push_str(&piece);
+                }
+                let item_id = Some(oldest_id.clone()).filter(|id| !id.trim().is_empty());
+                let completed_id = evicted.final_seen.then(|| {
+                    session_buf.mark_completed(oldest_id.clone());
+                    oldest_id
+                });
+                if !evicted_text.is_empty() || completed_id.is_some() {
+                    emissions.push(EmittedMessageUnit {
+                        seq: evicted.first_seen_seq,
+                        item_id,
+                        text: evicted_text,
+                        completed_id,
+                    });
+                }
+            }
+        }
+
+        if session_buf.messages.is_empty() {
+            session_buf.fallback_texts.clear();
+        }
+    }
+
+    emissions.sort_by_key(|unit| unit.seq);
+    let mut grouped_chunks: Vec<(Option<String>, String)> = Vec::new();
+    let mut completed_message_ids: Vec<String> = Vec::new();
+    for unit in emissions {
+        if !unit.text.is_empty() {
+            match grouped_chunks.last_mut() {
+                Some((last_id, last_text)) if *last_id == unit.item_id => {
+                    last_text.push_str(&unit.text);
+                }
+                _ => grouped_chunks.push((unit.item_id, unit.text)),
+            }
+        }
+        if let Some(id) = unit.completed_id {
+            if !completed_message_ids.contains(&id) {
+                completed_message_ids.push(id);
+            }
+        }
+    }
+
+    // Clean up empty session entries and bound total tracked sessions.
+    let is_empty = registry
+        .sessions
+        .get(key)
+        .is_some_and(|buf| buf.messages.is_empty() && buf.completed_set.is_empty());
+    if is_empty {
+        registry.sessions.remove(key);
+    }
+    while registry.sessions.len() > MAX_TRACKED_MESSAGE_SESSIONS {
+        let Some(oldest_key) = registry
+            .sessions
+            .iter()
+            .filter(|(k, _)| *k != key)
+            .min_by_key(|(_, buf)| buf.last_touched_seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        registry.sessions.remove(&oldest_key);
+    }
+
+    unresolved_pairings.sort_by_key(|pairing| pairing.seq);
+    (grouped_chunks, completed_message_ids, unresolved_pairings)
+}
+
+async fn emit_message_deltas(
+    session: &SessionId,
+    message_delta_log_path: &Path,
+    events: &dyn EventSink,
+    values: &[Value],
+    stats: &mut ClaudeForwarderStats,
+) -> StreamedMessages {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let (groups, completed_message_ids, unresolved_pairings) =
+        collect_ordered_message_deltas(&key, values, Instant::now());
+    for pairing in unresolved_pairings {
+        emit_claude_event(
+            session,
+            events,
+            unresolved_text_pairing_event(
+                &pairing.text,
+                &pairing.hook_message_id,
+                pairing.transcript_message_id.as_deref(),
+            ),
+        )
+        .await;
+        stats.unresolved_text_pairings += 1;
+    }
+    let mut combined_text = String::new();
+    for (item_id, chunk_text) in groups {
+        if chunk_text.is_empty() {
+            continue;
+        }
+        combined_text.push_str(&chunk_text);
+        emit_claude_event(
+            session,
+            events,
+            text_event_with_item_id(chunk_text, item_id.as_deref()),
+        )
+        .await;
+        stats.text_events += 1;
+    }
     StreamedMessages {
-        text: Some(text),
+        text: (!combined_text.is_empty()).then_some(combined_text),
         completed_message_ids,
     }
 }
 
+fn hook_prompt_matches_explicit_ids(hook_prompt: &str, transcript_text: &str) -> bool {
+    let hook_ids = nexus_common::input_receipt::record_ids(hook_prompt);
+    if hook_ids.is_empty() {
+        return false;
+    }
+    let tx_ids = nexus_common::input_receipt::record_ids(transcript_text);
+    tx_ids.iter().any(|id| hook_ids.contains(id))
+}
+
+fn hook_prompt_matches_transcript_input(hook_prompt: &str, transcript_text: &str) -> bool {
+    if hook_prompt.trim() == transcript_text.trim() {
+        return true;
+    }
+    if hook_prompt_matches_explicit_ids(hook_prompt, transcript_text) {
+        return true;
+    }
+    crate::native::receipt::classify_submitted_prompt(transcript_text, hook_prompt)
+        != crate::native::receipt::PromptReceipt::NoMatch
+        || crate::native::receipt::classify_submitted_prompt(hook_prompt, transcript_text)
+            != crate::native::receipt::PromptReceipt::NoMatch
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn emit_transcript_records(
     session: &SessionId,
     events: &dyn EventSink,
+    transcript_path: &Path,
+    message_delta_log_path: &Path,
+    hook_prefix_values: &[Value],
+    hook_prefix_records: &[ClaudeHookRecord],
     values: &[Value],
+    end_offsets: &[u64],
     streamed_text: Option<&str>,
     producer_ids: &ProducerIdentities<'_>,
     tool_observations: Option<&dyn ClaudeToolObservationSink>,
+    hooks: Option<&dyn ClaudeHookObservationSink>,
+    defer_trailing_hooks: bool,
     stats: &mut ClaudeForwarderStats,
+    compaction: &mut CompactionSignals,
+) -> Result<usize, NexusError> {
+    // Partition `hook_prefix_values` into chunks ending at each `UserPromptSubmit`.
+    let mut hook_chunks: Vec<(usize, usize, String, Option<u64>)> = Vec::new();
+    let mut chunk_start = 0usize;
+    for (idx, value) in hook_prefix_values.iter().enumerate() {
+        if let Some(prompt) = parse_transcript_value(value).and_then(|r| r.user_prompt) {
+            let hook_at = value.get("at").and_then(Value::as_u64);
+            hook_chunks.push((chunk_start, idx + 1, prompt.text, hook_at));
+            chunk_start = idx + 1;
+        }
+    }
+
+    let row_ts: Vec<Option<u64>> = values
+        .iter()
+        .map(crate::native::transcript::transcript_timestamp_ms)
+        .collect();
+    let transcript_inputs: Vec<(usize, TranscriptUserInputRow)> = values
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            transcript_user_input_row(v).map(|mut row| {
+                row.input.end_offset = end_offsets.get(idx).copied().unwrap_or(0);
+                (idx, row)
+            })
+        })
+        .collect();
+
+    // Assign each `UserPromptSubmit` hook chunk an insertion index `pos` in `0..=values.len()`
+    // (emit the chunk immediately before `values[pos]`, or after all rows when `pos == values.len()`).
+    //
+    // Working right-to-left:
+    // 1. When `hook_at` is present, no transcript row stamped strictly before `hook_at` (nor any
+    //    earlier row preceding it in file order) may ever be emitted after the hook chunk. Only a
+    //    matching `user` row at/after that timestamp floor may claim the hook chunk; unmatched
+    //    hooks are placed after any rows at/before `hook_at` or lacking a timestamp, while keeping
+    //    rows strictly after `hook_at` after hook acceptance.
+    // 2. When `hook_at` is absent (`None`, `null`, or malformed), bare text equality never proves
+    //    chronology over an unread earlier turn. Only an explicit unique Nexus delivery ID may
+    //    align the hook to a `user` row; otherwise place the hook at `upper` (after the currently
+    //    unread transcript slice, deferring behind any capped transcript backlog).
+    let mut hooks_before_row: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut upper = values.len();
+    for (h_idx, (_, _, hook_prompt, hook_at)) in hook_chunks.iter().enumerate().rev() {
+        let insert_pos = if let Some(hook_ms) = *hook_at {
+            let ts_floor = (0..upper)
+                .rev()
+                .find(|&i| row_ts[i].is_some_and(|ts| ts < hook_ms))
+                .map_or(0, |i| i + 1);
+            let matched_row = transcript_inputs
+                .iter()
+                .rev()
+                .find(|(idx, row)| {
+                    *idx >= ts_floor
+                        && *idx < upper
+                        && hook_prompt_matches_transcript_input(hook_prompt, &row.input.text)
+                })
+                .map(|(idx, _)| *idx);
+            if let Some(idx) = matched_row {
+                idx
+            } else {
+                let mut pos = ts_floor;
+                while pos < upper && row_ts[pos].is_none_or(|ts| ts <= hook_ms) {
+                    pos += 1;
+                }
+                pos
+            }
+        } else {
+            transcript_inputs
+                .iter()
+                .rev()
+                .find(|(idx, row)| {
+                    *idx < upper && hook_prompt_matches_explicit_ids(hook_prompt, &row.input.text)
+                })
+                .map(|(idx, _)| *idx)
+                .unwrap_or(upper)
+        };
+        hooks_before_row.entry(insert_pos).or_default().push(h_idx);
+        upper = insert_pos;
+    }
+    for list in hooks_before_row.values_mut() {
+        list.reverse();
+    }
+
+    // Interleave hook-prefix prompts and transcript user-input acceptance with transcript
+    // emission in exact file order so any earlier assistant fallback TurnEnd publishes before a
+    // subsequent prompt captures its acceptance watermark, while later TurnEnds remain strictly
+    // after acceptance.
+    let mut inputs_by_row: HashMap<usize, TranscriptUserInputRow> =
+        transcript_inputs.into_iter().collect();
+    let mut boundaries: Vec<usize> = hooks_before_row
+        .keys()
+        .copied()
+        .filter(|&idx| idx < values.len())
+        .chain(inputs_by_row.keys().copied())
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut emitted_hook_end = 0usize;
+    let mut slice_start = 0usize;
+    for idx in boundaries {
+        if slice_start < idx {
+            emit_transcript_record_slice(
+                session,
+                events,
+                transcript_path,
+                message_delta_log_path,
+                &values[slice_start..idx],
+                &end_offsets[slice_start..idx],
+                streamed_text,
+                producer_ids,
+                tool_observations,
+                hooks,
+                stats,
+                compaction,
+            )
+            .await?;
+            slice_start = idx;
+        }
+        if let Some(chunk_indices) = hooks_before_row.get(&idx) {
+            if let Some(&last_h_idx) = chunk_indices.last() {
+                let end = hook_chunks[last_h_idx].1;
+                if end > emitted_hook_end {
+                    emit_hook_prefix(
+                        session,
+                        events,
+                        &hook_prefix_values[emitted_hook_end..end],
+                        &hook_prefix_records[emitted_hook_end..end],
+                        hooks,
+                        stats,
+                    )
+                    .await;
+                    emitted_hook_end = end;
+                }
+            }
+        }
+        if let Some(row) = inputs_by_row.remove(&idx) {
+            if let Some(hooks) = hooks {
+                hooks
+                    .observe_transcript_input_rows(std::slice::from_ref(&row))
+                    .await;
+            }
+            emit_transcript_record_slice(
+                session,
+                events,
+                transcript_path,
+                message_delta_log_path,
+                &values[idx..=idx],
+                &end_offsets[idx..=idx],
+                streamed_text,
+                producer_ids,
+                tool_observations,
+                hooks,
+                stats,
+                compaction,
+            )
+            .await?;
+            slice_start = idx + 1;
+        }
+    }
+    if slice_start < values.len() {
+        emit_transcript_record_slice(
+            session,
+            events,
+            transcript_path,
+            message_delta_log_path,
+            &values[slice_start..],
+            &end_offsets[slice_start..],
+            streamed_text,
+            producer_ids,
+            tool_observations,
+            hooks,
+            stats,
+            compaction,
+        )
+        .await?;
+    }
+    if emitted_hook_end < hook_prefix_values.len() && !defer_trailing_hooks {
+        emit_hook_prefix(
+            session,
+            events,
+            &hook_prefix_values[emitted_hook_end..],
+            &hook_prefix_records[emitted_hook_end..],
+            hooks,
+            stats,
+        )
+        .await;
+        emitted_hook_end = hook_prefix_values.len();
+    }
+    Ok(emitted_hook_end)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_transcript_record_slice(
+    session: &SessionId,
+    events: &dyn EventSink,
+    transcript_path: &Path,
+    message_delta_log_path: &Path,
+    values: &[Value],
+    end_offsets: &[u64],
+    streamed_text: Option<&str>,
+    producer_ids: &ProducerIdentities<'_>,
+    tool_observations: Option<&dyn ClaudeToolObservationSink>,
+    hooks: Option<&dyn ClaudeHookObservationSink>,
+    stats: &mut ClaudeForwarderStats,
+    compaction: &mut CompactionSignals,
 ) -> Result<(), NexusError> {
     let records = values
         .iter()
-        .filter_map(parse_transcript_value)
+        .zip(end_offsets.iter().copied())
+        .filter_map(|(value, end_offset)| {
+            parse_transcript_value(value).map(|record| (record, end_offset))
+        })
         .collect::<Vec<_>>();
     let mut index = 0;
     while index < records.len() {
-        let message_id = records[index].assistant_message_id.as_deref();
+        let message_id = records[index].0.assistant_message_id.as_deref();
         let mut end = index + 1;
         if let Some(message_id) = message_id {
             while end < records.len()
-                && records[end].assistant_message_id.as_deref() == Some(message_id)
+                && records[end].0.assistant_message_id.as_deref() == Some(message_id)
             {
                 end += 1;
             }
@@ -606,7 +2274,7 @@ async fn emit_transcript_records(
         let group = &records[index..end];
         let text = group
             .iter()
-            .map(|record| concat_assistant_text(&record.assistant_text))
+            .map(|(record, _)| concat_assistant_text(&record.assistant_text))
             .collect::<String>();
         // Claude 2.1 gives MessageDisplay and transcript records unrelated ids. The native
         // streams are append-only and this forwarder is serialized per runtime, so one completed
@@ -618,22 +2286,54 @@ async fn emit_transcript_records(
                 || Some(text.as_str()) == streamed_text
         };
         if !text.is_empty() && !suppressed {
-            emit_claude_event(session, events, text_event(&text)).await;
+            emit_claude_event(
+                session,
+                events,
+                text_event_with_item_id(text.as_str(), message_id),
+            )
+            .await;
             stats.text_events += 1;
+            record_transcript_fallback_text(session, message_delta_log_path, message_id, &text);
         }
-        for record in group {
-            publish_tool_observations(session, tool_observations, &record.tool_updates);
-            emit_tool_updates(session, events, &record.tool_updates, stats).await;
-            if let Some(compaction) = &record.compaction {
-                emit_claude_event(session, events, compaction_event(compaction)).await;
-                stats.compaction_events += 1;
+        for (record, end_offset) in group {
+            let admitted_updates =
+                filter_admitted_tool_updates(session, transcript_path, &record.tool_updates);
+            publish_tool_observations(session, tool_observations, &admitted_updates);
+            emit_tool_updates(session, events, &admitted_updates, stats).await;
+            if let Some(marker) = record.compaction.as_ref() {
+                match marker.phase {
+                    CompactionPhase::Boundary => compaction
+                        .transcript
+                        .push(TranscriptCompactionSignal::End(marker.clone())),
+                    CompactionPhase::CommandOutput => {
+                        if let (Some(hooks), Some(root), Some(summary)) = (
+                            hooks,
+                            record.session_id.as_deref(),
+                            marker.summary.as_deref(),
+                        ) {
+                            hooks.observe_local_command_output(
+                                root,
+                                summary,
+                                marker.at_ms.and_then(|ms| i64::try_from(ms).ok()),
+                                Some(*end_offset),
+                            );
+                        }
+                        compaction
+                            .transcript
+                            .push(TranscriptCompactionSignal::Output {
+                                detail: marker.summary.clone(),
+                                at_ms: marker.at_ms,
+                            });
+                    }
+                    CompactionPhase::Pre | CompactionPhase::Post | CompactionPhase::Transcript => {}
+                }
             }
         }
         // A thinking-only assistant row is not a turn boundary. Claude writes the visible text
         // record with the same model message id later; Stop remains authoritative for streamed
         // completions, while unmatched transcript-only text retains one fallback boundary.
         if !suppressed && (!text.is_empty() || message_id.is_none()) {
-            if let Some(boundary) = group.iter().find_map(|record| record.boundary.as_ref()) {
+            if let Some(boundary) = group.iter().find_map(|(record, _)| record.boundary.as_ref()) {
                 emit_claude_event(session, events, turn_boundary_event(boundary)).await;
                 stats.turn_end_events += 1;
             }
@@ -643,7 +2343,7 @@ async fn emit_transcript_records(
     Ok(())
 }
 
-async fn emit_hook_user_inputs(
+async fn emit_hook_prefix(
     session: &SessionId,
     events: &dyn EventSink,
     values: &[Value],
@@ -659,6 +2359,7 @@ async fn emit_hook_user_inputs(
             if let Some(hooks) = hooks {
                 if hooks.accept_input(provenance).await {
                     stats.user_input_events += 1;
+                    emit_record_lifecycle(session, events, &record, stats).await;
                     continue;
                 }
             }
@@ -670,6 +2371,7 @@ async fn emit_hook_user_inputs(
             .await;
             stats.user_input_events += 1;
         }
+        emit_record_lifecycle(session, events, &record, stats).await;
     }
 }
 
@@ -704,9 +2406,32 @@ async fn emit_record_lifecycle(
         emit_claude_event(session, events, turn_boundary_event(boundary)).await;
         stats.turn_end_events += 1;
     }
-    if let Some(compaction) = &record.compaction {
-        emit_claude_event(session, events, compaction_event(compaction)).await;
-        stats.compaction_events += 1;
+}
+
+fn record_hook_compaction_signals(values: &[Value], compaction: &mut CompactionSignals) {
+    for record in values.iter().filter_map(parse_transcript_value) {
+        // T-395: preserve log order for settlement against the transcript at the end of the pass.
+        if let Some(marker) = &record.compaction {
+            match marker.phase {
+                CompactionPhase::Pre => compaction.hook.push(HookCompactionSignal::Start {
+                    trigger: marker.trigger.clone(),
+                    at: record.hook_at_ms,
+                }),
+                CompactionPhase::Post | CompactionPhase::Boundary => {
+                    compaction.hook.push(HookCompactionSignal::End {
+                        marker: marker.clone(),
+                        at: record.hook_at_ms,
+                    });
+                }
+                CompactionPhase::Transcript | CompactionPhase::CommandOutput => {}
+            }
+        }
+        // The next prompt, or the turn stopping, ends any episode that never recorded its end.
+        if record.user_prompt.is_some() || record.boundary.is_some() {
+            compaction.hook.push(HookCompactionSignal::Clear {
+                at: record.hook_at_ms,
+            });
+        }
     }
 }
 
@@ -775,7 +2500,10 @@ fn child_events_for(record: &TranscriptRecord, value: &Value) -> Vec<ClaudeNativ
     }
     let text = concat_assistant_text(&record.assistant_text);
     if !text.is_empty() {
-        out.push(text_event(text));
+        out.push(text_event_with_item_id(
+            text,
+            record.assistant_message_id.as_deref(),
+        ));
     }
     for update in &record.tool_updates {
         out.push(tool_event(update));
@@ -1519,79 +3247,466 @@ fn cursor(state: Option<&ClaudeRuntimeState>, kind: CursorKind) -> i64 {
     }
 }
 
-fn read_new_json_values(path: &Path, cursor: i64) -> Result<(Vec<Value>, i64), NexusError> {
-    let read = read_json_records(path, cursor)?;
-    Ok((
-        read.values.into_iter().map(|(value, _)| value).collect(),
-        read.cursor,
-    ))
-}
-
-struct JsonRecords {
-    values: Vec<(Value, u64)>,
+struct JsonRead {
+    values: Vec<(Value, u64, u64)>,
     cursor: i64,
     file_len: Option<u64>,
+    file_id: Option<String>,
+    reset: bool,
     complete: bool,
-    source: Option<ClaudeTranscriptRead>,
 }
 
-fn read_json_records(path: &Path, cursor: i64) -> Result<JsonRecords, NexusError> {
-    let source = match ClaudeTranscriptRead::open(path) {
-        Ok(source) => source,
+struct TranscriptJsonRead {
+    values: Vec<(Value, u64)>,
+    cursor: i64,
+    source: Option<ClaudeTranscriptRead>,
+    file_id: Option<String>,
+    file_len: u64,
+    reset: bool,
+    unchanged: bool,
+    /// EOF for the transcript cursor, independent of the model observation floor.
+    display_complete: bool,
+    complete: bool,
+}
+
+enum BridgeJsonLog<'a> {
+    Hooks(Option<&'a ForwarderPassProbe>),
+    MessageDisplay,
+}
+
+fn read_json_records_bounded(
+    path: &Path,
+    start_cursor: i64,
+    stored_file_id: Option<&str>,
+    log: BridgeJsonLog<'_>,
+) -> Result<JsonRead, NexusError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(JsonRecords {
+            return Ok(JsonRead {
                 values: Vec::new(),
-                cursor: cursor.max(0),
+                cursor: start_cursor.max(0),
                 file_len: None,
+                file_id: None,
+                reset: false,
                 complete: false,
-                source: None,
             });
         }
         Err(e) => {
             return Err(NexusError::Internal(format!(
-                "read claude native bridge file {}: {e}",
+                "stat claude native bridge file {}: {e}",
                 path.display()
             )));
         }
     };
-    let bytes = source.bytes();
-    let start = usize::try_from(cursor.max(0))
-        .ok()
-        .map(|idx| idx.min(bytes.len()))
-        .unwrap_or(0);
-    let mut values = Vec::new();
-    let mut consumed = 0;
-    let mut complete = cursor.max(0) as u64 <= bytes.len() as u64;
-    let mut stream = serde_json::Deserializer::from_slice(&bytes[start..]).into_iter::<Value>();
-    while let Some(next) = stream.next() {
-        match next {
-            Ok(value) => {
-                consumed = stream.byte_offset();
-                values.push((value, (start + consumed) as u64));
-            }
-            Err(_) => {
-                complete = false;
-                break;
-            }
-        }
+    if !meta.file_type().is_file() {
+        return Err(NexusError::Internal(format!(
+            "refusing non-regular claude native bridge file {}",
+            path.display()
+        )));
     }
-    Ok(JsonRecords {
+    let current_file_id = file_identity(&meta);
+    let file_len = meta.len();
+    let start_u64 = u64::try_from(start_cursor.max(0)).unwrap_or(0);
+    let replaced_or_truncated =
+        stored_file_id.is_some_and(|id| id != current_file_id) || file_len < start_u64;
+    let effective_start = if replaced_or_truncated { 0 } else { start_u64 };
+    let hook_prefix_remaining = match log {
+        BridgeJsonLog::Hooks(probe) => {
+            if let Some(probe) = probe {
+                (probe.on_point)(ForwarderPassPoint::HookPrefixCaptured);
+            }
+            Some(file_len.saturating_sub(effective_start))
+        }
+        BridgeJsonLog::MessageDisplay => None,
+    };
+
+    // Fast metadata skip: unchanged file at EOF requires zero read/parse work.
+    if !replaced_or_truncated && effective_start >= file_len {
+        return Ok(JsonRead {
+            values: Vec::new(),
+            cursor: i64::try_from(file_len).unwrap_or(start_cursor),
+            file_len: Some(file_len),
+            file_id: Some(current_file_id),
+            reset: false,
+            complete: true,
+        });
+    }
+
+    // Keep the captured hook prefix even when retrying with the single-record byte ceiling.
+    let read_slice = |limit: usize| {
+        let limit =
+            hook_prefix_remaining.map_or(limit, |remaining| remaining.min(limit as u64) as usize);
+        read_bounded_slice(path, effective_start, limit)
+    };
+    let bytes = read_slice(MAX_HOOK_BYTES_PER_PASS)?;
+    let (mut values, mut consumed, mut complete) =
+        parse_json_stream_bounded_with_spans(&bytes, effective_start, MAX_HOOK_RECORDS_PER_PASS);
+    if values.is_empty() && !complete && bytes.len() >= MAX_HOOK_BYTES_PER_PASS {
+        let wider = read_slice(MAX_SINGLE_RECORD_BYTES)?;
+        let (v, c, done) = parse_json_stream_bounded_with_spans(&wider, effective_start, 1);
+        values = v;
+        consumed = c;
+        complete = done && effective_start + consumed as u64 >= file_len;
+    } else {
+        complete = complete && effective_start + consumed as u64 >= file_len;
+    }
+
+    Ok(JsonRead {
         values,
-        cursor: start as i64 + consumed as i64,
-        file_len: Some(bytes.len() as u64),
+        cursor: i64::try_from(effective_start + consumed as u64).unwrap_or(start_cursor),
+        file_len: Some(file_len),
+        file_id: Some(current_file_id),
+        reset: replaced_or_truncated,
         complete,
-        source: Some(source),
     })
 }
 
-fn transcript_end_offset(path: &Path) -> Result<i64, NexusError> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(i64::try_from(metadata.len()).unwrap_or(i64::MAX)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+#[allow(clippy::too_many_arguments)]
+fn read_transcript_records_bounded(
+    path: &Path,
+    start_cursor: i64,
+    stored_file_id: Option<&str>,
+    model_byte_floor: Option<u64>,
+    has_model_observer: bool,
+    max_bytes: usize,
+    max_records: usize,
+) -> Result<TranscriptJsonRead, NexusError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TranscriptJsonRead {
+                values: Vec::new(),
+                cursor: start_cursor.max(0),
+                source: None,
+                file_id: None,
+                file_len: 0,
+                reset: false,
+                unchanged: false,
+                display_complete: false,
+                complete: false,
+            });
+        }
+        Err(e) => {
+            return Err(NexusError::Internal(format!(
+                "stat claude transcript file {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(NexusError::Internal(format!(
+            "refusing non-regular claude transcript file {}",
+            path.display()
+        )));
+    }
+    let current_file_id = file_identity(&meta);
+    let file_len = meta.len();
+    let start_u64 = u64::try_from(start_cursor.max(0)).unwrap_or(0);
+    let replaced_or_truncated =
+        stored_file_id.is_some_and(|id| id != current_file_id) || file_len < start_u64;
+
+    // A replaced or truncated transcript resyncs display to the new EOF so historical content is
+    // not replayed, while returning the new OS handle so model reporting revokes authority.
+    if replaced_or_truncated {
+        let source = ClaudeTranscriptRead::open_tail(path, file_len, 0).map_err(|e| {
+            NexusError::Internal(format!(
+                "read claude native bridge file {}: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(TranscriptJsonRead {
+            values: Vec::new(),
+            cursor: i64::try_from(file_len).unwrap_or(start_cursor),
+            source: Some(source),
+            file_id: Some(current_file_id),
+            file_len,
+            reset: true,
+            unchanged: false,
+            display_complete: true,
+            complete: true,
+        });
+    }
+
+    let effective_start = start_u64;
+    let model_needs_read = has_model_observer
+        && match model_byte_floor {
+            Some(floor) => floor < file_len,
+            None => file_len > 0 && effective_start == 0,
+        };
+    if effective_start >= file_len && !model_needs_read {
+        return Ok(TranscriptJsonRead {
+            values: Vec::new(),
+            cursor: i64::try_from(file_len).unwrap_or(start_cursor),
+            source: None,
+            file_id: Some(current_file_id),
+            file_len,
+            reset: false,
+            unchanged: true,
+            display_complete: true,
+            complete: true,
+        });
+    }
+
+    let display_needs_read = effective_start < file_len;
+    let mut display_source: Option<ClaudeTranscriptRead> = None;
+    let (mut values, mut consumed, mut display_complete) = (Vec::new(), 0usize, true);
+    if display_needs_read {
+        let mut read =
+            ClaudeTranscriptRead::open_tail(path, effective_start, max_bytes).map_err(|e| {
+                NexusError::Internal(format!(
+                    "read claude native bridge file {}: {e}",
+                    path.display()
+                ))
+            })?;
+        let (v, c, done) = parse_json_stream_bounded(read.bytes(), effective_start, max_records);
+        values = v;
+        consumed = c;
+        display_complete = done;
+        if values.is_empty()
+            && !display_complete
+            && read.bytes().len() >= max_bytes
+            && max_bytes < MAX_SINGLE_RECORD_BYTES
+        {
+            read = ClaudeTranscriptRead::open_tail(path, effective_start, MAX_SINGLE_RECORD_BYTES)
+                .map_err(|e| {
+                    NexusError::Internal(format!(
+                        "read claude native bridge file {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            let (v, c, done) = parse_json_stream_bounded(read.bytes(), effective_start, 1);
+            values = v;
+            consumed = c;
+            display_complete = done && effective_start + consumed as u64 >= read.file_len();
+        } else {
+            display_complete =
+                display_complete && effective_start + consumed as u64 >= read.file_len();
+        }
+        display_source = Some(read);
+    }
+
+    // Model scanning progresses independently from display so a lagging model floor can never pin
+    // the display cursor at a bounded read-page boundary, while still reusing `display_source` in
+    // the common steady state when both start at the same offset.
+    let (model_source, model_complete) = if !has_model_observer {
+        (None, display_complete)
+    } else if let Some(floor) = model_byte_floor {
+        if floor >= file_len {
+            (None, true)
+        } else if display_source
+            .as_ref()
+            .is_some_and(|src| src.start_offset() <= floor && src.len() >= floor)
+        {
+            let src = display_source.take().unwrap();
+            let done = src.scanned_end() >= src.file_len();
+            (Some(src), done)
+        } else {
+            let mut src = ClaudeTranscriptRead::open_tail(path, floor, max_bytes).map_err(|e| {
+                NexusError::Internal(format!(
+                    "read claude native bridge file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if src.scanned_end() <= floor
+                && src.bytes().len() >= max_bytes
+                && max_bytes < MAX_SINGLE_RECORD_BYTES
+            {
+                src = ClaudeTranscriptRead::open_tail(path, floor, MAX_SINGLE_RECORD_BYTES)
+                    .map_err(|e| {
+                        NexusError::Internal(format!(
+                            "read claude native bridge file {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+            }
+            let done = src.scanned_end() >= src.file_len();
+            (Some(src), done)
+        }
+    } else if let Some(src) = display_source.take() {
+        (Some(src), display_complete)
+    } else if model_needs_read {
+        let src = ClaudeTranscriptRead::open_tail(path, 0, max_bytes).map_err(|e| {
+            NexusError::Internal(format!(
+                "read claude native bridge file {}: {e}",
+                path.display()
+            ))
+        })?;
+        let done = src.scanned_end() >= src.file_len();
+        (Some(src), done)
+    } else {
+        (None, display_complete)
+    };
+
+    Ok(TranscriptJsonRead {
+        values,
+        cursor: i64::try_from(effective_start + consumed as u64).unwrap_or(start_cursor),
+        source: model_source,
+        file_id: Some(current_file_id),
+        file_len,
+        reset: false,
+        unchanged: false,
+        display_complete,
+        complete: display_complete && model_complete,
+    })
+}
+
+/// Bounded tail scan of `hooks.jsonl` used only during missing-transcript repair or disowned-batch
+/// recovery so large historical hook logs are never read in full.
+fn read_json_values_tail_scan(path: &Path) -> Result<Vec<Value>, NexusError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(NexusError::Internal(format!(
+                "stat claude native bridge file {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(Vec::new());
+    }
+    let file_len = meta.len();
+    let window = MAX_SINGLE_RECORD_BYTES as u64;
+    let start = file_len.saturating_sub(window);
+    let bytes = read_bounded_slice(path, start, MAX_SINGLE_RECORD_BYTES)?;
+    let slice = if start > 0 {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(nl) => &bytes[nl + 1..],
+            None => &bytes[..],
+        }
+    } else {
+        &bytes[..]
+    };
+    let (values, _, _) = parse_json_stream_bounded(slice, start, usize::MAX);
+    Ok(values.into_iter().map(|(v, _)| v).collect())
+}
+
+fn read_bounded_slice(path: &Path, start: u64, max_bytes: usize) -> Result<Vec<u8>, NexusError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        NexusError::Internal(format!(
+            "open claude native bridge file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).map_err(|e| {
+            NexusError::Internal(format!(
+                "seek claude native bridge file {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            NexusError::Internal(format!(
+                "read claude native bridge file {}: {e}",
+                path.display()
+            ))
+        })?;
+    Ok(buf)
+}
+
+fn parse_json_stream_bounded(
+    slice: &[u8],
+    base_offset: u64,
+    max_records: usize,
+) -> (Vec<(Value, u64)>, usize, bool) {
+    let (spans, consumed, complete) =
+        parse_json_stream_bounded_with_spans(slice, base_offset, max_records);
+    let values = spans
+        .into_iter()
+        .map(|(value, _, end_offset)| (value, end_offset))
+        .collect();
+    (values, consumed, complete)
+}
+
+fn parse_json_stream_bounded_with_spans(
+    slice: &[u8],
+    base_offset: u64,
+    max_records: usize,
+) -> (Vec<(Value, u64, u64)>, usize, bool) {
+    let mut values = Vec::new();
+    let mut consumed = 0usize;
+    let mut subslice_base = 0usize;
+    let mut stream = serde_json::Deserializer::from_slice(slice).into_iter::<Value>();
+    while values.len() < max_records {
+        let mut record_start = consumed;
+        while record_start < slice.len() && slice[record_start].is_ascii_whitespace() {
+            record_start += 1;
+        }
+        let Some(item) = stream.next() else {
+            while consumed < slice.len() && slice[consumed].is_ascii_whitespace() {
+                consumed += 1;
+            }
+            return (values, consumed, true);
+        };
+        match item {
+            Ok(value) => {
+                consumed = subslice_base + stream.byte_offset();
+                values.push((
+                    value,
+                    base_offset + record_start as u64,
+                    base_offset + consumed as u64,
+                ));
+            }
+            Err(error) if error.is_eof() => {
+                return (values, consumed, false);
+            }
+            Err(_) => {
+                if let Some(nl) = slice[consumed..].iter().position(|&b| b == b'\n') {
+                    consumed += nl + 1;
+                    subslice_base = consumed;
+                    stream = serde_json::Deserializer::from_slice(&slice[subslice_base..])
+                        .into_iter::<Value>();
+                } else {
+                    return (values, consumed, false);
+                }
+            }
+        }
+    }
+    while consumed < slice.len() && slice[consumed].is_ascii_whitespace() {
+        consumed += 1;
+    }
+    (values, consumed, consumed >= slice.len())
+}
+
+fn file_end_offset_and_id(path: &Path) -> Result<(i64, Option<String>), NexusError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok((
+            i64::try_from(meta.len()).unwrap_or(i64::MAX),
+            Some(file_identity(&meta)),
+        )),
+        Ok(_) => Ok((0, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, None)),
         Err(e) => Err(NexusError::Internal(format!(
-            "stat claude transcript file {}: {e}",
+            "stat claude file {}: {e}",
             path.display()
         ))),
+    }
+}
+
+/// Stable file identity used to detect inode replacement across forwarder passes.
+pub fn file_identity(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("unix:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("generic:{:?}", meta.created().ok())
     }
 }
 

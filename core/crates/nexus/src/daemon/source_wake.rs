@@ -21,6 +21,9 @@ impl AppState {
         message_id: &MessageId,
         deliveries: Vec<SourceDeliveryRef>,
     ) {
+        if self.is_startup_revive_degraded() {
+            return;
+        }
         let mut wakes = tokio::task::JoinSet::new();
         for delivery in deliveries {
             let this = self.clone();
@@ -137,6 +140,16 @@ impl AppState {
         };
 
         if let Err(error) = revived {
+            if self
+                .is_operator_stopped_revive_error(
+                    &error,
+                    &row.session_id.0,
+                    row.agent_id.as_deref(),
+                )
+                .await
+            {
+                return;
+            }
             self.record_revive_failure_or_terminalize(
                 Some(message_id),
                 &delivery.recipient_session,

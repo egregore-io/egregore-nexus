@@ -79,8 +79,8 @@ pub fn harness_command_with_identity(
     // injected `<nexus-batch>` is not processed and `stream_events` stays empty.
     // These flags make a fresh-cwd launch process input non-interactively, mirroring how
     // the headless SDK launch already runs un-gated.
-    match program {
-        "claude" => {
+    match harness_kind_for_command(program, identity.agent) {
+        Some("claude") => {
             for a in nexus_harness_claude::headed_pty_args_with_identity(
                 identity.name,
                 identity.project,
@@ -95,7 +95,7 @@ pub fn harness_command_with_identity(
             // workspace-trust dialog) so an interactive PTY launch in an untrusted fresh cwd starts
             // processing immediately. Both are accepted by claude 2.1.191 (verified via --help).
         }
-        "codex" => {
+        Some("codex") => {
             for a in nexus_harness_codex::headed_pty_args_with_identity(
                 identity.name,
                 identity.project,
@@ -106,14 +106,14 @@ pub fn harness_command_with_identity(
                 cmd.arg(a);
             }
         }
-        "opencode" => {
+        Some("opencode") => {
             // opencode: BARE `opencode` — its `nexus-bus` MCP comes from OpenCode config outside
             // this argv (`OPENCODE_CONFIG_CONTENT` for headless ACP, project config for headed
             // compatibility). opencode does NOT accept claude's `--mcp-config` (it would
             // usage-error on the unknown flag), so we pass NO MCP flag here. No `-c`/TOML override
             // either — that's a codex-ism.
         }
-        "hermes" => {
+        Some("hermes") => {
             // hermes headed runs the gateway, not the old Ink/CLI TUI. Nexus installs a launch-local
             // plugin/platform into an isolated HERMES_HOME and drives delivery/streaming over that
             // gateway bridge, so there is no tmux typing and no ~/.hermes mutation.
@@ -129,11 +129,33 @@ pub fn harness_command_with_identity(
     cmd
 }
 
+fn harness_kind_for_command<'a>(program: &'a str, identity_agent: &'a str) -> Option<&'a str> {
+    if matches!(
+        identity_agent,
+        "claude" | "codex" | "opencode" | "hermes" | "agy"
+    ) {
+        return Some(identity_agent);
+    }
+    let file_name = std::path::Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    match stem {
+        "claude" | "codex" | "opencode" | "hermes" | "agy" => Some(stem),
+        _ => None,
+    }
+}
+
 /// Build the headed TUI for a running Codex app-server session.
 ///
 /// Produces: `codex --remote unix://<sock> --dangerously-bypass-approvals-and-sandbox
-/// --dangerously-bypass-hook-trust -c check_for_update_on_startup=false`
-/// with an optional `-C <cwd>` workspace override applied to the command.
+/// --dangerously-bypass-hook-trust -c check_for_update_on_startup=false` with an optional
+/// `-C <cwd>` workspace override applied to the command. The approval/sandbox bypass is omitted
+/// when the user owns the Codex policy (T-473).
 ///
 /// This connects a FRESH codex TUI to the shared app-server "brain" over the unix socket — a
 /// NORMAL codex boot (no `resume`, no pre-created thread). We deliberately do NOT `resume <thread>`:
@@ -143,8 +165,10 @@ pub fn harness_command_with_identity(
 /// rollout) and binds its forwarder/inject to it for the web console.
 ///
 /// `--remote` is a top-level flag ("Connect the TUI to a remote app server endpoint", verified via
-/// `codex --help`). The approval/sandbox bypass mirrors the prior headed-codex behaviour so the
-/// agent's tool calls don't block on approval prompts. The hook-trust bypass remains available for
+/// `codex --help`). Without an explicit user policy the approval/sandbox bypass mirrors the prior
+/// headed-codex behaviour so the agent's tool calls don't block on approval prompts; a policy the
+/// user set in their Codex config or launch args is kept, and the approvals it raises reach the
+/// operator through the app-server bridge. The hook-trust bypass remains available for
 /// operator-owned hooks, while daemon-owned app-server launches avoid installing a redundant Nexus
 /// registration hook. The update override prevents a startup modal from hiding the live session.
 pub fn codex_remote_command(sock: &str, cwd: Option<&str>) -> CommandBuilder {

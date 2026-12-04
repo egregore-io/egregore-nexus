@@ -36,7 +36,13 @@ mod tests {
 
     #[test]
     fn presence_roundtrips_through_strings() {
-        for p in [Presence::Online, Presence::Busy, Presence::Offline] {
+        for p in [
+            Presence::Online,
+            Presence::Busy,
+            Presence::Offline,
+            Presence::NeedsSetup,
+            Presence::NotResponding,
+        ] {
             assert_eq!(
                 presence_from_str(Some(nexus_common::presence::presence_token(p))),
                 p

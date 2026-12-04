@@ -1,0 +1,632 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
+use nexus_agent::{Adapter, AdapterRegistry};
+use nexus_contracts::model_report::{
+    ModelEvidenceValue, ModelObservationSink, ModelProfileIdentity, NativeModelUpdate,
+};
+use nexus_contracts::telemetry::{NativeTelemetryUpdate, NativeTelemetryValue, TokenUsageScope};
+use nexus_contracts::{AgentUpdateKind, HarnessId, TurnState};
+use nexus_harness_antigravity::{AntigravityAdapter, HARNESS_ID, STRIPPED_AMBIENT_API_KEYS};
+use serde_json::{json, Value};
+
+const AGY_1_5_14_INITIALIZE: &str = include_str!("fixtures/agy-1.5.14/acp_initialize.json");
+const AGY_1_5_14_SESSION_NEW: &str = include_str!("fixtures/agy-1.5.14/acp_session_new.json");
+const AGY_1_5_14_SESSION_PROMPT: &str = include_str!("fixtures/agy-1.5.14/acp_session_prompt.json");
+const AGY_1_5_14_USAGE_UPDATES: &str = include_str!("fixtures/agy-1.5.14/acp_usage_updates.json");
+const AGY_1_5_14_SESSION_RESUME: &str = include_str!("fixtures/agy-1.5.14/acp_session_resume.json");
+const AGY_1_5_14_SESSION_ID: &str = "c5c16e7f-d7eb-4d67-9805-1904d1be62ca";
+
+struct RecordingSink {
+    identity: ModelProfileIdentity,
+    root: Mutex<Option<String>>,
+    models: Mutex<Vec<NativeModelUpdate>>,
+    telemetry: Mutex<Vec<NativeTelemetryUpdate>>,
+}
+
+impl RecordingSink {
+    fn new(identity: ModelProfileIdentity) -> Self {
+        Self {
+            identity,
+            root: Mutex::new(None),
+            models: Mutex::new(Vec::new()),
+            telemetry: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ModelObservationSink for RecordingSink {
+    fn accepts_profile(&self, profile: &ModelProfileIdentity) -> bool {
+        self.identity.matches(profile)
+    }
+
+    fn bind_native_root(&self, root: &str) -> bool {
+        let mut current = self.root.lock().unwrap();
+        if let Some(existing) = current.as_ref() {
+            existing == root
+        } else {
+            *current = Some(root.into());
+            true
+        }
+    }
+
+    fn observe(&self, update: NativeModelUpdate) -> bool {
+        if self.root.lock().unwrap().as_deref() != Some(&update.native_session_id) {
+            return false;
+        }
+        self.models.lock().unwrap().push(update);
+        true
+    }
+
+    fn observe_telemetry(&self, update: NativeTelemetryUpdate) -> bool {
+        let session_id = match &update {
+            NativeTelemetryUpdate::Usage {
+                native_session_id, ..
+            }
+            | NativeTelemetryUpdate::Context {
+                native_session_id, ..
+            }
+            | NativeTelemetryUpdate::Quota {
+                native_session_id, ..
+            } => native_session_id.as_str(),
+        };
+        if self.root.lock().unwrap().as_deref() != Some(session_id) {
+            return false;
+        }
+        self.telemetry.lock().unwrap().push(update);
+        true
+    }
+
+    fn revoke(&self) {}
+}
+
+fn observed_adapter(
+    profile: nexus_agent::adapter::AdapterModelReportingProfile,
+    command: HarnessCommand,
+    sink: Arc<RecordingSink>,
+) -> Arc<dyn Adapter> {
+    let id = HarnessId::new(HARNESS_ID).expect("valid harness id");
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &id,
+        Arc::new(move |ctx| {
+            Arc::new(AntigravityAdapter::with_command_and_context(
+                command.clone(),
+                ctx,
+            )) as Arc<dyn Adapter>
+        }),
+        profile,
+    );
+    registry
+        .select(&id)
+        .expect("registered")
+        .instantiate_observed(LaunchCtx::default(), sink)
+        .expect("observed instantiation")
+}
+
+fn fake_command(extra_env: Vec<(String, String)>) -> HarnessCommand {
+    HarnessCommand {
+        program: env!("CARGO_BIN_EXE_fake_antigravity_acp_agent").into(),
+        env: extra_env,
+        ..Default::default()
+    }
+}
+
+fn usage_update_params_json() -> String {
+    let envelopes: Vec<Value> =
+        serde_json::from_str(AGY_1_5_14_USAGE_UPDATES).expect("valid agy 1.5.14 usage updates");
+    let params: Vec<Value> = envelopes
+        .into_iter()
+        .map(|envelope| envelope["params"].clone())
+        .collect();
+    serde_json::to_string(&params).expect("serialize params")
+}
+
+#[test]
+fn new_adapter_sets_auto_update_off_and_strips_ambient_api_keys() {
+    let adapter = AntigravityAdapter::new(LaunchCtx {
+        cwd: Some("/tmp/agy-test".into()),
+        env: vec![("NEXUS_NAME".into(), "ag1".into())],
+        ..Default::default()
+    });
+    let cmd = adapter.command();
+    assert_eq!(cmd.args, vec!["acp"]);
+    assert_eq!(cmd.cwd.as_deref(), Some("/tmp/agy-test"));
+    assert!(
+        cmd.env
+            .iter()
+            .any(|(k, v)| k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v == "1"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE=1 must be set by default"
+    );
+    assert!(
+        cmd.env.iter().any(|(k, v)| k == "NEXUS_NAME" && v == "ag1"),
+        "launch identity env must be preserved"
+    );
+    for key in STRIPPED_AMBIENT_API_KEYS {
+        assert!(
+            adapter.stripped_env().iter().any(|k| k == key),
+            "ambient key {key} must be stripped by default"
+        );
+    }
+}
+
+#[test]
+fn explicit_api_key_in_launch_ctx_is_not_stripped() {
+    let adapter = AntigravityAdapter::new(LaunchCtx {
+        env: vec![
+            ("GEMINI_API_KEY".into(), "explicit-key".into()),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "0".into()),
+        ],
+        ..Default::default()
+    });
+    let cmd = adapter.command();
+    assert!(
+        !adapter.stripped_env().iter().any(|k| k == "GEMINI_API_KEY"),
+        "explicitly supplied GEMINI_API_KEY must not be stripped"
+    );
+    assert!(
+        adapter.stripped_env().iter().any(|k| k == "GOOGLE_API_KEY"),
+        "unspecified GOOGLE_API_KEY must still be stripped"
+    );
+    assert_eq!(
+        cmd.env
+            .iter()
+            .filter(|(k, _)| k == "AGY_CLI_DISABLE_AUTO_UPDATE")
+            .count(),
+        1,
+        "explicit AGY_CLI_DISABLE_AUTO_UPDATE must not be duplicated"
+    );
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "AGY_CLI_DISABLE_AUTO_UPDATE" && v == "0"));
+}
+
+#[tokio::test]
+async fn open_inject_and_stream_completes_turn_and_reports_configured_model() {
+    let profile = AntigravityAdapter::model_reporting_profile();
+    let sink = Arc::new(RecordingSink::new(profile.identity().clone()));
+
+    let adapter = observed_adapter(
+        profile,
+        fake_command(vec![
+            (
+                "FAKE_ACP_RAW_INITIALIZE".into(),
+                AGY_1_5_14_INITIALIZE.into(),
+            ),
+            ("FAKE_ACP_RAW_NEW".into(), AGY_1_5_14_SESSION_NEW.into()),
+            ("FAKE_ACP_REPLY".into(), "bare".into()),
+            ("FAKE_ACP_REPLY_BODY".into(), "pong".into()),
+        ]),
+        sink.clone(),
+    );
+
+    adapter.open_session().await.expect("open_session");
+    assert_eq!(
+        adapter.acp_session_id().await.as_deref(),
+        Some(AGY_1_5_14_SESSION_ID)
+    );
+
+    adapter.inject("ping".into()).await.expect("inject");
+    assert_eq!(adapter.observe_turn().state, TurnState::VerifiedIdle);
+
+    let text: String = adapter
+        .stream_updates()
+        .await
+        .expect("stream_updates")
+        .into_iter()
+        .filter(|e| e.kind == AgentUpdateKind::Text)
+        .filter_map(|e| {
+            e.data
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    adapter.kill().await;
+
+    assert_eq!(text, "pong");
+    let models = sink.models.lock().unwrap();
+    assert_eq!(
+        models.len(),
+        1,
+        "model observation expected from captured agy 1.5.14 session/new"
+    );
+    assert_eq!(models[0].native_session_id, AGY_1_5_14_SESSION_ID);
+    assert!(
+        matches!(&models[0].value, ModelEvidenceValue::Observed(obs) if obs.model_id == "gemini-4-neon" && obs.source.as_str() == "antigravity.acp.config_options"),
+        "expected observed gemini-4-neon from agy 1.5.14 fixture, got {:?}",
+        models[0].value
+    );
+}
+
+#[tokio::test]
+async fn open_inject_reports_model_usage_and_context_from_real_agy_1_5_14_fixtures() {
+    let profile = AntigravityAdapter::model_reporting_profile();
+    let sink = Arc::new(RecordingSink::new(profile.identity().clone()));
+
+    let adapter = observed_adapter(
+        profile,
+        fake_command(vec![
+            (
+                "FAKE_ACP_RAW_INITIALIZE".into(),
+                AGY_1_5_14_INITIALIZE.into(),
+            ),
+            ("FAKE_ACP_RAW_NEW".into(), AGY_1_5_14_SESSION_NEW.into()),
+            (
+                "FAKE_ACP_RAW_PROMPT".into(),
+                AGY_1_5_14_SESSION_PROMPT.into(),
+            ),
+            (
+                "FAKE_ACP_RAW_MODEL_UPDATES".into(),
+                usage_update_params_json(),
+            ),
+        ]),
+        sink.clone(),
+    );
+
+    adapter.open_session().await.expect("open_session");
+    adapter
+        .inject("reply with ok".into())
+        .await
+        .expect("inject");
+    assert_eq!(adapter.observe_turn().state, TurnState::VerifiedIdle);
+    adapter.kill().await;
+
+    let models = sink.models.lock().unwrap();
+    assert_eq!(models.len(), 1);
+    assert!(
+        matches!(&models[0].value, ModelEvidenceValue::Observed(obs) if obs.model_id == "gemini-4-neon" && obs.source.as_str() == "antigravity.acp.config_options"),
+        "expected configured model from agy 1.5.14 session/new, got {:?}",
+        models[0].value
+    );
+
+    let telemetry = sink.telemetry.lock().unwrap();
+    let mut contexts = Vec::new();
+    let mut usages = Vec::new();
+    for update in telemetry.iter() {
+        match update {
+            NativeTelemetryUpdate::Context {
+                native_session_id,
+                value,
+            } => {
+                assert_eq!(native_session_id, AGY_1_5_14_SESSION_ID);
+                let NativeTelemetryValue::Observed(obs) = value else {
+                    panic!("expected observed context, got {value:?}");
+                };
+                assert_eq!(
+                    obs.metadata.source.as_str(),
+                    nexus_harness_telemetry::ANTIGRAVITY_CONTEXT_SOURCE
+                );
+                contexts.push((
+                    obs.used_tokens.as_ref().map(|v| v.value.get()),
+                    obs.effective_capacity_tokens
+                        .as_ref()
+                        .map(|v| v.value.get()),
+                    obs.remaining_tokens.as_ref().map(|v| v.value.get()),
+                ));
+            }
+            NativeTelemetryUpdate::Usage {
+                native_session_id,
+                value,
+            } => {
+                assert_eq!(native_session_id, AGY_1_5_14_SESSION_ID);
+                let NativeTelemetryValue::Observed(obs) = value else {
+                    panic!("expected observed prompt usage, got {value:?}");
+                };
+                assert_eq!(
+                    obs.metadata.source.as_str(),
+                    nexus_harness_telemetry::ANTIGRAVITY_PROMPT_USAGE_SOURCE
+                );
+                assert_eq!(obs.scope, TokenUsageScope::LastPrompt);
+                usages.push((
+                    obs.input_tokens.map(|v| v.get()),
+                    obs.output_tokens.map(|v| v.get()),
+                    obs.cache_read_tokens.map(|v| v.get()),
+                    obs.cache_write_tokens.map(|v| v.get()),
+                    obs.reasoning_tokens.map(|v| v.get()),
+                    obs.total_tokens.map(|v| v.get()),
+                ));
+            }
+            other => panic!("unexpected telemetry update from agy 1.5.14 fixture: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        contexts,
+        vec![
+            (Some(0), Some(1_048_576), Some(1_048_576)),
+            (Some(8_930), Some(1_048_576), Some(1_039_646)),
+        ],
+        "expected both real agy 1.5.14 usage_update context observations"
+    );
+    assert_eq!(
+        usages,
+        vec![(
+            Some(8_905),
+            Some(25),
+            Some(0),
+            Some(0),
+            Some(21),
+            Some(8_930)
+        )],
+        "expected real agy 1.5.14 LastPrompt usage observation"
+    );
+}
+
+#[tokio::test]
+async fn resume_uses_session_resume_without_replay_and_reports_model() {
+    let profile = AntigravityAdapter::model_reporting_profile();
+    let sink = Arc::new(RecordingSink::new(profile.identity().clone()));
+
+    // FAKE_ACP_FAIL_LOAD=1 proves `AntigravityAdapter::resume` invokes `session/resume` rather
+    // than `session/load`. `AGY_1_5_14_INITIALIZE` advertises `sessionCapabilities.resume: {}`.
+    let adapter = observed_adapter(
+        profile,
+        fake_command(vec![
+            ("FAKE_ACP_FAIL_LOAD".into(), "1".into()),
+            (
+                "FAKE_ACP_RAW_INITIALIZE".into(),
+                AGY_1_5_14_INITIALIZE.into(),
+            ),
+            (
+                "FAKE_ACP_RAW_RESUME".into(),
+                AGY_1_5_14_SESSION_RESUME.into(),
+            ),
+            ("FAKE_ACP_REPLY".into(), "bare".into()),
+            ("FAKE_ACP_REPLY_BODY".into(), "revived-ok".into()),
+        ]),
+        sink.clone(),
+    );
+
+    adapter
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume should succeed via session/resume even when session/load fails");
+    assert_eq!(
+        adapter.acp_session_id().await.as_deref(),
+        Some(AGY_1_5_14_SESSION_ID)
+    );
+    assert!(
+        adapter.stream_updates().await.unwrap().is_empty(),
+        "session/resume must not emit replayed updates"
+    );
+
+    adapter.inject("hello again".into()).await.expect("inject");
+    let text: String = adapter
+        .stream_updates()
+        .await
+        .expect("stream_updates")
+        .into_iter()
+        .filter(|e| e.kind == AgentUpdateKind::Text)
+        .filter_map(|e| {
+            e.data
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    adapter.kill().await;
+
+    assert_eq!(text, "revived-ok");
+    let models = sink.models.lock().unwrap();
+    assert_eq!(
+        models.len(),
+        1,
+        "model observation expected from captured agy 1.5.14 session/resume"
+    );
+    assert_eq!(models[0].native_session_id, AGY_1_5_14_SESSION_ID);
+    assert!(
+        matches!(&models[0].value, ModelEvidenceValue::Observed(obs) if obs.model_id == "gemini-4-neon"),
+        "expected observed gemini-4-neon on resume, got {:?}",
+        models[0].value
+    );
+}
+
+#[tokio::test]
+async fn resume_rejects_foreign_session_id_without_binding_or_advancing_evidence() {
+    let profile = AntigravityAdapter::model_reporting_profile();
+    let sink = Arc::new(RecordingSink::new(profile.identity().clone()));
+    let mut foreign: Value =
+        serde_json::from_str(AGY_1_5_14_SESSION_RESUME).expect("valid agy resume fixture");
+    foreign["sessionId"] = json!("foreign-agy-session");
+
+    let adapter = observed_adapter(
+        profile,
+        fake_command(vec![
+            (
+                "FAKE_ACP_RAW_INITIALIZE".into(),
+                AGY_1_5_14_INITIALIZE.into(),
+            ),
+            ("FAKE_ACP_RAW_RESUME".into(), foreign.to_string()),
+        ]),
+        sink.clone(),
+    );
+
+    let err = adapter
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect_err("foreign sessionId in session/resume reply must be rejected");
+    assert!(
+        err.to_string().contains("certify") || err.to_string().contains("session/resume"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        adapter.acp_session_id().await,
+        None,
+        "failed resume must not bind a session id"
+    );
+    assert_eq!(
+        adapter.observe_turn().state,
+        TurnState::Unknown,
+        "failed resume must not advance turn evidence"
+    );
+    assert_eq!(
+        sink.root.lock().unwrap().as_deref(),
+        None,
+        "failed resume must not bind native metadata root"
+    );
+    assert!(
+        sink.models.lock().unwrap().is_empty(),
+        "failed resume must not publish model observations"
+    );
+    adapter.kill().await;
+}
+
+#[tokio::test]
+async fn resume_refuses_before_dispatch_when_resume_capability_absent() {
+    // Default fake_acp_agent advertises loadSession: true ONLY (no sessionCapabilities.resume).
+    // FAKE_ACP_FAIL_SESSION_RESUME=1 hangs forever if session/resume is actually dispatched.
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![(
+        "FAKE_ACP_FAIL_SESSION_RESUME".into(),
+        "1".into(),
+    )]));
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.resume(AGY_1_5_14_SESSION_ID),
+    )
+    .await
+    .expect("resume refusal must happen before dispatching session/resume");
+    let err = result.expect_err("unadvertised session/resume must fail closed");
+    assert!(
+        err.to_string().contains("not advertised"),
+        "expected unadvertised capability error, got: {err}"
+    );
+    assert_eq!(adapter.acp_session_id().await, None);
+    adapter.kill().await;
+}
+
+#[tokio::test]
+async fn resume_refuses_before_dispatch_when_resume_capability_null_or_malformed() {
+    for capability_payload in [
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {}
+            }
+        }),
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "resume": null }
+            }
+        }),
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "resume": true }
+            }
+        }),
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "resume": "yes" }
+            }
+        }),
+    ] {
+        let adapter = AntigravityAdapter::with_command(fake_command(vec![
+            (
+                "FAKE_ACP_RAW_INITIALIZE".into(),
+                capability_payload.to_string(),
+            ),
+            ("FAKE_ACP_FAIL_SESSION_RESUME".into(), "1".into()),
+        ]));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            adapter.resume(AGY_1_5_14_SESSION_ID),
+        )
+        .await
+        .expect("malformed capability must be refused before dispatching session/resume");
+        let err = result.expect_err("null/malformed sessionCapabilities.resume must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not advertised") || msg.contains("ACP initialize failed"),
+            "expected fail-closed capability refusal for {capability_payload}, got: {msg}"
+        );
+        assert_eq!(adapter.acp_session_id().await, None);
+        adapter.kill().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_failure_falls_back_to_new_session_only_on_same_connection() {
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![
+        ("FAKE_ACP_ADVERTISE_RESUME".into(), "1".into()),
+        ("FAKE_ACP_FAIL_RESUME".into(), "1".into()),
+        ("FAKE_ACP_REPLY".into(), "bare".into()),
+        ("FAKE_ACP_REPLY_BODY".into(), "fresh-ok".into()),
+    ]));
+
+    let err = adapter
+        .resume("stale-agy-session")
+        .await
+        .expect_err("stale resume should fail");
+    assert!(
+        err.to_string().contains("session/resume failed"),
+        "unexpected error: {err}"
+    );
+
+    adapter
+        .new_session_only()
+        .await
+        .expect("new_session_only fallback on same connection should succeed");
+    adapter.inject("hi".into()).await.expect("inject");
+    let text: String = adapter
+        .stream_updates()
+        .await
+        .expect("stream_updates")
+        .into_iter()
+        .filter(|e| e.kind == AgentUpdateKind::Text)
+        .filter_map(|e| {
+            e.data
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    adapter.kill().await;
+
+    assert_eq!(text, "fresh-ok");
+}
+
+#[tokio::test]
+async fn model_configuration_stays_unverified_in_the_antigravity_factory() {
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![
+        (
+            "FAKE_ACP_RAW_INITIALIZE".into(),
+            AGY_1_5_14_INITIALIZE.into(),
+        ),
+        ("FAKE_ACP_RAW_NEW".into(), AGY_1_5_14_SESSION_NEW.into()),
+    ]));
+    assert_eq!(
+        adapter.acp_state().await.unwrap()["reason"],
+        "native_model_configuration_unverified"
+    );
+    adapter.open_session().await.unwrap();
+    let state = adapter.acp_state().await.unwrap();
+    assert_eq!(state["reason"], "native_model_configuration_unverified");
+    let option = state["session"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["category"] == "model")
+        .unwrap();
+    let error = adapter.acp_call("session/set_config_option", json!({
+        "sessionId":AGY_1_5_14_SESSION_ID, "configId":option["id"], "value":option["currentValue"]
+    })).await.unwrap_err();
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.message, "native_model_configuration_unverified");
+    assert_eq!(adapter.acp_state().await.unwrap(), state);
+    adapter.kill().await;
+    assert_eq!(
+        adapter.acp_state().await.unwrap()["reason"],
+        "native_model_configuration_unverified"
+    );
+}

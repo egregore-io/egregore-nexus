@@ -332,6 +332,7 @@ async fn subagent_files_go_to_the_child_lane_and_sidechain_rows_never_reach_the_
     assert_eq!(parent.len(), 1, "{parent:?}");
     assert_eq!(parent[0].0, AgentUpdateKind::Text);
     assert_eq!(parent[0].1["text"], "root says");
+    assert_eq!(parent[0].1["itemId"], "rm1");
     assert_eq!(stats.text_events, 1);
 
     // Child lane: the subagent file's six events in order, all root-verified for agent abc.
@@ -366,10 +367,12 @@ async fn subagent_files_go_to_the_child_lane_and_sidechain_rows_never_reach_the_
     }
     assert_eq!(abc_events[0].3["text"], "do the thing");
     assert_eq!(abc_events[1].3["text"], "working");
+    assert_eq!(abc_events[1].3["itemId"], "m1");
     assert_eq!(abc_events[2].3["id"], "t1");
     assert_eq!(abc_events[2].3["status"], "in_progress");
     assert_eq!(abc_events[3].3["status"], "completed");
     assert_eq!(abc_events[4].3["text"], "done");
+    assert_eq!(abc_events[4].3["itemId"], "m2");
     // The stray sidechain row of the root transcript is a child event, not parent text.
     let stray: Vec<_> = children
         .iter()
@@ -378,6 +381,7 @@ async fn subagent_files_go_to_the_child_lane_and_sidechain_rows_never_reach_the_
     assert_eq!(stray.len(), 1);
     assert_eq!(stray[0].1, AgentUpdateKind::Text);
     assert_eq!(stray[0].3["text"], "stray child");
+    assert_eq!(stray[0].3["itemId"], "zm1");
     assert_eq!(stray[0].0.resolution, ChildResolution::RootVerified);
     assert_eq!(
         stray[0].0.evidence.as_deref(),

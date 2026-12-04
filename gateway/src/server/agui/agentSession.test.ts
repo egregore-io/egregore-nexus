@@ -10,6 +10,7 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { EventType } from "@ag-ui/client";
 import { observeAgentSession } from "@server/agui/agentSession";
+import { withMaterializedTurn, type AgentUpdateEvent } from "@server/agui/mapAgentUpdate";
 import type { RunDeps } from "@server/agui/_sseCore";
 import type { WsEvent } from "@shared/types";
 import { makeRelay, decodeSse, eventTypes } from "@server/agui/_test-relay";
@@ -27,6 +28,7 @@ async function driveAndRead(
   stream: ReadableStream<Uint8Array>,
   drive: () => void,
   stopOn: string = "RUN_FINISHED",
+  maxReads: number = 64,
 ): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -36,7 +38,7 @@ async function driveAndRead(
   await Promise.resolve();
   await Promise.resolve();
 
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < maxReads; i++) {
     const { value, done } = await reader.read();
     if (done) break;
     if (value) text += decoder.decode(value, { stream: true });
@@ -121,6 +123,46 @@ describe("observeAgentSession (Lane B guardrail)", () => {
     // Text content is the agent's message.
     const content = events.find((e) => e["type"] === EventType.TEXT_MESSAGE_CONTENT);
     expect(content?.["delta"]).toBe("here you go");
+  });
+
+  it("closes status-only completed tool calls on the live observe stream, merges genuine delayed content, and suppresses exact replays", async () => {
+    const relay = makeRelay();
+    const deps: RunDeps = { createRelay: relay.factory };
+    const stream = observeAgentSession("ben", deps);
+
+    const text = await driveAndRead(stream, () => {
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "tool_call", data: { id: "tc-live", tool: "shell", status: "pending" } });
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "tool_call", data: { id: "tc-live", status: "in_progress" } });
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "tool_call", data: { id: "tc-live", status: "completed" } });
+      // Duplicate status-only completion is suppressed.
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "tool_call", data: { id: "tc-live", status: "completed" } });
+      // Genuine delayed content patch merges into the same card without a second START; exact streamEventId replay is suppressed.
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "tool_call", data: { id: "tc-live", status: "completed", content: "actual delayed result", streamEventId: 50 } });
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "tool_call", data: { id: "tc-live", status: "completed", content: "actual delayed result", streamEventId: 50 } });
+      relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "turn_end", data: {} });
+    });
+
+    const events = decodeSse(text);
+    expect(eventTypes(events)).toEqual([
+      "RUN_STARTED",
+      EventType.TOOL_CALL_START,
+      EventType.TOOL_CALL_RESULT,
+      EventType.TOOL_CALL_RESULT,
+      "RUN_FINISHED",
+    ]);
+    const results = events.filter((e) => e["type"] === EventType.TOOL_CALL_RESULT);
+    expect(results[0]).toMatchObject({
+      toolCallId: "tc-live",
+      content: "",
+      status: "completed",
+      append: true,
+    });
+    expect(results[1]).toMatchObject({
+      toolCallId: "tc-live",
+      content: "actual delayed result",
+      status: "completed",
+      append: false,
+    });
   });
 
   it("renders a user_input update (operator's typed line)", async () => {
@@ -336,5 +378,262 @@ describe("observeAgentSession (Lane B guardrail)", () => {
     expect(eventTypes(events)).toContain("RUN_FINISHED");
     // Only ONE run (message.created did not trigger a second).
     expect(events.filter((e) => e["type"] === "RUN_STARTED")).toHaveLength(1);
+  });
+
+  it("emits RUN_ERROR with threadId, runId, streamEventId, and code on partial-output and zero-output error turn_end", async () => {
+    const relay = makeRelay();
+    const deps: RunDeps = { createRelay: relay.factory };
+    const stream = observeAgentSession("ben", deps);
+
+    const text = await driveAndRead(
+      stream,
+      () => {
+        // Turn 1: partial output followed by TurnEnd error.
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "user_input",
+          data: { text: "please run", streamEventId: 10 },
+        });
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "text",
+          data: { text: "starting...", streamEventId: 11 },
+        });
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "turn_end",
+          data: {
+            outcome: "error",
+            reason: "provider_error",
+            code: -32000,
+            message: "rate limit exceeded",
+            streamEventId: 12,
+          },
+        });
+        // Turn 2: zero-output error turn (no prior renderable updates).
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "turn_end",
+          data: {
+            outcome: "error",
+            reason: "rejected",
+            code: -32001,
+            message: "prompt rejected before output",
+            streamEventId: 20,
+          },
+        });
+        // Turn 3: subsequent normal turn recovers cleanly.
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "text",
+          data: { text: "recovered", streamEventId: 30 },
+        });
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "turn_end",
+          data: { streamEventId: 31 },
+        });
+      },
+      "RUN_FINISHED",
+    );
+
+    const events = decodeSse(text);
+    const runStarts = events.filter((e) => e["type"] === EventType.RUN_STARTED);
+    const runErrors = events.filter((e) => e["type"] === EventType.RUN_ERROR);
+    const runFinishes = events.filter((e) => e["type"] === EventType.RUN_FINISHED);
+
+    expect(runStarts).toHaveLength(3);
+    expect(runErrors).toHaveLength(2);
+    expect(runFinishes).toHaveLength(1);
+
+    // Partial-output error turn keeps its turn runId and closes with RUN_ERROR (not RUN_FINISHED).
+    expect(runStarts[0]).toMatchObject({ threadId: "session:ben", runId: "turn_s_ben_10", streamEventId: 10 });
+    expect(runErrors[0]).toEqual({
+      type: EventType.RUN_ERROR,
+      message: "rate limit exceeded",
+      code: -32000,
+      threadId: "session:ben",
+      runId: "turn_s_ben_10",
+      streamEventId: 12,
+    });
+
+    // Zero-output error turn assigns runId BEFORE both RUN_STARTED and RUN_ERROR.
+    expect(runStarts[1]).toMatchObject({ threadId: "session:ben", runId: "turn_s_ben_20", streamEventId: 20 });
+    expect(runErrors[1]).toEqual({
+      type: EventType.RUN_ERROR,
+      message: "prompt rejected before output",
+      code: -32001,
+      threadId: "session:ben",
+      runId: "turn_s_ben_20",
+      streamEventId: 20,
+    });
+
+    // Subsequent normal turn still opens and finishes cleanly.
+    expect(runStarts[2]).toMatchObject({ threadId: "session:ben", runId: "turn_s_ben_30", streamEventId: 30 });
+    expect(runFinishes[0]).toMatchObject({ threadId: "session:ben", runId: "turn_s_ben_30", streamEventId: 31 });
+  });
+
+  it("suppresses duplicate raw error terminals by streamEventId without suppressing distinct equal-payload errors or closing newer turns", async () => {
+    const relay = makeRelay();
+    const stream = observeAgentSession("ben", { createRelay: relay.factory });
+
+    const errorEnd = (streamEventId: number): WsEvent => ({
+      type: "agent.update",
+      sessionId: "s_ben",
+      kind: "turn_end",
+      data: {
+        outcome: "error",
+        reason: "native_error",
+        code: -32042,
+        message: "identical source failure",
+        streamEventId,
+      },
+    });
+
+    const text = await driveAndRead(
+      stream,
+      () => {
+        // Turn 1: partial output + error terminal emitted TWICE (R4).
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "user_input", data: { text: "first", streamEventId: 10 } } as unknown as WsEvent);
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "text", data: { text: "partial 1", streamEventId: 11 } });
+        relay.emit(errorEnd(12));
+        relay.emit(errorEnd(12)); // exact duplicate raw terminal -> must NOT synthesize turn_s_ben_12
+
+        // Turn 2: distinct equal-payload error with a DIFFERENT streamEventId (mirror b).
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "user_input", data: { text: "second", streamEventId: 20 } } as unknown as WsEvent);
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "text", data: { text: "partial 2", streamEventId: 21 } });
+        relay.emit(errorEnd(22));
+
+        // Turn 3: zero-output error emitted TWICE -> only one RUN_ERROR.
+        relay.emit(errorEnd(30));
+        relay.emit(errorEnd(30));
+
+        // Turn 4: open active turn receives an older duplicate terminal (12) -> must NOT close turn 4 (mirror c).
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "text", data: { text: "still running", streamEventId: 40 } });
+        relay.emit(errorEnd(12));
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "text", data: { text: " and done", streamEventId: 41 } });
+        relay.emit({ type: "agent.update", sessionId: "s_ben", kind: "turn_end", data: { streamEventId: 42 } });
+      },
+      "RUN_FINISHED",
+    );
+
+    const events = decodeSse(text);
+    const runErrors = events.filter((e) => e["type"] === EventType.RUN_ERROR);
+    expect(runErrors).toHaveLength(3);
+    expect(runErrors.map((e) => e["runId"])).toEqual([
+      "turn_s_ben_10",
+      "turn_s_ben_20",
+      "turn_s_ben_30",
+    ]);
+    expect(runErrors.map((e) => e["streamEventId"])).toEqual([12, 22, 30]);
+
+    // Turn 4 remained open across the replayed older terminal 12 and closed once with RUN_FINISHED at 42.
+    const runFinishes = events.filter((e) => e["type"] === EventType.RUN_FINISHED);
+    expect(runFinishes).toHaveLength(1);
+    expect(runFinishes[0]).toMatchObject({ runId: "turn_s_ben_40", streamEventId: 42 });
+    const turn4Texts = events
+      .filter((e) => e["type"] === EventType.TEXT_MESSAGE_CONTENT)
+      .map((e) => e["delta"]);
+    expect(turn4Texts).toContain("still running");
+    expect(turn4Texts).toContain(" and done");
+  });
+
+  it("uses materialized turn provenance for RUN_STARTED/RUN_ERROR/RUN_FINISHED without relabeling block source IDs", async () => {
+    const relay = makeRelay();
+    const stream = observeAgentSession("ben", { createRelay: relay.factory });
+
+    const withTurn = (ev: AgentUpdateEvent, turnId: string, firstStreamEventId: number): WsEvent =>
+      withMaterializedTurn(ev, { turnId, firstStreamEventId });
+
+    const text = await driveAndRead(
+      stream,
+      () => {
+        // Turn 1: leading Commands (9) was skipped by materialization; visible blocks start at 10/11 and fail at 12.
+        relay.emit(
+          withTurn(
+            { type: "agent.update", sessionId: "s_ben", kind: "user_input", data: { text: "ask", streamEventId: 10 } } as AgentUpdateEvent,
+            "turn_s_ben_9",
+            9,
+          ),
+        );
+        relay.emit(
+          withTurn(
+            { type: "agent.update", sessionId: "s_ben", kind: "text", data: { text: "partial", streamEventId: 11 } },
+            "turn_s_ben_9",
+            9,
+          ),
+        );
+        relay.emit(
+          withTurn(
+            {
+              type: "agent.update",
+              sessionId: "s_ben",
+              kind: "turn_end",
+              data: { outcome: "error", reason: "native_error", code: -32042, message: "prefixed fail", streamEventId: 12 },
+            },
+            "turn_s_ben_9",
+            9,
+          ),
+        );
+        // Turn 2: zero-output error turn whose leading Commands was 19 and error TurnEnd is 20.
+        relay.emit(
+          withTurn(
+            {
+              type: "agent.update",
+              sessionId: "s_ben",
+              kind: "turn_end",
+              data: { outcome: "error", reason: "rejected", code: -32043, message: "prefixed zero fail", streamEventId: 20 },
+            },
+            "turn_s_ben_19",
+            19,
+          ),
+        );
+        // Turn 3: normal completion whose leading Commands was 29, visible text is 30, and TurnEnd is 31.
+        relay.emit(
+          withTurn(
+            { type: "agent.update", sessionId: "s_ben", kind: "text", data: { text: "normal", streamEventId: 30 } },
+            "turn_s_ben_29",
+            29,
+          ),
+        );
+        relay.emit(
+          withTurn(
+            { type: "agent.update", sessionId: "s_ben", kind: "turn_end", data: { streamEventId: 31 } },
+            "turn_s_ben_29",
+            29,
+          ),
+        );
+      },
+      "RUN_FINISHED",
+    );
+
+    const events = decodeSse(text);
+    expect(events.filter((e) => e["type"] === EventType.RUN_STARTED)).toEqual([
+      { type: EventType.RUN_STARTED, threadId: "session:ben", runId: "turn_s_ben_9", streamEventId: 9 },
+      { type: EventType.RUN_STARTED, threadId: "session:ben", runId: "turn_s_ben_19", streamEventId: 19 },
+      { type: EventType.RUN_STARTED, threadId: "session:ben", runId: "turn_s_ben_29", streamEventId: 29 },
+    ]);
+    expect(events.filter((e) => e["type"] === EventType.RUN_ERROR)).toEqual([
+      { type: EventType.RUN_ERROR, message: "prefixed fail", code: -32042, threadId: "session:ben", runId: "turn_s_ben_9", streamEventId: 12 },
+      { type: EventType.RUN_ERROR, message: "prefixed zero fail", code: -32043, threadId: "session:ben", runId: "turn_s_ben_19", streamEventId: 20 },
+    ]);
+    expect(events.filter((e) => e["type"] === EventType.RUN_FINISHED)).toEqual([
+      { type: EventType.RUN_FINISHED, threadId: "session:ben", runId: "turn_s_ben_29", streamEventId: 31 },
+    ]);
+    expect(
+      events
+        .filter((e) => e["type"] === EventType.TEXT_MESSAGE_CONTENT)
+        .map((e) => [e["delta"], e["streamEventId"]]),
+    ).toEqual([
+      ["ask", 10],
+      ["partial", 11],
+      ["normal", 30],
+    ]);
   });
 });

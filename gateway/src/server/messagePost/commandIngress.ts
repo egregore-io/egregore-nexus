@@ -66,6 +66,28 @@ function requireHumanCaller(
     !caller.clientKey &&
     (!caller.runtimeId || caller.runtimeId === caller.sessionId)
   ) return;
+  if (
+    caller.sessionId?.startsWith("peer:") &&
+    (caller.kind === "human" || caller.kind === "agent") &&
+    caller.locality === "trusted" &&
+    caller.access === "peer" &&
+    caller.principalId?.startsWith("peer:") &&
+    caller.tier === "agent" &&
+    !caller.agentId &&
+    !caller.clientKey &&
+    (!caller.runtimeId || caller.runtimeId === caller.sessionId)
+  ) return;
+  if (
+    caller.id === "local-bus-cli" &&
+    caller.sessionId === "local-bus-cli" &&
+    caller.runtimeId === "local-bus-cli" &&
+    caller.kind === "human" &&
+    caller.locality === "local" &&
+    caller.tier === "agent" &&
+    caller.credentialFacet === "machine" &&
+    !caller.agentId &&
+    !caller.clientKey
+  ) return;
   if (!caller.sessionId || !caller.clientKey) {
     throw new GatewayError(401, "message post requires a logged-in human identity");
   }

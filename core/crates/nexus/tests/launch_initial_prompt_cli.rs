@@ -101,6 +101,39 @@ fn initial_prompt_allows_fresh_native_launch_args() {
 }
 
 #[test]
+fn initial_prompt_allows_codex_dash_c_config_override() {
+    let resolved = resolve_launch_resume(
+        &hid("codex"),
+        &["-c".to_string(), "model=\"gpt-5\"".to_string()],
+    )
+    .expect("codex -c config override resolves");
+
+    assert_eq!(
+        validate_initial_prompt_launch(Some("You are <var.name>."), &resolved),
+        Ok(()),
+        "Codex uses -c for config overrides, not conversation resume"
+    );
+}
+
+#[test]
+fn initial_prompt_rejects_antigravity_conversation_and_continue_flags() {
+    for args in [
+        vec!["--conversation".to_string(), "conv-123".to_string()],
+        vec!["--conversation=conv-123".to_string()],
+        vec!["-c".to_string()],
+        vec!["--continue".to_string()],
+    ] {
+        let resolved =
+            resolve_launch_resume(&hid("agy"), &args).expect("antigravity tail resolves");
+        assert_eq!(
+            validate_initial_prompt_launch(Some("You are <var.name>."), &resolved),
+            Err("--initial-prompt is fresh-launch only; remove resume/reuse harness arguments"),
+            "args={args:?}"
+        );
+    }
+}
+
+#[test]
 fn claude_launch_without_explicit_cwd_keeps_cli_process_cwd() {
     let expected = std::env::current_dir().unwrap().to_str().map(String::from);
     assert_eq!(resolve_launch_cwd_for(&hid("claude"), None, &[]), expected);

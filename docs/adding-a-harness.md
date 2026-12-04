@@ -5,7 +5,7 @@ Nexus identifies every agent runtime with an open-set
 `^[a-z][a-z0-9_-]{0,63}$`; it is not a closed enum. Adding an ID therefore does not require a
 wire-contract or generated-TypeScript change.
 
-The built-in adapters are `claude`, `codex`, `opencode`, and `hermes`. Integrate new providers
+The built-in adapters are `claude`, `codex`, `opencode`, `hermes`, and `agy`. Integrate new providers
 through the registries below instead of adding a new `match` ladder across the daemon.
 
 ## Architecture
@@ -27,6 +27,20 @@ factory. Both registries are keyed by the validated string token.
 An unknown but valid ID is accepted by the contract layer and resolves to a generic non-headed
 contract. Launch still fails clearly unless an adapter factory was registered for that ID. There is
 no implicit provider fallback and no normalization to a built-in ID.
+
+`Harness::revive_readiness` provides a read-only, asynchronous prerequisite check before
+resurrecting a stopped runtime. The default is ready. Harnesses may return a bounded,
+credential-free hold code; the daemon bounds the probe, releases its lifecycle/concurrency
+leases while waiting, and rechecks runtime identity and operator revocation before retrying.
+The route-specific planner owns identity and bound-native-key checks. Probe readiness in each
+cold branch before constructing a launch plan: observer claims, reporting revisions and sidecar
+work must remain untouched while held. Return a typed hold; never use a generic liveness
+shortcut in front of the planner. A separate per-agent spawn gate must cover unpublished
+open and publication across all revive entry points; it must not block operator stop.
+A readiness hold is separate from a failed launch. A proven bound live path terminates before
+the probe. Unbound tmux adoption also waits for readiness: an adoptable pane must not authorize
+a later cold-launch branch if it disappears. This does not change explicit fresh-launch
+authentication behavior.
 
 There are two integration paths:
 
@@ -282,7 +296,88 @@ Never point it at an operator's live Nexus home.
 | Codex | yes | app-server-backed TUI | app-server notifications |
 | OpenCode | yes | native plugin + raw PTY or tmux viewer | native plugin events |
 | Hermes | yes | gateway bridge with a tmux viewer | gateway bridge events |
+| Antigravity CLI (`agy`) | yes (`agy acp`) | raw PTY or tmux (`agy --mode auto`) | native hook/transcript forwarder |
 
 This table describes the adapters shipped with Nexus. It does not make the identifier set closed.
+
+## agy token compatibility
+
+`agy` is the canonical Nexus token for the Antigravity CLI. `antigravity` names the GUI
+and is not a launch alias. Update old launch commands and user configuration explicitly.
+The native program is still `agy` (`agy.exe` on Windows).
+The upgrade does not rewrite already-running clients' environments or generated launch
+configuration. Regenerate those with `agy` before re-registering against the new runtime;
+the generic registration/storage API is not a legacy-token normalization layer.
+
+On opening a supported store, exact prototype `antigravity` harness values are changed to
+`agy` in typed agent, runtime, resurrection, launch and native-binding fields in one transaction.
+A binding-key collision refuses the upgrade and rolls it all back; no binding is merged or
+deleted. A nonzero upgrade logs `rows_migrated` after commit (or writes the count to stderr
+when INFO logging is disabled, never both). Vendor source ids, native ids,
+metadata, recorded output, paths, environment variables and `antigravity_runtime_state` remain
+unchanged. Reopening is idempotent; no schema version or published migration SQL is rewritten.
+
+Older prototype runtimes do not understand `agy` records. Before reverting to one, back up the
+database and stop its writer using your normal operator procedure. In a SQLite client that
+stops on its first error, run the applicable block below. On any error, issue `ROLLBACK`;
+do not delete a conflicting binding to force the downgrade. These statements reverse *all*
+canonical `agy` rows, including newly created ones. Running a newer runtime migrates them
+forward again. Nexus never performs this reversal automatically.
+
+For a full compatibility database (not a split identity database):
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE sessions SET agent = 'antigravity' WHERE agent = 'agy';
+UPDATE agents SET default_harness = 'antigravity' WHERE default_harness = 'agy';
+UPDATE agent_runtimes SET harness = 'antigravity' WHERE harness = 'agy';
+UPDATE initial_prompt_deliveries SET harness = 'antigravity' WHERE harness = 'agy';
+UPDATE transcript_archive SET harness = 'antigravity' WHERE harness = 'agy';
+UPDATE native_thread_bindings SET provider = 'antigravity'
+  WHERE provider = 'agy' AND kind = 'harness';
+COMMIT;
+```
+
+For the daemon's durable split identity database:
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE agents SET default_harness = 'antigravity' WHERE default_harness = 'agy';
+UPDATE agent_runtimes SET harness = 'antigravity' WHERE harness = 'agy';
+UPDATE identity_sessions SET harness = 'antigravity' WHERE harness = 'agy';
+UPDATE initial_prompt_deliveries SET harness = 'antigravity' WHERE harness = 'agy';
+UPDATE native_thread_bindings SET provider = 'antigravity'
+  WHERE provider = 'agy' AND kind = 'harness';
+COMMIT;
+```
+
+The split transport store is boot-scoped, not another durable identity file. If manually
+reversing a retained transport database, its only applicable statement is
+`UPDATE sessions SET agent = 'antigravity' WHERE agent = 'agy';` inside a transaction.
+Do not run blocks for tables absent from that database.
+
+## agy headed hook envelope boundary
+
+Headed Antigravity (`agy`) writes native hook events through its per-runtime `hook.sh` observer
+into `hooks.jsonl`:
+
+- **Fast path (`<= 256 KiB`):** Pure POSIX shell logs the hook payload verbatim with zero helper
+  overhead.
+- **Supported oversized compaction (`> 256 KiB` up to `16 MiB`):** Compacted outside `flock` using
+  `python3` (streaming) or `node` (`node` is present on every supported npm install; no other
+  runtime prerequisite is required). Compaction preserves attribution and lifecycle fields, emits a
+  bounded full-content SHA-256 prompt witness (`lastUserInputSha256` and `lastUserInputLen`) for
+  exact turn-receipt and transcript correlation, preserves failure presence (`error` and
+  `toolCall.error`) independently of excerpt length, and enforces a hard `< 3800`-byte single-line
+  ASCII ceiling.
+- **Outside the supported boundary:**
+  - If neither `python3` nor `node` is available on `PATH`, the Tier 3 POSIX fallback does not
+    scrape stdin JSON (avoiding false identity or completion fabrication from nested fields).
+    Instead it emits only the authoritative argv `event` plus explicit markers `"truncated": true`,
+    `"degraded": true`, `"degradedReason": "no_helper"`, and `"identityUnavailable": true`, and
+    exits `0` so `agy` is never blocked.
+  - If a single hook payload exceeds the `16 MiB` capture ceiling, the record is marked with
+    `"inputCapped": true`, `"degraded": true`, and `"degradedReason": "capture_ceiling_exceeded"`,
+    preserving fields salvaged before the cutoff and exiting `0`.
 
 [`nexus_contracts::HarnessId`]: ../core/crates/nexus-contracts/src/harness.rs

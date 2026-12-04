@@ -19,22 +19,31 @@ bare `codex` CLI speaks ACP directly today (Claude Code exposes `--print --*-for
 `codex` exposes App Server, not ACP) — the canonical ACP transport is each maintained **ACP
 adapter package**. Defaults:
 
-| Harness | Default command | Bridge package |
-|---------|-----------------|----------------|
-| **Codex**  | `npx -y @agentclientprotocol/codex-acp@1.1.2` | [`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) |
-| **Claude** | `npx -y @agentclientprotocol/claude-agent-acp` | [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) |
+| Harness | Default command (resolved from launch `PATH`) | Bridge package |
+|---------|-----------------------------------------------|----------------|
+| **Codex**  | `codex-acp` | [`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) |
+| **Claude** | `claude-agent-acp` | [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) |
 
-`npx -y` resolves/caches the package and runs its stdio ACP entrypoint. Requires Node on PATH.
+Nexus launches the user's installed ACP bridge binary from launch-context `PATH` and points it at
+the user's installed harness CLI (`CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`) rather than bundling a
+CLI copy or pinning an `npx -y` package version.
 
 ### Overrides (env)
 
-Set these to pin a vendored bridge, a specific runtime, or the stream-json fallback. Resolution
-order per harness (`CODEX`/`CLAUDE`):
+Set these to select a specific bridge command, opt into an explicit `npx -y` package, or pin a
+specific underlying CLI binary. Bridge resolution order per harness (`CODEX`/`CLAUDE`):
 
 1. `NEXUS_<H>_ACP_CMD` — full program (e.g. `node`); `NEXUS_<H>_ACP_ARGS` (whitespace-split)
-   supplies its args (e.g. an absolute bridge entrypoint).
-2. else `NEXUS_<H>_ACP_PACKAGE` — overrides just the npm package passed to `npx -y`.
-3. else the default in the table above.
+   supplies its args (e.g. an absolute bridge entrypoint). Empty values are ignored.
+2. else explicit opt-in `NEXUS_<H>_ACP_PACKAGE` — npm package passed to `npx -y`.
+3. else the user-installed binary on launch-context `PATH` (`codex-acp` / `claude-agent-acp`).
+
+Underlying CLI binary overrides (absolute executable paths):
+- `NEXUS_CLAUDE_BIN` / `CLAUDE_CODE_EXECUTABLE` (Claude)
+- `NEXUS_CODEX_BIN` / `CODEX_PATH` (Codex)
+- `NEXUS_OPENCODE_BIN` (OpenCode)
+- `NEXUS_AGY_BIN` / `NEXUS_ANTIGRAVITY_BIN` (Antigravity)
+- `NEXUS_HERMES_BIN` (Hermes)
 
 Examples:
 
@@ -84,9 +93,9 @@ cargo test -p nexus-agent --test live_smoke -- --ignored --nocapture --test-thre
 On a machine with Node + the bridge + valid credentials (`claude` logged in / `codex login`):
 
 ```bash
-# 1. Confirm the bridge resolves (these print protocol banners / wait on stdin — Ctrl-C to exit):
-npx -y @agentclientprotocol/codex-acp@1.1.2    # Codex ACP server
-npx -y @agentclientprotocol/claude-agent-acp   # Claude ACP server
+# 1. Confirm the installed bridge resolves on PATH (these print protocol banners / wait on stdin — Ctrl-C to exit):
+codex-acp            # Codex ACP server (from @agentclientprotocol/codex-acp)
+claude-agent-acp     # Claude ACP server (from @agentclientprotocol/claude-agent-acp)
 
 # 2. Drive one real turn through the adapter (spawn → initialize → session/new → prompt → update):
 cargo test -p nexus-agent --test live_smoke \
@@ -102,7 +111,7 @@ replies stream back as `agent.update` — the two then converse through the bus.
 
 ## Cross-machine sanity checklist (before a live two-instance run)
 
-- [ ] Node on PATH (`node --version`); `npx` works offline-cached or has network for first fetch.
+- [ ] `claude-agent-acp` and `codex-acp` installed on PATH (or configured via `NEXUS_*_ACP_CMD` / explicit `NEXUS_*_ACP_PACKAGE`).
 - [ ] `claude` authenticated and `codex login` done; both bridges run from the shell (step 1 above).
 - [ ] `cargo build -p nexus` succeeds on the target machine.
 - [ ] `live_smoke` prints a non-empty reply for **both** harnesses.

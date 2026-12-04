@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-#[cfg(unix)]
-use nexus::daemon::pty_supervisor::tmux_session_name;
 use nexus::daemon::AppState;
 use nexus_common::Config;
 use nexus_contracts::{HarnessId, SessionId};
@@ -9,7 +7,7 @@ use nexus_contracts::{HarnessId, SessionId};
 use nexus_contracts::{Kind, Message, MessageId, ProjectId, Provenance, Scope};
 use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
 #[cfg(unix)]
-use nexus_pty::TmuxHarness;
+use nexus_pty::MuxHarness;
 #[cfg(unix)]
 use nexus_store::repos::Inbox;
 use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
@@ -25,14 +23,42 @@ const CODEX_AGENT_ID: &str = "agent_warm_codex";
 const CLAUDE_NATIVE_SESSION: &str = "claude-native-warm-owner";
 
 #[cfg(unix)]
+async fn spawn_in_process_sleep_mux(
+    nexus_home: &std::path::Path,
+    session: &SessionId,
+    cwd: &std::path::Path,
+) -> MuxHarness {
+    let socket_path = nexus_mux::mux_socket_path(nexus_home, &session.0);
+    let mut cfg = nexus_mux::MuxHostConfig::new(
+        &session.0,
+        nexus_home,
+        socket_path,
+        uuid::Uuid::new_v4().to_string(),
+        "/bin/sh",
+    );
+    cfg.args = vec!["-c".to_string(), "sleep 30".to_string()];
+    cfg.cwd = Some(cwd.to_path_buf());
+    cfg.cols = 80;
+    cfg.rows = 24;
+    MuxHarness::spawn_in_process(cfg).await.unwrap()
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn warm_adopts_existing_tmux_runtime_without_respawn() {
+async fn warm_adopts_existing_mux_runtime_without_respawn() {
+    let nexus_home = temp_dir("nexus-adopt");
+    let nexus_home_str = nexus_home.to_string_lossy().to_string();
+    let _env = nexus::cli::ambient::TestEnvGuard::new(&[(
+        "NEXUS_HOME",
+        Some(nexus_home_str.as_str()),
+    )]);
+
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let state = AppState::wire_pty(store.clone(), &Config::default());
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let session = SessionId("s_warm_adopt_existing_tmux".into());
+    let session = SessionId("s_warm_adopt_existing_mux".into());
     let cwd = temp_dir("cwd");
     seed_active_pty_runtime(
         store.clone(),
@@ -41,16 +67,7 @@ async fn warm_adopts_existing_tmux_runtime_without_respawn() {
     )
     .await;
 
-    let tmux_session = tmux_session_name(&session);
-    let harness = TmuxHarness::launch(
-        &tmux_session,
-        "sleep",
-        &["30".to_string()],
-        cwd.to_string_lossy().as_ref(),
-        80,
-        24,
-    )
-    .unwrap();
+    let harness = spawn_in_process_sleep_mux(&nexus_home, &session, &cwd).await;
 
     let ensured = state.ensure_harness_live(AGENT_NAME, PROJECT).await;
     let _ = harness.kill();
@@ -61,14 +78,21 @@ async fn warm_adopts_existing_tmux_runtime_without_respawn() {
             .pty_supervisor()
             .unwrap()
             .transport()
-            .is_bound(&SessionId("s_warm_adopt_existing_tmux".into())),
-        "warm should adopt the already-running deterministic tmux session"
+            .is_bound(&SessionId("s_warm_adopt_existing_mux".into())),
+        "warm should adopt the already-running mux-host session"
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn warm_adoption_restamps_runtime_active_before_stable_recipient_drain() {
+    let nexus_home = temp_dir("nexus-stable");
+    let nexus_home_str = nexus_home.to_string_lossy().to_string();
+    let _env = nexus::cli::ambient::TestEnvGuard::new(&[(
+        "NEXUS_HOME",
+        Some(nexus_home_str.as_str()),
+    )]);
+
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let state = AppState::wire_pty(store.clone(), &Config::default());
@@ -87,16 +111,7 @@ async fn warm_adoption_restamps_runtime_active_before_stable_recipient_drain() {
     let message_id = MessageId("m_stable_pending".into());
     seed_stable_agent_pending_row(store.clone(), message_id.clone()).await;
 
-    let tmux_session = tmux_session_name(&session);
-    let harness = TmuxHarness::launch(
-        &tmux_session,
-        "sleep",
-        &["30".to_string()],
-        cwd.to_string_lossy().as_ref(),
-        80,
-        24,
-    )
-    .unwrap();
+    let harness = spawn_in_process_sleep_mux(&nexus_home, &session, &cwd).await;
 
     let ensured = state.ensure_harness_live(AGENT_NAME, PROJECT).await;
     let pending = Inbox::new(&store)
@@ -128,7 +143,14 @@ async fn warm_adoption_restamps_runtime_active_before_stable_recipient_drain() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn warm_codex_does_not_adopt_surviving_tmux_as_plain_pty() {
+async fn warm_codex_does_not_adopt_surviving_mux_as_plain_pty() {
+    let nexus_home = temp_dir("nexus-codex");
+    let nexus_home_str = nexus_home.to_string_lossy().to_string();
+    let _env = nexus::cli::ambient::TestEnvGuard::new(&[(
+        "NEXUS_HOME",
+        Some(nexus_home_str.as_str()),
+    )]);
+
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let state = AppState::wire_pty(store.clone(), &Config::default());
@@ -143,16 +165,7 @@ async fn warm_codex_does_not_adopt_surviving_tmux_as_plain_pty() {
     )
     .await;
 
-    let tmux_session = tmux_session_name(&session);
-    let harness = TmuxHarness::launch(
-        &tmux_session,
-        "sleep",
-        &["30".to_string()],
-        cwd.to_string_lossy().as_ref(),
-        80,
-        24,
-    )
-    .unwrap();
+    let harness = spawn_in_process_sleep_mux(&nexus_home, &session, &cwd).await;
 
     let err = state
         .ensure_harness_live(CODEX_AGENT_NAME, PROJECT)

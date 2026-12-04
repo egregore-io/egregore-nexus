@@ -1,16 +1,308 @@
 //! Small durable daemon state values shared across local facets.
 //!
-//! The daemon records a fresh boot epoch on each process start. Long-lived consumers such as MCP
-//! inbox drains and web observers can compare that value with the one they last saw and reconnect
-//! after a daemon restart instead of waiting forever on a severed in-process waiter.
+//! Stores the daemon boot epoch plus transactional startup-revive plans and operator-stop
+//! tombstones in the persistent identity `daemon_state` table (zero SQL migrations).
 
 use libsql::params;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use nexus_common::NexusError;
+use nexus_contracts::agents::{
+    RuntimeSupervisionReason, RuntimeSupervisionReport, RuntimeSupervisionState,
+    MAX_RUNTIME_SUPERVISION_REVISION,
+};
 
 use crate::error::store_err;
 use crate::repos::sessions::get_text;
-use crate::state::Store;
+use crate::state::{Store, WriteTxn};
+
+pub const STARTUP_REVIVE_STATE_KEY: &str = "startup_revive_state";
+pub const STARTUP_REVIVE_OPERATOR_STOPPED_KEY: &str = "startup_revive_operator_stopped";
+pub const RUNTIME_BINDING_EPOCH_PREFIX: &str = "runtime_binding_epoch:";
+
+pub fn runtime_binding_epoch_key(runtime_id: &str) -> String {
+    format!("{RUNTIME_BINDING_EPOCH_PREFIX}{runtime_id}")
+}
+
+/// Advance the per-runtime attachment/binding epoch inside the caller's identity write transaction.
+///
+/// Called when a runtime stops or reactivates after being stopped, or replaces its OS process, so
+/// pre-restart/pre-respawn `native_queued` receipts cannot resurface across same-ID revivals even
+/// when `agent_runtimes.started_at` (creation time) is retained.
+pub(crate) async fn bump_runtime_binding_epoch_in_txn(
+    tx: &WriteTxn,
+    runtime_id: &str,
+    now_ms: i64,
+) -> Result<(), NexusError> {
+    tx.execute(
+        "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, '1', ?2) \
+         ON CONFLICT(key) DO UPDATE SET \
+         value = CAST(CAST(daemon_state.value AS INTEGER) + 1 AS TEXT), \
+         updated_at = excluded.updated_at",
+        params![runtime_binding_epoch_key(runtime_id), now_ms],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupReviveCandidateState {
+    Pending,
+    InProgress,
+    Respawned,
+    Adopted,
+    Skipped,
+    Failed,
+}
+
+impl StartupReviveCandidateState {
+    pub fn is_unfinished(self) -> bool {
+        matches!(self, Self::Pending | Self::InProgress)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Respawned => "respawned",
+            Self::Adopted => "adopted",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupReviveNoticeStatus {
+    #[default]
+    None,
+    Pending,
+    Sent,
+}
+
+impl StartupReviveNoticeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pending => "pending",
+            Self::Sent => "sent",
+        }
+    }
+}
+
+/// Durable operator intent; observation of an exit never changes this choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessDesiredState {
+    Running,
+    OperatorStopped,
+}
+
+/// One durable supervision episode. Generation fences work admitted before stop/reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessSupervision {
+    pub desired: HarnessDesiredState,
+    pub generation: u64,
+    pub report: RuntimeSupervisionReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupReviveCandidate {
+    pub runtime_id: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub harness: String,
+    pub transport: String,
+    pub state: StartupReviveCandidateState,
+    pub attempts: u32,
+    #[serde(default)]
+    pub notice_status: StartupReviveNoticeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervision: Option<HarnessSupervision>,
+}
+
+impl StartupReviveCandidate {
+    /// Publish current attempts without resetting the durable budget, intent, or generation.
+    /// Legacy candidates acquire a first running episode; invalid/overflowed revisions refuse.
+    pub fn supervision_transition(
+        &mut self,
+        state: RuntimeSupervisionState,
+        reason: Option<RuntimeSupervisionReason>,
+        limit: u32,
+        now: i64,
+        next_retry: Option<i64>,
+    ) -> Result<RuntimeSupervisionReport, NexusError> {
+        let revision = next_supervision_revision(self.supervision.as_ref())?;
+        let report = RuntimeSupervisionReport {
+            revision,
+            state,
+            restart_attempts: self.attempts,
+            attempt_limit: limit,
+            updated_at_ms: now,
+            next_retry_at_ms: next_retry,
+            reason,
+        };
+        report
+            .validate()
+            .map_err(|reason| NexusError::Store(reason.to_string()))?;
+        match self.supervision.as_mut() {
+            Some(supervision) => supervision.report = report.clone(),
+            None => {
+                self.supervision = Some(HarnessSupervision {
+                    desired: HarnessDesiredState::Running,
+                    generation: 1,
+                    report: report.clone(),
+                });
+            }
+        }
+        Ok(report)
+    }
+
+    /// Deliberate one-shot operator admission resets a budget; generic tombstone clearing does not.
+    pub fn explicit_supervision_reset(
+        &mut self,
+        limit: u32,
+        now: i64,
+    ) -> Result<RuntimeSupervisionReport, NexusError> {
+        let generation = next_supervision_generation(self.supervision.as_ref())?;
+        let revision = next_supervision_revision(self.supervision.as_ref())?;
+        let report = RuntimeSupervisionReport {
+            revision,
+            state: RuntimeSupervisionState::Watching,
+            restart_attempts: 0,
+            attempt_limit: limit,
+            updated_at_ms: now,
+            next_retry_at_ms: None,
+            reason: None,
+        };
+        report
+            .validate()
+            .map_err(|reason| NexusError::Store(reason.to_string()))?;
+        self.attempts = 0;
+        self.supervision = Some(HarnessSupervision {
+            desired: HarnessDesiredState::Running,
+            generation,
+            report: report.clone(),
+        });
+        Ok(report)
+    }
+
+    fn stop_supervision_by_operator(&mut self, now: i64) -> Result<bool, NexusError> {
+        let Some(supervision) = self.supervision.as_ref() else {
+            return Ok(false);
+        };
+        if supervision.desired == HarnessDesiredState::OperatorStopped
+            && supervision.report.state == RuntimeSupervisionState::Disabled
+            && supervision.report.reason == Some(RuntimeSupervisionReason::OperatorStop)
+        {
+            return Ok(false);
+        }
+        let generation = next_supervision_generation(Some(supervision))?;
+        let limit = supervision.report.attempt_limit;
+        self.supervision_transition(
+            RuntimeSupervisionState::Disabled,
+            Some(RuntimeSupervisionReason::OperatorStop),
+            limit,
+            now,
+            None,
+        )?;
+        let supervision = self
+            .supervision
+            .as_mut()
+            .expect("existing supervision retained");
+        supervision.desired = HarnessDesiredState::OperatorStopped;
+        supervision.generation = generation;
+        Ok(true)
+    }
+
+    fn matches(&self, runtime_id: &str, agent_id: &str) -> bool {
+        self.runtime_id == runtime_id || (!agent_id.is_empty() && self.agent_id == agent_id)
+    }
+}
+
+fn next_supervision_revision(supervision: Option<&HarnessSupervision>) -> Result<u64, NexusError> {
+    let Some(supervision) = supervision else {
+        return Ok(1);
+    };
+    let revision = supervision.report.revision;
+    if revision == 0 || revision >= MAX_RUNTIME_SUPERVISION_REVISION {
+        return Err(NexusError::Store(
+            "supervision revision exhausted or invalid".to_string(),
+        ));
+    }
+    Ok(revision + 1)
+}
+
+fn next_supervision_generation(
+    supervision: Option<&HarnessSupervision>,
+) -> Result<u64, NexusError> {
+    match supervision {
+        None => Ok(1),
+        Some(supervision) => supervision
+            .generation
+            .checked_add(1)
+            .filter(|_| supervision.generation > 0)
+            .ok_or_else(|| {
+                NexusError::Store("supervision generation exhausted or invalid".to_string())
+            }),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupReviveState {
+    pub boot_epoch: String,
+    #[serde(default)]
+    pub candidates: Vec<StartupReviveCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorStoppedEntry {
+    pub runtime_id: String,
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupReviveOperatorStopped {
+    #[serde(default)]
+    pub entries: Vec<OperatorStoppedEntry>,
+}
+
+impl StartupReviveOperatorStopped {
+    pub fn contains(&self, runtime_id: &str, agent_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.runtime_id == runtime_id || (!agent_id.is_empty() && e.agent_id == agent_id))
+    }
+
+    pub fn insert(&mut self, runtime_id: &str, agent_id: &str) -> bool {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.runtime_id == runtime_id && e.agent_id == agent_id)
+        {
+            return false;
+        }
+        self.entries.push(OperatorStoppedEntry {
+            runtime_id: runtime_id.to_string(),
+            agent_id: agent_id.to_string(),
+        });
+        true
+    }
+
+    pub fn remove(&mut self, runtime_id: &str, agent_id: Option<&str>) -> bool {
+        let before = self.entries.len();
+        let agent = agent_id.filter(|id| !id.is_empty());
+        self.entries.retain(|e| {
+            e.runtime_id != runtime_id
+                && !agent.is_some_and(|id| !e.agent_id.is_empty() && e.agent_id == id)
+        });
+        self.entries.len() != before
+    }
+}
 
 /// Persistence for process-local daemon state that needs a durable restart marker.
 pub struct DaemonState<'a> {
@@ -18,12 +310,10 @@ pub struct DaemonState<'a> {
 }
 
 impl<'a> DaemonState<'a> {
-    /// Bind a repo to the shared store connection.
     pub fn new(store: &'a Store) -> Self {
         DaemonState { store }
     }
 
-    /// Persist the current daemon boot epoch.
     pub async fn set_boot_epoch(&self, epoch: &str, now: i64) -> Result<(), NexusError> {
         self.store
             .identity_conn()
@@ -38,14 +328,206 @@ impl<'a> DaemonState<'a> {
         Ok(())
     }
 
-    /// Read the last recorded daemon boot epoch, if any.
     pub async fn boot_epoch(&self) -> Result<Option<String>, NexusError> {
+        self.get_raw("boot_epoch").await
+    }
+
+    pub async fn runtime_binding_epoch(&self, runtime_id: &str) -> Result<String, NexusError> {
+        Ok(self
+            .get_raw(&runtime_binding_epoch_key(runtime_id))
+            .await?
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "0".to_string()))
+    }
+
+    pub async fn startup_revive_state(&self) -> Result<Option<StartupReviveState>, NexusError> {
+        self.get_raw(STARTUP_REVIVE_STATE_KEY)
+            .await?
+            .map(|raw| decode_json(STARTUP_REVIVE_STATE_KEY, &raw))
+            .transpose()
+    }
+
+    pub async fn startup_revive_operator_stopped(
+        &self,
+    ) -> Result<StartupReviveOperatorStopped, NexusError> {
+        self.get_raw(STARTUP_REVIVE_OPERATOR_STOPPED_KEY)
+            .await?
+            .map(|raw| decode_json(STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &raw))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Atomically read-modify-write both startup-revive keys in one `begin_identity_write_txn`.
+    pub async fn mutate_startup_revive_tx<F, R>(
+        &self,
+        label: &str,
+        now_ms: i64,
+        mutate: F,
+    ) -> Result<R, NexusError>
+    where
+        F: FnOnce(&mut Option<StartupReviveState>, &mut StartupReviveOperatorStopped) -> R,
+    {
+        self.mutate_startup_revive_checked_tx(label, now_ms, |state, stopped| {
+            Ok(mutate(state, stopped))
+        })
+        .await
+    }
+
+    /// A fallible mutation aborts before either key is written; never commit an `Ok(Err(...))`.
+    pub async fn mutate_startup_revive_checked_tx<F, R>(
+        &self,
+        label: &str,
+        now_ms: i64,
+        mutate: F,
+    ) -> Result<R, NexusError>
+    where
+        F: FnOnce(
+            &mut Option<StartupReviveState>,
+            &mut StartupReviveOperatorStopped,
+        ) -> Result<R, NexusError>,
+    {
+        let txn = self.store.begin_identity_write_txn(label).await?;
+        let res: Result<R, NexusError> = async {
+            let mut state: Option<StartupReviveState> =
+                get_raw_in_txn(&txn, STARTUP_REVIVE_STATE_KEY)
+                    .await?
+                    .map(|raw| decode_json(STARTUP_REVIVE_STATE_KEY, &raw))
+                    .transpose()?;
+            let mut stopped: StartupReviveOperatorStopped =
+                get_raw_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY)
+                    .await?
+                    .map(|raw| decode_json(STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &raw))
+                    .transpose()?
+                    .unwrap_or_default();
+            let (before_state, before_stopped) = (state.clone(), stopped.clone());
+            let output = mutate(&mut state, &mut stopped)?;
+            if state != before_state {
+                match &state {
+                    Some(plan) => {
+                        write_json_in_txn(&txn, STARTUP_REVIVE_STATE_KEY, plan, now_ms).await?
+                    }
+                    None => {
+                        txn.execute(
+                            "DELETE FROM daemon_state WHERE key = ?1",
+                            params![STARTUP_REVIVE_STATE_KEY],
+                        )
+                        .await?;
+                    }
+                }
+            }
+            if stopped != before_stopped {
+                write_json_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &stopped, now_ms)
+                    .await?;
+            }
+            Ok(output)
+        }
+        .await;
+        match res {
+            Ok(output) => {
+                txn.commit().await?;
+                Ok(output)
+            }
+            Err(err) => {
+                let _ = txn.rollback(&err).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn update_startup_revive_state<F, R>(
+        &self,
+        label: &str,
+        now_ms: i64,
+        mutate: F,
+    ) -> Result<R, NexusError>
+    where
+        F: FnOnce(&mut Option<StartupReviveState>) -> R,
+    {
+        self.mutate_startup_revive_tx(label, now_ms, |state, _| mutate(state))
+            .await
+    }
+
+    /// Atomically record operator stop AND mark matching active candidates `skipped(operator_stopped)`.
+    pub async fn record_startup_revive_operator_stop(
+        &self,
+        runtime_id: &str,
+        agent_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, NexusError> {
+        let agent = agent_id.unwrap_or_default();
+        self.mutate_startup_revive_checked_tx(
+            "startup_revive_operator_stop",
+            now_ms,
+            |state, stopped| {
+                let mut changed = stopped.insert(runtime_id, agent);
+                if let Some(plan) = state.as_mut() {
+                    for c in &mut plan.candidates {
+                        if c.matches(runtime_id, agent) {
+                            c.stop_supervision_by_operator(now_ms)?;
+                            c.state = StartupReviveCandidateState::Skipped;
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            c.reason_code = Some("operator_stopped".to_string());
+                            changed = true;
+                        }
+                    }
+                }
+                Ok(changed)
+            },
+        )
+        .await
+    }
+
+    /// Atomically clear operator-stop tombstone on explicit operator launch/resume.
+    pub async fn clear_startup_revive_operator_stop(
+        &self,
+        runtime_id: &str,
+        agent_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, NexusError> {
+        let agent = agent_id.unwrap_or_default();
+        self.mutate_startup_revive_tx("startup_revive_operator_clear", now_ms, |state, stopped| {
+            let mut changed = stopped.remove(runtime_id, agent_id);
+            if let Some(plan) = state.as_mut() {
+                for c in &mut plan.candidates {
+                    if !c.matches(runtime_id, agent) {
+                        continue;
+                    }
+                    if c.state.is_unfinished() {
+                        c.state = StartupReviveCandidateState::Skipped;
+                        c.notice_status = StartupReviveNoticeStatus::None;
+                        c.reason_code = Some(if c.runtime_id == runtime_id {
+                            "resumed_by_operator".to_string()
+                        } else {
+                            "replaced".to_string()
+                        });
+                        changed = true;
+                    } else if c.state == StartupReviveCandidateState::Failed
+                        && c.runtime_id == runtime_id
+                    {
+                        c.state = StartupReviveCandidateState::Skipped;
+                        c.notice_status = StartupReviveNoticeStatus::None;
+                        c.reason_code = Some("resumed_by_operator".to_string());
+                        changed = true;
+                    } else if c.runtime_id != runtime_id
+                        && c.notice_status == StartupReviveNoticeStatus::Pending
+                    {
+                        c.notice_status = StartupReviveNoticeStatus::None;
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        })
+        .await
+    }
+
+    async fn get_raw(&self, key: &str) -> Result<Option<String>, NexusError> {
         let mut rows = self
             .store
             .identity_conn()
             .query(
-                "SELECT value FROM daemon_state WHERE key = 'boot_epoch'",
-                (),
+                "SELECT value FROM daemon_state WHERE key = ?1",
+                params![key],
             )
             .await
             .map_err(store_err)?;
@@ -54,4 +536,190 @@ impl<'a> DaemonState<'a> {
             None => Ok(None),
         }
     }
+}
+
+fn decode_json<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T, NexusError> {
+    serde_json::from_str(raw).map_err(|err| NexusError::Store(format!("decode {key}: {err}")))
+}
+
+async fn get_raw_in_txn(txn: &WriteTxn, key: &str) -> Result<Option<String>, NexusError> {
+    let mut rows = txn
+        .query(
+            "SELECT value FROM daemon_state WHERE key = ?1",
+            params![key],
+        )
+        .await?;
+    match rows.next().await.map_err(store_err)? {
+        Some(row) => Ok(Some(get_text(&row, 0)?)),
+        None => Ok(None),
+    }
+}
+
+async fn write_json_in_txn<T: Serialize>(
+    txn: &WriteTxn,
+    key: &str,
+    value: &T,
+    now_ms: i64,
+) -> Result<(), NexusError> {
+    let encoded = serde_json::to_string(value)
+        .map_err(|err| NexusError::Store(format!("encode {key}: {err}")))?;
+    txn.execute(
+        "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, encoded, now_ms],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Keep the first unknown delivery outcome on the identity volume for operator review.
+pub async fn record_delivery_unknown(
+    store: &Store,
+    message_id: &str,
+    session: &str,
+    harness: &str,
+    reason: &str,
+) -> Result<(), NexusError> {
+    tracing::warn!(%message_id, %session, %harness, %reason, "input delivery outcome unknown");
+    let value = serde_json::json!({
+        "messageId": message_id,
+        "session": session,
+        "harness": harness,
+        "reason": reason,
+    });
+    let key = format!(
+        "delivery_unknown:{}",
+        serde_json::json!([session, message_id])
+    );
+    store
+        .execute_identity_parameterized_write(
+            "audit_delivery_unknown",
+            "INSERT OR IGNORE INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![key, value.to_string(), nexus_common::now()],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Private receipt ownership that survives a daemon exit while a Lens prompt is in flight.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingPromptReceipt {
+    pub command_id: String,
+    pub attempt: i64,
+    pub message_id: String,
+    pub session: String,
+    pub harness: String,
+}
+
+impl PendingPromptReceipt {
+    pub async fn arm(&self, store: &Store) -> Result<(), NexusError> {
+        let value = serde_json::to_string(self).map_err(crate::error::store_msg)?;
+        store
+            .execute_identity_parameterized_write(
+                "arm_prompt_receipt",
+                "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![self.key(), value, nexus_common::now()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn key(&self) -> String {
+        prompt_receipt_key(&self.command_id, self.attempt)
+    }
+
+    pub async fn clear(&self, store: &Store) -> Result<(), NexusError> {
+        clear_prompt_receipt(store, &self.command_id, self.attempt).await
+    }
+}
+
+fn prompt_receipt_key(command_id: &str, attempt: i64) -> String {
+    format!("prompt_receipt:{attempt}:{command_id}")
+}
+
+pub async fn clear_prompt_receipt(
+    store: &Store,
+    command_id: &str,
+    attempt: i64,
+) -> Result<(), NexusError> {
+    store
+        .execute_identity_parameterized_write(
+            "clear_prompt_receipt",
+            "DELETE FROM daemon_state WHERE key = ?1",
+            params![prompt_receipt_key(command_id, attempt)],
+        )
+        .await?;
+    Ok(())
+}
+
+/// When the old owner stops, settle its outstanding writes as private unknown outcomes.
+pub async fn recover_prompt_receipts(store: &Store) -> Result<u64, NexusError> {
+    settle_unconfirmed_prompt_receipts(store, None).await
+}
+
+pub(crate) async fn settle_unconfirmed_prompt_receipts(
+    store: &Store,
+    expired_by: Option<i64>,
+) -> Result<u64, NexusError> {
+    let mut pending = Vec::new();
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "SELECT value FROM daemon_state WHERE key GLOB 'prompt_receipt:*'
+             AND (?1 IS NULL OR EXISTS (
+                 SELECT 1 FROM command_intents c
+                 WHERE c.status = 'claimed' AND c.lease_until <= ?1
+                   AND daemon_state.key = 'prompt_receipt:' || c.attempts || ':' || c.command_id
+             ))",
+            params![expired_by],
+        )
+        .await
+        .map_err(store_err)?;
+    while let Some(row) = rows.next().await.map_err(store_err)? {
+        let value = get_text(&row, 0)?;
+        let receipt: PendingPromptReceipt =
+            serde_json::from_str(&value).map_err(crate::error::store_msg)?;
+        pending.push(receipt);
+    }
+    drop(rows);
+    let commands = crate::repos::CommandIntents::new(store);
+    let reason = if expired_by.is_some() {
+        "prompt lease expired before the native input receipt settled"
+    } else {
+        "daemon stopped before the native input receipt settled"
+    };
+    let mut settled = 0;
+    for receipt in pending {
+        let already_reopened = commands.get(&receipt.command_id).await?.is_some_and(|row| {
+            row.attempts > receipt.attempt || row.status == "pending" || row.status == "cancelled"
+        });
+        if !already_reopened {
+            record_delivery_unknown(
+                store,
+                &receipt.message_id,
+                &receipt.session,
+                &receipt.harness,
+                reason,
+            )
+            .await?;
+            let result = serde_json::json!({
+                "accepted": true, "delivered": false, "receipt": "transport_written",
+                "sessionId": receipt.session, "clientMessageId": receipt.message_id,
+            });
+            // A completed native queue acknowledgement keeps its last observed state.
+            settled += store.execute_identity_parameterized_write(
+                "settle_recovered_prompt_receipt",
+                "UPDATE command_intents SET status = 'done', result_json = ?3, error_json = NULL,
+                     completed_at = ?4, lease_until = NULL, revision = revision + 1
+                 WHERE command_id = ?1 AND attempts = ?2 AND kind = 'harness.prompt'
+                   AND status = 'claimed' AND started_at IS NOT NULL",
+                params![receipt.command_id.as_str(), receipt.attempt, result.to_string(), nexus_common::now()],
+            ).await?;
+        }
+        receipt.clear(store).await?;
+    }
+    if settled > 0 {
+        store.events().command_intent_completed().signal();
+    }
+    Ok(settled)
 }

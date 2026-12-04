@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "binding": { "agentId": "a_fixture", "sessionId": "s_fixture" },
+  "headers": { "x-nexus-agent-id": "a_fixture", "x-nexus-session-id": "s_fixture" },
+  "source": {
+    "type": "CUSTOM",
+    "name": "nexus.recording.source",
+    "value": { "version": 1, "mode": "retained-agent", "sessionId": "s_fixture", "daemonBootId": "boot-fixture" }
+  },
+  "events": [
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6MX0",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "user_input", "data": { "streamEventId": 1, "text": "Explain the fixture" } }
+    },
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6Mn0",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "text", "data": { "streamEventId": 2, "text": "A synthetic response." } }
+    },
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6M30",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "tool_call", "data": { "streamEventId": 3, "id": "tool_fixture", "tool": "read", "input": { "path": "fixture.txt" }, "output": "", "status": "completed" } }
+    },
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6NH0",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "plan", "data": { "streamEventId": 4, "entries": [] } }
+    },
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6NX0",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "thinking", "data": { "streamEventId": 5, "text": "Synthetic reasoning." } }
+    },
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6Nn0",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "turn_end", "data": { "streamEventId": 6 } }
+    },
+    {
+      "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6N30",
+      "epoch": "boot-fixture",
+      "event": { "type": "agent.update", "sessionId": "s_fixture", "kind": "commands", "data": { "streamEventId": 7, "commands": [{ "name": "help", "description": "Synthetic command" }] } }
+    }
+  ],
+  "gap": {
+    "cursor": "eyJ2IjoxLCJkYWVtb25Cb290SWQiOiJib290LWZpeHR1cmUiLCJpZCI6MH0",
+    "epoch": "boot-fixture",
+    "event": { "type": "resync", "reason": "source_cursor_missing" }
+  },
+  "error": { "type": "stream.error", "message": "Synthetic source failure" }
+}

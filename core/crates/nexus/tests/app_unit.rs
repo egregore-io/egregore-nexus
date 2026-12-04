@@ -16,6 +16,131 @@ use nexus_store::Store;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(unix)]
+use nexus::daemon::pty_supervisor::{PtyBackend, PtySupervisor};
+#[cfg(unix)]
+#[path = "support/shared_codex_stop_fixture.rs"]
+mod shared_codex_stop_fixture;
+
+/// Run removal controls outside the operator's identity, endpoints, homes and service bus.
+/// Returns true only in the checked private child, before any AppState is wired.
+fn removal_test_isolated(test_name: &str) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const MARKER: &str = "NEXUS_R4_APP_TEST";
+    const ROOT: &str = "NEXUS_R4_APP_ROOT";
+    const DIRS: &[(&str, &str)] = &[
+        ("HOME", "home"),
+        ("NEXUS_HOME", "nexus"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+        ("TMPDIR", "tmp"),
+        ("CODEX_HOME", "codex"),
+        ("CLAUDE_CONFIG_DIR", "claude"),
+        ("GEMINI_CLI_HOME", "agy"),
+    ];
+    if let Some(marker) = std::env::var_os(MARKER) {
+        assert_eq!(marker, test_name, "wrong private removal child marker");
+        let root = PathBuf::from(std::env::var_os(ROOT).expect("missing private removal root"));
+        assert!(root.is_absolute() && root.is_dir());
+        for (key, relative) in DIRS {
+            assert_eq!(
+                std::env::var_os(key),
+                Some(root.join(relative).into_os_string())
+            );
+            assert!(root.join(relative).is_dir());
+        }
+        assert_eq!(std::env::var("PATH").unwrap(), "/usr/bin:/bin");
+        assert_eq!(std::env::var("NEXUS_NO_SYSTEMD_SCOPE").unwrap(), "1");
+        assert_eq!(std::env::var("NEXUS_NO_AUTOSTART").unwrap(), "1");
+        for (key, _) in std::env::vars_os() {
+            assert!(
+                DIRS.iter().any(|(allowed, _)| key == *allowed)
+                    || [
+                        MARKER,
+                        ROOT,
+                        "PATH",
+                        "NEXUS_NO_SYSTEMD_SCOPE",
+                        "NEXUS_NO_AUTOSTART"
+                    ]
+                    .iter()
+                    .any(|allowed| key == *allowed),
+                "unexpected environment key in private removal child: {:?}",
+                key
+            );
+        }
+        return true;
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("nx-r4-app-")
+        .tempdir()
+        .unwrap();
+    for (_, relative) in DIRS {
+        let path = root.path().join(relative);
+        std::fs::create_dir_all(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let stdout = root.path().join("stdout.log");
+    let stderr = root.path().join("stderr.log");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env_clear()
+        .current_dir(root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("NEXUS_NO_SYSTEMD_SCOPE", "1")
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .env(MARKER, test_name)
+        .env(ROOT, root.path())
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap());
+    for (key, relative) in DIRS {
+        command.env(key, root.path().join(relative));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().expect("spawn isolated removal control");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            unsafe {
+                // The still-owned child leads a fresh group created above, never an ambient PID.
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("private removal control exceeded 45s: {test_name}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = std::fs::read_to_string(stdout).unwrap();
+    let stderr = std::fs::read_to_string(stderr).unwrap();
+    assert!(
+        status.success() && stdout.contains("1 passed; 0 failed;"),
+        "private removal control {test_name} failed:\n{}\n{}",
+        stdout,
+        stderr
+    );
+    false
+}
+
 const PENDING_RESPAWN_BASE_BACKOFF_MS: i64 = 30_000;
 const PENDING_RESPAWN_MAX_BACKOFF_MS: i64 = 5 * 60_000;
 const PENDING_RESPAWN_TOMBSTONE_FAILURES: u32 = 3;
@@ -833,6 +958,7 @@ async fn actual_codex_callback_cannot_rewind_replacement_resume_authority() {
         codex_home: Some(home),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![],
     };
@@ -1170,6 +1296,461 @@ async fn admin_remove_kill_targets_the_resolved_pty_session_only() {
     assert_eq!(target_row.presence.as_deref(), Some("offline"));
 
     supervisor.kill(&survivor);
+}
+
+#[cfg(unix)]
+mod shared_native_removal {
+    use super::*;
+    use nexus_contracts::{AgentId, RuntimeSubagentKind, RuntimeSubagentSummary};
+    use nexus_harness_codex::storage::{CodexRuntimeLaunch, CodexRuntimeStateRepo};
+    use nexus_store::repos::{
+        AgentAccessGrants, AgentRuntimes, Agents, NewAgent, NewAgentAccessGrant, NewAgentRuntime,
+        NewTranscriptArchive, TranscriptArchive,
+    };
+    use shared_codex_stop_fixture::SharedCodexStopFixture;
+    use std::time::Duration;
+
+    struct Fixture {
+        state: AppState,
+        store: Arc<Store>,
+        native: SharedCodexStopFixture,
+        alpha_agent: AgentId,
+        beta_agent: AgentId,
+    }
+
+    impl Fixture {
+        async fn new(refused: bool) -> Self {
+            let store = mem_store().await;
+            let state = AppState::wire_pty(store.clone(), &Config::default());
+            state.hold_automatic_supervision_for_test().await.unwrap();
+            let native = SharedCodexStopFixture::new(
+                state.pty_supervisor().unwrap().clone(),
+                env!("CARGO_BIN_EXE_nexus_fake_codex_app_server"),
+                refused,
+            )
+            .await;
+            let alpha_agent = AgentId(format!("a_{}", native.alpha.0));
+            let beta_agent = AgentId(format!("a_{}", native.beta.0));
+            for (sid, aid, name, native_thread) in [
+                (
+                    &native.alpha,
+                    &alpha_agent,
+                    "remove-alpha",
+                    &native.alpha_thread,
+                ),
+                (&native.beta, &beta_agent, "keep-beta", &native.beta_thread),
+            ] {
+                Agents::new(&store)
+                    .create(NewAgent {
+                        agent_id: aid.0.clone(),
+                        project: "default".into(),
+                        name: Some(name.into()),
+                        default_harness: Some("codex".into()),
+                        role: None,
+                        tier: Some("agent".into()),
+                        owner: None,
+                    })
+                    .await
+                    .unwrap();
+                Sessions::new(&store)
+                    .create(NewSession {
+                        session_id: sid.clone(),
+                        name: Some(name.into()),
+                        agent: Some("codex".into()),
+                        kind: "agent".into(),
+                        role: None,
+                        tier: "agent".into(),
+                        harness_session_id: Some(native_thread.clone()),
+                        client_key: Some(format!("ck_{}", sid.0)),
+                        cwd: Some(native.root.path().display().to_string()),
+                        project: "default".into(),
+                        transport: Some("codex-appserver".into()),
+                    })
+                    .await
+                    .unwrap();
+                Sessions::new(&store)
+                    .set_agent_id(sid, &aid.0)
+                    .await
+                    .unwrap();
+                AgentRuntimes::new(&store)
+                    .create(NewAgentRuntime {
+                        runtime_id: sid.0.clone(),
+                        agent_id: aid.0.clone(),
+                        harness: "codex".into(),
+                        cwd: Some(native.root.path().display().to_string()),
+                        transport: Some("codex-appserver".into()),
+                        presence: Some("online".into()),
+                        active: true,
+                    })
+                    .await
+                    .unwrap();
+            }
+            state
+                .wake_registry()
+                .unwrap()
+                .set(&native.alpha, nexus_dispatch::AgentState::Busy);
+            state
+                .wake_registry()
+                .unwrap()
+                .set(&native.beta, nexus_dispatch::AgentState::Idle);
+            state.subagents.upsert(
+                &native.alpha.0,
+                Some(&alpha_agent.0),
+                RuntimeSubagentSummary {
+                    id: "still-running-child".into(),
+                    who: "native child".into(),
+                    kind: RuntimeSubagentKind::CodexThread,
+                    task: Some("must survive refused removal".into()),
+                    started_at: 1,
+                    model: None,
+                    live: true,
+                },
+            );
+            AgentAccessGrants::new(&store)
+                .grant(NewAgentAccessGrant {
+                    agent_id: beta_agent.0.clone(),
+                    principal_project: "default".into(),
+                    principal_name: "remove-alpha".into(),
+                    principal_session_id: Some(native.alpha.0.clone()),
+                    principal_agent_id: Some(alpha_agent.0.clone()),
+                    role: "viewer".into(),
+                    granted_by_name: "operator".into(),
+                    granted_by_project: "default".into(),
+                })
+                .await
+                .unwrap();
+
+            let source = native.root.path().join("alpha-rollout.jsonl");
+            let archive = native.root.path().join("alpha-archive.jsonl");
+            std::fs::write(
+                &source,
+                b"{\"fixture\":\"private alpha native recording\"}\n",
+            )
+            .unwrap();
+            CodexRuntimeStateRepo::new(&store)
+                .upsert_launch(CodexRuntimeLaunch {
+                    runtime_id: native.alpha.clone(),
+                    codex_thread_id: Some(native.alpha_thread.clone()),
+                    codex_home: native.root.path().join("codex-home"),
+                    app_server_sock: native.root.path().join("codex-app-server/codex.sock"),
+                    app_server_pid: Some(native.shared_pid),
+                    mcp_sidecar_pids_json: None,
+                    app_server_adopted: false,
+                })
+                .await
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE codex_runtime_state SET rollout_path=?2 WHERE runtime_id=?1",
+                    libsql::params![native.alpha.0.clone(), source.display().to_string()],
+                )
+                .await
+                .unwrap();
+            // Pin the archive's destination inside this fixture before invoking removal. The
+            // real archive writer then cannot resolve an ambient operator HOME destination.
+            TranscriptArchive::new(&store)
+                .create(NewTranscriptArchive {
+                    runtime_id: native.alpha.0.clone(),
+                    agent_id: Some(alpha_agent.0.clone()),
+                    agent_name: "remove-alpha".into(),
+                    project: "default".into(),
+                    harness: "codex".into(),
+                    source_kind: "file".into(),
+                    source_path: source.display().to_string(),
+                    archive_path: archive.display().to_string(),
+                })
+                .await
+                .unwrap();
+            Self {
+                state,
+                store,
+                native,
+                alpha_agent,
+                beta_agent,
+            }
+        }
+
+        async fn assert_facts_retained(&self) {
+            assert!(Agents::new(&self.store)
+                .find_by_id(&self.alpha_agent.0)
+                .await
+                .unwrap()
+                .is_some());
+            let row = Sessions::new(&self.store)
+                .find_by_session_id(&self.native.alpha)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.presence.as_deref(), Some("online"));
+            assert_eq!(
+                row.harness_session_id.as_deref(),
+                Some(self.native.alpha_thread.as_str())
+            );
+            assert!(
+                AgentRuntimes::new(&self.store)
+                    .find_by_runtime_id(&self.native.alpha.0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .active
+            );
+            assert_eq!(
+                self.state.wake_registry().unwrap().get(&self.native.alpha),
+                nexus_dispatch::AgentState::Busy
+            );
+            assert_eq!(
+                self.state
+                    .subagents
+                    .snapshot_for_runtime(&self.native.alpha.0, &[])
+                    .len(),
+                1
+            );
+            assert_eq!(
+                AgentAccessGrants::new(&self.store)
+                    .list_for_agent(&self.beta_agent.0)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let archive = TranscriptArchive::new(&self.store)
+                .find_by_runtime_id(&self.native.alpha.0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(archive.bytes_archived, 0);
+            assert_eq!(archive.last_event, None);
+            assert!(!self.native.root.path().join("alpha-archive.jsonl").exists());
+        }
+
+        async fn close(&self) {
+            self.native.close().await;
+            self.state.teardown_owned_transports_for_shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_shared_native_stop_prevents_remove_and_delete_side_effects() {
+        if !removal_test_isolated("shared_native_removal::refused_shared_native_stop_prevents_remove_and_delete_side_effects") { return; }
+        for delete in [false, true] {
+            let f = Fixture::new(true).await;
+            f.native.start_alpha().await;
+            let mut events = f.state.ws.subscribe();
+            let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+                if delete {
+                    f.state
+                        .delete_agent(&admin_caller(), Some(&f.alpha_agent), "remove-alpha")
+                        .await
+                } else {
+                    f.state
+                        .remove_agent(&admin_caller(), Some(&f.alpha_agent), "remove-alpha", true)
+                        .await
+                }
+            })
+            .await
+            .expect("operator removal must settle a native refusal");
+            assert_eq!(outcome.unwrap_err().code, nexus_contracts::codes::CONFLICT);
+            f.native.assert_exact_alpha_interrupt();
+            f.native.assert_alpha_retained();
+            f.assert_facts_retained().await;
+            while let Ok(event) = events.try_recv() {
+                assert_ne!(event.method, "agent.removed");
+                if event.method == "agent.status" {
+                    assert_ne!(event.params.as_ref().unwrap()["presence"], "offline");
+                }
+            }
+            f.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_shared_native_stop_delays_remove_effects_until_exact_native_terminal() {
+        if !removal_test_isolated("shared_native_removal::successful_shared_native_stop_delays_remove_effects_until_exact_native_terminal") { return; }
+        let f = Fixture::new(false).await;
+        f.native.start_alpha().await;
+        let mut events = f.state.ws.subscribe();
+        let caller = admin_caller();
+        let mut removal =
+            Box::pin(
+                f.state
+                    .remove_agent(&caller, Some(&f.alpha_agent), "remove-alpha", true),
+            );
+        tokio::select! {
+            outcome = &mut removal => panic!("removal settled before native terminal: {outcome:?}"),
+            _ = f.native.wait_interrupt_ack() => {}
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut removal)
+                .await
+                .is_err()
+        );
+        f.native.assert_alpha_retained();
+        f.assert_facts_retained().await;
+        f.native.release_interrupt();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), removal)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "removed"
+        );
+        f.native.assert_alpha_removed();
+        let row = Sessions::new(&f.store)
+            .find_by_session_id(&f.native.alpha)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.presence.as_deref(), Some("offline"));
+        assert_eq!(
+            f.state.wake_registry().unwrap().get(&f.native.alpha),
+            nexus_dispatch::AgentState::Offline
+        );
+        assert!(f
+            .state
+            .subagents
+            .snapshot_for_runtime(&f.native.alpha.0, &[])
+            .is_empty());
+        assert!(AgentAccessGrants::new(&f.store)
+            .list_for_agent(&f.beta_agent.0)
+            .await
+            .unwrap()
+            .is_empty());
+        let archive = TranscriptArchive::new(&f.store)
+            .find_by_runtime_id(&f.native.alpha.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(archive.bytes_archived > 0);
+        assert_eq!(archive.last_event.as_deref(), Some("stop"));
+        let mut removed = false;
+        while let Ok(event) = events.try_recv() {
+            removed |= event.method == "agent.removed";
+        }
+        assert!(removed);
+        // Stop/removal retains the conversation row, but its managed backend is now gone.
+        // Delete must purge that retained stopped identity without requiring a second kill.
+        assert_eq!(
+            f.state
+                .delete_agent(&caller, Some(&f.alpha_agent), "remove-alpha")
+                .await
+                .unwrap()
+                .status,
+            "deleted"
+        );
+        assert!(Sessions::new(&f.store)
+            .find_by_session_id(&f.native.alpha)
+            .await
+            .unwrap()
+            .is_none());
+        f.native.assert_alpha_removed();
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn untracked_native_teardown_allows_repeated_kill_and_delete() {
+    if !removal_test_isolated("untracked_native_teardown_allows_repeated_kill_and_delete") {
+        return;
+    }
+    for with_supervisor in [false, true] {
+        let store = mem_store().await;
+        let state = if with_supervisor {
+            AppState::wire_pty(store.clone(), &Config::default())
+        } else {
+            AppState::wire_with_registry(
+                store.clone(),
+                &Config::default(),
+                nexus_agent::AdapterRegistry::with_builtins(),
+            )
+        };
+        state.hold_automatic_supervision_for_test().await.unwrap();
+        for transport in ["codex-appserver", "pty", "acp"] {
+            let name = format!("unbound-{transport}");
+            let sid = SessionId(format!("s_{name}"));
+            Sessions::new(&store)
+                .create(NewSession {
+                    session_id: sid.clone(),
+                    name: Some(name.clone()),
+                    agent: Some("codex".into()),
+                    kind: "agent".into(),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: None,
+                    client_key: None,
+                    cwd: None,
+                    project: "default".into(),
+                    transport: Some(transport.into()),
+                })
+                .await
+                .unwrap();
+            state.subagents.upsert(
+                &sid.0,
+                None,
+                nexus_contracts::RuntimeSubagentSummary {
+                    id: "stale-child".into(),
+                    who: "stale child".into(),
+                    kind: nexus_contracts::RuntimeSubagentKind::CodexThread,
+                    task: None,
+                    started_at: 1,
+                    model: None,
+                    live: true,
+                },
+            );
+            for kill in [true, true, false] {
+                assert_eq!(
+                    state
+                        .remove_agent(&admin_caller(), None, &name, kill)
+                        .await
+                        .unwrap()
+                        .status,
+                    "removed"
+                );
+                assert_eq!(
+                    Sessions::new(&store)
+                        .find_by_session_id(&sid)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .presence
+                        .as_deref(),
+                    Some("offline")
+                );
+                assert!(state.subagents.snapshot_for_runtime(&sid.0, &[]).is_empty());
+            }
+            assert_eq!(
+                state
+                    .delete_agent(&admin_caller(), None, &name)
+                    .await
+                    .unwrap()
+                    .status,
+                "deleted"
+            );
+            assert!(Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                state
+                    .delete_agent(&admin_caller(), None, &name)
+                    .await
+                    .unwrap()
+                    .status,
+                "not_found"
+            );
+            assert_eq!(
+                state
+                    .remove_agent(&admin_caller(), None, &name, true)
+                    .await
+                    .unwrap()
+                    .status,
+                "not_found"
+            );
+        }
+        state.teardown_owned_transports_for_shutdown().await;
+    }
 }
 
 // ── Source lifecycle tests ────────────────────────────────────────────────────────────────────

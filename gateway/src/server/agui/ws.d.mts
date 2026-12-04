@@ -37,6 +37,7 @@ export interface AguiWsSessionBound {
   t: "session.bound";
   agentId: string;
   sessionId: string;
+  node?: string;
 }
 
 export interface AguiWsDeveloperEventSource {
@@ -77,6 +78,10 @@ export interface AguiWsPumpOptions {
 }
 
 export interface AguiWsDeps {
+  /** Trusted server configuration, never forwarded request headers. */
+  publicOrigin?: string;
+  acpTransport?: ReturnType<typeof import("../acp/channel").createAcpWebSocketTransport>;
+  acpLaneBridge?: import("./acpLaneBridge").AguiAcpLaneBridge;
   runtimeSnapshots?: import("./runtimeSnapshots").RuntimeSnapshotSource;
   fetchHandler?: (request: Request) => Promise<Response>;
   observe?: (request: Request) => Promise<Response>;
@@ -99,7 +104,12 @@ export interface AguiWsDeps {
   /** One gateway-wide poll cadence for the daemon-owned transition projection. */
   commandQueueEventPollMs?: number;
   commandQueueObservationPollMs?: number;
+  /** Private live native-observer wake source; production wires the shared daemon connector. */
+  commandQueueObservationConnector?: import("./daemonPushRelay.mjs").DaemonPushConnector | null;
   commandQueueHub?: CommandQueueHub;
+  hookDecisions?: import("../hookDecisionsClient.mjs").HookDecisionsClient | null;
+  peerLinkManager?: import("../peer/manager").PeerLinkManager;
+  peerRelay?: import("../peer/relay").PeerRelay;
 }
 
 export interface CommandQueueHubHandlers {
@@ -134,9 +144,9 @@ export function handleWs(
 export function attachAguiWsUpgrade(
   server: unknown,
   options?: AguiWsDeps,
-): Promise<unknown>;
+): Promise<import("ws").WebSocketServer & { shutdown(): Promise<void> }>;
 
-export function toObserveRequest(request: Request): Request;
+export function toObserveRequest(request: Request, signal?: AbortSignal): Request;
 
 export function pumpSseResponseToSocket(
   response: Response,

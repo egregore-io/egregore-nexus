@@ -49,30 +49,50 @@ export class GatewayChangeBus {
     afterRevision: number,
     options: WaitForChangeOptions,
   ): Promise<number> {
-    const current = this.revision(key);
-    if (current > afterRevision || options.signal?.aborted) {
-      return Promise.resolve(current);
+    const afterRevisions = new Map<string, number>([[key, afterRevision]]);
+    return this.waitForAnyChange([key], afterRevisions, options).then(() => this.revision(key));
+  }
+
+  waitForAnyChange(
+    keys: readonly string[],
+    afterRevisions: ReadonlyMap<string, number>,
+    options: WaitForChangeOptions,
+  ): Promise<void> {
+    const uniqueKeys = [...new Set(keys.filter((key) => key.length > 0))];
+    if (uniqueKeys.length === 0 || options.signal?.aborted) {
+      return Promise.resolve();
+    }
+    for (const key of uniqueKeys) {
+      if (this.revision(key) > (afterRevisions.get(key) ?? 0)) {
+        return Promise.resolve();
+      }
     }
 
-    this.waiters.set(key, this.waiterCount(key) + 1);
+    for (const key of uniqueKeys) {
+      this.waiters.set(key, this.waiterCount(key) + 1);
+    }
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (revision: number) => {
+      const unsubscribes: Array<() => void> = [];
+      const finish = () => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        unsubscribe();
-        options.signal?.removeEventListener("abort", onAbort);
-        const remaining = this.waiterCount(key) - 1;
-        if (remaining > 0) this.waiters.set(key, remaining);
-        else this.waiters.delete(key);
-        resolve(revision);
+        for (const unsubscribe of unsubscribes) unsubscribe();
+        options.signal?.removeEventListener("abort", finish);
+        for (const key of uniqueKeys) {
+          const remaining = this.waiterCount(key) - 1;
+          if (remaining > 0) this.waiters.set(key, remaining);
+          else this.waiters.delete(key);
+        }
+        resolve();
       };
-      const onAbort = () => finish(this.revision(key));
-      const unsubscribe = this.subscribe(key, finish);
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(() => finish(this.revision(key)), Math.max(0, options.timeoutMs));
+      for (const key of uniqueKeys) {
+        unsubscribes.push(this.subscribe(key, finish));
+      }
+      options.signal?.addEventListener("abort", finish, { once: true });
+      timer = setTimeout(finish, Math.max(0, options.timeoutMs));
     });
   }
 }

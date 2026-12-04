@@ -1,5 +1,19 @@
 # Windows validation
 
+Non-Unix PTY creation fails with a spawn error if the child-reaper thread cannot
+start. Cleanup attempts to terminate the child without blocking the caller in a
+wait; a cleanup failure remains visible in the spawn error. The portable failure
+and success paths have injected unit controls runnable on Unix, but these do not
+replace native Windows process-lifecycle verification.
+
+The vendored ConPTY child and cloned killer interpret `TerminateProcess` using
+the [Win32 return contract](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess#return-value):
+nonzero accepts the termination request; zero returns the native last error.
+The error is read only after failure and is propagated by both killer handles.
+Portable `windows_termination_result` tests exercise their shared result mapper,
+not a Windows syscall. A successful request is asynchronous and does not prove
+process exit; cleanup does not add a blocking wait.
+
 ## Native Windows gate
 
 The public [native-artifact workflow](../.github/workflows/npm-native-artifacts.yml)

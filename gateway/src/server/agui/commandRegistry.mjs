@@ -6,12 +6,13 @@
 // CATALOG_VERSION — bump it whenever a descriptor here changes so clients
 // re-fetch instead of routing off a stale map.
 
-export const CATALOG_VERSION = "v1";
+export const CATALOG_VERSION = "v2";
 
 // class=gateway verbs dispatch to these REST handlers through the same fetch
 // handler the socket already uses for `input`.
 const GATEWAY_VERB_ROUTES = {
   compact: "/api/conversation/compact",
+  send_now: "/api/conversation/send_now",
 };
 
 const GATEWAY_COMMANDS = [
@@ -22,6 +23,15 @@ const GATEWAY_COMMANDS = [
     description: "Trigger native context compaction on the target session.",
     invocation: "structured",
     needsTurn: true,
+    args: [],
+  },
+  {
+    name: "send_now",
+    class: "gateway",
+    title: "Send queued message now",
+    description: "Send the agent's natively queued input immediately (Claude Ctrl+Enter, agy Alt+M).",
+    invocation: "structured",
+    needsTurn: false,
     args: [],
   },
 ];

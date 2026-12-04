@@ -7,6 +7,8 @@
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use typeshare::typeshare;
 
+use crate::{AgentId, RuntimeSupervisionReport, SessionId};
+
 /// Initial Gateway projection payload version.
 pub const GATEWAY_PROJECTION_VERSION: u32 = 1;
 
@@ -32,6 +34,8 @@ pub enum GatewayProjectionKind {
     IdentityUpserted,
     #[serde(rename = "identity.removed")]
     IdentityRemoved,
+    #[serde(rename = "identity.metadata.updated")]
+    IdentityMetadataUpdated,
     #[serde(rename = "runtime.upserted")]
     RuntimeUpserted,
     #[serde(rename = "runtime.stopped")]
@@ -52,6 +56,21 @@ pub enum GatewayProjectionKind {
     NotificationEmitted,
     #[serde(rename = "presence.changed")]
     PresenceChanged,
+    #[serde(rename = "runtime.subagents.changed")]
+    RuntimeSubagentsChanged,
+    #[serde(rename = "runtime.supervision.changed")]
+    RuntimeSupervisionChanged,
+}
+
+/// A committed supervision observation for one exact durable runtime owner.
+/// It carries no native liveness or model-evidence fields.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeSupervisionChangedPayload {
+    pub agent_id: AgentId,
+    pub runtime_id: SessionId,
+    pub supervision_report: RuntimeSupervisionReport,
 }
 
 /// One immutable canonical fact ordered within a volatile daemon boot epoch.

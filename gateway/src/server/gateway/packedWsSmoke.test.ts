@@ -32,6 +32,12 @@ afterEach(async () => {
 });
 
 describe("packed public Gateway WebSocket closure", () => {
+  it("classifies only a completed IPC peer reset as ordinary disconnect", () => {
+    const reset = Object.assign(new Error("fixture reset"), { code: "ECONNRESET" });
+    expect(() => checkCompletedIpcDisconnect(reset, true)).not.toThrow();
+    expect(() => checkCompletedIpcDisconnect(reset, false)).toThrow();
+    expect(() => checkCompletedIpcDisconnect(Object.assign(new Error("fixture I/O"), { code: "EIO" }), true)).toThrow();
+  });
   it("runs both WS lanes through the installed launcher from a foreign cwd", async () => {
     const temporaryRoot = await mkdtemp(join(tmpdir(), "nexus-packed-ws-"));
     temporaryRoots.push(temporaryRoot);
@@ -69,6 +75,7 @@ async function installPackedGateway(temporaryRoot: string): Promise<PackedInstal
   await mkdir(foreignCwd, { recursive: true });
   await cp(join(root, "package.json"), join(stage, "package.json"));
   for (const script of [
+    "sqlite-worker.mjs",
     "gateway-serve-impl.mjs",
     "gateway-serve.mjs",
     "nexus-gateway.mjs",
@@ -695,7 +702,12 @@ async function startDaemonIpcFixture(nexusHome: string): Promise<DaemonIpcFixtur
   const socketPath = fixtureSocketPath(nexusHome, "daemon-ipc");
   const requests: Array<Record<string, unknown>> = [];
   const sockets = new Set<Socket>();
+  const errors: Error[] = [];
   const server = createNetServer((socket) => {
+    socket.on("error", error => {
+      try { checkCompletedIpcDisconnect(error, socket.writableFinished); }
+      catch { errors.push(error); }
+    });
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     readFramedJson(socket, (request) => {
@@ -722,7 +734,10 @@ async function startDaemonIpcFixture(nexusHome: string): Promise<DaemonIpcFixtur
     count(kind) {
       return requests.filter((request) => commandKind(request) === kind).length;
     },
-    close: () => closeNetFixture(server, sockets, socketPath),
+    close: async () => {
+      await closeNetFixture(server, sockets, socketPath);
+      if (errors.length) throw new AggregateError(errors, "packed IPC fixture failed");
+    },
   };
 }
 
@@ -860,6 +875,14 @@ async function closeNetFixture(
   for (const socket of sockets) socket.destroy();
   await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   if (process.platform !== "win32") await rm(socketPath, { force: true });
+}
+
+function checkCompletedIpcDisconnect(error: NodeJS.ErrnoException, responseWritten: boolean): void {
+  // The real one-response IPC client destroys its owned socket after a reply or
+  // cancellation. In particular, shutdown cancels the session-queue read. A reset
+  // after the fixture flushed its reply is not an unhandled server exception.
+  // Early resets and every other I/O error remain fixture failures at close().
+  if (!responseWritten || error.code !== "ECONNRESET") throw error;
 }
 
 function fixtureSocketPath(rootPath: string, label: string): string {

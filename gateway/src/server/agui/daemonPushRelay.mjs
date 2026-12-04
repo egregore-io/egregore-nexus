@@ -18,6 +18,10 @@ import { createConnection } from "node:net";
 let sharedConnection;
 const RECONNECT_BASE_MS = 100;
 const RECONNECT_MAX_MS = 5_000;
+// Projection frames that arrive before the Gateway projection service subscribes are held, not
+// dropped: the daemon sends one batch and waits for its ACK before sending the next (T-995).
+const MAX_HELD_PROJECTION_FRAMES = 1024;
+const MAX_HELD_PROJECTION_BYTES = 8 * 1024 * 1024;
 
 export function createDaemonPushAgentSessionRelay(sessionId, deps = {}) {
   return ({ onEvent, onGap = () => {} }) => {
@@ -157,6 +161,7 @@ class DaemonPushConnection {
   #socket;
   #buffer = Buffer.alloc(0);
   #connected = false;
+  #turnObservationSupported = false;
   #closed = false;
   #manifest;
   #daemonBootId;
@@ -164,9 +169,17 @@ class DaemonPushConnection {
   #readManifest;
   #subscriptions = new Map();
   #projectionHandlers = new Set();
+  #heldProjectionFrames = [];
+  #heldProjectionBytes = 0;
+  #projectionReplayNeeded = false;
+  #projectionReleaseQueued = false;
   #hookProvider;
   #hookReadiness;
+  #agentHook;
+  #agentHookSocket;
+  #agentHookTimer;
   #opening = false;
+  #renegotiatingSocket;
   #reconnectAttempt = 0;
   #reconnectTimer;
   #paused = false;
@@ -187,6 +200,8 @@ class DaemonPushConnection {
   }
 
   subscribe(subscription, handlers) {
+    // Native observation wakes are live hints, never replay/history cursor consumers.
+    if (subscription.lane === "turn_observation") subscription = { ...subscription, afterId: 0 };
     const key = subscriptionKey(subscription);
     let entry = this.#subscriptions.get(key);
     const alreadySubscribed = Boolean(entry);
@@ -203,14 +218,17 @@ class DaemonPushConnection {
       queueMicrotask(() => {
         if (entry?.handlers.has(handlers)) handlers.onFrame(fleetResyncFrame(cursor));
       });
-    } else if (this.#connected) {
+    } else if (this.#connected &&
+        (subscription.lane !== "turn_observation" || this.#turnObservationSupported) &&
+        !(alreadySubscribed && subscription.lane === "turn_observation")) {
       this.#writeFrame({ t: "subscribe", ...subscription });
     }
     return () => {
       entry?.handlers.delete(handlers);
       if (entry && entry.handlers.size === 0) {
         this.#subscriptions.delete(key);
-        if (this.#connected) {
+        if (this.#connected &&
+            (subscription.lane !== "turn_observation" || this.#turnObservationSupported)) {
           this.#writeFrame({
             t: "unsubscribe",
             lane: subscription.lane,
@@ -223,12 +241,64 @@ class DaemonPushConnection {
 
   subscribeProjections(handlers) {
     this.#projectionHandlers.add(handlers);
+    if (this.#projectionReplayNeeded) {
+      // The hold overflowed before anyone subscribed. Never deliver a partial prefix; reconnect so
+      // the daemon replays its unacknowledged backlog from the last ACK to this subscriber.
+      this.#dropHeldProjections();
+      this.resyncProjections();
+    } else if (this.#heldProjectionFrames.length > 0) {
+      this.#queueProjectionRelease();
+    }
     return () => this.#projectionHandlers.delete(handlers);
+  }
+
+  #holdProjectionFrame(frame) {
+    if (this.#projectionReplayNeeded) return;
+    const bytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
+    if (this.#heldProjectionFrames.length >= MAX_HELD_PROJECTION_FRAMES
+        || this.#heldProjectionBytes + bytes > MAX_HELD_PROJECTION_BYTES) {
+      this.#dropHeldProjections();
+      this.#projectionReplayNeeded = true;
+      // With a subscriber already present, replay now; otherwise the first subscribe does it.
+      if (this.#projectionHandlers.size > 0) this.resyncProjections();
+      return;
+    }
+    this.#heldProjectionFrames.push(frame);
+    this.#heldProjectionBytes += bytes;
+  }
+
+  #queueProjectionRelease() {
+    if (this.#projectionReleaseQueued) return;
+    this.#projectionReleaseQueued = true;
+    // Deliver after subscribeProjections returns, in daemon order. Frames routed meanwhile join
+    // the hold behind the earlier ones (see #routeFrame), so ordering is preserved.
+    queueMicrotask(() => {
+      this.#projectionReleaseQueued = false;
+      if (this.#projectionHandlers.size === 0) return;
+      const frames = this.#heldProjectionFrames;
+      this.#heldProjectionFrames = [];
+      this.#heldProjectionBytes = 0;
+      for (const frame of frames) {
+        for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
+      }
+    });
+  }
+
+  #dropHeldProjections() {
+    this.#heldProjectionFrames = [];
+    this.#heldProjectionBytes = 0;
+    this.#projectionReplayNeeded = false;
   }
 
   async ackProjection(ack) {
     if (!this.#connected) throw new Error("daemon projection connection is not ready");
     this.#writeFrame({ t: "projection.ack", ack });
+  }
+
+  /** Re-negotiate the authenticated stream so the daemon replays unacked projection backlog. */
+  resyncProjections() {
+    if (this.#closed) return;
+    if (this.#connected) this.#socket?.destroy();
   }
 
   registerHooks(capabilities, handler) {
@@ -239,15 +309,38 @@ class DaemonPushConnection {
     const registration = { capabilities, handler };
     this.#hookProvider = registration;
     this.#hookReadiness?.resolve();
+    void this.ready?.catch(() => {});
     this.ready = new Promise((resolve) => {
       this.#hookReadiness = { registration, resolve };
     });
-    if (this.#connected) this.#socket?.destroy();
+    if (this.#connected) this.#renegotiate();
     return () => {
       if (this.#hookProvider !== registration) return;
       this.#hookProvider = undefined;
-      if (this.#connected) this.#socket?.destroy();
+      if (this.#connected) this.#renegotiate();
     };
+  }
+
+  registerAgentHook(handler, onError, onReady = () => {}) {
+    if (this.#closed || this.#agentHook || typeof handler !== "function" || typeof onError !== "function"
+      || typeof onReady !== "function") throw new Error("agent_hook_registration_invalid");
+    const registration = { handler, onError, onReady, pending: 0, bytes: 0 };
+    this.#agentHook = registration;
+    // Re-negotiate the existing authenticated connection. This never subscribes
+    // to a session or asks for retained events; the Core owns the identity.
+    if (this.#connected) this.#renegotiate();
+    return () => {
+      if (this.#agentHook !== registration) return;
+      this.#agentHook = undefined; this.#agentHookSocket = undefined;
+      clearTimeout(this.#agentHookTimer);
+      if (this.#connected) this.#renegotiate();
+    };
+  }
+
+  #renegotiate() {
+    if (!this.#socket) return;
+    this.#renegotiatingSocket = this.#socket;
+    this.#socket.destroy();
   }
 
   /** Flow control for an independently owned reader; never pause the shared fanout connector. */
@@ -268,6 +361,7 @@ class DaemonPushConnection {
 
   close() {
     this.#closed = true;
+    this.#turnObservationSupported = false;
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
     this.#socket?.destroy();
@@ -275,59 +369,76 @@ class DaemonPushConnection {
     this.#buffer = Buffer.alloc(0);
     this.#subscriptions.clear();
     this.#projectionHandlers.clear();
+    this.#dropHeldProjections();
     this.#hookProvider = undefined;
     this.#hookReadiness?.resolve();
     this.#hookReadiness = undefined;
+    this.#agentHook = undefined; this.#agentHookSocket = undefined;
+    clearTimeout(this.#agentHookTimer);
   }
 
   async #connect() {
     if (this.#closed || this.#connected || this.#opening) return;
     this.#opening = true;
     try {
-      // The daemon replaces this boot-scoped manifest on every restart. Always reread it instead of
-      // retaining the old socket path/token in the long-lived gateway process.
-      const nextManifest = JSON.parse(await this.#readManifest(this.#manifestPath));
-      if (this.#closed) return;
-      const previousBoot = this.#manifest?.daemonBootId;
-      if (previousBoot && nextManifest.daemonBootId && previousBoot !== nextManifest.daemonBootId) {
-        for (const entry of this.#subscriptions.values()) {
-          // Fleet has an explicit connection-local resync boundary that resets an ahead cursor.
-          // Other boot-scoped developer rings and the replaced agent stream store restart at zero.
-          if (entry.subscription.lane !== "developer_event" || entry.subscription.sessionId !== "fleet") {
-            entry.subscription.afterId = 0;
+      while (!this.#closed) {
+        // The daemon replaces this boot-scoped manifest on every restart. Always reread it instead of
+        // retaining the old socket path/token in the long-lived gateway process.
+        const nextManifest = JSON.parse(await this.#readManifest(this.#manifestPath));
+        if (this.#closed) return;
+        const previousBoot = this.#manifest?.daemonBootId;
+        if (previousBoot && nextManifest.daemonBootId && previousBoot !== nextManifest.daemonBootId) {
+          for (const entry of this.#subscriptions.values()) {
+            // Fleet has an explicit connection-local resync boundary that resets an ahead cursor.
+            // Other boot-scoped developer rings and the replaced agent stream store restart at zero.
+            if (entry.subscription.lane !== "developer_event" || entry.subscription.sessionId !== "fleet") {
+              entry.subscription.afterId = 0;
+            }
           }
         }
+        this.#manifest = nextManifest;
+        this.#daemonBootId = typeof nextManifest.daemonBootId === "string"
+          ? nextManifest.daemonBootId
+          : undefined;
+        this.#buffer = Buffer.alloc(0);
+        const outcome = await this.#openSocket();
+        if (outcome === "renegotiated") continue;
+        this.#reconnectAttempt = 0;
+        return;
       }
-      this.#manifest = nextManifest;
-      this.#daemonBootId = typeof nextManifest.daemonBootId === "string"
-        ? nextManifest.daemonBootId
-        : undefined;
-      this.#buffer = Buffer.alloc(0);
-      await this.#openSocket();
-      this.#reconnectAttempt = 0;
     } finally {
       this.#opening = false;
     }
   }
 
   async #openSocket() {
-    if (this.#closed) return;
-    await new Promise((resolve, reject) => {
+    if (this.#closed) return "closed";
+    this.#turnObservationSupported = false;
+    return new Promise((resolve, reject) => {
       const socket = createConnection({ path: this.#manifest.path });
       this.#socket = socket;
       let opened = false;
       let protocolReady = false;
       let helloHookProvider;
+      let helloAgentHook;
       socket.once("connect", () => {
         opened = true;
         this.#connected = true;
         helloHookProvider = this.#hookProvider;
+        helloAgentHook = this.#agentHook;
+        const hooks = helloHookProvider?.capabilities;
         this.#writeFrame({
           t: "hello",
           version: 1,
           token: this.#manifest.token,
-          subscriptions: [...this.#subscriptions.values()].map((entry) => entry.subscription),
-          ...(helloHookProvider ? { hooks: helloHookProvider.capabilities } : {}),
+          // Older daemons reject unknown lane enums in hello. Optional wake lanes are
+          // subscribed only after this socket explicitly advertises support in ready.
+          subscriptions: [...this.#subscriptions.values()]
+            .filter((entry) => entry.subscription.lane !== "turn_observation")
+            .map((entry) => entry.subscription),
+          ...(helloAgentHook ? { hooks: { protocolVersion: 1, generation: hooks?.generation ?? "agent-hook",
+            events: [...new Set([...(hooks?.events ?? []), "agent.output"])] } }
+            : hooks ? { hooks } : {}),
         });
       });
       socket.once("error", (error) => {
@@ -343,14 +454,39 @@ class DaemonPushConnection {
             return true;
           }
           this.#daemonBootId = frame.daemonBootId;
+          const hadTurnObservation = this.#turnObservationSupported;
+          this.#turnObservationSupported = frame.turnObservation === true;
+          if (this.#turnObservationSupported && !hadTurnObservation) {
+            for (const entry of this.#subscriptions.values()) {
+              if (entry.subscription.lane === "turn_observation") {
+                this.#writeFrame({ t: "subscribe", ...entry.subscription, afterId: 0 });
+              }
+            }
+          }
           protocolReady = true;
           const hookReadiness = this.#hookReadiness;
           if (hookReadiness && hookReadiness.registration === helloHookProvider) {
             hookReadiness.resolve();
             this.#hookReadiness = undefined;
           }
-          resolve();
+          resolve("ready");
+          if (helloAgentHook && this.#agentHook === helloAgentHook) {
+            this.#agentHookTimer = setTimeout(() => {
+              if (this.#socket === socket && this.#agentHook === helloAgentHook && this.#agentHookSocket !== socket)
+                helloAgentHook.onError(new Error("agent_hook_unsupported"));
+            }, 1000);
+            this.#agentHookTimer.unref?.();
+          }
           return true;
+        }
+        if (frame?.t === "agent.hook.ready") {
+          if (!protocolReady || !helloAgentHook || this.#agentHook !== helloAgentHook
+            || frame.protocol !== "nexus.agent-hook/v1") {
+            helloAgentHook?.onError(new Error("agent_hook_protocol_invalid"));
+            socket.destroy(); return true;
+          }
+          this.#agentHookSocket = socket; clearTimeout(this.#agentHookTimer);
+          helloAgentHook.onReady(); return true;
         }
         if (frame?.t === "error" && !protocolReady) {
           const error = new Error(frame.message || frame.code || "daemon push handshake rejected");
@@ -366,12 +502,28 @@ class DaemonPushConnection {
       });
       socket.on("close", () => {
         if (this.#socket !== socket) return;
+        const renegotiating = this.#renegotiatingSocket === socket;
+        if (renegotiating) this.#renegotiatingSocket = undefined;
         this.#connected = false;
+        this.#turnObservationSupported = false;
+        this.#agentHookSocket = undefined; clearTimeout(this.#agentHookTimer);
+        this.#agentHook?.onError(new Error("agent_hook_disconnected"));
         this.#socket = undefined;
         // Length-prefixed bytes are boot/socket scoped. A partial old frame must never prefix the
         // first frame from the replacement daemon endpoint.
         this.#buffer = Buffer.alloc(0);
-        if (!protocolReady) reject(new Error("daemon push closed before ready"));
+        // Held projection frames are socket scoped too: the replacement socket's daemon replays
+        // every unacknowledged event, so keeping old copies would only deliver duplicates.
+        this.#dropHeldProjections();
+        if (!protocolReady) {
+          if (renegotiating && !this.#closed) {
+            // Transfer readiness ownership to the replacement handshake inside #connect()'s loop
+            // so connection.ready stays pending until the replacement socket receives "ready".
+            resolve("renegotiated");
+            return;
+          }
+          reject(new Error("daemon push closed before ready"));
+        }
         if (opened && !this.#closed) this.#scheduleReconnect();
       });
     });
@@ -425,17 +577,56 @@ class DaemonPushConnection {
       this.#handleHookEvaluation(frame);
       return;
     }
+    if (frame.t === "agent.hook") {
+      const hook = this.#agentHook; const socket = this.#socket;
+      if (!hook || !socket || this.#agentHookSocket !== socket) return;
+      const reportError = (error) => {
+        if (this.#agentHook !== hook || this.#socket !== socket) return;
+        // Consumer diagnostics must not interrupt framing or reject dispatch cleanup.
+        try { hook.onError(error); } catch {}
+      };
+      const bytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
+      if (bytes > 8 * 1024 * 1024 || hook.pending >= 16 || hook.bytes + bytes > 16 * 1024 * 1024) {
+        reportError(new Error("agent_hook_backpressure")); return;
+      }
+      hook.pending++; hook.bytes += bytes;
+      const release = () => { hook.pending--; hook.bytes -= bytes; };
+      let result;
+      try {
+        result = hook.handler(frame.event);
+      } catch (error) {
+        release(); reportError(error); return;
+      }
+      // A synchronous consumer has finished admission before the next frame in this chunk.
+      // Only returned asynchronous work retains the bounded in-flight reservation.
+      if (result === undefined) {
+        release(); return;
+      }
+      void Promise.resolve(result).then(release, error => { release(); reportError(error); });
+      return;
+    }
     if (frame.t === "projection" || frame.t === "projection.gap") {
+      if (this.#projectionHandlers.size === 0 || this.#heldProjectionFrames.length > 0
+          || this.#projectionReplayNeeded) {
+        this.#holdProjectionFrame(frame);
+        if (this.#projectionHandlers.size > 0 && !this.#projectionReplayNeeded) {
+          this.#queueProjectionRelease();
+        }
+        return;
+      }
       for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
       return;
     }
-    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "gap") return;
+    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "gap") return;
     if (!frame.sessionId) return;
-    const lane = frame.t === "developer.event" || frame.lane === "developer_event"
+    const lane = frame.t === "turn.observation" || (frame.t === "gap" && frame.lane === "turn_observation")
+      ? "turn_observation"
+      : frame.t === "developer.event" || frame.lane === "developer_event"
       ? "developer_event"
       : frame.t === "raw" || frame.lane === "raw"
         ? "raw"
         : "agent";
+    if (lane === "turn_observation" && !this.#turnObservationSupported) return;
     const key = subscriptionKey({ lane, sessionId: frame.sessionId });
     const entry = this.#subscriptions.get(key);
     if (!entry) return;
@@ -479,6 +670,7 @@ class DaemonPushConnection {
   }
 
   #advanceCursor(entry, frame) {
+    if (entry.subscription.lane === "turn_observation") return;
     let cursor;
     if (frame.t === "agent.update") cursor = frame.streamEventId;
     else if (frame.t === "raw") cursor = frame.streamRawId;

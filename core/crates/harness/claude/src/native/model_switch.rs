@@ -1,0 +1,820 @@
+//! One volatile selection per native binding. Requests, terminal writes and native
+//! observations are separate facts. Only the binding owner supplies fresh observations.
+use super::model_catalog::{is_valid_token, ModelCatalog};
+use super::transcript::ClaudeHookRecord;
+use nexus_contracts::{codes, headed_models::QueuedModelSwitchParams, ContractError};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+pub const MANUAL: &str = "needs_confirmation_in_terminal";
+pub const QUEUED: &str = "waiting_for_idle";
+pub const AWAITING_NATIVE: &str = "waiting_for_native_model_record";
+const STAGE_WAIT: Duration = Duration::from_secs(8);
+const NATIVE_RECORD_WAIT: Duration = Duration::from_secs(12);
+
+pub struct SwitchControl {
+    binding_id: String,
+    next_request_id: u64,
+    request: Option<Request>,
+    rejected: Option<Value>,
+    unconfirmed: Option<Value>,
+    // A superseded command can still own a draft or a modal.
+    barrier: Option<String>,
+    saw_dialog: bool,
+    last_response: Option<(String, String)>,
+    last_confirmed_choice: Option<(String, String)>,
+    pub startup_offset: Option<u64>,
+    /// A settled selection must yield its composer before another prompt is written.
+    pub check_composer: bool,
+    pub hook_len: Option<u64>,
+    pub awaiting_submit: Option<std::time::Instant>,
+}
+
+impl Default for SwitchControl {
+    fn default() -> Self {
+        Self {
+            binding_id: nexus_common::new_binding_id(),
+            next_request_id: 0,
+            request: None,
+            rejected: None,
+            unconfirmed: None,
+            barrier: None,
+            saw_dialog: false,
+            last_response: None,
+            last_confirmed_choice: None,
+            startup_offset: None,
+            check_composer: false,
+            hook_len: None,
+            awaiting_submit: None,
+        }
+    }
+}
+
+type ConfigureCheck = std::sync::Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveStep {
+    Model,
+    Effort,
+}
+
+struct Request {
+    binding_id: String,
+    id: u64,
+    check: ConfigureCheck,
+    root: String,
+    model_id: String,
+    resolved_model_id: Option<String>,
+    confirmation_hints: Vec<String>,
+    effort: Option<String>,
+    step: ActiveStep,
+    confirmed_model: Option<String>,
+    requested_at: i64,
+    after_offset: u64,
+    evidence_after: i64,
+    transcript_floor: Option<u64>,
+    previous_model: Option<String>,
+    sent_at: Option<i64>,
+    step_sent_at: Option<i64>,
+    submitted_generation: Option<u64>,
+    confirmation_attempted_at: Option<Instant>,
+    phase_started_at: Option<Instant>,
+    picker_cancelled: bool,
+    confirmed: Option<Value>,
+    reason: Option<&'static str>,
+}
+
+impl SwitchControl {
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue(
+        &mut self,
+        root: String,
+        params: QueuedModelSwitchParams,
+        catalog: &ModelCatalog,
+        active_model_id: Option<&str>,
+        active_choice_id: Option<&str>,
+        floor: u64,
+        transcript_floor: Option<u64>,
+        check: ConfigureCheck,
+    ) -> Result<bool, ContractError> {
+        check().map_err(|reason| ContractError {
+            code: codes::UNAUTHORIZED,
+            message: reason.into(),
+        })?;
+        let now = nexus_common::now();
+        let id = self
+            .next_request_id
+            .checked_add(1)
+            .filter(|id| *id <= 9_007_199_254_740_991)
+            .ok_or_else(|| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "model_request_id_exhausted".into(),
+            })?;
+        self.next_request_id = id;
+
+        let Some(option) = catalog.find(&params.model_id) else {
+            let mut rejected = json!({
+                "bindingId": self.binding_id,
+                "requestId": id,
+                "modelId": params.model_id,
+                "observedAt": now,
+                "reason": "model_not_offered"
+            });
+            if let Some(effort) = params.effort {
+                rejected["effort"] = effort.into();
+            }
+            self.rejected = Some(rejected);
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "model_not_offered".into(),
+            });
+        };
+        if let Some(effort) = params.effort.as_deref() {
+            if !option.efforts.iter().any(|offered| offered == effort) {
+                self.rejected = Some(json!({
+                    "bindingId": self.binding_id,
+                    "requestId": id,
+                    "modelId": params.model_id,
+                    "effort": effort,
+                    "observedAt": now,
+                    "reason": "effort_not_offered"
+                }));
+                return Err(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: "effort_not_offered".into(),
+                });
+            }
+        }
+        if self.barrier.is_some() || matches!(self.reason(), Some(MANUAL | AWAITING_NATIVE)) {
+            let mut rejected = json!({
+                "bindingId": self.binding_id,
+                "requestId": id,
+                "modelId": params.model_id,
+                "observedAt": now,
+                "reason": "model_switch_in_progress"
+            });
+            if let Some(effort) = params.effort {
+                rejected["effort"] = effort.into();
+            }
+            self.rejected = Some(rejected);
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "model_switch_in_progress".into(),
+            });
+        }
+
+        let current_model = active_model_id.map(str::to_owned).or_else(|| {
+            self.last_response
+                .as_ref()
+                .filter(|(id, _)| *id == root)
+                .map(|(_, model)| model.clone())
+        });
+        let model_matches_active =
+            active_choice_id.is_some_and(|choice| choice == option.model_id)
+                || current_model.as_deref().is_some_and(|active| {
+                    active == option.model_id
+                        || option
+                            .resolved_model_id
+                            .as_deref()
+                            .is_some_and(|resolved| resolved == active)
+                });
+        let effort_only = params.effort.is_some() && model_matches_active;
+        let initial_step = if effort_only {
+            ActiveStep::Effort
+        } else {
+            ActiveStep::Model
+        };
+        let initial_confirmed_model = effort_only.then(|| {
+            current_model
+                .clone()
+                .or_else(|| option.resolved_model_id.clone())
+                .unwrap_or_else(|| option.model_id.clone())
+        });
+
+        if let Some(r) = self.request.as_mut().filter(|r| {
+            r.root == root
+                && r.model_id == params.model_id
+                && r.effort == params.effort
+                && r.reason == Some(QUEUED)
+                && r.sent_at.is_none()
+        }) {
+            // Coalesce only an unwritten command. This caller receives a fresh
+            // correlation id and authorization; an older receipt cannot own it.
+            r.id = id;
+            r.check = check;
+            r.requested_at = now;
+            r.after_offset = floor;
+            r.evidence_after = now;
+            r.transcript_floor = transcript_floor;
+            r.previous_model = current_model;
+            r.resolved_model_id = option.resolved_model_id.clone();
+            r.confirmation_hints = option.confirmation_hints();
+            r.step = initial_step;
+            r.confirmed_model = initial_confirmed_model;
+            r.phase_started_at = None;
+            return Ok(false);
+        }
+
+        self.unconfirmed = None;
+        self.request = Some(Request {
+            binding_id: self.binding_id.clone(),
+            id,
+            check,
+            previous_model: current_model,
+            root,
+            model_id: params.model_id,
+            resolved_model_id: option.resolved_model_id.clone(),
+            confirmation_hints: option.confirmation_hints(),
+            effort: params.effort,
+            step: initial_step,
+            confirmed_model: initial_confirmed_model,
+            requested_at: now,
+            evidence_after: now,
+            after_offset: floor,
+            transcript_floor,
+            sent_at: None,
+            step_sent_at: None,
+            submitted_generation: None,
+            confirmation_attempted_at: None,
+            phase_started_at: None,
+            picker_cancelled: false,
+            confirmed: None,
+            reason: Some(QUEUED),
+        });
+        Ok(true)
+    }
+
+    /// Called with the binding and input lane held immediately before each terminal step.
+    pub fn check_authority(&mut self) -> bool {
+        let Some(request) = &self.request else {
+            return false;
+        };
+        if let Err(reason) = (request.check)() {
+            self.rejected = Some(request.failure_fact(reason));
+            self.request = None;
+            // A successful Stage already wrote editable text. Keep prompts fenced
+            // until the operator clears it; dropping a request must never press Enter.
+            self.check_composer |= self.barrier.take().is_some();
+            return false;
+        }
+        true
+    }
+
+    pub fn observe_hook(&mut self, record: &ClaudeHookRecord) {
+        match record.kind.as_deref() {
+            Some("SessionStart") => {
+                self.startup_offset = Some(record.end_offset);
+                self.awaiting_submit = None;
+                if self
+                    .last_confirmed_choice
+                    .as_ref()
+                    .is_some_and(|(root, _)| record.session_id.as_ref() != Some(root))
+                {
+                    self.last_confirmed_choice = None;
+                }
+                if self
+                    .request
+                    .as_ref()
+                    .is_some_and(|r| record.session_id.as_ref() != Some(&r.root))
+                {
+                    self.check_composer = false;
+                    self.request = None;
+                    self.barrier = None;
+                    self.saw_dialog = false;
+                }
+            }
+            Some("UserPromptSubmit") => {
+                self.awaiting_submit = None;
+                self.startup_offset = None;
+            }
+            Some("PostModelSwitch") => {
+                if self
+                    .startup_offset
+                    .is_some_and(|offset| record.end_offset > offset)
+                {
+                    self.startup_offset = Some(record.end_offset);
+                }
+            }
+            _ => {}
+        }
+        let Some(r) = self.request.as_mut() else {
+            return;
+        };
+        if record.end_offset <= r.after_offset || record.session_id.as_ref() != Some(&r.root) {
+            return;
+        }
+        if record.kind.as_deref() == Some("UserPromptSubmit")
+            && record.prompt.as_deref().is_some_and(|text| {
+                let trimmed = text.trim_start();
+                !trimmed.starts_with("/model") && !trimmed.starts_with("/effort")
+            })
+        {
+            self.barrier = None;
+            if matches!(r.reason, Some(MANUAL | AWAITING_NATIVE)) {
+                let reason = "terminal_input_resumed_without_confirmation";
+                r.reason = Some(reason);
+                self.unconfirmed = Some(r.failure_fact(reason));
+            }
+        }
+        let Some(fact) = record.model_switch.as_ref() else {
+            return;
+        };
+        let expected_barrier = format!("/model {}", fact.requested);
+        if self.barrier.as_deref() == Some(expected_barrier.as_str()) {
+            self.barrier = None;
+        }
+        let should_complete = r.confirmed.is_none()
+            && r.step == ActiveStep::Model
+            && r.model_id == fact.requested
+            && r.reason != Some(QUEUED);
+        if should_complete {
+            self.complete_model_step(
+                &fact.resolved,
+                "claude.hook.PostModelSwitch",
+                nexus_common::now(),
+            );
+        }
+    }
+
+    pub fn observe_response(
+        &mut self,
+        root: &str,
+        model: &str,
+        start_offset: Option<u64>,
+        reported_at: Option<i64>,
+    ) -> bool {
+        self.last_response = Some((root.into(), model.into()));
+        let Some(r) = self.request.as_ref() else {
+            return false;
+        };
+        if r.root != root
+            || r.confirmed.is_some()
+            || r.step != ActiveStep::Model
+            || r.reason == Some(QUEUED)
+            || !r
+                .transcript_floor
+                .zip(start_offset)
+                .is_some_and(|(floor, start)| start >= floor)
+            || !reported_at.is_some_and(|at| at > r.evidence_after)
+            || !r
+                .previous_model
+                .as_deref()
+                .is_some_and(|prior| prior != model)
+            || !r.matches_observed_model(model)
+        {
+            return false;
+        }
+        self.complete_model_step(model, "claude.transcript.assistant", nexus_common::now());
+        true
+    }
+
+    /// Observe a fresh `statusline.json` sample for `root`. May confirm a pending `/model`
+    /// change (when model changed from `previous_model`) or a pending `/effort` change.
+    pub fn observe_statusline(
+        &mut self,
+        root: &str,
+        model_id: Option<&str>,
+        effort: Option<&str>,
+        observed_at: i64,
+    ) -> bool {
+        let Some(r) = self.request.as_ref() else {
+            return false;
+        };
+        if r.root != root
+            || r.confirmed.is_some()
+            || r.reason == Some(QUEUED)
+            || r.step_sent_at.is_none()
+            || observed_at <= r.evidence_after
+        {
+            return false;
+        }
+        match r.step {
+            ActiveStep::Model => {
+                let Some(model) = model_id else {
+                    return false;
+                };
+                if !r.matches_observed_model(model)
+                    || !r
+                        .previous_model
+                        .as_deref()
+                        .is_some_and(|prior| prior != model)
+                {
+                    return false;
+                }
+                self.complete_model_step(model, super::statusline::SOURCE, observed_at);
+                true
+            }
+            ActiveStep::Effort => {
+                let (Some(target), Some(observed)) = (r.effort.as_deref(), effort) else {
+                    return false;
+                };
+                if !observed.eq_ignore_ascii_case(target) {
+                    return false;
+                }
+                if let Some(model) = model_id {
+                    if let Some(req) = self.request.as_mut() {
+                        if req.confirmed_model.is_none() {
+                            req.confirmed_model = Some(model.to_owned());
+                        }
+                    }
+                }
+                self.complete_effort_step(super::statusline::SOURCE, observed_at);
+                true
+            }
+        }
+    }
+
+    /// Observe Claude's `local_command` transcript output (e.g. `"Set effort level to high"`)
+    /// as fallback confirmation for `/effort <level>` when `statusline.json` lags.
+    ///
+    /// When both `transcript_floor` and `record_offset` are known, the record's end offset must be
+    /// strictly past the write floor (`offset > floor`). When offset proof is unavailable, a
+    /// positive timestamp at or after `evidence_after` is required; untimestamped backlog records
+    /// without offset proof are never accepted.
+    pub fn observe_effort_command_output(
+        &mut self,
+        root: &str,
+        output: &str,
+        observed_at: Option<i64>,
+        record_offset: Option<u64>,
+    ) -> bool {
+        let Some(observed_effort) = parse_effort_command_output(output) else {
+            return false;
+        };
+        let Some(r) = self.request.as_ref() else {
+            return false;
+        };
+        if r.root != root
+            || r.confirmed.is_some()
+            || r.step != ActiveStep::Effort
+            || r.reason == Some(QUEUED)
+            || r.step_sent_at.is_none()
+            || observed_at.is_some_and(|at| at < r.evidence_after)
+        {
+            return false;
+        }
+        let has_offset_proof = match (r.transcript_floor, record_offset) {
+            (Some(floor), Some(offset)) => {
+                if offset <= floor {
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        };
+        if !has_offset_proof && !observed_at.is_some_and(|at| at >= r.evidence_after) {
+            return false;
+        }
+        if !r
+            .effort
+            .as_deref()
+            .is_some_and(|target| observed_effort.eq_ignore_ascii_case(target))
+        {
+            return false;
+        }
+        self.complete_effort_step(
+            "claude.transcript.local_command",
+            observed_at.unwrap_or_else(nexus_common::now),
+        );
+        true
+    }
+
+    fn complete_model_step(&mut self, resolved_model: &str, source: &str, at: i64) {
+        let Some(r) = self.request.as_mut() else {
+            return;
+        };
+        r.confirmed_model = Some(resolved_model.to_owned());
+        self.last_confirmed_choice = Some((r.root.clone(), r.model_id.clone()));
+        self.check_composer = true;
+        self.unconfirmed = None;
+        self.barrier = None;
+        self.saw_dialog = false;
+        if r.effort.is_some() {
+            r.step = ActiveStep::Effort;
+            r.reason = Some(QUEUED);
+            r.step_sent_at = None;
+            r.submitted_generation = None;
+            r.confirmation_attempted_at = None;
+            r.phase_started_at = None;
+            r.picker_cancelled = false;
+            r.evidence_after = at.max(nexus_common::now());
+        } else {
+            r.confirm(resolved_model, source, at);
+        }
+    }
+
+    fn complete_effort_step(&mut self, source: &str, at: i64) {
+        let Some(r) = self.request.as_mut() else {
+            return;
+        };
+        let model = r
+            .confirmed_model
+            .clone()
+            .or_else(|| r.resolved_model_id.clone())
+            .unwrap_or_else(|| r.model_id.clone());
+        self.last_confirmed_choice = Some((r.root.clone(), r.model_id.clone()));
+        self.check_composer = true;
+        self.unconfirmed = None;
+        self.barrier = None;
+        self.saw_dialog = false;
+        r.confirm(&model, source, at);
+    }
+
+    pub fn last_confirmed_choice(&self, root: &str) -> Option<&str> {
+        self.last_confirmed_choice
+            .as_ref()
+            .filter(|(r, _)| r == root)
+            .map(|(_, choice)| choice.as_str())
+    }
+
+    /// Return `(request_id, requested_model_id, effort)` when the active request for `root` is confirmed.
+    pub fn confirmed_selection(&self, root: &str) -> Option<(u64, String, Option<String>)> {
+        let r = self.request.as_ref()?;
+        (r.root == root && r.confirmed.is_some())
+            .then(|| (r.id, r.model_id.clone(), r.effort.clone()))
+    }
+
+    pub fn queued_command(&self) -> Option<String> {
+        let r = self.request.as_ref()?;
+        (r.reason == Some(QUEUED))
+            .then(|| r.current_command())
+            .flatten()
+    }
+
+    pub fn reason(&self) -> Option<&'static str> {
+        let reason = self.request.as_ref()?.reason;
+        if reason == Some(QUEUED) && self.barrier.is_some() {
+            Some(MANUAL)
+        } else {
+            reason
+        }
+    }
+    pub fn blocks_prompt(&self) -> bool {
+        matches!(self.reason(), Some(MANUAL | QUEUED | AWAITING_NATIVE))
+    }
+    /// Whether the currently active slash-command step (`/model` or `/effort`) has been submitted.
+    pub fn sent(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|r| r.step_sent_at.is_some())
+    }
+    pub fn blocked_by_old_command(&self) -> bool {
+        self.barrier.is_some()
+    }
+
+    /// A transient or unwritable frame is not proof that a command was sent.
+    pub fn wait_for_stage(&mut self) -> bool {
+        let Some(r) = self.request.as_mut().filter(|r| r.reason == Some(QUEUED)) else {
+            return false;
+        };
+        if r.phase_started_at
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            < STAGE_WAIT
+        {
+            return true;
+        }
+        let reason = "model_command_not_sent";
+        r.reason = Some(reason);
+        self.rejected = Some(r.failure_fact(reason));
+        false
+    }
+
+    pub fn terminal_surface(&mut self, surface: super::model_catalog::CommandSurface) -> bool {
+        use super::model_catalog::CommandSurface::*;
+        let previous_reason = self.reason();
+        if surface == EmptyComposer {
+            self.check_composer = false;
+        }
+        let Some(r) = self
+            .request
+            .as_mut()
+            .filter(|r| matches!(r.reason, Some(MANUAL | AWAITING_NATIVE)))
+        else {
+            return false;
+        };
+        if matches!(surface, Confirmation | ModelPicker) {
+            self.saw_dialog = true;
+            r.reason = Some(MANUAL);
+        }
+        if surface == EmptyComposer {
+            let waiting_for_hook = r
+                .confirmation_attempted_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+            let expired = r
+                .phase_started_at
+                .is_some_and(|at| at.elapsed() >= NATIVE_RECORD_WAIT);
+            let reason = if r.picker_cancelled {
+                Some("native_model_picker_canceled")
+            } else if self.saw_dialog && !waiting_for_hook {
+                Some("terminal_confirmation_closed_without_native_evidence")
+            } else if expired && !waiting_for_hook {
+                Some("native_model_record_not_observed")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.saw_dialog = false;
+                self.barrier = None;
+                r.reason = Some(reason);
+                if r.picker_cancelled {
+                    self.rejected = Some(r.failure_fact(reason));
+                } else {
+                    self.unconfirmed = Some(r.failure_fact(reason));
+                }
+            }
+        }
+        self.reason() != previous_reason
+    }
+    pub fn manual(&mut self) {
+        if let Some(r) = &mut self.request {
+            r.reason = Some(MANUAL);
+        }
+    }
+    pub fn staged(&mut self) {
+        self.barrier = self.request.as_mut().and_then(|r| {
+            r.phase_started_at = Some(Instant::now());
+            r.current_command()
+        });
+        self.saw_dialog = false;
+    }
+    pub fn observation_floor(&mut self, hook_floor: u64, transcript_floor: Option<u64>) {
+        if let Some(r) = &mut self.request {
+            r.after_offset = hook_floor;
+            r.evidence_after = nexus_common::now();
+            r.transcript_floor = transcript_floor;
+            if r.step == ActiveStep::Model {
+                if let Some((_, model)) = self.last_response.as_ref().filter(|(id, _)| id == &r.root)
+                {
+                    if r.previous_model.is_none() {
+                        r.previous_model = Some(model.clone());
+                    }
+                }
+            }
+        }
+    }
+    pub fn sent_once(&mut self, floor: u64) {
+        if let Some(r) = &mut self.request {
+            let now = nexus_common::now();
+            r.sent_at = Some(now);
+            r.step_sent_at = Some(now);
+            r.after_offset = floor;
+            r.evidence_after = now;
+            r.phase_started_at = Some(Instant::now());
+            r.reason = Some(AWAITING_NATIVE);
+        }
+    }
+    pub fn record_submission_generation(&mut self, generation: Option<u64>) {
+        if let Some(request) = &mut self.request {
+            request.submitted_generation = generation;
+        }
+    }
+
+    pub fn confirmation_command(&self, root: &str) -> Option<(String, u64)> {
+        let request = self.request.as_ref()?;
+        let command = request.current_command()?;
+        if request.root != root
+            || request.step_sent_at.is_none()
+            || !matches!(request.reason, Some(MANUAL | AWAITING_NATIVE))
+            || request.confirmation_attempted_at.is_some()
+            || self.barrier.as_deref() != Some(command.as_str())
+        {
+            return None;
+        }
+        Some((command, request.submitted_generation?))
+    }
+
+    pub fn confirmation_hints(&self) -> Vec<String> {
+        self.request
+            .as_ref()
+            .map(Request::current_hints)
+            .unwrap_or_default()
+    }
+
+    /// Claim before attempting the write. A write error is not evidence that
+    /// the terminal received zero bytes.
+    pub fn claim_confirmation(&mut self) -> bool {
+        if !self.check_authority() {
+            return false;
+        }
+        let request = self.request.as_mut().expect("authority checked");
+        if request.confirmation_attempted_at.is_some() {
+            return false;
+        }
+        request.confirmation_attempted_at = Some(Instant::now());
+        true
+    }
+
+    pub fn mark_picker_cancelled(&mut self) {
+        if let Some(request) = &mut self.request {
+            request.picker_cancelled = true;
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        let r = self.request.as_ref();
+        let fact = |r: &Request, at| {
+            let mut v = json!({
+                "bindingId": r.binding_id,
+                "requestId": r.id,
+                "modelId": r.model_id,
+                "observedAt": at
+            });
+            if let Some(effort) = &r.effort {
+                v["effort"] = json!(effort);
+            }
+            v
+        };
+        json!({
+            "bindingId": self.binding_id,
+            "requested": r.map(|r| fact(r, r.requested_at)),
+            "sent": r.and_then(|r| r.sent_at.map(|at| fact(r, at))),
+            "confirmed": r.and_then(|r| r.confirmed.as_ref()),
+            "rejected": self.rejected,
+            "unconfirmed": self.unconfirmed,
+            "reason": self.reason(),
+            "globalDefaultRisk": true
+        })
+    }
+}
+
+impl Request {
+    fn current_command(&self) -> Option<String> {
+        match self.step {
+            ActiveStep::Model => Some(format!("/model {}", self.model_id)),
+            ActiveStep::Effort => self.effort.as_ref().map(|effort| format!("/effort {effort}")),
+        }
+    }
+
+    fn current_hints(&self) -> Vec<String> {
+        match self.step {
+            ActiveStep::Model => self.confirmation_hints.clone(),
+            ActiveStep::Effort => Vec::new(),
+        }
+    }
+
+    fn matches_observed_model(&self, model: &str) -> bool {
+        model == self.model_id
+            || self.resolved_model_id.as_deref() == Some(model)
+            || model
+                .strip_prefix("claude-")
+                .and_then(|id| id.strip_prefix(&self.model_id))
+                .is_some_and(|tail| tail.starts_with('-') || tail.is_empty())
+    }
+
+    fn failure_fact(&self, reason: &str) -> Value {
+        let mut fact = json!({
+            "bindingId": self.binding_id,
+            "requestId": self.id,
+            "modelId": self.model_id,
+            "observedAt": nexus_common::now(),
+            "reason": reason
+        });
+        if let Some(effort) = &self.effort {
+            fact["effort"] = json!(effort);
+        }
+        fact
+    }
+
+    fn confirm(&mut self, model: &str, source: &str, at: i64) {
+        let mut fact = json!({
+            "bindingId": self.binding_id,
+            "requestId": self.id,
+            "modelId": model,
+            "requestedModelId": self.model_id,
+            "source": source,
+            "nativeSessionId": self.root,
+            "observedAt": at
+        });
+        if let Some(effort) = &self.effort {
+            fact["effort"] = json!(effort);
+        }
+        self.confirmed = Some(fact);
+        self.reason = None;
+    }
+}
+
+fn parse_effort_command_output(output: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "set effort level to ",
+        "effort level is already ",
+        "kept effort level at ",
+    ];
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in PREFIXES {
+            if lower.starts_with(prefix) {
+                let rest = trimmed.get(prefix.len()..)?.trim_start();
+                let token = rest
+                    .split_whitespace()
+                    .next()?
+                    .trim_end_matches(|c: char| matches!(c, '.' | '!' | ',' | ':' | ';'));
+                if is_valid_token(token) {
+                    return Some(token);
+                }
+            }
+        }
+    }
+    None
+}

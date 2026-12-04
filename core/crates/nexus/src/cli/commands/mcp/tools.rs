@@ -49,14 +49,14 @@ pub fn registry() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "dm",
-            description: "Send a private direct message to another agent or human by name.",
+            description: "Send a private direct message to another agent or human by name (use `name@node` for agents on a linked remote machine).",
             input_schema: json!({
                 "type": "object",
                 "required": ["to", "message"],
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "The name of the recipient."
+                        "description": "The recipient name (or `name@node` for a linked remote agent)."
                     },
                     "message": {
                         "type": "string",
@@ -143,7 +143,7 @@ pub fn registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "members",
-            description: "List the current members (agents and humans) on the bus.",
+            description: "List the current members (agents and humans) on the bus, including linked remote agents (`name@node`).",
             input_schema: json!({
                 "type": "object",
                 "properties": {}

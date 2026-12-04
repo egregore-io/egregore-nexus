@@ -73,8 +73,6 @@ pub struct SpawnRequest {
     /// (multiplexer-owned; survives daemon restarts). `None` resolves via
     /// [`SpawnRequest::resolved_backend`]: the operator's configured default
     /// (`launch_backend` in `nexus.toml` / `NEXUS_LAUNCH_BACKEND`), else `"pty"`.
-    /// Hermes always resolves to `"tmux"` — its gateway bridge is
-    /// welded to the tmux viewer profile.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -82,13 +80,11 @@ pub struct SpawnRequest {
 
 impl SpawnRequest {
     /// The effective headed viewer backend for this spawn. Resolution order: an explicit
-    /// `backend` always wins; hermes is forced to `"tmux"` (see the field doc); otherwise the
-    /// operator-configured default applies; otherwise `"pty"` — the raw daemon-owned PTY is the
-    /// default and tmux is strictly opt-in.
+    /// `backend` always wins; otherwise the operator-configured default applies; otherwise
+    /// `"pty"` — the raw daemon-owned PTY is the default and tmux is strictly opt-in.
     pub fn resolved_backend<'a>(&'a self, configured_default: Option<&'a str>) -> &'a str {
         match self.backend.as_deref() {
             Some(explicit) => explicit,
-            None if self.kind.as_str() == "hermes" => "tmux",
             None => configured_default.unwrap_or("pty"),
         }
     }
@@ -99,6 +95,15 @@ impl SpawnRequest {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnResponse {
+    pub session_id: SessionId,
+}
+
+/// Resume one registered canonical Nexus session using only its stored conversation and
+/// transport. This is an operator lifecycle action, never a fresh launch or native-id lookup.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviveRequest {
     pub session_id: SessionId,
 }
 
@@ -415,4 +420,38 @@ pub struct DlqMutationResponse {
     #[typeshare(serialized_as = "number")]
     pub count: u64,
     pub in_flight_ids: Vec<String>,
+}
+
+/// Per-candidate outcome reported in [`StartupReviveStatus`].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupReviveCandidateSummary {
+    pub runtime_id: String,
+    pub agent_id: String,
+    pub state: String,
+    pub attempts: u32,
+    pub notice_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Read-only startup-revive visibility surfaced on daemon status.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupReviveStatus {
+    pub boot_epoch: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    pub pending: u32,
+    pub in_progress: u32,
+    pub respawned: u32,
+    pub adopted: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    pub notice_pending: u32,
+    #[serde(default)]
+    pub candidates: Vec<StartupReviveCandidateSummary>,
 }

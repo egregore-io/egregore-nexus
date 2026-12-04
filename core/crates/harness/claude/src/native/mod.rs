@@ -6,13 +6,20 @@
 
 pub mod bridge;
 pub mod codec;
+pub mod compaction;
+pub mod content;
 pub mod forwarder;
+pub mod hook_adapter;
 pub mod hooks;
+pub mod input_recovery;
 pub mod message_delta;
+pub mod model_catalog;
 pub mod model_reporting;
+pub mod model_switch;
 pub mod receipt;
 pub mod response_usage;
 pub mod resume;
 pub mod statusline;
 pub mod statusline_capture;
 pub mod transcript;
+pub mod turn_observation;

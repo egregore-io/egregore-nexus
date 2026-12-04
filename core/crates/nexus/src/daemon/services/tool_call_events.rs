@@ -20,6 +20,15 @@ use tokio::sync::broadcast;
 pub const DEFAULT_TOOL_CALL_EVENT_RING_CAP: usize = 256;
 /// Default number of in-flight native tool-call ids retained for dedupe/name carry.
 pub const DEFAULT_TOOL_CALL_START_CACHE_CAP: usize = 1024;
+/// Maximum number of session topics retained in memory simultaneously.
+pub const DEFAULT_MAX_TOOL_CALL_SESSIONS: usize = 256;
+
+/// Snapshot of retained tool-call topics and ring entries (for daemon memory diagnostics).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ToolCallEventStats {
+    pub topics: usize,
+    pub events: usize,
+}
 
 /// In-memory publisher for daemon-origin `sys.agent.<name>.tool_call` events.
 ///
@@ -59,11 +68,13 @@ pub struct ToolCallEventGap {
 #[derive(Default)]
 struct ToolCallEventInner {
     topics: HashMap<SessionId, SessionTopic>,
+    access_seq: u64,
 }
 
 struct SessionTopic {
     topic: String,
     next_seq: i64,
+    last_touched: u64,
     ring: VecDeque<DeveloperEventEnvelope>,
     tx: broadcast::Sender<DeveloperEventEnvelope>,
     active_starts: HashMap<String, String>,
@@ -101,12 +112,37 @@ impl ToolCallEventService {
         agent_name: &str,
         observation: ToolCallObservation,
     ) -> Option<DeveloperEventEnvelope> {
+        self.publish_tool_call_inner(session_id, agent_name, observation, false)
+    }
+
+    /// Publish one native tool-call observation for a producer with occurrence-unique tool-call
+    /// ids, retaining the `Pre` phase dedupe key across `Post` so a late duplicate `Pre` after
+    /// `Post` is suppressed until the session dedupe state is reset.
+    pub fn publish_tool_call_retaining_pre(
+        &self,
+        session_id: &SessionId,
+        agent_name: &str,
+        observation: ToolCallObservation,
+    ) -> Option<DeveloperEventEnvelope> {
+        self.publish_tool_call_inner(session_id, agent_name, observation, true)
+    }
+
+    fn publish_tool_call_inner(
+        &self,
+        session_id: &SessionId,
+        agent_name: &str,
+        observation: ToolCallObservation,
+        retain_pre_after_post: bool,
+    ) -> Option<DeveloperEventEnvelope> {
         let mut inner = self.inner.lock().unwrap();
+        inner.access_seq = inner.access_seq.saturating_add(1);
+        let touched = inner.access_seq;
         let topic = inner
             .topics
             .entry(session_id.clone())
             .or_insert_with(|| SessionTopic::new(tool_call_topic(agent_name), self.ring_cap));
         topic.topic = tool_call_topic(agent_name);
+        topic.last_touched = touched;
 
         let phase = developer_phase(observation.phase);
         let tool_call_id = observation.tool_call_id.as_deref();
@@ -132,7 +168,7 @@ impl ToolCallEventService {
                 topic.remember_start(tool_call_id, &observation.tool, self.start_cache_cap);
             }
             (Some(tool_call_id), DeveloperToolCallPhase::Post) => {
-                topic.forget_start(tool_call_id);
+                topic.forget_start(tool_call_id, retain_pre_after_post);
             }
             _ => {}
         }
@@ -161,7 +197,38 @@ impl ToolCallEventService {
             topic.ring.pop_front();
         }
         let _ = topic.tx.send(event.clone());
+        evict_idle_topics(&mut inner, session_id);
         Some(event)
+    }
+
+    /// Remove all ephemeral tool-call state retained for `session_id`.
+    pub fn remove_session(&self, session_id: &SessionId) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .topics
+            .remove(session_id)
+            .is_some()
+    }
+
+    /// Snapshot retained topic and ring-entry counts (for daemon memory diagnostics).
+    pub fn stats(&self) -> ToolCallEventStats {
+        let inner = self.inner.lock().unwrap();
+        let events = inner.topics.values().map(|topic| topic.ring.len()).sum();
+        ToolCallEventStats {
+            topics: inner.topics.len(),
+            events,
+        }
+    }
+
+    /// Clear deduplication state for `session_id` (e.g. when a runtime binds a new native
+    /// transcript or its transcript file is replaced) while preserving the event ring,
+    /// monotonic sequence counter, and live subscribers.
+    pub fn reset_session_dedupe(&self, session_id: &SessionId) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(topic) = inner.topics.get_mut(session_id) {
+            topic.reset_dedupe();
+        }
     }
 
     /// Subscribe to retained and live tool-call events for a session.
@@ -171,10 +238,13 @@ impl ToolCallEventService {
         after_seq: i64,
     ) -> ToolCallEventSubscription {
         let mut inner = self.inner.lock().unwrap();
+        inner.access_seq = inner.access_seq.saturating_add(1);
+        let touched = inner.access_seq;
         let topic = inner
             .topics
             .entry(session_id.clone())
             .or_insert_with(|| SessionTopic::new(String::new(), self.ring_cap));
+        topic.last_touched = touched;
         let first_retained_seq = topic.ring.front().map(|event| event.seq);
         let gap = first_retained_seq.and_then(|first| {
             if after_seq > 0 && after_seq < first - 1 {
@@ -193,9 +263,11 @@ impl ToolCallEventService {
             .filter(|event| event.seq > after_seq)
             .cloned()
             .collect();
+        let live = topic.tx.subscribe();
+        evict_idle_topics(&mut inner, session_id);
         ToolCallEventSubscription {
             replay: ToolCallEventReplay { events, gap },
-            live: topic.tx.subscribe(),
+            live,
         }
     }
 
@@ -239,6 +311,7 @@ impl SessionTopic {
         Self {
             topic,
             next_seq: 1,
+            last_touched: 0,
             ring: VecDeque::new(),
             tx,
             active_starts: HashMap::new(),
@@ -289,16 +362,40 @@ impl SessionTopic {
         }
     }
 
-    fn forget_start(&mut self, tool_call_id: &str) {
+    fn forget_start(&mut self, tool_call_id: &str, retain_pre_after_post: bool) {
         self.active_starts.remove(tool_call_id);
         self.start_order.retain(|id| id != tool_call_id);
-        self.remove_phase_key(tool_call_id, DeveloperToolCallPhase::Pre);
+        if !retain_pre_after_post {
+            self.remove_phase_key(tool_call_id, DeveloperToolCallPhase::Pre);
+        }
     }
 
     fn remove_phase_key(&mut self, tool_call_id: &str, phase: DeveloperToolCallPhase) {
         let key = (tool_call_id.to_string(), phase_token(phase));
         self.phase_keys.remove(&key);
         self.phase_order.retain(|candidate| candidate != &key);
+    }
+
+    fn reset_dedupe(&mut self) {
+        self.active_starts.clear();
+        self.start_order.clear();
+        self.phase_keys.clear();
+        self.phase_order.clear();
+    }
+}
+
+fn evict_idle_topics(inner: &mut ToolCallEventInner, keep_session: &SessionId) {
+    while inner.topics.len() > DEFAULT_MAX_TOOL_CALL_SESSIONS {
+        let Some(victim) = inner
+            .topics
+            .iter()
+            .filter(|(id, topic)| *id != keep_session && topic.tx.receiver_count() == 0)
+            .min_by_key(|(_, topic)| topic.last_touched)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        inner.topics.remove(&victim);
     }
 }
 

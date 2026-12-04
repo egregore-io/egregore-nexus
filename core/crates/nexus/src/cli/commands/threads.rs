@@ -103,7 +103,10 @@ pub async fn run_store(
             let res: Result<(), _> = store
                 .command(
                     nexus_store::command_kinds::thread::DELETE,
-                    &DeleteThreadRequest { name },
+                    &DeleteThreadRequest {
+                        name,
+                        expected_thread_id: None,
+                    },
                 )
                 .await;
             finish(res, json)

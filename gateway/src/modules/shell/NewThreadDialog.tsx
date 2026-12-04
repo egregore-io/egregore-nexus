@@ -7,13 +7,23 @@ import { useState } from "react";
 
 import { useActiveProject } from "@app/activeProject";
 import { useCreateThread } from "@app/projects";
+import type { MemberCandidate } from "@modules/pane/liveData";
+import {
+  MEMBER_NAME_CLASS,
+  NodeBadge,
+  SIDE_LABEL_CLASS,
+  unreachableReason,
+} from "@modules/pane/remoteMember";
 import { cn } from "@shared/ui";
 
 export interface NewThreadDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** Names the operator can add as initial members (agents/members in the console). */
-  candidates?: string[];
+  /**
+   * Members the operator can add initially. Plain names, or candidates carrying a remote node
+   * and reachability (an unreachable one is shown but cannot be picked).
+   */
+  candidates?: Array<string | MemberCandidate>;
   /** Name of the active project (shown so the operator knows where it lands). */
   activeProjectName?: string;
 }
@@ -109,7 +119,9 @@ export function NewThreadDialog({
                   Add members <span className="text-text-faint">(optional)</span>
                 </span>
                 <div className="mb-4 flex max-h-[140px] flex-wrap gap-1.5 overflow-y-auto lens-scroll">
-                  {candidates.map((m) => {
+                  {candidates.map((c) => {
+                    const { name: m, node, unreachable }: MemberCandidate =
+                      typeof c === "string" ? { name: c } : c;
                     const on = members.includes(m);
                     return (
                       <button
@@ -117,14 +129,23 @@ export function NewThreadDialog({
                         key={m}
                         onClick={() => toggle(m)}
                         aria-pressed={on}
+                        disabled={unreachable && !on}
+                        title={unreachable ? unreachableReason(m, node) : undefined}
                         className={cn(
-                          "rounded-pill border px-2.5 py-1 text-[12px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-white/20",
+                          "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-pill border px-2.5 py-1 text-[12px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-white/20",
+                          "disabled:cursor-not-allowed disabled:opacity-50",
                           on
                             ? "border-border-subtle bg-[color:var(--lens-fill-active)] text-text-normal"
                             : "border-border-subtle text-text-muted hover:text-text-normal",
                         )}
                       >
-                        {m}
+                        <span data-member-name="" title={m} className={MEMBER_NAME_CLASS}>{m}</span>
+                        {unreachable && (
+                          <span className={cn(SIDE_LABEL_CLASS, "text-[10px] text-[color:var(--lens-alert)]")}>
+                            unreachable
+                          </span>
+                        )}
+                        {node && <NodeBadge node={node} fullName={m} />}
                       </button>
                     );
                   })}
@@ -139,7 +160,11 @@ export function NewThreadDialog({
               </p>
             )}
             {create.isError && (
-              <p className="mb-3 text-[12px] text-alert">Could not create the channel. Try again.</p>
+              <p role="alert" className="mb-3 text-[12px] text-alert">
+                {create.error instanceof Error && create.error.message
+                  ? `Could not create the channel: ${create.error.message}`
+                  : "Could not create the channel. Try again."}
+              </p>
             )}
 
             <div className="flex justify-end gap-2">

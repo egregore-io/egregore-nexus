@@ -1,0 +1,333 @@
+use nexus_common::input_receipt::{
+    exact_normalized_match, exact_normalized_with_optional_trailing_lf, matches_input_with_kind,
+    normalize_line_endings, parse_rfc3339_timestamp, queue_carries_expected_ids,
+    queue_preview_prefix, record_ids, row_is_fresh_for_pending, unique_queue_prefix, InputId,
+    InputReceiptKind, RowIdentityFence, RowTimestamp,
+};
+
+#[test]
+fn line_ending_normalization_folds_crlf_and_cr_to_lf() {
+    assert_eq!(normalize_line_endings("a\r\nb\rc\n"), "a\nb\nc\n");
+    assert!(exact_normalized_match("a\r\nb", "a\nb"));
+    assert!(exact_normalized_match("a\rb", "a\nb"));
+    assert!(!exact_normalized_match("a\nb", "a\nb\n"));
+    assert!(!exact_normalized_match("  keep  ", "keep"));
+    assert!(!exact_normalized_match("keep\n", "keep"));
+    assert!(exact_normalized_with_optional_trailing_lf(
+        "  keep  ",
+        "  keep  \n"
+    ));
+    assert!(!exact_normalized_with_optional_trailing_lf(
+        "  keep  ", "keep\n"
+    ));
+    assert!(!exact_normalized_with_optional_trailing_lf(
+        "keep", "keep\n\n"
+    ));
+    assert!(!exact_normalized_with_optional_trailing_lf(
+        "keep\n", "keep"
+    ));
+}
+
+#[test]
+fn untagged_lens_prompts_require_exact_normalized_text_even_when_quoting_nexus_envelopes() {
+    let prompt = "Check [nexus:cmd_fake] literally\r\nSecond line";
+    let exact = InputReceiptKind::exact_prompt();
+    assert!(record_ids(prompt).is_empty());
+    assert!(matches_input_with_kind(
+        &exact,
+        prompt,
+        "Check [nexus:cmd_fake] literally\nSecond line"
+    ));
+    assert!(!matches_input_with_kind(
+        &exact,
+        prompt,
+        "Check [nexus:cmd_fake] literally\nSecond line\n"
+    ));
+    assert!(!matches_input_with_kind(
+        &exact,
+        prompt,
+        "<nexus id=\"m_one\">Check [nexus:cmd_fake] literally\nSecond line</nexus>"
+    ));
+
+    // R2/P1: ExactPrompt quoting `<nexus id="m_example">ORIGINAL</nexus>` must NEVER match
+    // CHANGED body, and MUST match exact normalized quoted body.
+    let quoted = "<nexus id=\"m_example\">ORIGINAL</nexus>";
+    assert!(matches_input_with_kind(&exact, quoted, quoted));
+    assert!(matches_input_with_kind(
+        &exact,
+        "<nexus id=\"m_example\">ORIGINAL\r\nline2</nexus>",
+        "<nexus id=\"m_example\">ORIGINAL\nline2</nexus>"
+    ));
+    assert!(!matches_input_with_kind(
+        &exact,
+        quoted,
+        "<nexus id=\"m_example\">CHANGED</nexus>"
+    ));
+}
+
+#[test]
+fn bus_native_input_carries_each_complete_id_once() {
+    let expected = "<nexus id=\"m_one\">body</nexus>";
+    let kind = InputReceiptKind::bus_from_envelope(expected);
+    let record = "<nexus id=\"m_one\">edited</nexus> words [nexus:cm_two]";
+    let ids = record_ids(record);
+    assert_eq!(ids.len(), 1);
+    assert!(ids.contains(&InputId::Bus("m_one")));
+    assert!(matches_input_with_kind(&kind, expected, record));
+    assert!(!matches_input_with_kind(
+        &InputReceiptKind::bus_from_envelope("<nexus id=\"m_on\">edited</nexus>"),
+        "<nexus id=\"m_on\">edited</nexus>",
+        record
+    ));
+    assert!(!matches_input_with_kind(&kind, expected, "original"));
+}
+
+#[test]
+fn clipped_and_wrapped_queue_rows_require_the_complete_id() {
+    let expected_ids = vec!["m_message".to_string()];
+    assert!(queue_carries_expected_ids(
+        &expected_ids,
+        "<nexus id=\"m_mes\n  sage\"..."
+    ));
+    assert!(!queue_carries_expected_ids(
+        &expected_ids,
+        "<nexus id=\"m_mess..."
+    ));
+    assert!(!queue_carries_expected_ids(
+        &expected_ids,
+        "[Pasted text #1 +8 lines]"
+    ));
+}
+
+#[test]
+fn queue_prefix_matches_one_registration_after_removing_whitespace() {
+    let first = "Inspect the\tqueue behavior.\nFirst case.";
+    let second = "Inspect the queue behavior.\nSecond case.";
+    assert_eq!(queue_preview_prefix(first, "Inspect the"), None);
+    let prefix = queue_preview_prefix(first, "Inspect the\n  queue behavior…").unwrap();
+    assert!(unique_queue_prefix(first, &prefix, [first].into_iter()));
+    assert!(unique_queue_prefix(
+        &format!("{first}\n"),
+        &prefix,
+        [first].into_iter()
+    ));
+    assert!(!unique_queue_prefix(
+        first,
+        &prefix,
+        [first, second].into_iter()
+    ));
+    assert!(!unique_queue_prefix(first, &prefix, [second].into_iter()));
+    assert_eq!(
+        queue_preview_prefix(first, "Inspect the queue behavior. <nexus id=\"m_other\">"),
+        None
+    );
+
+    let spaced = "  Inspect the queue behavior.  ";
+    let spaced_prefix = queue_preview_prefix(spaced, "Inspectthequeuebehavior.").unwrap();
+    assert!(!unique_queue_prefix(
+        "Inspect the queue behavior.",
+        &spaced_prefix,
+        [spaced].into_iter()
+    ));
+    assert!(unique_queue_prefix(
+        spaced,
+        &spaced_prefix,
+        [spaced].into_iter()
+    ));
+}
+
+#[test]
+fn queue_bus_batch_uses_the_first_visible_id_or_an_unambiguous_prefix() {
+    let first = "<nexus-batch><nexus id=\"m_one\">body</nexus><nexus id=\"m_two\">body</nexus></nexus-batch>";
+    let second = "<nexus-batch><nexus id=\"m_three\">body</nexus></nexus-batch>";
+    let kind_first = InputReceiptKind::bus_from_envelope(first);
+    let short = "<nexus-batch>…";
+    let prefix = queue_preview_prefix(first, short).unwrap();
+    assert!(unique_queue_prefix(first, &prefix, [first].into_iter()));
+    assert!(!unique_queue_prefix(
+        first,
+        &prefix,
+        [first, second].into_iter()
+    ));
+    let visible_id = "<nexus-batch>  <nexus id=\"m_one\"…";
+    let kind_second = InputReceiptKind::bus_from_envelope(second);
+    assert!(queue_carries_expected_ids(
+        kind_first.expected_ids(),
+        visible_id
+    ));
+    assert!(!queue_carries_expected_ids(
+        kind_second.expected_ids(),
+        visible_id
+    ));
+    assert_eq!(queue_preview_prefix(first, visible_id), None);
+    assert!(!matches_input_with_kind(&kind_first, first, visible_id));
+}
+
+#[test]
+fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order() {
+    let base = parse_rfc3339_timestamp("2026-11-29T12:00:00.500Z").unwrap();
+    let base_ns = base.unix_ns;
+    assert_eq!(
+        nexus_common::time::format_rfc3339_ns(base_ns),
+        "2026-11-29T12:00:00.500000000Z"
+    );
+
+    let prev_sec_coarse = parse_rfc3339_timestamp("2026-11-29T11:59:59Z").unwrap();
+    assert!(!prev_sec_coarse.has_subsecond);
+    assert!(!prev_sec_coarse.is_strictly_after(base_ns));
+    assert!(!prev_sec_coarse.is_not_before_for_same_file_append(base_ns));
+
+    let same_sec_coarse = parse_rfc3339_timestamp("2026-11-29T12:00:00Z").unwrap();
+    assert!(!same_sec_coarse.has_subsecond);
+    assert!(!same_sec_coarse.is_strictly_after(base_ns));
+    assert!(same_sec_coarse.is_not_before_for_same_file_append(base_ns));
+
+    let same_sec_earlier_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.250Z").unwrap();
+    assert!(!same_sec_earlier_ms.is_strictly_after(base_ns));
+    assert!(!same_sec_earlier_ms.is_not_before_for_same_file_append(base_ns));
+
+    let same_sec_later_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.750Z").unwrap();
+    assert!(same_sec_later_ms.is_strictly_after(base_ns));
+    assert!(same_sec_later_ms.is_not_before_for_same_file_append(base_ns));
+
+    let next_sec_coarse = parse_rfc3339_timestamp("2026-11-29T12:00:01Z").unwrap();
+    assert!(next_sec_coarse.is_strictly_after(base_ns));
+    assert!(next_sec_coarse.is_not_before_for_same_file_append(base_ns));
+
+    // Rotated file, missing baseline file_id, and offset-0 rows remain strict: reject missing,
+    // older, and same-second coarse timestamps.
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        None
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(same_sec_coarse)
+    ));
+    assert!(!row_is_fresh_for_pending(
+        None,
+        0,
+        base_ns,
+        Some("fid-1"),
+        200,
+        Some(same_sec_coarse)
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        0,
+        Some(same_sec_coarse)
+    ));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(same_sec_later_ms)
+    ));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-2"),
+        200,
+        Some(next_sec_coarse)
+    ));
+    // Unchanged same file requires monotonic byte offset strictly beyond snapshot AND rejects
+    // strictly older coarse seconds or earlier sub-second timestamps, while admitting same-second
+    // coarse whole-second timestamps (e.g. Antigravity RFC 3339 `...Z`), fresh sub-second, or
+    // timestamp-less appends strictly past the offset fence.
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        150,
+        Some(RowTimestamp::from_unix_ns(base_ns - 5_000_000_000, false))
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        150,
+        Some(prev_sec_coarse)
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        150,
+        Some(same_sec_earlier_ms)
+    ));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        150,
+        Some(same_sec_coarse)
+    ));
+    assert!(row_is_fresh_for_pending(
+        None,
+        100,
+        base_ns,
+        None,
+        150,
+        Some(same_sec_coarse)
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        100,
+        Some(same_sec_coarse)
+    ));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        150,
+        Some(same_sec_later_ms)
+    ));
+    assert!(row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        150,
+        None
+    ));
+    assert!(!row_is_fresh_for_pending(
+        Some("fid-1"),
+        100,
+        base_ns,
+        Some("fid-1"),
+        100,
+        Some(same_sec_later_ms)
+    ));
+
+    let mut fence = RowIdentityFence::default();
+    let exact = InputReceiptKind::exact_prompt();
+    assert!(!fence.is_consumed(&exact, "row-1"));
+    fence.record(&exact, "row-1".into());
+    assert!(fence.is_consumed(&exact, "row-1"));
+    let bus = InputReceiptKind::bus_from_ids(["m_1"]);
+    assert!(!fence.is_consumed(&bus, "row-1"));
+    fence.record(&bus, "row-1".into());
+    assert!(fence.is_consumed(&bus, "row-1"));
+}

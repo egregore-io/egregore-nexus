@@ -11,6 +11,7 @@ export const qk = {
   history: (scope: string) => ["history", scope] as const,
   notifications: () => ["notifications"] as const,
   sources: () => ["sources"] as const,
+  sharedThreads: () => ["links", "sharedThreads"] as const,
 };
 
 export type QueryKeyFactory = typeof qk;

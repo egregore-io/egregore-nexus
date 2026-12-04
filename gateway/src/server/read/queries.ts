@@ -60,10 +60,18 @@ export interface MemberRow {
   tier?: string;
   presence: string;
   currentWork?: string;
+  subagents?: import("@shared/types").RuntimeSubagentSummary[];
+  /** True when projected from a linked peer Gateway rather than owned locally. */
+  remote?: boolean;
+  /** Home peer node name when `remote` is true. */
+  node?: string;
+  /** Unqualified agent name on its home node when `remote` is true. */
+  remoteName?: string;
 }
 
 /** A named thread with its members + last-activity stamp. */
 export interface ThreadRow {
+  threadId?: string;
   name: string;
   topic?: string;
   description?: string;
@@ -170,6 +178,8 @@ export interface WhoamiRow {
 
 export interface AgentRuntimeRow {
   modelReport?: import("@shared/types").RuntimeModelReport;
+  supervisionReport?: import("@shared/types").RuntimeSupervisionReport;
+  subagents?: import("@shared/types").RuntimeSubagentSummary[];
   runtimeId: string;
   agentId: string;
   harness: string;
@@ -180,6 +190,10 @@ export interface AgentRuntimeRow {
   startedAt: number;
   stoppedAt?: number;
   lastHeartbeat?: number;
+  /** True when projected from a linked peer Gateway rather than owned locally. */
+  remote?: boolean;
+  /** Home peer node name when `remote` is true. */
+  node?: string;
 }
 
 export interface AgentSummaryRow {
@@ -189,9 +203,13 @@ export interface AgentSummaryRow {
   tier?: string;
   disabled: boolean;
   activeRuntime?: AgentRuntimeRow;
+  remote?: boolean;
+  node?: string;
+  remoteName?: string;
 }
 
 export interface AgentOwnerRow {
+  ownerProject?: string;
   agentId: string;
   name: string;
   tier?: string;
@@ -229,11 +247,16 @@ function opt<T>(v: T | null): T | undefined {
   return v === null ? undefined : v;
 }
 
+const NON_EXPIRING_PRESENCES = new Set(["not_responding", "needs_setup"]);
+
 function effectivePresence(
   presence: string | null,
   lastHeartbeat: number | null,
   opts: PresenceOptions = {},
 ): string {
+  if (presence !== null && NON_EXPIRING_PRESENCES.has(presence)) {
+    return presence;
+  }
   const ttl = opts.heartbeatTtlMs ?? DEFAULT_HEARTBEAT_TTL_MS;
   const ts = opts.now ?? Date.now();
   if (lastHeartbeat === null || ts - lastHeartbeat > ttl) return "offline";
@@ -270,11 +293,14 @@ export async function listMembers(
   const heartbeatTtlMs = opts.heartbeatTtlMs ?? DEFAULT_HEARTBEAT_TTL_MS;
   const liveOnly = opts.includeOffline === true
     ? undefined
-    : and(
-        isNotNull(sessions.lastHeartbeat),
-        gte(sessions.lastHeartbeat, now - heartbeatTtlMs),
-        isNotNull(sessions.presence),
-        ne(sessions.presence, "offline"),
+    : or(
+        inArray(sessions.presence, ["not_responding", "needs_setup"]),
+        and(
+          isNotNull(sessions.lastHeartbeat),
+          gte(sessions.lastHeartbeat, now - heartbeatTtlMs),
+          isNotNull(sessions.presence),
+          ne(sessions.presence, "offline"),
+        ),
       );
   const rows = await db
     .select({
@@ -644,6 +670,7 @@ export async function listThreads(
     const members = mine.map((m) => m.sessionName ?? "").filter(Boolean);
     const lastAt = t.threadId ? latestMessageByThreadId.get(t.threadId) : undefined;
     out.push({
+      ...(t.threadId ? { threadId: t.threadId } : {}),
       name,
       topic: opt(t.topic),
       description: opt(t.description),
@@ -682,6 +709,7 @@ export async function threadMembersFor(
     .orderBy(asc(threadMembers.joinedAt), asc(threadMembers.sessionName));
 
   return {
+    ...(thread.threadId ? { threadId: thread.threadId } : {}),
     name: thread.name ?? args.thread,
     members: memberRows.map((m) => m.sessionName ?? "").filter(Boolean),
   };
@@ -735,10 +763,15 @@ export async function threadHeader(
       eq(threadMembers.threadId, thread.threadId),
       eq(agentRuntimes.active, 1),
       isNull(agentRuntimes.stoppedAt),
-      isNotNull(sessions.lastHeartbeat),
-      gte(sessions.lastHeartbeat, now - heartbeatTtlMs),
-      isNotNull(sessions.presence),
-      ne(sessions.presence, "offline"),
+      or(
+        inArray(sessions.presence, ["not_responding", "needs_setup"]),
+        and(
+          isNotNull(sessions.lastHeartbeat),
+          gte(sessions.lastHeartbeat, now - heartbeatTtlMs),
+          isNotNull(sessions.presence),
+          ne(sessions.presence, "offline"),
+        ),
+      ),
     ));
 
   const latestMessageRows = await db

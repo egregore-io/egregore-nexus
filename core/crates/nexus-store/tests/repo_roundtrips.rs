@@ -1149,7 +1149,7 @@ mod inbox {
     }
 
     #[tokio::test]
-    async fn restart_recovery_errors_injecting_and_only_explicit_requeue_makes_it_eligible() {
+    async fn restart_recovery_records_unknown_and_keeps_it_out_of_dead_letters() {
         let store = migrated().await;
         let recipient = SessionId("s_ana".into());
         let message = MessageId("m_ambiguous".into());
@@ -1164,7 +1164,6 @@ mod inbox {
 
         let recovered = inbox.recover_stale_injecting().await.unwrap();
         assert_eq!(recovered.count, 1);
-        assert_eq!(recovered.in_flight_ids.len(), 1);
         assert!(inbox.recipients_with_pending().await.unwrap().is_empty());
         assert_eq!(
             inbox.recover_stale_injecting().await.unwrap(),
@@ -1177,50 +1176,13 @@ mod inbox {
             ))
             .await
             .unwrap();
-        assert_eq!(requeued.count, 1);
-        assert_eq!(
-            inbox
-                .pending_for(&recipient, "p_demo", 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let mut rows = store
-            .conn
-            .query(
-                "SELECT state, attempt_count, attempt_started_at, failed_at, error_code,
-                        error_reason, error_details_json, delivered_at, acked_at
-                 FROM in_flight WHERE message_id = 'm_ambiguous'",
-                (),
-            )
+        assert_eq!(requeued.count, 0);
+        assert_eq!(inbox.dead_letter_summary().await.unwrap().count, 0);
+        assert!(inbox
+            .gateway_delivery_effect(&message, &recipient)
             .await
-            .unwrap();
-        let row = rows.next().await.unwrap().expect("requeued delivery");
-        assert_eq!(row.get::<String>(0).unwrap(), "pending");
-        assert_eq!(row.get::<i64>(1).unwrap(), 1);
-        assert_eq!(row.get::<Option<i64>>(2).unwrap(), None);
-        assert_eq!(row.get::<Option<i64>>(3).unwrap(), None);
-        assert_eq!(row.get::<Option<String>>(4).unwrap(), None);
-        assert_eq!(row.get::<Option<String>>(5).unwrap(), None);
-        assert_eq!(row.get::<Option<String>>(6).unwrap(), None);
-        assert_eq!(row.get::<Option<i64>>(7).unwrap(), None);
-        assert_eq!(row.get::<Option<i64>>(8).unwrap(), None);
-
-        inbox.mark_notified(&recipient).await.unwrap();
-        assert_eq!(inbox.mark_injecting(&message, &recipient).await.unwrap(), 1);
-        let mut rows = store
-            .conn
-            .query(
-                "SELECT state, attempt_count FROM in_flight WHERE message_id = 'm_ambiguous'",
-                (),
-            )
-            .await
-            .unwrap();
-        let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<String>(0).unwrap(), "injecting");
-        assert_eq!(row.get::<i64>(1).unwrap(), 2);
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -4580,6 +4542,115 @@ mod agent_runtimes {
             "keeper restamp must not let an old loop steal activeRuntime from a newer sibling"
         );
         assert!(old.stopped_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_sweeps_preserve_not_responding_and_needs_setup_and_list_live_includes_them() {
+        let store = migrated().await;
+        let sessions = Sessions::new(&store);
+        let runtimes = AgentRuntimes::new(&store);
+        let now_ms = nexus_common::now();
+        let expired = now_ms - 600_000;
+
+        for (aid, sid, name, presence) in [
+            ("a_nr", "s_nr", "nr-agent", Presence::NotResponding),
+            ("a_ns", "s_ns", "ns-agent", Presence::NeedsSetup),
+            ("a_on", "s_on", "on-agent", Presence::Online),
+        ] {
+            Agents::new(&store)
+                .create(NewAgent {
+                    agent_id: aid.to_string(),
+                    project: "default".to_string(),
+                    name: Some(name.to_string()),
+                    default_harness: Some("other".to_string()),
+                    role: None,
+                    tier: Some("agent".to_string()),
+                    owner: None,
+                })
+                .await
+                .unwrap();
+            sessions
+                .create(NewSession {
+                    session_id: SessionId(sid.into()),
+                    name: Some(name.into()),
+                    agent: Some("other".into()),
+                    kind: "agent".into(),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: None,
+                    client_key: Some(format!("ck_{sid}")),
+                    cwd: Some("/tmp".into()),
+                    project: "default".into(),
+                    transport: Some("pty".into()),
+                })
+                .await
+                .unwrap();
+            sessions
+                .set_agent_id(&SessionId(sid.into()), aid)
+                .await
+                .unwrap();
+            sessions
+                .set_presence(&SessionId(sid.into()), presence)
+                .await
+                .unwrap();
+            runtimes
+                .create(NewAgentRuntime {
+                    runtime_id: sid.into(),
+                    agent_id: aid.into(),
+                    harness: "other".into(),
+                    cwd: Some("/tmp".into()),
+                    transport: Some("pty".into()),
+                    presence: Some(nexus_common::presence::presence_token(presence).into()),
+                    active: true,
+                })
+                .await
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE sessions SET last_heartbeat = ?2, created_at = ?2 WHERE session_id = ?1",
+                    (sid, expired),
+                )
+                .await
+                .unwrap();
+            store
+                .identity_conn()
+                .execute(
+                    "UPDATE agent_runtimes SET last_heartbeat = ?2, started_at = ?2 WHERE runtime_id = ?1",
+                    (sid, expired),
+                )
+                .await
+                .unwrap();
+        }
+
+        let stale = sessions.stale_online_rows(now_ms, 30_000).await.unwrap();
+        let stale_ids: Vec<&str> = stale.iter().map(|row| row.session_id.0.as_str()).collect();
+        assert_eq!(stale_ids, vec!["s_on"]);
+
+        assert!(!sessions
+            .set_offline_if_stale_selected(&SessionId("s_nr".into()), Some("a_nr"), now_ms, 30_000)
+            .await
+            .unwrap());
+        assert!(!sessions
+            .set_offline_if_stale_selected(&SessionId("s_ns".into()), Some("a_ns"), now_ms, 30_000)
+            .await
+            .unwrap());
+
+        let stale_pairs = runtimes
+            .stale_active_runtime_pairs(now_ms, 30_000)
+            .await
+            .unwrap();
+        assert_eq!(stale_pairs, vec![("s_on".to_string(), "a_on".to_string())]);
+
+        let mut live_ids: Vec<String> = runtimes
+            .list_live_daemon_owned()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.runtime_id)
+            .collect();
+        live_ids.sort();
+        assert_eq!(live_ids, vec!["s_nr", "s_ns", "s_on"]);
     }
 }
 

@@ -34,6 +34,37 @@ pub fn capture(input: impl Read, path: &Path, observed_at: i64) -> io::Result<()
         }
         payload["prompt_id"] = prompt.clone();
     }
+    if let Some(model) = raw.get("model").and_then(Value::as_object) {
+        let mut selected = serde_json::Map::new();
+        if let Some(id) = model
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|v| TelemetryId::new(*v).is_ok())
+        {
+            selected.insert("id".into(), json!(id));
+        }
+        if let Some(display_name) = model
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|v| TelemetryId::new(*v).is_ok())
+        {
+            selected.insert("display_name".into(), json!(display_name));
+        }
+        if !selected.is_empty() {
+            payload["model"] = Value::Object(selected);
+        }
+    }
+    if let Some(effort) = raw.get("effort") {
+        let level = effort
+            .as_object()
+            .and_then(|obj| obj.get("level"))
+            .and_then(Value::as_str)
+            .or_else(|| effort.as_str())
+            .filter(|v| TelemetryId::new(*v).is_ok());
+        if let Some(level) = level {
+            payload["effort"] = json!({"level": level});
+        }
+    }
     if let Some(context) = raw.get("context_window") {
         let mut selected = select_numbers(
             context,

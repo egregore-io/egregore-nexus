@@ -138,6 +138,10 @@
   --color-online: var(--lens-online);
   --color-busy: var(--lens-busy);
   --color-offline: var(--lens-offline);
+  /* PresenceDot uses `bg-status-*`; keep those utilities on the same status hues. */
+  --color-status-online: var(--lens-online);
+  --color-status-busy: var(--lens-busy);
+  --color-status-offline: var(--lens-offline);
   --color-alert: var(--lens-alert);
   --color-accent: var(--lens-accent);
 

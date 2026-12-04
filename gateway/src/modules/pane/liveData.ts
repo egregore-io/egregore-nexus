@@ -27,6 +27,14 @@ import type {
 } from "@shared/readView";
 
 import type { ConversationView } from "./conversationView";
+import {
+  gatewayError,
+  isUnreachable,
+  normalizePresence,
+  parseQualifiedName,
+  remoteNodeOf,
+  unreachableReason,
+} from "./remoteMember";
 
 // ── display row types (what the presentational views render) ──────────────────
 
@@ -43,13 +51,29 @@ export interface AdminRow {
   harness: string;
   tier: string;
   status: string;
+  /** Home node of a remote agent: lifecycle actions belong to that node, not here. */
+  node?: string;
 }
 
 export interface MemberItem {
   glyph: string;
+  /** Render-safe presence, including `unreachable` for a remote member whose link is down. */
   presence: PresenceValue;
   name: string;
   state: string;
+  /** Stable identity (DM route key). Absent for rows the directory no longer knows. */
+  agentId?: string;
+  /** Registration kind (`agent`, `trusted.agent`, `human`, ...). */
+  kind?: string;
+  /** Home node when the member is projected from a linked peer Gateway. */
+  node?: string;
+}
+
+/** A member that can be added to a thread. */
+export interface MemberCandidate {
+  name: string;
+  node?: string;
+  unreachable?: boolean;
 }
 
 export type Fact = { dt: string; dd: string };
@@ -62,10 +86,11 @@ async function getJson<T>(path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-/** Coerce any presence string to a render-safe value (default offline). */
-function presenceOf(v: string | undefined): PresenceValue {
-  return v === "online" || v === "busy" ? v : "offline";
-}
+/**
+ * Render-safe presence, matching the Gateway's own present/offline split (see
+ * `normalizePresence`). `unreachable` (a remote member whose link is down) stays its own state.
+ */
+const presenceOf = (v: string | undefined): PresenceValue => normalizePresence(v);
 
 const glyphOf = (name: string): string =>
   (name.trim()[0] ?? "?").toUpperCase();
@@ -82,8 +107,35 @@ function timeAgo(when: number | undefined): string {
   return `${Math.round(hrs / 24)}d ago`;
 }
 
-const presenceState = (m: MemberRow): string =>
-  m.currentWork ? `${presenceOf(m.presence)} · ${m.currentWork}` : presenceOf(m.presence);
+const presenceState = (m: MemberRow): string => {
+  if (isUnreachable(m.presence)) {
+    const node = remoteNodeOf(m);
+    return node ? `unreachable · link to ${node} is down` : "unreachable";
+  }
+  return m.currentWork ? `${presenceOf(m.presence)} · ${m.currentWork}` : presenceOf(m.presence);
+};
+
+/** Local members first (directory order), then remote members grouped by node, then name. */
+function localFirst<T extends { node?: string; name: string }>(rows: T[]): T[] {
+  const local = rows.filter((r) => !r.node);
+  const remote = rows
+    .filter((r) => r.node)
+    .sort((a, b) => a.node!.localeCompare(b.node!) || a.name.localeCompare(b.name));
+  return [...local, ...remote];
+}
+
+function toMemberItem(m: MemberRow): MemberItem {
+  const node = remoteNodeOf(m);
+  return {
+    glyph: glyphOf(m.name),
+    presence: presenceOf(m.presence),
+    name: m.name,
+    state: presenceState(m),
+    ...(m.agentId ? { agentId: m.agentId } : {}),
+    ...(m.kind ? { kind: m.kind } : {}),
+    ...(node ? { node } : {}),
+  };
+}
 
 // ── raw read-view queries ─────────────────────────────────────────────────────
 //
@@ -128,10 +180,29 @@ function useThreadMemberRows(thread: string | undefined): MemberRow[] {
   const threads = useThreads();
   const members = useMembers();
   if (!thread) return [];
-  const names = new Set(
-    (threads.data ?? []).find((t) => t.name === thread)?.members ?? [],
-  );
-  return (members.data ?? []).filter((m) => names.has(m.name));
+  const threadMembers = (threads.data ?? []).find((t) => t.name === thread)?.members ?? [];
+  const names = new Set(threadMembers);
+  const known = (members.data ?? []).filter((m) => names.has(m.name));
+  // A remote member stays in the thread after its link (and so its projection) is removed.
+  // Keep it visible so it can still be removed; local rows are unchanged.
+  const knownNames = new Set(known.map((m) => m.name));
+  const orphanedRemote = threadMembers
+    .filter((name) => !knownNames.has(name))
+    .flatMap((name): MemberRow[] => {
+      const qualified = parseQualifiedName(name);
+      return qualified
+        ? [{
+            name,
+            sessionId: "",
+            presence: "offline",
+            currentWork: `no link to ${qualified.node}`,
+            remote: true,
+            node: qualified.node,
+            remoteName: qualified.name,
+          }]
+        : [];
+    });
+  return [...known, ...orphanedRemote];
 }
 
 /** The Pub feed: incoming external notifications (who-got-what audit). */
@@ -149,6 +220,53 @@ export function useRoutingRules() {
   return useQuery({
     queryKey: qk.routingRules(),
     queryFn: () => getJson<RouteRuleRow[]>("/api/v1/routing-rules"),
+    refetchInterval: visibleFallbackInterval,
+    refetchOnWindowFocus: true,
+  });
+}
+
+/** A peer link as `GET /api/v1/links` returns it (only the fields the console reads). */
+interface PeerLinkRow {
+  node: string;
+  status?: string;
+}
+
+/** Which threads are shared on which peer link, from `GET /api/v1/links/:node/threads`. */
+export interface SharedThreadLink {
+  node: string;
+  /** The link is not connected: posts to this thread are refused until it reconnects. */
+  unreachable: boolean;
+  threads: string[];
+}
+
+/**
+ * Every peer link with the threads shared on it. A Gateway without peer links (or one that
+ * refuses the read) yields `[]`, so channels simply show no shared indicator.
+ */
+export function useSharedThreadLinks() {
+  return useQuery({
+    queryKey: qk.sharedThreads(),
+    queryFn: async (): Promise<SharedThreadLink[]> => {
+      const res = await gatewayFetch("/api/v1/links", { headers: { accept: "application/json" } });
+      if (!res.ok) return [];
+      const body = (await res.json()) as { links?: PeerLinkRow[] };
+      const links = body.links ?? [];
+      return Promise.all(
+        links.map(async (link): Promise<SharedThreadLink> => {
+          const threads = await gatewayFetch(
+            `/api/v1/links/${encodeURIComponent(link.node)}/threads`,
+            { headers: { accept: "application/json" } },
+          )
+            .then(async (r): Promise<string[]> => {
+              if (!r.ok) return [];
+              const shared = (await r.json()) as { threads?: Array<{ threadName: string }> };
+              return (shared.threads ?? []).map((t) => t.threadName);
+            })
+            .catch((): string[] => []);
+          return { node: link.node, unreachable: link.status !== "connected", threads };
+        }),
+      );
+    },
     refetchInterval: visibleFallbackInterval,
     refetchOnWindowFocus: true,
   });
@@ -175,13 +293,17 @@ export function useAdminAgents(): { rows: AdminRow[]; isLoading: boolean } {
   const q = useMembers();
   const rows = (q.data ?? [])
     .filter(isAgentMember)
-    .map<AdminRow>((m) => ({
-      name: m.name,
-      presence: presenceOf(m.presence),
-      harness: m.agent ?? "—",
-      tier: m.tier ?? "agent",
-      status: presenceState(m),
-    }));
+    .map<AdminRow>((m) => {
+      const node = remoteNodeOf(m);
+      return {
+        name: m.name,
+        presence: presenceOf(m.presence),
+        harness: m.agent ?? "—",
+        tier: m.tier ?? "agent",
+        status: presenceState(m),
+        ...(node ? { node } : {}),
+      };
+    });
   return { rows, isLoading: q.isLoading };
 }
 
@@ -190,13 +312,42 @@ export function useRoster(thread?: string): { members: MemberItem[]; isLoading: 
   const all = useMembers();
   const threadRows = useThreadMemberRows(thread);
   const rows = thread ? threadRows : all.data ?? [];
-  const members = rows.map<MemberItem>((m) => ({
-    glyph: glyphOf(m.name),
-    presence: presenceOf(m.presence),
-    name: m.name,
-    state: presenceState(m),
-  }));
+  const members = localFirst(rows.map(toMemberItem));
   return { members, isLoading: all.isLoading };
+}
+
+/**
+ * Members of `thread` offered for `@` mentions in its composer: local names and remote
+ * `name@node` with their node. No thread (a DM) → `[]`.
+ */
+export function useMentionCandidates(thread?: string): Array<{ name: string; node?: string }> {
+  return useThreadMemberRows(thread)
+    .filter((m) => typeof m.name === "string" && m.name.length > 0)
+    .map((m) => {
+      const node = remoteNodeOf(m);
+      return { name: m.name, ...(node ? { node } : {}) };
+    });
+}
+
+/**
+ * Members that can be added to `thread`: the directory minus who is already in it, local
+ * first, remote (`name@node`) after with their node and reachability.
+ */
+export function useThreadCandidates(thread: string): MemberCandidate[] {
+  const directory = useMembers();
+  const present = new Set(useThreadMemberRows(thread).map((m) => m.name));
+  return localFirst(
+    (directory.data ?? [])
+      .filter((m) => !present.has(m.name))
+      .map<MemberCandidate>((m) => {
+        const node = remoteNodeOf(m);
+        return {
+          name: m.name,
+          ...(node ? { node } : {}),
+          ...(node && isUnreachable(m.presence) ? { unreachable: true } : {}),
+        };
+      }),
+  );
 }
 
 /** Resolve canonical agent ids first while retaining legacy display-name deep links. */
@@ -212,9 +363,11 @@ function memberForAgentReference(
 export function useAgentFacts(agentReference: string): { facts: Fact[]; isLoading: boolean; found: boolean } {
   const q = useMembers();
   const m = memberForAgentReference(q.data, agentReference);
+  const node = m ? remoteNodeOf(m) : undefined;
   const facts: Fact[] = m
     ? [
         { dt: "Name", dd: m.name },
+        ...(node ? [{ dt: "Node", dd: `${node} (remote)` }] : []),
         { dt: "Harness", dd: m.agent ?? "—" },
         { dt: "Status", dd: presenceState(m) },
       ]
@@ -338,8 +491,15 @@ export function useAddThreadMember() {
           body: JSON.stringify({ member }),
         },
       );
-      if (!res.ok) throw new Error(`add-thread-member → HTTP ${res.status}`);
+      if (!res.ok) {
+        throw await gatewayError(res, `add-thread-member → HTTP ${res.status}`);
+      }
       return res.status === 204 ? null : res.json();
+    },
+    // A refused add may still have changed membership server-side: re-read the truth.
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.threads() });
+      void queryClient.invalidateQueries({ queryKey: qk.members("all") });
     },
     onSuccess: (_data, { thread, member }) => {
       queryClient.setQueryData<ThreadRow[]>(qk.threads(), (rows) =>
@@ -360,8 +520,14 @@ export function useRemoveThreadMember() {
         `/api/v1/threads/${encodeURIComponent(thread)}/members/${encodeURIComponent(member)}`,
         { method: "DELETE" },
       );
-      if (!res.ok) throw new Error(`remove-thread-member → HTTP ${res.status}`);
+      if (!res.ok) {
+        throw await gatewayError(res, `remove-thread-member → HTTP ${res.status}`);
+      }
       return res.status === 204 ? null : res.json();
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.threads() });
+      void queryClient.invalidateQueries({ queryKey: qk.members("all") });
     },
     onSuccess: (_data, { thread, member }) => {
       queryClient.setQueryData<ThreadRow[]>(qk.threads(), (rows) =>
@@ -587,8 +753,12 @@ export function useChannelView(name: string): ConversationView {
       }))
     : undefined;
   const topic = rows.length ? `${rows.length} member${rows.length === 1 ? "" : "s"}` : undefined;
+  const shared = (useSharedThreadLinks().data ?? [])
+    .filter((link) => link.threads.includes(name))
+    .map((link) => ({ node: link.node, unreachable: link.unreachable }));
   return {
     key: name,
+    ...(shared.length ? { sharedWith: shared } : {}),
     title: name,
     target: { verb: "post", thread: name },
     glyph: "#",
@@ -604,6 +774,8 @@ export function useDmView(agentReference: string): ConversationView {
   const { data } = useMembers();
   const m = memberForAgentReference(data, agentReference);
   const displayName = m?.name ?? agentReference;
+  const node = m ? remoteNodeOf(m) : undefined;
+  const unreachable = !!node && isUnreachable(m?.presence);
   return {
     key: m?.agentId ?? agentReference,
     title: displayName,
@@ -613,6 +785,13 @@ export function useDmView(agentReference: string): ConversationView {
       ...(m?.agentId ? { agentId: m.agentId } : {}),
     },
     presence: presenceOf(m?.presence),
+    ...(node
+      ? {
+          remoteNode: node,
+          topic: unreachable ? `remote · ${node} · unreachable` : `remote · ${node}`,
+        }
+      : {}),
+    ...(unreachable ? { composerDisabledReason: unreachableReason(displayName, node) } : {}),
     composerPlaceholder: `Message ${displayName}`,
     composerLabel: `Message ${displayName}`,
   };
@@ -624,17 +803,34 @@ export function useDmView(agentReference: string): ConversationView {
  * target (the route drives the session via `useAgentSession` directly, not via
  * `LiveConversationPane`'s target-based wiring).
  */
-export function useAgentSessionView(name: string): {
+export function useAgentSessionView(name: string, sessionId?: string): {
   title: string;
+  agentId?: string;
   presence: ReturnType<typeof presenceOf>;
+  /** Home node of a remote agent; the session observe/prompt carry it as explicit `node`. */
+  remoteNode?: string;
+  topic?: string;
+  /** The link to the remote agent's node is down: the session cannot be prompted. */
+  composerDisabledReason?: string;
   composerPlaceholder: string;
   composerLabel: string;
 } {
   const { data } = useMembers();
-  const m = data?.find((x) => x.name === name);
+  const m = data?.find((x) => x.name === name && (!sessionId || x.sessionId === sessionId));
+  // A `name@node` handle names a remote agent even before the roster has loaded.
+  const node = (m ? remoteNodeOf(m) : undefined) ?? parseQualifiedName(name)?.node;
+  const unreachable = !!node && isUnreachable(m?.presence);
   return {
     title: name,
+    agentId: sessionId ? m?.agentId : undefined,
     presence: presenceOf(m?.presence),
+    ...(node
+      ? {
+          remoteNode: node,
+          topic: unreachable ? `remote · ${node} · unreachable` : `remote · ${node}`,
+        }
+      : {}),
+    ...(unreachable ? { composerDisabledReason: unreachableReason(name, node) } : {}),
     composerPlaceholder: `Message ${name}`,
     composerLabel: `Message ${name}`,
   };

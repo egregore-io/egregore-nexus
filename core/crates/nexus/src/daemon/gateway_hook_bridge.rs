@@ -12,7 +12,7 @@ use nexus_contracts::{
     HookEvaluationResponse,
 };
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -39,6 +39,7 @@ pub struct GatewayHookBridge {
 struct Inner {
     capacity: usize,
     state: Mutex<State>,
+    connect_generation: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -70,12 +71,24 @@ impl GatewayHookBridge {
             capacity > 0,
             "Gateway hook bridge capacity must be positive"
         );
+        let (connect_generation, _) = watch::channel(0_u64);
         Self {
             inner: Arc::new(Inner {
                 capacity,
                 state: Mutex::new(State::default()),
+                connect_generation,
             }),
         }
+    }
+
+    /// Monotonic generation published on each provider connect (`0` before first connect).
+    pub fn connect_generation(&self) -> u64 {
+        *self.inner.connect_generation.borrow()
+    }
+
+    /// Subscribe to monotonic provider-connect generations.
+    pub fn subscribe_connect_generation(&self) -> watch::Receiver<u64> {
+        self.inner.connect_generation.subscribe()
     }
 
     pub fn connect(
@@ -99,6 +112,10 @@ impl GatewayHookBridge {
             capabilities,
             requests,
         });
+        // Publish strictly after installing `state.provider` while still holding `state` so
+        // woken subscribers immediately observe the new provider and never reorder generations.
+        // `send_replace` retains the generation even when zero subscribers exist yet.
+        self.inner.connect_generation.send_replace(provider_id);
         drop(state);
         (
             GatewayHookProvider {

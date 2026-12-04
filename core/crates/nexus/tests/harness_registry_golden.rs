@@ -18,7 +18,9 @@ const FIXTURE: &str = concat!(
     "/tests/fixtures/harness_registry_golden.txt"
 );
 
-const KINDS: [&str; 6] = ["claude", "codex", "opencode", "hermes", "pi", "other"];
+const KINDS: [&str; 7] = [
+    "claude", "codex", "opencode", "hermes", "pi", "other", "agy",
+];
 
 const TAILS: [&[&str]; 3] = [
     &[],

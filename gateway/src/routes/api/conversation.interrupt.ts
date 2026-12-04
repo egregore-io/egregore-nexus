@@ -13,21 +13,34 @@ import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { currentHuman } from "@server/identity/human";
 import { parseCookies } from "@server/http/cookies";
-import type { InterruptResponse } from "@shared/types";
+import { Tier, type InterruptResponse } from "@shared/types";
 import {
   exactSessionError,
   exactSessionResultError,
 } from "@server/command/sessionQueue";
 import {
+  isLocalOperatorCaller,
   localOperatorCaller,
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
+import { canonicalSessionRuntimeId } from "@server/read/canonical";
+import { getGatewayStore } from "@server/store/client";
+import type { PeerLinkManager } from "@server/peer/manager";
+import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import { isPeerAuthorizedForAgent } from "@server/peer/store";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionInterrupt,
+  resolveRemoteSessionTarget,
+  type PeerHomeAuthorizedContext,
+} from "@server/peer/sessionProxy";
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
   });
 }
 
@@ -35,6 +48,10 @@ export interface ConversationInterruptDeps {
   env?: NodeJS.ProcessEnv;
   getWriteDb?: () => Promise<Client>;
   commandIngress?: CommandIngressOptions;
+  canonicalDb?: () => Client | Promise<Client>;
+  peerLinks?: () => PeerLinkManager | undefined;
+  /** Verified home-side delegated peer caller context; NEVER local-operator. */
+  peerAuth?: PeerHomeAuthorizedContext;
 }
 
 function statusForError(err: unknown): number {
@@ -50,6 +67,8 @@ export async function handleConversationInterruptPost(
     name?: string;
     agentId?: string;
     expectedSessionId?: string;
+    expectedRuntimeId?: string;
+    node?: string;
     clientMessageId?: string;
   };
   try {
@@ -62,15 +81,102 @@ export async function handleConversationInterruptPost(
   const targetName = body.name ?? body.agentId;
   if (!targetName) return json({ error: "name is required" }, 400);
 
-  const mode = webAuthModeFromEnv(deps.env ?? process.env);
-  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-  const getWriteDb = deps.getWriteDb ?? getConversationStore;
-  const cookieIdentity = token
-    ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-    : null;
-  const identity = cookieIdentity
-    ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
-  if (!identity) return json({ error: "not logged in" }, 401);
+  let identity: ReturnType<typeof localOperatorCaller> | null;
+  let observedRuntimeId: string | undefined;
+  if (deps.peerAuth) {
+    if (
+      deps.peerAuth.operation !== "session.interrupt" ||
+      isLocalOperatorCaller(deps.peerAuth.caller) ||
+      deps.peerAuth.caller.tier === Tier.Admin ||
+      body.agentId !== deps.peerAuth.target.agentId ||
+      body.expectedSessionId !== deps.peerAuth.target.sessionId ||
+      body.expectedRuntimeId !== deps.peerAuth.target.runtimeId
+    ) {
+      return json({ error: "peer interrupt authorization mismatch" }, 403);
+    }
+    const homeDb = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (!homeDb) {
+      return json({ error: "home canonical store unavailable for peer interrupt verification" }, 503);
+    }
+    const stillAllowed = await isPeerAuthorizedForAgent(homeDb, {
+      peerNode: deps.peerAuth.peerNode,
+      agentId: deps.peerAuth.target.agentId,
+      capability: "session.interrupt",
+      expectedGeneration: deps.peerAuth.linkGeneration,
+    }).catch(() => false);
+    if (!stillAllowed) {
+      return json({ error: "peer interrupt grant is no longer active" }, 403);
+    }
+    const liveRuntimeId = await canonicalSessionRuntimeId(
+      homeDb,
+      deps.peerAuth.target.agentId,
+      deps.peerAuth.target.sessionId,
+    ).catch(() => undefined);
+    if (!liveRuntimeId || liveRuntimeId !== deps.peerAuth.target.runtimeId) {
+      return json({ error: "active home runtime changed before interrupt dispatch" }, 409);
+    }
+    observedRuntimeId = liveRuntimeId;
+    identity = deps.peerAuth.caller;
+  } else {
+    const mode = webAuthModeFromEnv(deps.env ?? process.env);
+    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
+    const getWriteDb = deps.getWriteDb ?? getConversationStore;
+    const cookieIdentity = token
+      ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
+      : null;
+    identity = cookieIdentity
+      ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    if (!identity) return json({ error: "not logged in" }, 401);
+
+    const hasRemoteHint =
+      body.node !== undefined ||
+      Boolean(typeof body.name === "string" && body.name && parseQualifiedRemoteAddress(body.name));
+    const db = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (!db && hasRemoteHint) {
+      return json({ error: "agent directory unavailable for remote target" }, 503);
+    }
+    if (db) {
+      const remoteLookup = await resolveRemoteSessionTarget(db, {
+        node: body.node,
+        name: body.name,
+        agentId: body.agentId,
+        sessionId: body.expectedSessionId,
+      }).catch(() =>
+        hasRemoteHint
+          ? {
+              notFound: `remote agent not found${body.node !== undefined ? ` on node ${body.node}` : ""}`,
+            }
+          : null,
+      );
+      if (remoteLookup) {
+        if ("notFound" in remoteLookup) {
+          return json({ error: remoteLookup.notFound }, 404);
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: "peer link manager is unavailable" }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          identity,
+          peerManager.localNodeName,
+          "session.interrupt",
+        );
+        if (!originAuth.ok) {
+          return json({ error: originAuth.message }, originAuth.status);
+        }
+        return proxyRemoteSessionInterrupt(
+          peerManager,
+          remoteLookup.target,
+          originAuth.peerCaller,
+          { clientMessageId: body.clientMessageId },
+        );
+      }
+    }
+  }
 
   try {
     const result = await submitCommandIntent<InterruptResponse>(
@@ -81,6 +187,7 @@ export async function handleConversationInterruptPost(
         ...(body.expectedSessionId
           ? { expectedSessionId: body.expectedSessionId }
           : {}),
+        ...(observedRuntimeId ? { expectedRuntimeId: observedRuntimeId } : {}),
         ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
       },
       identity,
@@ -89,7 +196,12 @@ export async function handleConversationInterruptPost(
     );
     const resultError = exactSessionResultError(body.expectedSessionId, result);
     if (resultError) return json({ error: resultError }, 502);
-    return json({ ok: true, result }, 201);
+    const observedHeaders: Record<string, string> = {};
+    if (body.agentId) observedHeaders["x-nexus-agent-id"] = body.agentId;
+    const confirmedSessionId = result.sessionId ?? body.expectedSessionId;
+    if (confirmedSessionId) observedHeaders["x-nexus-session-id"] = confirmedSessionId;
+    if (observedRuntimeId) observedHeaders["x-nexus-runtime-id"] = observedRuntimeId;
+    return json({ ok: true, result }, 201, observedHeaders);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return json({ error: message }, statusForError(err));

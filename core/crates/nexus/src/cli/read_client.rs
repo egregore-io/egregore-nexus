@@ -24,8 +24,8 @@ use nexus_contracts::{
     TopicListResponse, TopicSummary, Whoami, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::repos::{
-    AgentRef, AgentRuntimes, Agents, DeveloperEvents, Messages, NativeThreadBindings, Sessions,
-    Sources, Threads, Topics,
+    AgentRef, AgentRuntimes, Agents, DeveloperEvents, IdentitySessions, Messages,
+    NativeThreadBindings, Sessions, Sources, Threads, Topics,
 };
 use nexus_store::types::{AgentRow, AgentRuntimeRow, SessionRow};
 use nexus_store::Store;
@@ -40,11 +40,12 @@ use crate::harness_registry::harness_registry_by_id;
 use crate::local_operator::{
     display_name as local_operator_display_name, LOCAL_OPERATOR_SESSION_ID,
 };
+use nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo;
 use nexus_harness_claude::storage::ClaudeRuntimeStateRepo;
 use nexus_harness_codex::storage::CodexRuntimeStateRepo;
 use nexus_harness_core::ResumeStyle;
 
-use super::gateway_read_client::GatewayReadClient;
+use super::gateway_read_client::{GatewayLocalAuth, GatewayReadClient};
 
 const DEFAULT_DAEMON_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -76,7 +77,8 @@ struct ReadCaller {
     principal_id: Option<String>,
 }
 
-/// Daemon launch request needed to revive a dead headed runtime before terminal attach.
+/// Canonical target and launch-shape preview for an existing runtime. `resume` submits the
+/// exact `session_id` through `harness.revive`; native launch hints never select its identity.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachRevivePlan {
@@ -86,7 +88,7 @@ pub struct AttachRevivePlan {
     pub name: String,
     /// Project that owns the revived runtime.
     pub project: String,
-    /// Fully-resolved daemon launch request. Attach uses this request with `harness.launch`, then
+    /// Fully-resolved daemon launch request. Attach currently uses this request with `harness.launch`, then
     /// re-resolves the local terminal target and attaches to the newly materialized runtime.
     pub spawn: SpawnRequest,
 }
@@ -166,6 +168,18 @@ impl ReadClient {
         ReadClient::new_daemon(
             home,
             ReadCaller::local_operator(),
+            Config::default().heartbeat_ttl_ms,
+        )
+    }
+
+    /// Build a daemon-IPC read client rooted at an isolated test home with an explicit agent identity.
+    pub fn from_daemon_with_identity_for_tests(
+        home: PathBuf,
+        identity: RegisterRequest,
+    ) -> ReadClient {
+        ReadClient::new_daemon(
+            home,
+            ReadCaller::from_register(identity),
             Config::default().heartbeat_ttl_ms,
         )
     }
@@ -277,8 +291,35 @@ impl ReadClient {
         &self,
         req: MemberListRequest,
     ) -> Result<MemberListResponse, ContractError> {
-        if matches!(self.backend, ReadClientBackend::Daemon(_)) {
-            return self.daemon_query("members", &req).await;
+        if let ReadClientBackend::Daemon(home) = &self.backend {
+            let mut response: MemberListResponse = self.daemon_query("members", &req).await?;
+            if req.project.is_none() {
+                if let Some(auth) = self.gateway_local_auth_for() {
+                    if let Ok(gateway) = GatewayReadClient::discover(home) {
+                        if let Ok(remote) = gateway
+                            .remote_members(req.include_offline.unwrap_or(false), &auth)
+                            .await
+                        {
+                            let mut seen: std::collections::HashSet<String> = response
+                                .members
+                                .iter()
+                                .filter_map(|m| m.name.clone())
+                                .collect();
+                            for member in remote {
+                                let fresh = member
+                                    .name
+                                    .as_ref()
+                                    .map(|name| seen.insert(name.clone()))
+                                    .unwrap_or(true);
+                                if fresh {
+                                    response.members.push(member);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(response);
         }
         let include_offline = req.include_offline.unwrap_or(false);
         let include_dead = req.include_dead.unwrap_or(false);
@@ -297,10 +338,13 @@ impl ReadClient {
                 ts,
                 self.heartbeat_ttl_ms,
             );
-            let presence = if stale {
+            let stored_presence =
+                nexus_common::presence::presence_from_token(row.presence.as_deref());
+            let presence = if stale && matches!(stored_presence, Presence::Online | Presence::Busy)
+            {
                 Presence::Offline
             } else {
-                nexus_common::presence::presence_from_token(row.presence.as_deref())
+                stored_presence
             };
             if presence == Presence::Offline && !include_offline {
                 continue;
@@ -338,6 +382,7 @@ impl ReadClient {
                 current_work: row.current_work,
                 lifecycle_state,
                 dead_reason,
+                subagents: Vec::new(),
             });
         }
         Ok(MemberListResponse { members })
@@ -357,6 +402,7 @@ impl ReadClient {
                 .await
                 .map_err(store_err)?;
             out.push(ThreadSummary {
+                thread_id: Some(row.thread_id.0.clone()),
                 name: row.name,
                 topic: row.topic,
                 description: row.description,
@@ -541,12 +587,32 @@ impl ReadClient {
         &self,
         target: &str,
     ) -> Result<AttachRevivePlan, ContractError> {
+        self.revive_plan(target, false).await
+    }
+
+    /// Resolve the exact canonical runtime and its stored launch shape for `nexus resume`
+    /// while preserving headless ACP transport (`mode=headless`, `backend=acp`, original `cwd`)
+    /// instead of upgrading to a headed PTY.
+    pub async fn resume_revive_plan(
+        &self,
+        target: &str,
+    ) -> Result<AttachRevivePlan, ContractError> {
+        self.revive_plan(target, true).await
+    }
+
+    async fn revive_plan(
+        &self,
+        target: &str,
+        preserve_transport: bool,
+    ) -> Result<AttachRevivePlan, ContractError> {
         if matches!(self.backend, ReadClientBackend::Daemon(_)) {
+            let params = if preserve_transport {
+                serde_json::json!({ "target": target, "preserveTransport": true })
+            } else {
+                serde_json::json!({ "target": target })
+            };
             return self
-                .daemon_query(
-                    "local.terminal.revivePlan",
-                    &serde_json::json!({ "target": target }),
-                )
+                .daemon_query("local.terminal.revivePlan", &params)
                 .await;
         }
         let row = self.attach_row(target).await?;
@@ -563,8 +629,9 @@ impl ReadClient {
                 message: format!("{row_name} is not an agent runtime"),
             });
         }
-        let kind = harness_from_session_row(&row)?;
-        if !is_attach_revivable_transport(row.transport.as_deref(), &kind) {
+        let preserve_acp = preserve_transport && row.transport.as_deref() == Some("acp");
+        let kind = harness_from_session_row(&row, !preserve_acp)?;
+        if !preserve_acp && !is_attach_revivable_transport(row.transport.as_deref(), &kind) {
             return Err(ContractError {
                 code: codes::INVALID_PARAMS,
                 message: format!(
@@ -581,8 +648,28 @@ impl ReadClient {
             ),
         })?;
         let resume_key = self.harness_resume_key(&row, &kind).await?;
-        let (resume, harness_args) = revive_tail(&kind, resume_key.as_deref())?;
-        let backend = Self::attach_revive_backend(&kind);
+        let (resume, harness_args, headless, backend) = if preserve_acp {
+            let key = resume_key.filter(|k| !k.is_empty()).ok_or_else(|| {
+                let contract = harness_registry_by_id(&kind);
+                ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: format!(
+                        "cannot revive headless {} runtime without a stored {}",
+                        contract.display_name(),
+                        contract.resume_key_description()
+                    ),
+                }
+            })?;
+            (Some(key), Vec::new(), true, Some("acp".to_string()))
+        } else {
+            let (resume, harness_args) = revive_tail(&kind, resume_key.as_deref())?;
+            (
+                resume,
+                harness_args,
+                false,
+                Self::attach_revive_backend(&kind),
+            )
+        };
         let spawn = SpawnRequest {
             kind,
             name: Some(row_name.clone()),
@@ -593,7 +680,7 @@ impl ReadClient {
             initial_prompt: None,
             resume,
             harness_args,
-            headless: false,
+            headless,
             backend,
         };
         Ok(AttachRevivePlan {
@@ -679,6 +766,28 @@ impl ReadClient {
                 code: codes::NOT_FOUND,
                 message: format!("message:{id}"),
             })
+    }
+
+    fn gateway_local_auth_for(&self) -> Option<GatewayLocalAuth> {
+        if let Some(client_key) = self
+            .caller
+            .client_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return Some(GatewayLocalAuth::Agent {
+                client_key: client_key.to_string(),
+            });
+        }
+        if self.caller.session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
+            && self.caller.client_key.is_none()
+            && self.caller.kind == Kind::Human
+            && self.caller.tier == Tier::Admin
+        {
+            return Some(GatewayLocalAuth::LocalOperator);
+        }
+        None
     }
 
     async fn caller(&self) -> Result<Caller, ContractError> {
@@ -803,7 +912,7 @@ impl ReadClient {
         // stable identity to its active runtime first so `nexus attach <name>` projects the
         // terminal that is actually running.
         match Agents::new(self.store())
-            .resolve_ref(
+            .resolve_ref_case_insensitive(
                 &self.caller.project,
                 &AgentRef::Name(target.to_string()),
                 true,
@@ -818,12 +927,19 @@ impl ReadClient {
                 {
                     return Ok(row);
                 }
+                if let Some(row) = sessions
+                    .find_by_agent_id(&agent.agent_id)
+                    .await
+                    .map_err(store_err)?
+                {
+                    return Ok(row);
+                }
             }
             Err(nexus_common::NexusError::NotFound(_)) => {}
             Err(error) => return Err(store_err(error)),
         }
         if let Some(row) = sessions
-            .find_unique_by_name_any_project(target)
+            .find_unique_by_name_any_project_case_insensitive(target)
             .await
             .map_err(store_err)?
         {
@@ -846,6 +962,30 @@ impl ReadClient {
     ) -> Result<Option<String>, ContractError> {
         let session_id = SessionId(row.session_id.0.clone());
         let session_key = row.harness_session_id.clone();
+        if row.transport.as_deref() == Some("acp") && self.store().has_split_authority() {
+            let capsule_key = IdentitySessions::new(self.store())
+                .find(&row.session_id.0)
+                .await
+                .map_err(store_err)?
+                .and_then(|capsule| capsule.native_resume_key)
+                .filter(|key| !key.is_empty());
+            let legacy_key = session_key.as_deref().filter(|key| !key.is_empty());
+            if let (Some(capsule), Some(legacy)) = (capsule_key.as_deref(), legacy_key) {
+                if capsule != legacy {
+                    return Err(ContractError {
+                        code: codes::INVALID_PARAMS,
+                        message: format!(
+                            "{}:{} ACP resume has conflicting native resume keys",
+                            row.display_name(),
+                            row.session_id.0
+                        ),
+                    });
+                }
+            }
+            if capsule_key.is_some() {
+                return Ok(capsule_key);
+            }
+        }
         if let Some(key) = self.native_thread_binding_resume_key(row, kind).await? {
             return Ok(Some(key));
         }
@@ -885,6 +1025,18 @@ impl ReadClient {
                 // Claude Code owns this namespace. A duplicate native id across Nexus runtimes is
                 // not proof of shared Nexus identity and must not block attach/revive. Forward the
                 // exact value only as an opaque, best-effort provider resume hint.
+                Ok(key)
+            }
+            "agy" => {
+                if let Some(key) = session_key.filter(|key| !key.is_empty()) {
+                    return Ok(Some(key));
+                }
+                let key = AntigravityRuntimeStateRepo::new(self.store())
+                    .find_by_runtime_id(&session_id)
+                    .await
+                    .map_err(store_err)?
+                    .and_then(|state| state.antigravity_session_id)
+                    .filter(|key| !key.is_empty());
                 Ok(key)
             }
             "opencode" => {
@@ -1034,50 +1186,16 @@ impl ReadClient {
                 ),
             });
         }
-        // A raw daemon-owned PTY runtime (de-tmux #22) publishes a terminal endpoint manifest at
-        // bind time and has no tmux session. Route attach through the socket terminal client.
-        if crate::daemon::terminal_socket::read_terminal_endpoint_manifest(&row.session_id)
-            .is_some()
-        {
-            return Ok(raw_pty_attach_descriptor(&row.session_id));
-        }
-        if row.transport.as_deref() == Some("codex-appserver") {
-            if let Some(descriptor) = self.codex_tmux_attach_descriptor(&row.session_id).await? {
-                return Ok(descriptor);
-            }
-        }
-        Ok(tmux_attach_descriptor(&row.session_id))
-    }
-
-    async fn codex_tmux_attach_descriptor(
-        &self,
-        session: &SessionId,
-    ) -> Result<Option<PtyAttachDescriptor>, ContractError> {
-        let state = CodexRuntimeStateRepo::new(self.store())
-            .find_by_runtime_id(session)
-            .await
-            .map_err(store_err)?;
-        let Some(state) = state else {
-            return Ok(None);
-        };
-        match (state.tmux_socket, state.tmux_session) {
-            (Some(socket), Some(session_name)) => Ok(Some(tmux_attach_descriptor_with_target(
-                session,
-                socket,
-                session_name,
-            ))),
-            _ => Ok(None),
-        }
+        Ok(mux_attach_descriptor(&row.session_id))
     }
 }
 
-/// Attach descriptor for a raw daemon-owned PTY runtime. Resolve the stable `nexus` launcher in
-/// the attaching operator's environment because package upgrades may unlink a live daemon's
-/// executable. Liveness is carried by the manifest and socket.
-fn raw_pty_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
+/// Attach descriptor for a `nexus-mux` headed runtime. Resolves the stable `nexus` launcher in
+/// the attaching operator's environment; liveness is carried by the terminal endpoint manifest.
+fn mux_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
     PtyAttachDescriptor {
         session_id: session.clone(),
-        backend: "raw-pty".to_string(),
+        backend: "mux".to_string(),
         argv: vec![
             "nexus".to_string(),
             "terminal-client".to_string(),
@@ -1099,12 +1217,15 @@ fn is_attach_revivable_transport(transport: Option<&str>, kind: &HarnessId) -> b
     ) || (transport == Some("acp") && harness_registry_by_id(kind).acp_attach_revivable())
 }
 
-fn harness_from_session_row(row: &SessionRow) -> Result<HarnessId, ContractError> {
+fn harness_from_session_row(
+    row: &SessionRow,
+    require_attach_revivable: bool,
+) -> Result<HarnessId, ContractError> {
     let harness = match row.agent.as_deref() {
         // Stored `sessions.agent` label is the harness id. Malformed labels fail closed
         // (unlike the daemon's legacy-row default) because attach revive must not guess;
         // well-formed but unregistered ids fall back to the generic non-headed contract,
-        // which fails the `attach_revivable` gate below.
+        // which fails the `attach_revivable` gate below when reviving for headed attach.
         Some(token) => HarnessId::new(token).map_err(|_| ContractError {
             code: codes::INVALID_PARAMS,
             message: format!("unsupported harness for attach revive: {token}"),
@@ -1119,7 +1240,7 @@ fn harness_from_session_row(row: &SessionRow) -> Result<HarnessId, ContractError
             _ => HarnessId::new("claude").expect("builtin harness id is valid"),
         },
     };
-    if !harness_registry_by_id(&harness).attach_revivable() {
+    if require_attach_revivable && !harness_registry_by_id(&harness).attach_revivable() {
         return Err(ContractError {
             code: codes::INVALID_PARAMS,
             message: format!(
@@ -1188,9 +1309,7 @@ fn is_nexus_session_id_like(value: &str) -> bool {
 }
 
 fn opencode_ready_session_id(session: &SessionId) -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::PathBuf::from(home)
-        .join(".nexus")
+    let path = nexus_common::resolve_nexus_home()
         .join("opencode-plugin-sessions")
         .join(&session.0)
         .join("ready.json");
@@ -1201,49 +1320,6 @@ fn opencode_ready_session_id(session: &SessionId) -> Option<String> {
         .and_then(|id| id.as_str())
         .filter(|id| !id.is_empty())
         .map(ToString::to_string)
-}
-
-fn tmux_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
-    let session_name = tmux_session_name(session);
-    let socket = std::env::temp_dir().join(format!("nexus-tmux-{session_name}.sock"));
-    let socket = socket.to_string_lossy().into_owned();
-    tmux_attach_descriptor_with_target(session, socket, session_name)
-}
-
-fn tmux_attach_descriptor_with_target(
-    session: &SessionId,
-    socket: String,
-    session_name: String,
-) -> PtyAttachDescriptor {
-    PtyAttachDescriptor {
-        session_id: session.clone(),
-        backend: "tmux".to_string(),
-        argv: vec![
-            "tmux".to_string(),
-            "-S".to_string(),
-            socket.clone(),
-            "attach".to_string(),
-            "-t".to_string(),
-            session_name.clone(),
-        ],
-        liveness_argv: Some(vec![
-            "tmux".to_string(),
-            "-S".to_string(),
-            socket,
-            "has-session".to_string(),
-            "-t".to_string(),
-            session_name,
-        ]),
-    }
-}
-
-fn tmux_session_name(session: &SessionId) -> String {
-    let safe: String = session
-        .0
-        .chars()
-        .map(|c| if c == '.' || c == ':' { '-' } else { c })
-        .collect();
-    format!("nexus-{safe}")
 }
 
 impl ReadCaller {
@@ -1366,6 +1442,8 @@ fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
         stopped_at: row.stopped_at,
         last_heartbeat: row.last_heartbeat,
         model_report: row.model_report,
+        supervision_report: None,
+        subagents: Vec::new(),
     }
 }
 

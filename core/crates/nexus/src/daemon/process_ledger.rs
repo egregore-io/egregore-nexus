@@ -7,9 +7,11 @@
 
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use nexus_common::process_ids::process_identity_for_pid;
 use nexus_common::process_ids::runtime_process_ids_for_pid;
 use nexus_common::{NexusError, RuntimeProcessIds};
-use nexus_store::repos::AgentRuntimes;
+use nexus_store::repos::{AgentRuntimes, DaemonState};
 use nexus_store::Store;
 
 const SWEEP_TERM_GRACE: Duration = Duration::from_millis(500);
@@ -29,6 +31,10 @@ pub async fn reap_runtime_process_ledger(
     let runtimes = AgentRuntimes::new(store)
         .list_boot_process_reap_candidates()
         .await?;
+    let stopped = DaemonState::new(store)
+        .startup_revive_operator_stopped()
+        .await
+        .unwrap_or_default();
     let mut report = RuntimeProcessSweepReport {
         candidates: runtimes.len(),
         ..RuntimeProcessSweepReport::default()
@@ -42,6 +48,17 @@ pub async fn reap_runtime_process_ledger(
                 .clear_process_ids(&runtime.runtime_id)
                 .await?;
             report.cleared += 1;
+            continue;
+        }
+        if is_live_shared_codex_app_server_process(ids) {
+            continue;
+        }
+        if matches!(
+            runtime.transport.as_deref(),
+            Some("codex-appserver" | "pty")
+        ) && !stopped.contains(&runtime.runtime_id, &runtime.agent_id)
+            && is_live_detached_adoptable_process(ids)
+        {
             continue;
         }
         match terminate_process_group(ids) {
@@ -87,6 +104,53 @@ fn process_ids_match(ids: RuntimeProcessIds) -> bool {
     runtime_process_ids_for_pid(ids.os_pid)
         .map(|current| current.os_pgid == ids.os_pgid)
         .unwrap_or(false)
+}
+
+fn is_live_shared_codex_app_server_process(ids: RuntimeProcessIds) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let is_live = process_identity_for_pid(ids.os_pid)
+            .is_some_and(|ident| ident.ids.os_pgid == ids.os_pgid && ident.is_live);
+        if !is_live {
+            return false;
+        }
+        nexus_harness_codex::app_server::supervisor::linux_scope_unit_for_pid(
+            ids.os_pid,
+            nexus_harness_codex::SHARED_APP_SERVER_SCOPE_PREFIX,
+        )
+        .is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ids;
+        false
+    }
+}
+
+fn is_live_detached_adoptable_process(ids: RuntimeProcessIds) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let is_live = process_identity_for_pid(ids.os_pid)
+            .is_some_and(|ident| ident.ids.os_pgid == ids.os_pgid && ident.is_live);
+        if !is_live {
+            return false;
+        }
+        nexus_harness_codex::app_server::supervisor::linux_scope_unit_for_pid(
+            ids.os_pid,
+            "nexus-codex-",
+        )
+        .is_some()
+            || nexus_harness_codex::app_server::supervisor::linux_scope_unit_for_pid(
+                ids.os_pid,
+                "nexus-mux-",
+            )
+            .is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ids;
+        false
+    }
 }
 
 fn terminate_process_group(ids: RuntimeProcessIds) -> std::io::Result<()> {

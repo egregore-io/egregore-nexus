@@ -1,6 +1,14 @@
 import { EventType, type BaseEvent } from "@ag-ui/client";
 
-import { runFinished, runStarted, agentSessionThreadId } from "../agui/_sseCore";
+import {
+  agentSessionThreadId,
+  extractStreamEventId,
+  extractTurnEndError,
+  rememberBoundedKey,
+  runError,
+  runFinished,
+  runStarted,
+} from "../agui/_sseCore";
 import {
   acpToAguiEvents,
   closeRun,
@@ -20,6 +28,7 @@ export class AguiSessionView {
   private bracket: AguiBracket = newBracket();
   private open = false;
   private runId = "";
+  private readonly seenTerminalKeys = new Set<string>();
 
   constructor(private readonly sessionId: string) {}
 
@@ -43,19 +52,75 @@ export class AguiSessionView {
       };
     }
     const update = frame.event as AgentUpdateEvent;
+    const threadId = agentSessionThreadId(this.sessionId);
+    const frameStreamId = Number.isFinite(frame.id) && frame.id > 0 ? frame.id : undefined;
     const events: BaseEvent[] = [];
     if (update.kind === "turn_end") {
+      const turnErr = extractTurnEndError(update.data);
+      const endStreamId = turnErr?.streamEventId ?? extractStreamEventId(update.data) ?? frameStreamId;
+      const terminalKey = endStreamId !== undefined ? `${frame.epoch}:${endStreamId}` : undefined;
+      if (terminalKey !== undefined && this.seenTerminalKeys.has(terminalKey)) {
+        return { cursor: frame.cursor, epoch: frame.epoch, events };
+      }
+      if (turnErr) {
+        if (terminalKey !== undefined) rememberBoundedKey(this.seenTerminalKeys, terminalKey);
+        if (!this.open) {
+          const runId = `turn_${this.sessionId}_${endStreamId ?? frame.id}`;
+          this.bracket = newBracket();
+          events.push(
+            runStarted(
+              threadId,
+              runId,
+              endStreamId !== undefined ? { streamEventId: endStreamId } : undefined,
+            ),
+            runError(turnErr.message, {
+              threadId,
+              runId,
+              ...(endStreamId !== undefined ? { streamEventId: endStreamId } : {}),
+              ...(turnErr.code !== undefined ? { code: turnErr.code } : {}),
+            }),
+          );
+        } else {
+          events.push(
+            ...closeRun(this.bracket),
+            runError(turnErr.message, {
+              threadId,
+              runId: this.runId,
+              ...(endStreamId !== undefined ? { streamEventId: endStreamId } : {}),
+              ...(turnErr.code !== undefined ? { code: turnErr.code } : {}),
+            }),
+          );
+          this.open = false;
+          this.bracket = newBracket();
+        }
+        return { cursor: frame.cursor, epoch: frame.epoch, events };
+      }
       if (this.open) {
-        events.push(...closeRun(this.bracket), runFinished(agentSessionThreadId(this.sessionId), this.runId));
+        if (terminalKey !== undefined) rememberBoundedKey(this.seenTerminalKeys, terminalKey);
+        events.push(
+          ...closeRun(this.bracket),
+          runFinished(
+            threadId,
+            this.runId,
+            endStreamId !== undefined ? { streamEventId: endStreamId } : undefined,
+          ),
+        );
         this.open = false;
         this.bracket = newBracket();
       }
       return { cursor: frame.cursor, epoch: frame.epoch, events };
     }
     if (!this.open) {
+      const startStreamId = extractStreamEventId(update.data) ?? frameStreamId;
       this.open = true;
-      this.runId = `turn_${this.sessionId}_${frame.id}`;
-      events.push(runStarted(agentSessionThreadId(this.sessionId), this.runId));
+      this.runId = `turn_${this.sessionId}_${startStreamId ?? frame.id}`;
+      events.push(
+        runStarted(
+          threadId,
+          this.runId,
+          startStreamId !== undefined ? { streamEventId: startStreamId } : undefined,
+        ),
+      );
     }
     const mapped = acpToAguiEvents(update, this.bracket);
     this.bracket = mapped.bracket;

@@ -6,7 +6,11 @@
 import type { Client, Transaction } from "@libsql/client";
 
 import { getConversationStore } from "@server/conversation/store";
-import { callDaemonQuery, type DaemonIpcCaller } from "@server/daemon/ipc";
+import {
+  callDaemonQuery,
+  DaemonIpcError,
+  type DaemonIpcCaller,
+} from "@server/daemon/ipc";
 import { currentHuman } from "@server/identity/human";
 import { principalIdForHumanUserId } from "@server/store/repos/principals";
 import type { GatewayCallerIdentity } from "@server/api/http";
@@ -17,6 +21,7 @@ import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
+import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
 import {
   CommandQueueAction,
   CommandQueueState,
@@ -31,6 +36,56 @@ import {
 const PROMPT = "harness.prompt";
 const STEER = "harness.steer";
 const MAX_QUEUE_ROWS = 100;
+const SESSION_NOT_RETAINED_CODE = "session_not_retained";
+const SESSION_NOT_RETAINED_MESSAGE = "exact session is not retained by this agent";
+const LEGACY_SESSION_NOT_RETAINED_MESSAGE =
+  `invalid request: ${SESSION_NOT_RETAINED_MESSAGE}`;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** True when a daemon IPC or store error indicates the pinned session is gone or unretained. */
+export function isSessionNotRetainedError(error: unknown): boolean {
+  if (error instanceof DaemonIpcError && isRecord(error.data)) {
+    if (error.data.code === SESSION_NOT_RETAINED_CODE) return true;
+  }
+  if (isRecord(error) && isRecord(error.data)) {
+    if (error.data.code === SESSION_NOT_RETAINED_CODE) return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const trimmed = message.trim();
+  return (
+    trimmed === SESSION_NOT_RETAINED_MESSAGE ||
+    trimmed === LEGACY_SESSION_NOT_RETAINED_MESSAGE
+  );
+}
+
+function sessionNotRetainedResponse(): Response {
+  return json(
+    {
+      error: {
+        code: SESSION_NOT_RETAINED_CODE,
+        message: SESSION_NOT_RETAINED_MESSAGE,
+      },
+    },
+    410,
+  );
+}
+
+function badGatewayResponse(error: unknown): Response {
+  return json({ error: error instanceof Error ? error.message : String(error) }, 502);
+}
+
+function daemonQueueErrorResponse(
+  error: unknown,
+  exactSession: boolean,
+): Response {
+  if (exactSession && isSessionNotRetainedError(error)) {
+    return sessionNotRetainedResponse();
+  }
+  return badGatewayResponse(error);
+}
 
 /** Omission retains legacy lookup; an explicit selector must be a complete stable pair. */
 export function exactSessionError(value: unknown): string | undefined {
@@ -96,7 +151,7 @@ interface QueueReadInput {
   clientMessageId?: string;
 }
 
-const gatewayCaller: DaemonIpcCaller = {
+export const gatewayCaller: DaemonIpcCaller = {
   name: "Nexus Gateway",
   project: "default",
   sessionId: "local-operator",
@@ -130,7 +185,7 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-async function authorizedProject(
+export async function authorizedProject(
   request: Request,
   deps: ConversationQueueDeps,
 ): Promise<{ project: string; requester: DaemonIpcCaller } | Response> {
@@ -258,11 +313,18 @@ function isResponse(value: unknown): value is Response {
   return value instanceof Response;
 }
 
+interface RuntimeQueueOwnership {
+  active: boolean;
+  bootEpoch?: string;
+  bindingEpoch: string;
+}
+
 interface TargetRuntime {
   sessionId?: string;
   name?: string;
   harness?: string;
   transport?: string;
+  ownership?: RuntimeQueueOwnership;
   turnActive: boolean;
   steerCapability: SteerCapability;
 }
@@ -279,7 +341,11 @@ async function targetRuntime(
       "SELECT s.session_id, s.agent, s.transport, EXISTS(" +
       "SELECT 1 FROM agent_session_turns t WHERE t.session_id = s.session_id " +
       "AND t.status = 'streaming' AND t.finalized_at IS NULL LIMIT 1" +
-      ") AS turn_active, s.name FROM sessions s WHERE " +
+      ") AS turn_active, s.name, " +
+      "EXISTS(SELECT 1 FROM agent_runtimes r WHERE r.runtime_id = s.session_id AND r.active = 1 AND r.stopped_at IS NULL) AS runtime_active, " +
+      "(SELECT value FROM daemon_state WHERE key = 'boot_epoch' LIMIT 1) AS boot_epoch, " +
+      "COALESCE((SELECT value FROM daemon_state WHERE key = 'runtime_binding_epoch:' || s.session_id LIMIT 1), '0') AS binding_epoch " +
+      "FROM sessions s WHERE " +
       (readOnly && target.expectedSessionId
         ? "s.agent_id = ? AND s.session_id = ? "
         :
@@ -306,9 +372,24 @@ async function targetRuntime(
   const harness = typeof row?.agent === "string" ? row.agent : undefined;
   const transport =
     typeof row?.transport === "string" ? row.transport : undefined;
+  const bootEpoch =
+    typeof row?.boot_epoch === "string" && row.boot_epoch.length > 0
+      ? row.boot_epoch
+      : undefined;
+  const bindingEpoch =
+    typeof row?.binding_epoch === "string" && row.binding_epoch.length > 0
+      ? row.binding_epoch
+      : "0";
+  const ownership: RuntimeQueueOwnership | undefined = sessionId
+    ? {
+        active: Number(row?.runtime_active ?? 0) === 1,
+        bootEpoch,
+        bindingEpoch,
+      }
+    : undefined;
   const turnActive = Number(row?.turn_active ?? 0) === 1;
   const steerCapability = SteerCapability.None;
-  return { sessionId, name, harness, transport, turnActive, steerCapability };
+  return { sessionId, name, harness, transport, ownership, turnActive, steerCapability };
 }
 
 function targetPredicate(
@@ -340,6 +421,7 @@ async function queueEntries(
   target: QueueTarget,
   sessionId?: string,
   requester?: DaemonIpcCaller,
+  ownership?: RuntimeQueueOwnership,
 ): Promise<CommandQueueEntry[]> {
   const predicate = targetPredicate(target, sessionId);
   const entries: CommandQueueEntry[] = [];
@@ -363,7 +445,7 @@ async function queueEntries(
       );
       if (!binding || binding !== sessionId) continue;
       entries.push({
-        ...queueEntry(row, binding),
+        ...queueEntry(row, binding, ownership),
         correlationOwned: correlationOwned(row, requester),
       });
       if (entries.length === MAX_QUEUE_ROWS) return entries;
@@ -491,11 +573,30 @@ async function registeredReadRequester(
   return evidence;
 }
 
+function isLiveNativeQueued(
+  rawResult: unknown,
+  ownership?: RuntimeQueueOwnership,
+): boolean {
+  if (!ownership?.active || !ownership.bootEpoch) return false;
+  const result = parseObject(rawResult);
+  if (result.receipt !== "native_queued") return false;
+  return (
+    typeof result.bootEpoch === "string" &&
+    result.bootEpoch.length > 0 &&
+    result.bootEpoch === ownership.bootEpoch &&
+    typeof result.bindingEpoch === "string" &&
+    result.bindingEpoch.length > 0 &&
+    result.bindingEpoch === ownership.bindingEpoch
+  );
+}
+
 function queueEntry(
   row: Record<string, unknown>,
   sessionId?: string,
+  ownership?: RuntimeQueueOwnership,
 ): CommandQueueEntry {
   const request = parseObject(row.request_json);
+  const completedAt = nullableNumber(row.completed_at);
   return {
     commandId: String(row.command_id),
     clientMessageId:
@@ -505,13 +606,16 @@ function queueEntry(
     sessionId,
     text: typeof request.text === "string" ? request.text : "",
     state: queueState(String(row.status), row.started_at),
+    ...(row.status === "done" && isLiveNativeQueued(row.result_json, ownership)
+      ? { nativeQueued: true }
+      : {}),
     mode: row.kind === STEER ? "redirect" : "queue",
     revision: Number(row.revision ?? 1),
     seq: Number(row.seq ?? 0),
     createdAt: Number(row.created_at ?? 0),
     claimedAt: nullableNumber(row.claimed_at),
     startedAt: nullableNumber(row.started_at),
-    completedAt: nullableNumber(row.completed_at),
+    completedAt,
     error: errorMessage(row.error_json),
     errorCode: structuredErrorCode(row.error_json),
   };
@@ -543,10 +647,17 @@ async function queueEvents(
   requester?: DaemonIpcCaller,
 ): Promise<{
   events: CommandQueueTransition[]; scannedSeq: number }> {
+  const boundSessionExpr =
+    "COALESCE(NULLIF(json_extract(c.request_json, '$.expectedSessionId'), ''), " +
+    "(SELECT session_id FROM command_intent_events first WHERE first.command_id = c.command_id ORDER BY seq LIMIT 1), " +
+    "e.session_id)";
   const result = await db.execute({
     sql:
       "SELECT c.*, e.seq, e.session_id, e.command_id, e.client_message_id, " +
       "(SELECT session_id FROM command_intent_events first WHERE first.command_id = c.command_id ORDER BY seq LIMIT 1) AS original_session, " +
+      `EXISTS(SELECT 1 FROM agent_runtimes r WHERE r.runtime_id = ${boundSessionExpr} AND r.active = 1 AND r.stopped_at IS NULL) AS runtime_active, ` +
+      "(SELECT value FROM daemon_state WHERE key = 'boot_epoch' LIMIT 1) AS boot_epoch, " +
+      `COALESCE((SELECT value FROM daemon_state WHERE key = 'runtime_binding_epoch:' || ${boundSessionExpr} LIMIT 1), '0') AS binding_epoch, ` +
       "e.state, e.mode, e.revision FROM command_intent_events e " +
       "LEFT JOIN command_intents c ON c.command_id = e.command_id " +
       "WHERE e.seq > ? ORDER BY e.seq LIMIT 500",
@@ -560,6 +671,17 @@ async function queueEvents(
       row.original_session,
     );
     if (!sessionId) continue;
+    const ownership: RuntimeQueueOwnership = {
+      active: Number(row.runtime_active ?? 0) === 1,
+      bootEpoch:
+        typeof row.boot_epoch === "string" && row.boot_epoch.length > 0
+          ? row.boot_epoch
+          : undefined,
+      bindingEpoch:
+        typeof row.binding_epoch === "string" && row.binding_epoch.length > 0
+          ? row.binding_epoch
+          : "0",
+    };
     events.push({
       seq: Number(row.seq),
       sessionId,
@@ -578,6 +700,9 @@ async function queueEvents(
       typeof row.caller_principal_id === "string" ? row.caller_principal_id : undefined,
     callerKind: typeof row.caller_kind === "string" ? row.caller_kind : undefined,
     state: String(row.state) as CommandQueueState,
+    ...(row.state === "completed" && isLiveNativeQueued(row.result_json, ownership)
+      ? { nativeQueued: true }
+      : {}),
       mode: String(row.mode),
     revision: Number(row.revision),
       correlationOwned: correlationOwned(row, requester),
@@ -692,9 +817,16 @@ export async function handleConversationQueueGet(
   request: Request,
   deps: ConversationQueueDeps = {},
 ): Promise<Response> {
+  const url = new URL(request.url);
+  const requestedName = url.searchParams.get("name")?.trim();
+  if (
+    url.searchParams.has("node") ||
+    (requestedName && Boolean(parseQualifiedRemoteAddress(requestedName)))
+  ) {
+    return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+  }
   const auth = await authorizedProject(request, deps);
   if (isResponse(auth)) return auth;
-  const url = new URL(request.url);
   const clientMessageId = url.searchParams.get("clientMessageId");
   if (clientMessageId !== null) {
     if (!clientMessageId.trim() || Buffer.byteLength(clientMessageId, "utf8") > 256 || /\p{Cc}/u.test(clientMessageId)
@@ -712,7 +844,7 @@ export async function handleConversationQueueGet(
         clientMessageId,
       }, deps));
     } catch (error) {
-      return json({ error: error instanceof Error ? error.message : String(error) }, 502);
+      return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
     }
   }
   if (url.searchParams.has("eventsAfter")) {
@@ -733,7 +865,7 @@ export async function handleConversationQueueGet(
           await daemonQueueRead({ ...auth, eventsAfter: afterSeq }, deps),
         );
       } catch (error) {
-        return json({ error: error instanceof Error ? error.message : String(error) }, 502);
+        return badGatewayResponse(error);
       }
     }
     const db = await deps.getWriteDb();
@@ -774,8 +906,8 @@ export async function handleConversationQueueGet(
         ),
       );
     } catch (error) {
-        return json({ error: error instanceof Error ? error.message : String(error) }, 502);
-      }
+      return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
+    }
   }
     const db = await deps.getWriteDb();
   const requester = await registeredReadRequester(db, auth.requester);
@@ -783,7 +915,7 @@ export async function handleConversationQueueGet(
     target.expectedSessionId &&
     !(await retainedOwned(db, target.agentId!, target.expectedSessionId))
   ) {
-    return json({ error: "exact session is not retained by this agent" }, 404);
+    return sessionNotRetainedResponse();
   }
   const [runtime, seq] = await Promise.all([
     targetRuntime(db, target, true),
@@ -803,7 +935,7 @@ export async function handleConversationQueueGet(
     steerCapability: exactObservation?.steerCapability ?? SteerCapability.None,
     seq,
     revision: seq,
-    commands: await queueEntries(db, target, runtime.sessionId, requester),
+    commands: await queueEntries(db, target, runtime.sessionId, requester, runtime.ownership),
     ...(exactObservation ? {observation: exactObservation} : {}),
   };
   if (exactObservation?.state === "nativeOpen") snapshot.turnActive = true;
@@ -824,6 +956,13 @@ export async function handleConversationQueuePost(
   }
   const selectorError = exactSessionError(body);
   if (selectorError) return json({ error: selectorError }, 400);
+  const remoteNodeField = (body as { node?: unknown }).node;
+  if (
+    remoteNodeField !== undefined ||
+    (typeof body.name === "string" && Boolean(parseQualifiedRemoteAddress(body.name)))
+  ) {
+    return mutationError(body, "queue operations are not supported on remote peer sessions", 501);
+  }
   if (!body.name?.trim() && !body.agentId) {
     return mutationError(body, "name or agentId is required", 400);
   }
@@ -853,6 +992,21 @@ export async function handleConversationQueuePost(
       if (resultError) return mutationError(body, resultError, 502);
       return json(result.body, result.status);
     } catch (error) {
+      if (target.expectedSessionId && isSessionNotRetainedError(error)) {
+        return json(
+          {
+            ...(body.clientMutationId
+              ? { clientMutationId: body.clientMutationId }
+              : {}),
+            ...(body.commandId ? { commandId: body.commandId } : {}),
+            error: {
+              code: SESSION_NOT_RETAINED_CODE,
+              message: SESSION_NOT_RETAINED_MESSAGE,
+            },
+          },
+          410,
+        );
+      }
       return mutationError(
         body,
         error instanceof Error ? error.message : String(error),

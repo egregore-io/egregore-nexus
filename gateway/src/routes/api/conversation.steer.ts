@@ -26,6 +26,7 @@ import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
+import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
 
 // Stable Nexus application error for an active-turn operation that raced with completion.
 const ACTIVE_TURN_REQUIRED = -32006;
@@ -73,6 +74,7 @@ export async function handleConversationSteerPost(
     name?: string;
     agentId?: string;
     expectedSessionId?: string;
+    node?: unknown;
     text?: string;
     clientMessageId?: string;
     delivery?: unknown;
@@ -86,6 +88,12 @@ export async function handleConversationSteerPost(
 
   const selectorError = exactSessionError(body);
   if (selectorError) return json({ error: selectorError }, 400);
+  if (
+    body.node !== undefined ||
+    (typeof body.name === "string" && Boolean(parseQualifiedRemoteAddress(body.name)))
+  ) {
+    return json({ error: "steer is not supported on remote peer sessions" }, 501);
+  }
   for (const option of ["delivery", "modelSelection"] as const) {
     if (body[option] != null)
       return json({ error: `${option} is not supported by this steer endpoint` }, 400);

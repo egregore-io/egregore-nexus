@@ -40,6 +40,36 @@ GOOSE_MODE = "acp"
 }
 
 #[test]
+fn antigravity_manifest_parses() {
+    let spec = parse_spawn_spec(
+        "agy",
+        r#"
+[command]
+program = "agy"
+args = ["acp"]
+
+[command.env]
+AGY_CLI_DISABLE_AUTO_UPDATE = "1"
+"#,
+    )
+    .unwrap();
+    assert_eq!(spec.id.as_str(), "agy");
+    assert_eq!(spec.command.program, "agy");
+    assert_eq!(spec.command.args, vec!["acp"]);
+    assert!(spec.command.cwd.is_none());
+    assert_eq!(
+        spec.command.env,
+        vec![("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "1".to_string())]
+    );
+    assert_eq!(spec.contract.agent_token(), "agy");
+    assert_eq!(
+        spec.contract.program(),
+        "",
+        "manifest-defined ACP harnesses must not advertise a headed TUI binary"
+    );
+}
+
+#[test]
 fn invalid_id_stem_is_rejected() {
     let err = parse_spawn_spec("Not A Token!", "[command]\nprogram = \"x\"\n").unwrap_err();
     assert!(err.contains("invalid harness id"), "got: {err}");

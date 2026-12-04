@@ -10,14 +10,14 @@ pub enum DeliveryAction {
     StartTurn,
     NativeSteer,
     NativeQueue,
-    InterruptAndSend,
     WaitForTurnBoundary,
     WaitForFinalTurnCompletion,
 }
 
 /// Resolve one public timing value against authoritative active-turn state.
 ///
-/// Infallible. A busy target whose backend cannot be interrupted waits for the turn boundary;
+/// Infallible. Ordinary mail never cancels a turn; a target without a safe native queue or
+/// non-destructive steer waits for the main-turn boundary;
 /// that is a scheduling outcome, never a delivery failure. Returning an error here dead-lettered
 /// the batch, so an operator messaging a busy agent was silently ignored.
 pub fn delivery_action(
@@ -28,7 +28,7 @@ pub fn delivery_action(
     delivery_action_with_native_queue(timing, turn_active, capability, false)
 }
 
-/// Immediate mail prefers a backend-owned input queue over interrupting native work.
+/// Immediate mail prefers a backend-owned input queue without interrupting native work.
 /// Explicit boundary timing remains authoritative; queuing is input acceptance, not completion.
 pub fn delivery_action_with_native_queue(
     timing: DeliveryTiming,
@@ -47,8 +47,9 @@ pub fn delivery_action_with_native_queue(
     match timing {
         DeliveryTiming::Interrupt => match capability {
             SteerCapability::NativeSteer => DeliveryAction::NativeSteer,
-            SteerCapability::InterruptAndSend => DeliveryAction::InterruptAndSend,
-            SteerCapability::None => DeliveryAction::WaitForTurnBoundary,
+            SteerCapability::InterruptAndSend | SteerCapability::None => {
+                DeliveryAction::WaitForTurnBoundary
+            }
         },
         DeliveryTiming::YieldTurn => DeliveryAction::WaitForTurnBoundary,
         DeliveryTiming::AfterToolLoop => DeliveryAction::WaitForFinalTurnCompletion,

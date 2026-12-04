@@ -20,6 +20,7 @@ pub enum AcpContextUsageBasis {
     ClaudeAssistantOrCompactionProxy,
     OpenCodeAssistantInput,
     HermesRequestEstimate,
+    AntigravityUsageUpdate,
 }
 
 impl AcpContextUsageBasis {
@@ -39,6 +40,9 @@ impl AcpContextUsageBasis {
                 "hermes.acp.0.17.0:rough-request-or-last-prompt-fallback",
                 false,
             ),
+            Self::AntigravityUsageUpdate => {
+                ("antigravity.acp:usage_update-reported-context-ratio", false)
+            }
         }
     }
 }

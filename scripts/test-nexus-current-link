@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/nexus-current-link.py (stable ~/.local/share/nexus/current/nexus link + PATH warnings)."""
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "nexus-current-link.py"
+spec = importlib.util.spec_from_file_location("nexus_current_link", SCRIPT_PATH)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+def make_binary(path: Path, body: bytes) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    path.chmod(0o555)
+    return hashlib.sha256(body).hexdigest()
+
+
+def run_tests() -> None:
+    with tempfile.TemporaryDirectory(prefix="nx-cur-link-test-") as raw_tmp:
+        account = Path(raw_tmp)
+        core_root = account / ".local/share/nexus/core-runtime"
+        prior = core_root / "20261201-main-954fd4e7/nexus"
+        cand = core_root / "20261202-main-9b3a82a2/nexus"
+        prior_sha = make_binary(prior, b"#!/bin/sh\necho prior\n")
+        cand_sha = make_binary(cand, b"#!/bin/sh\necho candidate\n")
+
+        # 1. Select moves ~/.local/share/nexus/current/nexus -> candidate and verifies.
+        link = mod.set_current_link(account, cand, cand_sha)
+        assert link == account / ".local/share/nexus/current/nexus"
+        assert link.is_symlink()
+        assert Path(os.readlink(link)) == cand.resolve()
+        mod.verify_current_link(account, cand, cand_sha)
+
+        # 2. Restore moves ~/.local/share/nexus/current/nexus -> prior and verifies.
+        mod.set_current_link(account, prior, prior_sha)
+        assert Path(os.readlink(link)) == prior.resolve()
+        mod.verify_current_link(account, prior, prior_sha)
+
+        # 3. Transactional atomic_current_link rolls back on failure.
+        try:
+            with mod.atomic_current_link(account, cand, cand_sha):
+                assert Path(os.readlink(link)) == cand.resolve()
+                raise RuntimeError("simulated unit edit failure")
+        except RuntimeError:
+            pass
+        assert Path(os.readlink(link)) == prior.resolve(), "must roll back to prior link on error"
+
+        # 4. Fail-closed on SHA-256 mismatch and out-of-tree binary.
+        for bad_target, bad_sha in [
+            (cand, "0" * 64),
+            (account / "outside/nexus", None),
+        ]:
+            if bad_target == account / "outside/nexus":
+                make_binary(bad_target, b"#!/bin/sh\n")
+            failed = False
+            try:
+                mod.set_current_link(account, bad_target, bad_sha)
+            except ValueError:
+                failed = True
+            assert failed, f"expected refusal for ({bad_target}, {bad_sha})"
+
+        # 5. PATH inspection warns on dated core-runtime pin + preceding & trailing older binaries.
+        cargo_bin = account / ".cargo/bin"
+        npm_bin = account / ".nvm/bin"
+        make_binary(cargo_bin / "nexus", b"#!/bin/sh\necho cargo-old\n")
+        make_binary(npm_bin / "nexus", b"#!/bin/sh\necho npm-old\n")
+        current_dir = account / ".local/share/nexus/current"
+
+        # Clean PATH pointing only at current_dir -> no warnings.
+        clean_report = mod.inspect_path_for_nexus(account, str(current_dir))
+        assert clean_report["on_path"] is True
+        assert mod.format_path_warnings(clean_report) is None
+
+        # Dated pin ahead + stale cargo/npm behind -> warns clearly without deleting anything.
+        messy_path = os.pathsep.join([
+            str(prior.parent),
+            str(npm_bin),
+            str(current_dir),
+            str(cargo_bin),
+        ])
+        messy_report = mod.inspect_path_for_nexus(account, messy_path)
+        assert messy_report["dated_runtime_pins"] == [str(prior.parent)]
+        assert messy_report["preceding"] == [str(npm_bin / "nexus")]
+        assert messy_report["trailing"] == [str(cargo_bin / "nexus")]
+        warning = mod.format_path_warnings(messy_report)
+        assert warning is not None
+        assert str(prior.parent) in warning
+        assert str(npm_bin / "nexus") in warning
+        assert str(cargo_bin / "nexus") in warning
+        assert (cargo_bin / "nexus").exists(), "must never delete ~/.cargo/bin/nexus"
+        assert (npm_bin / "nexus").exists(), "must never delete npm nexus"
+
+        # 6. Refuses to clobber a non-symlink regular file at current/nexus.
+        link.unlink()
+        link.write_bytes(b"manual-file")
+        clobber_refused = False
+        try:
+            mod.set_current_link(account, cand, cand_sha)
+        except ValueError:
+            clobber_refused = True
+        assert clobber_refused, "must refuse to clobber regular file at current/nexus"
+
+    print("PASS: nexus-current-link tests")
+
+
+if __name__ == "__main__":
+    run_tests()

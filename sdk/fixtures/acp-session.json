@@ -1,0 +1,1718 @@
+{
+  "fixtureVersion": 1,
+  "protocolVersion": 1,
+  "purpose": "Synthetic schema witnesses only; not provider/runtime capability evidence",
+  "valid": [
+    {
+      "name": "initialize",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "initialize",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1
+        }
+      }
+    },
+    {
+      "name": "initialize-result",
+      "kind": "response",
+      "responseFor": "initialize",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "initialize",
+        "result": {
+          "protocolVersion": 1,
+          "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {
+              "image": true,
+              "audio": true,
+              "embeddedContext": true
+            },
+            "mcpCapabilities": {
+              "http": true,
+              "sse": true
+            },
+            "sessionCapabilities": {
+              "list": {},
+              "delete": {},
+              "resume": {},
+              "close": {},
+              "additionalDirectories": {}
+            },
+            "auth": {
+              "logout": {}
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "authenticate",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "authenticate",
+        "method": "authenticate",
+        "params": {
+          "methodId": "example"
+        }
+      }
+    },
+    {
+      "name": "authenticate-result",
+      "kind": "response",
+      "responseFor": "authenticate",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "authenticate",
+        "result": {}
+      }
+    },
+    {
+      "name": "logout",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "logout",
+        "method": "logout",
+        "params": {}
+      }
+    },
+    {
+      "name": "logout-result",
+      "kind": "response",
+      "responseFor": "logout",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "logout",
+        "result": {}
+      }
+    },
+    {
+      "name": "new",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "new",
+        "method": "session/new",
+        "params": {
+          "cwd": "/workspace",
+          "mcpServers": []
+        }
+      }
+    },
+    {
+      "name": "new-result",
+      "kind": "response",
+      "responseFor": "new",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "new",
+        "result": {
+          "sessionId": "acp_public_1",
+          "configOptions": [
+            {
+              "id": "confirm",
+              "name": "Confirm",
+              "type": "boolean",
+              "currentValue": false
+            },
+            {
+              "id": "model",
+              "name": "Model",
+              "type": "select",
+              "currentValue": "a",
+              "options": [
+                {
+                  "value": "a",
+                  "name": "A"
+                }
+              ]
+            },
+            {
+              "id": "grouped",
+              "name": "Grouped",
+              "type": "select",
+              "currentValue": "b",
+              "options": [
+                {
+                  "group": "g",
+                  "name": "Group",
+                  "options": [
+                    {
+                      "value": "b",
+                      "name": "B"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "load",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "load",
+        "method": "session/load",
+        "params": {
+          "sessionId": "acp_public_1",
+          "cwd": "/workspace",
+          "mcpServers": []
+        }
+      }
+    },
+    {
+      "name": "load-result",
+      "kind": "response",
+      "responseFor": "load",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "load",
+        "result": {}
+      }
+    },
+    {
+      "name": "list",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "list",
+        "method": "session/list",
+        "params": {}
+      }
+    },
+    {
+      "name": "list-result",
+      "kind": "response",
+      "responseFor": "list",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "list",
+        "result": {
+          "sessions": []
+        }
+      }
+    },
+    {
+      "name": "delete",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "delete",
+        "method": "session/delete",
+        "params": {
+          "sessionId": "acp_public_1"
+        }
+      }
+    },
+    {
+      "name": "delete-result",
+      "kind": "response",
+      "responseFor": "delete",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "delete",
+        "result": {}
+      }
+    },
+    {
+      "name": "resume",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "method": "session/resume",
+        "params": {
+          "sessionId": "acp_public_1",
+          "cwd": "/workspace"
+        }
+      }
+    },
+    {
+      "name": "resume-result",
+      "kind": "response",
+      "responseFor": "resume",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "result": {}
+      }
+    },
+    {
+      "name": "close",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "close",
+        "method": "session/close",
+        "params": {
+          "sessionId": "acp_public_1"
+        }
+      }
+    },
+    {
+      "name": "close-result",
+      "kind": "response",
+      "responseFor": "close",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "close",
+        "result": {}
+      }
+    },
+    {
+      "name": "mode",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "mode",
+        "method": "session/set_mode",
+        "params": {
+          "sessionId": "acp_public_1",
+          "modeId": "code"
+        }
+      }
+    },
+    {
+      "name": "mode-result",
+      "kind": "response",
+      "responseFor": "mode",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "mode",
+        "result": {}
+      }
+    },
+    {
+      "name": "boolean",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "boolean",
+        "method": "session/set_config_option",
+        "params": {
+          "sessionId": "acp_public_1",
+          "configId": "confirm",
+          "type": "boolean",
+          "value": true
+        }
+      }
+    },
+    {
+      "name": "boolean-result",
+      "kind": "response",
+      "responseFor": "boolean",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "boolean",
+        "result": {
+          "configOptions": [
+            {
+              "id": "confirm",
+              "name": "Confirm",
+              "type": "boolean",
+              "currentValue": false
+            },
+            {
+              "id": "model",
+              "name": "Model",
+              "type": "select",
+              "currentValue": "a",
+              "options": [
+                {
+                  "value": "a",
+                  "name": "A"
+                }
+              ]
+            },
+            {
+              "id": "grouped",
+              "name": "Grouped",
+              "type": "select",
+              "currentValue": "b",
+              "options": [
+                {
+                  "group": "g",
+                  "name": "Group",
+                  "options": [
+                    {
+                      "value": "b",
+                      "name": "B"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "select",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "select",
+        "method": "session/set_config_option",
+        "params": {
+          "sessionId": "acp_public_1",
+          "configId": "model",
+          "value": "a"
+        }
+      }
+    },
+    {
+      "name": "select-result",
+      "kind": "response",
+      "responseFor": "select",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "select",
+        "result": {
+          "configOptions": [
+            {
+              "id": "confirm",
+              "name": "Confirm",
+              "type": "boolean",
+              "currentValue": false
+            },
+            {
+              "id": "model",
+              "name": "Model",
+              "type": "select",
+              "currentValue": "a",
+              "options": [
+                {
+                  "value": "a",
+                  "name": "A"
+                }
+              ]
+            },
+            {
+              "id": "grouped",
+              "name": "Grouped",
+              "type": "select",
+              "currentValue": "b",
+              "options": [
+                {
+                  "group": "g",
+                  "name": "Group",
+                  "options": [
+                    {
+                      "value": "b",
+                      "name": "B"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "prompt",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "prompt",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "acp_public_1",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "Inspect this"
+            },
+            {
+              "type": "image",
+              "mimeType": "image/png",
+              "data": "iVBORw0KGgo="
+            },
+            {
+              "type": "audio",
+              "mimeType": "audio/wav",
+              "data": "UklGRg=="
+            },
+            {
+              "type": "resource_link",
+              "name": "Source",
+              "uri": "file:///source.rs"
+            },
+            {
+              "type": "resource",
+              "resource": {
+                "uri": "file:///source.rs",
+                "mimeType": "text/plain",
+                "text": "fn main() {}"
+              }
+            },
+            {
+              "type": "resource",
+              "resource": {
+                "uri": "file:///data.bin",
+                "blob": "AA=="
+              }
+            }
+          ],
+          "_meta": {
+            "fixture": "mixed-content"
+          }
+        }
+      }
+    },
+    {
+      "name": "prompt-result",
+      "kind": "response",
+      "responseFor": "prompt",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "prompt",
+        "result": {
+          "stopReason": "cancelled",
+          "_meta": {
+            "fixture": "result-extra",
+            "custom": [
+              null,
+              {},
+              false
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "write",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "write",
+        "method": "fs/write_text_file",
+        "params": {
+          "sessionId": "acp_public_1",
+          "path": "/workspace/a.txt",
+          "content": "hello"
+        }
+      }
+    },
+    {
+      "name": "write-result",
+      "kind": "response",
+      "responseFor": "write",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "write",
+        "result": {}
+      }
+    },
+    {
+      "name": "read",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "read",
+        "method": "fs/read_text_file",
+        "params": {
+          "sessionId": "acp_public_1",
+          "path": "/workspace/a.txt",
+          "line": 1,
+          "limit": 10
+        }
+      }
+    },
+    {
+      "name": "read-result",
+      "kind": "response",
+      "responseFor": "read",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "read",
+        "result": {
+          "content": "hello"
+        }
+      }
+    },
+    {
+      "name": "permission",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "permission",
+        "method": "session/request_permission",
+        "params": {
+          "sessionId": "acp_public_1",
+          "toolCall": {
+            "toolCallId": "tool1"
+          },
+          "options": []
+        }
+      }
+    },
+    {
+      "name": "permission-result",
+      "kind": "response",
+      "responseFor": "permission",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "permission",
+        "result": {
+          "outcome": {
+            "outcome": "cancelled"
+          }
+        }
+      }
+    },
+    {
+      "name": "terminal-create",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-create",
+        "method": "terminal/create",
+        "params": {
+          "sessionId": "acp_public_1",
+          "command": "pwd"
+        }
+      }
+    },
+    {
+      "name": "terminal-create-result",
+      "kind": "response",
+      "responseFor": "terminal-create",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-create",
+        "result": {
+          "terminalId": "term1"
+        }
+      }
+    },
+    {
+      "name": "terminal-output",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-output",
+        "method": "terminal/output",
+        "params": {
+          "sessionId": "acp_public_1",
+          "terminalId": "term1"
+        }
+      }
+    },
+    {
+      "name": "terminal-output-result",
+      "kind": "response",
+      "responseFor": "terminal-output",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-output",
+        "result": {
+          "output": "/workspace",
+          "truncated": false,
+          "exitStatus": {
+            "exitCode": 0,
+            "signal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "terminal-release",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-release",
+        "method": "terminal/release",
+        "params": {
+          "sessionId": "acp_public_1",
+          "terminalId": "term1"
+        }
+      }
+    },
+    {
+      "name": "terminal-release-result",
+      "kind": "response",
+      "responseFor": "terminal-release",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-release",
+        "result": {}
+      }
+    },
+    {
+      "name": "terminal-wait",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-wait",
+        "method": "terminal/wait_for_exit",
+        "params": {
+          "sessionId": "acp_public_1",
+          "terminalId": "term1"
+        }
+      }
+    },
+    {
+      "name": "terminal-wait-result",
+      "kind": "response",
+      "responseFor": "terminal-wait",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-wait",
+        "result": {
+          "exitCode": 0,
+          "signal": null
+        }
+      }
+    },
+    {
+      "name": "terminal-kill",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-kill",
+        "method": "terminal/kill",
+        "params": {
+          "sessionId": "acp_public_1",
+          "terminalId": "term1"
+        }
+      }
+    },
+    {
+      "name": "terminal-kill-result",
+      "kind": "response",
+      "responseFor": "terminal-kill",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-kill",
+        "result": {}
+      }
+    },
+    {
+      "name": "elicitation-form",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "elicitation-form",
+        "method": "elicitation/create",
+        "params": {
+          "sessionId": "acp_public_1",
+          "message": "Confirm details",
+          "mode": "form",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {
+              "confirm": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "cost": {
+                "type": "number"
+              },
+              "label": {
+                "type": "string"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "a",
+                    "b"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "confirm"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "elicitation-form-result",
+      "kind": "response",
+      "responseFor": "elicitation-form",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "elicitation-form",
+        "result": {
+          "action": "accept",
+          "content": {
+            "confirm": true,
+            "count": 1,
+            "cost": 0.5,
+            "label": "yes",
+            "choices": [
+              "a"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "elicitation-url",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "elicitation-url",
+        "method": "elicitation/create",
+        "params": {
+          "requestId": null,
+          "message": "Authenticate",
+          "mode": "url",
+          "elicitationId": "e1",
+          "url": "https://example.com/auth"
+        }
+      }
+    },
+    {
+      "name": "elicitation-url-result",
+      "kind": "response",
+      "responseFor": "elicitation-url",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "elicitation-url",
+        "result": {
+          "action": "decline"
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {
+          "sessionId": "acp_public_1"
+        }
+      }
+    },
+    {
+      "name": "cancel-request",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "$/cancel_request",
+        "params": {
+          "requestId": null
+        }
+      }
+    },
+    {
+      "name": "elicitation-complete",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "elicitation/complete",
+        "params": {
+          "elicitationId": "e1"
+        }
+      }
+    },
+    {
+      "name": "user_message_chunk",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "user_message_chunk",
+            "messageId": "m1",
+            "content": {
+              "type": "text",
+              "text": "Inspect this"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "agent_message_chunk",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m1",
+            "content": {
+              "type": "text",
+              "text": "Inspect this"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "agent_thought_chunk",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m1",
+            "content": {
+              "type": "text",
+              "text": "Inspect this"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "tool-start",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tool1",
+            "title": "Read",
+            "status": "pending",
+            "content": [
+              {
+                "type": "content",
+                "content": {
+                  "type": "image",
+                  "mimeType": "image/png",
+                  "data": "iVBORw0KGgo="
+                }
+              },
+              {
+                "type": "diff",
+                "path": "/workspace/a.txt",
+                "oldText": null,
+                "newText": "hello"
+              },
+              {
+                "type": "terminal",
+                "terminalId": "term1"
+              }
+            ],
+            "rawInput": {
+              "ordered": [
+                1,
+                2
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "tool-failed",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tool1",
+            "status": "failed",
+            "rawOutput": null
+          }
+        }
+      }
+    },
+    {
+      "name": "plan",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "plan",
+            "entries": [
+              {
+                "content": "Read",
+                "priority": "medium",
+                "status": "pending"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "commands",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+              {
+                "name": "help",
+                "description": "Show help",
+                "input": {
+                  "hint": "topic"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "current-mode",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "current_mode_update",
+            "currentModeId": "code"
+          }
+        }
+      }
+    },
+    {
+      "name": "config",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+              {
+                "id": "confirm",
+                "name": "Confirm",
+                "type": "boolean",
+                "currentValue": false
+              },
+              {
+                "id": "model",
+                "name": "Model",
+                "type": "select",
+                "currentValue": "a",
+                "options": [
+                  {
+                    "value": "a",
+                    "name": "A"
+                  }
+                ]
+              },
+              {
+                "id": "grouped",
+                "name": "Grouped",
+                "type": "select",
+                "currentValue": "b",
+                "options": [
+                  {
+                    "group": "g",
+                    "name": "Group",
+                    "options": [
+                      {
+                        "value": "b",
+                        "name": "B"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "info",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "session_info_update",
+            "title": null,
+            "updatedAt": null
+          }
+        }
+      }
+    },
+    {
+      "name": "usage",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "usage_update",
+            "used": 100,
+            "size": 200,
+            "cost": {
+              "amount": 0.00001,
+              "currency": "USD"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "notice",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "notice",
+            "severity": "info",
+            "title": "Working",
+            "description": null
+          }
+        }
+      }
+    },
+    {
+      "name": "compaction-absent",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c1",
+            "status": "in_progress"
+          }
+        }
+      }
+    },
+    {
+      "name": "compaction-null",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c1",
+            "status": "failed",
+            "summary": null,
+            "error": null,
+            "_meta": null
+          }
+        }
+      }
+    },
+    {
+      "name": "compaction-replace",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c1",
+            "status": "completed",
+            "summary": [
+              {
+                "type": "text",
+                "text": "Inspect this"
+              },
+              {
+                "type": "resource",
+                "resource": {
+                  "uri": "file:///source.rs",
+                  "mimeType": "text/plain",
+                  "text": "fn main() {}"
+                }
+              }
+            ],
+            "error": "detail",
+            "_meta": {
+              "custom": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "compaction-summary",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "c1",
+            "content": {
+              "type": "text",
+              "text": "Inspect this"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "error-null",
+      "kind": "response",
+      "responseFor": "prompt",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "prompt",
+        "error": {
+          "code": -32602,
+          "message": "Rejected",
+          "data": null
+        }
+      }
+    },
+    {
+      "name": "extension",
+      "kind": "request",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "_nexus/example",
+        "params": {
+          "opaque": [
+            false,
+            null,
+            {
+              "type": "future"
+            }
+          ]
+        },
+        "_meta": {
+          "opaque": true
+        }
+      }
+    },
+    {
+      "name": "extension-null",
+      "kind": "response",
+      "responseFor": "extension",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "result": null
+      }
+    },
+    {
+      "name": "extension-notification",
+      "kind": "notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "_nexus/event",
+        "params": null
+      }
+    }
+  ],
+  "negative": [
+    {
+      "name": "initialize-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "initialize",
+        "method": "initialize",
+        "params": null
+      }
+    },
+    {
+      "name": "authenticate-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "authenticate",
+        "method": "authenticate",
+        "params": null
+      }
+    },
+    {
+      "name": "logout-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "logout",
+        "method": "logout",
+        "params": null
+      }
+    },
+    {
+      "name": "new-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "new",
+        "method": "session/new",
+        "params": null
+      }
+    },
+    {
+      "name": "load-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "load",
+        "method": "session/load",
+        "params": null
+      }
+    },
+    {
+      "name": "list-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "list",
+        "method": "session/list",
+        "params": null
+      }
+    },
+    {
+      "name": "delete-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "delete",
+        "method": "session/delete",
+        "params": null
+      }
+    },
+    {
+      "name": "resume-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "resume",
+        "method": "session/resume",
+        "params": null
+      }
+    },
+    {
+      "name": "close-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "close",
+        "method": "session/close",
+        "params": null
+      }
+    },
+    {
+      "name": "mode-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "mode",
+        "method": "session/set_mode",
+        "params": null
+      }
+    },
+    {
+      "name": "boolean-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "boolean",
+        "method": "session/set_config_option",
+        "params": null
+      }
+    },
+    {
+      "name": "select-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "select",
+        "method": "session/set_config_option",
+        "params": null
+      }
+    },
+    {
+      "name": "prompt-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "prompt",
+        "method": "session/prompt",
+        "params": null
+      }
+    },
+    {
+      "name": "write-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "write",
+        "method": "fs/write_text_file",
+        "params": null
+      }
+    },
+    {
+      "name": "read-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "read",
+        "method": "fs/read_text_file",
+        "params": null
+      }
+    },
+    {
+      "name": "permission-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "permission",
+        "method": "session/request_permission",
+        "params": null
+      }
+    },
+    {
+      "name": "terminal-create-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-create",
+        "method": "terminal/create",
+        "params": null
+      }
+    },
+    {
+      "name": "terminal-output-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-output",
+        "method": "terminal/output",
+        "params": null
+      }
+    },
+    {
+      "name": "terminal-release-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-release",
+        "method": "terminal/release",
+        "params": null
+      }
+    },
+    {
+      "name": "terminal-wait-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-wait",
+        "method": "terminal/wait_for_exit",
+        "params": null
+      }
+    },
+    {
+      "name": "terminal-kill-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "terminal-kill",
+        "method": "terminal/kill",
+        "params": null
+      }
+    },
+    {
+      "name": "elicitation-form-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "elicitation-form",
+        "method": "elicitation/create",
+        "params": null
+      }
+    },
+    {
+      "name": "elicitation-url-bad-params",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "elicitation-url",
+        "method": "elicitation/create",
+        "params": null
+      }
+    },
+    {
+      "name": "result-and-error",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "result": null,
+        "error": {
+          "code": -1,
+          "message": "bad"
+        }
+      }
+    },
+    {
+      "name": "request-and-result",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "acp_public_1",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "Inspect this"
+            }
+          ]
+        },
+        "result": {}
+      }
+    },
+    {
+      "name": "id-with-notification",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t"
+          }
+        }
+      }
+    },
+    {
+      "name": "request-without-id",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "acp_public_1",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "Inspect this"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "missing-response-id",
+      "message": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn"
+        }
+      }
+    },
+    {
+      "name": "boolean-id",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": true,
+        "method": "_extension"
+      }
+    },
+    {
+      "name": "fractional-id",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 0.5,
+        "method": "_extension"
+      }
+    },
+    {
+      "name": "bad-version",
+      "message": {
+        "jsonrpc": "1.0",
+        "id": "p",
+        "method": "_extension"
+      }
+    },
+    {
+      "name": "bad-content",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "p",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "acp_public_1",
+          "prompt": [
+            {
+              "type": "image",
+              "data": "AA=="
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "bad-tool-status",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t",
+            "status": "not-a-status"
+          }
+        }
+      }
+    },
+    {
+      "name": "bad-config",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+              {
+                "id": "b",
+                "name": "B",
+                "type": "boolean",
+                "currentValue": "true"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "bad-config-marker",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "b",
+        "method": "session/set_config_option",
+        "params": {
+          "sessionId": "acp_public_1",
+          "configId": "b",
+          "value": true
+        }
+      }
+    },
+    {
+      "name": "bad-client-flag",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "init",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": 1,
+          "clientCapabilities": {
+            "terminal": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "bad-notice",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "notice",
+            "severity": "info",
+            "title": ""
+          }
+        }
+      }
+    },
+    {
+      "name": "bad-compaction",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+          "sessionId": "acp_public_1",
+          "update": {
+            "sessionUpdate": "compaction_update",
+            "status": "completed",
+            "summary": []
+          }
+        }
+      }
+    },
+    {
+      "name": "bad-elicitation",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "e",
+        "method": "elicitation/create",
+        "params": {
+          "sessionId": "acp_public_1",
+          "message": "x",
+          "mode": "form",
+          "requestedSchema": {
+            "properties": {
+              "b": {
+                "type": "boolean",
+                "default": "no"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "v2-batch",
+      "message": [
+        {
+          "jsonrpc": "2.0",
+          "method": "_extension"
+        }
+      ]
+    }
+  ],
+  "rawNegative": [
+    {
+      "name": "duplicate-id",
+      "wire": "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"_extension\"}"
+    },
+    {
+      "name": "duplicate-escaped-key",
+      "wire": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"_extension\",\"params\":{\"x\":1,\"\\u0078\":2}}"
+    },
+    {
+      "name": "duplicate-nested-array",
+      "wire": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"_extension\",\"params\":[{\"x\":1,\"x\":2}]}"
+    },
+    {
+      "name": "trailing-json",
+      "wire": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"_extension\"} {}"
+    },
+    {
+      "name": "malformed-json",
+      "wire": "{\"jsonrpc\":\"2.0\",\"id\":1,"
+    },
+    {
+      "name": "oversized-id",
+      "wire": "{\"jsonrpc\":\"2.0\",\"id\":9223372036854775808,\"method\":\"_extension\"}"
+    }
+  ]
+}

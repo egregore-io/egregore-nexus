@@ -11,7 +11,8 @@
 use nexus_agent::adapter::provider_limit::classify_claude_stop_failure;
 use nexus_contracts::{AgentUpdateKind, InjectError, SessionId};
 use nexus_transcript::{
-    DecodedRecord, NativeForwardCodec, Surface, ToolCallObservation, ToolCallPhase, TranscriptEvent,
+    sanitize_tool_str, sanitize_tool_value, DecodedRecord, NativeForwardCodec, Surface,
+    ToolCallObservation, ToolCallPhase, TranscriptEvent,
 };
 use serde_json::{json, Value};
 
@@ -40,19 +41,23 @@ pub struct ClaudeProducerRecord {
 impl ClaudeProducerRecord {
     /// A streamed text chunk/group from Claude `MessageDisplay`.
     pub fn streamed_text(producer_id: impl Into<String>, text: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        let event = text_event_with_item_id(text, Some(&producer_id));
         Self {
-            producer_id: producer_id.into(),
+            producer_id,
             surface: Surface::Streamed,
-            event: text_event(text),
+            event,
         }
     }
 
     /// A final assistant transcript snapshot from Claude's durable transcript.
     pub fn final_text(producer_id: impl Into<String>, text: impl Into<String>) -> Self {
+        let producer_id = producer_id.into();
+        let event = text_event_with_item_id(text, Some(&producer_id));
         Self {
-            producer_id: producer_id.into(),
+            producer_id,
             surface: Surface::Final,
-            event: text_event(text),
+            event,
         }
     }
 
@@ -104,34 +109,91 @@ impl NativeForwardCodec for ClaudeNativeAdapter {
 
 /// A text update from streamed deltas or final transcript rows.
 pub fn text_event(text: impl Into<String>) -> ClaudeNativeEvent {
+    text_event_with_item_id(text, None)
+}
+
+/// A text update from streamed deltas or final transcript rows, carrying an optional
+/// non-empty `itemId` so downstream renderers can coalesce chunks of one message.
+pub fn text_event_with_item_id(text: impl Into<String>, item_id: Option<&str>) -> ClaudeNativeEvent {
+    let data = match item_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => json!({ "text": text.into(), "itemId": id }),
+        None => json!({ "text": text.into() }),
+    };
     ClaudeNativeEvent {
         kind: AgentUpdateKind::Text,
-        data: json!({ "text": text.into() }),
+        data,
+    }
+}
+
+/// An ambiguous equal-text pairing between a rendered transcript fallback and a later-completed
+/// held `MessageDisplay` occurrence. Because Claude hook UUIDs and transcript model IDs occupy
+/// unrelated namespaces, a transcript echo and a distinct reply with identical bytes cannot be
+/// distinguished. Emits a content-free `commands` metadata record (valid under
+/// `nexus.processing/v1` with `commands: []`, without opening reasoning or splitting an open text
+/// block) while preserving both candidate origins.
+pub fn unresolved_text_pairing_event(
+    _text: &str,
+    hook_message_id: &str,
+    transcript_message_id: Option<&str>,
+) -> ClaudeNativeEvent {
+    ClaudeNativeEvent {
+        kind: AgentUpdateKind::Commands,
+        data: json!({
+            "commands": [],
+            "status": "unresolved_text_pairing",
+            "resolution": "ambiguous_equal_text",
+            "candidateOrigins": [
+                {
+                    "source": "transcript",
+                    "messageId": transcript_message_id,
+                },
+                {
+                    "source": "message_display",
+                    "messageId": hook_message_id,
+                },
+            ],
+        }),
     }
 }
 
 /// A user prompt submitted into the native Claude session.
 pub fn user_input_event(text: impl Into<String>, prompt_id: Option<&str>) -> ClaudeNativeEvent {
+    let client_message_id = prompt_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("claude_user:{id}"))
+        .unwrap_or_else(|| format!("claude_user_{}", uuid::Uuid::new_v4().simple()));
     ClaudeNativeEvent {
         kind: AgentUpdateKind::UserInput,
-        data: json!({ "text": text.into(), "promptId": prompt_id }),
+        data: json!({
+            "text": text.into(),
+            "promptId": prompt_id,
+            "clientMessageId": client_message_id,
+        }),
     }
 }
 
 /// A Claude tool-use/tool-result update.
+///
+/// Tool inputs and result contents are deliberately bounded and normalized via
+/// [`sanitize_tool_value`] / [`sanitize_tool_str`] (oversized strings > 8 KiB, inline base64 data
+/// URIs, deep/wide trees, and non-portable JSON numbers are omitted/truncated/stringified rather
+/// than retained verbatim).
 pub fn tool_event(update: &ClaudeToolUpdate) -> ClaudeNativeEvent {
     let data = match update {
         ClaudeToolUpdate::Start { id, name, input } => {
             // C-TOOL v1 (docs/tool-call-contract.md): the Claude tool name IS the machine
             // name; args ride the structured `input` field.
+            let clean_id = sanitize_tool_str(id);
+            let clean_name = sanitize_tool_str(name);
             let mut data = json!({
-                "id": id,
-                "tool": name,
-                "title": name,
+                "id": clean_id,
+                "tool": clean_name,
+                "title": clean_name,
                 "status": "in_progress",
             });
             if let Some(input) = input {
-                data["input"] = input.clone();
+                data["input"] = sanitize_tool_value(input.clone());
             }
             data
         }
@@ -146,11 +208,11 @@ pub fn tool_event(update: &ClaudeToolUpdate) -> ClaudeNativeEvent {
                 "completed"
             };
             let mut data = json!({
-                "id": id,
+                "id": sanitize_tool_str(id),
                 "status": status,
             });
             if let Some(content) = content {
-                data["content"] = Value::String(content.clone());
+                data["content"] = Value::String(sanitize_tool_str(content));
             }
             data
         }
@@ -223,10 +285,16 @@ pub fn turn_boundary_inject_error(
 }
 
 /// A Claude compaction marker rendered as thinking/status activity.
+///
+/// `thinking` documents require a string `text` under `nexus.processing/v1`; the Gateway rejects
+/// one without it and pauses recording. The text is empty because the marker is status, not
+/// model reasoning: the Gateway and the history materializer already read a missing `text` as
+/// `""`, so rendering is unchanged, the summary is not shown twice, and nothing reads as thinking.
 pub fn compaction_event(compaction: &CompactionMarker) -> ClaudeNativeEvent {
     ClaudeNativeEvent {
         kind: AgentUpdateKind::Thinking,
         data: json!({
+            "text": "",
             "status": "compaction",
             "phase": compaction_phase_wire(compaction.phase),
             "trigger": compaction.trigger,
@@ -244,6 +312,7 @@ fn agent_update_kind_wire(kind: AgentUpdateKind) -> &'static str {
         AgentUpdateKind::Commands => "commands",
         AgentUpdateKind::UserInput => "user_input",
         AgentUpdateKind::TurnEnd => "turn_end",
+        AgentUpdateKind::Compaction => "compaction",
     }
 }
 
@@ -252,6 +321,8 @@ fn compaction_phase_wire(phase: CompactionPhase) -> &'static str {
         CompactionPhase::Pre => "pre",
         CompactionPhase::Post => "post",
         CompactionPhase::Transcript => "transcript",
+        CompactionPhase::Boundary => "boundary",
+        CompactionPhase::CommandOutput => "command_output",
     }
 }
 

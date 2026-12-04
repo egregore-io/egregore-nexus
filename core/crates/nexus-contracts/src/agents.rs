@@ -263,6 +263,161 @@ pub struct AgentCredentialRevokeResponse {
     pub revoked: bool,
 }
 
+/// Backing runtime family of a tracked child subagent or worker.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSubagentKind {
+    ClaudeSubagent,
+    CodexThread,
+    CodexExec,
+    AgySubagent,
+}
+
+/// Live subagent or spawned worker currently attached to a runtime.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSubagentSummary {
+    pub id: String,
+    pub who: String,
+    pub kind: RuntimeSubagentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[typeshare(serialized_as = "number")]
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub live: bool,
+}
+
+/// Highest supervision revision that round-trips exactly through JavaScript clients.
+pub const MAX_RUNTIME_SUPERVISION_REVISION: u64 = (1_u64 << 53) - 1;
+
+/// Daemon-owned supervision state, independent of harness presence and model evidence.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSupervisionState {
+    Watching,
+    Restarting,
+    Backoff,
+    Capped,
+    Disabled,
+}
+
+/// Closed public diagnostics for supervision; never arbitrary subprocess error text.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSupervisionReason {
+    UnexpectedExit,
+    Crash,
+    ReviveFailed,
+    DaemonRestart,
+    OperatorStop,
+    RetryLimit,
+    NeedsSetup,
+    InvalidResume,
+    AgentDisabled,
+    DisabledByConfig,
+    Replaced,
+}
+
+/// Bounded observation of the daemon's durable supervision episode, not restart authority.
+/// Attempt counters and retry times are reported by the daemon, never inferred by clients.
+#[typeshare]
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", try_from = "RuntimeSupervisionReportWire")]
+pub struct RuntimeSupervisionReport {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub state: RuntimeSupervisionState,
+    pub restart_attempts: u32,
+    pub attempt_limit: u32,
+    #[typeshare(serialized_as = "number")]
+    pub updated_at_ms: i64,
+    #[typeshare(serialized_as = "Option<number>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RuntimeSupervisionReason>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RuntimeSupervisionReportWire {
+    revision: u64,
+    state: RuntimeSupervisionState,
+    restart_attempts: u32,
+    attempt_limit: u32,
+    updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_retry_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<RuntimeSupervisionReason>,
+}
+
+impl RuntimeSupervisionReport {
+    /// Validate before durable mutation or public serialization. Omitted backoff deadlines are
+    /// accepted for compatibility; a supervisor scheduling an actual retry must provide one.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=MAX_RUNTIME_SUPERVISION_REVISION).contains(&self.revision) {
+            return Err("invalid supervision revision");
+        }
+        if self.attempt_limit == 0 {
+            return Err("invalid supervision attempt limit");
+        }
+        let safe_timestamp =
+            |value: i64| (0..=MAX_RUNTIME_SUPERVISION_REVISION as i64).contains(&value);
+        if !safe_timestamp(self.updated_at_ms)
+            || self
+                .next_retry_at_ms
+                .is_some_and(|value| !safe_timestamp(value))
+        {
+            return Err("invalid supervision timestamp");
+        }
+        if self.next_retry_at_ms.is_some() && self.state != RuntimeSupervisionState::Backoff {
+            return Err("supervision retry deadline requires backoff");
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<RuntimeSupervisionReportWire> for RuntimeSupervisionReport {
+    type Error = &'static str;
+
+    fn try_from(wire: RuntimeSupervisionReportWire) -> Result<Self, Self::Error> {
+        let report = Self {
+            revision: wire.revision,
+            state: wire.state,
+            restart_attempts: wire.restart_attempts,
+            attempt_limit: wire.attempt_limit,
+            updated_at_ms: wire.updated_at_ms,
+            next_retry_at_ms: wire.next_retry_at_ms,
+            reason: wire.reason,
+        };
+        report.validate()?;
+        Ok(report)
+    }
+}
+
+impl Serialize for RuntimeSupervisionReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        RuntimeSupervisionReportWire {
+            revision: self.revision,
+            state: self.state,
+            restart_attempts: self.restart_attempts,
+            attempt_limit: self.attempt_limit,
+            updated_at_ms: self.updated_at_ms,
+            next_retry_at_ms: self.next_retry_at_ms,
+            reason: self.reason,
+        }
+        .serialize(serializer)
+    }
+}
+
 /// Runtime summary for the current process/session representing a durable agent.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -289,6 +444,12 @@ pub struct AgentRuntimeSummary {
     /// Independent native model evidence, absent until a model observer publishes a report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_report: Option<RuntimeModelReport>,
+    /// Independent daemon supervision evidence; absent on unreported/unmanaged runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervision_report: Option<RuntimeSupervisionReport>,
+    /// Live subagents and worker processes attributed to this active runtime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<RuntimeSubagentSummary>,
 }
 
 /// List runtimes for one durable agent.

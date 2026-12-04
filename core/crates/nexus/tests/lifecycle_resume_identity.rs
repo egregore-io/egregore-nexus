@@ -1,0 +1,270 @@
+//! Canonical lifecycle routing, without providers, terminal viewers or a live daemon.
+
+// The composed command worker future exceeds the default test crate layout depth.
+#![recursion_limit = "256"]
+
+use async_trait::async_trait;
+use nexus::daemon::{routing::route_request, AppState};
+use nexus_contracts::*;
+use nexus_store::{repos::Sessions, Store};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+#[derive(Default)]
+struct NoFreshLaunch(AtomicUsize);
+#[async_trait]
+impl AgentTurnExecutionPort for NoFreshLaunch {
+    async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+        panic!("resume injected a turn")
+    }
+    async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("explicit resume fell through to fresh launch")
+    }
+    async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+        panic!("resume removed the target")
+    }
+}
+async fn fixture() -> (AppState, Arc<NoFreshLaunch>) {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let executor = Arc::new(NoFreshLaunch::default());
+    let state =
+        AppState::wire_with_turn_exec(store, &nexus_common::Config::default(), executor.clone());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    (state, executor)
+}
+fn operator() -> Caller {
+    Caller {
+        agent_id: None,
+        session: SessionId::from("local-operator"),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+    }
+}
+async fn invoke(state: &AppState, caller: Option<Caller>, params: Value) -> Response {
+    route_request(
+        state,
+        caller,
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"revive","params":params}))
+            .unwrap(),
+    )
+    .await
+}
+async fn registered(state: &AppState, kind: Kind) -> RegisterResponse {
+    state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some(
+                if kind == Kind::Human {
+                    "human-fixture"
+                } else {
+                    "agent-fixture"
+                }
+                .into(),
+            ),
+            harness: HarnessId::new("other").unwrap(),
+            harness_session_id: "native-conversation".into(),
+            project: "default".into(),
+            client_key: if kind == Kind::Human {
+                "human-key"
+            } else {
+                "agent-key"
+            }
+            .into(),
+            runtime_credential: None,
+            tier: Tier::Admin,
+            kind: Some(kind),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: Some("/fixture".into()),
+        })
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn resume_authorizes_operator_before_parsing_or_target_lookup() {
+    let (state, executor) = fixture().await;
+    let mut agent = operator();
+    agent.tier = Tier::Agent;
+    agent.session = SessionId::from("unknown-agent");
+    for caller in [None, Some(agent)] {
+        for payload in [
+            Value::Null,
+            json!({"sessionId":"missing"}),
+            json!({"extra":"invalid"}),
+        ] {
+            let response = invoke(&state, caller.clone(), payload).await;
+            assert_eq!(response.error.unwrap().code, codes::UNAUTHORIZED);
+        }
+    }
+    let entry = registered(&state, Kind::Agent).await;
+    let mut admin_agent = operator();
+    admin_agent.session = entry.session_id;
+    admin_agent.agent_id = entry.agent_id;
+    assert_eq!(
+        invoke(&state, Some(admin_agent), json!({"sessionId":"missing"}))
+            .await
+            .error
+            .unwrap()
+            .code,
+        codes::UNAUTHORIZED
+    );
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn resume_refuses_launch_overrides_missing_and_non_agent_targets() {
+    let (state, executor) = fixture().await;
+    for extra in [
+        "initialPrompt",
+        "nativeId",
+        "name",
+        "backend",
+        "harnessArgs",
+    ] {
+        let mut payload = json!({"sessionId":"missing"});
+        payload[extra] = json!("not allowed");
+        assert_eq!(
+            invoke(&state, Some(operator()), payload)
+                .await
+                .error
+                .unwrap()
+                .code,
+            codes::INVALID_PARAMS
+        );
+    }
+    assert_eq!(
+        invoke(&state, Some(operator()), json!({"sessionId":"missing"}))
+            .await
+            .error
+            .unwrap()
+            .code,
+        codes::NOT_FOUND
+    );
+    let human = registered(&state, Kind::Human).await;
+    let error = invoke(
+        &state,
+        Some(operator()),
+        json!({"sessionId":human.session_id}),
+    )
+    .await
+    .error
+    .unwrap();
+    assert_eq!(error.code, codes::INVALID_PARAMS);
+    assert!(error.message.contains("not an agent"));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn resume_preserves_canonical_identity_and_native_field_without_launch_or_prompt() {
+    let (state, executor) = fixture().await;
+    let entry = registered(&state, Kind::Agent).await;
+    Sessions::new(&state.store)
+        .set_transport(&entry.session_id, "acp")
+        .await
+        .unwrap();
+    let before = Sessions::new(&state.store)
+        .find_by_session_id(&entry.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let response = invoke(
+        &state,
+        Some(operator()),
+        json!({"sessionId":entry.session_id}),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(
+        response.result.unwrap(),
+        json!({"sessionId":entry.session_id})
+    );
+    let after = Sessions::new(&state.store)
+        .find_by_session_id(&entry.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.agent_id, before.agent_id);
+    assert_eq!(after.harness_session_id, before.harness_session_id);
+    assert_eq!(after.transport, before.transport);
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn resume_refuses_disabled_agent_before_backend_work() {
+    let (state, executor) = fixture().await;
+    let entry = registered(&state, Kind::Agent).await;
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE agents SET disabled_at=1 WHERE agent_id=?1",
+            [entry.agent_id.unwrap().0],
+        )
+        .await
+        .unwrap();
+    let error = invoke(
+        &state,
+        Some(operator()),
+        json!({"sessionId":entry.session_id}),
+    )
+    .await
+    .error
+    .unwrap();
+    assert!(error.message.contains("disabled"));
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn durable_revive_command_reaches_exact_resume_registry_without_launch() {
+    use nexus_store::{
+        command_kinds,
+        repos::{CommandIntents, NewCommandIntent},
+    };
+    let (state, executor) = fixture().await;
+    let entry = registered(&state, Kind::Agent).await;
+    Sessions::new(&state.store)
+        .set_transport(&entry.session_id, "acp")
+        .await
+        .unwrap();
+    CommandIntents::new(&state.store)
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_exact_resume".into(),
+            kind: command_kinds::harness::REVIVE.into(),
+            project: "default".into(),
+            caller_name: "operator".into(),
+            caller_session_id: Some("local-operator".into()),
+            caller_agent_id: None,
+            caller_runtime_id: Some("local-operator".into()),
+            caller_client_key: None,
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: None,
+            request_json: json!({"sessionId":entry.session_id}).to_string(),
+            created_at: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+    assert!(nexus::daemon::command_worker::process_next(&state)
+        .await
+        .unwrap());
+    let done = CommandIntents::new(&state.store)
+        .get("cmd_exact_resume")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(
+        serde_json::from_str::<Value>(done.result_json.as_deref().unwrap()).unwrap(),
+        json!({"sessionId":entry.session_id})
+    );
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}

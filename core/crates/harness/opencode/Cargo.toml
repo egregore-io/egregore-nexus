@@ -11,10 +11,13 @@ description = "OpenCode native launch and exact-runtime resurrection policy for 
 
 [dependencies]
 nexus-harness-core = { workspace = true }
+nexus-agent = { workspace = true }
 nexus-common = { workspace = true }
 nexus-contracts = { workspace = true }
 nexus-store = { workspace = true }
 libsql = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

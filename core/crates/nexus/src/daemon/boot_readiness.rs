@@ -124,15 +124,19 @@ impl Drop for BootGuard {
 }
 
 /// The same orchestration is used by real boot and private source-inclusion tests. Ingress needs
-/// model invalidation and identity restoration only; periodic presence needs adoption and both
-/// initial reconcile attempts, but neither waits for pending-inbox backlog recovery.
-pub(crate) async fn run_boot(
+/// model invalidation and identity restoration (including its owned pre-ingress selection) only;
+/// periodic presence needs adoption and both initial reconcile attempts, but neither waits for
+/// pending-inbox backlog recovery. The payload is moved once, without shared startup state.
+pub(crate) async fn run_boot<T, P>(
     mut guard: BootGuard,
     model: impl Future<Output = Result<(), NexusError>>,
-    directory: impl Future<Output = Result<(), NexusError>>,
-    initial_presence: impl Future<Output = Result<InitialPresenceOutcome, NexusError>>,
+    directory: impl Future<Output = Result<T, NexusError>>,
+    initial_presence: impl FnOnce(T) -> P,
     backlog: impl Future<Output = ()>,
-) -> Result<(), NexusError> {
+) -> Result<(), NexusError>
+where
+    P: Future<Output = Result<InitialPresenceOutcome, NexusError>>,
+{
     let result: Result<(), NexusError> = async {
         let result = model.await;
         guard.readiness.outcomes.send_modify(|outcomes| {
@@ -143,8 +147,8 @@ pub(crate) async fn run_boot(
         guard.readiness.outcomes.send_modify(|outcomes| {
             outcomes.directory = Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
         });
-        result?;
-        let result = initial_presence.await;
+        let selection = result?;
+        let result = initial_presence(selection).await;
         guard.readiness.outcomes.send_modify(|outcomes| {
             outcomes.initial_presence = Some(result.as_ref().cloned().map_err(ToString::to_string));
         });

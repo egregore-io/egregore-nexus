@@ -455,3 +455,113 @@ async fn message_row_recovers_sender_id_after_rename() {
         "reply routing recovers the original sender identity, not whoever now holds the old name"
     );
 }
+
+#[tokio::test]
+async fn case_insensitive_agent_ref_resolves_unique_match_and_prefers_exact_match() {
+    let store = migrated().await;
+    let agents = Agents::new(&store);
+    agents
+        .create(new_agent("a_timber_upper", "proj-a", "Timber"))
+        .await
+        .unwrap();
+
+    let any_proj = agents
+        .resolve_ref_case_insensitive("proj-b", &AgentRef::Name("timber".into()), true)
+        .await
+        .unwrap();
+    assert_eq!(any_proj.agent_id, "a_timber_upper");
+    assert_eq!(any_proj.name.as_deref(), Some("Timber"));
+
+    let scoped = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("TIMBER".into()), false)
+        .await
+        .unwrap();
+    assert_eq!(scoped.agent_id, "a_timber_upper");
+
+    let wrong_proj = agents
+        .resolve_ref_case_insensitive("proj-b", &AgentRef::Name("timber".into()), false)
+        .await;
+    assert!(matches!(wrong_proj, Err(NexusError::NotFound(_))));
+
+    let missing_id = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Id("a_missing".into()), true)
+        .await;
+    assert!(matches!(missing_id, Err(NexusError::NotFound(_))));
+
+    // When both "Timber" and "timber" exist, exact case wins and ambiguous case-only queries fail closed.
+    agents
+        .create(new_agent("a_timber_lower", "proj-a", "timber"))
+        .await
+        .unwrap();
+
+    let exact_lower = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("timber".into()), true)
+        .await
+        .unwrap();
+    assert_eq!(exact_lower.agent_id, "a_timber_lower");
+
+    let exact_upper = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("Timber".into()), false)
+        .await
+        .unwrap();
+    assert_eq!(exact_upper.agent_id, "a_timber_upper");
+
+    let ambiguous_global = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("TIMBER".into()), true)
+        .await;
+    assert!(matches!(ambiguous_global, Err(NexusError::Ambiguous(_))));
+
+    let ambiguous_scoped = agents
+        .resolve_ref_case_insensitive("proj-a", &AgentRef::Name("TIMBER".into()), false)
+        .await;
+    assert!(matches!(ambiguous_scoped, Err(NexusError::Ambiguous(_))));
+}
+
+#[tokio::test]
+async fn case_insensitive_session_lookup_prefers_exact_and_fails_closed_on_ambiguity() {
+    let store = migrated().await;
+    let sessions = Sessions::new(&store);
+    sessions
+        .create(new_session("s_timber_upper", "proj-a", "Timber"))
+        .await
+        .unwrap();
+
+    let found_lower = sessions
+        .find_unique_by_name_any_project_case_insensitive("timber")
+        .await
+        .unwrap()
+        .expect("case-insensitive fallback finds Timber");
+    assert_eq!(found_lower.session_id.0, "s_timber_upper");
+    assert_eq!(found_lower.name.as_deref(), Some("Timber"));
+
+    let found_upper = sessions
+        .find_unique_by_name_any_project_case_insensitive("TIMBER")
+        .await
+        .unwrap()
+        .expect("case-insensitive fallback finds Timber");
+    assert_eq!(found_upper.session_id.0, "s_timber_upper");
+
+    sessions
+        .create(new_session("s_timber_lower", "proj-b", "timber"))
+        .await
+        .unwrap();
+
+    let exact_lower = sessions
+        .find_unique_by_name_any_project_case_insensitive("timber")
+        .await
+        .unwrap()
+        .expect("exact lowercase match wins");
+    assert_eq!(exact_lower.session_id.0, "s_timber_lower");
+
+    let exact_upper = sessions
+        .find_unique_by_name_any_project_case_insensitive("Timber")
+        .await
+        .unwrap()
+        .expect("exact mixed-case match wins");
+    assert_eq!(exact_upper.session_id.0, "s_timber_upper");
+
+    let ambiguous = sessions
+        .find_unique_by_name_any_project_case_insensitive("TIMBER")
+        .await;
+    assert!(matches!(ambiguous, Err(NexusError::Ambiguous(_))));
+}

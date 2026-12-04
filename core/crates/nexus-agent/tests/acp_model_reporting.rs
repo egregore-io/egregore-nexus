@@ -398,6 +398,8 @@ fn get_preserves_single_construction_and_every_launch_context_field() {
     let mut registry = AdapterRegistry::new();
     registry.register(&harness(), spy.factory());
     let ctx = LaunchCtx {
+        native_authentication: nexus_agent::adapter::engine::AcpNativeAuthPolicy::AgentMethods,
+        acp_session_creation: nexus_agent::adapter::engine::AcpSessionCreation::RestrictedWorkspace,
         cwd: Some("/inert/not-opened".into()),
         env: vec![("TEST_KEY".into(), "test value".into())],
         bus_name: Some("test-name".into()),
@@ -406,12 +408,20 @@ fn get_preserves_single_construction_and_every_launch_context_field() {
         bus_agent: Some("test-agent".into()),
         suppress_acp_mcp: true,
         model_reporting: None,
+        resume_configured_model: Some(
+            nexus_agent::adapter::ResumeConfiguredModel::new(
+                "native-root".into(),
+                "model-fixture".into(),
+            )
+            .unwrap(),
+        ),
         session_meta: Some(
             serde_json::json!({"fixture":"launch-metadata"})
                 .as_object()
                 .unwrap()
                 .clone(),
         ),
+        ..Default::default()
     };
 
     let adapter = registry.get(&harness(), ctx.clone()).unwrap();
@@ -420,6 +430,8 @@ fn get_preserves_single_construction_and_every_launch_context_field() {
     assert_eq!(calls.len(), 1);
     let actual = &calls[0];
     assert_eq!(actual.cwd, ctx.cwd);
+    assert_eq!(actual.acp_session_creation, ctx.acp_session_creation);
+    assert_eq!(actual.native_authentication, ctx.native_authentication);
     assert_eq!(actual.env, ctx.env);
     assert_eq!(actual.bus_name, ctx.bus_name);
     assert_eq!(actual.bus_project, ctx.bus_project);
@@ -427,6 +439,7 @@ fn get_preserves_single_construction_and_every_launch_context_field() {
     assert_eq!(actual.bus_agent, ctx.bus_agent);
     assert_eq!(actual.suppress_acp_mcp, ctx.suppress_acp_mcp);
     assert_eq!(actual.session_meta, ctx.session_meta);
+    assert_eq!(actual.resume_configured_model, ctx.resume_configured_model);
 }
 
 #[test]

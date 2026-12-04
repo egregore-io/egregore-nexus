@@ -38,6 +38,30 @@ pub enum SendTarget {
     Reply,
 }
 
+/// Authoritative implicit `reply` target resolved from the daemon's `reply_contexts` cursor
+/// (falling back to the newest inbound DM or thread delivery).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReplyTarget {
+    #[serde(rename_all = "camelCase")]
+    Dm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_agent_id: Option<AgentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Post {
+        thread: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+    },
+}
+
 impl SendTarget {
     /// Build the legacy/default named-DM shape. The wire keeps `name` and omits `agentId` until a
     /// caller has resolved stable identity.
@@ -124,4 +148,30 @@ pub fn validate_send_request(req: &SendRequest) -> Result<(), ContractError> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` when `name` uses the peer-link qualified addressing form `name@node`.
+///
+/// Mirrors Gateway's `parseQualifiedRemoteAddress` so CLI/MCP routing and daemon router checks
+/// never drift on which targets require the Gateway peer-link border.
+pub fn is_remote_qualified_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let Some((local_part, node)) = trimmed.rsplit_once('@') else {
+        return false;
+    };
+    if local_part.is_empty()
+        || local_part.contains('@')
+        || local_part.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let bytes = node.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    first_ok
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'_' | b'-')
+        })
 }

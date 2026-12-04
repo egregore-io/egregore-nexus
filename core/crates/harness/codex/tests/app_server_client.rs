@@ -51,6 +51,7 @@ async fn turn_start_streams_a_delta_then_turn_end() {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![],
     })

@@ -99,6 +99,7 @@ async fn assert_native_ingress_before_blocked_projection(
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script.to_string())],
     })
@@ -206,6 +207,7 @@ async fn assert_completion_authority_before_projection(with_text: bool) {
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![(
             "FAKE_CODEX_SCRIPT".into(),
@@ -317,6 +319,7 @@ async fn assert_completion_observed(tag: &str, completed_params: serde_json::Val
         codex_home: Some(dir.join("codex-home")),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
     })

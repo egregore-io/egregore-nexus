@@ -17,6 +17,8 @@ import type {
   HistoryEntry,
   BatchMessage,
   NexusBatch,
+  RuntimeSubagentKind,
+  RuntimeSubagentSummary,
 } from "./contracts.gen";
 
 export type {
@@ -32,6 +34,8 @@ export type {
   HistoryEntry,
   BatchMessage,
   NexusBatch,
+  RuntimeSubagentKind,
+  RuntimeSubagentSummary,
 };
 
 /**

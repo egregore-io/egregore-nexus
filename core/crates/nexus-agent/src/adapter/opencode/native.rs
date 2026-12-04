@@ -6,12 +6,12 @@
 //! records carry cumulative text per part, so the translator keeps a small per-part cursor and emits
 //! only the newly appended suffix.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use nexus_acp_stream::{sanitize_tool_value, StreamEvent};
 use nexus_contracts::AgentUpdateKind;
 pub use nexus_harness_telemetry::OPENCODE_PLUGIN_SOURCE as PLUGIN_SOURCE;
-use nexus_transcript::{ToolCallObservation, ToolCallPhase};
+use nexus_transcript::{sanitize_tool_str, ToolCallObservation, ToolCallPhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -130,6 +130,11 @@ pub struct OpenCodeEventRow {
     pub data: Value,
 }
 
+/// Maximum retained message-role entries per OpenCode forwarder session.
+pub const MAX_OPENCODE_TRACKED_MESSAGES: usize = 512;
+/// Maximum retained text/user-emit part cursors per OpenCode forwarder session.
+pub const MAX_OPENCODE_TRACKED_PARTS: usize = 512;
+
 /// Incremental translation state for one OpenCode session.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenCodeForwardState {
@@ -138,7 +143,13 @@ pub struct OpenCodeForwardState {
     /// Last OpenCode event sequence translated.
     pub last_seq: i64,
     message_roles: HashMap<String, MessageRole>,
+    #[serde(default)]
+    message_role_order: VecDeque<String>,
     part_text: HashMap<String, String>,
+    #[serde(default)]
+    part_order: VecDeque<String>,
+    #[serde(default)]
+    user_part_emit_count: HashMap<String, u32>,
 }
 
 impl OpenCodeForwardState {
@@ -161,12 +172,83 @@ impl OpenCodeForwardState {
             state.opencode_session_id = opencode_session_id;
         }
         state.last_seq = state.last_seq.max(last_seq.max(0));
+        state.normalize_bounds();
         state
     }
 
     /// Serialize the incremental parser state for the daemon sidecar row.
     pub fn to_persisted_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Current retained message-role count (for diagnostics and tests).
+    pub fn tracked_message_count(&self) -> usize {
+        self.message_roles.len()
+    }
+
+    /// Current retained part-text cursor count (for diagnostics and tests).
+    pub fn tracked_part_count(&self) -> usize {
+        self.part_text.len()
+    }
+
+    fn normalize_bounds(&mut self) {
+        if self.message_role_order.is_empty() && !self.message_roles.is_empty() {
+            let mut keys: Vec<String> = self.message_roles.keys().cloned().collect();
+            keys.sort();
+            self.message_role_order = keys.into();
+        }
+        self.enforce_message_role_cap();
+
+        if self.part_order.is_empty() && !self.part_text.is_empty() {
+            let mut keys: Vec<String> = self.part_text.keys().cloned().collect();
+            keys.sort();
+            self.part_order = keys.into();
+        }
+        self.enforce_part_cap();
+    }
+
+    fn insert_message_role(&mut self, id: String, role: MessageRole) {
+        if !self.message_roles.contains_key(&id) {
+            self.message_role_order.push_back(id.clone());
+        }
+        self.message_roles.insert(id, role);
+        self.enforce_message_role_cap();
+    }
+
+    fn enforce_message_role_cap(&mut self) {
+        while self.message_roles.len() > MAX_OPENCODE_TRACKED_MESSAGES {
+            let Some(oldest) = self.message_role_order.pop_front() else {
+                break;
+            };
+            self.message_roles.remove(&oldest);
+        }
+        if self.message_role_order.len() > MAX_OPENCODE_TRACKED_MESSAGES.saturating_mul(2) {
+            self.message_role_order
+                .retain(|id| self.message_roles.contains_key(id));
+        }
+    }
+
+    fn insert_part_text(&mut self, part_id: String, text: String) {
+        if !self.part_text.contains_key(&part_id) {
+            self.part_order.push_back(part_id.clone());
+        }
+        self.part_text.insert(part_id, text);
+        self.enforce_part_cap();
+    }
+
+    fn enforce_part_cap(&mut self) {
+        while self.part_text.len() > MAX_OPENCODE_TRACKED_PARTS {
+            let Some(oldest) = self.part_order.pop_front() else {
+                break;
+            };
+            self.part_text.remove(&oldest);
+            self.user_part_emit_count.remove(&oldest);
+        }
+        self.user_part_emit_count
+            .retain(|id, _| self.part_text.contains_key(id));
+        if self.part_order.len() > MAX_OPENCODE_TRACKED_PARTS.saturating_mul(2) {
+            self.part_order.retain(|id| self.part_text.contains_key(id));
+        }
     }
 }
 
@@ -250,7 +332,7 @@ fn remember_message_role(state: &mut OpenCodeForwardState, info: Option<&Value>)
     else {
         return;
     };
-    state.message_roles.insert(id.to_string(), role);
+    state.insert_message_role(id.to_string(), role);
 }
 
 fn translate_part(part: Option<&Value>, state: &mut OpenCodeForwardState) -> Vec<StreamEvent> {
@@ -292,25 +374,40 @@ fn translate_text_part(
     } else {
         text
     };
-    state
-        .part_text
-        .insert(part_id.to_string(), text.to_string());
+    state.insert_part_text(part_id.to_string(), text.to_string());
     if delta.is_empty() {
         return Vec::new();
     }
 
     match state.message_roles.get(message_id) {
-        Some(MessageRole::User) => vec![StreamEvent {
-            kind: AgentUpdateKind::UserInput,
-            data: json!({ "text": delta }),
-        }],
+        Some(MessageRole::User) => {
+            let emit_count = state
+                .user_part_emit_count
+                .entry(part_id.to_string())
+                .or_insert(0);
+            *emit_count = emit_count.saturating_add(1);
+            let base_id = if !message_id.is_empty() {
+                format!("opencode_user:{message_id}:{part_id}")
+            } else {
+                format!("opencode_user:{part_id}")
+            };
+            let user_id = if *emit_count == 1 {
+                base_id
+            } else {
+                format!("{base_id}:d{}", *emit_count)
+            };
+            vec![StreamEvent {
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": delta, "clientMessageId": user_id }),
+            }]
+        }
         Some(MessageRole::Assistant) if part_type == "reasoning" => vec![StreamEvent {
             kind: AgentUpdateKind::Thinking,
-            data: json!({ "text": delta }),
+            data: json!({ "text": delta, "itemId": part_id }),
         }],
         Some(MessageRole::Assistant) => vec![StreamEvent {
             kind: AgentUpdateKind::Text,
-            data: json!({ "text": delta }),
+            data: json!({ "text": delta, "itemId": part_id }),
         }],
         None => Vec::new(),
     }
@@ -331,11 +428,14 @@ fn translate_tool_part(part: &Value) -> Vec<StreamEvent> {
         .unwrap_or("in_progress");
 
     // C-TOOL v1 (docs/tool-call-contract.md): opencode's registered tool name IS the machine
-    // name; `input`/`output` are the structured values.
+    // name; `input`/`output` are the structured values (deliberately bounded & portable-JSON
+    // normalized via the shared sanitizer).
+    let clean_id = sanitize_tool_str(id);
+    let clean_title = sanitize_tool_str(title);
     let mut data = serde_json::Map::new();
-    data.insert("id".to_string(), json!(id));
-    data.insert("tool".to_string(), json!(title));
-    data.insert("title".to_string(), json!(title));
+    data.insert("id".to_string(), json!(clean_id));
+    data.insert("tool".to_string(), json!(clean_title));
+    data.insert("title".to_string(), json!(clean_title));
     data.insert("kind".to_string(), json!("tool"));
     data.insert("status".to_string(), json!(status));
     if let Some(input) = state.get("input").filter(|value| !value.is_null()) {

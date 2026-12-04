@@ -1,8 +1,9 @@
 import { z } from "zod";
-import { Presence, type AgentRuntimeSummary, type RuntimeSnapshotFrame as Snapshot,
+import { Presence, RuntimeSubagentKind, type AgentRuntimeSummary, type RuntimeSnapshotFrame as Snapshot,
   type RuntimeUnavailableFrame as Unavailable, type RuntimeUnavailableReason } from "@shared/types";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
 import { parseRuntimeModelReport } from "../projection/modelReport";
+import { parseRuntimeSupervisionReport } from "../projection/supervisionReport";
 
 // Subscription-local transport order is separate from each runtime's durable reportRevision.
 export type RuntimeSnapshotFrame = (Omit<Snapshot,"t"> & {t:"runtime.snapshot"})
@@ -15,10 +16,23 @@ export interface RuntimeSnapshotSource {
 
 const identifier = z.string().min(1).refine(value => !/^\p{White_Space}*$/u.test(value)
   && !/[\uD800-\uDFFF\p{Cc}]/u.test(value) && new TextEncoder().encode(value).length<=1024);
+const runtimeSubagentSchema = z.object({
+  id:z.string().min(1),
+  who:z.string().min(1),
+  kind:z.enum(RuntimeSubagentKind),
+  task:z.string().optional(),
+  startedAt:z.number(),
+  model:z.string().optional(),
+  live:z.boolean(),
+});
 const runtimeRow = z.object({
   runtimeId:identifier,agentId:identifier,harness:z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),cwd:z.string().optional(),transport:z.string().optional(),
-  presence:z.enum(Presence),active:z.boolean(),startedAt:z.number(),stoppedAt:z.number().optional(),lastHeartbeat:z.number().optional(),
+  presence:z.union([z.enum(Presence),z.literal("unreachable")]),active:z.boolean(),startedAt:z.number(),stoppedAt:z.number().optional(),lastHeartbeat:z.number().optional(),
   modelReport:z.unknown().optional(),
+  supervisionReport:z.unknown().optional(),
+  subagents:z.array(runtimeSubagentSchema).optional(),
+  remote:z.boolean().optional(),
+  node:z.string().optional(),
 });
 const rowsResponse = z.object({agentId:identifier,runtimes:z.array(runtimeRow)});
 
@@ -29,7 +43,14 @@ function parseRows(value:unknown,agentId:string):AgentRuntimeSummary[] {
   return parsed.runtimes.map(row => {
     if(row.agentId!==agentId || seen.has(row.runtimeId)) throw new Error("canonical runtime ownership mismatch");
     seen.add(row.runtimeId);
-    return {...row,modelReport:row.modelReport==null ? undefined : parseRuntimeModelReport(row.modelReport)};
+    const {subagents,...rest}=row;
+    return {
+      ...rest,
+      presence: row.presence as Presence,
+      modelReport:row.modelReport==null ? undefined : parseRuntimeModelReport(row.modelReport),
+      supervisionReport:row.supervisionReport==null ? undefined : parseRuntimeSupervisionReport(row.supervisionReport),
+      ...(row.active && subagents && subagents.length > 0 ? {subagents} : {}),
+    };
   });
 }
 

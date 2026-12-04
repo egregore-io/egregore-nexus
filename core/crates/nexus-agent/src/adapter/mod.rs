@@ -22,17 +22,59 @@ pub mod hermes;
 pub mod mock;
 mod model_metadata;
 mod native_reporting;
+pub(crate) mod primary_observation;
+#[doc(hidden)]
+pub use primary_observation::AcpPrimaryObservation;
 pub mod opencode;
 pub mod provider_limit;
+mod raw_transport;
+mod session_config;
+mod session_protocol;
 pub mod skill;
 pub mod spawn_spec;
 
+#[doc(hidden)]
+pub use engine::build_acp_spawn_command;
 pub use engine::{AcpEngine, HarnessCommand};
 pub use hermes::HermesAdapter;
 pub use mock::MockAdapter;
 pub use native_reporting::{NativeModelReporting, NativeModelReportingProfile};
 pub use opencode::OpenCodeAdapter;
 pub use spawn_spec::SpawnSpecAdapter;
+
+/// A resume-only hint derived from the selected runtime's last validated native
+/// configured observation. This is neither a new preference store nor current
+/// model evidence. The adapter must confirm its exact loaded native root/model.
+/// Stored observations carry no effort, so this hint never invents one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeConfiguredModel {
+    native_session_id: String,
+    model_id: String,
+}
+
+impl ResumeConfiguredModel {
+    pub fn new(native_session_id: String, model_id: String) -> Result<Self, NexusError> {
+        if [&native_session_id, &model_id].iter().any(|value| {
+            value.is_empty()
+                || value.len() > 1024
+                || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) {
+            return Err(NexusError::Invalid(
+                "invalid configured-model resume hint".into(),
+            ));
+        }
+        Ok(Self {
+            native_session_id,
+            model_id,
+        })
+    }
+    pub fn native_session_id(&self) -> &str {
+        &self.native_session_id
+    }
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+}
 
 /// Native ACP metadata paths and their independently supplied, validated provenance identifiers.
 /// This describes decoding support only; it neither enables a collector nor selects a model.
@@ -58,6 +100,7 @@ pub struct AdapterModelReportingProfile {
     response_reported: ModelEvidenceCapability,
     dialect: AcpModelMetadataDialect,
     telemetry: Option<AdapterTelemetryReportingProfile>,
+    restores_configured_model: bool,
     identity: nexus_contracts::model_report::ModelProfileIdentity,
 }
 
@@ -69,6 +112,7 @@ impl PartialEq for AdapterModelReportingProfile {
             && self.response_reported == other.response_reported
             && self.dialect == other.dialect
             && self.telemetry == other.telemetry
+            && self.restores_configured_model == other.restores_configured_model
     }
 }
 impl Eq for AdapterModelReportingProfile {}
@@ -258,6 +302,7 @@ impl AdapterModelReportingProfile {
             response_reported,
             dialect,
             telemetry: None,
+            restores_configured_model: false,
             identity: Default::default(),
         })
     }
@@ -267,6 +312,16 @@ impl AdapterModelReportingProfile {
         self.telemetry = Some(telemetry);
         self.identity = Default::default();
         self
+    }
+    /// Factory opt-in to validating a retained same-root model during resume.
+    /// This grants no model evidence or native setter authority to other adapters.
+    pub fn with_configured_model_restore(mut self) -> Self {
+        self.restores_configured_model = true;
+        self.identity = Default::default();
+        self
+    }
+    pub fn restores_configured_model(&self) -> bool {
+        self.restores_configured_model
     }
     pub fn identity(&self) -> &nexus_contracts::model_report::ModelProfileIdentity {
         &self.identity
@@ -401,6 +456,71 @@ impl AdapterInjectError {
     }
 }
 
+/// Structured post-acceptance error reason emitted on `TurnEnd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnErrorReason {
+    NativeError,
+    Disconnected,
+    Timeout,
+    Cancelled,
+}
+
+impl TurnErrorReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeError => "native_error",
+            Self::Disconnected => "disconnected",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Terminal native outcome sent from the Native Turn Supervisor to the Projection Task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnTerminalOutcome {
+    Ok,
+    Error {
+        reason: TurnErrorReason,
+        code: i32,
+        message: String,
+    },
+}
+
+/// Command sent from the Native Turn Supervisor to the Projection Task after the stdin write resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionCommand {
+    Start,
+    WriteUncertainError {
+        reason: TurnErrorReason,
+        code: i32,
+        message: String,
+    },
+}
+
+/// Synchronous irreversible-handoff commit callback invoked by the engine while `Agent.sessions`,
+/// `store.write_lock`, and `turn_lock` are all still held.
+pub trait SessionHandoffCommit: Send {
+    fn commit_and_spawn_projection(
+        &mut self,
+        relay_rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
+        proj_cmd_rx: tokio::sync::oneshot::Receiver<ProjectionCommand>,
+        native_done_rx: tokio::sync::oneshot::Receiver<TurnTerminalOutcome>,
+    ) -> crate::active_turns::ActiveTurnGuard;
+}
+
+/// Synchronous session-binding scope supplied by `Agent` into `Adapter::submit_prompt_for_acceptance`.
+///
+/// Called only after `turn_lock` and `store.write_lock` are acquired. Locks `Agent.sessions`,
+/// verifies `!entry.errored && Arc::ptr_eq(&entry.binding, &captured_binding)`, runs the engine's
+/// synchronous leaf closure, and drops `Agent.sessions` before returning.
+pub trait SessionAcceptanceScope: Send {
+    fn with_verified_session(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn SessionHandoffCommit) -> Result<(), ContractError>,
+    ) -> Result<(), ContractError>;
+}
+
 /// One translated ACP `session/update` event from an agent turn — re-exported from
 /// [`nexus_acp_stream`]. The daemon relays each as a tagged `WsEvent::AgentUpdate { kind, data }`.
 /// (Replaces the former text-only `UpdateChunk`: the full stream is forwarded now, not just the
@@ -416,6 +536,67 @@ pub use nexus_acp_stream::StreamEvent;
 /// retained for retry (spec §11), never silently dropped.
 #[async_trait]
 pub trait Adapter: Send + Sync {
+    async fn native_bootstrap_state(&self) -> engine::NativeBootstrapState {
+        engine::NativeBootstrapState::NotAwaitingAuthentication
+    }
+    async fn attach_acp_bootstrap(
+        &self,
+        _target: &nexus_contracts::AcpSessionTarget,
+        _proof: &engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        Err(nexus_contracts::AcpPortError::Unsupported)
+    }
+    async fn take_initial_launch_completion(
+        &self,
+        _proof: &engine::AcpAwaitingAuthentication,
+    ) -> nexus_contracts::AcpPortResult<Option<engine::AcpInitialLaunchCompletion>> {
+        Err(nexus_contracts::AcpPortError::Unsupported)
+    }
+    async fn adopt_initial_launch_completion(
+        &self,
+        _receipt: std::sync::Arc<engine::AcpInitialLaunchCompletion>,
+    ) -> nexus_contracts::AcpPortResult<engine::AcpInitialLaunchAdoption> {
+        Err(nexus_contracts::AcpPortError::Unsupported)
+    }
+    /// Owned raw ACP attachment alongside text injection. The default never
+    /// starts/replaces a native connection or claims schema parsing is execution.
+    async fn attach_acp(
+        &self,
+        _target: &nexus_contracts::AcpSessionTarget,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        Err(nexus_contracts::AcpPortError::Unsupported)
+    }
+
+    /// Internal canonical observation context supplied only by the owning Agent. Adapters
+    /// without a native primary seam retain their original unobserved attachment behavior.
+    #[doc(hidden)]
+    async fn attach_acp_observed(
+        &self,
+        target: &nexus_contracts::AcpSessionTarget,
+        _observation: AcpPrimaryObservation,
+    ) -> nexus_contracts::AcpPortResult<nexus_contracts::AcpAttachment> {
+        self.attach_acp(target).await
+    }
+
+    /// Native configuration only. The default never opens or revives an adapter.
+    async fn acp_state(&self) -> Result<serde_json::Value, ContractError> {
+        Ok(
+            serde_json::json!({"backend":"unsupported","revision":0,"initialize":null,"session":null,"methods":[]}),
+        )
+    }
+
+    /// Execute one offered standard native call, never an injected command or a retry.
+    async fn acp_call(
+        &self,
+        _method: &str,
+        _params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        Err(ContractError {
+            code: nexus_contracts::codes::METHOD_NOT_FOUND,
+            message: "native ACP is unsupported by this adapter".into(),
+        }
+        .into())
+    }
     /// Open a fresh ACP session for this harness. Fallible — a failure is surfaced as an errored
     /// status by the caller and the registered session is kept for retry (spec §11).
     async fn open_session(&self) -> Result<(), NexusError>;
@@ -490,6 +671,11 @@ pub trait Adapter: Send + Sync {
     /// adapters override to call `self.engine.kill()`.
     async fn kill(&self) {}
 
+    /// True while the underlying adapter session/process is still alive.
+    fn is_alive(&self) -> bool {
+        true
+    }
+
     /// Install the REALTIME relay channel for the turn about to be injected: each renderable
     /// `session/update` is forwarded as it arrives, so the caller emits bounded `agent.update`
     /// deltas (true streaming). An oversized provider text update may normalize into multiple
@@ -521,5 +707,57 @@ pub trait Adapter: Send + Sync {
     /// `open_session` (for the mock, which has no separate connect step).
     async fn new_session_only(&self) -> Result<(), NexusError> {
         self.open_session().await
+    }
+
+    /// True when the adapter's underlying turn serialization lock is currently held (including
+    /// public ACP turns that do not pass through `ActiveTurnTracker`). Default `false`.
+    fn is_turn_busy(&self) -> bool {
+        false
+    }
+
+    /// Wait until any in-flight native turn lock has been released. Default no-op.
+    async fn wait_for_turn_idle(&self) {}
+
+    /// Durable bus input settles at this adapter's first model event for the turn (the agent's
+    /// own evidence that the input reached its context) instead of at turn completion; the turn
+    /// keeps its native serialization and relay until it ends. Adapters whose stream can carry
+    /// another turn's output before this input is admitted (a private busy queue) keep the
+    /// completion-bound settlement.
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        false
+    }
+
+    /// Inject one rendered prompt and, when the adapter owns a live engine, install an exact-owned
+    /// realtime relay channel ONLY AFTER acquiring the native turn serialization lock, passing its
+    /// receiver to `on_turn_owned` and dropping only its exact relay token when the turn ends.
+    ///
+    /// Adapters without a live engine inherit the default fallback (no live channel published).
+    async fn inject_with_owned_live_relay(
+        &self,
+        prompt: String,
+        accepted_event: Option<StreamEvent>,
+        _on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        if accepted_event.is_some() {
+            self.inject_with_accepted_event(prompt, accepted_event)
+                .await
+        } else {
+            self.inject(prompt).await
+        }
+    }
+
+    /// Transport-written prompt acceptance seam for headless ACP adapters.
+    /// Default fails closed with `RejectedBeforeWrite(METHOD_NOT_FOUND)` — never falls back
+    /// to generic `inject`.
+    async fn submit_prompt_for_acceptance(
+        &self,
+        _prompt: String,
+        _fence: std::sync::Arc<dyn nexus_contracts::ports::PromptAcceptanceFence>,
+        _session_scope: Box<dyn SessionAcceptanceScope>,
+    ) -> nexus_contracts::ports::PromptAcceptanceOutcome {
+        nexus_contracts::ports::PromptAcceptanceOutcome::RejectedBeforeWrite(ContractError {
+            code: nexus_contracts::codes::METHOD_NOT_FOUND,
+            message: "transport-written prompt acceptance is not supported by this adapter".into(),
+        })
     }
 }

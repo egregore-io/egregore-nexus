@@ -1,0 +1,467 @@
+//! Core protocol, caller identity, tool catalog, and provider trait types for `nexus-mcp-hub`.
+//!
+//! All types in this crate are strictly client-agnostic: zero product-specific client names or
+//! host assumptions exist in the hub contract.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Built-in provider ID for the Nexus message bus.
+pub const BUILTIN_BUS_PROVIDER_ID: &str = "nexus_bus";
+
+/// Default browser provider ID (enabled by default in soft focus).
+pub const DEFAULT_BROWSER_PROVIDER_ID: &str = "playwright";
+
+/// Secondary DevTools browser provider ID (disabled by default in soft focus).
+pub const CHROME_DEVTOOLS_PROVIDER_ID: &str = "chrome_devtools";
+
+/// Reserved bare tool names exposed by the built-in `nexus_bus` provider without a prefix.
+///
+/// Existing prompts and skills invoke these bare names directly (`dm`, `post`, `reply`, ...).
+/// Calls using `nexus_bus__<tool>` are also accepted as aliases.
+pub const BARE_BUS_TOOLS: &[&str] = &[
+    "dm", "post", "reply", "publish", "members", "rename", "threads", "history", "read", "search",
+    "inbox",
+];
+
+/// Maximum combined wire name length enforced for cross-harness compatibility.
+pub const MAX_WIRE_TOOL_NAME_LEN: usize = 64;
+
+/// Default per-call tool timeout (milliseconds).
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 15_000;
+
+/// Maximum per-call tool timeout (milliseconds).
+pub const MAX_TOOL_TIMEOUT_MS: u64 = 60_000;
+
+/// Origin of an authenticated MCP caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerOrigin {
+    /// Local trusted caller authenticated with an agent-bound hub bearer token.
+    Local,
+    /// Remote caller crossing a machine or external Gateway boundary.
+    Remote,
+}
+
+/// Verified caller identity derived strictly from an authenticated hub token (never from tool args).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedCaller {
+    pub agent_id: String,
+    pub session_id: String,
+    pub incarnation_id: String,
+    pub name: String,
+    pub project: String,
+    pub role: String,
+    pub origin: CallerOrigin,
+    pub node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+}
+
+impl VerifiedCaller {
+    /// Return a copy stripped of the internal `client_key` credential before exposing caller
+    /// metadata to external providers or HTTP responses.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.client_key = None;
+        copy
+    }
+}
+
+impl fmt::Debug for VerifiedCaller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCaller")
+            .field("agent_id", &self.agent_id)
+            .field("session_id", &self.session_id)
+            .field("incarnation_id", &self.incarnation_id)
+            .field("name", &self.name)
+            .field("project", &self.project)
+            .field("role", &self.role)
+            .field("origin", &self.origin)
+            .field("node", &self.node)
+            .field("client_key", &self.client_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Classification of an MCP provider hosted or proxied by the hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Builtin,
+    ManagedStdio,
+    ManagedHttp,
+    Dynamic,
+}
+
+/// Side-effect classification of a tool for audit and remote policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffect {
+    #[default]
+    Read,
+    Write,
+    Destructive,
+    Admin,
+}
+
+/// Optional standard MCP 2025-03-26 `ToolAnnotations` hints advertised in `tools/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// Canonical tool definition exposed by a provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSpec {
+    /// Provider-local tool identifier (e.g. `dm`, `list_items`, `browser_navigate`).
+    pub id: String,
+    /// Wire name advertised in `tools/list` (bare for `nexus_bus`, `<provider>__<tool>` otherwise).
+    pub wire_name: String,
+    /// Owning provider identifier.
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default)]
+    pub effect: ToolEffect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_scope: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TOOL_TIMEOUT_MS
+}
+
+impl ToolSpec {
+    /// Render this tool in the MCP `tools/list` wire format.
+    pub fn to_mcp_wire(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".into(), Value::String(self.wire_name.clone()));
+        if let Some(ref title) = self.title {
+            obj.insert("title".into(), Value::String(title.clone()));
+        }
+        obj.insert("description".into(), Value::String(self.description.clone()));
+        obj.insert("inputSchema".into(), self.input_schema.clone());
+        if let Some(ref output_schema) = self.output_schema {
+            obj.insert("outputSchema".into(), output_schema.clone());
+        }
+        if let Some(ref annotations) = self.annotations {
+            if let Ok(val) = serde_json::to_value(annotations) {
+                obj.insert("annotations".into(), val);
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Metadata summary returned by the hub control API for one registered provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSummary {
+    pub id: String,
+    pub display_name: String,
+    pub kind: ProviderKind,
+    pub online: bool,
+    pub tool_count: usize,
+}
+
+/// Validated inbound `tools/call` request dispatched to a provider.
+#[derive(Debug, Clone)]
+pub struct ToolCallRequest {
+    pub request_id: String,
+    pub tool_id: String,
+    pub arguments: Value,
+    pub caller: VerifiedCaller,
+    pub mcp_session_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub timeout_ms: u64,
+}
+
+/// MCP `CallToolResult` payload returned by a provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallOutcome {
+    pub content: Vec<Value>,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
+}
+
+impl ToolCallOutcome {
+    pub fn ok_json(value: Value) -> Self {
+        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        Self {
+            content: vec![serde_json::json!({ "type": "text", "text": text })],
+            is_error: false,
+            structured_content: Some(value),
+        }
+    }
+
+    pub fn ok_text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![serde_json::json!({ "type": "text", "text": text.into() })],
+            is_error: false,
+            structured_content: None,
+        }
+    }
+
+    pub fn err_text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![serde_json::json!({ "type": "text", "text": text.into() })],
+            is_error: true,
+            structured_content: None,
+        }
+    }
+}
+
+/// Errors produced by providers or hub routing.
+#[derive(Debug, thiserror::Error)]
+pub enum HubError {
+    #[error("invalid identifier: {0}")]
+    InvalidIdentifier(String),
+    #[error("provider already registered: {0}")]
+    DuplicateProvider(String),
+    #[error("tool wire name collision: {0}")]
+    ToolNameCollision(String),
+    #[error("unknown tool: {0}")]
+    UnknownTool(String),
+    #[error("provider not found: {0}")]
+    ProviderNotFound(String),
+    #[error("provider '{0}' is offline")]
+    ProviderOffline(String),
+    #[error("stale registration: {0}")]
+    StaleRegistration(String),
+    #[error("invalid arguments: {0}")]
+    InvalidArguments(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("session not found: {0}")]
+    SessionNotFound(String),
+    #[error("session forbidden: {0}")]
+    SessionForbidden(String),
+    #[error("tool call timed out after {0}ms")]
+    Timeout(u64),
+    #[error("upstream transport error: {0}")]
+    Upstream(String),
+    #[error("vault unavailable: {0}")]
+    VaultUnavailable(String),
+    #[error("vault error: {0}")]
+    Vault(String),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl HubError {
+    /// Map to a stable JSON-RPC 2.0 error code.
+    pub fn json_rpc_code(&self) -> i64 {
+        match self {
+            HubError::InvalidIdentifier(_) | HubError::InvalidArguments(_) => -32602,
+            HubError::UnknownTool(_) => -32601,
+            HubError::SessionNotFound(_) => -32001,
+            HubError::PermissionDenied(_) | HubError::SessionForbidden(_) => -32003,
+            HubError::ProviderOffline(_)
+            | HubError::ProviderNotFound(_)
+            | HubError::VaultUnavailable(_) => -32004,
+            HubError::Timeout(_) => -32005,
+            HubError::DuplicateProvider(_)
+            | HubError::StaleRegistration(_)
+            | HubError::ToolNameCollision(_)
+            | HubError::Upstream(_)
+            | HubError::Vault(_)
+            | HubError::Internal(_) => -32000,
+        }
+    }
+}
+
+/// Trait implemented by every provider hosted in `nexus-mcp-hub`.
+#[async_trait]
+pub trait McpProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn display_name(&self) -> &str;
+    fn kind(&self) -> ProviderKind;
+    fn online(&self) -> bool {
+        true
+    }
+    /// True when a lazy provider has not yet started or cached its tool catalog, so control-plane
+    /// `/health` and `/providers` queries do not trigger an unintended cold spawn.
+    fn is_lazy_unstarted(&self) -> bool {
+        false
+    }
+    async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError>;
+    async fn call_tool(&self, req: ToolCallRequest) -> Result<ToolCallOutcome, HubError>;
+
+    /// Notification that a caller's MCP session ended (`DELETE /mcp` or token revocation).
+    async fn close_caller_session(&self, _agent_id: &str, _session_id: &str) {}
+
+    /// Periodic idle reclamation hook invoked by the hub's background reaper task.
+    /// Returns `true` if idle resources (e.g. a managed subprocess) were reclaimed.
+    async fn reap_idle(&self) -> bool {
+        false
+    }
+
+    /// Graceful shutdown hook when the hub exits.
+    async fn shutdown(&self) {}
+}
+
+/// Validate a provider identifier: `^[a-z][a-z0-9_]{0,31}$`.
+pub fn validate_provider_id(id: &str) -> Result<(), HubError> {
+    if id.is_empty() || id.len() > 32 {
+        return Err(HubError::InvalidIdentifier(format!(
+            "provider id '{id}' must be 1..=32 characters"
+        )));
+    }
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return Err(HubError::InvalidIdentifier(format!(
+            "provider id '{id}' must start with a lowercase ASCII letter"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return Err(HubError::InvalidIdentifier(format!(
+            "provider id '{id}' must contain only [a-z0-9_]"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a tool identifier: `^[a-zA-Z0-9_-]{1,64}$` and cannot contain `__`.
+pub fn validate_tool_id(id: &str) -> Result<(), HubError> {
+    if id.is_empty() || id.len() > MAX_WIRE_TOOL_NAME_LEN {
+        return Err(HubError::InvalidIdentifier(format!(
+            "tool id '{id}' must be 1..={MAX_WIRE_TOOL_NAME_LEN} characters"
+        )));
+    }
+    if id.contains("__") {
+        return Err(HubError::InvalidIdentifier(format!(
+            "tool id '{id}' must not contain namespace separator '__'"
+        )));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(HubError::InvalidIdentifier(format!(
+            "tool id '{id}' must contain only [a-zA-Z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
+/// Compute the wire name for a tool belonging to `provider_id`.
+///
+/// Built-in `nexus_bus` tools use bare names (`dm`, `post`, ...); every other provider uses
+/// `<provider_id>__<tool_id>`.
+pub fn wire_tool_name(provider_id: &str, tool_id: &str) -> Result<String, HubError> {
+    validate_provider_id(provider_id)?;
+    validate_tool_id(tool_id)?;
+    let wire = if provider_id == BUILTIN_BUS_PROVIDER_ID && BARE_BUS_TOOLS.contains(&tool_id) {
+        tool_id.to_string()
+    } else {
+        format!("{provider_id}__{tool_id}")
+    };
+    if wire.len() > MAX_WIRE_TOOL_NAME_LEN {
+        return Err(HubError::InvalidIdentifier(format!(
+            "wire tool name '{wire}' exceeds {MAX_WIRE_TOOL_NAME_LEN} chars"
+        )));
+    }
+    Ok(wire)
+}
+
+/// Parsed destination of a wire tool name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutedTool {
+    Local {
+        provider_id: String,
+        tool_id: String,
+    },
+    Remote {
+        node_id: String,
+        provider_id: String,
+        tool_id: String,
+    },
+}
+
+impl fmt::Display for RoutedTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RoutedTool::Local {
+                provider_id,
+                tool_id,
+            } => write!(f, "{provider_id}__{tool_id}"),
+            RoutedTool::Remote {
+                node_id,
+                provider_id,
+                tool_id,
+            } => write!(f, "{node_id}__{provider_id}__{tool_id}"),
+        }
+    }
+}
+
+/// Parse an inbound MCP `tools/call` name into a local or remote route.
+///
+/// Supports:
+/// - Bare built-in `nexus_bus` names (`dm`, `post`, `reply`, ...)
+/// - Local namespaced names (`<provider>__<tool>`, including `nexus_bus__dm` alias)
+/// - Remote namespaced names (`<node>__<provider>__<tool>`)
+pub fn parse_wire_tool_name(wire: &str) -> Result<RoutedTool, HubError> {
+    let trimmed = wire.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::UnknownTool(wire.to_string()));
+    }
+    if !trimmed.contains("__") {
+        if BARE_BUS_TOOLS.contains(&trimmed) {
+            return Ok(RoutedTool::Local {
+                provider_id: BUILTIN_BUS_PROVIDER_ID.to_string(),
+                tool_id: trimmed.to_string(),
+            });
+        }
+        return Err(HubError::UnknownTool(wire.to_string()));
+    }
+    let parts: Vec<&str> = trimmed.split("__").collect();
+    match parts.as_slice() {
+        [provider_id, tool_id] => {
+            validate_provider_id(provider_id)?;
+            validate_tool_id(tool_id)?;
+            Ok(RoutedTool::Local {
+                provider_id: (*provider_id).to_string(),
+                tool_id: (*tool_id).to_string(),
+            })
+        }
+        [node_id, provider_id, tool_id] => {
+            validate_provider_id(node_id)?;
+            validate_provider_id(provider_id)?;
+            validate_tool_id(tool_id)?;
+            Ok(RoutedTool::Remote {
+                node_id: (*node_id).to_string(),
+                provider_id: (*provider_id).to_string(),
+                tool_id: (*tool_id).to_string(),
+            })
+        }
+        _ => Err(HubError::UnknownTool(wire.to_string())),
+    }
+}

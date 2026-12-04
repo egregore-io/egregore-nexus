@@ -47,6 +47,13 @@ export interface HookReceiptRecord {
   mergeAckedAt?: number;
   lastError?: string;
   attempts: number;
+  mergeAttempts: number;
+}
+
+export interface MergeAttemptReservation {
+  admitted: boolean;
+  mergeAttempts: number;
+  state: string | null;
 }
 
 export class HookAuditStore {
@@ -241,7 +248,7 @@ export class HookAuditStore {
     const result = await this.db.execute({
       sql: `SELECT message_id, invocation_id, state, claimed_at, completed_at,
                    metadata_patch_json, executed_by_json, merge_acked_at,
-                   last_error, attempts
+                   last_error, attempts, merge_attempts
             FROM hook_receipt_completion WHERE message_id = ?`,
       args: [messageId],
     });
@@ -252,11 +259,18 @@ export class HookAuditStore {
     const result = await this.db.execute(
       `SELECT message_id, invocation_id, state, claimed_at, completed_at,
               metadata_patch_json, executed_by_json, merge_acked_at,
-              last_error, attempts
-       FROM hook_receipt_completion WHERE state != 'completed'
+              last_error, attempts, merge_attempts
+       FROM hook_receipt_completion WHERE state NOT IN ('completed', 'abandoned')
        ORDER BY claimed_at, message_id`,
     );
     return result.rows.map(receiptRecord);
+  }
+
+  async abandonedReceiptCount(): Promise<number> {
+    const result = await this.db.execute(
+      "SELECT COUNT(*) AS count FROM hook_receipt_completion WHERE state = 'abandoned'",
+    );
+    return Number(result.rows[0]?.count ?? 0);
   }
 
   async startReceiptAttempt(messageId: string): Promise<void> {
@@ -291,7 +305,50 @@ export class HookAuditStore {
     });
   }
 
-  async failReceiptMerge(messageId: string, error: string): Promise<void> {
+  /**
+   * Atomically reserve one merge-attempt slot in SQLite BEFORE dispatching the native
+   * daemon merge RPC. Increments `merge_attempts` only while `state = 'merge_pending'`
+   * and `merge_attempts < maxMergeAttempts`, leaving `merge_acked_at` untouched so the
+   * audit record strictly distinguishes durable attempt admission from merge success.
+   */
+  async reserveReceiptMergeAttempt(
+    messageId: string,
+    maxMergeAttempts: number,
+  ): Promise<MergeAttemptReservation> {
+    const result = await this.db.execute({
+      sql: `UPDATE hook_receipt_completion
+            SET merge_attempts = merge_attempts + 1
+            WHERE message_id = ?
+              AND state = 'merge_pending'
+              AND merge_attempts < ?
+            RETURNING merge_attempts`,
+      args: [messageId, maxMergeAttempts],
+    });
+    const row = result.rows[0];
+    if (row) {
+      return {
+        admitted: true,
+        mergeAttempts: Number(row.merge_attempts),
+        state: "merge_pending",
+      };
+    }
+    const current = await this.receipt(messageId);
+    return {
+      admitted: false,
+      mergeAttempts: current?.mergeAttempts ?? 0,
+      state: current?.state ?? null,
+    };
+  }
+
+  async failReceiptMerge(messageId: string, error: string, mergeAttempts?: number): Promise<void> {
+    if (mergeAttempts !== undefined) {
+      await this.db.execute({
+        sql: `UPDATE hook_receipt_completion
+              SET state = 'merge_pending', last_error = ?, merge_attempts = ? WHERE message_id = ?`,
+        args: [error, mergeAttempts, messageId],
+      });
+      return;
+    }
     await this.db.execute({
       sql: `UPDATE hook_receipt_completion
             SET state = 'merge_pending', last_error = ? WHERE message_id = ?`,
@@ -299,7 +356,36 @@ export class HookAuditStore {
     });
   }
 
-  async acknowledgeReceiptMerge(messageId: string, acknowledgedAt: number): Promise<void> {
+  async abandonReceiptMerge(messageId: string, reason: string, mergeAttempts?: number): Promise<void> {
+    if (mergeAttempts !== undefined) {
+      await this.db.execute({
+        sql: `UPDATE hook_receipt_completion
+              SET state = 'abandoned', last_error = ?, merge_attempts = ? WHERE message_id = ?`,
+        args: [reason, mergeAttempts, messageId],
+      });
+      return;
+    }
+    await this.db.execute({
+      sql: `UPDATE hook_receipt_completion
+            SET state = 'abandoned', last_error = ? WHERE message_id = ?`,
+      args: [reason, messageId],
+    });
+  }
+
+  async acknowledgeReceiptMerge(
+    messageId: string,
+    acknowledgedAt: number,
+    mergeAttempts?: number,
+  ): Promise<void> {
+    if (mergeAttempts !== undefined) {
+      await this.db.execute({
+        sql: `UPDATE hook_receipt_completion
+              SET state = 'completed', merge_acked_at = ?, last_error = NULL, merge_attempts = ?
+              WHERE message_id = ?`,
+        args: [acknowledgedAt, mergeAttempts, messageId],
+      });
+      return;
+    }
     await this.db.execute({
       sql: `UPDATE hook_receipt_completion
             SET state = 'completed', merge_acked_at = ?, last_error = NULL
@@ -385,5 +471,6 @@ function receiptRecord(row: Record<string, unknown>): HookReceiptRecord {
     ...(row.merge_acked_at === null ? {} : { mergeAckedAt: Number(row.merge_acked_at) }),
     ...(row.last_error === null ? {} : { lastError: String(row.last_error) }),
     attempts: Number(row.attempts),
+    mergeAttempts: Number(row.merge_attempts ?? 0),
   };
 }

@@ -8,7 +8,7 @@ fn is_passive_test_program(program: &str) -> bool {
 }
 
 impl AppState {
-    pub async fn launch_agent(
+    pub(super) async fn launch_agent_inner(
         &self,
         mut req: SpawnRequest,
         caller_project: &str,
@@ -37,14 +37,16 @@ impl AppState {
                     .resolve_codex_resume_identity(thread_id, &req, &project)
                     .await?
                 {
-                    if let Some(row) = self.codex_resume_session_row(&resume).await? {
-                        if req.initial_prompt.is_some() {
-                            return Err(Self::initial_prompt_not_fresh_error());
+                    if !req.headless {
+                        if let Some(row) = self.codex_resume_session_row(&resume).await? {
+                            if req.initial_prompt.is_some() {
+                                return Err(Self::initial_prompt_not_fresh_error());
+                            }
+                            let session = self.explicit_resume_codex_row(row, thread_id).await?;
+                            return Ok(SpawnResponse {
+                                session_id: session,
+                            });
                         }
-                        let session = self.ensure_codex_resume_row_live(row, thread_id).await?;
-                        return Ok(SpawnResponse {
-                            session_id: session,
-                        });
                     }
                 } else if let Some(owner) = self
                     .codex_resume_owner(thread_id)
@@ -61,15 +63,26 @@ impl AppState {
                             &owner,
                         ));
                     }
-                    let session = self
-                        .ensure_codex_appserver_live_row_with_thread(owner, Some(thread_id))
-                        .await?;
-                    return Ok(SpawnResponse {
-                        session_id: session,
-                    });
+                    if !req.headless {
+                        let session = self
+                            .explicit_resume_codex_appserver_row(owner, thread_id)
+                            .await?;
+                        return Ok(SpawnResponse {
+                            session_id: session,
+                        });
+                    }
                 }
             }
         }
+        let effective_requested_key = if req.headless {
+            req.resume
+                .as_deref()
+                .filter(|k| !k.is_empty())
+                .or(requested_native_key)
+                .map(str::to_owned)
+        } else {
+            requested_native_key.map(str::to_owned)
+        };
         let defer_existing_id_resolution = req.kind.as_str() == "codex"
             && req.resume.is_some()
             && matches!(route, LaunchRoute::Headed(_));
@@ -83,8 +96,23 @@ impl AppState {
                     .await
                     .map_err(|e| e.to_contract_error())?
                 {
+                    if req.headless {
+                        if !matches!(req.backend.as_deref(), None | Some("acp"))
+                            || !row.is_agent()
+                            || row.transport.as_deref() != Some("acp")
+                            || row.agent.as_deref() != Some(req.kind.as_str())
+                        {
+                            return Err(nexus_contracts::ContractError {
+                                code: nexus_contracts::codes::INVALID_PARAMS,
+                                message: format!(
+                                    "headless ACP resume for agent {} does not match active runtime transport {:?} / harness {:?}",
+                                    identity.agent_id, row.transport, row.agent
+                                ),
+                            });
+                        }
+                    }
                     let session = self
-                        .ensure_alive_row_with_native_request(row, requested_native_key)
+                        .explicit_resume_row(row, effective_requested_key.as_deref())
                         .await?;
                     return Ok(SpawnResponse {
                         session_id: session,
@@ -94,6 +122,14 @@ impl AppState {
                 req.name = identity.name.clone();
                 req.project = Some(project.clone());
             }
+        }
+        if let Some(row) = self.same_identity_resume_row(&req, &project).await? {
+            let session = self
+                .explicit_resume_row(row, effective_requested_key.as_deref())
+                .await?;
+            return Ok(SpawnResponse {
+                session_id: session,
+            });
         }
 
         // Route the launch: headed vs headless vs no-TUI-binary error. The pure `launch_route`
@@ -119,6 +155,12 @@ impl AppState {
         let Some(agent) = &self.agent_concrete else {
             return self.launch_agent_via_port(req, &project, owner).await;
         };
+        if req.headless && req.resume.as_deref().is_some_and(|k| !k.is_empty()) {
+            return Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: "headless ACP resume did not match an existing runtime with that native resume key; refusing fresh session".into(),
+            });
+        }
 
         // (1) Mint the canonical session id daemon-side so the member row, the adapter binding, and
         // the event loop all key on the SAME id.
@@ -128,6 +170,9 @@ impl AppState {
             .resolve_launch_identity_for_session(&req, &project, &session)
             .await
             .map_err(|e| e.to_contract_error())?;
+        let mut admission_fence = self
+            .capture_launch_admission_epoch(&identity.agent_id, &session)
+            .await;
         req.name = identity.name.clone();
         req.project = Some(identity.project.clone());
         let launch_label = identity.launch_label().to_string();
@@ -137,6 +182,7 @@ impl AppState {
             &identity.agent_id,
             &session,
             prepared_adapter.profile(),
+            false,
         )?;
 
         // Build the per-agent launch context before registration so the persisted runtime cwd
@@ -169,58 +215,105 @@ impl AppState {
         } else {
             None
         };
+        let mcp_hub = self
+            .issue_mcp_hub_launch_config(
+                &identity.agent_id,
+                &session,
+                &nexus_common::new_binding_id(),
+                &launch_label,
+                &identity.project,
+                req.role.clone(),
+                req.kind.as_str(),
+                Some(&client_key),
+            )
+            .await?;
+        let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
         if prepared_initial_prompt.is_some() {
-            self.register_prepared_initial_prompt_runtime(&registered, &client_key, "acp", owner)
-                .await?;
-        } else {
-            self.register_prepared_runtime(&registered, &client_key, "acp", owner)
+            if let Err(error) = self
+                .register_prepared_initial_prompt_runtime(&registered, &client_key, "acp", owner)
                 .await
-                .map_err(|e| e.to_contract_error())?;
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+        } else if let Err(error) = self
+            .register_prepared_runtime(&registered, &client_key, "acp", owner)
+            .await
+            .map_err(|e| e.to_contract_error())
+        {
+            hub_guard.revoke_now().await;
+            return Err(error);
         }
 
         // Establish the resurrection capsule before opening the adapter. A successful ACP
         // session/new reports its native session id from `open_session_for`, whose identity port
         // updates this row in place. Persisting the descriptor afterward with `None` would erase
         // (or, on a new row, miss) the only key that can resume the harness across daemon restart.
-        self.persist_runtime_resurrection_descriptor(&registered, "headless", "acp", None)
+        if let Err(error) = self
+            .persist_runtime_resurrection_descriptor(&registered, "headless", "acp", None)
             .await
-            .map_err(|e| e.to_contract_error())?;
+            .map_err(|e| e.to_contract_error())
+        {
+            hub_guard.revoke_now().await;
+            return Err(error);
+        }
 
         // (5) Open + bind the adapter under that id + project. An init failure retains the (errored)
         // session and surfaces `agent.status=errored`, then propagates — the member row + loop remain.
-        let opened = if let Some(observation) = observation.as_mut() {
-            match observation.commit(self).await {
-                Ok(()) => agent
-                    .open_session_for_observed(
+        let committed = if let Some(observer) = observation.as_ref() {
+            observer.commit(self).await
+        } else {
+            Ok(())
+        };
+        // Move the ORIGINAL armed observer before polling open. Deferred ownership captures only
+        // leaf services, never AppState/LoopWiring (whose turn executor retains this Agent).
+        let lifecycle = Arc::new(super::initial_launch::InitialLaunchLifecycle::new(
+            self,
+            &registered,
+            observation.take(),
+        ));
+        let opened = match committed {
+            Ok(()) => {
+                agent
+                    .open_initial_session_for_with_mcp_hub(
                         session.clone(),
                         &launch_label,
                         &identity.project,
                         prepared_adapter,
                         cwd,
                         env,
-                        None,
-                        observation.sink(),
+                        lifecycle.sink(),
+                        req.initial_prompt.is_some(),
+                        lifecycle.clone(),
+                        mcp_hub,
                     )
                     .await
-                    .map(|opened| observation.opened(opened)),
-                Err(error) => Err(error),
             }
-        } else {
-            agent
-                .open_session_for(
-                    session.clone(),
-                    &launch_label,
-                    &identity.project,
-                    req.kind.clone(),
-                    cwd,
-                    env,
-                    None, // fresh launch — a new session/new (resume is the not-fresh `ensure_live` path)
-                )
-                .await
+            Err(error) => Err(error),
         };
         let process_ledger = match opened {
-            Ok(process_ledger) => process_ledger,
+            Ok(nexus_agent::service::InitialLaunchOpen::AwaitingAuthentication(pending)) => {
+                if let Err(error) = lifecycle.persist_pending(agent, &pending).await {
+                    hub_guard.revoke_now().await;
+                    return Err(error);
+                }
+                // Addressable is not Ready. Do not wake delivery or replay an initial prompt.
+                // Pending auth owns the open session and teardown will revoke its token.
+                hub_guard.disarm();
+                return Ok(SpawnResponse {
+                    session_id: session,
+                });
+            }
+            Ok(nexus_agent::service::InitialLaunchOpen::Ready(receipt)) => {
+                observation = lifecycle.take_observation();
+                if let Some(observer) = observation.as_mut() {
+                    observer.opened(receipt)
+                } else {
+                    receipt.process_ids()
+                }
+            }
             Err(error) => {
+                hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
                         .await;
@@ -238,10 +331,13 @@ impl AppState {
             // Registration already materialized this fresh runtime. Revalidate its exact active
             // binding under presence before accepting native observations or delivering a prompt.
             if let Err(error) = observation.activate(self, agent).await {
+                hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
                         .await;
                     self.fail_initial_prompt_runtime(&registered).await;
+                } else {
+                    let _ = agent.detach_session(&session, true).await;
                 }
                 return Err(error);
             }
@@ -249,20 +345,30 @@ impl AppState {
 
         if let Some(prepared) = prepared_initial_prompt {
             if let Err(error) = self
-                .deliver_prepared_initial_prompt(&registered, prepared)
+                .deliver_prepared_initial_prompt(&registered, prepared, &mut admission_fence)
                 .await
             {
+                hub_guard.revoke_now().await;
                 self.fail_initial_prompt_runtime(&registered).await;
                 return Err(error);
             }
         }
-        self.wake_registered_runtime(&registered)
+        if let Err(error) = self
+            .wake_registered_runtime_if_admitted(&registered, admission_fence)
             .await
-            .map_err(|e| e.to_contract_error())?;
+        {
+            hub_guard.revoke_now().await;
+            return Err(error);
+        }
 
-        Ok(SpawnResponse {
-            session_id: session,
-        })
+        self.kick_setup_monitor();
+        let result = self
+            .finish_fresh_launch(&identity.agent_id, session, admission_fence)
+            .await;
+        if result.is_ok() {
+            hub_guard.disarm();
+        }
+        result
     }
 
     /// PTY-native launch: spawn `program` in a daemon-owned PTY via the [`PtySupervisor`],
@@ -281,8 +387,6 @@ impl AppState {
         program: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, nexus_contracts::ContractError> {
-        use portable_pty::PtySize;
-
         let harness_contract = harness_registry_by_id(&req.kind);
         let requested_native_key = harness_contract
             .requested_native_resume_key(&req.harness_args)
@@ -306,7 +410,7 @@ impl AppState {
                 {
                     if let Some(row) = self.codex_resume_session_row(&identity).await? {
                         let session = self
-                            .ensure_codex_appserver_live_row_with_thread(row, Some(thread_id))
+                            .explicit_resume_codex_appserver_row(row, thread_id)
                             .await?;
                         return Ok(SpawnResponse {
                             session_id: session,
@@ -326,7 +430,7 @@ impl AppState {
                         ));
                     }
                     let session = self
-                        .ensure_codex_appserver_live_row_with_thread(owner, Some(thread_id))
+                        .explicit_resume_codex_appserver_row(owner, thread_id)
                         .await?;
                     return Ok(SpawnResponse {
                         session_id: session,
@@ -343,16 +447,21 @@ impl AppState {
         };
         let name = identity.name.clone();
         let project = identity.project.clone();
-        // Per-harness launch policy (daemon::harness_launch): claude fresh
-        // launches spawn in a private per-SESSION folder and receive the
-        // requested folder via `--add-dir` (transcript-slug isolation); other
-        // harnesses keep the requested cwd / per-agent default.
+        // Per-harness launch policy (daemon::harness_launch): Claude fresh
+        // launches and all new Antigravity bindings (including external
+        // `--conversation <id>` imports targeting a user workspace) spawn in a
+        // private per-SESSION folder and receive the requested folder via
+        // `--add-dir`; Antigravity reuses a requested cwd only when reviving an
+        // already-owned daemon session directory. Other harnesses keep the
+        // requested cwd / per-agent default.
+        let is_resume_launch =
+            claude_resume_session_id(&req.harness_args).is_some() || requested_native_key.is_some();
         let launch_spec = harness_launch_spec(
             &req.kind,
             &identity.agent_id,
             &session.0,
             req.cwd.clone(),
-            claude_resume_session_id(&req.harness_args).is_some(),
+            is_resume_launch,
         );
         let cwd = launch_spec.cwd.clone();
         ensure_agent_launch_cwd(&cwd, launch_spec.private_cwd);
@@ -365,7 +474,8 @@ impl AppState {
 
         if req.initial_prompt.is_some()
             && (claude_resume_session_id(&req.harness_args).is_some()
-                || requested_native_key.is_some())
+                || requested_native_key.is_some()
+                || harness_contract.is_resume_or_reuse_tail(&req.harness_args))
         {
             return Err(Self::initial_prompt_not_fresh_error());
         }
@@ -389,9 +499,7 @@ impl AppState {
                     }
                     // Durable ownership survives a stopped process or daemon restart. Reuse
                     // the owner identity only after its actual transport has been restored.
-                    let session = self
-                        .ensure_alive_row_with_native_request(owner, Some(native_key))
-                        .await?;
+                    let session = self.explicit_resume_row(owner, Some(native_key)).await?;
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -403,6 +511,9 @@ impl AppState {
             .pty
             .as_ref()
             .expect("launch_agent_with_program requires a PtySupervisor");
+        let mut admission_fence = self
+            .capture_launch_admission_epoch(&identity.agent_id, &session)
+            .await;
         let passive_test_program = is_passive_test_program(program);
         let headed_runtime = if passive_test_program {
             HeadedRuntimeKind::Screen
@@ -416,7 +527,7 @@ impl AppState {
         // Hermes headed launch is gateway-native: `PtySupervisor::launch_headed_pty` builds an isolated
         // HERMES_HOME with the Nexus platform plugin and a Unix-socket bridge. Do not touch
         // ~/.hermes and do not configure MCP for headed Hermes; gateway delivery/streaming replaces
-        // both tmux typing and the old state.db polling forwarder.
+        // both terminal typing and the old state.db polling forwarder.
 
         // (0) Headed codex uses the app-server bridge (structured streaming), NOT PTY scraping.
         // This branch returns early — it never reaches `spawn_pty_reply_reader`.
@@ -468,7 +579,7 @@ impl AppState {
             self.persist_runtime_resurrection_descriptor(
                 &registered,
                 "headed",
-                req.resolved_backend(self.launch_backend_default()),
+                "mux",
                 req.resume.clone(),
             )
             .await
@@ -481,16 +592,30 @@ impl AppState {
                     code: -32004,
                     message: "codex headed launch requires loop wiring (events sink)".into(),
                 })?;
-            let size = PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            };
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            let state_dir = format!("{home}/.nexus");
+            let size = default_unattached_pty_size();
+            let state_dir = nexus_common::resolve_nexus_home()
+                .to_string_lossy()
+                .into_owned();
+            let default_codex = nexus_harness_core::native_harness_program(
+                "codex",
+                nexus_harness_core::NativeProcessPlatform::current(),
+            )
+            .unwrap_or("codex");
+            let mcp_hub = self
+                .issue_mcp_hub_launch_config(
+                    &identity.agent_id,
+                    &session,
+                    &nexus_common::new_binding_id(),
+                    name.as_deref().unwrap_or(&identity.agent_id),
+                    &project,
+                    req.role.clone(),
+                    req.kind.as_str(),
+                    Some(&client_key),
+                )
+                .await?;
+            let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let launch_result = supervisor
-                .launch_codex_appserver(
+                .launch_codex_appserver_with_mcp_hub(
                     &session,
                     &identity.agent_id,
                     name.as_deref(),
@@ -500,28 +625,34 @@ impl AppState {
                     &cwd,
                     size,
                     events,
-                    "codex",
+                    default_codex,
                     None,
                     &state_dir,
                     req.resume.clone(),
                     Vec::new(),
                     &effective_harness_args,
                     Some(self.codex_thread_persistence_callback()),
-                    req.resolved_backend(self.launch_backend_default()),
+                    "mux",
                     Some(model_observation.reporting()),
                     prepared.map(|prepared| {
                         Box::pin(async {
-                            self.deliver_prepared_initial_prompt(&registered, prepared)
-                                .await
-                                .map_err(|error| error.message)
+                            self.deliver_prepared_initial_prompt(
+                                &registered,
+                                prepared,
+                                &mut admission_fence,
+                            )
+                            .await
+                            .map_err(|error| error.message)
                         })
                             as std::pin::Pin<
                                 Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
                             >
                     }),
+                    mcp_hub,
                 )
                 .await;
             if let Err(failure) = launch_result {
+                hub_guard.revoke_now().await;
                 let session_cleanup = failure.requires_session_cleanup();
                 let error = nexus_contracts::ContractError {
                     code: -32004,
@@ -539,28 +670,45 @@ impl AppState {
                 }
                 return Err(error);
             }
-            self.wake_registered_runtime(&registered)
+            self.kick_setup_monitor();
+            if let Err(error) = self
+                .wake_registered_runtime_if_admitted(&registered, admission_fence)
                 .await
-                .map_err(|e| e.to_contract_error())?;
-            supervisor
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+            if let Err(error) = supervisor
                 .stamp_codex_appserver_process_ledger(&session)
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
                     code: -32004,
                     message: format!("codex process-ledger persistence failed: {e}"),
-                })?;
+                })
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
             self.spawn_raw_stream_writer_for_terminal(&session).await;
-            model_observation
+            if let Err(error) = model_observation
                 .activate_codex(self, &supervisor.codex_transport())
-                .await?;
-            return Ok(SpawnResponse {
-                session_id: session,
-            });
+                .await
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+            let result = self
+                .finish_fresh_launch(&identity.agent_id, session, admission_fence)
+                .await;
+            if result.is_ok() {
+                hub_guard.disarm();
+            }
+            return result;
         }
 
         // (0b) Headed OpenCode uses a native plugin loaded inside `opencode serve`, plus a
-        // foreground `opencode attach` TUI in the requested raw PTY or tmux backend. The transport
-        // binding is the plugin bridge, not terminal keystrokes.
+        // foreground `opencode attach` TUI inside `nexus mux-host`. The transport binding is the
+        // plugin bridge, not terminal keystrokes.
         if req.kind.as_str() == "opencode" {
             let registered = Self::runtime_descriptor(
                 &session,
@@ -604,17 +752,26 @@ impl AppState {
                     code: -32004,
                     message: "opencode headed launch requires loop wiring (events sink)".into(),
                 })?;
-            let size = PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            };
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            let state_dir = format!("{home}/.nexus");
-            let viewer_backend = req.resolved_backend(self.launch_backend_default());
+            let size = default_unattached_pty_size();
+            let state_dir = nexus_common::resolve_nexus_home()
+                .to_string_lossy()
+                .into_owned();
+            let viewer_backend = "mux";
+            let mcp_hub = self
+                .issue_mcp_hub_launch_config(
+                    &identity.agent_id,
+                    &session,
+                    &nexus_common::new_binding_id(),
+                    name.as_deref().unwrap_or(&identity.agent_id),
+                    &project,
+                    req.role.clone(),
+                    req.kind.as_str(),
+                    Some(&client_key),
+                )
+                .await?;
+            let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let launch_result = supervisor
-                .launch_opencode_plugin(
+                .launch_opencode_plugin_with_mcp_hub(
                     &session,
                     &identity.agent_id,
                     name.as_deref(),
@@ -629,6 +786,7 @@ impl AppState {
                     false,
                     viewer_backend,
                     Some(model_observation.reporting()),
+                    mcp_hub,
                 )
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
@@ -636,6 +794,7 @@ impl AppState {
                     message: format!("opencode native-plugin launch failed: {e}"),
                 });
             if let Err(error) = launch_result {
+                hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
                         .await;
@@ -645,16 +804,21 @@ impl AppState {
             }
             if let Some(prepared) = prepared {
                 if let Err(error) = self
-                    .deliver_prepared_initial_prompt(&registered, prepared)
+                    .deliver_prepared_initial_prompt(&registered, prepared, &mut admission_fence)
                     .await
                 {
+                    hub_guard.revoke_now().await;
                     self.fail_initial_prompt_runtime(&registered).await;
                     return Err(error);
                 }
             }
-            self.wake_registered_runtime(&registered)
+            if let Err(error) = self
+                .wake_registered_runtime_if_admitted(&registered, admission_fence)
                 .await
-                .map_err(|e| e.to_contract_error())?;
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
             let descriptor = Self::runtime_descriptor(
                 &session,
                 &identity.agent_id,
@@ -670,34 +834,57 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?
                 .and_then(|state| state.opencode_session_id);
-            let native_resume_key = harness_contract
+            let native_resume_key = match harness_contract
                 .capture_resurrection_key(requested_native_key, reported_key.as_deref())
-                .map_err(|error| NexusError::Invalid(error.to_string()).to_contract_error())?;
-            self.persist_runtime_resurrection_descriptor(
-                &descriptor,
-                "headed",
-                viewer_backend,
-                native_resume_key,
-            )
-            .await
-            .map_err(|e| e.to_contract_error())?;
-            supervisor
+                .map_err(|error| NexusError::Invalid(error.to_string()).to_contract_error())
+            {
+                Ok(key) => key,
+                Err(error) => {
+                    hub_guard.revoke_now().await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self
+                .persist_runtime_resurrection_descriptor(
+                    &descriptor,
+                    "headed",
+                    viewer_backend,
+                    native_resume_key,
+                )
+                .await
+                .map_err(|e| e.to_contract_error())
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+            if let Err(error) = supervisor
                 .stamp_bound_process_ledger(&session)
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
                     code: -32004,
                     message: format!("opencode process-ledger persistence failed: {e}"),
-                })?;
+                })
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
             self.spawn_raw_stream_writer_for_terminal(&session).await;
-            model_observation.activate_plugin(self, &supervisor).await?;
-            return Ok(SpawnResponse {
-                session_id: session,
-            });
+            if let Err(error) = model_observation.activate_plugin(self, &supervisor).await {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+            let result = self
+                .finish_fresh_launch(&identity.agent_id, session, admission_fence)
+                .await;
+            if result.is_ok() {
+                hub_guard.disarm();
+            }
+            return result;
         }
 
-        // (1) Bind the minted runtime identity to its native transport. Raw PTY is the default;
-        // tmux requires an explicit backend choice. The passive fixture always uses raw PTY.
-        // Capture output for the later reader: raw subscribe() or tmux pipe_output()/pipe-pane.
+        // (1) Bind the minted runtime identity to its native `nexus-mux` transport. Every headed
+        // launch runs inside a per-agent `nexus mux-host` process (survives daemon restarts with the
+        // exact same PID). The passive fixture runs via `supervisor.launch`.
         let descriptor = Self::runtime_descriptor(
             &session,
             &identity.agent_id,
@@ -709,21 +896,32 @@ impl AppState {
         );
         let profile = (headed_runtime == HeadedRuntimeKind::HermesGateway)
             .then(nexus_agent::adapter::hermes::native::model_profile);
+        let viewer_backend = "mux";
+        let persisted_resume_key = claude_resume_session_id(&effective_harness_args)
+            .or(requested_native_key)
+            .map(str::to_string);
         let (registered, mut gateway_observation) = self
             .prepare_terminal_reporting(
-                descriptor,
+                descriptor.clone(),
                 req.initial_prompt.as_deref(),
                 &client_key,
                 owner,
                 profile,
             )
             .await?;
-        let size = PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
+        // Persist the resurrection capsule BEFORE spawning the PTY/bridge or starting any native
+        // observer (matching the app-server path above) so early SessionStart hooks update an
+        // existing row instead of silently hitting zero rows.
+        self.persist_runtime_resurrection_descriptor(
+            &descriptor,
+            "headed",
+            viewer_backend,
+            persisted_resume_key.clone(),
+        )
+        .await
+        .map_err(|e| e.to_contract_error())?;
+        let size = default_unattached_pty_size();
+        let mut hub_guard = self.guard_issued_mcp_hub_token(None);
         let pty_output_result: Result<
             Option<broadcast::Receiver<Vec<u8>>>,
             nexus_contracts::ContractError,
@@ -746,47 +944,22 @@ impl AppState {
                     message: format!("pty launch failed: {e}"),
                 });
             launch_result.map(|_| supervisor.pty_output(&session))
-        } else if req.resolved_backend(self.launch_backend_default()) == "pty" {
-            // The raw daemon-owned PTY
-            // backend is the DEFAULT for headed launches — `backend: None` no longer means
-            // tmux. tmux runs only when explicitly requested (`--backend tmux`). Hermes
-            // launches here too because its gateway bridge is backend-agnostic.
-            let launch_result = supervisor
-                .launch_headed_raw_pty_observed(
-                    &session,
-                    &req.kind,
-                    &identity.agent_id,
-                    name.as_deref(),
-                    &project,
-                    &client_key,
-                    &nexus_exe,
-                    &cwd,
-                    size,
-                    &effective_harness_args,
-                    self.loop_wiring.as_ref().map(|w| w.events()),
-                    self.loop_wiring.as_ref().map(|w| w.bell()),
-                    gateway_observation
-                        .as_ref()
-                        .map(|observation| observation.reporting()),
-                )
-                .await
-                .map_err(|e| nexus_contracts::ContractError {
-                    code: -32004,
-                    message: format!("raw pty harness launch failed: {e}"),
-                });
-            launch_result.map(|()| {
-                if headed_runtime != HeadedRuntimeKind::Screen {
-                    None
-                } else {
-                    supervisor.pty_output(&session).or_else(|| {
-                        let (_, rx) = broadcast::channel::<Vec<u8>>(1);
-                        Some(rx)
-                    })
-                }
-            })
         } else {
+            let mcp_hub = self
+                .issue_mcp_hub_launch_config(
+                    &identity.agent_id,
+                    &session,
+                    &nexus_common::new_binding_id(),
+                    name.as_deref().unwrap_or(&identity.agent_id),
+                    &project,
+                    req.role.clone(),
+                    req.kind.as_str(),
+                    Some(&client_key),
+                )
+                .await?;
+            hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let launch_result = supervisor
-                .launch_headed_pty_observed(
+                .launch_headed_pty_observed_with_mcp_hub(
                     &session,
                     &req.kind,
                     &identity.agent_id,
@@ -802,14 +975,15 @@ impl AppState {
                     gateway_observation
                         .as_ref()
                         .map(|observation| observation.reporting()),
+                    mcp_hub,
                 )
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
                     code: -32004,
-                    message: format!("tmux harness launch failed: {e}"),
+                    message: format!("headed mux harness launch failed: {e}"),
                 });
             // Structured native harnesses stream from their stores; do not scrape their
-            // full-screen TUIs. Other tmux harnesses still use pipe-pane + ScreenText.
+            // full-screen TUIs. Generic screen harnesses still use pty_output + ScreenText.
             launch_result.map(|()| {
                 if headed_runtime != HeadedRuntimeKind::Screen {
                     None
@@ -826,6 +1000,7 @@ impl AppState {
         let pty_output = match pty_output_result {
             Ok(pty_output) => pty_output,
             Err(error) => {
+                hub_guard.revoke_now().await;
                 if let Some((registered, _)) = &registered {
                     self.mark_initial_prompt_failed(registered, &error.message)
                         .await;
@@ -839,10 +1014,22 @@ impl AppState {
         // Stop/StopFailure record. Initial-prompt launches deliberately withhold the ordinary bus
         // wake until the boot turn is accepted, so start just this completion observer now—after
         // the PTY and sidecar paths exist, but before prompt_observed waits on its generation.
-        let initial_prompt_needs_claude_forwarder =
-            registered.is_some() && headed_runtime == HeadedRuntimeKind::ClaudeNative;
-        if initial_prompt_needs_claude_forwarder {
-            self.spawn_claude_native_forwarder_if_needed(&session).await;
+        let initial_prompt_needs_native_forwarder = registered.is_some()
+            && matches!(
+                headed_runtime,
+                HeadedRuntimeKind::ClaudeNative | HeadedRuntimeKind::AntigravityNative
+            );
+        if initial_prompt_needs_native_forwarder {
+            match headed_runtime {
+                HeadedRuntimeKind::ClaudeNative => {
+                    self.spawn_claude_native_forwarder_if_needed(&session).await;
+                }
+                HeadedRuntimeKind::AntigravityNative => {
+                    self.spawn_antigravity_native_forwarder_if_needed(&session)
+                        .await;
+                }
+                _ => {}
+            }
         }
 
         // (2) Register the member + stand up its drain loop — addressable + wakeable, exactly as ACP.
@@ -850,18 +1037,23 @@ impl AppState {
         if let Some((registered, prepared)) = registered {
             if let Some(prepared) = prepared {
                 if let Err(error) = self
-                    .deliver_prepared_initial_prompt(&registered, prepared)
+                    .deliver_prepared_initial_prompt(&registered, prepared, &mut admission_fence)
                     .await
                 {
+                    hub_guard.revoke_now().await;
                     self.fail_initial_prompt_runtime(&registered).await;
                     return Err(error);
                 }
             }
-            self.wake_registered_runtime(&registered)
+            if let Err(error) = self
+                .wake_registered_runtime_if_admitted(&registered, admission_fence)
                 .await
-                .map_err(|e| e.to_contract_error())?;
-        } else {
-            self.register_and_wake(
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+        } else if let Err(error) = self
+            .register_and_wake(
                 &session,
                 &identity.agent_id,
                 name.as_deref(),
@@ -874,7 +1066,13 @@ impl AppState {
                 owner,
             )
             .await
-            .map_err(|e| e.to_contract_error())?;
+        {
+            // Registration can reject the name before a session row exists. Dispose of
+            // this launch by its freshly allocated session id, never by the disputed name.
+            hub_guard.revoke_now().await;
+            supervisor.kill_and_wait(&session).await;
+            let _ = self.mark_session_offline(&session).await;
+            return Err(error.to_contract_error());
         }
         let descriptor = Self::runtime_descriptor(
             &session,
@@ -885,29 +1083,36 @@ impl AppState {
             req.role.clone(),
             Some(cwd.clone()),
         );
-        let viewer_backend = if passive_test_program {
-            "pty"
-        } else {
-            req.resolved_backend(self.launch_backend_default())
-        };
-        self.persist_runtime_resurrection_descriptor(
-            &descriptor,
-            "headed",
-            viewer_backend,
-            claude_resume_session_id(&effective_harness_args).map(str::to_string),
-        )
-        .await
-        .map_err(|e| e.to_contract_error())?;
-        supervisor
+        if let Err(error) = self
+            .persist_runtime_resurrection_descriptor(
+                &descriptor,
+                "headed",
+                viewer_backend,
+                persisted_resume_key,
+            )
+            .await
+            .map_err(|e| e.to_contract_error())
+        {
+            hub_guard.revoke_now().await;
+            return Err(error);
+        }
+        if let Err(error) = supervisor
             .stamp_bound_process_ledger(&session)
             .await
             .map_err(|e| nexus_contracts::ContractError {
                 code: -32004,
                 message: format!("pty process-ledger persistence failed: {e}"),
-            })?;
+            })
+        {
+            hub_guard.revoke_now().await;
+            return Err(error);
+        }
 
         if let Some(observation) = gateway_observation.as_mut() {
-            observation.finish_gateway(self, &supervisor).await?;
+            if let Err(error) = observation.finish_gateway(self, &supervisor).await {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
         }
 
         // (3) Wire the output stream. Headed structured harnesses use native forwarders; remaining
@@ -917,6 +1122,10 @@ impl AppState {
             match headed_runtime {
                 HeadedRuntimeKind::ClaudeNative => {
                     self.spawn_claude_native_forwarder_if_needed(&session).await;
+                }
+                HeadedRuntimeKind::AntigravityNative => {
+                    self.spawn_antigravity_native_forwarder_if_needed(&session)
+                        .await;
                 }
                 HeadedRuntimeKind::OpenCodePlugin => {
                     self.spawn_opencode_native_forwarder_if_needed(&session)
@@ -937,8 +1146,24 @@ impl AppState {
             }
         }
 
-        Ok(SpawnResponse {
-            session_id: session,
-        })
+        self.kick_setup_monitor();
+        let result = self
+            .finish_fresh_launch(&identity.agent_id, session, admission_fence)
+            .await;
+        if result.is_ok() {
+            hub_guard.disarm();
+        }
+        result
+    }
+}
+
+/// Default PTY dimensions (`120x40`) for unattached headed agent terminals so wrapped composer
+/// lines and status bars do not crush small boxes into false unreadability.
+fn default_unattached_pty_size() -> portable_pty::PtySize {
+    portable_pty::PtySize {
+        rows: nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
+        cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
+        pixel_width: 0,
+        pixel_height: 0,
     }
 }

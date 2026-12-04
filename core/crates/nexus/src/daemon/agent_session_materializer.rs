@@ -141,7 +141,13 @@ pub async fn materialize_agent_update(
         return Ok(());
     }
 
-    let events = streams.since(session_id, cursor).await?;
+    let (events, evicted_through) = streams.since_with_eviction(session_id, cursor).await?;
+    if let Some(evicted_id) = evicted_through.filter(|&evicted_id| evicted_id > cursor) {
+        return Err(NexusError::Store(format!(
+            "cannot materialize truncated turn for session {}: stream_events evicted through {} past cursor {}",
+            session_id.0, evicted_id, cursor
+        )));
+    }
     let Some(first_event_id) = events.first().map(|row| row.id) else {
         repo.set_cursor(session_id, stream_event_id).await?;
         return Ok(());
@@ -374,14 +380,9 @@ async fn evict_stream_events(
     session_id: &SessionId,
     through_id: i64,
 ) -> Result<(), NexusError> {
-    store
-        .stream_conn()
-        .execute(
-            "DELETE FROM mem.stream_events WHERE session_id = ?1 AND id <= ?2",
-            params![session_id.0.clone(), through_id],
-        )
-        .await
-        .map_err(store_err)?;
+    StreamEvents::new(store)
+        .evict_session_through(session_id, through_id)
+        .await?;
     Ok(())
 }
 
@@ -396,7 +397,34 @@ fn replay_stream_event(
 ) -> Result<(), NexusError> {
     let kind: AgentUpdateKind = serde_json::from_value(Value::String(row.kind.clone()))
         .map_err(|e| NexusError::Store(format!("invalid stream event kind {}: {e}", row.kind)))?;
-    if kind == AgentUpdateKind::Commands || kind == AgentUpdateKind::TurnEnd {
+    if kind == AgentUpdateKind::Commands {
+        if let Ok(data) = serde_json::from_str::<Value>(&row.data) {
+            if data.get("status").and_then(Value::as_str) == Some("unresolved_text_pairing") {
+                push_unresolved_text_pairing_record(&mut assistant.content, &data, row.id);
+                assistant.mark(row.id);
+            }
+        }
+        return Ok(());
+    }
+    if kind == AgentUpdateKind::Compaction {
+        return Ok(());
+    }
+    if kind == AgentUpdateKind::TurnEnd {
+        match serde_json::from_str::<Value>(&row.data) {
+            Ok(data) => {
+                if data.get("outcome").and_then(Value::as_str) == Some("error") {
+                    push_turn_error_block(&mut assistant.content, &data, row.id);
+                    assistant.mark(row.id);
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session_id = %row.session_id,
+                    stream_event_id = row.id,
+                    "ignoring malformed turn_end payload during materialization"
+                );
+            }
+        }
         return Ok(());
     }
     let data: Value = serde_json::from_str(&row.data)
@@ -424,7 +452,10 @@ fn replay_stream_event(
         ),
         AgentUpdateKind::ToolCall => merge_tool_call(&mut assistant.content, &data, row.id),
         AgentUpdateKind::Plan => push_plan_block(&mut assistant.content, &data),
-        AgentUpdateKind::Commands | AgentUpdateKind::TurnEnd | AgentUpdateKind::UserInput => {}
+        AgentUpdateKind::Commands
+        | AgentUpdateKind::TurnEnd
+        | AgentUpdateKind::UserInput
+        | AgentUpdateKind::Compaction => {}
     }
     assistant.mark(row.id);
     Ok(())
@@ -481,7 +512,7 @@ impl MaterializedLane {
     }
 
     fn is_empty(&self) -> bool {
-        self.content.blocks.is_empty()
+        self.content.blocks.is_empty() && self.content.metadata.is_empty()
     }
 }
 
@@ -519,6 +550,68 @@ fn text_field(data: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+fn push_unresolved_text_pairing_record(
+    content: &mut MaterializedContent,
+    data: &Value,
+    stream_event_id: i64,
+) {
+    let mut record = Map::new();
+    record.insert(
+        "status".into(),
+        Value::String("unresolved_text_pairing".into()),
+    );
+    if let Some(resolution) = data
+        .get("resolution")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        record.insert("resolution".into(), Value::String(resolution.to_string()));
+    }
+    if let Some(origins) = data.get("candidateOrigins").and_then(Value::as_array) {
+        record.insert("candidateOrigins".into(), Value::Array(origins.clone()));
+    }
+    record.insert("streamEventId".into(), Value::from(stream_event_id));
+    let records = content
+        .metadata
+        .entry("records".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(items) = records {
+        items.push(Value::Object(record));
+    }
+}
+
+fn push_turn_error_block(content: &mut MaterializedContent, data: &Value, stream_event_id: i64) {
+    let mut block = Map::new();
+    block.insert("type".into(), Value::String("turn_error".into()));
+    block.insert("outcome".into(), Value::String("error".into()));
+    if let Some(reason) = data
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        block.insert("reason".into(), Value::String(reason.to_string()));
+    }
+    if let Some(code) = data
+        .get("code")
+        .filter(|value| value.is_number() || value.is_string())
+    {
+        block.insert("code".into(), code.clone());
+    }
+    let message = data
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            data.get("reason")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("Agent turn failed");
+    block.insert("message".into(), Value::String(message.to_string()));
+    block.insert("streamEventId".into(), Value::from(stream_event_id));
+    content.blocks.push(Value::Object(block));
 }
 
 fn native_item_id(data: &Value) -> Option<&str> {

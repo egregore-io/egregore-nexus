@@ -58,6 +58,7 @@ pub struct AgentRow {
     pub disabled_at: Option<i64>,
     pub created_at: i64,
     pub metadata_json: Option<String>,
+    pub metadata_revision: i64,
     pub owner_name: Option<String>,
     pub owner_project: Option<String>,
     pub owner_session_id: Option<String>,

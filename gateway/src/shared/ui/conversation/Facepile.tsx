@@ -19,6 +19,7 @@ const dotColor: Record<string, string> = {
   online: "bg-online",
   busy: "bg-busy",
   offline: "bg-offline",
+  unreachable: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
 };
 
 export function Facepile({

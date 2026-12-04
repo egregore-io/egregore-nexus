@@ -236,16 +236,26 @@ impl<'a> AgentRuntimes<'a> {
             // Read only identity columns until both target and complete sibling selection match.
             // In particular, a rebound row's malformed private model metadata cannot mask a race.
             let mut target_rows = tx.query(
-                "SELECT agent_id FROM agent_runtimes WHERE runtime_id=?1",
+                "SELECT agent_id, active, stopped_at FROM agent_runtimes WHERE runtime_id=?1",
                 params![runtime_id],
             ).await?;
-            let target_agent = target_rows.next().await.map_err(store_err)?
-                .map(|row| get_text(&row, 0)).transpose()?;
+            let target_row = target_rows.next().await.map_err(store_err)?
+                .map(|row| -> Result<_, NexusError> {
+                    Ok((
+                        get_text(&row, 0)?,
+                        get_opt_int(&row, 1)? == Some(1),
+                        get_opt_int(&row, 2)?.is_some(),
+                    ))
+                }).transpose()?;
             drop(target_rows);
+            let target_agent = target_row.as_ref().map(|(agent, _, _)| agent.as_str());
+            let target_was_inactive = target_row
+                .as_ref()
+                .is_some_and(|(_, active, stopped)| !*active || *stopped);
             let target_matches = if new_runtime.is_some() {
                 target_agent.is_none()
             } else {
-                target_agent.as_deref() == Some(agent_id)
+                target_agent == Some(agent_id)
             };
             let actual = runtime_pairs(tx.query(ACTIVE_SIBLING_PAIRS, params![agent_id, runtime_id]).await?).await?;
             if !target_matches || actual != selected {
@@ -261,7 +271,7 @@ impl<'a> AgentRuntimes<'a> {
                 }
             }
             for (id, agent) in &actual {
-                invalidate_model_owner(&tx, id).await?;
+                invalidate_model_owner(&tx, id, ts).await?;
                 let changed = tx.execute(
                     "UPDATE agent_runtimes SET active=0, stopped_at=COALESCE(stopped_at,?3),
                      os_pid=NULL, os_pgid=NULL WHERE runtime_id=?1 AND agent_id=?2 AND active=1",
@@ -280,10 +290,19 @@ impl<'a> AgentRuntimes<'a> {
                         runtime.transport,runtime.presence,ts],
                 ).await?
             } else {
-                tx.execute(
+                let updated = tx.execute(
                     "UPDATE agent_runtimes SET active=1,stopped_at=NULL WHERE runtime_id=?1 AND agent_id=?2",
                     params![runtime_id, agent_id],
-                ).await?
+                ).await?;
+                if updated == 1 && target_was_inactive {
+                    crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
+                        &tx,
+                        runtime_id,
+                        ts,
+                    )
+                    .await?;
+                }
+                updated
             };
             if changed != 1 {
                 return Err(NexusError::Store("selected target activation lost authority".into()));
@@ -506,6 +525,7 @@ impl<'a> AgentRuntimes<'a> {
                     &tx,
                     "agent_id = ?1 AND active = 1",
                     params![runtime.agent_id.as_str()],
+                    ts,
                 )
                 .await?;
                 tx.execute(
@@ -837,7 +857,9 @@ impl<'a> AgentRuntimes<'a> {
         Ok(())
     }
 
-    /// Refresh an existing runtime as live, online, and freshly heartbeated.
+    /// Refresh an existing runtime as live and freshly heartbeated without clobbering explicit
+    /// live presence states (`busy`, `needs_setup`, `not_responding`). Only flips `NULL` or
+    /// `'offline'` back to `'online'`.
     ///
     /// This is the durable-runtime twin of refreshing the compatibility `sessions` row for a live
     /// daemon-owned harness. It can recover this exact row when no sibling runtime is active, but it
@@ -847,21 +869,55 @@ impl<'a> AgentRuntimes<'a> {
             .find_by_runtime_id(runtime_id)
             .await?
             .ok_or_else(|| NexusError::NotFound(format!("runtime:{runtime_id}")))?;
-        self.store
-            .identity_conn()
-            .execute(
-                "UPDATE agent_runtimes SET active = 1, presence = 'online', stopped_at = NULL, \
-                 last_heartbeat = ?2 WHERE runtime_id = ?1 AND NOT EXISTS ( \
-                   SELECT 1 FROM agent_runtimes sibling \
-                   WHERE sibling.agent_id = ?3 \
-                     AND sibling.runtime_id <> ?1 \
-                     AND sibling.active = 1 \
-                     AND sibling.stopped_at IS NULL \
-                 )",
-                params![runtime_id, now(), runtime.agent_id],
-            )
-            .await
-            .map_err(store_err)?;
+        let ts = now();
+        let tx = self
+            .store
+            .begin_identity_write_txn("agent_runtime_mark_live")
+            .await?;
+        let result = async {
+            let mut before_rows = tx
+                .query(
+                    "SELECT active, stopped_at FROM agent_runtimes WHERE runtime_id = ?1",
+                    params![runtime_id],
+                )
+                .await?;
+            let was_inactive = before_rows
+                .next()
+                .await
+                .map_err(store_err)?
+                .map(|row| -> Result<bool, NexusError> {
+                    Ok(get_opt_int(&row, 0)? != Some(1) || get_opt_int(&row, 1)?.is_some())
+                })
+                .transpose()?
+                .unwrap_or(false);
+            drop(before_rows);
+            let changed = tx
+                .execute(
+                    "UPDATE agent_runtimes SET active = 1, \
+                     presence = CASE WHEN presence IS NULL OR presence = 'offline' THEN 'online' ELSE presence END, \
+                     stopped_at = NULL, \
+                     last_heartbeat = ?2 WHERE runtime_id = ?1 AND NOT EXISTS ( \
+                       SELECT 1 FROM agent_runtimes sibling \
+                       WHERE sibling.agent_id = ?3 \
+                         AND sibling.runtime_id <> ?1 \
+                         AND sibling.active = 1 \
+                         AND sibling.stopped_at IS NULL \
+                     )",
+                    params![runtime_id, ts, runtime.agent_id],
+                )
+                .await?;
+            if changed > 0 && was_inactive {
+                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
+                    &tx,
+                    runtime_id,
+                    ts,
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish_runtime_tx(tx, result).await?;
         self.store.events().session_lifecycle_changed().signal();
         Ok(())
     }
@@ -885,10 +941,27 @@ impl<'a> AgentRuntimes<'a> {
             .await?;
         let result = async {
             if active {
+                let mut before_rows = tx
+                    .query(
+                        "SELECT active, stopped_at FROM agent_runtimes WHERE runtime_id = ?1",
+                        params![runtime_id],
+                    )
+                    .await?;
+                let was_inactive = before_rows
+                    .next()
+                    .await
+                    .map_err(store_err)?
+                    .map(|row| -> Result<bool, NexusError> {
+                        Ok(get_opt_int(&row, 0)? != Some(1) || get_opt_int(&row, 1)?.is_some())
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                drop(before_rows);
                 invalidate_selected(
                     &tx,
                     "agent_id = ?1 AND runtime_id <> ?2 AND active = 1",
                     params![runtime.agent_id.as_str(), runtime_id],
+                    ts,
                 )
                 .await?;
                 tx.execute(
@@ -898,13 +971,22 @@ impl<'a> AgentRuntimes<'a> {
                     params![runtime.agent_id, ts, runtime_id],
                 )
                 .await?;
-                tx.execute(
-                    "UPDATE agent_runtimes SET active = 1, stopped_at = NULL WHERE runtime_id = ?1",
-                    params![runtime_id],
-                )
-                .await?;
+                let updated = tx
+                    .execute(
+                        "UPDATE agent_runtimes SET active = 1, stopped_at = NULL WHERE runtime_id = ?1",
+                        params![runtime_id],
+                    )
+                    .await?;
+                if updated > 0 && was_inactive {
+                    crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
+                        &tx,
+                        runtime_id,
+                        ts,
+                    )
+                    .await?;
+                }
             } else {
-                invalidate_model_owner(&tx, runtime_id).await?;
+                invalidate_model_owner(&tx, runtime_id, ts).await?;
                 tx.execute(
                     "UPDATE agent_runtimes SET active = 0, stopped_at = COALESCE(stopped_at, ?2), \
                  os_pid = NULL, os_pgid = NULL \
@@ -937,7 +1019,7 @@ impl<'a> AgentRuntimes<'a> {
             .begin_identity_write_txn("agent_runtime_stop")
             .await?;
         let result = async {
-            invalidate_model_owner(&tx, runtime_id).await?;
+            invalidate_model_owner(&tx, runtime_id, ts).await?;
             tx.execute(
                 "UPDATE agent_runtimes SET active = 0, presence = 'offline', \
                  stopped_at = COALESCE(stopped_at, ?2), \
@@ -1021,7 +1103,7 @@ impl<'a> AgentRuntimes<'a> {
                 ExpectedRuntimeBinding::Agent(_) => {}
             }
 
-            invalidate_model_owner(&tx, runtime_id).await?;
+            invalidate_model_owner(&tx, runtime_id, ts).await?;
             let changed = tx
                 .execute(
                     "UPDATE agent_runtimes SET active = 0, presence = 'offline', \
@@ -1123,7 +1205,7 @@ impl<'a> AgentRuntimes<'a> {
                 if !runtime_is_stale(&runtime, live.as_ref(), now_ms, ttl_ms) {
                     continue;
                 }
-                invalidate_model_owner(&tx, &runtime_id).await?;
+                invalidate_model_owner(&tx, &runtime_id, now_ms).await?;
                 let changed = tx
                     .execute(
                         "UPDATE agent_runtimes \
@@ -1150,6 +1232,249 @@ impl<'a> AgentRuntimes<'a> {
         Ok(stopped)
     }
 
+    /// Commit native ACP root and transport together before a usable binding or
+    /// success event. The expected capsule is captured before native spawn; the
+    /// runtime snapshot carries the current post-claim observer owner. Split
+    /// compatibility rows are separately fenced projections, not a second root
+    /// authority. Caller retains lifecycle and presence ownership through both
+    /// commits; any false/error must refuse binding and success publication.
+    pub async fn commit_owned_acp_identity(
+        &self,
+        expected: &AgentRuntimeRow,
+        prior: Option<&crate::repos::IdentitySessionRow>,
+        legacy: &crate::types::SessionRow,
+        native_root: &str,
+        used_fresh_fallback: bool,
+    ) -> Result<bool, NexusError> {
+        let split = self.store.has_split_authority();
+        let valid_root = |root: &str| {
+            !root.is_empty()
+                && root.len() <= 1024
+                && !root.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        if !valid_root(native_root)
+            || expected
+                .transport
+                .as_deref()
+                .is_some_and(|value| value != "acp")
+            || legacy.session_id.0 != expected.runtime_id
+            || legacy.agent_id.as_deref() != Some(expected.agent_id.as_str())
+            || legacy.agent.as_deref() != Some(expected.harness.as_str())
+            || legacy.cwd != expected.cwd
+            || legacy
+                .transport
+                .as_deref()
+                .is_some_and(|value| value != "acp")
+            || legacy
+                .harness_session_id
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .is_some_and(|value| {
+                    !valid_root(value) || (!used_fresh_fallback && value != native_root)
+                })
+        {
+            return Ok(false);
+        }
+        if let Some(prior) = prior {
+            if prior.runtime_id != expected.runtime_id
+                || prior.agent_id != expected.agent_id
+                || prior.harness != expected.harness
+                || prior.cwd != expected.cwd
+                || prior.project != legacy.project
+                || prior
+                    .native_resume_key
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .is_some_and(|value| {
+                        !valid_root(value) || (!used_fresh_fallback && value != native_root)
+                    })
+                || matches!((prior.native_resume_key.as_deref().filter(|value| !value.is_empty()),
+                    legacy.harness_session_id.as_deref().filter(|value| !value.is_empty())),
+                    (Some(capsule), Some(row)) if capsule != row)
+            {
+                return Ok(false);
+            }
+        } else if split {
+            // Self-registration has no resurrection capsule. Only the first
+            // managed ACP publication can create one for this rootless row.
+            if expected.transport.is_some()
+                || legacy.transport.is_some()
+                || legacy
+                    .harness_session_id
+                    .as_deref()
+                    .is_some_and(|root| !root.is_empty())
+                || used_fresh_fallback
+            {
+                return Ok(false);
+            }
+        } else if legacy
+            .harness_session_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+            && (expected.transport != legacy.transport || used_fresh_fallback)
+        {
+            // The planner already proved no history for a rootless open.
+            // Keep both transport snapshots aligned until that first commit.
+            return Ok(false);
+        }
+        let tx = self
+            .store
+            .begin_identity_write_txn("owned_acp_identity_publication")
+            .await?;
+        let result = async {
+            // Audit the prior root, never a value written by this publication.
+            if let Some(prior) = prior {
+                if tx.query("SELECT 1 FROM identity_sessions WHERE runtime_id=?1 AND agent_id=?2
+                    AND harness=?3 AND project=?4 AND cwd IS ?5 AND mode=?6
+                    AND native_resume_key IS ?7 AND updated_at=?8", params![
+                        prior.runtime_id.as_str(), prior.agent_id.as_str(), prior.harness.as_str(),
+                        prior.project.as_str(), prior.cwd.as_deref(), prior.mode.as_str(),
+                        prior.native_resume_key.as_deref(), prior.updated_at
+                    ]).await?.next().await.map_err(store_err)?.is_none() { return Ok(false); }
+            }
+            if !split && tx.query(
+                "SELECT 1 FROM sessions WHERE session_id=?1 AND agent_id=?2 AND agent=?3
+                 AND project=?4 AND cwd IS ?5 AND transport IS ?6 AND harness_session_id IS ?7",
+                params![legacy.session_id.0.as_str(), expected.agent_id.as_str(), expected.harness.as_str(),
+                    legacy.project.as_str(), legacy.cwd.as_deref(), legacy.transport.as_deref(),
+                    legacy.harness_session_id.as_deref()]
+            ).await?.next().await.map_err(store_err)?.is_none() { return Ok(false); }
+            if tx.execute("UPDATE agent_runtimes SET transport='acp'
+                 WHERE runtime_id=?1 AND agent_id=?2 AND harness=?3 AND cwd IS ?4
+                   AND transport IS ?5 AND (transport IS NULL OR transport='acp')
+                   AND active=?6 AND stopped_at IS ?7 AND model_observer_token IS ?8
+                   AND model_observer_sequence=?9 AND model_report_revision=?10", params![
+                    expected.runtime_id.as_str(), expected.agent_id.as_str(), expected.harness.as_str(),
+                    expected.cwd.as_deref(), expected.transport.as_deref(), i64::from(expected.active),
+                    expected.stopped_at, expected.model_observer_token.as_deref(),
+                    expected.model_observer_sequence, expected.model_report_revision
+                ]).await? != 1 { return Ok(false); }
+            if let Some(prior) = prior {
+                if tx.execute(
+                    "UPDATE identity_sessions SET native_resume_key=?2,updated_at=?3 WHERE runtime_id=?1",
+                    params![prior.runtime_id.as_str(), native_root, now()]
+                ).await? != 1 { return Ok(false); }
+            } else if split && tx.execute(
+                "INSERT INTO identity_sessions
+                 (runtime_id,agent_id,project,harness,mode,backend,cwd,native_resume_key,client_key,updated_at)
+                 VALUES (?1,?2,?3,?4,'headless','acp',?5,?6,?7,?8)
+                 ON CONFLICT(runtime_id) DO NOTHING",
+                params![expected.runtime_id.as_str(), expected.agent_id.as_str(), legacy.project.as_str(),
+                    expected.harness.as_str(), expected.cwd.as_deref(), native_root,
+                    legacy.client_key.as_deref(), now()]
+            ).await? != 1 { return Ok(false); }
+            // In an unsplit legacy store this projection shares the transaction.
+            if !split && tx.execute(
+                "UPDATE sessions SET harness_session_id=?2 WHERE session_id=?1",
+                params![legacy.session_id.0.as_str(), native_root]
+            ).await? != 1 { return Ok(false); }
+            Ok(true)
+        }.await;
+        if matches!(result, Ok(false)) {
+            tx.rollback(&NexusError::Invalid(
+                "ACP publication provenance changed".into(),
+            ))
+            .await?;
+            Ok(false)
+        } else if finish_model_tx(tx, result).await? {
+            if split {
+                // Separate authorities: the canonical commit is not rolled back by
+                // projection failure. The caller must refuse binding/event admission.
+                let mode = prior.map_or("headless", |capsule| capsule.mode.as_str());
+                self.project_committed_acp_root(expected, legacy, mode, native_root)
+                    .await
+            } else {
+                Ok(true)
+            }
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn committed_acp_identity_matches(
+        &self,
+        expected: &AgentRuntimeRow,
+        legacy: &crate::types::SessionRow,
+        mode: &str,
+        native_root: &str,
+    ) -> Result<bool, NexusError> {
+        let mut rows = self.store.identity_conn().query(
+            "SELECT 1 FROM agent_runtimes r JOIN identity_sessions s ON s.runtime_id=r.runtime_id
+             WHERE r.runtime_id=?1 AND r.agent_id=?2 AND r.harness=?3 AND r.cwd IS ?4
+               AND r.transport='acp' AND r.active=?5 AND r.stopped_at IS ?6
+               AND r.model_observer_token IS ?7 AND r.model_observer_sequence=?8
+               AND r.model_report_revision=?9 AND s.agent_id=?2 AND s.harness=?3
+               AND s.cwd IS ?4 AND s.project=?10 AND s.mode=?11 AND s.native_resume_key=?12",
+            params![expected.runtime_id.as_str(), expected.agent_id.as_str(), expected.harness.as_str(),
+                expected.cwd.as_deref(), i64::from(expected.active), expected.stopped_at,
+                expected.model_observer_token.as_deref(), expected.model_observer_sequence,
+                expected.model_report_revision, legacy.project.as_str(), mode, native_root],
+        ).await.map_err(store_err)?;
+        Ok(rows.next().await.map_err(store_err)?.is_some())
+    }
+
+    /// The lifecycle/presence owner retains those gates across both authorities.
+    /// This is a selected projection, not cross-database atomicity or root authority.
+    /// Never repair by SID alone or compensate the canonical commit on a refusal.
+    async fn project_committed_acp_root(
+        &self,
+        expected: &AgentRuntimeRow,
+        legacy: &crate::types::SessionRow,
+        mode: &str,
+        native_root: &str,
+    ) -> Result<bool, NexusError> {
+        let tx = self
+            .store
+            .begin_write_txn("owned_acp_root_projection")
+            .await?;
+        let result = async {
+            if !self
+                .committed_acp_identity_matches(expected, legacy, mode, native_root)
+                .await?
+            {
+                return Ok(false);
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE sessions SET harness_session_id=?10
+                 WHERE session_id=?1 AND agent_id=?2 AND agent=?3 AND project=?4
+                   AND cwd IS ?5 AND transport IS ?6 AND harness_session_id IS ?7
+                   AND client_key IS ?8 AND created_at=?9",
+                    params![
+                        legacy.session_id.0.as_str(),
+                        expected.agent_id.as_str(),
+                        expected.harness.as_str(),
+                        legacy.project.as_str(),
+                        legacy.cwd.as_deref(),
+                        legacy.transport.as_deref(),
+                        legacy.harness_session_id.as_deref(),
+                        legacy.client_key.as_deref(),
+                        legacy.created_at,
+                        native_root
+                    ],
+                )
+                .await?;
+            if changed != 1
+                || !self
+                    .committed_acp_identity_matches(expected, legacy, mode, native_root)
+                    .await?
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        .await;
+        if matches!(result, Ok(false)) {
+            tx.rollback(&NexusError::Invalid(
+                "ACP root projection ownership changed".into(),
+            ))
+            .await?;
+            Ok(false)
+        } else {
+            finish_model_tx(tx, result).await
+        }
+    }
+
     /// Persist the OS process ids currently owned by this runtime.
     ///
     /// The tuple is generic process identity, not harness-private state. Daemon boot uses it to
@@ -1159,37 +1484,93 @@ impl<'a> AgentRuntimes<'a> {
         runtime_id: &str,
         entry: RuntimeProcessIds,
     ) -> Result<(), NexusError> {
-        let changed = self
+        let ts = now();
+        let tx = self
             .store
-            .identity_conn()
-            .execute(
+            .begin_identity_write_txn("agent_runtime_set_process_ids")
+            .await?;
+        let result = async {
+            let mut before_rows = tx
+                .query(
+                    "SELECT os_pid, os_pgid FROM agent_runtimes WHERE runtime_id = ?1",
+                    params![runtime_id],
+                )
+                .await?;
+            let before = before_rows
+                .next()
+                .await
+                .map_err(store_err)?
+                .map(|row| -> Result<(Option<i64>, Option<i64>), NexusError> {
+                    Ok((get_opt_int(&row, 0)?, get_opt_int(&row, 1)?))
+                })
+                .transpose()?;
+            drop(before_rows);
+            let Some((prev_pid, prev_pgid)) = before else {
+                return Err(NexusError::NotFound(format!("runtime:{runtime_id}")));
+            };
+            let new_pid = i64::from(entry.os_pid);
+            let new_pgid = i64::from(entry.os_pgid);
+            tx.execute(
                 "UPDATE agent_runtimes SET os_pid = ?2, os_pgid = ?3 \
                  WHERE runtime_id = ?1",
-                params![
-                    runtime_id,
-                    i64::from(entry.os_pid),
-                    i64::from(entry.os_pgid)
-                ],
+                params![runtime_id, new_pid, new_pgid],
             )
-            .await
-            .map_err(store_err)?;
-        if changed == 0 {
-            return Err(NexusError::NotFound(format!("runtime:{runtime_id}")));
+            .await?;
+            if prev_pid.is_some() && (prev_pid != Some(new_pid) || prev_pgid != Some(new_pgid)) {
+                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
+                    &tx,
+                    runtime_id,
+                    ts,
+                )
+                .await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        finish_runtime_tx(tx, result).await
     }
 
     /// Clear the runtime's OS process ids after the process group has been verified dead.
     pub async fn clear_process_ids(&self, runtime_id: &str) -> Result<(), NexusError> {
-        self.store
-            .identity_conn()
-            .execute(
+        let ts = now();
+        let tx = self
+            .store
+            .begin_identity_write_txn("agent_runtime_clear_process_ids")
+            .await?;
+        let result = async {
+            let mut before_rows = tx
+                .query(
+                    "SELECT os_pid, os_pgid FROM agent_runtimes WHERE runtime_id = ?1",
+                    params![runtime_id],
+                )
+                .await?;
+            let had_process = before_rows
+                .next()
+                .await
+                .map_err(store_err)?
+                .map(|row| -> Result<bool, NexusError> {
+                    Ok(get_opt_int(&row, 0)?.is_some() || get_opt_int(&row, 1)?.is_some())
+                })
+                .transpose()?
+                .unwrap_or(false);
+            drop(before_rows);
+            tx.execute(
                 "UPDATE agent_runtimes SET os_pid = NULL, os_pgid = NULL WHERE runtime_id = ?1",
                 params![runtime_id],
             )
-            .await
-            .map_err(store_err)?;
-        Ok(())
+            .await?;
+            if had_process {
+                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
+                    &tx,
+                    runtime_id,
+                    ts,
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        finish_runtime_tx(tx, result).await
     }
 
     /// List rows whose durable process ids should be considered for daemon boot reaping.
@@ -1307,6 +1688,70 @@ impl<'a> AgentRuntimes<'a> {
             out.push(row_to_runtime(&row)?);
         }
         Ok(out)
+    }
+
+    /// List live daemon-owned runtimes eligible for startup-revive snapshot capture.
+    /// Includes `not_responding` and `needs_setup` active runtimes so degraded agents stay
+    /// tracked and recoverable across daemon restarts.
+    pub async fn list_live_daemon_owned(&self) -> Result<Vec<AgentRuntimeRow>, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                &format!(
+                    "{SELECT} WHERE active = 1 AND stopped_at IS NULL \
+                     AND presence IN ('online', 'busy', 'not_responding', 'needs_setup') \
+                     AND transport IS NOT NULL \
+                     ORDER BY started_at DESC"
+                ),
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(row_to_runtime(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Return `(runtime_id, agent_id, os_pid)` tuples for all active runtimes with a valid OS
+    /// root PID.
+    pub async fn list_active_runtime_pid_owners(
+        &self,
+    ) -> Result<Vec<(String, String, u32)>, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT runtime_id, agent_id, os_pid FROM agent_runtimes \
+                 WHERE active = 1 AND stopped_at IS NULL AND os_pid IS NOT NULL AND os_pid > 0",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            let runtime_id: String = row.get(0).map_err(store_err)?;
+            let agent_id: String = row.get(1).map_err(store_err)?;
+            let os_pid: i64 = row.get(2).map_err(store_err)?;
+            if let Ok(pid) = u32::try_from(os_pid) {
+                if pid > 0 {
+                    out.push((runtime_id, agent_id, pid));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return `(runtime_id, os_pid)` pairs for all active runtimes with a valid OS root PID.
+    pub async fn list_active_runtime_pids(&self) -> Result<Vec<(String, u32)>, NexusError> {
+        Ok(self
+            .list_active_runtime_pid_owners()
+            .await?
+            .into_iter()
+            .map(|(runtime_id, _agent_id, pid)| (runtime_id, pid))
+            .collect())
     }
 
     async fn query_one(
@@ -1434,6 +1879,15 @@ fn runtime_is_stale(
     now_ms: i64,
     ttl_ms: i64,
 ) -> bool {
+    if matches!(
+        runtime.presence.as_deref(),
+        Some("not_responding") | Some("needs_setup")
+    ) || matches!(
+        live.and_then(|row| row.presence.as_deref()),
+        Some("not_responding") | Some("needs_setup")
+    ) {
+        return false;
+    }
     let effective_heartbeat = runtime
         .last_heartbeat
         .into_iter()
@@ -1670,7 +2124,9 @@ async fn finish_model_tx(
 
 /// Called inside the same identity transaction as the liveness transition. Missing reports on
 /// never-observed rows stay absent. Corrupt JSON with sound revision authority is recoverable.
-async fn invalidate_model_owner(tx: &WriteTxn, id: &str) -> Result<(), NexusError> {
+/// Also advances the runtime's binding epoch so pre-stop `native_queued` receipts cannot resurface
+/// if the same runtime ID is later reactivated with `started_at` preserved.
+async fn invalidate_model_owner(tx: &WriteTxn, id: &str, now_ms: i64) -> Result<(), NexusError> {
     if let Some(state) = model_state(tx, id).await? {
         if state.token.is_some()
             || (state.report.is_none() && (state.revision > 0 || state.has_json))
@@ -1683,6 +2139,7 @@ async fn invalidate_model_owner(tx: &WriteTxn, id: &str) -> Result<(), NexusErro
             }
         }
     }
+    crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(tx, id, now_ms).await?;
     Ok(())
 }
 
@@ -1690,6 +2147,7 @@ async fn invalidate_selected(
     tx: &WriteTxn,
     predicate: &str,
     p: impl libsql::params::IntoParams,
+    now_ms: i64,
 ) -> Result<(), NexusError> {
     let mut rows = tx
         .query(
@@ -1703,7 +2161,7 @@ async fn invalidate_selected(
     }
     drop(rows);
     for id in ids {
-        invalidate_model_owner(tx, &id).await?;
+        invalidate_model_owner(tx, &id, now_ms).await?;
     }
     Ok(())
 }

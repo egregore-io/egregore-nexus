@@ -650,3 +650,272 @@ async fn ws_sink_appends_raw_stream_and_materializes_history() {
         json!({ "type": "text", "text": "streamed" })
     );
 }
+
+#[tokio::test]
+async fn turn_end_error_persists_turn_error_block_before_eviction_for_partial_and_zero_output_turns(
+) {
+    let store = migrated().await;
+    let session = session();
+
+    // 1. Partial-output turn ending with a structured TurnEnd error.
+    let user_id = append_update(
+        &store,
+        &session,
+        AgentUpdateKind::UserInput,
+        json!({ "text": "please run" }),
+    )
+    .await;
+    append_update(
+        &store,
+        &session,
+        AgentUpdateKind::Text,
+        json!({ "text": "starting..." }),
+    )
+    .await;
+    let partial_err_end = append_update(
+        &store,
+        &session,
+        AgentUpdateKind::TurnEnd,
+        json!({
+            "outcome": "error",
+            "reason": "provider_error",
+            "code": -32000,
+            "message": "rate limit exceeded"
+        }),
+    )
+    .await;
+
+    assert!(
+        StreamEvents::new(&store)
+            .since(&session, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "volatile stream_events must be evicted after committing turn_error"
+    );
+    let rows = messages(&store).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].turn_id, format!("turn_{}_{}", session.0, user_id));
+    assert_eq!(rows[0].role, "user");
+    assert_eq!(rows[1].turn_id, format!("turn_{}_{}", session.0, user_id));
+    assert_eq!(rows[1].role, "assistant");
+    assert_eq!(rows[1].status, "final");
+    assert_eq!(
+        content(&rows[1])["blocks"],
+        json!([
+            { "type": "text", "text": "starting..." },
+            {
+                "type": "turn_error",
+                "outcome": "error",
+                "reason": "provider_error",
+                "code": -32000,
+                "message": "rate limit exceeded",
+                "streamEventId": partial_err_end
+            }
+        ])
+    );
+
+    // 2. Zero-output turn ending immediately with a structured TurnEnd error.
+    let zero_err_end = append_update(
+        &store,
+        &session,
+        AgentUpdateKind::TurnEnd,
+        json!({
+            "outcome": "error",
+            "reason": "rejected",
+            "code": -32001,
+            "message": "prompt rejected before output"
+        }),
+    )
+    .await;
+
+    assert!(StreamEvents::new(&store)
+        .since(&session, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let rows = messages(&store).await;
+    assert_eq!(rows.len(), 3);
+    let zero_turn_id = format!("turn_{}_{}", session.0, zero_err_end);
+    let zero_row = rows
+        .iter()
+        .find(|row| row.turn_id == zero_turn_id)
+        .expect("zero-output error turn must persist a finalized assistant row");
+    assert_eq!(zero_row.role, "assistant");
+    assert_eq!(zero_row.status, "final");
+    assert_eq!(
+        content(zero_row)["blocks"],
+        json!([
+            {
+                "type": "turn_error",
+                "outcome": "error",
+                "reason": "rejected",
+                "code": -32001,
+                "message": "prompt rejected before output",
+                "streamEventId": zero_err_end
+            }
+        ])
+    );
+
+    // 3. Normal successful turn remains byte-identical (zero turn_error blocks).
+    let ok_text_id = append_update(
+        &store,
+        &session,
+        AgentUpdateKind::Text,
+        json!({ "text": "all good" }),
+    )
+    .await;
+    append_update(&store, &session, AgentUpdateKind::TurnEnd, json!({})).await;
+    let rows = messages(&store).await;
+    assert_eq!(rows.len(), 4);
+    let ok_turn_id = format!("turn_{}_{}", session.0, ok_text_id);
+    let ok_row = rows
+        .iter()
+        .find(|row| row.turn_id == ok_turn_id)
+        .expect("normal turn must persist a finalized assistant row");
+    assert_eq!(
+        content(ok_row)["blocks"],
+        json!([{ "type": "text", "text": "all good" }])
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_legacy_turn_end_payloads_finalize_as_normal_turns() {
+    let store = migrated().await;
+    let session = session();
+
+    // 1. Malformed JSON in a stored turn_end row must never fail the fold or replay.
+    let t1_text_id = append_update(
+        &store,
+        &session,
+        AgentUpdateKind::Text,
+        json!({ "text": "survived malformed turn_end" }),
+    )
+    .await;
+    let bad_end_id = StreamEvents::new(&store)
+        .append(&session, "turn_end", "{not-valid-json")
+        .await
+        .unwrap();
+    materialize_agent_update(
+        &store,
+        &session,
+        bad_end_id,
+        AgentUpdateKind::TurnEnd,
+        &json!({}),
+    )
+    .await
+    .expect("malformed turn_end payload must not fail materialization");
+
+    assert!(StreamEvents::new(&store)
+        .since(&session, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let rows = messages(&store).await;
+    let t1_turn_id = format!("turn_{}_{}", session.0, t1_text_id);
+    let t1_row = rows
+        .iter()
+        .find(|row| row.turn_id == t1_turn_id)
+        .expect("turn 1 must finalize cleanly despite malformed turn_end JSON");
+    assert_eq!(t1_row.status, "final");
+    assert_eq!(
+        content(t1_row)["blocks"],
+        json!([{ "type": "text", "text": "survived malformed turn_end" }])
+    );
+
+    // 2. Old-format / legacy turn_end payload (extra fields, no outcome="error") finalizes as normal.
+    let t2_text_id = append_update(
+        &store,
+        &session,
+        AgentUpdateKind::Text,
+        json!({ "text": "survived legacy turn_end" }),
+    )
+    .await;
+    let legacy_end_id = StreamEvents::new(&store)
+        .append(
+            &session,
+            "turn_end",
+            r#"{"stopReason":"end_turn","legacyVersion":1,"extra":{"ok":true}}"#,
+        )
+        .await
+        .unwrap();
+    materialize_agent_update(
+        &store,
+        &session,
+        legacy_end_id,
+        AgentUpdateKind::TurnEnd,
+        &json!({}),
+    )
+    .await
+    .expect("legacy turn_end payload must not fail materialization");
+
+    let rows = messages(&store).await;
+    let t2_turn_id = format!("turn_{}_{}", session.0, t2_text_id);
+    let t2_row = rows
+        .iter()
+        .find(|row| row.turn_id == t2_turn_id)
+        .expect("turn 2 must finalize cleanly with legacy turn_end JSON");
+    assert_eq!(t2_row.status, "final");
+    assert_eq!(
+        content(t2_row)["blocks"],
+        json!([{ "type": "text", "text": "survived legacy turn_end" }])
+    );
+}
+
+#[tokio::test]
+async fn unresolved_text_pairing_materializes_without_splitting_text_or_emitting_thinking() {
+    let store = migrated().await;
+    let session = session();
+
+    append_update(
+        &store,
+        &session,
+        AgentUpdateKind::Text,
+        json!({ "text": "AB" }),
+    )
+    .await;
+    let pairing = nexus_harness_claude::native::codec::unresolved_text_pairing_event(
+        "AB",
+        "hook-A",
+        Some("model-A"),
+    );
+    assert_ne!(
+        pairing.kind,
+        AgentUpdateKind::Thinking,
+        "unresolved text pairing must not be emitted as Thinking"
+    );
+    assert!(
+        pairing.data.get("candidateText").is_none(),
+        "unresolved text pairing must be content-free (no candidateText)"
+    );
+    let pairing_stream_id = append_update(&store, &session, pairing.kind, pairing.data).await;
+    append_update(
+        &store,
+        &session,
+        AgentUpdateKind::Text,
+        json!({ "text": "Z" }),
+    )
+    .await;
+    append_update(&store, &session, AgentUpdateKind::TurnEnd, json!({})).await;
+
+    let rows = messages(&store).await;
+    assert_eq!(rows.len(), 1);
+    let materialized = content(&rows[0]);
+    assert_eq!(
+        materialized["blocks"],
+        json!([{ "type": "text", "text": "ABZ" }]),
+        "unresolved pairing must not emit a thinking block or split open text"
+    );
+    assert_eq!(
+        materialized["metadata"]["records"],
+        json!([{
+            "status": "unresolved_text_pairing",
+            "resolution": "ambiguous_equal_text",
+            "candidateOrigins": [
+                { "source": "transcript", "messageId": "model-A" },
+                { "source": "message_display", "messageId": "hook-A" },
+            ],
+            "streamEventId": pairing_stream_id,
+        }])
+    );
+}

@@ -59,6 +59,32 @@ fn claude_resume_reuses_the_requested_cwd_verbatim() {
 }
 
 #[test]
+fn antigravity_external_resume_still_uses_private_session_cwd_and_add_dir() {
+    let spec = harness_launch_spec(
+        &hid("agy"),
+        "a_agy",
+        "s_ext_1",
+        Some("/work/user-repo".to_string()),
+        true,
+    );
+    assert_eq!(
+        spec.cwd,
+        format!("{}/.nexus/agents/a_agy/sessions/s_ext_1", home())
+    );
+    assert!(spec.private_cwd);
+    assert_eq!(
+        spec.extra_args,
+        vec!["--add-dir".to_string(), "/work/user-repo".to_string()]
+    );
+
+    let owned = format!("{}/.nexus/agents/a_agy/sessions/s_ext_1", home());
+    let revived = harness_launch_spec(&hid("agy"), "a_agy", "s_ext_1", Some(owned.clone()), true);
+    assert_eq!(revived.cwd, owned);
+    assert!(!revived.private_cwd);
+    assert!(revived.extra_args.is_empty());
+}
+
+#[test]
 fn other_harnesses_keep_requested_cwd_and_no_extra_args() {
     for harness in [hid("codex"), hid("opencode"), hid("hermes")] {
         let spec = harness_launch_spec(

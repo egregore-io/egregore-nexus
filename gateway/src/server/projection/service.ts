@@ -6,8 +6,53 @@ import {
 } from "../agui/daemonPushRelay.mjs";
 import { getGatewayStore } from "../store/client";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
-import { GatewayProjectionConsumer, type ProjectionFrame } from "./consumer";
+import { getProjectionCursor } from "../store/repos/events";
+import {
+  formatErrorForLog,
+  sanitizeStatusErrorClass,
+  type SafeStatusErrorClass,
+} from "../store/storageErrors";
+import {
+  GatewayProjectionConsumer,
+  type DurableObligationSummary,
+  type ProjectionFrame,
+  type ProjectionSkippedFailure,
+} from "./consumer";
 import type { CanonicalProjectionEvent } from "./apply";
+import {
+  HotCacheConsumerRunner,
+  type HotCacheStore,
+} from "../recording/hotCacheSqlite";
+import { getGatewayHotCache } from "../recording/hotCacheRuntime";
+import {
+  fetchDaemonDurableAgentIds,
+  reconcileDurableAgents,
+  type ReconcileDurableAgentsResult,
+} from "./reconcileMembers";
+
+const PROJECTION_HOTCACHE_LANE = "projection";
+
+const DEFAULT_RETRY_INITIAL_DELAY_MS = 250;
+const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
+const DEFAULT_MAX_PENDING_FRAMES = 256;
+const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
+
+export interface GatewayProjectionStatus {
+  status: "ok" | "degraded";
+  lastError: string | null;
+  since: number | null;
+  throughSeq: number | null;
+  daemonEpoch: string | null;
+  consecutiveFailures: number;
+}
+
+export interface GatewayProjectionDiagnostics {
+  skippedAfterCommit: number;
+  skippedAck: number;
+  skippedFrames: number;
+  pendingAfterCommit: number;
+  lastSkipped: ProjectionSkippedFailure | null;
+}
 
 export interface GatewayProjectionConnection {
   ready: Promise<void>;
@@ -16,40 +61,139 @@ export interface GatewayProjectionConnection {
     onError: (error: unknown) => void;
   }): () => void;
   ackProjection(ack: { daemonEpoch: string; throughSeq: number }): Promise<unknown> | unknown;
+  /** Optional hook to trigger a daemon reconnect/replay from the last acknowledged cursor. */
+  resyncProjections?(): void;
   close(): void;
 }
 
 export interface GatewayProjectionServiceOptions {
   afterReceipt?: (event: CanonicalProjectionEvent) => Promise<unknown>;
+  now?: () => number;
+  /** Initial backoff delay in ms after a storage/transient failure. Default: 250. */
+  retryInitialDelayMs?: number;
+  /** Capped maximum backoff delay in ms. Default: 15000. */
+  retryMaxDelayMs?: number;
+  /** Bounded in-memory queue size while degraded before falling back to daemon resync. Default: 256. */
+  maxPendingFrames?: number;
+  /**
+   * Deprecated: transient afterCommit storage failures are never dropped or ACKed away;
+   * they retain an owned retry obligation until durably admitted.
+   */
+  maxPostCommitRetries?: number;
+  /** Maximum retries for transient transport.ack errors before skipping and settling. Default: 3. */
+  maxAckRetries?: number;
+  /**
+   * Deprecated: uncommitted valid head frames are never discarded on retry exhaustion.
+   * Only proved, durably recorded poison dispositions (quarantineAndSettle) may advance past a frame.
+   */
+  maxFrameRetries?: number;
+  /** Optional HotCacheStore for raw-first non-blocking history-projection cursor consumption. */
+  hotCache?: HotCacheStore;
+  /**
+   * Authoritative daemon durable agent ID reader for startup and periodic member reconciliation.
+   * Wired by `startGatewayProjectionService` in production; omitted in unit tests unless provided.
+   */
+  fetchDurableAgentIds?: () => Promise<Iterable<string>>;
+  /**
+   * Periodic member reconciliation interval in ms when `fetchDurableAgentIds` is configured.
+   * Default: 60000. Set to 0 to run startup reconciliation only.
+   */
+  reconcileIntervalMs?: number;
 }
 
 /** One projection subscription for the Gateway process, independent of browsers and requests. */
 export class GatewayProjectionService {
   private started?: Promise<void>;
   private unsubscribe?: () => void;
-  private chain: Promise<void> = Promise.resolve();
+  private hotCache?: HotCacheStore;
+  private hotCacheConsumer?: HotCacheConsumerRunner;
+  private pumping?: Promise<void>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private reconcileTimer?: ReturnType<typeof setInterval>;
+  private reconcileRunning?: Promise<ReconcileDurableAgentsResult>;
+  private closed = false;
+  private needsResync = false;
+  private hasPendingDurableObligations = false;
+  private startupDrainPending = false;
+  private persistentAfterCommitError: SafeStatusErrorClass | null = null;
+  private persistentAfterCommitSince: number | null = null;
+  private unackedTailError: SafeStatusErrorClass | null = null;
+  private unackedTailSince: number | null = null;
+  private lastSkipped: ProjectionSkippedFailure | null = null;
+  private readonly pendingFrames: ProjectionFrame[] = [];
+  private readonly now: () => number;
+  private readonly retryInitialDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly maxPendingFrames: number;
+  private readonly fetchDurableAgentIds?: () => Promise<Iterable<string>>;
+  private readonly reconcileIntervalMs: number;
+  private readonly state: GatewayProjectionStatus = {
+    status: "ok",
+    lastError: null,
+    since: null,
+    throughSeq: null,
+    daemonEpoch: null,
+    consecutiveFailures: 0,
+  };
 
   constructor(
-    db: Client,
+    private readonly db: Client,
     private readonly connection: GatewayProjectionConnection,
-    changeBus: GatewayChangeBus = gatewayChangeBus,
+    private readonly changeBus: GatewayChangeBus = gatewayChangeBus,
     options: GatewayProjectionServiceOptions = {},
   ) {
+    this.now = options.now ?? Date.now;
+    this.retryInitialDelayMs = Math.max(1, options.retryInitialDelayMs ?? DEFAULT_RETRY_INITIAL_DELAY_MS);
+    this.retryMaxDelayMs = Math.max(
+      this.retryInitialDelayMs,
+      options.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS,
+    );
+    this.maxPendingFrames = Math.max(1, options.maxPendingFrames ?? DEFAULT_MAX_PENDING_FRAMES);
+    this.hotCache = options.hotCache;
+    this.fetchDurableAgentIds = options.fetchDurableAgentIds;
+    this.reconcileIntervalMs = Math.max(0, options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
     this.consumer = new GatewayProjectionConsumer(db, {
       ack: (ack) => Promise.resolve(connection.ackProjection(ack)),
     }, {
       afterCommit: async (event, result) => {
         if (result !== "applied") return;
-        if (event.kind === "message.accepted") await options.afterReceipt?.(event);
-        // Any committed event may cross a daemon epoch and mark runtime descriptors stopped.
-        // This is a canonical reread wake-up only; no raw event/report is broadcast here.
-        changeBus.publish("runtime-snapshots");
-        for (const key of projectionChangeKeys(event)) changeBus.publish(key);
+        try {
+          if (event.kind === "message.accepted") await options.afterReceipt?.(event);
+        } finally {
+          // Any committed event may cross a daemon epoch and mark runtime descriptors stopped.
+          // Always publish canonical reread wake-ups even if afterReceipt throws so Lens/UI never starves.
+          changeBus.publish("runtime-snapshots");
+          // A pre-commit fleet wake can reread the old roster. Reconcile mounted
+          // clients only after the durable canonical deletion is visible.
+          if (event.kind === "identity.removed") changeBus.publish("fleet-roster");
+          for (const key of projectionChangeKeys(event)) changeBus.publish(key);
+        }
+      },
+      now: this.now,
+      maxPostCommitRetries: options.maxPostCommitRetries,
+      maxAckRetries: options.maxAckRetries,
+      onSkippedFailure: (failure) => {
+        this.lastSkipped = failure;
       },
     });
   }
 
   private readonly consumer: GatewayProjectionConsumer;
+
+  status(): GatewayProjectionStatus {
+    return { ...this.state };
+  }
+
+  diagnostics(): GatewayProjectionDiagnostics {
+    const consumerDiag = this.consumer.diagnostics();
+    return {
+      skippedAfterCommit: consumerDiag.skippedAfterCommit,
+      skippedAck: consumerDiag.skippedAck,
+      skippedFrames: 0,
+      pendingAfterCommit: consumerDiag.pendingAfterCommit,
+      lastSkipped: this.lastSkipped ? { ...this.lastSkipped } : null,
+    };
+  }
 
   start(): Promise<void> {
     this.started ??= this.startOnce();
@@ -57,32 +201,402 @@ export class GatewayProjectionService {
   }
 
   private async startOnce(): Promise<void> {
+    try {
+      const cursor = await getProjectionCursor(this.db, "daemon");
+      if (cursor && this.state.daemonEpoch === null) {
+        this.state.daemonEpoch = cursor.daemonEpoch;
+        this.state.throughSeq = cursor.throughSeq;
+      }
+    } catch {
+      // Initial cursor read is informational; live frames will surface storage faults truthfully.
+    }
+    await this.hydrateDurableObligations();
+    if (this.closed) return;
+    if (this.hotCache && !this.hotCache.isClosed) {
+      this.hotCacheConsumer = new HotCacheConsumerRunner({
+        store: this.hotCache,
+        spec: {
+          id: "history-projection",
+          blocking: false,
+          lanes: (laneKey) => laneKey === PROJECTION_HOTCACHE_LANE,
+        },
+        flushIntervalMs: 0,
+        onBatch: async ({ rows }) => {
+          for (const row of rows) {
+            let frame: ProjectionFrame;
+            try {
+              frame = JSON.parse(row.payload.toString("utf8")) as ProjectionFrame;
+            } catch {
+              continue;
+            }
+            this.enqueueFrame(frame);
+          }
+          if (this.pumping) await this.pumping;
+          if (this.pendingFrames.length > 0) {
+            throw new Error(this.state.lastError ?? "projection_error");
+          }
+        },
+      });
+      await this.hotCacheConsumer.start();
+    }
     this.unsubscribe = this.connection.subscribeProjections({
       onFrame: (frame) => {
-        this.chain = this.chain
-          .then(() => this.consumer.handleFrame(frame))
-          .catch((error) => {
-            // Keep later frames serviceable. Malformed domain events are quarantined by the
-            // consumer; this catch is for transport/store failures that should reconnect.
-            process.stderr.write(`Gateway projection consumer error: ${String(error)}\n`);
+        if (this.hotCache && !this.hotCache.isClosed) {
+          const eventId = frame.t === "projection" ? frame.event?.eventId : undefined;
+          const seq = frame.t === "projection" ? frame.event?.seq : undefined;
+          const rawId = eventId ?? `proj_${seq ?? this.now()}`;
+          this.hotCache.append({
+            laneKey: PROJECTION_HOTCACHE_LANE,
+            eventKind: frame.t === "projection" ? (frame.event?.kind ?? "projection") : "projection.gap",
+            invocationId: rawId.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 128),
+            payload: frame,
           });
+          return;
+        }
+        this.enqueueFrame(frame);
       },
       onError: (error) => {
-        process.stderr.write(`Gateway projection transport error: ${String(error)}\n`);
+        const diagnostic = formatErrorForLog(error, {
+          component: "projection",
+          operation: "transport",
+          fallbackClass: "projection_error",
+        });
+        process.stderr.write(`[gateway:projection] transport error: ${diagnostic}\n`);
       },
     });
     await this.connection.ready;
+    if (!this.closed && this.startupDrainPending) {
+      await this.runStartupDurableDrain();
+    }
+    if (!this.closed && this.fetchDurableAgentIds) {
+      await this.reconcileMembersNow();
+      if (!this.closed && this.reconcileIntervalMs > 0) {
+        this.reconcileTimer = setInterval(() => {
+          if (!this.closed) {
+            void this.reconcileMembersNow();
+          }
+        }, this.reconcileIntervalMs);
+        this.reconcileTimer.unref?.();
+      }
+    }
+  }
+
+  /** Reconcile projected identities against the daemon's authoritative durable agents. */
+  async reconcileMembersNow(): Promise<ReconcileDurableAgentsResult> {
+    if (!this.fetchDurableAgentIds || this.closed) {
+      return { status: "aborted", droppedAgentIds: [] };
+    }
+    if (this.reconcileRunning) {
+      return this.reconcileRunning;
+    }
+    const run = this.executeReconcileMembers().finally(() => {
+      if (this.reconcileRunning === run) {
+        this.reconcileRunning = undefined;
+      }
+    });
+    this.reconcileRunning = run;
+    return run;
+  }
+
+  private async executeReconcileMembers(): Promise<ReconcileDurableAgentsResult> {
+    if (!this.fetchDurableAgentIds || this.closed) {
+      return { status: "aborted", droppedAgentIds: [] };
+    }
+    const result = await reconcileDurableAgents(this.db, this.fetchDurableAgentIds, {
+      now: this.now,
+      shouldAbort: () => this.closed,
+    });
+    if (!this.closed && result.status === "ok" && result.droppedAgentIds.length > 0) {
+      this.changeBus.publish("runtime-snapshots");
+      this.changeBus.publish("fleet-roster");
+      this.changeBus.publish("runtimes");
+      for (const agentId of result.droppedAgentIds) {
+        this.changeBus.publish(`agent-runtimes:${agentId}`);
+      }
+    }
+    return result;
+  }
+
+  private async hydrateDurableObligations(): Promise<void> {
+    try {
+      const summary = await this.consumer.syncDurableObligations();
+      this.applyDurableSummary(summary);
+      if (summary.pendingCount > 0 || summary.failedCount > 0) {
+        this.startupDrainPending = true;
+      }
+    } catch (error) {
+      // If SQLite is transiently unavailable at startup, mark degraded and ensure we still
+      // attempt durable obligation recovery once storage clears.
+      this.hasPendingDurableObligations = true;
+      this.startupDrainPending = true;
+      this.state.status = "degraded";
+      this.state.lastError = sanitizeStatusErrorClass(error, "projection_error");
+      this.state.since ??= this.now();
+      this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
+    }
+  }
+
+  private async runStartupDurableDrain(): Promise<void> {
+    if (this.pumping) {
+      await this.pumping;
+    }
+    if (this.closed || !this.startupDrainPending) return;
+    this.startupDrainPending = false;
+    const run = this.executeStartupDurableDrain().finally(() => {
+      if (this.pumping === run) this.pumping = undefined;
+      if (
+        !this.closed
+        && !this.retryTimer
+        && (this.pendingFrames.length > 0 || this.hasPendingDurableObligations)
+      ) {
+        this.kickPump();
+      }
+    });
+    this.pumping = run;
+    await run;
+  }
+
+  private async executeStartupDurableDrain(): Promise<void> {
+    try {
+      const summary = await this.consumer.drainDurableObligations({
+        includeFailed: true,
+        shouldStop: () => this.closed,
+      });
+      this.applyDurableSummary(summary);
+    } catch (error) {
+      this.hasPendingDurableObligations = true;
+      this.enterDegradedBackoff(error, "durableAfterCommit", undefined);
+    }
+  }
+
+  private applyDurableSummary(summary: DurableObligationSummary): void {
+    this.hasPendingDurableObligations = summary.pendingCount > 0;
+    if (summary.failedCount > 0) {
+      this.persistentAfterCommitError = summary.lastFailedErrorClass ?? "projection_error";
+      this.persistentAfterCommitSince ??= summary.lastFailedAt ?? this.now();
+    } else {
+      this.persistentAfterCommitError = null;
+      this.persistentAfterCommitSince = null;
+    }
+    this.reconcileStatus();
+  }
+
+  private reconcileStatus(): void {
+    if (this.hasPendingDurableObligations) {
+      this.state.status = "degraded";
+      this.state.lastError ??= "projection_error";
+      this.state.since ??= this.now();
+      this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
+    } else if (this.persistentAfterCommitError !== null) {
+      this.state.status = "degraded";
+      this.state.lastError = this.persistentAfterCommitError;
+      this.state.since = this.persistentAfterCommitSince;
+      this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
+    } else if (this.unackedTailError !== null) {
+      this.state.status = "degraded";
+      this.state.lastError = this.unackedTailError;
+      this.state.since = this.unackedTailSince;
+      this.state.consecutiveFailures = Math.max(1, this.state.consecutiveFailures);
+    } else if (this.state.status !== "ok" || this.state.consecutiveFailures > 0) {
+      this.state.status = "ok";
+      this.state.lastError = null;
+      this.state.since = null;
+      this.state.consecutiveFailures = 0;
+    }
+  }
+
+  private enterDegradedBackoff(
+    error: unknown,
+    entityId: string | undefined,
+    seq: number | undefined,
+  ): void {
+    const errorClass = sanitizeStatusErrorClass(error, "projection_error");
+    this.state.status = "degraded";
+    this.state.lastError = errorClass;
+    this.state.since ??= this.now();
+    this.state.consecutiveFailures += 1;
+    const diagnostic = formatErrorForLog(error, {
+      component: "projection",
+      operation: "handleFrame",
+      entityId,
+      seq,
+      fallbackClass: "projection_error",
+    });
+    process.stderr.write(
+      `[gateway:projection] degraded (attempt ${this.state.consecutiveFailures}): ${diagnostic}\n`,
+    );
+    if (this.closed) return;
+    const exponent = Math.min(this.state.consecutiveFailures - 1, 20);
+    const delay = Math.min(
+      this.retryInitialDelayMs * (2 ** exponent),
+      this.retryMaxDelayMs,
+    );
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      if (!this.closed) this.kickPump();
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+
+  private enqueueFrame(frame: ProjectionFrame): void {
+    if (this.closed) return;
+    if (frame.t === "projection" && isQueuedExactDuplicate(this.pendingFrames, frame.event)) {
+      return;
+    }
+    // Once we have dropped a frame due to bounded queue overflow, do not append later frames
+    // behind the hole; drain the contiguous prefix then trigger daemon resync.
+    if (this.needsResync) return;
+    if (this.pendingFrames.length >= this.maxPendingFrames) {
+      this.needsResync = true;
+      return;
+    }
+    this.pendingFrames.push(frame);
+    if (!this.pumping && !this.retryTimer) {
+      this.kickPump();
+    }
+  }
+
+  private kickPump(): void {
+    if (
+      this.closed
+      || this.pumping
+      || this.retryTimer
+      || (this.pendingFrames.length === 0 && !this.hasPendingDurableObligations)
+    ) {
+      return;
+    }
+    const run = this.pump().finally(() => {
+      if (this.pumping === run) this.pumping = undefined;
+      if (
+        !this.closed
+        && !this.retryTimer
+        && (this.pendingFrames.length > 0 || this.hasPendingDurableObligations)
+      ) {
+        this.kickPump();
+      }
+    });
+    this.pumping = run;
+  }
+
+  private async pump(): Promise<void> {
+    if (this.hasPendingDurableObligations) {
+      if (this.closed && this.state.status === "degraded") return;
+      try {
+        const summary = await this.consumer.drainDurableObligations({
+          includeFailed: false,
+          shouldStop: () => this.closed,
+        });
+        this.applyDurableSummary(summary);
+      } catch (error) {
+        this.enterDegradedBackoff(error, "durableAfterCommit", undefined);
+        return;
+      }
+    }
+    while (this.pendingFrames.length > 0) {
+      if (this.closed && this.state.status === "degraded") return;
+      const frame = this.pendingFrames[0]!;
+      try {
+        await this.consumer.prepareDescriptorBurst(this.pendingFrames);
+        const result = await this.consumer.handleFrame(frame);
+        this.pendingFrames.shift();
+        if (result.daemonEpoch !== undefined && result.throughSeq !== undefined) {
+          if (this.state.daemonEpoch === result.daemonEpoch) {
+            this.state.throughSeq = Math.max(
+              this.state.throughSeq ?? result.throughSeq,
+              result.throughSeq,
+            );
+          } else {
+            this.state.daemonEpoch = result.daemonEpoch;
+            this.state.throughSeq = result.throughSeq;
+          }
+        }
+        if (result.afterCommitSkipped) {
+          this.persistentAfterCommitError = result.afterCommitErrorClass ?? "projection_error";
+          this.persistentAfterCommitSince ??= this.now();
+        } else if (this.persistentAfterCommitError !== null) {
+          const summary = await this.consumer.syncDurableObligations();
+          this.hasPendingDurableObligations = summary.pendingCount > 0;
+          if (summary.failedCount === 0) {
+            this.persistentAfterCommitError = null;
+            this.persistentAfterCommitSince = null;
+          } else {
+            this.persistentAfterCommitError =
+              summary.lastFailedErrorClass ?? this.persistentAfterCommitError;
+          }
+        }
+        if (result.ackSkipped) {
+          this.unackedTailError = result.ackErrorClass ?? "projection_error";
+          this.unackedTailSince ??= this.now();
+        } else if (result.outcome !== "gap") {
+          // Daemon ACK is cumulative throughSeq: a later successful ACK supersedes earlier ACK skips.
+          this.unackedTailError = null;
+          this.unackedTailSince = null;
+        }
+        this.reconcileStatus();
+      } catch (error) {
+        // NEVER discard an uncommitted or unsettled head frame on a thrown error.
+        // Only a proved, durably recorded poison disposition (quarantineAndSettle) inside
+        // consumer.handleFrame may advance past an event; preserve pendingFrames[0] with
+        // bounded backoff and visible degraded status until storage/transport recovers.
+        const entityId = frame.t === "projection" ? frame.event?.eventId : "gap";
+        const seq = frame.t === "projection" ? frame.event?.seq : undefined;
+        this.enterDegradedBackoff(error, entityId, seq);
+        return;
+      }
+    }
+    if (!this.closed && this.needsResync) {
+      this.needsResync = false;
+      this.connection.resyncProjections?.();
+    }
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+    }
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    await this.chain;
+    if (this.hotCacheConsumer) {
+      await this.hotCacheConsumer.stop().catch(() => undefined);
+      this.hotCacheConsumer = undefined;
+    }
+    await Promise.allSettled([this.pumping, this.reconcileRunning]);
   }
 }
 
+function isQueuedExactDuplicate(
+  queue: readonly ProjectionFrame[],
+  event: CanonicalProjectionEvent,
+): boolean {
+  if (!event || typeof event !== "object") return false;
+  for (const queued of queue) {
+    if (
+      queued.t === "projection"
+      && queued.event?.daemonEpoch === event.daemonEpoch
+      && queued.event?.seq === event.seq
+      && queued.event?.eventId === event.eventId
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function projectionChangeKeys(event: CanonicalProjectionEvent): string[] {
-  if (["runtime.upserted", "runtime.stopped", "presence.changed"].includes(event.kind)) {
+  if (event.kind === "identity.metadata.updated") {
+    if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return [];
+    const payload = event.payload as Record<string, unknown>;
+    const keys = ["agent-metadata", "fleet-roster"];
+    addKey(keys, "agent-metadata", payload.agentId);
+    return [...new Set(keys)];
+  }
+  if (["runtime.upserted", "runtime.stopped", "presence.changed", "runtime.subagents.changed", "runtime.supervision.changed"].includes(event.kind)) {
     if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return [];
     const payload = event.payload as Record<string, unknown>;
     const keys = ["runtimes"];
@@ -112,6 +626,17 @@ function addKey(keys: string[], prefix: string, value: unknown): void {
 }
 
 let processService: Promise<GatewayProjectionService | undefined> | undefined;
+let activeService: GatewayProjectionService | undefined;
+
+/** Read-only status for the process-local projection consumer, if started. */
+export function gatewayProjectionStatus(): GatewayProjectionStatus | undefined {
+  return activeService?.status();
+}
+
+/** Trigger an immediate best-effort member reconciliation on the active process service. */
+export async function reconcileGatewayProjectionMembers(): Promise<void> {
+  await activeService?.reconcileMembersNow();
+}
 
 /** Start the process singleton when the local daemon stream endpoint is installed. */
 export function startGatewayProjectionService(
@@ -124,6 +649,7 @@ export function startGatewayProjectionService(
 export async function stopGatewayProjectionService(): Promise<void> {
   const service = await processService;
   processService = undefined;
+  activeService = undefined;
   await service?.close();
 }
 
@@ -136,14 +662,21 @@ async function startProcessService(
     ready: connection.ready,
     subscribeProjections: (handlers) => connection.subscribeProjections!(handlers),
     ackProjection: (ack) => connection.ackProjection!(ack),
+    resyncProjections: () => connection.resyncProjections?.(),
     close: () => undefined,
   };
+  const hotCache = options.hotCache ?? getGatewayHotCache();
   const service = new GatewayProjectionService(
     await getGatewayStore(),
     projectionConnection,
     gatewayChangeBus,
-    options,
+    {
+      fetchDurableAgentIds: () => fetchDaemonDurableAgentIds(),
+      ...options,
+      ...(hotCache ? { hotCache } : {}),
+    },
   );
+  activeService = service;
   await service.start();
   return service;
 }

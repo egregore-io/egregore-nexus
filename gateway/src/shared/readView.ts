@@ -8,9 +8,16 @@ export interface MemberRow {
   tier?: string;
   presence: string;
   currentWork?: string;
+  /** True when projected from a linked peer Gateway (kind `trusted.agent`, name `name@node`). */
+  remote?: boolean;
+  /** Home node of a remote member. */
+  node?: string;
+  /** Unqualified name on the home node of a remote member. */
+  remoteName?: string;
 }
 
 export interface ThreadRow {
+  threadId?: string;
   name: string;
   topic?: string;
   description?: string;

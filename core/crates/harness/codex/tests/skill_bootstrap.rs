@@ -1,5 +1,7 @@
 use nexus_agent::adapter::bootstrap::SKIP_ENV_LOCK;
-use nexus_harness_codex::skill::{install, SKILL_MD};
+use nexus_harness_codex::skill::{
+    install, launch_hooks_for_cwd, prune_legacy_global_nexus_session_start_hook, SKILL_MD,
+};
 
 const SKIP_ENV: &[&str] = &[
     "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL",
@@ -161,16 +163,35 @@ fn codex_install_writes_session_start_hook_script_and_skill() {
 
     install(dir.to_str().unwrap());
 
-    let hooks = nexus_harness_codex::skill::launch_hooks()
-        .unwrap()
-        .to_string();
+    let hooks_val = launch_hooks_for_cwd(dir.to_str().unwrap()).unwrap();
+    let hooks = hooks_val.to_string();
+    let expected_script = std::fs::canonicalize(dir.join(".nexus/bootstrap-register.sh"))
+        .unwrap_or_else(|_| dir.join(".nexus/bootstrap-register.sh"));
+    let expected_cmd = format!(
+        "[ ! -x '{}' ] || '{}'",
+        expected_script.display(),
+        expected_script.display()
+    );
     assert!(!dir.join(".codex/hooks.json").exists());
     assert!(hooks.contains("\"SessionStart\""));
     assert!(hooks.contains("startup|resume"));
-    assert!(hooks.contains("./.nexus/bootstrap-register.sh"));
+    assert_eq!(
+        hooks_val["SessionStart"][0]["hooks"][0]["command"],
+        expected_cmd
+    );
+    assert!(!hooks.contains("./.nexus/bootstrap-register.sh"));
 
     let script = dir.join(".nexus/bootstrap-register.sh");
     assert!(script.exists(), "bootstrap script should be written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "bootstrap script should be executable (0755)"
+        );
+    }
     let script_body = std::fs::read_to_string(&script).unwrap();
     assert!(script_body.contains("NEXUS_CLI"));
     assert!(script_body.contains("\"$NEXUS_CLI\" register"));
@@ -225,5 +246,279 @@ fn hook_install_can_be_skipped_without_skipping_skill() {
     assert!(!dir.join(".codex/hooks.json").exists());
     assert!(dir.join(".codex/skills/nexus-bus/SKILL.md").exists());
     assert_bus_launcher(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launch_hooks_for_cwd_emits_quoted_absolute_path_and_never_creates_hooks_json() {
+    let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::clear();
+
+    let space_cwd = "/tmp/work dir";
+    let space_hooks = launch_hooks_for_cwd(space_cwd).unwrap();
+    let space_cmd = space_hooks["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(!space_cmd.contains("./.nexus/bootstrap-register.sh"));
+    assert_eq!(
+        space_cmd,
+        "[ ! -x '/tmp/work dir/.nexus/bootstrap-register.sh' ] || '/tmp/work dir/.nexus/bootstrap-register.sh'"
+    );
+    assert!(!std::path::Path::new(space_cwd).join(".codex/hooks.json").exists());
+
+    let quote_cwd = "/tmp/o'neil/work dir";
+    let quote_hooks = launch_hooks_for_cwd(quote_cwd).unwrap();
+    let quote_cmd = quote_hooks["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(!quote_cmd.contains("./.nexus/bootstrap-register.sh"));
+    assert_eq!(
+        quote_cmd,
+        "[ ! -x '/tmp/o'\"'\"'neil/work dir/.nexus/bootstrap-register.sh' ] || '/tmp/o'\"'\"'neil/work dir/.nexus/bootstrap-register.sh'"
+    );
+    assert!(!std::path::Path::new(quote_cwd).join(".codex/hooks.json").exists());
+}
+
+#[test]
+fn prune_legacy_global_nexus_session_start_hook_removes_only_legacy_entries() {
+    let dir = temp_dir("prune-mixed");
+    let hooks_path = dir.join("hooks.json");
+    let initial = serde_json::json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "startup|resume",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "./.nexus/bootstrap-register.sh",
+                            "statusMessage": "Registering Nexus session"
+                        }
+                    ]
+                },
+                {
+                    "matcher": "startup",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "./.nexus/bootstrap-register.sh",
+                            "statusMessage": "Registering Nexus session"
+                        },
+                        {
+                            "type": "command",
+                            "command": "echo keep-custom"
+                        }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "echo post-tool"
+                        }
+                    ]
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "echo stop-hook"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    std::fs::write(&hooks_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    assert!(prune_legacy_global_nexus_session_start_hook(&dir));
+    let updated_raw = std::fs::read(&hooks_path).unwrap();
+    let updated: serde_json::Value = serde_json::from_slice(&updated_raw).unwrap();
+
+    let session_start = updated["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(session_start.len(), 1);
+    assert_eq!(session_start[0]["matcher"], "startup");
+    assert_eq!(session_start[0]["hooks"].as_array().unwrap().len(), 1);
+    assert_eq!(session_start[0]["hooks"][0]["command"], "echo keep-custom");
+    assert_eq!(updated["hooks"]["PostToolUse"], initial["hooks"]["PostToolUse"]);
+    assert_eq!(updated["hooks"]["Stop"], initial["hooks"]["Stop"]);
+
+    // Second call is an idempotent no-op and does not rewrite the file.
+    assert!(!prune_legacy_global_nexus_session_start_hook(&dir));
+    assert_eq!(std::fs::read(&hooks_path).unwrap(), updated_raw);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_legacy_global_nexus_session_start_hook_handles_empty_missing_and_invalid() {
+    let dir = temp_dir("prune-edge");
+    assert!(!prune_legacy_global_nexus_session_start_hook(&dir));
+    assert!(!dir.join("hooks.json").exists());
+
+    let hooks_path = dir.join("hooks.json");
+    let invalid = b"{not valid json\n";
+    std::fs::write(&hooks_path, invalid).unwrap();
+    assert!(!prune_legacy_global_nexus_session_start_hook(&dir));
+    assert_eq!(std::fs::read(&hooks_path).unwrap(), invalid);
+
+    let only_legacy = serde_json::json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "startup|resume",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "./.nexus/bootstrap-register.sh",
+                            "statusMessage": "Registering Nexus session"
+                        }
+                    ]
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "echo keep-stop"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        &hooks_path,
+        serde_json::to_string_pretty(&only_legacy).unwrap(),
+    )
+    .unwrap();
+    assert!(prune_legacy_global_nexus_session_start_hook(&dir));
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+    assert!(after["hooks"].get("SessionStart").is_none());
+    assert_eq!(after["hooks"]["Stop"], only_legacy["hooks"]["Stop"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_legacy_global_nexus_session_start_hook_preserves_0600_mode_and_other_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("prune-mode-0600");
+    let hooks_path = dir.join("hooks.json");
+    let initial = serde_json::json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "startup|resume",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "./.nexus/bootstrap-register.sh",
+                            "statusMessage": "Registering Nexus session"
+                        }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "echo keep-post-tool"
+                        }
+                    ]
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "echo keep-stop"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    std::fs::write(&hooks_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+    std::fs::set_permissions(&hooks_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(prune_legacy_global_nexus_session_start_hook(&dir));
+    assert_eq!(
+        std::fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "pruning hooks.json must preserve restrictive 0600 mode"
+    );
+
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
+    assert!(updated["hooks"].get("SessionStart").is_none());
+    assert_eq!(updated["hooks"]["PostToolUse"], initial["hooks"]["PostToolUse"]);
+    assert_eq!(updated["hooks"]["Stop"], initial["hooks"]["Stop"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_legacy_global_nexus_session_start_hook_refuses_symlink_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("prune-symlink");
+    let target_path = dir.join("real-hooks.json");
+    let hooks_path = dir.join("hooks.json");
+    let initial = serde_json::json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "startup|resume",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "./.nexus/bootstrap-register.sh",
+                            "statusMessage": "Registering Nexus session"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let initial_bytes = serde_json::to_vec_pretty(&initial).unwrap();
+    std::fs::write(&target_path, &initial_bytes).unwrap();
+    std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target_path, &hooks_path).unwrap();
+
+    assert!(
+        !prune_legacy_global_nexus_session_start_hook(&dir),
+        "must refuse to prune or replace a symlinked hooks.json"
+    );
+    assert!(
+        std::fs::symlink_metadata(&hooks_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink at hooks.json must stay intact"
+    );
+    assert_eq!(
+        std::fs::read(&target_path).unwrap(),
+        initial_bytes,
+        "symlink target file must remain unmodified"
+    );
+    assert_eq!(
+        std::fs::metadata(&target_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

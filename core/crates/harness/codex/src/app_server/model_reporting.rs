@@ -77,3 +77,39 @@ pub(super) fn decode_configured(result: &Value, root: &str) -> Option<ModelEvide
         invalid()
     })
 }
+
+/// Read only loaded-thread configuration. Persisted unloaded metadata and
+/// turn/start request echoes cannot establish the current configured model.
+pub(super) fn decode_configured_readback(
+    result: &Value,
+    root: &str,
+) -> Option<(ModelObservation, Option<String>)> {
+    let thread = result.get("thread")?;
+    if thread.get("id")?.as_str()? != root
+        || !matches!(thread.pointer("/status/type")?.as_str()?, "idle" | "active")
+    {
+        return None;
+    }
+    let provider = match thread.get("modelProvider") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(provider)) => Some(provider.clone()),
+        Some(_) => return None,
+    };
+    let effort = match thread.get("reasoningEffort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(effort)) if !effort.trim().is_empty() => Some(effort.clone()),
+        Some(_) => return None,
+    };
+    let observation = ModelObservation {
+        model_id: thread.get("model")?.as_str()?.into(),
+        provider_id: provider,
+        source: ModelObservationSource::new(super::model_switch::READBACK_SOURCE).unwrap(),
+        observed_at: nexus_common::now(),
+        native_session_id: Some(root.into()),
+        native_turn_id: None,
+        native_message_id: None,
+        native_reported_at: None,
+    };
+    observation.validate().ok()?;
+    Some((observation, effort))
+}

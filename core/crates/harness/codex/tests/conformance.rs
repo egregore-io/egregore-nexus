@@ -56,3 +56,12 @@ fn codex_rejects_unmapped_slash_commands() {
         }
     );
 }
+
+#[test]
+fn typed_model_selection_maps_to_native_configuration() {
+    let command = SlashCommand::parse("/model provider/Next").unwrap();
+    assert_eq!(
+        CodexHarness.translate_slash_command(&command).unwrap(),
+        SlashCommandAction::QueueModelSwitch,
+    );
+}

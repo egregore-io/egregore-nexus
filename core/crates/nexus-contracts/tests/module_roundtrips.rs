@@ -404,6 +404,8 @@ mod agents {
             stopped_at: None,
             last_heartbeat: Some(11),
             model_report: None,
+            supervision_report: None,
+            subagents: Vec::new(),
         }
     }
 
@@ -631,8 +633,24 @@ mod enums {
         );
         assert_eq!(serde_json::to_string(&Presence::Busy).unwrap(), r#""busy""#);
         assert_eq!(
+            serde_json::to_string(&Presence::NeedsSetup).unwrap(),
+            r#""needs_setup""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Presence::NotResponding).unwrap(),
+            r#""not_responding""#
+        );
+        assert_eq!(
             serde_json::to_string(&Presence::Offline).unwrap(),
             r#""offline""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Presence::NeedsSetup).unwrap(),
+            r#""needs_setup""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Presence::NotResponding).unwrap(),
+            r#""not_responding""#
         );
 
         assert_eq!(
@@ -658,6 +676,10 @@ mod enums {
     fn enums_roundtrip() {
         let p: Presence = serde_json::from_str(r#""busy""#).unwrap();
         assert_eq!(p, Presence::Busy);
+        let ns: Presence = serde_json::from_str(r#""needs_setup""#).unwrap();
+        assert_eq!(ns, Presence::NeedsSetup);
+        let nr: Presence = serde_json::from_str(r#""not_responding""#).unwrap();
+        assert_eq!(nr, Presence::NotResponding);
         let d: DeliveryState = serde_json::from_str(r#""notified""#).unwrap();
         assert_eq!(d, DeliveryState::Notified);
     }
@@ -1262,6 +1284,7 @@ mod register {
                 current_work: Some("auth refactor".into()),
                 lifecycle_state: None,
                 dead_reason: None,
+                subagents: Vec::new(),
             }],
         };
         let json = serde_json::to_value(&list).unwrap();
@@ -1790,6 +1813,7 @@ mod threads {
     fn thread_list_and_members_roundtrip() {
         let list = ThreadListResponse {
             threads: vec![ThreadSummary {
+                thread_id: Some("t_backend".into()),
                 name: "backend".into(),
                 topic: Some("backend work".into()),
                 description: Some("daemon and store coordination".into()),
@@ -1831,8 +1855,21 @@ mod threads {
         assert_eq!(serde_json::to_value(&a).unwrap()["name"], "backend");
         let d = DeleteThreadRequest {
             name: "backend".into(),
+            expected_thread_id: None,
         };
-        assert_eq!(serde_json::to_value(&d).unwrap()["name"], "backend");
+        let dj = serde_json::to_value(&d).unwrap();
+        assert_eq!(dj["name"], "backend");
+        assert!(dj.get("expectedThreadId").is_none());
+        let d_fenced = DeleteThreadRequest {
+            name: "backend".into(),
+            expected_thread_id: Some("t_backend".into()),
+        };
+        let dfj = serde_json::to_value(&d_fenced).unwrap();
+        assert_eq!(dfj["expectedThreadId"], "t_backend");
+        assert_eq!(
+            serde_json::from_value::<DeleteThreadRequest>(dfj).unwrap(),
+            d_fenced
+        );
         let r = RenameThreadRequest {
             name: "backend".into(),
             new_name: "research".into(),
@@ -1917,6 +1954,47 @@ mod prompt {
         );
         check::<nexus_contracts::InterruptResponse>(serde_json::json!({"interrupted":true}));
         check::<nexus_contracts::CompactResponse>(serde_json::json!({"started":true}));
+    }
+
+    #[test]
+    fn interrupt_response_held_and_reason_roundtrip() {
+        let idle = nexus_contracts::InterruptResponse {
+            interrupted: false,
+            held: Some(true),
+            reason: Some("idle".into()),
+            session_id: Some(nexus_contracts::SessionId("s_1".into())),
+        };
+        let idle_json = serde_json::to_value(&idle).unwrap();
+        assert_eq!(idle_json["interrupted"], false);
+        assert_eq!(idle_json["held"], true);
+        assert_eq!(idle_json["reason"], "idle");
+        assert_eq!(idle_json["sessionId"], "s_1");
+        let decoded: nexus_contracts::InterruptResponse =
+            serde_json::from_value(idle_json).unwrap();
+        assert_eq!(decoded, idle);
+
+        let cooldown = nexus_contracts::InterruptResponse {
+            interrupted: false,
+            held: Some(true),
+            reason: Some("repeat_cooldown".into()),
+            session_id: None,
+        };
+        let cooldown_json = serde_json::to_value(&cooldown).unwrap();
+        assert_eq!(cooldown_json["held"], true);
+        assert_eq!(cooldown_json["reason"], "repeat_cooldown");
+        assert!(cooldown_json.get("sessionId").is_none());
+        let decoded_cooldown: nexus_contracts::InterruptResponse =
+            serde_json::from_value(cooldown_json).unwrap();
+        assert_eq!(decoded_cooldown, cooldown);
+
+        // Legacy payload without held/reason still decodes cleanly and omits them on serialize.
+        let legacy: nexus_contracts::InterruptResponse =
+            serde_json::from_value(serde_json::json!({"interrupted": true})).unwrap();
+        assert_eq!(legacy.held, None);
+        assert_eq!(legacy.reason, None);
+        let legacy_out = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_out.get("held").is_none());
+        assert!(legacy_out.get("reason").is_none());
     }
 
     #[test]

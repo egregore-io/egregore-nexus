@@ -355,19 +355,11 @@ fn admin_revival_through_command_worker_fits_two_mib_stack() {
 }
 
 #[test]
-fn tmux_revival_through_command_worker_fits_two_mib_stack() {
-    if !Command::new("tmux")
-        .arg("-V")
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        eprintln!("tmux worker regression not exercised: tmux is unavailable");
-        return;
-    }
+fn mux_revival_through_command_worker_fits_two_mib_stack() {
     worker_stack_case(
-        "tmux_revival_through_command_worker_fits_two_mib_stack",
+        "mux_revival_through_command_worker_fits_two_mib_stack",
         nexus_store::command_kinds::harness::LAUNCH,
-        "tmux",
+        "mux",
     );
 }
 

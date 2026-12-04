@@ -108,6 +108,44 @@ impl<'a> DeliveryObligations<'a> {
         )).await
     }
 
+    /// Fence a native write in the durable identity store before the external call.
+    pub(crate) async fn mark_injecting(
+        &self,
+        ids_json: &str,
+        runtime: &str,
+        agent: Option<&str>,
+    ) -> Result<(), NexusError> {
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_injecting",
+                "UPDATE delivery_obligations SET state = 'injecting', recipient_runtime_id = ?2,
+                 updated_at = ?4, attempt = attempt + 1
+             WHERE message_id IN (SELECT value FROM json_each(?1))
+               AND (recipient_runtime_id = ?2 OR recipient_agent_id = ?3)
+               AND state = 'pending'",
+                params![ids_json, runtime, agent, nexus_common::now()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Release a write fence only after proven native nonadmission.
+    pub(crate) async fn restore_not_submitted(
+        &self,
+        message: &str,
+        runtime: &str,
+    ) -> Result<(), NexusError> {
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_not_submitted",
+                "UPDATE delivery_obligations SET state = 'pending', updated_at = ?3
+             WHERE message_id = ?1 AND recipient_runtime_id = ?2 AND state = 'injecting'",
+                params![message, runtime, nexus_common::now()],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn pending(&self) -> Result<Vec<DeliveryObligationRow>, NexusError> {
         let mut rows = self
             .store

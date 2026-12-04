@@ -155,6 +155,105 @@ fn native_telemetry_removal_reselects_retained_messages_without_relabeling_root(
     ));
 }
 
+#[test]
+fn native_telemetry_tolerates_optional_breakdowns_preserves_total_and_decodes_output_reserve() {
+    use nexus_agent::adapter::opencode::telemetry::OpenCodeTelemetry;
+    use nexus_contracts::telemetry::{
+        NativeTelemetryUpdate, NativeTelemetryValue, TelemetryProvenance,
+    };
+    let mut collector = OpenCodeTelemetry::default();
+
+    // Non-reasoning / non-caching provider omits `reasoning` and `cache`, supplies `total`.
+    let partial = json!({
+        "id": "msg_partial",
+        "role": "assistant",
+        "sessionID": "root",
+        "finish": "stop",
+        "tokens": { "input": 400, "output": 100, "total": 500 }
+    });
+    let updates = collector.observe_with_reserve(&partial, &json!(2000), &json!(512), "root", 10);
+    assert_eq!(updates.len(), 2);
+    let NativeTelemetryUpdate::Usage {
+        value: NativeTelemetryValue::Observed(usage),
+        ..
+    } = &updates[0]
+    else {
+        panic!("expected observed usage for partial token payload");
+    };
+    assert_eq!(usage.input_tokens.unwrap().get(), 400);
+    assert_eq!(usage.output_tokens.unwrap().get(), 100);
+    assert_eq!(usage.total_tokens.unwrap().get(), 500);
+    assert!(usage.reasoning_tokens.is_none());
+    assert!(usage.cache_read_tokens.is_none());
+    assert!(usage.cache_write_tokens.is_none());
+
+    let NativeTelemetryUpdate::Context {
+        value: NativeTelemetryValue::Observed(ctx),
+        ..
+    } = &updates[1]
+    else {
+        panic!("expected observed context for partial token payload");
+    };
+    assert_eq!(ctx.used_tokens.as_ref().unwrap().value.get(), 500);
+    assert_eq!(
+        ctx.effective_capacity_tokens.as_ref().unwrap().value.get(),
+        2000
+    );
+    assert_eq!(ctx.used_percent.as_ref().unwrap().value.get(), 25.0);
+    let reserve = ctx.output_reserve_tokens.as_ref().unwrap();
+    assert_eq!(reserve.value.get(), 512);
+    assert_eq!(reserve.provenance, TelemetryProvenance::Native);
+
+    // Malformed optional field still fails closed as Invalid.
+    let malformed = json!({
+        "id": "msg_partial_bad",
+        "role": "assistant",
+        "sessionID": "root",
+        "finish": "stop",
+        "tokens": { "input": 400, "output": 100, "reasoning": -5 }
+    });
+    let bad = collector.observe_with_reserve(&malformed, &json!(2000), &json!(512), "root", 20);
+    assert!(matches!(
+        &bad[0],
+        NativeTelemetryUpdate::Usage {
+            value: NativeTelemetryValue::Invalid,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &bad[1],
+        NativeTelemetryUpdate::Context {
+            value: NativeTelemetryValue::Invalid,
+            ..
+        }
+    ));
+
+    // Zero output reserve fails closed on context while leaving usage valid.
+    let zero_reserve =
+        collector.observe_with_reserve(&partial, &json!(2000), &json!(0), "root", 30);
+    let mut fresh = OpenCodeTelemetry::default();
+    let zero_reserve_fresh =
+        fresh.observe_with_reserve(&partial, &json!(2000), &json!(0), "root", 30);
+    assert!(
+        zero_reserve.is_empty(),
+        "older msg_partial does not replace msg_partial_bad"
+    );
+    assert!(matches!(
+        &zero_reserve_fresh[0],
+        NativeTelemetryUpdate::Usage {
+            value: NativeTelemetryValue::Observed(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &zero_reserve_fresh[1],
+        NativeTelemetryUpdate::Context {
+            value: NativeTelemetryValue::Invalid,
+            ..
+        }
+    ));
+}
+
 fn row(seq: i64, event_type: &str, data: serde_json::Value) -> OpenCodeEventRow {
     OpenCodeEventRow {
         seq,
@@ -688,4 +787,73 @@ mod c_tool_sanitization {
             }
         }
     }
+}
+
+#[test]
+fn opencode_forward_state_bounds_retained_messages_and_parts() {
+    use nexus_agent::adapter::opencode::native::{
+        MAX_OPENCODE_TRACKED_MESSAGES, MAX_OPENCODE_TRACKED_PARTS,
+    };
+
+    let mut state = OpenCodeForwardState::default();
+    let total = MAX_OPENCODE_TRACKED_MESSAGES.max(MAX_OPENCODE_TRACKED_PARTS) + 128;
+    for i in 0..total {
+        let msg_id = format!("msg_{i:04}");
+        let part_id = format!("prt_{i:04}");
+        translate_event_row(
+            &row(
+                (i * 2) as i64,
+                "message.updated.1",
+                json!({
+                    "sessionID": "ses_bounded",
+                    "info": { "id": msg_id, "role": "assistant" }
+                }),
+            ),
+            &mut state,
+        );
+        let emitted = translate_event_row(
+            &row(
+                (i * 2 + 1) as i64,
+                "message.part.updated.1",
+                json!({
+                    "sessionID": "ses_bounded",
+                    "part": {
+                        "id": part_id,
+                        "sessionID": "ses_bounded",
+                        "messageID": msg_id,
+                        "type": "text",
+                        "text": format!("chunk-{i}")
+                    }
+                }),
+            ),
+            &mut state,
+        );
+        assert_eq!(emitted.len(), 1);
+    }
+
+    assert_eq!(state.tracked_message_count(), MAX_OPENCODE_TRACKED_MESSAGES);
+    assert_eq!(state.tracked_part_count(), MAX_OPENCODE_TRACKED_PARTS);
+
+    // Persisted JSON without explicit order vectors (legacy sidecar rows) normalizes cleanly on
+    // load and enforces the same bounds.
+    let mut legacy_roles = serde_json::Map::new();
+    let mut legacy_parts = serde_json::Map::new();
+    for i in 0..total {
+        legacy_roles.insert(format!("m_{i:04}"), json!("Assistant"));
+        legacy_parts.insert(format!("p_{i:04}"), json!("text"));
+    }
+    let legacy_json = json!({
+        "opencode_session_id": "ses_legacy",
+        "last_seq": 999,
+        "message_roles": legacy_roles,
+        "part_text": legacy_parts,
+        "user_part_emit_count": {}
+    })
+    .to_string();
+    let restored = OpenCodeForwardState::from_persisted(None, 0, Some(&legacy_json));
+    assert_eq!(
+        restored.tracked_message_count(),
+        MAX_OPENCODE_TRACKED_MESSAGES
+    );
+    assert_eq!(restored.tracked_part_count(), MAX_OPENCODE_TRACKED_PARTS);
 }

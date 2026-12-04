@@ -35,6 +35,8 @@ import {
   useChannels,
   useDms,
   useMe,
+  useNewThreadCandidates,
+  useRosterEvents,
   useTeams,
 } from "./useShellNav";
 
@@ -67,6 +69,9 @@ export function AppShell({ children }: AppShellProps) {
   const activeProject = useActiveProject();
   const setActiveProject = useSetActiveProject();
 
+  // Live SSE roster/presence invalidation (keeps the 30s poll as fallback).
+  useRosterEvents();
+
   // Live read-view → the rail + top-bar IA (real data; empty/loading otherwise).
   const channels = useChannels();
   const dms = useDms();
@@ -91,7 +96,7 @@ export function AppShell({ children }: AppShellProps) {
   const visibleChannels = activeGroup
     ? allChannels.filter((c) => activeGroup.threads.includes(c.name))
     : allChannels;
-  const dmNames = (dms.data ?? []).map((d) => d.name);
+  const newThreadCandidates = useNewThreadCandidates();
 
   // Keyboard shortcuts: "[" toggles the rail, "]" toggles the context panel.
   // Guard: do not fire while typing in input/textarea/select or contenteditable.
@@ -146,13 +151,17 @@ export function AppShell({ children }: AppShellProps) {
           />
         )}
         <ContextSlotProvider node={contextNode}>
+          {/* Explicit columns: with the rail collapsed the Sidebar is not rendered, and grid
+              auto-placement used to drop the conversation into the 0-width rail track and the
+              context panel into the wide middle track (chat gone, right side blank). */}
           <main
             className="flex min-w-0 flex-col overflow-hidden bg-bg-primary"
+            style={{ gridColumn: "2" }}
             aria-label="Conversation"
           >
             {children ?? <Outlet />}
           </main>
-          {!ctxCollapsed && <ContextPanelHost onNode={setContextNode} />}
+          {!ctxCollapsed && <ContextPanelHost onNode={setContextNode} gridColumn="3" />}
         </ContextSlotProvider>
       </div>
 
@@ -162,7 +171,7 @@ export function AppShell({ children }: AppShellProps) {
       <NewThreadDialog
         open={newThreadOpen}
         onOpenChange={setNewThreadOpen}
-        candidates={dmNames}
+        candidates={newThreadCandidates.data ?? []}
         activeProjectName={activeGroup?.name}
       />
     </div>

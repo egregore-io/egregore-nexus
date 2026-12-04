@@ -61,6 +61,19 @@ describe("PresenceDot", () => {
     render(<PresenceDot presence="online" />);
     expect(screen.getByRole("img", { name: "Online" })).toBeInTheDocument();
   });
+
+  it("announces needs_setup and not_responding by explicit label", () => {
+    render(
+      <>
+        <PresenceDot presence="needs_setup" />
+        <PresenceDot presence="not_responding" />
+      </>,
+    );
+    expect(screen.getByRole("img", { name: "Needs setup" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "Not responding" }),
+    ).toBeInTheDocument();
+  });
 });
 
 describe("ProvenanceChip", () => {

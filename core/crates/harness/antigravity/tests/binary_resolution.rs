@@ -1,0 +1,147 @@
+//! Tests for T-799 Antigravity (`agy`) executable resolution across overrides and launch `PATH`.
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use nexus_agent::{Adapter, LaunchCtx};
+use nexus_harness_antigravity::{antigravity_command_in_context, AntigravityAdapter};
+
+async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+}
+
+struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+
+impl EnvRestore {
+    fn capture(keys: &[&'static str]) -> Self {
+        Self(keys.iter().map(|k| (*k, std::env::var_os(k))).collect())
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, value) in self.0.drain(..) {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t799-agy-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_honors_nexus_agy_bin_and_alias_ignores_empty_acp_cmd_and_rejects_relative() {
+    let _lock = env_lock().await;
+    let _restore = EnvRestore::capture(&[
+        "NEXUS_ANTIGRAVITY_ACP_CMD",
+        "NEXUS_ANTIGRAVITY_ACP_ARGS",
+        "NEXUS_AGY_BIN",
+        "NEXUS_ANTIGRAVITY_BIN",
+    ]);
+    for key in [
+        "NEXUS_ANTIGRAVITY_ACP_CMD",
+        "NEXUS_ANTIGRAVITY_ACP_ARGS",
+        "NEXUS_AGY_BIN",
+        "NEXUS_ANTIGRAVITY_BIN",
+    ] {
+        std::env::remove_var(key);
+    }
+
+    let root = temp_dir("agy");
+    let primary_bin = root.join("agy-primary");
+    let alias_bin = root.join("agy-alias");
+    let cwd_dir = root.join("cwd");
+    let rel_bin = cwd_dir.join("local-bin").join("agy");
+    write_executable(&primary_bin, "#!/bin/sh\nexit 0\n");
+    write_executable(&alias_bin, "#!/bin/sh\nexit 0\n");
+    write_executable(&rel_bin, "#!/bin/sh\nexit 0\n");
+
+    let primary_canon =
+        std::fs::canonicalize(&primary_bin).unwrap_or_else(|_| primary_bin.clone());
+    let alias_canon = std::fs::canonicalize(&alias_bin).unwrap_or_else(|_| alias_bin.clone());
+    let rel_canon = std::fs::canonicalize(&rel_bin).unwrap_or_else(|_| rel_bin.clone());
+
+    // 1) Empty NEXUS_ANTIGRAVITY_ACP_CMD is ignored; NEXUS_AGY_BIN beats NEXUS_ANTIGRAVITY_BIN.
+    let env_both = vec![
+        ("NEXUS_ANTIGRAVITY_ACP_CMD".into(), "  ".into()),
+        (
+            "NEXUS_ANTIGRAVITY_BIN".into(),
+            alias_bin.to_string_lossy().into_owned(),
+        ),
+        (
+            "NEXUS_AGY_BIN".into(),
+            primary_bin.to_string_lossy().into_owned(),
+        ),
+    ];
+    let cmd = antigravity_command_in_context(Some(&cwd_dir), &env_both).unwrap();
+    assert_eq!(cmd.program, primary_canon.to_string_lossy());
+    assert_eq!(cmd.args, vec!["acp"]);
+
+    // 2) NEXUS_ANTIGRAVITY_BIN works when NEXUS_AGY_BIN is unset/empty.
+    let env_alias = vec![
+        ("NEXUS_AGY_BIN".into(), "".into()),
+        (
+            "NEXUS_ANTIGRAVITY_BIN".into(),
+            alias_bin.to_string_lossy().into_owned(),
+        ),
+    ];
+    let adapter = AntigravityAdapter::new(LaunchCtx {
+        cwd: Some(cwd_dir.to_string_lossy().into_owned()),
+        env: env_alias,
+        ..Default::default()
+    });
+    assert_eq!(adapter.command().program, alias_canon.to_string_lossy());
+    assert_eq!(adapter.command().args, vec!["acp"]);
+
+    // 3) Relative PATH resolves against launch cwd.
+    let env_rel_path = vec![("PATH".into(), "local-bin".into())];
+    let rel_cmd = antigravity_command_in_context(Some(&cwd_dir), &env_rel_path).unwrap();
+    assert_eq!(rel_cmd.program, rel_canon.to_string_lossy());
+
+    // 4) Relative NEXUS_AGY_BIN fails closed on open_session.
+    let bad_adapter = AntigravityAdapter::new(LaunchCtx {
+        cwd: Some(cwd_dir.to_string_lossy().into_owned()),
+        env: vec![
+            ("PATH".into(), "local-bin".into()),
+            ("NEXUS_AGY_BIN".into(), "./local-bin/agy".into()),
+        ],
+        ..Default::default()
+    });
+    let err = bad_adapter
+        .open_session()
+        .await
+        .expect_err("relative NEXUS_AGY_BIN must fail closed");
+    assert!(
+        err.to_string().contains("must be an absolute executable path"),
+        "{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

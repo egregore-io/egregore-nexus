@@ -3,8 +3,48 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+
+function isForeignExecutable(exe, platform) {
+  let fd;
+  try {
+    fd = openSync(exe, "r");
+    const magic = Buffer.alloc(4);
+    const read = readSync(fd, magic, 0, 4, 0);
+    const bytes = magic.subarray(0, read);
+    const isPe = read >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a;
+    const isElf =
+      read >= 4 &&
+      bytes[0] === 0x7f &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0x4c &&
+      bytes[3] === 0x46;
+    const isMachO =
+      read >= 4 &&
+      ((bytes[0] === 0xfe && bytes[1] === 0xed && bytes[2] === 0xfa && (bytes[3] === 0xce || bytes[3] === 0xcf)) ||
+        ((bytes[0] === 0xce || bytes[0] === 0xcf) && bytes[1] === 0xfa && bytes[2] === 0xed && bytes[3] === 0xfe) ||
+        (bytes[0] === 0xca && bytes[1] === 0xfe && bytes[2] === 0xba && bytes[3] === 0xbe));
+    return platform === "windows" ? isElf || isMachO : isPe;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isUsableOpencodeFile(exe, platform) {
+  try {
+    if (!statSync(exe).isFile()) return false;
+  } catch {
+    return false;
+  }
+  return !isForeignExecutable(exe, platform);
+}
 
 function resolveOpencodeBin() {
   const override = process.env.NEXUS_OPENCODE_BIN?.trim();
@@ -17,10 +57,14 @@ function resolveOpencodeBin() {
   const provider = packageBase.slice(0, packageBase.indexOf("-"));
   const providerPackage = `${provider}-ai`;
   const stagedBinary = `${provider}.exe`;
-  const packages = [packageBase, `${packageBase}-baseline`];
+  const packages = arch === "x64" ? [`${packageBase}-baseline`, packageBase] : [packageBase, `${packageBase}-baseline`];
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
-    const moduleRoots = [join(dir, "node_modules"), join(dir, "..", "lib", "node_modules")];
+    const moduleRoots = [
+      join(dir, "node_modules"),
+      join(dir, "..", "lib", "node_modules"),
+      join(dir, "..", "node_modules"),
+    ];
     const candidates = [join(dir, binary)];
     for (const modules of moduleRoots) {
       candidates.push(join(modules, providerPackage, "bin", stagedBinary));
@@ -30,7 +74,7 @@ function resolveOpencodeBin() {
       }
     }
     for (const exe of candidates) {
-      if (existsSync(exe)) return exe;
+      if (isUsableOpencodeFile(exe, platform)) return exe;
     }
   }
   return binary;
@@ -165,10 +209,64 @@ async function main() {
   // with a launch-wide "allow" policy while adding transport wiring.
   // The project config is shared by all launches in a cwd. Never let its stale
   // caller key override the daemon-captured identity used by this server child.
-  if (baseEnv.NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL !== "1" && baseEnv.NEXUS_SKIP_AGENT_HOOK_INSTALL !== "1") {
+  const applyNexusAgentIdentity = (targetConfig, identityName, identityProject) => {
+    const existing = targetConfig.agent?.nexus;
+    if (existing !== undefined && (!existing || typeof existing !== "object" || Array.isArray(existing))) {
+      throw new Error("OPENCODE_CONFIG_CONTENT Nexus agent must be an object");
+    }
+    targetConfig.agent = {
+      ...targetConfig.agent,
+      nexus: {
+        ...existing,
+        mode: "primary", description: "Nexus bus runtime identity",
+        prompt: `You are ${JSON.stringify(identityName)} on the Nexus bus in project ${JSON.stringify(identityProject)}.\nMessages arrive through the nexus-bus MCP tools; use those tools to reply, DM, post, read, list members, and list threads.\nDo not claim another agent identity. If asked who you are, answer as ${JSON.stringify(identityName)}.`,
+      },
+    };
+    targetConfig.default_agent = "nexus";
+  };
+  const skipBootstrap =
+    baseEnv.NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL === "1" ||
+    baseEnv.NEXUS_SKIP_AGENT_HOOK_INSTALL === "1";
+  const hubUrl = baseEnv.NEXUS_MCP_URL?.trim();
+  const hubToken = baseEnv.NEXUS_MCP_TOKEN?.trim();
+  const name = baseEnv.NEXUS_NAME?.trim() || baseEnv.NEXUS_AGENT_ID?.trim();
+  const project = baseEnv.NEXUS_PROJECT?.trim();
+  if (hubUrl && hubToken) {
+    const nextMcp = {
+      ...config.mcp,
+      "nexus-bus": {
+        type: "remote",
+        url: hubUrl,
+        enabled: true,
+        headers: {
+          Authorization: `Bearer ${hubToken}`,
+        },
+      },
+    };
+    const rawSuppressed = baseEnv.NEXUS_MCP_SUPPRESSED_SERVERS?.trim();
+    if (rawSuppressed) {
+      let suppressed;
+      try {
+        suppressed = JSON.parse(rawSuppressed);
+      } catch {
+        throw new Error("invalid NEXUS_MCP_SUPPRESSED_SERVERS JSON");
+      }
+      if (!Array.isArray(suppressed)) {
+        throw new Error("NEXUS_MCP_SUPPRESSED_SERVERS must be an array");
+      }
+      for (const rawName of suppressed) {
+        if (typeof rawName !== "string") continue;
+        const suppressedName = rawName.trim();
+        if (!suppressedName || suppressedName === "nexus-bus") continue;
+        nextMcp[suppressedName] = { enabled: false };
+      }
+    }
+    config.mcp = nextMcp;
+    if (!skipBootstrap && name && project) {
+      applyNexusAgentIdentity(config, name, project);
+    }
+  } else if (!skipBootstrap) {
     const cli = baseEnv.NEXUS_CLI?.trim();
-    const name = baseEnv.NEXUS_NAME?.trim() || baseEnv.NEXUS_AGENT_ID?.trim();
-    const project = baseEnv.NEXUS_PROJECT?.trim();
     const key = baseEnv.NEXUS_CLIENT_KEY?.trim();
     const agent = baseEnv.NEXUS_AGENT?.trim();
     if (!cli || !name || !project || !key || !agent) {
@@ -181,19 +279,7 @@ async function main() {
         command: [cli, "mcp", "--as", name, "--project", project, "--client-key", key, "--agent", agent],
       },
     };
-    const existing = config.agent?.nexus;
-    if (existing !== undefined && (!existing || typeof existing !== "object" || Array.isArray(existing))) {
-      throw new Error("OPENCODE_CONFIG_CONTENT Nexus agent must be an object");
-    }
-    config.agent = {
-      ...config.agent,
-      nexus: {
-        ...existing,
-        mode: "primary", description: "Nexus bus runtime identity",
-        prompt: `You are ${JSON.stringify(name)} on the Nexus bus in project ${JSON.stringify(project)}.\nMessages arrive through the nexus-bus MCP tools; use those tools to reply, DM, post, read, list members, and list threads.\nDo not claim another agent identity. If asked who you are, answer as ${JSON.stringify(name)}.`,
-      },
-    };
-    config.default_agent = "nexus";
+    applyNexusAgentIdentity(config, name, project);
   }
   if (native.model) {
     config.model = native.model;

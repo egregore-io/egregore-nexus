@@ -61,21 +61,10 @@ expected_targets = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 ]
-expected_hardened_targets = [
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-]
-expected_experimental_targets = [
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
-]
 if distribution.get("targets") != expected_targets:
     failures.append("Cargo distribution targets must include the complete native npm set")
-if distribution.get("hardened-targets") != expected_hardened_targets:
-    failures.append("Linux and Windows must be the hardened native release targets")
-if distribution.get("experimental-targets") != expected_experimental_targets:
-    failures.append("macOS targets must remain explicitly experimental")
+if distribution.get("hardened-targets") != expected_targets:
+    failures.append("All native npm targets must be release targets")
 if distribution.get("wsl-target") != "x86_64-unknown-linux-gnu":
     failures.append("WSL must select the hardened Linux x64 native target")
 for package in sorted(workspace_packages, key=lambda p: p["name"]):

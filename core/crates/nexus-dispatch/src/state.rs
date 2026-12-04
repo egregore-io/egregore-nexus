@@ -41,12 +41,72 @@ impl AgentRegistry {
             .unwrap_or(&AgentState::Idle)
     }
 
-    /// Set a session's state.
+    /// Set a session's state unconditionally.
     pub fn set(&self, session: &SessionId, state: AgentState) {
         self.states
             .lock()
             .expect("state map poisoned")
             .insert(session.clone(), state);
+    }
+
+    /// Atomically inspect the current state for `session` and transition to `next` if and only if
+    /// `predicate(current)` returns `true`. Returns `true` if the transition was applied.
+    pub fn transition_if<F>(&self, session: &SessionId, predicate: F, next: AgentState) -> bool
+    where
+        F: FnOnce(AgentState) -> bool,
+    {
+        let mut states = self.states.lock().expect("state map poisoned");
+        let current = *states.get(session).unwrap_or(&AgentState::Idle);
+        if predicate(current) {
+            states.insert(session.clone(), next);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically transition `session` from `expected` to `next`. Returns `true` if the state
+    /// matched `expected` and was updated.
+    pub fn compare_and_set(
+        &self,
+        session: &SessionId,
+        expected: AgentState,
+        next: AgentState,
+    ) -> bool {
+        self.transition_if(session, |current| current == expected, next)
+    }
+
+    /// Atomically transition `session` into [`AgentState::ProviderLimited`] unless an explicit
+    /// stronger hold ([`AgentState::Paused`] or [`AgentState::Offline`]) is already set.
+    /// Returns `true` if the caller owns the `ProviderLimited` state after the call.
+    pub fn enter_provider_limited_unless_held(&self, session: &SessionId) -> bool {
+        self.transition_if(
+            session,
+            |current| !matches!(current, AgentState::Paused | AgentState::Offline),
+            AgentState::ProviderLimited,
+        )
+    }
+
+    /// Atomically transition `session` into [`AgentState::Busy`] unless any hold
+    /// ([`AgentState::Paused`], [`AgentState::Offline`], or [`AgentState::ProviderLimited`]) is
+    /// currently set. Returns `true` if `Busy` was entered.
+    pub fn enter_busy_unless_held(&self, session: &SessionId) -> bool {
+        self.transition_if(
+            session,
+            |current| {
+                !matches!(
+                    current,
+                    AgentState::Paused | AgentState::Offline | AgentState::ProviderLimited
+                )
+            },
+            AgentState::Busy,
+        )
+    }
+
+    /// Atomically clear [`AgentState::ProviderLimited`] back to [`AgentState::Idle`], never
+    /// overwriting [`AgentState::Paused`] or [`AgentState::Offline`].
+    pub fn clear_provider_limited_to_idle(&self, session: &SessionId) -> bool {
+        self.compare_and_set(session, AgentState::ProviderLimited, AgentState::Idle)
     }
 }
 

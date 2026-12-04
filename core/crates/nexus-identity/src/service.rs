@@ -448,8 +448,9 @@ impl Identity {
             .ok_or_else(|| NexusError::NotFound(caller.name.clone()))
     }
 
-    /// Rebind a resumed session to a possibly-new `harness_session_id` (and refresh its
-    /// `client_key`). Liveness is finalized only after the stable runtime binding succeeds.
+    /// Rebind a resumed session to a possibly-new `harness_session_id` (when not daemon-owned;
+    /// `transport IS NOT NULL` preserves its authoritative native resume key) and refresh its
+    /// `client_key`. Liveness is finalized only after the stable runtime binding succeeds.
     async fn rebind_resume(
         &self,
         row: &SessionRow,
@@ -461,10 +462,14 @@ impl Identity {
         let metadata_json =
             metadata_with_access(row.metadata_json.as_deref(), req.access.as_deref())?;
         // Stage metadata without announcing liveness before canonical runtime ownership exists.
+        // Daemon-owned runtimes (transport IS NOT NULL) own their native resume key via
+        // `set_resume_key` / transport sidecars; hook re-registrations must not clobber it.
         self.store
             .conn
             .execute(
-                "UPDATE sessions SET harness_session_id = ?2, client_key = ?3, agent = ?4, \
+                "UPDATE sessions SET \
+                 harness_session_id = CASE WHEN transport IS NOT NULL THEN harness_session_id ELSE ?2 END, \
+                 client_key = ?3, agent = ?4, \
                  tier = ?5, kind = ?6, metadata_json = ?7, \
                  agent_id = CASE WHEN ?8 = 1 THEN agent_id ELSE NULL END, \
                  name = CASE WHEN ?9 IS NULL THEN name ELSE ?9 END \
@@ -1076,7 +1081,7 @@ impl Identity {
             .store
             .conn
             .query(
-                "SELECT 1 FROM sessions WHERE agent_id = ?1 AND presence = 'online' LIMIT 1",
+                "SELECT 1 FROM sessions WHERE agent_id = ?1 AND presence IN ('online', 'busy') LIMIT 1",
                 libsql::params![agent_id],
             )
             .await
@@ -1740,11 +1745,13 @@ impl IdentityPort for Identity {
                     ts,
                     self.heartbeat_ttl_ms,
                 );
-                let presence = if stale {
-                    Presence::Offline
-                } else {
-                    presence_from_str(row.presence.as_deref())
-                };
+                let stored_presence = presence_from_str(row.presence.as_deref());
+                let presence =
+                    if stale && matches!(stored_presence, Presence::Online | Presence::Busy) {
+                        Presence::Offline
+                    } else {
+                        stored_presence
+                    };
                 if presence == Presence::Offline && !include_offline {
                     continue;
                 }
@@ -1781,6 +1788,7 @@ impl IdentityPort for Identity {
                     current_work: row.current_work,
                     lifecycle_state,
                     dead_reason,
+                    subagents: Vec::new(),
                 });
             }
             Ok(MemberListResponse { members })
@@ -2038,6 +2046,11 @@ impl IdentityPort for Identity {
             if new_name.is_empty() {
                 return Err(NexusError::Invalid("name must not be empty".into()));
             }
+            if row.is_agent() && row.entity_kind()?.0 == Locality::Local && new_name.contains('@') {
+                return Err(NexusError::Invalid(
+                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                ));
+            }
             // Staged (unnamed) callers may claim their FIRST name themselves, as long as the
             // name is free. `previous = None` is the self-service
             // first-naming path; the availability guard below is the only gate.
@@ -2123,6 +2136,11 @@ impl IdentityPort for Identity {
                         .into(),
                 ));
             }
+            if new_name.contains('@') {
+                return Err(NexusError::Invalid(
+                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                ));
+            }
 
             let (row, agent) = self.resolve_admin_rename_source(source).await?;
             let agent_id = AgentId(agent.agent_id.clone());
@@ -2192,6 +2210,11 @@ impl IdentityPort for Identity {
             let new_name = req.name.trim().to_string();
             if new_name.is_empty() {
                 return Err(NexusError::Invalid("name must not be empty".into()));
+            }
+            if new_name.contains('@') {
+                return Err(NexusError::Invalid(
+                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                ));
             }
             let id = req.id.trim();
             // Names are ambiguous here by design (the assignee has none); ids only.

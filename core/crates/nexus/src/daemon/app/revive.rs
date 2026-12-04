@@ -1,11 +1,61 @@
 //! Harness-neutral revive routing and headed transport reattachment.
 
+use super::revive_headed::{EnsureAuthority, EnsureOutcome};
 use super::*;
 
+fn backend_from_legacy_fields(has_state: bool, has_tmux: bool, cap: Option<&str>) -> String {
+    if has_tmux {
+        "tmux"
+    } else if has_state {
+        "mux"
+    } else {
+        cap.unwrap_or("mux")
+    }
+    .into()
+}
+
 impl AppState {
-    /// Close model admission and await this state's tracked model settlement after transport
-    /// teardown. The budget bounds only this waiter: cancellation/timeout does not abort owned
-    /// work, certify rollback, or guarantee settlement after the runtime/process exits.
+    /// Operator ingress has already authenticated the caller. Select the exact stored Nexus
+    /// session and reuse the ordinary two-stage explicit-resume authority; never guess a fresh
+    /// launch from mutable name or provider-native identifiers.
+    pub(crate) async fn resume_registered_session(
+        &self,
+        session: &SessionId,
+    ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
+        let invalid = |reason: &str| {
+            NexusError::Invalid(format!("cannot resume {session}: {reason}")).to_contract_error()
+        };
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("resume session {session}")).to_contract_error()
+            })?;
+        if !row.is_agent() {
+            return Err(invalid("target is not an agent runtime"));
+        }
+        let agent_id = row
+            .agent_id
+            .as_deref()
+            .ok_or_else(|| invalid("target has no durable agent identity"))?;
+        let identity = nexus_store::repos::Agents::new(&self.store)
+            .find_by_id(agent_id)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| invalid("agent identity is absent"))?;
+        if identity.disabled_at.is_some() {
+            return Err(invalid("agent identity is disabled"));
+        }
+        let resumed = self.explicit_resume_row(row, None).await?;
+        if &resumed != session {
+            return Err(invalid("resume returned a different canonical session"));
+        }
+        Ok(nexus_contracts::SpawnResponse {
+            session_id: resumed,
+        })
+    }
+
     pub async fn drain_model_reporting_for_shutdown(
         &self,
         budget: std::time::Duration,
@@ -13,31 +63,20 @@ impl AppState {
         self.model_reporting.shutdown(budget).await
     }
 
-    /// UNIFIED REVIVE — edge wrapper that resolves `name-or-id` once, then dispatches by row.
-    ///
-    /// - `transport = "acp"` → [`AppState::ensure_live`] (re-open/resume ACP session).
-    /// - `transport = "pty"` → [`AppState::ensure_harness_live`] (respawn tmux).
-    /// - `transport = "codex-appserver"` → [`AppState::ensure_codex_appserver_live`].
-    /// - `transport = "opencode-plugin"` → [`AppState::ensure_opencode_plugin_live`].
-    /// - `NULL` / unknown legacy rows → ACP.
-    ///
-    /// Name fallback remains for fossil compatibility rows with no durable identity, but every
-    /// populated `agent_id` path selects the active runtime by id before touching transport state.
     pub async fn ensure_alive(
         &self,
         name_or_id: &str,
         project: &str,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
+    ) -> Result<SessionId, ContractError> {
         let agents = Agents::new(&self.store);
-        let parsed = AgentRef::parse(name_or_id);
-        if let AgentRef::Id(agent_id) = &parsed {
+        if let AgentRef::Id(agent_id) = AgentRef::parse(name_or_id) {
             if agents
-                .find_by_id(agent_id)
+                .find_by_id(&agent_id)
                 .await
-                .map_err(|error| error.to_contract_error())?
+                .map_err(|e| e.to_contract_error())?
                 .is_some()
             {
-                return self.ensure_alive_agent(agent_id).await;
+                return self.ensure_alive_agent(&agent_id).await;
             }
         }
         match agents
@@ -45,42 +84,34 @@ impl AppState {
             .await
         {
             Ok(agent) => match self.ensure_alive_agent(&agent.agent_id).await {
-                Ok(session) => Ok(session),
-                Err(error) if error.code == nexus_contracts::codes::NOT_FOUND => {
-                    let row = self.resolve_session_by_name(name_or_id, project).await?;
-                    self.ensure_alive_row(row).await
+                Ok(sid) => Ok(sid),
+                Err(e) if e.code == nexus_contracts::codes::NOT_FOUND => {
+                    self.ensure_alive_row(self.resolve_session_by_name(name_or_id, project).await?)
+                        .await
                 }
-                Err(error) => Err(error),
+                Err(e) => Err(e),
             },
             Err(NexusError::NotFound(_)) => {
-                let row = self.resolve_session_by_name(name_or_id, project).await?;
-                self.ensure_alive_row(row).await
+                self.ensure_alive_row(self.resolve_session_by_name(name_or_id, project).await?)
+                    .await
             }
-            Err(error) => Err(error.to_contract_error()),
+            Err(e) => Err(e.to_contract_error()),
         }
     }
 
-    /// Revive the active runtime for a stable durable identity without re-resolving its name.
-    ///
-    /// If the runtime was deliberately stopped by daemon liveness convergence, fall back to the
-    /// newest compatibility session row so thread wake and boot-pending replay can respawn the same
-    /// durable agent instead of stranding its queued rows behind an inactive runtime.
-    pub async fn ensure_alive_agent(
-        &self,
-        agent_id: &str,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
+    pub async fn ensure_alive_agent(&self, agent_id: &str) -> Result<SessionId, ContractError> {
         let sessions = Sessions::new(&self.store);
-        let row = sessions
+        let row = match sessions
             .active_runtime_session_for_agent(agent_id)
             .await
-            .map_err(|e| e.to_contract_error())?;
-        let row = match row {
+            .map_err(|e| e.to_contract_error())?
+        {
             Some(row) => row,
             None => sessions
                 .find_by_agent_id(agent_id)
                 .await
                 .map_err(|e| e.to_contract_error())?
-                .ok_or_else(|| nexus_contracts::ContractError {
+                .ok_or_else(|| ContractError {
                     code: nexus_contracts::codes::NOT_FOUND,
                     message: format!("agent id {agent_id} has no runtime session"),
                 })?,
@@ -88,245 +119,222 @@ impl AppState {
         self.ensure_alive_row(row).await
     }
 
+    pub(crate) async fn explicit_resume_codex_row(
+        &self,
+        row: SessionRow,
+        thread_id: &str,
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_codex_resume_row_live(row, thread_id, EnsureAuthority::ExplicitOperatorResume)
+            .await
+    }
+
+    pub(crate) async fn explicit_resume_codex_appserver_row(
+        &self,
+        row: SessionRow,
+        thread_id: &str,
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_codex_appserver_live_row_with_thread_and_authority(
+            row,
+            Some(thread_id),
+            EnsureAuthority::ExplicitOperatorResume,
+        )
+        .await
+    }
+
+    pub(crate) async fn explicit_resume_row(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_alive_row_with_native_request_for_authority(
+            row,
+            requested_key,
+            EnsureAuthority::ExplicitOperatorResume,
+        )
+        .await
+    }
+
     pub(crate) async fn ensure_codex_resume_row_live(
         &self,
         row: SessionRow,
         thread_id: &str,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        if row.agent.as_deref() == Some("codex")
-            || row.transport.as_deref() == Some("codex-appserver")
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        if row.transport.as_deref() == Some("codex-appserver")
+            || (row.agent.as_deref() == Some("codex") && row.transport.as_deref() != Some("acp"))
         {
-            self.ensure_codex_appserver_live_row_with_thread(row, Some(thread_id))
-                .await
+            self.ensure_codex_appserver_live_row_with_thread_and_authority(
+                row,
+                Some(thread_id),
+                authority,
+            )
+            .await
         } else {
-            self.ensure_alive_row(row).await
+            self.ensure_alive_row_with_native_request_for_authority(
+                row,
+                Some(thread_id),
+                authority,
+            )
+            .await
         }
     }
 
     pub(crate) async fn ensure_alive_row(
         &self,
         row: SessionRow,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        self.ensure_alive_row_with_native_request(row, None).await
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_alive_row_with_authority(row, EnsureAuthority::AutomaticWake)
+            .await
     }
 
-    /// Forward a captured native request through the selected runtime host, including ID reuse.
-    /// Hosts without this request interface must not silently discard an explicit constraint.
-    pub(crate) async fn ensure_alive_row_with_native_request(
-        &self,
-        row: SessionRow,
-        requested_key: Option<&str>,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let route = revive_route(row.transport.as_deref());
-        if requested_key.is_some() && route != ReviveRoute::OpenCodePlugin {
-            return Err(NexusError::Invalid(
-                "selected runtime host does not accept this native resume request".into(),
-            )
-            .to_contract_error());
+    /// Feed a confirmed unhealthy transport into the one durable supervisor. This callback
+    /// admits work only; it never launches, waits for stability, or creates a second retry budget.
+    pub(crate) async fn recover_unhealthy_session(&self, session: &SessionId) -> bool {
+        if self.presence.is_background_offline_fenced() {
+            return false;
         }
-        match route {
-            ReviveRoute::Acp => self.ensure_live_row(row).await,
-            ReviveRoute::Pty => self.ensure_harness_live_row(row).await,
-            ReviveRoute::CodexAppServer => self.ensure_codex_appserver_live_row(row).await,
-            ReviveRoute::OpenCodePlugin => {
-                self.ensure_opencode_plugin_live_row_with_key(row, requested_key)
-                    .await
+        let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await else {
+            return false;
+        };
+        match self.admit_health_detector_failure(&row).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                tracing::warn!(target: "nexus::revive", session=%session, %error, "health detector supervision admission failed closed");
+                // Do not fall through to an independent recovery policy on storage uncertainty.
+                true
             }
         }
     }
 
-    /// REVIVE-ON-INTERACTION for headed Codex app-server sessions. Reuses the durable Nexus session
-    /// id, adopts a live `codex app-server` or starts one when absent, resumes the stored thread id,
-    /// launches the human TUI with `codex resume --remote`, rebinds the structured transport, and
-    /// rings the drain loop.
+    /// Tear down and unbind a wedged/unhealthy session backend so it cannot stay bound and block
+    /// a subsequent `ExplicitOperatorResume` with `RevivePlan::AlreadyLive`.
+    pub(crate) async fn teardown_unhealthy_session(&self, session: &SessionId) {
+        if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
+            self.teardown_harness_row(&row).await;
+        } else {
+            self.revoke_mcp_hub_tokens_for_session(session).await;
+            if let Some(pty) = &self.pty {
+                pty.kill_and_wait(session).await;
+            }
+            if let Some(agent) = &self.agent_concrete {
+                let _ = agent.detach_session(session, true).await;
+            }
+        }
+        if let Some(w) = &self.loop_wiring {
+            w.teardown_session_transports(session);
+        }
+    }
+
+    pub(crate) async fn ensure_alive_row_with_authority(
+        &self,
+        row: SessionRow,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_alive_row_with_native_request_for_authority(row, None, authority)
+            .await
+    }
+
+    pub(crate) async fn ensure_alive_row_with_native_request_for_authority(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        let route = revive_route(row.transport.as_deref());
+        if let Some(requested) = requested_key {
+            if route != ReviveRoute::OpenCodePlugin {
+                self.validate_requested_native_key_for_row(&row, requested)
+                    .await?;
+            }
+        }
+        match route {
+            ReviveRoute::Acp => {
+                self.ensure_live_row_with_key_and_authority(row, requested_key, authority)
+                    .await
+            }
+            ReviveRoute::Pty => {
+                self.ensure_harness_live_row_with_authority(row, authority)
+                    .await
+            }
+            ReviveRoute::CodexAppServer => {
+                self.ensure_codex_appserver_live_row_with_thread_and_authority(row, None, authority)
+                    .await
+            }
+            ReviveRoute::OpenCodePlugin => {
+                self.ensure_opencode_plugin_live_row_with_key_and_authority(
+                    row,
+                    requested_key,
+                    authority,
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn ensure_codex_appserver_live(
         &self,
         name: &str,
         project: &str,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let row = self.resolve_session_by_name(name, project).await?;
-        self.ensure_codex_appserver_live_row(row).await
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_codex_appserver_live_row(self.resolve_session_by_name(name, project).await?)
+            .await
     }
 
     pub(crate) async fn ensure_codex_appserver_live_row(
         &self,
         row: SessionRow,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        self.ensure_codex_appserver_live_row_with_thread(row, None)
-            .await
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_codex_appserver_live_row_with_thread_and_authority(
+            row,
+            None,
+            EnsureAuthority::AutomaticWake,
+        )
+        .await
     }
 
-    pub(crate) async fn ensure_codex_appserver_live_row_with_thread(
+    pub(crate) async fn ensure_codex_appserver_live_row_with_thread_and_authority(
         &self,
         mut row: SessionRow,
         requested_thread_id: Option<&str>,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let name = row.name.clone().ok_or_else(|| {
-            NexusError::Invalid("cannot revive unnamed Codex runtime".into()).to_contract_error()
-        })?;
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        if row.name.is_none() {
+            return Err(
+                NexusError::Invalid("cannot revive unnamed Codex runtime".into())
+                    .to_contract_error(),
+            );
+        }
         let session = row.session_id.clone();
-        let project = row.project.clone();
-        let client_key = row.client_key.clone().unwrap_or_else(|| session.0.clone());
-
-        if !row.is_agent() {
+        if !row.is_agent() || self.pty.is_none() {
+            if authority == EnsureAuthority::ExplicitOperatorResume {
+                self.clear_operator_stop_for_row(&row).await?;
+            }
             return Ok(session);
         }
-        let requested_thread_id = requested_thread_id.map(str::to_string);
-        if let Some(thread_id) = requested_thread_id.as_deref() {
-            let claimed = persist_codex_thread_binding_once(&self.store, &session, thread_id)
+        if let Some(tid) = requested_thread_id {
+            let _ = persist_codex_thread_binding_once(&self.store, &session, tid)
                 .await
                 .map_err(|e| e.to_contract_error())?;
-            if !claimed {
-                tracing::warn!(
-                    target: "nexus::codex",
-                    session = %session,
-                    thread_id = %thread_id,
-                    "codex resume restored thread id but could not claim durable binding because the session has no agent_id"
-                );
-            }
-            row.harness_session_id = Some(thread_id.to_string());
+            row.harness_session_id = Some(tid.into());
         }
-        let Some(supervisor) = self.pty.clone() else {
-            return Ok(session);
-        };
-        // Boot adoption and durable prompt recovery can both discover the same dead structured
-        // runtime. Collapse them into one revive, then re-check the final transport binding while
-        // still holding the shared gate.
-        let _revive = self.runtime_revive_gate.acquire(&session).await;
-        let transport = supervisor.codex_transport();
-        if transport.is_bound(&session) {
-            let bound_thread_id = transport.bound_thread_id(&session);
-            let bound_to_requested_thread = match requested_thread_id.as_deref() {
-                Some(thread_id) => bound_thread_id.as_deref() == Some(thread_id),
-                None => bound_thread_id.is_some(),
-            };
-            if bound_to_requested_thread {
-                self.make_live_agent_wakeable(&session, &project, row.paused)
-                    .await;
-                return Ok(session);
-            }
-        }
-        let reporting_agent = self.capture_model_reporting_agent(&row).await?;
-        let mut model_observation = self.reserve_native_observation(
-            &reporting_agent,
-            &session,
-            nexus_harness_codex::app_server::model_reporting::profile(),
-        )?;
-        model_observation.commit(self).await?;
-        let events = self
-            .loop_wiring
-            .as_ref()
-            .map(|w| w.events.clone())
-            .ok_or_else(|| nexus_contracts::ContractError {
-                code: -32004,
-                message: "codex app-server revive requires loop wiring (events sink)".into(),
-            })?;
-
-        let cwd = row
-            .cwd
-            .clone()
-            .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &name));
-        ensure_agent_launch_cwd(&cwd, row.cwd.is_none());
-        let nexus_exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(String::from))
-            .unwrap_or_else(|| "nexus".to_string());
-        let codex_state = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
-            .find_by_runtime_id(&session)
-            .await
-            .map_err(|e| e.to_contract_error())?;
-        let capsule = if self.store.has_split_authority() {
-            IdentitySessions::new(&self.store)
-                .find(&session.0)
-                .await
-                .map_err(|e| e.to_contract_error())?
-        } else {
-            None
-        };
-        let viewer_backend = if codex_state.is_some() {
-            nexus_harness_codex::storage::codex_runtime_viewer_backend(codex_state.as_ref())
-        } else {
-            capsule
-                .as_ref()
-                .and_then(|capsule| capsule.backend.as_deref())
-                .unwrap_or("pty")
-        };
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let revive_seed = nexus_harness_codex::storage::codex_runtime_revive_seed(
-            &std::path::PathBuf::from(&home),
-            &session,
-            codex_state.as_ref(),
-            row.harness_session_id.as_deref(),
-        );
-        let resume_codex_homes: Vec<std::path::PathBuf> = codex_state
-            .as_ref()
-            .and_then(|state| state.codex_home.clone())
-            .into_iter()
-            .collect();
-        let state_dir = revive_seed.state_dir.to_string_lossy().into_owned();
-        let rollout_root = revive_seed.rollout_root;
-        let thread_id = requested_thread_id
-            .or(revive_seed.thread_id)
-            .or_else(|| nexus_harness_codex::latest_rollout_thread_id(&rollout_root))
-            .ok_or_else(|| nexus_contracts::ContractError {
-                code: -32004,
-                message: format!(
-                    "cannot revive headed codex session {session}: no stored codex thread id and no rollout under {}",
-                    rollout_root.display()
-                ),
-            })?;
-
-        let size = portable_pty::PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        supervisor
-            .respawn_codex_appserver(
-                &session,
-                &reporting_agent,
-                &name,
-                &project,
-                &client_key,
-                &nexus_exe,
-                &cwd,
-                size,
-                events,
-                "codex",
-                None,
-                &state_dir,
-                Some(thread_id.clone()),
-                resume_codex_homes,
-                Some(self.codex_thread_persistence_callback()),
-                viewer_backend,
-                Some(model_observation.reporting()),
-            )
-            .await
-            .map_err(|e| nexus_contracts::ContractError {
-                code: -32004,
-                message: format!("codex app-server respawn failed: {e}"),
-            })?;
-
-        if transport.bound_thread_id(&session).as_deref() != Some(thread_id.as_str()) {
-            return Err(nexus_contracts::ContractError {
-                code: -32004,
-                message: format!(
-                    "codex app-server respawn returned without binding session {session} to thread {thread_id}"
-                ),
-            });
-        }
-
-        self.finish_codex_appserver_resume(&name, &session, &project, row.paused)
+        let (project, paused) = (row.project.clone(), row.paused);
+        let durable_was_not_responding = row.presence.as_deref() == Some("not_responding");
+        let (sid, outcome) = self
+            .ensure_via_two_stage(row, requested_thread_id, authority)
             .await?;
-        model_observation.activate_codex(self, &transport).await?;
-        Ok(session)
+        if matches!(outcome, EnsureOutcome::AlreadyLive) {
+            if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
+                let _ = self.presence.recover_online(&sid).await;
+            }
+            if !self.model_reporting.has_live_observer(&sid) {
+                let _ = self.presence.materialize_online(&sid).await;
+                self.ensure_live_headed_model_observer(&sid).await;
+            }
+            self.make_live_agent_wakeable(&sid, &project, paused).await;
+        }
+        Ok(sid)
     }
 
-    /// Restamp a revived Codex app-server row as live and publish best-effort resume telemetry.
-    ///
-    /// The liveness transition is load-bearing for prompt delivery; the lifecycle developer event is
-    /// metadata-only and must never fail the revive path.
     #[doc(hidden)]
     pub async fn finish_codex_appserver_resume(
         &self,
@@ -334,10 +342,7 @@ impl AppState {
         session: &SessionId,
         project: &str,
         paused: bool,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        // The drainer intentionally ignores agent-owned pending rows while the durable session is
-        // offline. Materialize liveness before spawning/ringing the loop; doing this afterward is
-        // a race where the first (and only) wake drains zero rows and mail waits for another post.
+    ) -> Result<SessionId, ContractError> {
         self.presence.materialize_online_for_resume(session).await?;
         self.make_live_agent_wakeable(session, project, paused)
             .await;
@@ -346,399 +351,242 @@ impl AppState {
         Ok(session.clone())
     }
 
-    /// REVIVE-ON-INTERACTION for headed OpenCode native-plugin sessions. Reuses the durable Nexus
-    /// session id, restarts the loopback plugin bridge, resumes the stored native OpenCode
-    /// `ses_*` id in that runtime's launch-local DB, rebinds structured turn delivery, and rings
-    /// the drain loop. A plain tmux adoption is intentionally not enough for this transport: after
-    /// a daemon restart the old plugin still points at the dead daemon's loopback URL/token, so
-    /// adopting the pane would route turns to the wrong input and lose completion callbacks.
     pub async fn ensure_opencode_plugin_live(
         &self,
         name: &str,
         project: &str,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let row = self.resolve_session_by_name(name, project).await?;
-        self.ensure_opencode_plugin_live_row(row).await
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_opencode_plugin_live_row(self.resolve_session_by_name(name, project).await?)
+            .await
     }
 
     pub(crate) async fn ensure_opencode_plugin_live_row(
         &self,
         row: SessionRow,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        self.ensure_opencode_plugin_live_row_with_key(row, None)
-            .await
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_opencode_plugin_live_row_with_key_and_authority(
+            row,
+            None,
+            EnsureAuthority::AutomaticWake,
+        )
+        .await
     }
 
-    pub(crate) async fn ensure_opencode_plugin_live_row_with_key(
+    pub(crate) async fn ensure_opencode_plugin_live_row_with_key_and_authority(
         &self,
         row: SessionRow,
         requested_key: Option<&str>,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let name = row.name.clone().ok_or_else(|| {
-            NexusError::Invalid("cannot revive unnamed OpenCode runtime".into()).to_contract_error()
-        })?;
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        if row.name.is_none() {
+            return Err(
+                NexusError::Invalid("cannot revive unnamed OpenCode runtime".into())
+                    .to_contract_error(),
+            );
+        }
         let session = row.session_id.clone();
+        if !row.is_agent() || self.pty.is_none() {
+            if authority == EnsureAuthority::ExplicitOperatorResume {
+                self.clear_operator_stop_for_row(&row).await?;
+            }
+            return Ok(session);
+        }
         let project = row.project.clone();
-        let client_key = row.client_key.clone().unwrap_or_else(|| session.0.clone());
-
-        if !row.is_agent() {
-            return Ok(session);
-        }
-        let Some(supervisor) = self.pty.clone() else {
-            return Ok(session);
-        };
-        // Boot adoption and delivery recovery run independently. Collapse their resurrection of
-        // this structured runtime into one launch, then re-check liveness under the gate so the
-        // waiter reuses the bridge/viewer pair installed by the owner.
-        let _revive = self.runtime_revive_gate.acquire(&session).await;
-        let kind = harness_from_token(row.agent.as_deref());
-        if headed_runtime_kind(&kind) != HeadedRuntimeKind::OpenCodePlugin {
-            return Err(NexusError::Invalid(format!(
-                "cannot revive runtime {session}: harness metadata does not match plugin transport"
-            ))
-            .to_contract_error());
-        }
-        let harness = harness_registry_by_id(&kind);
-        let reporting_agent = self.capture_model_reporting_agent(&row).await?;
-        let opencode_state = OpenCodeRuntimeStateRepo::new(&self.store)
-            .find_by_runtime_id(&session)
-            .await
-            .map_err(|e| e.to_contract_error())?;
-        let capsule = if self.store.has_split_authority() {
-            IdentitySessions::new(&self.store)
-                .find(&session.0)
-                .await
-                .map_err(|e| e.to_contract_error())?
-        } else {
-            None
-        };
-        let resume = self
-            .native_resume_plan_for_row(
-                &row,
-                harness,
-                &reporting_agent,
-                capsule.as_ref(),
-                opencode_state
-                    .as_ref()
-                    .and_then(|state| state.opencode_session_id.as_deref()),
-                requested_key,
-            )
+        let durable_was_not_responding = row.presence.as_deref() == Some("not_responding");
+        let (sid, outcome) = self
+            .ensure_via_two_stage(row, requested_key, authority)
             .await?;
-        if supervisor.has_opencode_plugin(&session)
-            && supervisor.transport().is_harness_alive(&session) == Some(true)
-        {
-            // Validate the requested identity before reuse; retain the existing model owner.
+        if matches!(outcome, EnsureOutcome::AlreadyLive) {
+            if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
+                let _ = self.mark_rebound_agent_live(&sid).await;
+            }
             let _ = self
-                .attach_opencode_plugin_session_machinery(&session, &project)
+                .attach_opencode_plugin_session_machinery(&sid, &project)
                 .await;
-            return Ok(session);
+            self.ensure_live_headed_model_observer(&sid).await;
         }
-        let events = self
-            .loop_wiring
-            .as_ref()
-            .map(|w| w.events.clone())
-            .ok_or_else(|| nexus_contracts::ContractError {
-                code: -32004,
-                message: "plugin revive requires loop wiring (events sink)".into(),
-            })?;
-        let cwd = row
-            .cwd
-            .clone()
-            .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &name));
-        ensure_agent_launch_cwd(&cwd, row.cwd.is_none());
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let state_dir = format!("{home}/.nexus");
-        let viewer_backend = opencode_state
-            .as_ref()
-            .map(|state| state.viewer_backend.as_str())
-            .or_else(|| {
-                capsule
-                    .as_ref()
-                    .and_then(|capsule| capsule.backend.as_deref())
-            })
-            .unwrap_or("tmux");
-        let size = portable_pty::PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        let mut model_observation = self.reserve_native_observation(
-            &reporting_agent,
-            &session,
-            nexus_agent::adapter::opencode::native::model_profile(),
-        )?;
-        model_observation.commit(self).await?;
-        supervisor
-            .launch_opencode_plugin(
-                &session,
-                row.agent_id.as_deref().unwrap_or(&name),
-                Some(&name),
-                &project,
-                &client_key,
-                &cwd,
-                size,
-                events,
-                &state_dir,
-                &resume.argv,
-                Some(&resume.native_key),
-                resume.store == nexus_harness_core::NativeResumeStore::OriginalRuntime,
-                viewer_backend,
-                Some(model_observation.reporting()),
-            )
-            .await
-            .map_err(|e| nexus_contracts::ContractError {
-                code: -32004,
-                message: format!("opencode native-plugin revive failed: {e}"),
-            })?;
-
-        if !supervisor.has_opencode_plugin(&session)
-            || supervisor.transport().is_harness_alive(&session) != Some(true)
-        {
-            return Err(nexus_contracts::ContractError {
-                code: -32004,
-                message: format!("timed out rebinding opencode plugin session {session}"),
-            });
-        }
-
-        self.attach_opencode_plugin_session_machinery(&session, &project)
-            .await?;
-        model_observation.activate_plugin(self, &supervisor).await?;
-        Ok(session)
+        Ok(sid)
     }
 
-    /// REVIVE-ON-INTERACTION: ensure the named PTY-backed agent's HARNESS is alive, respawning it
-    /// with an exact native resume id when required. Called on the
-    /// delivery paths — a DM `prompt` or a thread post to the agent — so messaging a dead agent
-    /// transparently brings it back BEFORE the message is injected. Reuses the session id (the
-    /// `/agent/<name>:<sid>` view + history carry over), restarts the appropriate output forwarder
-    /// (Claude native JSONL or generic PTY scraper) + drain loop, and stamps it online.
-    ///
-    /// Headed Codex is explicitly excluded from this generic tmux adoption path. A daemon restart
-    /// can leave both the remote TUI pane and `codex.sock` alive, but adopting either as a plain PTY
-    /// leaves the new daemon without a trustworthy Codex `turn/completed` stream. Codex rows must
-    /// revive through [`Self::ensure_codex_appserver_live`], which adopts or relaunches the
-    /// structured app-server bridge and binds a fresh completion forwarder.
     pub async fn ensure_harness_live(
         &self,
         name: &str,
         project: &str,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let row = self.resolve_session_by_name(name, project).await?;
-        self.ensure_harness_live_row(row).await
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_harness_live_row(self.resolve_session_by_name(name, project).await?)
+            .await
     }
 
     pub(crate) async fn ensure_harness_live_row(
         &self,
         row: SessionRow,
-    ) -> Result<SessionId, nexus_contracts::ContractError> {
-        let name = row.name.clone().ok_or_else(|| {
-            NexusError::Invalid("cannot revive unnamed harness runtime".into()).to_contract_error()
-        })?;
-        let session = row.session_id.clone();
-        let project = row.project.clone();
-        let client_key = row.client_key.clone().unwrap_or_else(|| session.0.clone());
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_harness_live_row_with_authority(row, EnsureAuthority::AutomaticWake)
+            .await
+    }
 
-        // Only AGENTS have a harness to revive — a DM/whatever can target an operator/app member.
+    pub(crate) async fn ensure_harness_live_row_with_authority(
+        &self,
+        row: SessionRow,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        if row.name.is_none() {
+            return Err(
+                NexusError::Invalid("cannot revive unnamed harness runtime".into())
+                    .to_contract_error(),
+            );
+        }
+        let session = row.session_id.clone();
         if !row.is_agent() {
+            if authority == EnsureAuthority::ExplicitOperatorResume {
+                self.clear_operator_stop_for_row(&row).await?;
+            }
             return Ok(session);
         }
         if row.agent.as_deref() == Some("codex")
             || row.transport.as_deref() == Some("codex-appserver")
         {
-            return self.ensure_codex_appserver_live_row(row).await;
+            return self
+                .ensure_codex_appserver_live_row_with_thread_and_authority(row, None, authority)
+                .await;
         }
-        // No supervisor (ACP/mock) → nothing to respawn; just hand back the id.
-        let Some(supervisor) = self.pty.clone() else {
-            return Ok(session);
-        };
-        // Already alive → nothing to do. `Some(true)` means a live bound harness; `None` (no probe)
-        // is treated as "leave it" — the ACP path doesn't run here.
-        if self.agent.is_harness_alive(&session) != Some(false) {
-            return Ok(session);
-        }
-
-        let kind = harness_from_token(row.agent.as_deref());
-        let harness = harness_registry_by_id(&kind);
-        let program = harness.program();
-        if program.is_empty() {
-            return Err(nexus_contracts::ContractError {
-                code: nexus_contracts::codes::INVALID_PARAMS,
-                message: format!("harness {kind:?} has no headed TUI program"),
-            });
-        }
-        let cwd = row
-            .cwd
-            .clone()
-            .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &name));
-        ensure_agent_launch_cwd(&cwd, row.cwd.is_none());
-
-        let capsule = if self.store.has_split_authority() {
-            IdentitySessions::new(&self.store)
-                .find(&session.0)
-                .await
-                .map_err(|e| e.to_contract_error())?
-        } else {
-            None
-        };
-        let viewer_backend = match kind.as_str() {
-            "hermes" => HermesRuntimeStateRepo::new(&self.store)
-                .find_by_runtime_id(&session)
-                .await
-                .map_err(|e| e.to_contract_error())?
-                .map(|state| state.viewer_backend)
-                .or_else(|| capsule.as_ref().and_then(|capsule| capsule.backend.clone()))
-                .unwrap_or_else(|| "tmux".to_string()),
-            "claude" => {
-                let state = nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
-                    .find_by_runtime_id(&session)
-                    .await
-                    .map_err(|e| e.to_contract_error())?;
-                if state.as_ref().is_some_and(|state| {
-                    state.tmux_socket.is_some() || state.tmux_session.is_some()
-                }) {
-                    "tmux".to_string()
-                } else if state.is_some() {
-                    "pty".to_string()
-                } else {
-                    capsule
-                        .as_ref()
-                        .and_then(|capsule| capsule.backend.clone())
-                        // Pre-split stores did not have a runtime capsule. Their headed Claude
-                        // launcher used deterministic tmux, so retain that legacy adoption shape
-                        // when neither the sidecar nor the capsule can identify a backend.
-                        .unwrap_or_else(|| "tmux".to_string())
-                }
+        if self.pty.is_none() {
+            if authority == EnsureAuthority::ExplicitOperatorResume {
+                self.clear_operator_stop_for_row(&row).await?;
             }
-            _ => capsule
-                .as_ref()
-                .and_then(|capsule| capsule.backend.clone())
-                .unwrap_or_else(|| "tmux".to_string()),
-        };
-
-        // If the daemon restarted while the tmux session survived, the in-memory PTY binding is gone
-        // but the deterministic tmux session is still the correct runtime. Adopt it before respawn so
-        // warm/revive remains a no-op for live headed harnesses.
-        if viewer_backend == "tmux"
-            && supervisor
-                .adopt_pty_backend(&session, &cwd, headed_runtime_kind(&kind))
-                .is_ok()
+            return Ok(session);
+        }
+        let durable_was_not_responding = row.presence.as_deref() == Some("not_responding");
+        let (sid, outcome) = self.ensure_via_two_stage(row, None, authority).await?;
+        if matches!(outcome, EnsureOutcome::AlreadyLive)
+            && self.agent.is_harness_alive(&sid) == Some(true)
         {
-            self.attach_pty_session_machinery(
-                &supervisor,
-                &session,
-                &project,
-                row.agent.as_deref(),
-                row.paused,
-            )
-            .await;
-            return Ok(session);
+            let ensured_binding = self
+                .pty
+                .as_ref()
+                .and_then(|p| p.transport().harness_for(&sid).ok());
+            if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
+                let _ = self.mark_rebound_agent_live(&sid).await;
+            }
+            if !self.model_reporting.has_live_observer(&sid) {
+                let _ = self.mark_rebound_agent_live(&sid).await;
+                self.ensure_live_headed_model_observer(&sid).await;
+            }
+            self.repair_already_live_pty_offline_hold(&sid, ensured_binding.as_ref())
+                .await;
         }
+        Ok(sid)
+    }
 
-        // Dead → respawn the harness for THIS session. Native-session harnesses must resume by
-        // exact durable id; generic cwd-based continuation can attach the wrong native session.
-        let nexus_exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(String::from))
-            .unwrap_or_else(|| "nexus".to_string());
-        let mut gateway_observation =
-            if headed_runtime_kind(&kind) == HeadedRuntimeKind::HermesGateway {
-                Some(
-                    self.prepare_gateway_resume(
-                        &row,
-                        nexus_agent::adapter::hermes::native::model_profile(),
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
-        // The native gateway restores its launch-local session-key store, not a CLI --session
-        // argument. The captured observer rejects any different root selected by that framework.
-        let revive_tail = if gateway_observation.is_some() {
-            Vec::new()
-        } else {
-            self.headed_revive_tail_for_row(&row, &kind).await?
-        };
-        let viewer_backend = match kind.as_str() {
-            "hermes" => HermesRuntimeStateRepo::new(&self.store)
-                .find_by_runtime_id(&session)
+    pub(super) fn codex_revive_model_profile() -> nexus_agent::adapter::NativeModelReportingProfile
+    {
+        nexus_harness_codex::app_server::model_reporting::profile()
+    }
+    pub(super) fn opencode_revive_model_profile(
+    ) -> nexus_agent::adapter::NativeModelReportingProfile {
+        nexus_agent::adapter::opencode::native::model_profile()
+    }
+    pub(super) fn hermes_revive_model_profile() -> nexus_agent::adapter::NativeModelReportingProfile
+    {
+        nexus_agent::adapter::hermes::native::model_profile()
+    }
+
+    pub(super) async fn resolve_headed_revive_viewer_backend(
+        &self,
+        kind: &HarnessId,
+        session: &SessionId,
+        cap: Option<&str>,
+    ) -> Result<String, ContractError> {
+        match headed_runtime_kind(kind) {
+            HeadedRuntimeKind::HermesGateway => Ok(HermesRuntimeStateRepo::new(&self.store)
+                .find_by_runtime_id(session)
                 .await
                 .map_err(|e| e.to_contract_error())?
-                .map(|state| state.viewer_backend)
-                .unwrap_or_else(|| "tmux".to_string()),
-            "claude" => {
-                let state = nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
-                    .find_by_runtime_id(&session)
+                .map(|s| s.viewer_backend)
+                .or_else(|| cap.map(str::to_string))
+                .unwrap_or_else(|| "mux".into())),
+            HeadedRuntimeKind::ClaudeNative => {
+                let s = nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+                    .find_by_runtime_id(session)
                     .await
                     .map_err(|e| e.to_contract_error())?;
-                if state.as_ref().is_some_and(|state| {
-                    state.tmux_socket.is_some() || state.tmux_session.is_some()
-                }) {
-                    "tmux".to_string()
-                } else {
-                    "pty".to_string()
-                }
+                Ok(backend_from_legacy_fields(
+                    s.is_some(),
+                    s.as_ref()
+                        .is_some_and(|x| x.tmux_socket.is_some() || x.tmux_session.is_some()),
+                    cap,
+                ))
             }
-            _ => "tmux".to_string(),
-        };
-        if kind.as_str() == "claude" {
-            supervisor.arm_claude_startup_wait(&session);
+            HeadedRuntimeKind::AntigravityNative => {
+                let s = nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(
+                    &self.store,
+                )
+                .find_by_runtime_id(session)
+                .await
+                .map_err(|e| e.to_contract_error())?;
+                Ok(backend_from_legacy_fields(
+                    s.is_some(),
+                    s.as_ref()
+                        .is_some_and(|x| x.tmux_socket.is_some() || x.tmux_session.is_some()),
+                    cap,
+                ))
+            }
+            _ => Ok(cap.unwrap_or("mux").into()),
         }
-        supervisor.kill(&session);
-        let respawn = self
-            .respawn_stored_terminal(
-                &supervisor,
-                &row,
-                &name,
-                &client_key,
-                &kind,
-                &viewer_backend,
-                &nexus_exe,
-                &cwd,
-                &revive_tail,
-                gateway_observation
-                    .as_ref()
-                    .map(|observation| observation.reporting()),
-            )
-            .await;
-        if let Err(error) = respawn {
-            supervisor.clear_claude_startup_wait(&session);
-            return Err(nexus_contracts::ContractError {
-                code: -32004,
-                message: format!("harness {viewer_backend} respawn failed: {error}"),
-            });
-        }
-        if kind.as_str() == "claude" {
-            supervisor
-                .wait_for_claude_startup(&session)
-                .map_err(|message| nexus_contracts::ContractError {
-                    code: -32004,
-                    message,
-                })?;
-        }
+    }
 
-        if let Some(observation) = gateway_observation.as_mut() {
-            self.attach_pty_session_machinery_checked(
-                &supervisor,
-                &session,
-                &project,
-                row.agent.as_deref(),
-                row.paused,
-            )
-            .await?;
-            observation.finish_gateway(self, &supervisor).await?;
+    pub(super) async fn resolve_codex_revive_seed(
+        &self,
+        row: &SessionRow,
+        requested_thread_id: Option<&str>,
+    ) -> Result<
+        (
+            String,
+            String,
+            Vec<std::path::PathBuf>,
+            Option<&'static str>,
+        ),
+        ContractError,
+    > {
+        let state = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+            .find_by_runtime_id(&row.session_id)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        let cap = self.find_identity_capsule(&row.session_id).await?;
+        let persisted = if state.is_some() {
+            nexus_harness_codex::storage::codex_runtime_viewer_backend(state.as_ref())
         } else {
-            self.attach_pty_session_machinery(
-                &supervisor,
-                &session,
-                &project,
-                row.agent.as_deref(),
-                row.paused,
-            )
-            .await;
-        }
-        Ok(session)
+            cap.as_ref()
+                .and_then(|c| c.backend.as_deref())
+                .unwrap_or("mux")
+        };
+        let fallback = (persisted == "tmux").then_some("legacy_backend_fallback_to_pty");
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let seed = nexus_harness_codex::storage::codex_runtime_revive_seed(
+            &std::path::PathBuf::from(&home),
+            &row.session_id,
+            state.as_ref(),
+            row.harness_session_id.as_deref(),
+        );
+        let homes = state
+            .as_ref()
+            .and_then(|s| s.codex_home.clone())
+            .into_iter()
+            .collect();
+        let tid = requested_thread_id
+            .map(str::to_string)
+            .or(seed.thread_id)
+            .or_else(|| nexus_harness_codex::latest_rollout_thread_id(&seed.rollout_root))
+            .ok_or_else(|| ContractError {
+                code: -32004,
+                message: format!("cannot revive headed codex session {}: no stored codex thread id and no rollout under {}", row.session_id, seed.rollout_root.display()),
+            })?;
+        Ok((
+            seed.state_dir.to_string_lossy().into_owned(),
+            tid,
+            homes,
+            fallback,
+        ))
     }
 
     #[doc(hidden)]
@@ -746,47 +594,73 @@ impl AppState {
         &self,
         row: &SessionRow,
         kind: &HarnessId,
-    ) -> Result<Vec<String>, nexus_contracts::ContractError> {
+    ) -> Result<Vec<String>, ContractError> {
+        self.headed_revive_tail_for_row_with_key(row, kind, None)
+            .await
+    }
+
+    pub(super) async fn headed_revive_tail_for_row_with_key(
+        &self,
+        row: &SessionRow,
+        kind: &HarnessId,
+        validated_key: Option<&str>,
+    ) -> Result<Vec<String>, ContractError> {
         let harness = harness_registry_by_id(kind);
         if let nexus_harness_core::ResumeStyle::Flag(prefix) = harness.resume_style() {
-            // The native session-id store for flag-resume harnesses is currently the
-            // legacy native runtime repo; a future flag-style harness must route its own
-            // durable key through the registry (P3).
-            let state = nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
-                .find_by_runtime_id(&row.session_id)
-                .await
-                .map_err(|e| e.to_contract_error())?;
-            let capsule = if self.store.has_split_authority() {
-                IdentitySessions::new(&self.store)
-                    .find(&row.session_id.0)
+            let (sidecar_key, add_dirs, mode) = if kind.as_str() == "agy" {
+                self.antigravity_sidecar_revive_spec(&row.session_id)
+                    .await?
+            } else {
+                let k = nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+                    .find_by_runtime_id(&row.session_id)
                     .await
                     .map_err(|e| e.to_contract_error())?
-            } else {
-                None
+                    .and_then(|s| s.claude_session_id);
+                (k, Vec::new(), None)
             };
-            let Some(native_session_id) = capsule
-                .and_then(|capsule| capsule.native_resume_key)
-                .or_else(|| state.and_then(|state| state.claude_session_id))
+            let cap = self
+                .find_identity_capsule(&row.session_id)
+                .await?
+                .and_then(|c| c.native_resume_key);
+            let Some(native_id) = validated_key
+                .map(str::to_owned)
+                .or(cap)
+                .or(sidecar_key)
                 .or_else(|| row.harness_session_id.clone())
                 .filter(|id| !id.is_empty())
             else {
-                return Err(nexus_contracts::ContractError {
+                return Err(ContractError {
                     code: nexus_contracts::codes::INVALID_PARAMS,
-                    message: format!(
-                        "cannot revive headed {} {}:{} without a stored {} session id; refusing unsafe --continue",
-                        harness.program(), row.display_name(), row.session_id.0, prefix.join(" ")
-                    ),
+                    message: format!("cannot revive headed {} {}:{} without a stored {} session id; refusing unsafe --continue", harness.program(), row.display_name(), row.session_id.0, prefix.join(" ")),
                 });
             };
+            if headed_runtime_kind(kind) == HeadedRuntimeKind::AntigravityNative {
+                return Ok(nexus_harness_antigravity::headed::build_revive_tail(
+                    &native_id,
+                    &add_dirs,
+                    mode.as_deref(),
+                ));
+            }
+            if headed_runtime_kind(kind) == HeadedRuntimeKind::ClaudeNative {
+                let (configured_model, configured_effort) =
+                    nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+                        .find_configured_model_effort(&row.session_id)
+                        .await
+                        .map_err(|e| e.to_contract_error())?;
+                return Ok(nexus_harness_claude::headed::build_revive_tail(
+                    &native_id,
+                    configured_model.as_deref(),
+                    configured_effort.as_deref(),
+                ));
+            }
             let mut tail: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
-            tail.push(native_session_id);
+            tail.push(native_id);
             return Ok(tail);
         }
-
         harness
             .revive_tail()
-            .map(|tail| tail.argv)
-            .map_err(|e| nexus_contracts::ContractError {
+            .map(|t| t.argv)
+            .map_err(|e| ContractError {
                 code: nexus_contracts::codes::INVALID_PARAMS,
                 message: format!("harness revive tail failed: {e}"),
             })
@@ -799,62 +673,41 @@ impl AppState {
         project: &str,
         harness: Option<&str>,
         paused: bool,
-    ) -> Result<(), nexus_contracts::ContractError> {
-        // Pending agent-owned rows are intentionally invisible while the durable runtime is
-        // offline. Restamp liveness BEFORE spawning/ringing the event loop; `spawn_loop` rings on
-        // attach, and spending that wake against an offline row drains nothing and strands the
-        // original notification until an unrelated later message arrives.
-        if let Err(error) = self.mark_rebound_agent_live(session).await {
-            tracing::warn!(
-                target: "nexus::revive",
-                session = %session,
-                error = ?error,
-                "failed to restamp headed PTY runtime live before wake; refusing to ring"
-            );
-            return Err(error);
-        }
-
-        // Spawn a fresh PtyReplyReader for the newly-bound tmux harness: the old one exited when the
-        // previous daemon lost its PTY channel. On revive/adoption we hook `pipe_output()` on the
-        // bound TmuxHarness and start a reader task. The drain loop ring pushes any queued mail.
-        //
-        // NOTE: app-server sessions (transport = "codex-appserver") are
-        // routed to `ensure_codex_appserver_live`, never here. Guard the reply-reader call anyway so
-        // any legacy codex row (transport = "pty" from before this dispatch flip) does NOT accidentally
-        // get the scrape reader re-attached on revive.
+    ) -> Result<(), ContractError> {
+        self.mark_rebound_agent_live(session).await?;
         if let Some(w) = &self.loop_wiring {
             self.spawn_raw_stream_writer_for_terminal(session).await;
             match headed_runtime_from_agent_token(harness) {
                 HeadedRuntimeKind::ClaudeNative => {
                     self.spawn_claude_native_forwarder_if_needed(session).await;
+                    self.kick_setup_monitor();
+                }
+                HeadedRuntimeKind::AntigravityNative => {
+                    self.spawn_antigravity_native_forwarder_if_needed(session)
+                        .await;
+                    self.kick_setup_monitor();
                 }
                 HeadedRuntimeKind::OpenCodePlugin => {
                     self.spawn_opencode_native_forwarder_if_needed(session)
-                        .await;
+                        .await
                 }
                 HeadedRuntimeKind::HermesGateway => {
-                    self.spawn_hermes_native_forwarder_if_needed(session).await;
+                    self.spawn_hermes_native_forwarder_if_needed(session).await
                 }
                 HeadedRuntimeKind::CodexAppServer => {}
                 HeadedRuntimeKind::Screen => {
-                    // Get the revived/adopted TmuxHarness's output stream via pipe-pane.
-                    let pty_output: broadcast::Receiver<Vec<u8>> =
-                        supervisor.pty_output(session).unwrap_or_else(|| {
-                            let (_, rx) = broadcast::channel::<Vec<u8>>(1);
-                            rx
-                        });
-                    // Structured harnesses are handled by native forwarders above; apply the screen
-                    // scraper to the remaining PTY harnesses.
+                    let rx = supervisor
+                        .pty_output(session)
+                        .unwrap_or_else(|| broadcast::channel::<Vec<u8>>(1).1);
                     spawn_pty_reply_reader(
                         session.to_owned(),
-                        pty_output,
+                        rx,
                         w.events.clone(),
                         w.bell.clone(),
                         1500,
                     );
                 }
             }
-            // Publish wake state and the loop together, after native setup/I/O has finished.
             let transition = w.store.lock_presence_transition().await;
             w.registry.set(
                 session,
@@ -867,17 +720,9 @@ impl AppState {
             w.spawn_loop_under_transition(session, project, &transition);
             w.ring(session);
         }
-        if let Err(error) = self
+        let _ = self
             .append_agent_lifecycle_for_session(session, "resume")
-            .await
-        {
-            tracing::warn!(
-                target: "nexus::revive",
-                session = %session,
-                error = ?error,
-                "failed to append headed PTY resume lifecycle event after adoption"
-            );
-        }
+            .await;
         Ok(())
     }
 
@@ -885,7 +730,7 @@ impl AppState {
         &self,
         session: &SessionId,
         project: &str,
-    ) -> Result<(), nexus_contracts::ContractError> {
+    ) -> Result<(), ContractError> {
         self.spawn_raw_stream_writer_for_terminal(session).await;
         self.spawn_opencode_native_forwarder_if_needed(session)
             .await;
@@ -893,26 +738,225 @@ impl AppState {
             w.spawn_loop(session, project).await;
             w.ring(session);
         }
-        if let Err(error) = self.mark_rebound_agent_live(session).await {
-            tracing::warn!(
-                target: "nexus::revive",
-                session = %session,
-                error = ?error,
-                "failed to restamp OpenCode plugin runtime live after revive"
-            );
-            return Err(error);
-        }
-        if let Err(error) = self
+        self.mark_rebound_agent_live(session).await?;
+        let _ = self
             .append_agent_lifecycle_for_session(session, "resume")
+            .await;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FreshLaunchFence {
+    pub(crate) admission_epoch: u64,
+    pub(crate) tombstone_cleared: bool,
+}
+
+impl AppState {
+    pub(crate) async fn capture_launch_admission_epoch(
+        &self,
+        agent_id: &str,
+        session: &SessionId,
+    ) -> FreshLaunchFence {
+        let admission_epoch = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(agent_id), session)
             .await
-        {
-            tracing::warn!(
-                target: "nexus::revive",
-                session = %session,
-                error = ?error,
-                "failed to append native plugin resume lifecycle event after revive"
-            );
+            .revocation_epoch();
+        FreshLaunchFence {
+            admission_epoch,
+            tombstone_cleared: false,
+        }
+    }
+
+    pub(crate) async fn teardown_failed_operator_stop_clear(&self, session: &SessionId) {
+        if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
+            self.teardown_harness_row(&row).await;
+        }
+        if let Some(w) = &self.loop_wiring {
+            w.teardown_session_transports(session);
+        }
+        let _ = self.presence.mark_transport_offline(session).await;
+    }
+
+    pub(crate) async fn admit_fresh_initial_prompt(
+        &self,
+        registered: &RegisteredRuntime,
+        fence: &mut FreshLaunchFence,
+    ) -> Result<crate::daemon::runtime_revive_gate::LifecycleLease, ContractError> {
+        let lease = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&registered.agent_id), &registered.session)
+            .await;
+        if lease.revocation_epoch() != fence.admission_epoch {
+            self.fail_initial_prompt_runtime(registered).await;
+            return Err(ContractError {
+                code: -32004,
+                message: "runtime lifecycle was stopped or replaced during launch".into(),
+            });
+        }
+        if !fence.tombstone_cleared {
+            if let Err(err) = self
+                .clear_operator_stop_under_lease(
+                    &lease,
+                    &registered.session.0,
+                    Some(&registered.agent_id),
+                )
+                .await
+            {
+                self.fail_initial_prompt_runtime(registered).await;
+                return Err(err);
+            }
+            fence.admission_epoch = lease.revocation_epoch();
+            fence.tombstone_cleared = true;
+        }
+        Ok(lease)
+    }
+
+    pub(crate) async fn wake_registered_runtime_if_admitted(
+        &self,
+        registered: &RegisteredRuntime,
+        fence: FreshLaunchFence,
+    ) -> Result<(), ContractError> {
+        let lease = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&registered.agent_id), &registered.session)
+            .await;
+        if lease.revocation_epoch() != fence.admission_epoch {
+            self.teardown_failed_operator_stop_clear(&registered.session)
+                .await;
+            return Err(ContractError {
+                code: -32004,
+                message: "runtime lifecycle was stopped or replaced during launch".into(),
+            });
+        }
+        if let Err(err) = self.wake_registered_runtime(registered).await {
+            self.teardown_failed_operator_stop_clear(&registered.session)
+                .await;
+            return Err(err.to_contract_error());
         }
         Ok(())
     }
+
+    pub(crate) async fn finish_fresh_launch(
+        &self,
+        agent_id: &str,
+        session: SessionId,
+        fence: FreshLaunchFence,
+    ) -> Result<SpawnResponse, ContractError> {
+        let lease = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(agent_id), &session)
+            .await;
+        if lease.revocation_epoch() != fence.admission_epoch {
+            self.teardown_failed_operator_stop_clear(&session).await;
+            return Err(ContractError {
+                code: -32004,
+                message: "runtime lifecycle was stopped or replaced during launch".into(),
+            });
+        }
+        if !fence.tombstone_cleared {
+            if let Err(err) = self
+                .clear_operator_stop_under_lease(&lease, &session.0, Some(agent_id))
+                .await
+            {
+                self.teardown_failed_operator_stop_clear(&session).await;
+                return Err(err);
+            }
+        }
+        if let Some(row) = Sessions::new(&self.store)
+            .find_by_session_id(&session)
+            .await
+            .map_err(|e| e.to_contract_error())?
+        {
+            if let Err(error) = self.enroll_supervision_locked(&row, true).await {
+                self.teardown_failed_operator_stop_clear(&session).await;
+                return Err(error.to_contract_error());
+            }
+        }
+        Ok(SpawnResponse {
+            session_id: session,
+        })
+    }
+
+    pub(crate) async fn same_identity_resume_row(
+        &self,
+        req: &SpawnRequest,
+        project: &str,
+    ) -> Result<Option<SessionRow>, ContractError> {
+        let harness = harness_registry_by_id(&req.kind);
+        if req.initial_prompt.is_some() || req.name.is_none() {
+            return Ok(None);
+        }
+        let (expected_transport, requested_key) = if req.headless {
+            if !matches!(req.backend.as_deref(), None | Some("acp")) {
+                return Ok(None);
+            }
+            let Some(key) = req.resume.as_deref().filter(|k| !k.is_empty()) else {
+                return Ok(None);
+            };
+            ("acp", key)
+        } else {
+            if !harness.resume_launch_revives_in_place() {
+                return Ok(None);
+            }
+            let nexus_harness_core::ResumeStyle::Flag(prefix) = harness.resume_style() else {
+                return Ok(None);
+            };
+            let Some(key) = pure_flag_resume_request_key(harness, prefix, &req.harness_args) else {
+                return Ok(None);
+            };
+            ("pty", key)
+        };
+        let Ok(id) = self
+            .resolve_launch_identity_for_session(req, project, &nexus_common::new_session_id())
+            .await
+        else {
+            return Ok(None);
+        };
+        let sessions = Sessions::new(&self.store);
+        let row = match sessions
+            .active_runtime_session_for_agent(&id.agent_id)
+            .await
+            .map_err(|e| e.to_contract_error())?
+        {
+            Some(row) => Some(row),
+            None => sessions
+                .find_by_agent_id(&id.agent_id)
+                .await
+                .map_err(|e| e.to_contract_error())?,
+        };
+        let Some(row) = row.filter(|r| {
+            r.is_agent()
+                && r.transport.as_deref() == Some(expected_transport)
+                && r.agent.as_deref() == Some(req.kind.as_str())
+        }) else {
+            return Ok(None);
+        };
+        let Ok(Some(stored)) = self.stored_native_resume_key_for_row(&row, &req.kind).await else {
+            return Ok(None);
+        };
+        Ok((stored == requested_key).then_some(row))
+    }
+}
+
+fn pure_flag_resume_request_key<'a>(
+    harness: &dyn nexus_harness_core::Harness,
+    prefix: &[&str],
+    args: &'a [String],
+) -> Option<&'a str> {
+    let parsed = harness.requested_native_resume_key(args).ok()?;
+    if args.len() == prefix.len() + 1 && prefix.iter().eq(&args[..prefix.len()]) {
+        return parsed.or_else(|| args.last().map(String::as_str).filter(|s| !s.is_empty()));
+    }
+    if prefix.len() == 1 && args.len() == 1 {
+        if let Some(rest) = args[0]
+            .strip_prefix(prefix[0])
+            .and_then(|r| r.strip_prefix('='))
+            .filter(|r| !r.is_empty())
+        {
+            return parsed.or(Some(rest));
+        }
+    }
+    None
 }

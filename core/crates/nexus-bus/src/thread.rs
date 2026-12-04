@@ -15,6 +15,18 @@ pub(crate) fn spec<'a>(
     thread_project: String,
     members: &'a [Recipient],
 ) -> WriteSpec<'a> {
+    spec_checked(thread_id, thread_name, thread_project, members, None)
+}
+
+/// Build a conditionally fenced thread write spec that verifies `expected_thread_id` inside the
+/// broadcast write transaction.
+pub(crate) fn spec_checked<'a>(
+    thread_id: &ThreadId,
+    thread_name: String,
+    thread_project: String,
+    members: &'a [Recipient],
+    expected_thread_id: Option<String>,
+) -> WriteSpec<'a> {
     WriteSpec {
         scope: Scope::Thread,
         thread: Some(thread_id.clone()),
@@ -23,6 +35,7 @@ pub(crate) fn spec<'a>(
         thread_name: Some(thread_name),
         topic_name: None,
         project: Some(thread_project),
+        expected_thread_id,
         recipients: members,
     }
 }

@@ -23,6 +23,17 @@ impl OpenCodeTelemetry {
         root: &str,
         at: i64,
     ) -> Vec<NativeTelemetryUpdate> {
+        self.observe_with_reserve(info, capacity, &Value::Null, root, at)
+    }
+
+    pub fn observe_with_reserve(
+        &mut self,
+        info: &Value,
+        capacity: &Value,
+        output_reserve: &Value,
+        root: &str,
+        at: i64,
+    ) -> Vec<NativeTelemetryUpdate> {
         if info.get("sessionID").and_then(Value::as_str) != Some(root)
             || self
                 .root
@@ -40,7 +51,7 @@ impl OpenCodeTelemetry {
         };
         let before = self.selected();
         let sample = if info.get("role").and_then(Value::as_str) == Some("assistant") {
-            decode(info, capacity, root, at)
+            decode(info, capacity, output_reserve, root, at)
         } else if info.get("role").and_then(Value::as_str) == Some("user") {
             Sample::default()
         } else {
@@ -116,19 +127,37 @@ fn metadata(root: &str, at: i64, source: &str) -> Option<TelemetryMetadata> {
     })
 }
 
-fn decode(info: &Value, capacity: &Value, root: &str, at: i64) -> Sample {
-    let count = |path: &str| {
+fn decode(info: &Value, capacity: &Value, output_reserve: &Value, root: &str, at: i64) -> Sample {
+    let required_count = |path: &str| {
         info.pointer(path)
             .and_then(Value::as_u64)
             .and_then(|v| TelemetryCounter::new(v).ok())
     };
+    let optional_count = |path: &str| -> Result<Option<TelemetryCounter>, ()> {
+        match info.pointer(path) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| TelemetryCounter::new(n).ok())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
     let fields = (|| {
+        // If `cache` is present and non-null, it must be an object so malformed cache payloads
+        // fail closed rather than silently dropping subfields.
+        if let Some(cache) = info.pointer("/tokens/cache") {
+            if !cache.is_null() && !cache.is_object() {
+                return None;
+            }
+        }
         Some((
-            count("/tokens/input")?,
-            count("/tokens/output")?,
-            count("/tokens/reasoning")?,
-            count("/tokens/cache/read")?,
-            count("/tokens/cache/write")?,
+            required_count("/tokens/input")?,
+            required_count("/tokens/output")?,
+            optional_count("/tokens/reasoning").ok()?,
+            optional_count("/tokens/cache/read").ok()?,
+            optional_count("/tokens/cache/write").ok()?,
+            optional_count("/tokens/total").ok()?,
         ))
     })();
     let usage = info
@@ -137,7 +166,7 @@ fn decode(info: &Value, capacity: &Value, root: &str, at: i64) -> Sample {
         .filter(|s| !s.is_empty())
         .map(|_| {
             let decode = || {
-                let (input, output, reasoning, read, write) = fields?;
+                let (input, output, reasoning, read, write, total) = fields?;
                 let value = TokenUsageObservation {
                     metadata: metadata(root, at, crate::OPENCODE_MESSAGE_USAGE_SOURCE)?,
                     scope: TokenUsageScope::LastResponse,
@@ -147,10 +176,10 @@ fn decode(info: &Value, capacity: &Value, root: &str, at: i64) -> Sample {
                     model: None,
                     input_tokens: Some(input),
                     output_tokens: Some(output),
-                    reasoning_tokens: Some(reasoning),
-                    cache_read_tokens: Some(read),
-                    cache_write_tokens: Some(write),
-                    total_tokens: None,
+                    reasoning_tokens: reasoning,
+                    cache_read_tokens: read,
+                    cache_write_tokens: write,
+                    total_tokens: total,
                 };
                 value.validate().ok()?;
                 Some(value)
@@ -160,67 +189,84 @@ fn decode(info: &Value, capacity: &Value, root: &str, at: i64) -> Sample {
                 NativeTelemetryValue::Observed,
             )
         });
-    let context = count("/tokens/output").filter(|n| n.get() > 0).map(|_| {
-        let decode = || {
-            let (input, output, reasoning, read, write) = fields?;
-            let used = [input, output, reasoning, read, write]
-                .into_iter()
-                .try_fold(0_u64, |sum, n| sum.checked_add(n.get()))?;
-            let basis =
-                Some(TelemetryId::new("opencode.1.17.17:live-tui-last-assistant-token-sum").ok()?);
-            let token = |n| {
-                TelemetryCounter::new(n)
-                    .ok()
-                    .map(|value| ContextTokenValue {
-                        value,
-                        provenance: TelemetryProvenance::Estimated,
-                        basis: basis.clone(),
+    let context = required_count("/tokens/output")
+        .filter(|n| n.get() > 0)
+        .map(|_| {
+            let decode = || {
+                let (input, output, reasoning, read, write, _) = fields?;
+                let used = [Some(input), Some(output), reasoning, read, write]
+                    .into_iter()
+                    .flatten()
+                    .try_fold(0_u64, |sum, n| sum.checked_add(n.get()))?;
+                let basis = Some(
+                    TelemetryId::new("opencode.1.17.17:live-tui-last-assistant-token-sum").ok()?,
+                );
+                let token = |n| {
+                    TelemetryCounter::new(n)
+                        .ok()
+                        .map(|value| ContextTokenValue {
+                            value,
+                            provenance: TelemetryProvenance::Estimated,
+                            basis: basis.clone(),
+                        })
+                };
+                let percent = |n| {
+                    TelemetryQuantity::new(n)
+                        .ok()
+                        .map(|value| ContextPercentageValue {
+                            value,
+                            provenance: TelemetryProvenance::Estimated,
+                            basis: basis.clone(),
+                        })
+                };
+                let capacity = if capacity.is_null() {
+                    None
+                } else {
+                    Some(TelemetryCounter::new(capacity.as_u64()?).ok()?.get())
+                };
+                if capacity == Some(0) {
+                    return None;
+                }
+                let reserve = if output_reserve.is_null() {
+                    None
+                } else {
+                    let r = TelemetryCounter::new(output_reserve.as_u64()?).ok()?;
+                    if r.get() == 0 {
+                        return None;
+                    }
+                    Some(ContextTokenValue {
+                        value: r,
+                        provenance: TelemetryProvenance::Native,
+                        basis: None,
                     })
+                };
+                let used_percent = capacity.map(|cap| (used as f64 / cap as f64 * 100.0).round());
+                let remaining = capacity.and_then(|cap| cap.checked_sub(used));
+                let value = ContextObservation {
+                    metadata: metadata(root, at, crate::OPENCODE_MESSAGE_CONTEXT_SOURCE)?,
+                    model: None,
+                    effective_capacity_tokens: capacity.map(|cap| ContextTokenValue {
+                        value: TelemetryCounter::new(cap).unwrap(),
+                        provenance: TelemetryProvenance::Native,
+                        basis: None,
+                    }),
+                    used_tokens: Some(token(used)?),
+                    remaining_tokens: remaining.and_then(token),
+                    used_percent: used_percent.and_then(percent),
+                    remaining_percent: used_percent
+                        .filter(|_| remaining.is_some())
+                        .and_then(|used| percent(100.0 - used)),
+                    output_reserve_tokens: reserve,
+                    compaction_count: None,
+                    reset_id: None,
+                };
+                value.validate().ok()?;
+                Some(value)
             };
-            let percent = |n| {
-                TelemetryQuantity::new(n)
-                    .ok()
-                    .map(|value| ContextPercentageValue {
-                        value,
-                        provenance: TelemetryProvenance::Estimated,
-                        basis: basis.clone(),
-                    })
-            };
-            let capacity = if capacity.is_null() {
-                None
-            } else {
-                Some(TelemetryCounter::new(capacity.as_u64()?).ok()?.get())
-            };
-            if capacity == Some(0) {
-                return None;
-            }
-            let used_percent = capacity.map(|cap| (used as f64 / cap as f64 * 100.0).round());
-            let remaining = capacity.and_then(|cap| cap.checked_sub(used));
-            let value = ContextObservation {
-                metadata: metadata(root, at, crate::OPENCODE_MESSAGE_CONTEXT_SOURCE)?,
-                model: None,
-                effective_capacity_tokens: capacity.map(|cap| ContextTokenValue {
-                    value: TelemetryCounter::new(cap).unwrap(),
-                    provenance: TelemetryProvenance::Native,
-                    basis: None,
-                }),
-                used_tokens: Some(token(used)?),
-                remaining_tokens: remaining.and_then(token),
-                used_percent: used_percent.and_then(percent),
-                remaining_percent: used_percent
-                    .filter(|_| remaining.is_some())
-                    .and_then(|used| percent(100.0 - used)),
-                output_reserve_tokens: None,
-                compaction_count: None,
-                reset_id: None,
-            };
-            value.validate().ok()?;
-            Some(value)
-        };
-        decode().map_or(
-            NativeTelemetryValue::Invalid,
-            NativeTelemetryValue::Observed,
-        )
-    });
+            decode().map_or(
+                NativeTelemetryValue::Invalid,
+                NativeTelemetryValue::Observed,
+            )
+        });
     Sample { usage, context }
 }

@@ -10,12 +10,12 @@ use nexus_contracts::HarnessId;
 
 pub use nexus_harness_core::HarnessLaunchSpec;
 
-fn home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
-}
-
 fn agent_root(agent_id: &str) -> String {
-    format!("{}/.nexus/agents/{agent_id}", home())
+    nexus_common::resolve_nexus_home()
+        .join("agents")
+        .join(agent_id)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Resolve the launch policy for one (harness, agent, session) triple.

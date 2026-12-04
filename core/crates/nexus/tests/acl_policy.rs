@@ -1,3 +1,6 @@
+// Computing the composed command worker future's layout exceeds the default test crate limit.
+#![recursion_limit = "256"]
+
 use std::sync::Arc;
 
 use nexus::daemon::{command_worker, AppState};

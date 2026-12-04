@@ -78,8 +78,8 @@ impl WsSink {
         }
     }
 
-    /// Attach the daemon-to-gateway push publisher. The stream store remains authoritative; this
-    /// publisher only emits frames after a row id exists.
+    /// Attach the daemon-to-gateway publisher. Ordinary stream frames follow row append;
+    /// an explicitly attached optional observer receives separate pre-append hook admission.
     pub fn with_gateway_stream(
         mut self,
         gateway_stream: crate::daemon::gateway_stream_socket::GatewayStreamPublisher,
@@ -282,6 +282,12 @@ impl WsSink {
                     }
                 };
                 let canonical_name = agent.name.clone();
+                let agent_metadata = agent
+                    .metadata_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .filter(|value| value.is_object())
+                    .unwrap_or_else(|| serde_json::json!({}));
                 let identity_payload = serde_json::json!({
                     "agentId": agent.agent_id,
                     "name": canonical_name,
@@ -297,6 +303,8 @@ impl WsSink {
                     "accessGrants": access_grants,
                     "disabledAt": agent.disabled_at,
                     "createdAt": agent.created_at,
+                    "agentMetadata": agent_metadata,
+                    "metadataRevision": agent.metadata_revision,
                 });
                 let mut runtime_payload = serde_json::json!({
                     "runtimeId": runtime.runtime_id,
@@ -317,6 +325,25 @@ impl WsSink {
                         .and_then(|row| row.native_resume_key.as_deref()),
                     "name": canonical_name,
                 });
+                // Supervision is a durable candidate observation, including
+                // inactive/backoff/capped/disabled episodes. Native presence is
+                // still owned solely by the exact runtime descriptor above.
+                if let Some(report) = DaemonState::new(store)
+                    .startup_revive_state()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|plan| {
+                        plan.candidates.into_iter().find(|candidate| {
+                            candidate.runtime_id == session_id.0 && candidate.agent_id == agent_id
+                        })
+                    })
+                    .and_then(|candidate| {
+                        candidate.supervision.map(|supervision| supervision.report)
+                    })
+                {
+                    runtime_payload["supervisionReport"] = serde_json::json!(report);
+                }
                 // The report and its durable revision come from the same exact-owner runtime
                 // read above. Omit legacy absence; never expose the private observer token.
                 if let Some(report) = runtime.model_report {
@@ -495,10 +522,16 @@ impl EventSink for WsSink {
             },
         ) = (&self.store, &event)
         {
+            if let Some(gateway_stream) = &self.gateway_stream {
+                gateway_stream
+                    .observe_agent_output(store, session_id, *kind, data)
+                    .await;
+            }
             let kind_str = serde_json::to_value(kind)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
+            warn_if_missing_producer_id(session_id, *kind, data);
             match nexus_store::repos::StreamEvents::new(store)
                 .append(session_id, &kind_str, &data.to_string())
                 .await
@@ -581,5 +614,42 @@ impl EventSink for WsSink {
         }
         // Broadcast is best-effort: a send with zero live receivers is not an error.
         let _ = self.tx.send(WsSink::to_notification(&event));
+    }
+}
+
+fn has_non_empty_str(data: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| {
+        data.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn warn_if_missing_producer_id(
+    session_id: &nexus_contracts::SessionId,
+    kind: nexus_contracts::AgentUpdateKind,
+    data: &serde_json::Value,
+) {
+    use nexus_contracts::AgentUpdateKind;
+    let missing = match kind {
+        AgentUpdateKind::Text => !has_non_empty_str(data, &["itemId", "item_id"]),
+        AgentUpdateKind::Thinking => {
+            data.get("status").and_then(serde_json::Value::as_str) != Some("compaction")
+                && !has_non_empty_str(data, &["itemId", "item_id"])
+        }
+        AgentUpdateKind::UserInput => {
+            !has_non_empty_str(data, &["clientMessageId", "client_message_id"])
+        }
+        AgentUpdateKind::ToolCall => !has_non_empty_str(data, &["id", "toolCallId"]),
+        _ => false,
+    };
+    if missing {
+        tracing::warn!(
+            target: "nexus::message_identity",
+            session_id = %session_id,
+            kind = ?kind,
+            "renderable agent.update entered WsSink without a producer-stamped stable ID"
+        );
     }
 }

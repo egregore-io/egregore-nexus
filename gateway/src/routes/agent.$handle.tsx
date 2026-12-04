@@ -37,16 +37,19 @@ export function parseHandle(handle: string): { name: string; sessionId: string }
 function AgentSessionRoute() {
   const { handle } = Route.useParams();
   const { name, sessionId } = parseHandle(handle);
-  const header = useAgentSessionView(name);
+  const header = useAgentSessionView(name, sessionId || undefined);
   const { facts } = useAgentFacts(name);
   const operator = useIdentityName();
   const you = operator
     ? { who: operator, glyph: operator.charAt(0).toUpperCase() }
     : undefined;
 
-  const { messages, send } = useAgentSession({
+  const { messages, send, modelStatus } = useAgentSession({
     name,
     sessionId: sessionId || undefined,
+    agentId: header.agentId,
+    // Remote (`name@node`) sessions carry their node explicitly on observe and prompt.
+    node: header.remoteNode,
     agent: {
       who: name,
       glyph: name.charAt(0).toUpperCase(),
@@ -62,11 +65,15 @@ function AgentSessionRoute() {
           key: name,
           title: header.title,
           presence: header.presence,
+          topic: header.topic,
+          remoteNode: header.remoteNode,
+          composerDisabledReason: header.composerDisabledReason,
           composerPlaceholder: header.composerPlaceholder,
           composerLabel: header.composerLabel,
         }}
         items={messages}
         onSend={send}
+        composerStatus={modelStatus}
         textRenderer="streamdown"
       />
       <ContextPanelContent>

@@ -1200,6 +1200,190 @@ async fn admin_evict_rejects_an_ambiguous_global_alias_without_removing_membersh
 }
 
 #[tokio::test]
+async fn admin_delete_projects_only_the_confirmed_deleted_identity() {
+    for split in [false, true] {
+        let (_directory, state, mut receiver) = if split {
+            let (directory, state, receiver) = split_state_with_gateway_stream().await;
+            (Some(directory), state, receiver)
+        } else {
+            let (state, receiver) = state_with_gateway_stream().await;
+            (None, state, receiver)
+        };
+        let target = register_agent_runtime(&state, "deleted", "demo").await;
+        let agent_id = target.agent_id.unwrap();
+        while receiver.try_recv().is_ok() {}
+        let remove = RemoveRequest {
+            agent_id: Some(agent_id.clone()),
+            name: "deleted".into(),
+            kill: false,
+        };
+        let stopped: RemoveResponse = call_ok(
+            &state,
+            caller("operator", "demo", Tier::Admin),
+            "admin.remove",
+            &remove,
+        )
+        .await;
+        assert_eq!(stopped.status, "removed");
+        while let Ok(frame) = receiver.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                assert_ne!(
+                    event.kind,
+                    nexus_contracts::GatewayProjectionKind::IdentityRemoved,
+                    "kill/detach must preserve durable identity"
+                );
+            }
+        }
+        let deleted: RemoveResponse = call_ok(
+            &state,
+            caller("operator", "demo", Tier::Admin),
+            "admin.delete",
+            &remove,
+        )
+        .await;
+        assert_eq!(deleted.status, "deleted");
+        assert!(Agents::new(&state.store)
+            .find_by_id(&agent_id.0)
+            .await
+            .unwrap()
+            .is_none());
+        let mut removals = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                if event.kind == nexus_contracts::GatewayProjectionKind::IdentityRemoved {
+                    removals.push(event);
+                }
+            }
+        }
+        assert_eq!(
+            removals.len(),
+            1,
+            "confirmed delete must remove the Gateway identity once (split={split})"
+        );
+        assert_eq!(removals[0].payload["agentId"], agent_id.0);
+        let missing: RemoveResponse = call_ok(
+            &state,
+            caller("operator", "demo", Tier::Admin),
+            "admin.delete",
+            &remove,
+        )
+        .await;
+        assert_eq!(missing.status, "not_found");
+        while let Ok(frame) = receiver.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                assert_ne!(
+                    event.kind,
+                    nexus_contracts::GatewayProjectionKind::IdentityRemoved,
+                    "not_found must not fabricate another deletion"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_delete_projects_committed_identity_even_when_transport_cleanup_fails() {
+    for split in [false, true] {
+        for identity_abort in [false, true] {
+            let (_directory, state, mut receiver) = if split {
+                let (directory, state, receiver) = split_state_with_gateway_stream().await;
+                (Some(directory), state, receiver)
+            } else {
+                let (state, receiver) = state_with_gateway_stream().await;
+                (None, state, receiver)
+            };
+            let target = register_agent_runtime(&state, "delete-tail", "demo").await;
+            let agent_id = target.agent_id.unwrap();
+            if identity_abort {
+                state.store.identity_conn().execute_batch(
+                    "CREATE TRIGGER t601_abort_identity BEFORE DELETE ON agents BEGIN SELECT RAISE(ABORT,'t601 identity abort'); END;",
+                ).await.unwrap();
+            } else {
+                state.store.conn.execute_batch(
+                    "CREATE TRIGGER t601_abort_transport BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'t601 transport abort'); END;",
+                ).await.unwrap();
+            }
+            while receiver.try_recv().is_ok() {}
+            let error = call_err(
+                &state,
+                caller("operator", "demo", Tier::Admin),
+                "admin.delete",
+                &RemoveRequest {
+                    agent_id: Some(agent_id.clone()),
+                    name: "delete-tail".into(),
+                    kill: false,
+                },
+            )
+            .await;
+            assert!(error.message.contains(if identity_abort {
+                "t601 identity abort"
+            } else {
+                "t601 transport abort"
+            }));
+            assert_eq!(
+                Agents::new(&state.store)
+                    .find_by_id(&agent_id.0)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                identity_abort
+            );
+            assert!(Sessions::new(&state.store)
+                .find_by_session_id(&target.session_id)
+                .await
+                .unwrap()
+                .is_some());
+            let mut removals = Vec::new();
+            while let Ok(frame) = receiver.try_recv() {
+                if let GatewayStreamFrame::Projection { event } = frame {
+                    if event.kind == nexus_contracts::GatewayProjectionKind::IdentityRemoved {
+                        removals.push(event);
+                    }
+                }
+            }
+            assert_eq!(
+                removals.len(),
+                usize::from(!identity_abort),
+                "split={split}, identity_abort={identity_abort}"
+            );
+            if !identity_abort {
+                assert_eq!(removals[0].payload["agentId"], agent_id.0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_delete_with_no_matching_session_reports_not_found() {
+    let state = state().await;
+    let kept = register_agent_runtime(&state, "kept", "demo").await;
+
+    let missing: RemoveResponse = call_ok(
+        &state,
+        caller("operator", "demo", Tier::Admin),
+        "admin.delete",
+        &RemoveRequest {
+            agent_id: None,
+            name: "no-such-agent".into(),
+            kill: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        missing.status, "not_found",
+        "a delete that matched nothing must not claim a purge"
+    );
+    assert!(
+        Sessions::new(&state.store)
+            .find_by_session_id(&kept.session_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "an unmatched delete leaves other agents alone"
+    );
+}
+
+#[tokio::test]
 async fn admin_delete_by_agent_id_deletes_renamed_target_not_stale_name_owner() {
     let state = state().await;
     let target = register_agent_runtime(&state, "target", "demo").await;

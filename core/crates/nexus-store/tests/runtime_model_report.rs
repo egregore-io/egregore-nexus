@@ -36,6 +36,313 @@ fn report() -> RuntimeModelReport {
     }
 }
 
+async fn acp_publication_fixture(store: &Store) {
+    stale_fixture(store).await;
+    stale_session(store).await;
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET agent_id='agent' WHERE session_id='runtime'",
+            (),
+        )
+        .await
+        .unwrap();
+    nexus_store::repos::IdentitySessions::new(store)
+        .upsert(nexus_store::repos::NewIdentitySession {
+            runtime_id: "runtime".into(),
+            agent_id: "agent".into(),
+            project: "p".into(),
+            harness: "opaque".into(),
+            mode: "acp".into(),
+            backend: None,
+            cwd: None,
+            native_resume_key: Some("native-root".into()),
+            client_key: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn owned_acp_transport_publication_requires_exact_canonical_binding() {
+    let path = TempStore::new();
+    let daemon = path.open().await;
+    let store = daemon.compatibility_store();
+    acp_publication_fixture(&store).await;
+    let repo = AgentRuntimes::new(&store);
+    let captured = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+    let authority_before = authority(&store, "runtime").await;
+    let prior = nexus_store::repos::IdentitySessions::new(&store)
+        .find("runtime")
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy = Sessions::new(&store)
+        .find_by_session_id(&SessionId("runtime".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    for field in ["session", "agent", "harness", "owner"] {
+        let mut wrong = captured.clone();
+        match field {
+            "session" => wrong.runtime_id = "foreign".into(),
+            "agent" => wrong.agent_id = "replacement".into(),
+            "harness" => wrong.harness = "foreign".into(),
+            "owner" => wrong.model_observer_token = Some("foreign".into()),
+            _ => unreachable!(),
+        }
+        assert!(
+            !repo
+                .commit_owned_acp_identity(&wrong, Some(&prior), &legacy, "native-root", false)
+                .await
+                .unwrap(),
+            "{field}"
+        );
+    }
+    assert!(!repo
+        .commit_owned_acp_identity(&captured, Some(&prior), &legacy, "foreign-root", false)
+        .await
+        .unwrap());
+    assert!(repo
+        .commit_owned_acp_identity(&captured, Some(&prior), &legacy, "native-root", false)
+        .await
+        .unwrap());
+    let published = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+    assert_eq!(published.transport.as_deref(), Some("acp"));
+    assert_eq!(authority(&store, "runtime").await, authority_before);
+    let updated_prior = nexus_store::repos::IdentitySessions::new(&store)
+        .find("runtime")
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy = Sessions::new(&store)
+        .find_by_session_id(&SessionId("runtime".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(repo
+        .commit_owned_acp_identity(
+            &published,
+            Some(&updated_prior),
+            &legacy,
+            "native-root",
+            false
+        )
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn owned_acp_transport_publication_never_overwrites_replacement_or_conflict() {
+    for changed in [
+        "UPDATE agent_runtimes SET agent_id='replacement' WHERE runtime_id='runtime'",
+        "UPDATE agent_runtimes SET transport='pty' WHERE runtime_id='runtime'",
+        "UPDATE agent_runtimes SET harness='foreign' WHERE runtime_id='runtime'",
+        "UPDATE agent_runtimes SET model_observer_token='new-owner' WHERE runtime_id='runtime'",
+        "UPDATE agent_runtimes SET model_observer_sequence=model_observer_sequence+1 WHERE runtime_id='runtime'",
+        "UPDATE agent_runtimes SET model_report_revision=model_report_revision+1 WHERE runtime_id='runtime'",
+        "UPDATE agent_runtimes SET active=0, stopped_at=99 WHERE runtime_id='runtime'",
+        "UPDATE identity_sessions SET native_resume_key='new-root' WHERE runtime_id='runtime'",
+        "UPDATE identity_sessions SET agent_id='replacement' WHERE runtime_id='runtime'",
+        "UPDATE identity_sessions SET harness='foreign' WHERE runtime_id='runtime'",
+        "DELETE FROM identity_sessions WHERE runtime_id='runtime'",
+    ] {
+        let path = TempStore::new();
+        let daemon = path.open().await;
+        let store = daemon.compatibility_store();
+        acp_publication_fixture(&store).await;
+        let repo = AgentRuntimes::new(&store);
+        let captured = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+        let prior = nexus_store::repos::IdentitySessions::new(&store).find("runtime").await.unwrap().unwrap();
+        let legacy = Sessions::new(&store).find_by_session_id(&SessionId("runtime".into())).await.unwrap().unwrap();
+        store.identity_conn().execute_batch(changed).await.unwrap();
+        let runtime_before = identity_values(&store, "SELECT * FROM agent_runtimes").await;
+        let identity_before = identity_values(&store, "SELECT * FROM identity_sessions").await;
+        assert!(!repo.commit_owned_acp_identity(&captured, Some(&prior), &legacy, "native-root", false).await.unwrap(), "{changed}");
+        assert_eq!(identity_values(&store, "SELECT * FROM agent_runtimes").await, runtime_before, "{changed}");
+        assert_eq!(identity_values(&store, "SELECT * FROM identity_sessions").await, identity_before, "{changed}");
+    }
+}
+
+#[tokio::test]
+async fn owned_acp_identity_accepts_explicit_no_hint_fallback_but_not_unexplained_root_change() {
+    let path = TempStore::new();
+    let daemon = path.open().await;
+    let store = daemon.compatibility_store();
+    acp_publication_fixture(&store).await;
+    Sessions::new(&store)
+        .set_harness_session_id(&SessionId("runtime".into()), "native-root")
+        .await
+        .unwrap();
+    let repo = AgentRuntimes::new(&store);
+    let captured = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+    let prior = nexus_store::repos::IdentitySessions::new(&store)
+        .find("runtime")
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy = Sessions::new(&store)
+        .find_by_session_id(&SessionId("runtime".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!repo
+        .commit_owned_acp_identity(&captured, Some(&prior), &legacy, "replacement-root", false)
+        .await
+        .unwrap());
+    assert_eq!(
+        nexus_store::repos::IdentitySessions::new(&store)
+            .find("runtime")
+            .await
+            .unwrap()
+            .unwrap(),
+        prior
+    );
+    assert!(repo
+        .commit_owned_acp_identity(&captured, Some(&prior), &legacy, "replacement-root", true)
+        .await
+        .unwrap());
+    assert_eq!(
+        nexus_store::repos::IdentitySessions::new(&store)
+            .find("runtime")
+            .await
+            .unwrap()
+            .unwrap()
+            .native_resume_key
+            .as_deref(),
+        Some("replacement-root")
+    );
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&SessionId("runtime".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .harness_session_id
+            .as_deref(),
+        Some("replacement-root")
+    );
+}
+
+#[tokio::test]
+async fn owned_acp_root_projection_preserves_changed_canonical_or_transport_owner() {
+    use std::{future::Future, task::Poll};
+    for changed in [
+        "canonical-root",
+        "canonical-owner",
+        "compatibility-root",
+        "compatibility-owner",
+    ] {
+        let path = TempStore::new();
+        let daemon = path.open().await;
+        let store = daemon.compatibility_store();
+        acp_publication_fixture(&store).await;
+        Sessions::new(&store)
+            .set_harness_session_id(&SessionId("runtime".into()), "native-root")
+            .await
+            .unwrap();
+        let repo = AgentRuntimes::new(&store);
+        let captured = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+        let prior = nexus_store::repos::IdentitySessions::new(&store)
+            .find("runtime")
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy = Sessions::new(&store)
+            .find_by_session_id(&SessionId("runtime".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        // Block only the transport stage while the independently owned canonical
+        // root/transport transaction is driven to completion.
+        let gate = store.begin_write_txn("hold_acp_projection").await.unwrap();
+        let mut pending = Box::pin(repo.commit_owned_acp_identity(
+            &captured,
+            Some(&prior),
+            &legacy,
+            "replacement-root",
+            true,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                if nexus_store::repos::IdentitySessions::new(&store)
+                    .find("runtime")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .native_resume_key
+                    .as_deref()
+                    == Some("replacement-root")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("canonical commit must precede blocked projection");
+        match changed {
+            "canonical-root" => {
+                store.identity_conn().execute(
+                "UPDATE identity_sessions SET native_resume_key='successor-root' WHERE runtime_id='runtime'", ()
+            ).await.unwrap();
+            }
+            "canonical-owner" => {
+                store.identity_conn().execute(
+                "UPDATE agent_runtimes SET model_observer_token='successor-owner' WHERE runtime_id='runtime'", ()
+            ).await.unwrap();
+            }
+            "compatibility-root" => {
+                gate.execute(
+                "UPDATE sessions SET harness_session_id='successor-root' WHERE session_id='runtime'", ()
+            ).await.unwrap();
+            }
+            "compatibility-owner" => {
+                gate.execute(
+                    "UPDATE sessions SET agent_id='replacement' WHERE session_id='runtime'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        gate.commit().await.unwrap();
+        let identity_before = identity_values(&store, "SELECT * FROM identity_sessions").await;
+        let runtime_before = identity_values(&store, "SELECT * FROM agent_runtimes").await;
+        let compatibility_before = Sessions::new(&store)
+            .find_by_session_id(&SessionId("runtime".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!pending.await.unwrap(), "{changed}");
+        assert_eq!(
+            identity_values(&store, "SELECT * FROM identity_sessions").await,
+            identity_before,
+            "{changed}"
+        );
+        assert_eq!(
+            identity_values(&store, "SELECT * FROM agent_runtimes").await,
+            runtime_before,
+            "{changed}"
+        );
+        assert_eq!(
+            Sessions::new(&store)
+                .find_by_session_id(&SessionId("runtime".into()))
+                .await
+                .unwrap()
+                .unwrap(),
+            compatibility_before,
+            "{changed}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn selected_retention_preserves_predicate_and_never_expands_capture() {
     let path = TempStore::new();

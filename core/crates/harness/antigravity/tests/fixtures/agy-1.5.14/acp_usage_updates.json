@@ -1,0 +1,26 @@
+[
+  {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+      "sessionId": "c5c16e7f-d7eb-4d67-9805-1904d1be62ca",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 0,
+        "size": 1048576
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+      "sessionId": "c5c16e7f-d7eb-4d67-9805-1904d1be62ca",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 8930,
+        "size": 1048576
+      }
+    }
+  }
+]

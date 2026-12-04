@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
@@ -16,11 +16,14 @@ vi.mock("../../routes/api/agui.observe", () => ({
 }));
 
 import {
+  authorizeGatewayAcp,
   createHeadlessGatewayServer,
+  gatewayAcpOptions,
   handleHeadlessGatewayRequest,
   migrateHeadlessGatewayStore,
   type HeadlessGatewayDispatchers,
 } from "./headless";
+import { createGatewayStore } from "../store/client";
 
 interface TestWebSocket {
   once(event: "open", listener: () => void): void;
@@ -94,6 +97,77 @@ function canonicalSessionObserve(): Promise<Response> {
 }
 
 describe("headless gateway", () => {
+  it("does not grant production ACP authority to injected HTTP dispatchers", async () => {
+    const server = await createHeadlessGatewayServer(dispatchers(), {
+      async startHooks() { return undefined; }, async startProjection() {}, async stopProjection() {}, async stopHooks() {},
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/agents/a/acp?expectedSessionId=s`);
+      await expect(new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); })).rejects.toThrow();
+    } finally { await server.shutdown(); }
+  });
+  it("routes injected ACP through the sole upgrade handler and joins it before service shutdown", async () => {
+    const streams = dispatchers(); const calls: string[] = []; let receive: ((raw: string | null) => void) | undefined;
+    streams.acp = {
+      authorize: async () => ({ caller: { name: "fixture", project: "default", principalId: "fixture" }, binding: { agentId: "a", runtimeId: "r", sessionId: "s" } }),
+      open: async () => ({
+        profile: { target: { agentId: "a", runtimeId: "r", sessionId: "s", conversationId: "primary" }, sendMethods: [], limitations: [], backend: "native-acp" },
+        async send() {}, async receive() { return new Promise(resolve => { receive = resolve; }); },
+        async close() { calls.push("acp:close"); receive?.(null); },
+      }),
+    };
+    const server = await createHeadlessGatewayServer(streams, {
+      async startHooks() { return undefined; }, async startProjection() {}, async stopProjection() { calls.push("projection:stop"); }, async stopHooks() {},
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      expect(server.listenerCount("upgrade")).toBe(1);
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/agents/a/acp?expectedSessionId=s`);
+      await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+      await server.shutdown();
+      expect(calls).toEqual(["acp:close", "projection:stop"]);
+      expect(server.listenerCount("upgrade")).toBe(0);
+    } finally { await server.shutdown(); }
+  });
+  it("cancels an idle SSE source when its HTTP reader disconnects", async () => {
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const cancel = vi.fn();
+    const streams = dispatchers();
+    streams.apiV1 = async () => new Response(new ReadableStream<Uint8Array>({
+      start(source) {
+        controller = source;
+        source.enqueue(new TextEncoder().encode("data: {}\n\n"));
+      },
+      cancel,
+    }), { headers: { "content-type": "text/event-stream" } });
+    const server = await createHeadlessGatewayServer(streams, {
+      async startHooks() { return undefined; },
+      async startProjection() {},
+      async stopProjection() {},
+      async stopHooks() {},
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const abort = new AbortController();
+    try {
+      const address = server.address() as AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/agent-sessions/s_fixture/events`, {
+        signal: abort.signal,
+      });
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: {}\n\n");
+      abort.abort();
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce(), { timeout: 500 });
+    } finally {
+      abort.abort();
+      if (!cancel.mock.calls.length) controller?.close();
+      server.closeAllConnections();
+      await server.shutdown();
+    }
+  });
+
   it("starts hooks before projection and closes both services", async () => {
     const calls: string[] = [];
     const afterReceipt = vi.fn(async () => undefined);
@@ -136,6 +210,42 @@ describe("headless gateway", () => {
       "hooks:stop",
       "connection:stop",
     ]);
+  });
+
+  it("owns recording after listener attachment and stops it before HTTP close", async () => {
+    const calls: string[] = [];
+    const server = await createHeadlessGatewayServer(dispatchers(), {
+      async startHooks() { return undefined; }, async startProjection() {},
+      async stopProjection() { calls.push("projection:stop"); }, async stopHooks() {},
+      attachRecording(server) {
+        server.once("listening", () => calls.push("recording:start"));
+        return { async stop() { calls.push("recording:stop"); } };
+      },
+    });
+    expect(calls).toEqual([]);
+    server.once("close", () => calls.push("http:close"));
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    await server.shutdown();
+    expect(calls[0]).toBe("recording:start");
+    expect(calls.indexOf("recording:stop")).toBeLessThan(calls.indexOf("http:close"));
+  });
+
+  it("stops accepting HTTP connections while the recorder finishes its last write", async () => {
+    let flush!: () => void;
+    const pendingWrite = new Promise<void>(resolve => { flush = resolve; });
+    const server = await createHeadlessGatewayServer(dispatchers(), {
+      async startHooks() { return undefined; }, async startProjection() {},
+      async stopProjection() {}, async stopHooks() {},
+      attachRecording: () => ({ stop: () => pendingWrite }),
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const stopping = server.shutdown();
+    try {
+      expect(server.listening).toBe(false);
+    } finally {
+      flush();
+      await stopping;
+    }
   });
 
   it("supports a v0.1.0 baseline-only activation step without starting the server", async () => {
@@ -656,6 +766,70 @@ describe("headless gateway", () => {
     });
     expect(deps.apiV1).not.toHaveBeenCalled();
     expect(deps.networkMcp).not.toHaveBeenCalled();
+  });
+});
+
+describe("flag-gated ACP context alias bootstrap", () => {
+  it("leaves the default ACP options unchanged and never opens the alias store with the flag off", async () => {
+    const store = vi.fn(async () => { throw new Error("must not open the store"); });
+    for (const env of [{}, { NEXUS_ACP_CONTEXT_ALIASES: "0" }, { NEXUS_ACP_CONTEXT_ALIASES: "true" }]) {
+      const options = await gatewayAcpOptions(env, store);
+      expect(options).toEqual({ authorize: authorizeGatewayAcp });
+      expect(Object.keys(options)).toEqual(["authorize"]);
+    }
+    expect(store).not.toHaveBeenCalled();
+  });
+
+  it("initializes the alias component and wires the transport only with the flag on", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-gateway-acp-context-"));
+    const db = await createGatewayStore({ url: `file:${join(dir, "gateway.db")}` });
+    try {
+      const options = await gatewayAcpOptions({ NEXUS_ACP_CONTEXT_ALIASES: "1" }, async () => db);
+      expect(options.authorize).toBe(authorizeGatewayAcp);
+      expect(options.context?.attach).toEqual(expect.any(Function));
+      const tables = await db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'acp_context_%' ORDER BY name");
+      expect(tables.rows.map(row => row.name)).toEqual(["acp_context_aliases", "acp_context_instance", "acp_context_schema"]);
+      expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows).toMatchObject([{ version: CURRENT_GATEWAY_SCHEMA_VERSION }]);
+    } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("fails flag-on startup closed on a corrupt alias component and stops started services", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-gateway-acp-context-"));
+    const db = await createGatewayStore({ url: `file:${join(dir, "gateway.db")}` });
+    const calls: string[] = [];
+    try {
+      await gatewayAcpOptions({ NEXUS_ACP_CONTEXT_ALIASES: "1" }, async () => db);
+      await db.execute("UPDATE acp_context_schema SET version=2");
+      const streams: HeadlessGatewayDispatchers = { ...dispatchers(), acp: () => gatewayAcpOptions({ NEXUS_ACP_CONTEXT_ALIASES: "1" }, async () => db) };
+      await expect(createHeadlessGatewayServer(streams, {
+        async startHooks() { calls.push("hooks:start"); return undefined; }, async startProjection() {},
+        async stopProjection() { calls.push("projection:stop"); }, async stopHooks() { calls.push("hooks:stop"); },
+      })).rejects.toThrow("ACP context store unavailable");
+      expect(calls).toEqual(["hooks:start", "projection:stop", "hooks:stop"]);
+    } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("resolves function-form ACP options once at startup and routes them through the sole upgrade handler", async () => {
+    const streams = dispatchers(); let resolved = 0; let receive: ((raw: string | null) => void) | undefined;
+    streams.acp = async () => {
+      resolved++;
+      return {
+        authorize: async () => ({ caller: { name: "fixture", project: "default", principalId: "fixture" }, binding: { agentId: "a", runtimeId: "r", sessionId: "s" } }),
+        open: async () => ({
+          profile: { target: { agentId: "a", runtimeId: "r", sessionId: "s", conversationId: "primary" }, sendMethods: [], limitations: [], backend: "native-acp" as const },
+          async send() {}, async receive() { return new Promise<string | null>(resolve => { receive = resolve; }); }, async close() { receive?.(null); },
+        }),
+      };
+    };
+    const server = await createHeadlessGatewayServer(streams, {
+      async startHooks() { return undefined; }, async startProjection() {}, async stopProjection() {}, async stopHooks() {},
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1/agents/a/acp?expectedSessionId=s`);
+      await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+      ws.close(); expect(resolved).toBe(1);
+    } finally { await server.shutdown(); }
   });
 });
 

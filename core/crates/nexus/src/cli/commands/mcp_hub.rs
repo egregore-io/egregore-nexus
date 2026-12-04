@@ -1,0 +1,493 @@
+//! `nexus mcp-hub` — Per-machine MCP Hub process (separate process behind the Gateway).
+//!
+//! Runs the `nexus-mcp-hub` Streamable HTTP server (`nexus mcp-hub run`) and diagnostics
+//! (`nexus mcp-hub doctor`). Never runs inside `nexus-daemon`.
+//!
+//! Safety invariants:
+//! - Loopback bind only (`127.0.0.1` / `[::1]`).
+//! - Defaults to [`LiveBrokerClient`] (`"brokerMode": "live"`) routing `nexus_bus` tool calls over
+//!   Nexus daemon IPC (and Gateway REST when `gateway.json` is present) under the hub-verified
+//!   caller's `client_key`. Passing `--allow-stub-broker` (or `NEXUS_MCP_HUB_ALLOW_STUB=1`)
+//!   selects the in-memory `StubBrokerClient` (`"brokerMode": "stub"`) for isolated dev/test runs.
+//! - Acquires exclusive singleton `state_dir/hub.lock` AND binds `TcpListener` BEFORE writing
+//!   `admin.token` or `hub.json`, ensuring a failed duplicate start leaves the live hub's
+//!   credentials and discovery byte-identical.
+//! - Handles both `SIGINT` (`ctrl_c`) and `SIGTERM` cleanly, removing `hub.json` and shutting
+//!   down all managed provider process groups.
+
+use std::fs::File;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Args, Subcommand};
+use serde_json::json;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+use nexus_mcp_hub::broker::{BrokerClient, BrokerMode, StubBrokerClient};
+use nexus_mcp_hub::browser_pool::PlaywrightPoolConfig;
+use nexus_mcp_hub::builtin_bus::NexusBusProvider;
+use nexus_mcp_hub::focus::FocusDefaults;
+use nexus_mcp_hub::tokens::generate_admin_token;
+use nexus_mcp_hub::vault::open_default_vault;
+use nexus_mcp_hub::{HubConfig, McpHub, DEFAULT_HUB_BIND};
+
+use super::mcp_hub_broker::LiveBrokerClient;
+
+/// Environment opt-in enabling development/test stub-broker mode for Slice 2A.
+pub const ALLOW_STUB_ENV: &str = "NEXUS_MCP_HUB_ALLOW_STUB";
+
+/// `nexus mcp-hub <subcommand>`.
+#[derive(Args, Debug)]
+pub struct McpHubArgs {
+    #[command(subcommand)]
+    pub command: Option<McpHubCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum McpHubCmd {
+    /// Run the per-machine MCP Hub server in the foreground.
+    Run(McpHubRunArgs),
+    /// Inspect MCP Hub configuration, vault backend, and default focus settings.
+    Doctor(McpHubDoctorArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct McpHubRunArgs {
+    /// Loopback TCP address to bind (`127.0.0.1:4102` by default).
+    #[arg(long, default_value = DEFAULT_HUB_BIND)]
+    pub bind: String,
+    /// Logical node name for this machine (defaults to hostname or `local`).
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Nexus home directory for daemon IPC and Gateway discovery (defaults to `$NEXUS_HOME`).
+    #[arg(long)]
+    pub nexus_home: Option<PathBuf>,
+    /// State directory for focus config, token digests, singleton lock, and `0600` admin token file.
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Use the in-memory StubBrokerClient instead of LiveBrokerClient (dev/test only).
+    #[arg(long)]
+    pub allow_stub_broker: bool,
+    /// Disable automatic registration of the lazy shared Playwright browser pool.
+    #[arg(long)]
+    pub no_playwright: bool,
+    /// Override the executable used for the shared Playwright MCP server (defaults to `npx`).
+    #[arg(long)]
+    pub playwright_command: Option<String>,
+    /// Override arguments passed to `--playwright-command` (repeatable).
+    #[arg(long)]
+    pub playwright_arg: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct McpHubDoctorArgs {
+    /// Nexus home directory for daemon IPC and Gateway discovery (defaults to `$NEXUS_HOME`).
+    #[arg(long)]
+    pub nexus_home: Option<PathBuf>,
+    /// State directory to inspect (defaults to `$NEXUS_HOME/mcp-hub`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Report stub mode instead of live mode (dev/test only).
+    #[arg(long)]
+    pub allow_stub_broker: bool,
+}
+
+pub fn default_state_dir() -> PathBuf {
+    crate::daemon::lifecycle::nexus_home().join("mcp-hub")
+}
+
+fn default_node_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+fn stub_broker_allowed(flag: bool) -> bool {
+    if flag {
+        return true;
+    }
+    matches!(
+        std::env::var(ALLOW_STUB_ENV).ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+/// Exclusive non-blocking singleton lock guarding `state_dir` ownership (`state_dir/hub.lock`).
+pub struct StateDirLock {
+    _file: File,
+}
+
+impl StateDirLock {
+    pub fn try_acquire(state_dir: &Path) -> Result<Self, std::io::Error> {
+        std::fs::create_dir_all(state_dir)?;
+        let lock_path = state_dir.join("hub.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: non-blocking advisory exclusive lock on an open file descriptor we own.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hub");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Prepared, bound, and singleton-locked hub server ready to serve.
+///
+/// Exposed for integration testing of bind-before-publish, duplicate-start non-clobbering,
+/// and graceful `SIGTERM` / shutdown cleanup.
+pub struct BoundHubServer {
+    pub hub: std::sync::Arc<McpHub>,
+    pub listener: TcpListener,
+    pub local_addr: SocketAddr,
+    pub discovery_path: PathBuf,
+    pub token_path: PathBuf,
+    _state_lock: StateDirLock,
+}
+
+impl BoundHubServer {
+    /// Acquire singleton lock + TCP listener bind FIRST, then construct `McpHub` and atomically
+    /// publish `admin.token` and `hub.json`. Any earlier failure leaves existing files untouched.
+    pub async fn prepare(args: &McpHubRunArgs) -> Result<Self, (ExitCode, String)> {
+        let bind_addr: SocketAddr = args.bind.parse().map_err(|err| {
+            (
+                ExitCode::from(2),
+                format!("error: invalid --bind address '{}': {err}", args.bind),
+            )
+        })?;
+        if !bind_addr.ip().is_loopback() {
+            return Err((
+                ExitCode::from(2),
+                format!(
+                    "error: nexus mcp-hub must bind to a loopback address (got {bind_addr}); \
+                     remote callers enter through the Gateway border"
+                ),
+            ));
+        }
+        let nexus_home = args
+            .nexus_home
+            .clone()
+            .unwrap_or_else(crate::daemon::lifecycle::nexus_home);
+        let state_dir = args
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| nexus_home.join("mcp-hub"));
+
+        // Step 1: Acquire exclusive singleton lock on state_dir BEFORE touching any files.
+        let state_lock = StateDirLock::try_acquire(&state_dir).map_err(|err| {
+            (
+                ExitCode::from(1),
+                format!(
+                    "error: another nexus mcp-hub instance already owns state dir '{}': {err}",
+                    state_dir.display()
+                ),
+            )
+        })?;
+
+        // Step 2: Bind TCP listener BEFORE generating/publishing admin.token or hub.json.
+        let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
+            (
+                ExitCode::from(1),
+                format!("error: failed to bind {bind_addr}: {err}"),
+            )
+        })?;
+        let local_addr = listener.local_addr().unwrap_or(bind_addr);
+
+        let admin_token = std::env::var("NEXUS_MCP_HUB_ADMIN_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(generate_admin_token);
+        let playwright = if args.no_playwright {
+            None
+        } else {
+            let mut pw = PlaywrightPoolConfig::default_npx();
+            if let Some(ref cmd) = args.playwright_command {
+                pw.command = cmd.clone();
+                pw.args = args.playwright_arg.clone();
+            } else if !args.playwright_arg.is_empty() {
+                pw.args = args.playwright_arg.clone();
+            }
+            Some(pw)
+        };
+        let config = HubConfig {
+            node_name: args.node.clone().unwrap_or_else(default_node_name),
+            bind_addr: local_addr,
+            state_dir: Some(state_dir.clone()),
+            admin_token: Some(admin_token.clone()),
+            playwright,
+        };
+
+        let broker: Arc<dyn BrokerClient> = if stub_broker_allowed(args.allow_stub_broker) {
+            Arc::new(StubBrokerClient::new())
+        } else {
+            Arc::new(LiveBrokerClient::new(nexus_home))
+        };
+
+        // Step 3: Initialize McpHub (loads tokens.json / focus.json) BEFORE publishing files.
+        let hub = McpHub::from_config_with_broker(&config, broker).map_err(|err| {
+            (
+                ExitCode::from(1),
+                format!("error: failed to initialize MCP hub: {err}"),
+            )
+        })?;
+
+        // Step 4: Publish admin.token (0600) and hub.json (0600); propagate any publication error.
+        let token_path = state_dir.join("admin.token");
+        write_private_file_atomic(&token_path, admin_token.as_bytes()).map_err(|err| {
+            (
+                ExitCode::from(1),
+                format!(
+                    "error: failed to write hub admin token file '{}': {err}",
+                    token_path.display()
+                ),
+            )
+        })?;
+
+        let discovery_path = state_dir.join("hub.json");
+        let discovery_doc = json!({
+            "pid": std::process::id(),
+            "node": hub.node_name(),
+            "brokerMode": hub.broker_mode(),
+            "ready": true,
+            "bindAddr": local_addr.to_string(),
+            "mcpUrl": hub.mcp_url(),
+            "adminBaseUrl": format!("http://{local_addr}"),
+            "adminTokenPath": token_path,
+        });
+        let discovery_bytes = serde_json::to_vec_pretty(&discovery_doc).map_err(|err| {
+            (
+                ExitCode::from(1),
+                format!("error: failed to serialize hub discovery doc: {err}"),
+            )
+        })?;
+        write_private_file_atomic(&discovery_path, &discovery_bytes).map_err(|err| {
+            (
+                ExitCode::from(1),
+                format!(
+                    "error: failed to write hub discovery file '{}': {err}",
+                    discovery_path.display()
+                ),
+            )
+        })?;
+
+        Ok(Self {
+            hub,
+            listener,
+            local_addr,
+            discovery_path,
+            token_path,
+            _state_lock: state_lock,
+        })
+    }
+
+    pub async fn serve_until(
+        self,
+        shutdown_signal: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), std::io::Error> {
+        let discovery_path = self.discovery_path.clone();
+        let res = self.hub.serve(self.listener, shutdown_signal).await;
+        // Remove hub.json while still holding _state_lock.
+        let _ = std::fs::remove_file(&discovery_path);
+        drop(self._state_lock);
+        res
+    }
+}
+
+pub async fn run(args: McpHubArgs, json_mode: bool) -> ExitCode {
+    match args.command.unwrap_or(McpHubCmd::Run(McpHubRunArgs {
+        bind: DEFAULT_HUB_BIND.to_string(),
+        node: None,
+        nexus_home: None,
+        state_dir: None,
+        allow_stub_broker: false,
+        no_playwright: false,
+        playwright_command: None,
+        playwright_arg: Vec::new(),
+    })) {
+        McpHubCmd::Run(run_args) => run_server(run_args).await,
+        McpHubCmd::Doctor(doc_args) => run_doctor(doc_args, json_mode),
+    }
+}
+
+fn install_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        // Register OS signal handlers BEFORE `BoundHubServer::prepare` publishes `hub.json`,
+        // eliminating the race where an immediate SIGTERM/SIGINT hits default SIG_DFL.
+        let sigterm = signal(SignalKind::terminate()).ok();
+        let sigint = signal(SignalKind::interrupt()).ok();
+        async move {
+            match (sigterm, sigint) {
+                (Some(mut term), Some(mut int)) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                }
+                (Some(mut term), None) => {
+                    let _ = term.recv().await;
+                }
+                (None, Some(mut int)) => {
+                    let _ = int.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        async move {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+async fn run_server(args: McpHubRunArgs) -> ExitCode {
+    nexus_common::init_tracing();
+
+    let shutdown = install_shutdown_signal();
+    let bound = match BoundHubServer::prepare(&args).await {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return code;
+        }
+    };
+    tracing::info!(
+        local_addr = %bound.local_addr,
+        node = bound.hub.node_name(),
+        broker_mode = bound.hub.broker_mode().as_str(),
+        vault = bound.hub.vault().backend_name(),
+        vault_ready = bound.hub.vault().available(),
+        discovery = %bound.discovery_path.display(),
+        "nexus mcp-hub listening"
+    );
+
+    match bound.serve_until(shutdown).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: mcp-hub exited with error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_doctor(args: McpHubDoctorArgs, json_mode: bool) -> ExitCode {
+    let nexus_home = args
+        .nexus_home
+        .unwrap_or_else(crate::daemon::lifecycle::nexus_home);
+    let state_dir = args
+        .state_dir
+        .unwrap_or_else(|| nexus_home.join("mcp-hub"));
+    let broker_mode = if stub_broker_allowed(args.allow_stub_broker) {
+        BrokerMode::Stub
+    } else {
+        BrokerMode::Live
+    };
+    let defaults = FocusDefaults::default();
+    let bus_tools: Vec<String> = NexusBusProvider::tool_specs()
+        .into_iter()
+        .map(|t| t.wire_name)
+        .collect();
+    let vault = open_default_vault(Some(&state_dir)).unwrap_or_else(|err| {
+        std::sync::Arc::new(nexus_mcp_hub::vault::UnavailableVault::new(err.to_string()))
+    });
+    let report = json!({
+        "nexusHome": nexus_home,
+        "stateDir": state_dir,
+        "defaultBind": DEFAULT_HUB_BIND,
+        "brokerMode": broker_mode,
+        "stubOptInFlag": "--allow-stub-broker",
+        "vaultBackend": vault.backend_name(),
+        "vaultReady": vault.available(),
+        "strictFocus": defaults.strict_focus,
+        "defaultEnabledProviders": defaults.enabled_providers,
+        "defaultDisabledProviders": defaults.disabled_providers,
+        "builtinBusTools": bus_tools,
+    });
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+        );
+    } else {
+        println!("nexus mcp-hub doctor");
+        println!("  nexus_home: {}", nexus_home.display());
+        println!("  state_dir: {}", state_dir.display());
+        println!("  default_bind: {DEFAULT_HUB_BIND}");
+        println!("  broker_mode: {}", broker_mode.as_str());
+        println!(
+            "  vault_backend: {} (ready={})",
+            vault.backend_name(),
+            vault.available()
+        );
+        println!(
+            "  focus_mode: {} (enabled={:?}, disabled={:?})",
+            if defaults.strict_focus { "strict" } else { "soft" },
+            defaults.enabled_providers,
+            defaults.disabled_providers,
+        );
+        println!(
+            "  builtin_bus_tools ({}): {}",
+            bus_tools.len(),
+            bus_tools.join(", ")
+        );
+    }
+    ExitCode::SUCCESS
+}

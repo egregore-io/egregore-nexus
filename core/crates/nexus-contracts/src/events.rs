@@ -128,6 +128,14 @@ pub enum AgentUpdateKind {
     /// Carries no content (`data`: `{}`); the gateway maps it to AG-UI `RUN_FINISHED` so the web
     /// console can close the streaming row.
     TurnEnd,
+    /// The harness is compacting (or has compacted) the agent's context (T-395). `data`:
+    /// `{"operationId": …, "phase": "started" | "ended" | "cleared", "source": …, "trigger"?:
+    /// "auto" | "manual", "startedAt"?, "endedAt"?, "preTokens"?, "postTokens"?, "durationMs"?, "detail"?}`.
+    /// One `operationId` spans an episode's start and end; `cleared` retires an episode that never
+    /// recorded an end; its optional `detail` is the harness's own words when it refused (for example
+    /// "Not enough messages to compact."). The Gateway carries it to clients as AG-UI CUSTOM
+    /// `nexus.compaction`.
+    Compaction,
 }
 
 /// Canonical `agent.update` payload for `kind: "tool_call"` — C-TOOL v1

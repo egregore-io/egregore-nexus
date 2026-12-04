@@ -401,7 +401,8 @@ fn token_usage_not_rendered() {
 
 #[test]
 fn item_completed_unknown_type_not_rendered() {
-    let params = serde_json::json!({"item": {"type": "contextCompaction", "id": "cc1"}});
+    // contextCompaction is rendered since T-395 (keyed compaction); review-mode items are not.
+    let params = serde_json::json!({"item": {"type": "enteredReviewMode", "id": "rm1"}});
 
     assert!(ev(method::ITEM_COMPLETED, params).is_none());
 }
@@ -436,4 +437,36 @@ fn small_delta_passes_through() {
     .unwrap();
 
     assert_eq!(event.data["text"], "hello");
+}
+
+// T-395: a context compaction item opens and closes one keyed episode.
+#[test]
+fn context_compaction_item_start_and_completion_share_one_operation_id() {
+    let item = serde_json::json!({ "type": "contextCompaction", "id": "item-cmp-1" });
+    let started = ev(
+        method::ITEM_STARTED,
+        serde_json::json!({ "threadId": "t", "turnId": "u", "item": item.clone() }),
+    )
+    .unwrap();
+    let ended = ev(
+        method::ITEM_COMPLETED,
+        serde_json::json!({ "threadId": "t", "turnId": "u", "item": item }),
+    )
+    .unwrap();
+    for (event, phase, at) in [
+        (&started, "started", "startedAt"),
+        (&ended, "ended", "endedAt"),
+    ] {
+        assert_eq!(event.kind, AgentUpdateKind::Compaction);
+        assert_eq!(event.data["operationId"], "codex-item-cmp-1");
+        assert_eq!(event.data["phase"], phase);
+        assert_eq!(event.data["source"], "codex");
+        assert!(event.data[at].as_u64().is_some());
+    }
+    // Other started items stay unrendered.
+    assert!(ev(
+        method::ITEM_STARTED,
+        serde_json::json!({ "item": { "type": "reasoning", "id": "r" } })
+    )
+    .is_none());
 }

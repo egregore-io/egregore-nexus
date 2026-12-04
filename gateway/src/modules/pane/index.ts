@@ -5,7 +5,7 @@ export type { PaneHeadProps } from "./PaneHead";
 export { Thread } from "./Thread";
 export type { ThreadProps } from "./Thread";
 export { Composer } from "./Composer";
-export type { ComposerProps } from "./Composer";
+export type { ComposerProps, MentionCandidate } from "./Composer";
 export { ConversationPane, LiveConversationPane, LiveChannelPane, MissingPane } from "./ConversationPane";
 export type { ConversationPaneProps, LiveConversationPaneProps, LiveChannelPaneProps } from "./ConversationPane";
 export type { ConversationView } from "./conversationView";
@@ -64,6 +64,7 @@ export {
   useArchiveThread,
   useDeleteThread,
   useRoster,
+  useThreadCandidates,
   useAgentFacts,
   usePubRuleFacts,
   useTierFacts,
@@ -77,6 +78,15 @@ export {
   useRotateSource,
   useRemoveSource,
 } from "./liveData";
-export type { FeedRow, AdminRow, MemberItem, Fact } from "./liveData";
+export type { FeedRow, AdminRow, MemberItem, MemberCandidate, Fact } from "./liveData";
+export {
+  GatewayRequestError,
+  NodeBadge,
+  gatewayError,
+  isUnreachable,
+  parseQualifiedName,
+  remoteNodeOf,
+  unreachableReason,
+} from "./remoteMember";
 
 export * from "./types";

@@ -1,0 +1,59 @@
+"""Gateway-only Nexus SDK, independent of recorders and native databases."""
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .acp_client import AcpAuth, AcpClient
+    from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
+    from .acp_channel import AcpChannel, AcpRemoteError, AcpClosedError, AcpCapacityError, AcpIncompleteCloseError, AcpCloseError
+    from .acp_transport import AcpFeatureError
+    from .acp import AcpError, SessionAcp
+    from .reader import (
+        BufferLimitError, Client, Delivery, EventStream, GatewayError, NexusError,
+        ProtocolError, RetryPolicy, StreamGap, StreamLimits, StreamRemoteError,
+        StreamSource, TransportError,
+    )
+
+__all__ = [
+    "AcpAuth", "AcpClient",
+    "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
+    "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
+    "AcpError", "SessionAcp",
+    "BufferLimitError", "Client", "Delivery", "EventStream", "GatewayError", "NexusError",
+    "ProtocolError", "RetryPolicy", "StreamGap", "StreamLimits", "StreamRemoteError",
+    "StreamSource", "TransportError",
+]
+
+
+def __getattr__(name):
+    # Hooks remain usable with only the Python standard library. Existing reader
+    # imports keep the same public classes without constructing a Client.
+    if name not in __all__:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    if name in ("NexusError", "ProtocolError", "TransportError"):
+        from . import errors
+        value = getattr(errors, name)
+    elif name in ("AcpAuth", "AcpClient"):
+        from . import acp_client
+        value = getattr(acp_client, name)
+    elif name in ("AcpFrame", "JsonNumber", "AcpProtocolError"):
+        from . import acp_json
+        value = getattr(acp_json, name)
+    elif name == "AcpFeatureError":
+        from .acp_transport import AcpFeatureError
+        value = AcpFeatureError
+    elif name in ("AcpChannel", "AcpRemoteError", "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError"):
+        from . import acp_channel
+        value = getattr(acp_channel, name)
+    elif name in ("AcpError", "SessionAcp"):
+        from . import acp
+        value = getattr(acp, name)
+    else:
+        from . import reader
+        value = getattr(reader, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

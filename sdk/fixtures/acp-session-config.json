@@ -1,0 +1,36 @@
+{
+  "fixtureVersion": 1,
+  "purpose": "Synthetic bound ACP configuration examples; not live provider evidence",
+  "state": {
+    "version": 1,
+    "binding": {"agentId": "a_example", "runtimeId": "s_example", "sessionId": "s_example"},
+    "backend": "acp",
+    "revision": 2,
+    "initialize": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "authMethods": []},
+    "session": {
+      "sessionId": "native-example",
+      "configOptions": [
+        {"id": "native-model", "name": "Model", "category": "model", "type": "select", "currentValue": "provider/model-a", "options": [
+          {"group": "recommended", "name": "Recommended", "options": [{"value": "provider/model-a", "name": "A"}, {"value": "provider/model-b", "name": "B 日本語"}]}
+        ], "_meta": {"provider": "example"}},
+        {"id": "native-depth", "name": "Depth", "type": "select", "currentValue": "low", "options": [{"value": "low", "name": "Low"}]}
+      ],
+      "modes": {"currentModeId": "code", "availableModes": [{"id": "code", "name": "Code"}]}
+    },
+    "methods": ["session/cancel", "session/set_config_option", "session/set_mode"]
+  },
+  "setterRequest": {"jsonrpc": "2.0", "id": "choice-1", "method": "session/set_config_option", "params": {"sessionId": "s_example", "configId": "native-model", "value": "provider/model-b"}},
+  "setterResponse": {"jsonrpc": "2.0", "id": "choice-1", "result": {"configOptions": [
+    {"id": "native-model", "name": "Model", "category": "model", "type": "select", "currentValue": "provider/model-b", "options": [{"value": "provider/model-b", "name": "B 日本語"}]},
+    {"id": "native-depth", "name": "Depth", "type": "select", "currentValue": "high", "options": [{"value": "high", "name": "High"}]}
+  ], "_meta": {"nativeResponse": true}}},
+  "nativeUpdate": {"sessionId": "native-example", "update": {"sessionUpdate": "config_option_update", "configOptions": [
+    {"id": "native-depth", "name": "Depth", "type": "select", "currentValue": "medium", "options": [{"value": "medium", "name": "Medium"}]}
+  ]}},
+  "nativeError": {"jsonrpc": "2.0", "id": "choice-1", "error": {"code": -32602, "message": "provider rejected selection", "data": {"configId": "native-model"}}},
+  "headedUnsupported": {
+    "version": 1,
+    "binding": {"agentId": "a_headed", "runtimeId": "s_headed", "sessionId": "s_headed"},
+    "backend": "headed", "revision": 0, "initialize": null, "session": null, "methods": []
+  }
+}

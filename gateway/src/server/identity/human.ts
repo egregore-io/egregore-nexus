@@ -38,6 +38,8 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const PASSWORD_KEY_BYTES = 32;
 const HUMAN_HARNESS = "other" satisfies HarnessId;
+const DUMMY_PASSWORD_HASH =
+  "scrypt$16384$8$1$00000000000000000000000000000000$abfdd81bf7129c0eb2d1a12469d84d24639044a94ce15e6b8fa230aaed3949ea";
 
 function normalizeName(name: string): string {
   return name.trim().toLowerCase();
@@ -91,9 +93,16 @@ async function verifyPassword(password: string, encoded: string): Promise<boolea
 }
 
 export class HumanAuthError extends Error {
-  constructor(message = "invalid name or password") {
+  readonly status: number;
+  readonly code?: string;
+  constructor(
+    message = "invalid name or password",
+    options: { status?: number; code?: string } = {},
+  ) {
     super(message);
     this.name = "HumanAuthError";
+    this.status = options.status ?? 401;
+    this.code = options.code;
   }
 }
 
@@ -111,6 +120,10 @@ export interface HumanDeps {
   genId: () => string;
   /** Epoch-ms clock.  Inject in tests to avoid non-determinism. */
   now: () => number;
+  /** Whether an unknown `name` may create a new human account. Defaults to `true`. */
+  allowSignup?: boolean;
+  /** Session creation locality (`"local"` only for direct loopback without proxy headers). */
+  sessionLocality?: "local" | "remote";
 }
 
 /** Deps for read-only `currentHuman` (no RPC needed). */
@@ -152,6 +165,8 @@ export interface HumanIdentity extends GatewayCallerIdentity {
   humanUserId: string;
   /** Immutable local-human principal id. */
   principalId: string;
+  /** Whether this session was created over direct loopback without proxy headers. */
+  sessionLocality: "local" | "remote";
 }
 
 // ── registerHuman ────────────────────────────────────────────────────────────
@@ -166,6 +181,9 @@ export async function registerHuman(
   deps: HumanDeps,
 ): Promise<RegisterHumanResult> {
   const { db, commands, genId, now } = deps;
+  const allowSignup = deps.allowSignup ?? true;
+  const sessionLocality: "local" | "remote" =
+    deps.sessionLocality === "local" ? "local" : "remote";
   const name = input.name.trim();
   const nameKey = normalizeName(name);
   if (!nameKey) throw new Error("name is required");
@@ -189,7 +207,15 @@ export async function registerHuman(
   const existingUser = existing.rows[0];
   if (existingUser) {
     const ok = await verifyPassword(input.password, String(existingUser.password_hash));
-    if (!ok) throw new HumanAuthError();
+    if (!ok) {
+      if (!allowSignup) {
+        throw new HumanAuthError(
+          "invalid name or password; remote signup is disabled",
+          { status: 403, code: "signup_disabled" },
+        );
+      }
+      throw new HumanAuthError();
+    }
     displayName = String(existingUser.name);
     project = String(existingUser.project);
     clientKey = String(existingUser.client_key);
@@ -202,6 +228,15 @@ export async function registerHuman(
       throw new Error(`registerHuman: existing account ${nameKey} has no immutable human id`);
     }
   } else {
+    if (!allowSignup) {
+      // Run the same scrypt path so unknown-name rejections are timing-indistinguishable
+      // from wrong-password rejections when remote signup is disabled.
+      await verifyPassword(input.password, DUMMY_PASSWORD_HASH);
+      throw new HumanAuthError(
+        "invalid name or password; remote signup is disabled",
+        { status: 403, code: "signup_disabled" },
+      );
+    }
     clientKey = genId();
     humanUserId = humanUserIdForClientKey(clientKey);
     newUserPasswordHash = await hashPassword(input.password);
@@ -290,28 +325,56 @@ export async function registerHuman(
   }
 
   // Persist the session row.
-  await db.execute({
-    sql: `INSERT INTO human_session
-            (cookie_token, name, client_key, project, daemon_session_id, created_at,
-             human_user_id, principal_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(cookie_token) DO UPDATE SET
-            name = excluded.name,
-            project = excluded.project,
-            daemon_session_id = excluded.daemon_session_id,
-            human_user_id = excluded.human_user_id,
-            principal_id = excluded.principal_id`,
-    args: [
-      cookieToken,
-      displayName,
-      clientKey,
-      project,
-      sessionId,
-      at,
-      humanUserId,
-      principal.principalId,
-    ],
-  });
+  try {
+    await db.execute({
+      sql: `INSERT INTO human_session
+              (cookie_token, name, client_key, project, daemon_session_id, created_at,
+               human_user_id, principal_id, session_locality)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cookie_token) DO UPDATE SET
+              name = excluded.name,
+              project = excluded.project,
+              daemon_session_id = excluded.daemon_session_id,
+              human_user_id = excluded.human_user_id,
+              principal_id = excluded.principal_id,
+              session_locality = excluded.session_locality`,
+      args: [
+        cookieToken,
+        displayName,
+        clientKey,
+        project,
+        sessionId,
+        at,
+        humanUserId,
+        principal.principalId,
+        sessionLocality,
+      ],
+    });
+  } catch (err) {
+    if (!isMissingSessionLocalityColumnError(err)) throw err;
+    await db.execute({
+      sql: `INSERT INTO human_session
+              (cookie_token, name, client_key, project, daemon_session_id, created_at,
+               human_user_id, principal_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cookie_token) DO UPDATE SET
+              name = excluded.name,
+              project = excluded.project,
+              daemon_session_id = excluded.daemon_session_id,
+              human_user_id = excluded.human_user_id,
+              principal_id = excluded.principal_id`,
+      args: [
+        cookieToken,
+        displayName,
+        clientKey,
+        project,
+        sessionId,
+        at,
+        humanUserId,
+        principal.principalId,
+      ],
+    });
+  }
 
   return {
     cookieToken,
@@ -335,28 +398,54 @@ export async function currentHuman(
   deps: ReadHumanDeps,
 ): Promise<HumanIdentity | null> {
   const { db } = deps;
-  const res = await db.execute({
-    sql: `SELECT s.name, s.project, s.daemon_session_id, s.client_key,
-                 s.human_user_id, s.principal_id
-          FROM human_session AS s
-          JOIN human_user AS u
-            ON u.client_key = s.client_key AND u.human_user_id = s.human_user_id
-          WHERE s.cookie_token = ?
-          LIMIT 1`,
-    args: [cookieToken],
-  });
+  let res;
+  let hasSessionLocality = true;
+  try {
+    res = await db.execute({
+      sql: `SELECT s.name, s.project, s.daemon_session_id, s.client_key,
+                   s.human_user_id, s.principal_id, s.session_locality
+            FROM human_session AS s
+            JOIN human_user AS u
+              ON u.client_key = s.client_key AND u.human_user_id = s.human_user_id
+            WHERE s.cookie_token = ?
+            LIMIT 1`,
+      args: [cookieToken],
+    });
+  } catch (err) {
+    if (!isMissingSessionLocalityColumnError(err)) throw err;
+    hasSessionLocality = false;
+    res = await db.execute({
+      sql: `SELECT s.name, s.project, s.daemon_session_id, s.client_key,
+                   s.human_user_id, s.principal_id
+            FROM human_session AS s
+            JOIN human_user AS u
+              ON u.client_key = s.client_key AND u.human_user_id = s.human_user_id
+            WHERE s.cookie_token = ?
+            LIMIT 1`,
+      args: [cookieToken],
+    });
+  }
 
   const row = res.rows[0];
   if (!row) return null;
+
+  const sessionLocality =
+    hasSessionLocality && row.session_locality === "local" ? "local" : "remote";
 
   return {
     id: String(row.principal_id),
     name: String(row.name),
     project: String(row.project),
     ...humanPrincipalAttributes(),
+    sessionLocality,
     sessionId: String(row.daemon_session_id),
     clientKey: String(row.client_key),
     humanUserId: String(row.human_user_id),
     principalId: String(row.principal_id),
   };
+}
+
+function isMissingSessionLocalityColumnError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no such column/i.test(msg) && /session_locality/i.test(msg);
 }

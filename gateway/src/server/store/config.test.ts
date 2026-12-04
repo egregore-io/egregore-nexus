@@ -1,7 +1,22 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { GatewayStoreConfigError, gatewayStoreConfig } from "./config";
+import {
+  GatewayStoreConfigError,
+  gatewayAcpContextAliasesEnabled,
+  gatewayStoreConfig,
+  parseLocalGatewayStoreUrl,
+} from "./config";
+
+describe("ACP context alias flag", () => {
+  it("defaults off and enables only on the exact opt-in value", () => {
+    expect(gatewayAcpContextAliasesEnabled({})).toBe(false);
+    for (const value of ["", "0", "true", "yes", "on", " 2 ", "11"]) {
+      expect(gatewayAcpContextAliasesEnabled({ NEXUS_ACP_CONTEXT_ALIASES: value })).toBe(false);
+    }
+    expect(gatewayAcpContextAliasesEnabled({ NEXUS_ACP_CONTEXT_ALIASES: "1" })).toBe(true);
+  });
+});
 
 describe("Gateway canonical store configuration", () => {
   it("defaults to a local Gateway-owned database", () => {
@@ -10,10 +25,23 @@ describe("Gateway canonical store configuration", () => {
     });
   });
 
-  it("prefers NEXUS_GATEWAY_DB over the deprecated webconsole alias", () => {
+  it("derives gateway.db from NEXUS_HOME when explicit DB variables are unset", () => {
+    expect(gatewayStoreConfig({ NEXUS_HOME: "/tmp/isolated-nexus" }, "/home/test")).toEqual({
+      url: `file:${join("/tmp/isolated-nexus", "gateway.db")}`,
+    });
+    expect(gatewayStoreConfig({ NEXUS_HOME: "~/alt-nexus" }, "/home/test")).toEqual({
+      url: `file:${join("/home/test", "alt-nexus", "gateway.db")}`,
+    });
+    expect(gatewayStoreConfig({ NEXUS_HOME: "   " }, "/home/test")).toEqual({
+      url: `file:${join("/home/test", ".nexus", "gateway.db")}`,
+    });
+  });
+
+  it("prefers NEXUS_GATEWAY_DB over NEXUS_HOME and the deprecated webconsole alias", () => {
     expect(
       gatewayStoreConfig(
         {
+          NEXUS_HOME: "/tmp/isolated-nexus",
           NEXUS_GATEWAY_DB: "file:/tmp/gateway.db",
           NEXUS_WEBCONSOLE_DB: "file:/tmp/legacy.db",
         },
@@ -24,7 +52,13 @@ describe("Gateway canonical store configuration", () => {
 
   it("accepts the deprecated local alias only when the canonical variable is unset", () => {
     expect(
-      gatewayStoreConfig({ NEXUS_WEBCONSOLE_DB: "file:~/.nexus/legacy.db" }, "/home/test"),
+      gatewayStoreConfig(
+        {
+          NEXUS_HOME: "/tmp/isolated-nexus",
+          NEXUS_WEBCONSOLE_DB: "file:~/.nexus/legacy.db",
+        },
+        "/home/test",
+      ),
     ).toEqual({ url: `file:${join("/home/test", ".nexus", "legacy.db")}` });
   });
 
@@ -47,5 +81,50 @@ describe("Gateway canonical store configuration", () => {
         "/home/test",
       ),
     ).toEqual({ url: `file:${join("/home/test", ".nexus", "gateway.db")}` });
+  });
+
+  it("parses local file URLs with single-pass percent decoding matching libSQL", () => {
+    expect(parseLocalGatewayStoreUrl("file:/home/test/%2enexus/gateway.db")).toEqual({
+      kind: "file",
+      path: "/home/test/.nexus/gateway.db",
+    });
+    expect(parseLocalGatewayStoreUrl("FILE:%2fhome%2ftest%2f%2enexus%2fgateway.db")).toEqual({
+      kind: "file",
+      path: "/home/test/.nexus/gateway.db",
+    });
+    expect(parseLocalGatewayStoreUrl("file://%6cocalhost/home/test/%2enexus/gateway.db")).toEqual({
+      kind: "file",
+      path: "/home/test/.nexus/gateway.db",
+    });
+    expect(parseLocalGatewayStoreUrl("file:/tmp/dir%2520literal/gateway.db")).toEqual({
+      kind: "file",
+      path: "/tmp/dir%20literal/gateway.db",
+    });
+    expect(parseLocalGatewayStoreUrl("file:/home/test/%252enexus/gateway.db")).toEqual({
+      kind: "file",
+      path: "/home/test/%2enexus/gateway.db",
+    });
+    expect(parseLocalGatewayStoreUrl(":memory:")).toEqual({ kind: "memory" });
+    expect(parseLocalGatewayStoreUrl("file::memory:?cache=shared")).toEqual({ kind: "memory" });
+  });
+
+  it.each([
+    "file:",
+    "file://localhost",
+    "file:/tmp/bad%ZZ/gateway.db",
+    "file:/tmp/trunc%2/gateway.db",
+    "file:/tmp/nul%00/gateway.db",
+    "file:/tmp/gateway.db#frag",
+    "file:/tmp/gateway.db?mode=rwc",
+    "file:/tmp/gateway.db?tls=2",
+    "file::memory:?cache=invalid",
+    "file://remote.invalid/tmp/gateway.db",
+    "file://user@localhost/tmp/gateway.db",
+    "file://localhost:8080/tmp/gateway.db",
+  ])("fails closed on malformed or unsupported local URL %s", (url) => {
+    expect(() => parseLocalGatewayStoreUrl(url)).toThrow(GatewayStoreConfigError);
+    expect(() => gatewayStoreConfig({ NEXUS_GATEWAY_DB: url }, "/home/test")).toThrow(
+      GatewayStoreConfigError,
+    );
   });
 });

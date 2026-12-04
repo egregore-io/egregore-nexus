@@ -11,13 +11,16 @@
 // `@server/read/queries` over the real `createReadDb()`), so NO server-only module
 // (`@drizzle`/libSQL) is pulled into the client bundle — only `fetch` + mappers
 // live here. The read-view query SHAPES are the contract (`@server/read/queries`).
-import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type { PresenceValue } from "@shared/ui";
-import { gatewayFetch } from "@app/gatewayClient";
+import { gatewayFetch, gatewayUrl } from "@app/gatewayClient";
 import { useCurrentIdentity } from "@app/identity";
 import { qk } from "@shared/queryKeys";
 import { isAgentMember } from "@shared/entityKind";
+import type { MemberCandidate } from "@modules/pane/liveData";
+import { normalizePresence, remoteNodeOf } from "@modules/pane/remoteMember";
 import type {
   MemberRow,
   ProjectRow,
@@ -47,9 +50,12 @@ async function getJson<T>(path: string): Promise<T> {
 
 // ── normalizers (read view-model → shell nav shape) ───────────────────────────
 
-/** Coerce any presence string to a render-safe `PresenceValue` (default offline). */
+/**
+ * Render-safe presence with the Gateway's own present/offline split (`normalizePresence`). A
+ * remote agent's `unreachable` (link down) stays its own state so it is shown, never hidden.
+ */
 function presence(v: string | undefined): PresenceValue {
-  return v === "online" || v === "busy" ? v : "offline";
+  return normalizePresence(v);
 }
 
 function memberKind(m: MemberRow): AgentKind {
@@ -67,6 +73,7 @@ function isAddressableMember(m: MemberRow): m is AddressableMember {
 }
 
 function toDm(m: AddressableMember): DmNavItem {
+  const node = remoteNodeOf(m);
   return {
     id: m.agentId,
     agentId: m.agentId,
@@ -74,7 +81,17 @@ function toDm(m: AddressableMember): DmNavItem {
     kind: memberKind(m),
     presence: presence(m.presence),
     kindLabel: m.agent,
+    ...(node ? { node } : {}),
   };
+}
+
+/** Local DMs keep directory order; remote DMs follow, grouped by node, then name. */
+function localDmsFirst(rows: DmNavItem[]): DmNavItem[] {
+  const local = rows.filter((d) => !d.node);
+  const remote = rows
+    .filter((d) => d.node)
+    .sort((a, b) => a.node!.localeCompare(b.node!) || a.name.localeCompare(b.name));
+  return [...local, ...remote];
 }
 
 function toProject(p: ProjectRow): ProjectNavItem {
@@ -116,7 +133,8 @@ export function useChannels() {
 }
 
 /**
- * Real members → DM rows (online + busy; offline omitted). Humans (the operator
+ * Real members → DM rows (online + busy; offline omitted). A remote agent whose link is down
+ * stays listed as `unreachable` (it was not deleted). Humans (the operator
  * and any other web-console participant, registered with `kind: "human"`) are
  * NOT DM targets — operators talk to agents, not to themselves — so they are
  * filtered out of the DM list.
@@ -126,12 +144,12 @@ export function useDms() {
     ...ROSTER_REFRESH,
     queryKey: qk.members("all"),
     queryFn: () => getJson<MemberRow[]>("/api/v1/members?includeOffline=true"),
-    select: (rows) => rows
+    select: (rows) => localDmsFirst(rows
       .filter((m): m is AddressableMember =>
         m.kind !== "human"
           && presence(m.presence) !== "offline"
           && isAddressableMember(m))
-      .map(toDm),
+      .map(toDm)),
     staleTime: STALE,
   });
 }
@@ -142,11 +160,128 @@ export function useAgentsLive() {
     ...ROSTER_REFRESH,
     queryKey: qk.members("all"),
     queryFn: () => getJson<MemberRow[]>("/api/v1/members?includeOffline=true"),
-    select: (rows) => rows.filter(
-      (m) => isAgentMember(m) && presence(m.presence) !== "offline",
-    ).length,
+    // A count of agents that can act now: an unreachable remote agent is listed in the rail
+    // (with its unreachable state) but is not counted as live.
+    select: (rows) => rows.filter((m) => {
+      const p = presence(m.presence);
+      return isAgentMember(m) && p !== "offline" && p !== "unreachable";
+    }).length,
     staleTime: STALE,
   });
+}
+
+/**
+ * Initial members for a new channel: the local DM targets (same rule as the rail) plus every
+ * remote agent, offline or unreachable included, with its node. An unreachable one is listed
+ * but cannot be picked: the Gateway refuses to create a thread with it (503, nothing queued).
+ */
+export function useNewThreadCandidates() {
+  return useQuery({
+    ...ROSTER_REFRESH,
+    queryKey: qk.members("all"),
+    queryFn: () => getJson<MemberRow[]>("/api/v1/members?includeOffline=true"),
+    select: (rows): MemberCandidate[] => {
+      const local = rows
+        .filter((m) => !m.remote && m.kind !== "human" && presence(m.presence) !== "offline"
+          && isAddressableMember(m))
+        .map<MemberCandidate>((m) => ({ name: m.name }));
+      const remote = rows
+        .filter((m) => m.remote && isAgentMember(m))
+        .map<MemberCandidate>((m) => {
+          const node = remoteNodeOf(m);
+          return {
+            name: m.name,
+            ...(node ? { node } : {}),
+            ...(presence(m.presence) === "unreachable" ? { unreachable: true } : {}),
+          };
+        })
+        .sort((a, b) => (a.node ?? "").localeCompare(b.node ?? "") || a.name.localeCompare(b.name));
+      return [...local, ...remote];
+    },
+    staleTime: STALE,
+  });
+}
+
+const ROSTER_EVENT_SHARED_THREAD_KEYS = new Set(["peer-links", "fleet-roster"]);
+
+/**
+ * Subscribe to Gateway SSE roster/presence push events (`GET /api/v1/members/events`)
+ * so member presence, DM rail, live count, and shared-thread link state invalidate
+ * immediately instead of waiting for the 30s fallback poll.
+ */
+export function useRosterEvents(): void {
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const source = new EventSource(gatewayUrl("/api/v1/members/events"), {
+      withCredentials: true,
+    });
+    let seenOpen = false;
+    let seenReady = false;
+    let openHandledReady = false;
+
+    const invalidateRoster = (includeSharedThreads: boolean) => {
+      void queryClient.invalidateQueries({ queryKey: qk.members("all") });
+      if (includeSharedThreads) {
+        void queryClient.invalidateQueries({ queryKey: qk.sharedThreads() });
+      }
+    };
+
+    source.onopen = () => {
+      try {
+        if (!seenOpen) {
+          seenOpen = true;
+          openHandledReady = false;
+          return;
+        }
+        // Reconnected after a drop/Gateway restart: catch up once per reconnect.
+        openHandledReady = true;
+        invalidateRoster(true);
+      } catch {
+        // Ignore handler errors so SSE listener never crashes the shell.
+      }
+    };
+
+    source.onerror = () => {
+      // EventSource automatically retries; keep openHandledReady accurate for next connect.
+      openHandledReady = false;
+    };
+
+    source.onmessage = (event) => {
+      try {
+        const raw = typeof event.data === "string" ? event.data : String(event.data ?? "");
+        const msg = JSON.parse(raw) as unknown;
+        if (!msg || typeof msg !== "object") return;
+        const record = msg as { type?: unknown; keys?: unknown };
+        if (record.type === "roster.ready") {
+          if (!seenReady) {
+            seenReady = true;
+            openHandledReady = false;
+            return;
+          }
+          if (openHandledReady) {
+            openHandledReady = false;
+            return;
+          }
+          invalidateRoster(true);
+          return;
+        }
+        if (record.type !== "roster.changed") return;
+        const includeSharedThreads =
+          Array.isArray(record.keys) &&
+          record.keys.some(
+            (key) => typeof key === "string" && ROSTER_EVENT_SHARED_THREAD_KEYS.has(key),
+          );
+        invalidateRoster(includeSharedThreads);
+      } catch {
+        // Malformed frames are ignored safely.
+      }
+    };
+    return () => {
+      source.close();
+    };
+  }, [queryClient]);
 }
 
 /** Real (daemon) projects -> switcher rows. The live console feeds

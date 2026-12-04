@@ -14,11 +14,15 @@ import {
   closeRun,
   newBracket,
   withMaterializedBlock,
+  withMaterializedTurn,
 } from "@server/agui/mapAgentUpdate";
 import {
   agentSessionThreadId,
+  extractTurnEndError,
+  runError,
   runFinished,
   runStarted,
+  type TurnEndError,
 } from "@server/agui/_sseCore";
 import type { RelayFactory } from "@server/agui/run";
 
@@ -33,6 +37,8 @@ interface MaterializedRow {
   author?: string;
   contentJson: string;
   firstStreamEventId: number;
+  turnFirstStreamEventId?: number;
+  turnLastStreamEventId?: number;
 }
 
 interface MaterializedBlock {
@@ -56,10 +62,27 @@ interface MaterializedBlock {
   entries?: unknown;
   clientMessageId?: unknown;
   client_message_id?: unknown;
+  outcome?: unknown;
+  reason?: unknown;
+  code?: unknown;
+  message?: unknown;
+  streamEventId?: unknown;
+  stream_event_id?: unknown;
+}
+
+interface MaterializedMetadataRecord {
+  status?: unknown;
+  resolution?: unknown;
+  candidateOrigins?: unknown;
+  streamEventId?: unknown;
+  stream_event_id?: unknown;
 }
 
 interface MaterializedContent {
   blocks?: unknown[];
+  metadata?: {
+    records?: unknown[];
+  };
 }
 
 export interface AgentSessionSnapshot {
@@ -82,6 +105,7 @@ export interface MaterializedTurnInfo {
   id: string;
   finalizedAt: number;
   rowid: number;
+  firstStreamEventId: number;
   lastStreamEventId: number;
 }
 
@@ -116,6 +140,31 @@ function blockObject(value: unknown): MaterializedBlock | null {
   return typeof value === "object" && value !== null
     ? (value as MaterializedBlock)
     : null;
+}
+
+function recordObject(value: unknown): MaterializedMetadataRecord | null {
+  return typeof value === "object" && value !== null
+    ? (value as MaterializedMetadataRecord)
+    : null;
+}
+
+function eventsForMetadataRecord(
+  row: MaterializedRow,
+  record: MaterializedMetadataRecord,
+): AgentUpdateEvent[] {
+  if (row.role === "user") return [];
+  if (asString(record.status) !== "unresolved_text_pairing") return [];
+  const data: Record<string, unknown> = { status: "unresolved_text_pairing" };
+  const resolution = asString(record.resolution);
+  if (resolution) data.resolution = resolution;
+  if (Array.isArray(record.candidateOrigins)) {
+    data.candidateOrigins = record.candidateOrigins;
+  }
+  const rawStreamId = record.streamEventId ?? record.stream_event_id;
+  const streamId = asNumber(rawStreamId);
+  if (streamId > 0) data.streamEventId = streamId;
+  else if (row.firstStreamEventId > 0) data.streamEventId = row.firstStreamEventId;
+  return [update(row.sessionId, "commands", data)];
 }
 
 function update(
@@ -186,6 +235,21 @@ function eventsForBlock(row: MaterializedRow, block: MaterializedBlock): AgentUp
     if (typeof block.output === "string") data.content = block.output;
     return [update(row.sessionId, "tool_call", data)];
   }
+  if (kind === "turn_error") {
+    const data: Record<string, unknown> = {
+      outcome: "error",
+      message: asString(block.message) || asString(block.reason) || "Agent turn failed",
+    };
+    const reason = asString(block.reason);
+    if (reason) data.reason = reason;
+    if (typeof block.code === "number" || typeof block.code === "string") {
+      data.code = block.code;
+    }
+    const rawStreamId = block.streamEventId ?? block.stream_event_id;
+    const streamId = asNumber(rawStreamId);
+    if (streamId > 0) data.streamEventId = streamId;
+    return [update(row.sessionId, "turn_end", data)];
+  }
   return [];
 }
 
@@ -217,6 +281,15 @@ function rowToAgentUpdates(row: MaterializedRow): AgentUpdateEvent[] {
       out.push(withMaterializedBlock(ev, row.id, index));
     }
   }
+  const metadataRecords =
+    content.metadata && typeof content.metadata === "object" && Array.isArray(content.metadata.records)
+      ? content.metadata.records
+      : [];
+  for (const raw of metadataRecords) {
+    const record = recordObject(raw);
+    if (!record) continue;
+    out.push(...eventsForMetadataRecord(row, record));
+  }
   return out;
 }
 
@@ -232,21 +305,66 @@ function mapTurn(
   const runId = turnId;
   let bracket: AguiBracket = newBracket();
   const body: BaseEvent[] = [];
+  let turnErr: TurnEndError | null = null;
 
   for (const row of rows) {
     for (const ev of rowToAgentUpdates(row)) {
+      if (ev.kind === "turn_end") {
+        const parsed = extractTurnEndError(ev.data);
+        if (parsed) turnErr = parsed;
+        continue;
+      }
       const mapped = acpToAguiEvents(ev, bracket);
       bracket = mapped.bracket;
       body.push(...mapped.events);
     }
   }
 
+  const rawFirstStreamId =
+    rows[0]?.turnFirstStreamEventId || rows[0]?.firstStreamEventId || turnErr?.streamEventId;
+  const firstStreamId = rawFirstStreamId && rawFirstStreamId > 0 ? rawFirstStreamId : undefined;
+  const rawLastStreamId = rows[0]?.turnLastStreamEventId;
+  const lastStreamId = rawLastStreamId && rawLastStreamId > 0 ? rawLastStreamId : undefined;
+
+  if (turnErr) {
+    return [
+      runStarted(
+        threadId,
+        runId,
+        firstStreamId !== undefined ? { streamEventId: firstStreamId } : undefined,
+      ),
+      ...body,
+      ...closeRun(bracket),
+      runError(turnErr.message, {
+        threadId,
+        runId,
+        ...(turnErr.streamEventId !== undefined ? { streamEventId: turnErr.streamEventId } : {}),
+        ...(turnErr.code !== undefined ? { code: turnErr.code } : {}),
+      }),
+    ];
+  }
+
   if (body.length === 0) return [];
-  return [runStarted(threadId, runId), ...body, ...closeRun(bracket), runFinished(threadId, runId)];
+  return [
+    runStarted(
+      threadId,
+      runId,
+      firstStreamId !== undefined ? { streamEventId: firstStreamId } : undefined,
+    ),
+    ...body,
+    ...closeRun(bracket),
+    runFinished(
+      threadId,
+      runId,
+      lastStreamId !== undefined ? { streamEventId: lastStreamId } : undefined,
+    ),
+  ];
 }
 
 function rowFromDb(row: Row): MaterializedRow {
   const author = asString(cell(row, "author"));
+  const turnFirst = asNumber(cell(row, "turn_first_stream_event_id"));
+  const turnLast = asNumber(cell(row, "turn_last_stream_event_id"));
   return {
     id: asString(cell(row, "id")),
     sessionId: asString(cell(row, "session_id")),
@@ -256,6 +374,8 @@ function rowFromDb(row: Row): MaterializedRow {
     author: author || undefined,
     contentJson: asString(cell(row, "content_json")),
     firstStreamEventId: asNumber(cell(row, "first_stream_event_id")),
+    ...(turnFirst > 0 ? { turnFirstStreamEventId: turnFirst } : {}),
+    ...(turnLast > 0 ? { turnLastStreamEventId: turnLast } : {}),
   };
 }
 
@@ -311,7 +431,8 @@ export async function loadAgentSessionSnapshot(
 
   const result = await client.execute({
     sql:
-      "SELECT m.id, m.session_id, m.turn_id, m.ordinal, m.role, m.author, m.content_json, m.first_stream_event_id " +
+      "SELECT m.id, m.session_id, m.turn_id, m.ordinal, m.role, m.author, m.content_json, m.first_stream_event_id, " +
+      "t.first_stream_event_id AS turn_first_stream_event_id, t.last_stream_event_id AS turn_last_stream_event_id " +
       "FROM agent_session_messages m " +
       "JOIN agent_session_turns t ON t.id = m.turn_id " +
       "WHERE m.session_id = ? AND t.finalized_at IS NOT NULL AND t.id IN (" +
@@ -370,8 +491,12 @@ export async function materializedCursorForStreamAfter(
 /** Poll cadence for newly finalized turns. */
 const DEFAULT_TURN_POLL_MS = 500;
 
-function turnEndEvent(sessionId: string): AgentUpdateEvent {
-  return update(sessionId, "turn_end", {});
+function turnEndEvent(sessionId: string, streamEventId?: number): AgentUpdateEvent {
+  return update(
+    sessionId,
+    "turn_end",
+    streamEventId !== undefined && streamEventId > 0 ? { streamEventId } : {},
+  );
 }
 
 /**
@@ -423,7 +548,7 @@ export function createMaterializedTurnRelay(
       if (!emitPending()) return;
       const turns = await client.execute({
         sql:
-          "SELECT id, rowid AS turn_rowid, finalized_at, last_stream_event_id " +
+          "SELECT id, rowid AS turn_rowid, finalized_at, first_stream_event_id, last_stream_event_id " +
           "FROM agent_session_turns " +
           "WHERE session_id = ? AND finalized_at IS NOT NULL " +
           "AND (finalized_at > ? OR (finalized_at = ? AND rowid > ?)) " +
@@ -436,6 +561,7 @@ export function createMaterializedTurnRelay(
           id: asString(cell(turn, "id")),
           finalizedAt: asNumber(cell(turn, "finalized_at")),
           rowid: asNumber(cell(turn, "turn_rowid")),
+          firstStreamEventId: asNumber(cell(turn, "first_stream_event_id")),
           lastStreamEventId: asNumber(cell(turn, "last_stream_event_id")),
         };
         if (deps.shouldSkipTurn?.(turnInfo)) {
@@ -448,11 +574,22 @@ export function createMaterializedTurnRelay(
             "FROM agent_session_messages WHERE turn_id = ? ORDER BY ordinal ASC",
           args: [turnInfo.id],
         });
+        const turnProvenance = {
+          turnId: turnInfo.id,
+          ...(turnInfo.firstStreamEventId > 0 ? { firstStreamEventId: turnInfo.firstStreamEventId } : {}),
+        };
+        const rowEvents = rows.rows
+          .map(rowFromDb)
+          .flatMap(rowToAgentUpdates)
+          .map((ev) => withMaterializedTurn(ev, turnProvenance));
+        const hasExplicitTurnEnd = rowEvents.some((ev) => ev.kind === "turn_end");
         pending = {
-          events: [
-            ...rows.rows.map(rowFromDb).flatMap(rowToAgentUpdates),
-            turnEndEvent(sessionId),
-          ],
+          events: hasExplicitTurnEnd
+            ? rowEvents
+            : [
+                ...rowEvents,
+                withMaterializedTurn(turnEndEvent(sessionId, turnInfo.lastStreamEventId), turnProvenance),
+              ],
           index: 0,
           turn: turnInfo,
         };

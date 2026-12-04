@@ -17,7 +17,7 @@ through npm or built from source.
 | Gateway + WebUI | npm `@egregore/nexus-gateway` | `nexus`, `nexus-gateway`, `nexus-webui` | CLI/daemon plus REST, WebSocket, MCP, AG-UI, history, search, edge auth, browser UI |
 
 The npm CLI never compiles Rust. One `@egregore/nexus-cli` tarball contains the prebuilt binaries
-for Linux x64/arm64 glibc, Windows x64, WSL, and experimental macOS x64/arm64.
+for Linux x64/arm64 glibc, Windows x64, WSL, and macOS x64/arm64.
 Its launcher selects the matching
 file locally. An explicit `NEXUS_NATIVE_BIN` takes precedence; a locally built binary installed with Cargo remains a
 fallback. When no matching binary exists, the launcher prints an actionable installation error.
@@ -40,32 +40,25 @@ npm install --global @egregore/nexus-gateway
 The Gateway package installs and exposes the CLI and carries the built WebUI. No public WebUI-only
 or platform-only package is published. All packages must install without a source checkout.
 
-### Experimental macOS installation
+### macOS installation
 
-macOS x64 and arm64 are **experimental; installation/version smoke tested, runtime unqualified**.
-This describes the release qualification boundary, not a claim that an unpublished candidate has
-already passed on a Mac. Candidate results, public exact-version results and public `latest`
-results are separate gates. Check the npm version/dist-tag and corresponding workflow results.
-After installing, the bounded smoke command is `nexus --version`. Do not infer working bus,
-launchd, agent/provider sessions, Gateway/WebUI runtime, GUI signing or notarization from it.
-The lifecycle commands below remain unqualified on macOS.
+Install `@egregore/nexus` on Apple Silicon or Intel. Check the published version and the
+corresponding workflow results before installing.
 
-The artifact workflow builds native `darwin-arm64` on `macos-15` and `darwin-x64` on
-`macos-15-intel`, strips and verifies (or repairs) the final ad-hoc signature, then assembles
-exactly three tarballs containing all five native targets. Candidate Mac jobs install these
-tarballs into fresh global prefixes/caches and execute only installed `nexus --version`.
-Ad-hoc signing uses no Apple account or Developer ID certificate and is not notarization.
+The native workflow builds and tests `darwin-arm64` on `macos-15` and `darwin-x64` on
+`macos-15-intel`. It verifies the final ad-hoc signature and saves each binary as a standalone
+archive with SHA-256 checksums. Both binaries also ship in the same multi-platform npm CLI
+tarball. Candidate jobs install all three npm tarballs in a clean prefix, run the installed
+CLI, install the daemon LaunchAgent, and restart it through `nexus daemon start`. The
+jobs health-check the loopback Gateway and deliver a DM and reply through a scripted
+`other` client. Cleanup stops the Gateway and removes the LaunchAgent. Provider
+sessions, automatic startup after login, and GUI notarization require separate qualification.
 
-Publication is manual: candidate checks first; publish exact tarballs under the non-latest
-`macos-experimental` tag; run clean public-registry exact-version checks on both Macs; only then
-promote all three `latest` tags and run the bare umbrella install checks on both Macs.
-The separate `npm-macos-install-smoke` workflow selects `exact` or `latest`, asserts native host,
-Node and installed Mach-O architecture, and records package versions/integrities, binary SHA-256,
-and exact version output/exit. Neither workflow publishes packages or starts services.
-
-The CLI post-install hook is non-mutating. It stays silent when npm's global command directory is
-already on `PATH`; otherwise it prints one copyable Bash, Zsh, Fish, or user-scoped PowerShell
-command. The same guidance applies when the CLI arrives through the Gateway or complete package.
+Publication is manual. Run the candidate checks first, publish the exact tarballs under a
+non-latest tag, and run clean registry checks on both Macs for the exact version. After
+promoting all three packages, run the registry checks again for `latest`. The separate
+`npm-macos-install-smoke` workflow records native architecture, package versions and integrities,
+binary SHA-256, and runtime results.
 
 ## Lifecycle
 
@@ -144,17 +137,14 @@ operator can inspect the structured receipt under the Nexus home after completio
 
 ## Platform matrix
 
-Linux and Windows/WSL retain their existing release baseline. macOS packages are offered only
-for the experimental installation/version boundary; runtime unqualified.
-
 | Platform | Native CLI/daemon | Gateway/WebUI | Headed harness note |
 |---|---:|---:|---|
 | Linux x64 | Release baseline | Release baseline | raw PTY and tmux; live twelve-variant gates run here |
 | Linux arm64 | Release baseline | Release baseline | native build, tests, packaging, and command smoke; provider binaries remain external |
 | Windows x64 | Release baseline | Release baseline | named-pipe IPC/projection/attach, Task Scheduler lifecycle, native package and Gateway gates |
 | WSL | Release baseline | Release baseline | Linux package plus stable-identity and systemd handoff gates |
-| macOS x64 | Experimental install/version only | Runtime unqualified | provider/GUI/lifecycle unqualified |
-| macOS arm64 | Experimental install/version only | Runtime unqualified | provider/GUI/lifecycle unqualified |
+| macOS x64 | Release baseline | Loopback startup and health | Provider and GUI checks are separate |
+| macOS arm64 | Release baseline | Loopback startup and health | Provider and GUI checks are separate |
 
 Harness executables are external prerequisites. Nexus adapter support is maintained separately per
 harness but released and documented uniformly.
@@ -182,9 +172,8 @@ isolated directories before publication.
 
 ## Release gate
 
-The experimental macOS install-only qualification uses the candidate and clean-registry
-workflows above. The broader runtime gates below do not constitute a macOS runtime claim and
-are not prerequisites for that explicitly narrower installation/version experiment.
+The macOS release checklist uses the candidate and clean-registry workflows above. See
+[Release regression and rollback](release-regression.md#macos-release-checklist).
 
 The minimum artifact gate is:
 

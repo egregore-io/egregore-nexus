@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "egregore-nexus-sdk"
+version = "0.1.0"
+description = "Portable Gateway-only retained agent-session event reader"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.28.1,<0.29"]
+
+[project.optional-dependencies]
+acp = ["websockets==17.2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

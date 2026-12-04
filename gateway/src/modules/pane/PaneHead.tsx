@@ -8,6 +8,8 @@ import type { ReactNode } from "react";
 import { Facepile, PresenceDot, cn } from "@shared/ui";
 import type { Face, PresenceValue } from "@shared/ui";
 
+import { MEMBER_NAME_CLASS, NodeBadge } from "./remoteMember";
+
 export interface PaneHeadProps {
   title: string;
   topic?: string;
@@ -15,6 +17,10 @@ export interface PaneHeadProps {
   glyph?: string;
   /** A leading presence dot (DMs). Mutually exclusive with `glyph`. */
   presence?: PresenceValue;
+  /** Home node of a remote DM peer; shown as a node badge beside the title. */
+  remoteNode?: string;
+  /** Peer nodes a channel is shared with; each shown as a "shared" node badge. */
+  sharedWith?: Array<{ node: string; unreachable: boolean }>;
   faces?: Face[];
   /** Route-owned controls, such as thread archive/delete. */
   actions?: ReactNode;
@@ -26,6 +32,8 @@ export function PaneHead({
   topic,
   glyph,
   presence,
+  remoteNode,
+  sharedWith,
   faces,
   actions,
   className,
@@ -46,11 +54,33 @@ export function PaneHead({
           </span>
         )}
         {presence && (
-          <PresenceDot presence={presence} className="self-center" />
+          <PresenceDot
+            presence={presence}
+            title={presence === "unreachable"
+              ? `Unreachable: the link to ${remoteNode ?? "its node"} is down`
+              : undefined}
+            className="self-center"
+          />
         )}
-        <h1 className="truncate text-[18px] font-semibold tracking-[-0.01em] text-text-normal">
+        <h1
+          title={title}
+          className={cn(MEMBER_NAME_CLASS, "text-[18px] font-semibold tracking-[-0.01em] text-text-normal")}
+        >
           {title}
         </h1>
+        {remoteNode && <NodeBadge node={remoteNode} fullName={title} className="self-center" />}
+        {sharedWith?.map((peer) => (
+          <NodeBadge
+            key={peer.node}
+            node={peer.node}
+            unreachable={peer.unreachable}
+            className="self-center"
+            label={`shared with node ${peer.node}${peer.unreachable ? ", unreachable" : ""}`}
+            title={peer.unreachable
+              ? `Shared with ${peer.node}, but the link is down: posts are refused until it reconnects.`
+              : `Shared with ${peer.node}: posts are mirrored over the link.`}
+          />
+        ))}
         {topic && (
           <span className="truncate text-[12px] text-text-muted">{topic}</span>
         )}

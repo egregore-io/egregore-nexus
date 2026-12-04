@@ -214,11 +214,38 @@ fn mcp_harness(agent: Option<&str>) -> HarnessId {
         .unwrap_or_else(|| HarnessId::new("other").expect("builtin harness id is valid"))
 }
 
+/// Fail closed if the launching runtime stamped `NEXUS_CLIENT_KEY` in the process environment and
+/// the MCP host invoked `nexus mcp` with a conflicting `--client-key` (for example, due to a
+/// shadowed or stale plugin config belonging to another agent).
+pub fn validate_mcp_client_key_env(
+    arg_client_key: Option<&str>,
+    env_client_key: Option<&str>,
+) -> Result<(), String> {
+    let env_key = env_client_key.map(str::trim).filter(|k| !k.is_empty());
+    let arg_key = arg_client_key.map(str::trim).filter(|k| !k.is_empty());
+    if let (Some(env_key), Some(arg_key)) = (env_key, arg_key) {
+        if env_key != arg_key {
+            return Err(
+                "Nexus MCP client-key mismatch: --client-key does not match NEXUS_CLIENT_KEY in process environment; refusing to act under a foreign agent identity"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Run the MCP stdio server.
 ///
 /// Reads Content-Length framed JSON-RPC requests from stdin, dispatches them,
 /// and writes Content-Length framed JSON-RPC responses to stdout.
 pub async fn run_mcp(args: McpArgs) -> ExitCode {
+    let env_client_key = std::env::var("NEXUS_CLIENT_KEY").ok();
+    if let Err(message) =
+        validate_mcp_client_key_env(args.client_key.as_deref(), env_client_key.as_deref())
+    {
+        eprintln!("{message}");
+        return ExitCode::from(64);
+    }
     let identity = resolve_mcp_identity(&args).await;
     let store_client = match StoreClient::from_config_with_identity(identity.clone()).await {
         Ok(client) => Some(client),

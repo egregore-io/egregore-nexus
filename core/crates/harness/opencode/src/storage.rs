@@ -341,7 +341,7 @@ fn row_to_state(row: &libsql::Row) -> Result<OpenCodeRuntimeState, NexusError> {
         viewer_backend: row
             .get::<Option<String>>(5)
             .map_err(store_err)?
-            .unwrap_or_else(|| "tmux".to_string()),
+            .unwrap_or_else(|| "pty".to_string()),
         event_seq: row.get::<Option<i64>>(6).map_err(store_err)?.unwrap_or(0),
         parser_state_json: row
             .get::<Option<String>>(7)

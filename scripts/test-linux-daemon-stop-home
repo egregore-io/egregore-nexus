@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Exercise the actual CLI in a disposable PID, mount, IPC, and network namespace.
+set -euo pipefail
+binary=$(realpath "${1:?usage: test-linux-daemon-stop-home /path/to/nexus}")
+exec bwrap --unshare-all --die-with-parent --clearenv \
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+  --symlink usr/lib64 /lib64 --ro-bind /etc /etc --dev /dev --proc /proc \
+  --tmpfs /tmp --tmpfs /run --dir /tmp/home --dir /tmp/bin \
+  --ro-bind "$binary" /nexus --chdir /tmp --setenv HOME /tmp/home \
+  --setenv PATH /tmp/bin:/usr/bin:/bin --setenv XDG_CONFIG_HOME /tmp/config \
+  /usr/bin/python3 - <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+root = Path("/tmp")
+unit = root / "config/systemd/user/nexus-daemon.service"
+unit.parent.mkdir(parents=True)
+unit.write_text("[Service]\nEnvironment=NEXUS_HOME=/tmp/managed\nExecStart=/nexus daemon run\n")
+manager = root / "bin/systemctl"
+manager.write_text("""#!/bin/sh
+echo "$*" >> /tmp/manager.log
+case "$2" in
+  show) cat /tmp/manager-owner ;;
+  stop) exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+manager.chmod(0o755)
+log = root / "manager.log"
+service_id = "a" * 32
+def manager_owner(pid, invocation=service_id):
+    (root / "manager-owner").write_text(f"MainPID={pid}\nInvocationID={invocation}\n")
+manager_owner(0)
+
+def stop(home, force=False, success=True):
+    log.write_text("")
+    result = subprocess.run(["/nexus", "daemon", "stop"] + (["--force"] if force else []),
+                            env=dict(os.environ, NEXUS_HOME=str(home)),
+                            capture_output=True, text=True, timeout=55)
+    assert (result.returncode == 0) == success, result
+    return log.read_text().splitlines()
+
+def daemon(home, managed=False, inherited_pid=None):
+    env = dict(os.environ, NEXUS_HOME=str(home), INVOCATION_ID=service_id)
+    command = ["/nexus", "daemon", "run"]
+    if managed:
+        command = ["/bin/sh", "-c", 'export SYSTEMD_EXEC_PID=$$; exec "$@"', "--", *command]
+    elif inherited_pid is not None:
+        env["SYSTEMD_EXEC_PID"] = str(inherited_pid)
+    child = subprocess.Popen(command, env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(500):
+        if (home / "daemon.pid").exists() and (home / "daemon.lock").exists():
+            return child
+        assert child.poll() is None, "fixture daemon exited during startup"
+        time.sleep(.02)
+    raise RuntimeError("fixture daemon startup timed out")
+
+managed, private = root / "managed", root / "private"
+assert stop(private) == [], "empty private home controlled the named service"
+assert stop(private, force=True) == [], "forced empty-home stop controlled the named service"
+
+with daemon(managed, managed=True) as first:
+    try:
+        manager_owner(first.pid)
+        (private / "daemon.pid").write_text(f"{first.pid}\n")
+        assert stop(private, force=True, success=False) == [], "foreign pid authorized manager action"
+        assert first.poll() is None
+        (private / "daemon.pid").unlink()
+        with daemon(private, inherited_pid=first.pid) as second:
+            try:
+                pidfile = private / "daemon.pid"
+                pidfile.write_text(f"{first.pid}\n")
+                assert stop(private, success=False) == [], "the pidfile overrode the actual lock owner"
+                assert first.poll() is None and second.poll() is None
+                pidfile.write_text(f"{second.pid}\n")
+                second.send_signal(signal.SIGSTOP)
+                assert stop(private, force=True) == [], "private stop controlled managed service"
+                assert second.wait(timeout=15) == -signal.SIGKILL, "force missed the pinned daemon"
+                assert first.poll() is None, "stopping the private daemon affected its neighbor"
+            finally:
+                if second.poll() is None:
+                    second.kill()
+        alias = root / "alias"
+        alias.symlink_to(managed)
+        query = "--user show --property=MainPID,InvocationID nexus-daemon.service"
+        assert stop(alias) == [query, "--user stop nexus-daemon.service"], "managed home lost native stop"
+        # Same numeric MainPID in the manager response is insufficient on its own.
+        manager_owner(first.pid, "b" * 32)
+        assert stop(managed) == [query], "mismatched invocation authorized a unit stop"
+        first.wait(timeout=15)
+    finally:
+        if first.poll() is None:
+            first.kill()
+print("PASS: empty home (normal/force), missing lock, wrong lock owner, two running homes, force escalation, managed alias and mismatched invocation.")
+PY

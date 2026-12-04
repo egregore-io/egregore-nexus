@@ -1,4 +1,10 @@
-import { createDaemonPushDeveloperEventSource } from "./daemonPushRelay.mjs";
+import { createHash } from "node:crypto";
+import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from "./daemonPushRelay.mjs";
+import { gatewayChangeBus } from "../store/changeBus";
+import {
+  closeSharedHookDecisionsClient,
+  getSharedHookDecisionsClient,
+} from "../hookDecisionsClient.mjs";
 import {
   catalogForHarness,
   findCommand,
@@ -9,7 +15,10 @@ import {
 import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 
 const AGUI_WS_PATH = "/api/agui/ws";
+const PEER_WS_PATH = "/api/v1/peer/ws";
+const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
+const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
 const MAX_SESSION_CONTROL_FRAME_BYTES = 8 * 1024 * 1024;
 const SESSION_BACKPRESSURE_REASON = "session.bp:";
@@ -46,11 +55,12 @@ export function handleWs(socket, request, deps = {}) {
       }
     : undefined;
   if (sessionOutbound) SESSION_OUTBOUND.set(socket, sessionOutbound);
-  const commands = new CommandFrames(socket, request, deps, sessionInput, sessionLane);
-  const commandQueue = new SessionCommandQueue(socket, request, deps, sessionLane);
-  const subscriptions = new DeveloperEventSubscriptions(socket, request, deps);
-  const runtimeSubscriptions = new RuntimeSnapshotSubscriptions(socket, request, deps.runtimeSnapshots);
   const abort = new AbortController();
+  const commands = new CommandFrames(socket, request, deps, sessionInput, sessionLane, abort.signal);
+  const commandQueue = new SessionCommandQueue(socket, request, deps, sessionLane, abort.signal);
+  const acpRequests = new SessionAcpRequests(socket, deps.hookDecisions, deps.peerLinkManager);
+  const subscriptions = new DeveloperEventSubscriptions(socket, request, deps, sessionLane.expectedNode);
+  const runtimeSubscriptions = new RuntimeSnapshotSubscriptions(socket, request, deps.runtimeSnapshots);
   let finished = false;
   let resolveClosed;
   const closed = new Promise((resolve) => {
@@ -62,6 +72,7 @@ export function handleWs(socket, request, deps = {}) {
     finished = true;
     sessionLane.fail("agent-session socket closed before lane binding completed");
     abort.abort();
+    acpRequests.close();
     subscriptions.close();
     runtimeSubscriptions.close();
     commandQueue.close();
@@ -81,6 +92,7 @@ export function handleWs(socket, request, deps = {}) {
   socket.on?.("close", finish);
   socket.on?.("error", finish);
   socket.on?.("message", (data) => {
+    if (finished) return;
     void handleClientFrame(String(data), {
       socket,
       request,
@@ -97,12 +109,21 @@ export function handleWs(socket, request, deps = {}) {
   });
 
   void (async () => {
+    if (sessionLane.nodeError) {
+      sessionLane.fail(sessionLane.nodeError);
+      close(1011, sessionLane.nodeError);
+      return;
+    }
     // Dedicated events lane: a socket with no
     // observe target is legal — it carries only subscribe/command frames, no content
     // stream. Without this, a bare socket died 1011 "missing target".
     if (!hasObserveTarget(request)) return;
     try {
-      const response = await observe(toObserveRequest(request));
+      const response = await observe(toObserveRequest(request, abort.signal));
+      if (abort.signal.aborted) {
+        await response.body?.cancel?.().catch(() => {});
+        return;
+      }
       if (!response.ok) {
         sessionLane.fail(await errorReason(response));
         close(closeCodeForStatus(response.status), await errorReason(response));
@@ -110,13 +131,52 @@ export function handleWs(socket, request, deps = {}) {
       }
       const boundTarget = sessionLane.bindResponse(response);
       if (boundTarget) {
+        const remoteNode = boundTarget.node;
         sendJson(socket, {
           t: "session.bound",
           agentId: boundTarget.agentId,
           sessionId: boundTarget.expectedSessionId,
+          ...(boundTarget.node ? { node: boundTarget.node } : {}),
         });
-        commandQueue.start(boundTarget);
-        subscriptions.bindSession(boundTarget.name);
+        const runtimeId = stringField(response.headers.get("x-nexus-runtime-id"));
+        const resolveRuntime = deps.fetchHandler && (async () => {
+          const sessionId = boundTarget.expectedSessionId;
+          const url = new URL(`/api/v1/sessions/${encodeURIComponent(sessionId)}/acp-requests`, request.url);
+          url.searchParams.set("agentId", boundTarget.agentId);
+          if (remoteNode) url.searchParams.set("node", remoteNode);
+          const response = await deps.fetchHandler(new Request(url, {
+            headers: request.headers, signal: abort.signal,
+          }));
+          if (!response.ok) return;
+          const binding = await response.json();
+          if (binding.sessionId === sessionId && binding.agentId === boundTarget.agentId) {
+            return stringField(binding.runtimeId);
+          }
+        });
+        const resolvePeerCaller = deps.fetchHandler && (async () => {
+          const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", request.url), {
+            headers: request.headers,
+            signal: abort.signal,
+          }));
+          if (!whoamiRes.ok) return undefined;
+          const whoami = await whoamiRes.json().catch(() => null);
+          if (!whoami || typeof whoami.name !== "string" || !whoami.name.trim()) return undefined;
+          return {
+            name: whoami.name.trim(),
+            kind: whoami.kind === "agent" ? "agent" : "human",
+            tier: whoami.tier === "admin" ? "admin" : "agent",
+            ...(typeof whoami.principalId === "string" && whoami.principalId
+              ? { principalId: whoami.principalId }
+              : {}),
+            ...(typeof whoami.sessionId === "string" && whoami.sessionId
+              ? { originSessionId: whoami.sessionId }
+              : {}),
+          };
+        });
+        acpRequests.start(boundTarget, runtimeId, resolveRuntime, remoteNode, resolvePeerCaller);
+        // Remote sessions do not use the local daemon's command-queue observation feed.
+        if (!remoteNode) commandQueue.start(boundTarget);
+        subscriptions.bindSession(boundTarget.name, remoteNode);
       }
       await pumpSseResponseToSocket(response, socket, abort.signal, subscriptions, {
         session: Boolean(sessionLaneTargetFromRequest(request) || sessionIdFromPath(request)),
@@ -205,18 +265,71 @@ class RuntimeSnapshotSubscriptions {
 }
 
 export async function attachAguiWsUpgrade(server, options = {}) {
+  let publicOrigin;
+  if (options.publicOrigin !== undefined) {
+    const configured = new URL(options.publicOrigin);
+    if (!["http:", "https:"].includes(configured.protocol) || configured.username || configured.password || configured.search || configured.hash) {
+      throw new Error("invalid trusted Gateway public origin");
+    }
+    publicOrigin = configured.origin;
+  }
   const { WebSocketServer } = await import("ws");
   const wss = new WebSocketServer({ noServer: true });
   // ONE watcher per gateway process. Lane sockets subscribe to this hub; they never create their
   // own timers or DB polls. The hub reads the append-only transition projection with a monotonic
   // cursor and fans events out by exact durable session id.
   const commandQueueHub = options.commandQueueHub ?? (
-    typeof options.fetchHandler === "function" ? new CommandQueueHub(options) : undefined
+    typeof options.fetchHandler === "function" ? new CommandQueueHub({
+      ...options,
+      commandQueueObservationConnector: options.commandQueueObservationConnector === null
+        ? undefined : options.commandQueueObservationConnector ?? sharedDaemonPushConnector,
+    }) : undefined
   );
-  const socketOptions = { ...options, commandQueueHub };
-  server.on("upgrade", (req, socket, head) => {
-    const request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req));
+  const ownsSharedHookDecisions =
+    options.hookDecisions === undefined && typeof options.fetchHandler === "function";
+  const hookDecisions =
+    options.hookDecisions === null
+      ? undefined
+      : (options.hookDecisions ?? (ownsSharedHookDecisions ? getSharedHookDecisionsClient() : undefined));
+  const socketOptions = { ...options, commandQueueHub, hookDecisions };
+  const handles = new Set();
+  let stopped = false;
+  let shutdown;
+  const upgrade = (req, socket, head) => {
+    if (stopped) { socket.destroy(); return; }
+    let upgradePath = "";
+    try { upgradePath = new URL(req.url ?? "/", "http://127.0.0.1").pathname; }
+    catch { socket.destroy(); return; }
+    if (upgradePath === PEER_WS_PATH) {
+      if (options.peerLinkManager) {
+        void options.peerLinkManager.handleUpgrade(req, socket, head).catch(() => socket.destroy());
+      } else {
+        socket.destroy();
+      }
+      return;
+    }
+    if (upgradePath === PEER_RELAY_WS_PATH) {
+      if (options.peerRelay) {
+        void options.peerRelay.handleUpgrade(req, socket, head).catch(() => socket.destroy());
+      } else {
+        try {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        } catch {
+          // Ignore write failure on already-closed socket.
+        }
+        socket.destroy();
+      }
+      return;
+    }
+    let request;
+    try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, publicOrigin)); }
+    catch { socket.destroy(); return; }
     const url = new URL(request.url);
+    if (ACP_WS_PATH.test(url.pathname)) {
+      if (options.acpTransport) void options.acpTransport.upgrade(req, socket, head, request).catch(() => socket.destroy());
+      else socket.destroy();
+      return;
+    }
     if (url.pathname !== AGUI_WS_PATH && !SESSION_EVENTS_PATH.test(url.pathname)) {
       // This is the server's only upgrade handler: fail wrong-path upgrades
       // fast instead of leaving the client hanging on an unanswered upgrade.
@@ -224,20 +337,46 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      handleWs(ws, request, socketOptions);
+      const handle = handleWs(ws, request, socketOptions);
+      handles.add(handle);
+      void handle.closed.finally(() => handles.delete(handle));
     });
+  };
+  server.on("upgrade", upgrade);
+  return Object.assign(wss, {
+    shutdown() {
+      return shutdown ??= (async () => {
+        stopped = true;
+        server.removeListener("upgrade", upgrade);
+        const acp = options.acpTransport?.close();
+        const acpBridge = options.acpLaneBridge?.close();
+        for (const handle of handles) handle.close(1001, "gateway shutdown");
+        for (const ws of wss.clients) ws.terminate();
+        const results = await Promise.allSettled([acp, acpBridge, ...[...handles].map(handle => handle.closed)]);
+        await new Promise(resolve => wss.close(() => resolve()));
+        if (ownsSharedHookDecisions) closeSharedHookDecisionsClient();
+        const errors = results.filter(result => result.status === "rejected");
+        if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Gateway WebSocket shutdown failed");
+      })();
+    },
   });
-  return wss;
 }
 
-export function toObserveRequest(request) {
+export function toObserveRequest(request, signal = request.signal) {
   const url = new URL(request.url);
-  if (SESSION_EVENTS_PATH.test(url.pathname)) return request;
+  if (SESSION_EVENTS_PATH.test(url.pathname)) {
+    if (signal === request.signal) return request;
+    return new Request(url, {
+      method: request.method,
+      headers: request.headers,
+      signal,
+    });
+  }
   url.pathname = "/api/agui/observe";
   return new Request(url, {
     method: "GET",
     headers: request.headers,
-    signal: request.signal,
+    signal,
   });
 }
 
@@ -255,32 +394,56 @@ export async function pumpSseResponseToSocket(response, socket, signal, observer
   };
   outbound.observer = observer;
   let pending = "";
-  for (;;) {
-    if (signal?.aborted) {
-      await reader.cancel().catch(() => {});
+  let cancelPromise;
+  const cancelReader = () => {
+    cancelPromise ??= reader.cancel().catch(() => {});
+    return cancelPromise;
+  };
+  const onAbort = () => {
+    void cancelReader();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await cancelReader();
+      try { reader.releaseLock(); } catch {}
       return;
     }
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    pending += decoder.decode(value, { stream: true });
-    pending = flushSseBlocks(pending, outbound);
-    if (
-      !outbound.stopped
-      && outbound.session
-      && pending.length > 0
-      && (outbound.socket.bufferedAmount ?? 0) + Buffer.byteLength(pending, "utf8")
-        > MAX_BUFFERED_AMOUNT
-    ) {
-      closeOutboundBackpressure(outbound);
-    }
-    if (outbound.stopped) {
-      await reader.cancel().catch(() => {});
-      return;
-    }
+    signal.addEventListener("abort", onAbort, { once: true });
   }
-  pending += decoder.decode();
-  flushSseBlocks(`${pending}\n\n`, outbound);
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        await cancelReader();
+        return;
+      }
+      const { value, done } = await reader.read();
+      if (done || signal?.aborted) break;
+      if (!value) continue;
+      pending += decoder.decode(value, { stream: true });
+      pending = flushSseBlocks(pending, outbound);
+      if (
+        !outbound.stopped
+        && outbound.session
+        && pending.length > 0
+        && (outbound.socket.bufferedAmount ?? 0) + Buffer.byteLength(pending, "utf8")
+          > MAX_BUFFERED_AMOUNT
+      ) {
+        closeOutboundBackpressure(outbound);
+      }
+      if (outbound.stopped) {
+        await cancelReader();
+        return;
+      }
+    }
+    if (!signal?.aborted) {
+      pending += decoder.decode();
+      flushSseBlocks(`${pending}\n\n`, outbound);
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    if (cancelPromise) await cancelPromise;
+    try { reader.releaseLock(); } catch {}
+  }
 }
 
 function flushSseBlocks(text, outbound) {
@@ -480,6 +643,11 @@ async function handleClientFrame(
         : (normalizeSessionLookup(frame.target, frame.agentId)
           ?? sessionTargetFromRequest(request));
       if (!target) throw new Error("interrupt requires a target session");
+      logStopTiming({
+        phase: "stop.gateway_interrupt_received",
+        stop_id: createHash("sha256").update(clientMessageId).digest("hex").slice(0, 16),
+        session_id: target.expectedSessionId,
+      });
       const response = await interruptInput({ target: sessionTargetWireValue(target), clientMessageId }, request);
       if (!response.ok) {
         sendJson(socket, {
@@ -539,6 +707,11 @@ async function handleClientFrame(
     }
     if (input.mode === "session") {
       const body = await response.json();
+      if (body?.modelSwitch) {
+        assertResponseSession(input.target, body);
+        sendJson(socket, { t: "input.ack", clientMessageId, sessionId: body.sessionId, modelSwitch: body.modelSwitch });
+        return;
+      }
       const receipt = normalizeQueueReceipt(body?.receipt, clientMessageId);
       assertResponseSession(input.target, receipt);
       commandQueue.observeReceipt(receipt);
@@ -613,6 +786,96 @@ function completedCommandReceipt(transition) {
   };
 }
 
+// One lane's hook-decisions ACP request subscription facade (T-118).
+class SessionAcpRequests {
+  #socket;
+  #client;
+  #peerLinkManager;
+  #unsubscribe;
+  #closed = false;
+
+  constructor(socket, client, peerLinkManager) {
+    this.#socket = socket;
+    this.#client = client;
+    this.#peerLinkManager = peerLinkManager;
+  }
+
+  start(boundTarget, runtimeId, resolveRuntime, remoteNode, resolvePeerCaller) {
+    if (this.#closed || !boundTarget?.expectedSessionId) return;
+    this.#unsubscribe?.();
+    if (remoteNode && this.#peerLinkManager) {
+      let cancelled = false;
+      let activeStream;
+      this.#unsubscribe = () => {
+        cancelled = true;
+        activeStream?.close("ws_unsubscribed");
+        activeStream = undefined;
+      };
+      void (async () => {
+        // Authorize HITL access via the Gateway REST edge BEFORE opening a remote HITL stream.
+        // Talk-only partners and unauthorized viewers get 403 here and never open the stream.
+        const authorizedRuntimeId = resolveRuntime ? await resolveRuntime().catch(() => undefined) : undefined;
+        if (cancelled || this.#closed || !authorizedRuntimeId) return;
+        const callerBase = resolvePeerCaller ? await resolvePeerCaller().catch(() => undefined) : undefined;
+        if (cancelled || this.#closed || !callerBase) return;
+        const peerCaller = {
+          ...callerBase,
+          node: this.#peerLinkManager.localNodeName,
+        };
+        try {
+          activeStream = this.#peerLinkManager.openStream(
+            remoteNode,
+            "session.acpRequests",
+            {
+              caller: peerCaller,
+              sessionId: boundTarget.expectedSessionId,
+              agentId: boundTarget.agentId,
+              runtimeId: authorizedRuntimeId,
+            },
+            {
+              onEvent: (raw) => {
+                if (!cancelled && !this.#closed && raw && typeof raw === "object" && raw.kind === "frame") {
+                  sendJson(this.#socket, raw.frame);
+                }
+              },
+            },
+          );
+        } catch {
+          activeStream = undefined;
+        }
+      })();
+      return;
+    }
+    if (!this.#client) return;
+    this.#unsubscribe = this.#client.subscribe(
+      boundTarget.expectedSessionId,
+      {
+        onSnapshot: (frame) => {
+          if (!this.#closed) sendJson(this.#socket, frame);
+        },
+        onOpen: (frame) => {
+          if (!this.#closed) sendJson(this.#socket, frame);
+        },
+        onSettled: (frame) => {
+          if (!this.#closed) sendJson(this.#socket, frame);
+        },
+      },
+      {
+        agentId: boundTarget.agentId,
+        runtimeId,
+        resolveRuntime,
+      },
+    );
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
+  }
+}
+
 // One lane's subscription/mutation facade. All event reads live in CommandQueueHub below.
 class SessionCommandQueue {
   #socket;
@@ -621,13 +884,15 @@ class SessionCommandQueue {
   #target;
   #unsubscribe;
   #sessionLane;
+  #signal;
 
-  constructor(socket, request, deps, sessionLane) {
+  constructor(socket, request, deps, sessionLane, signal) {
     this.#socket = socket;
     this.#request = request;
     this.#deps = deps;
     this.#target = sessionTargetFromRequest(request);
     this.#sessionLane = sessionLane;
+    this.#signal = signal;
   }
 
   start(boundTarget) {
@@ -684,23 +949,36 @@ class SessionCommandQueue {
       if (!target) {
         throw new Error("queue operations require a session socket");
       }
-      const response = await routeThroughFetchHandler(
-        this.#deps,
-        requestWithJson(this.#request, "/api/conversation/prompt", {
-          ...sessionTargetRequestBody(target),
-          action,
-          clientMutationId,
-          ...(stringField(frame.commandId) ? { commandId: stringField(frame.commandId) } : {}),
-          ...(nonNegativeInteger(frame.expectedRevision) !== undefined
-            ? { expectedRevision: nonNegativeInteger(frame.expectedRevision) }
-            : {}),
-          ...(stringField(frame.text) ? { text: stringField(frame.text) } : {}),
-          ...(Array.isArray(frame.commandIds) ? { commandIds: frame.commandIds } : {}),
-          ...(Array.isArray(frame.expectedRevisions)
-            ? { expectedRevisions: frame.expectedRevisions }
-            : {}),
-        }, undefined, "PATCH"),
-      );
+      if (target.node) {
+        throw new Error("queue operations are not supported on remote peer sessions");
+      }
+      const mutationPayload = {
+        action,
+        clientMutationId,
+        ...(stringField(frame.commandId) ? { commandId: stringField(frame.commandId) } : {}),
+        ...(nonNegativeInteger(frame.expectedRevision) !== undefined
+          ? { expectedRevision: nonNegativeInteger(frame.expectedRevision) }
+          : {}),
+        ...(stringField(frame.text) ? { text: stringField(frame.text) } : {}),
+        ...(Array.isArray(frame.commandIds) ? { commandIds: frame.commandIds } : {}),
+        ...(Array.isArray(frame.expectedRevisions)
+          ? { expectedRevisions: frame.expectedRevisions }
+          : {}),
+      };
+      const response = this.#deps.acpLaneBridge
+        ? await this.#deps.acpLaneBridge.mutateQueue(
+            this.#request,
+            target,
+            mutationPayload,
+            this.#signal,
+          )
+        : await routeThroughFetchHandler(
+            this.#deps,
+            requestWithJson(this.#request, "/api/conversation/prompt", {
+              ...sessionTargetRequestBody(target),
+              ...mutationPayload,
+            }, undefined, "PATCH"),
+          );
       if (!response.ok) {
         sendJson(this.#socket, {
           t: "queue.mutation.err",
@@ -763,6 +1041,9 @@ export class CommandQueueHub {
         wakeAfterPoll: false,
         pendingRefreshes: new Map(),
         lastObservationRefreshAt: performance.now(),
+        observationWakes: new Map(),
+        observationWakeScheduled: false,
+        observationWakeRunning: false,
       };
       this.#groups.set(authKey, group);
     }
@@ -795,11 +1076,17 @@ export class CommandQueueHub {
       closed: false,
       hydrationGeneration: 1,
       observationFence,
+      observationWakeOff: undefined,
+      lastObservationWake: undefined,
+      pendingObservationWake: undefined,
     };
     this.#subscribers.add(subscriber);
+    this.#subscribeObservationWakes(subscriber);
     void this.#hydrate(subscriber, group, "subscribe", subscriber.hydrationGeneration);
     return () => {
       subscriber.closed = true;
+      subscriber.observationWakeOff?.();
+      subscriber.observationWakeOff = undefined;
       this.#subscribers.delete(subscriber);
       const remaining = [...this.#subscribers].filter(
         (entry) =>
@@ -808,6 +1095,7 @@ export class CommandQueueHub {
       if (remaining.length === 0) {
         if (group.timer) clearTimeout(group.timer);
         group.pendingRefreshes.clear();
+        group.observationWakes.clear();
         this.#groups.delete(authKey);
       } else {
         group.generation += 1;
@@ -815,6 +1103,100 @@ export class CommandQueueHub {
         this.#reconcileGroup(authKey, group);
       }
     };
+  }
+
+  #subscribeObservationWakes(subscriber) {
+    const sessionId = subscriber.target.expectedSessionId;
+    const connector = this.#deps.commandQueueObservationConnector;
+    if (!sessionId || typeof connector !== "function") return;
+    try {
+      const connection = connector();
+      if (!connection) return;
+      subscriber.observationWakeOff = connection.subscribe(
+        { lane: "turn_observation", sessionId, afterId: 0 },
+        {
+          onFrame: (frame) => this.#observeNativeWake(subscriber, frame),
+          // Lost hints never replace authoritative reads or fail the client's queue stream.
+          onError() {},
+        },
+      );
+      void connection.ready?.catch(() => {});
+    } catch {
+      // The existing observation poll remains the fallback when the private endpoint is absent.
+    }
+  }
+
+  #observeNativeWake(subscriber, frame) {
+    if (subscriber.closed || subscriber.failed) return;
+    const expected = subscriber.target.expectedSessionId;
+    const observation = frame?.observation;
+    if (frame?.t !== "turn.observation" || frame.sessionId !== expected ||
+        observation?.sessionId !== expected || observation.state !== "verifiedIdle" ||
+        typeof observation.owner !== "string" || !observation.owner.trim() ||
+        !Number.isSafeInteger(observation.revision) || observation.revision < 0 ||
+        !["native_steer", "interrupt_and_send", "none"].includes(observation.steerCapability)) return;
+    if (!subscriber.ready) {
+      subscriber.pendingObservationWake = frame;
+      return;
+    }
+    const current = subscriber.observationFence?.fields?.observation;
+    if (!current?.owner || observation.owner !== current.owner ||
+        observation.revision <= current.revision) return;
+    const seen = subscriber.lastObservationWake;
+    if (seen?.owner === observation.owner && observation.revision <= seen.revision) return;
+    subscriber.lastObservationWake = {
+      owner: observation.owner,
+      revision: observation.revision,
+      // Correlation metadata is never an authority field or forwarded client payload.
+      ...(typeof frame.stopId === "string" && /^[a-f0-9]{16}$/.test(frame.stopId)
+        ? { stopId: frame.stopId } : {}),
+    };
+    const group = this.#groups.get(subscriber.authKey);
+    if (!group) return;
+    const key = sessionTargetKey(subscriber.target);
+    let entries = group.observationWakes.get(key);
+    if (!entries) group.observationWakes.set(key, entries = new Set());
+    // Coalesce same-auth/exact-target clients into one authoritative reread.
+    for (const entry of this.#subscribers) {
+      if (!entry.closed && !entry.failed && entry.authKey === subscriber.authKey &&
+          sessionTargetKey(entry.target) === key) entries.add(entry);
+    }
+    this.#scheduleObservationWakes(subscriber.authKey, group);
+  }
+
+  #scheduleObservationWakes(authKey, group) {
+    if (this.#groups.get(authKey) !== group || !group.ready ||
+        group.observationWakeScheduled || group.observationWakeRunning ||
+        group.observationWakes.size === 0) return;
+    group.observationWakeScheduled = true;
+    queueMicrotask(() => {
+      group.observationWakeScheduled = false;
+      void this.#drainObservationWakes(authKey, group);
+    });
+  }
+
+  async #drainObservationWakes(authKey, group) {
+    if (this.#groups.get(authKey) !== group || !group.ready || group.observationWakeRunning) return;
+    group.observationWakeRunning = true;
+    try {
+      while (this.#groups.get(authKey) === group && group.ready && group.observationWakes.size > 0) {
+        const [key, subscribers] = group.observationWakes.entries().next().value;
+        group.observationWakes.delete(key);
+        const result = await this.#refreshGroupSubscribers(group, group.generation, subscribers, true);
+        if (result === "stale") {
+          if (this.#groups.get(authKey) === group) {
+            let pending = group.observationWakes.get(key);
+            if (!pending) group.observationWakes.set(key, pending = new Set());
+            for (const subscriber of subscribers) if (!subscriber.closed) pending.add(subscriber);
+          }
+          break;
+        }
+        // Failed reads fall back to the existing cadence, never retry-spin on a live hint.
+      }
+    } finally {
+      group.observationWakeRunning = false;
+      this.#scheduleObservationWakes(authKey, group);
+    }
   }
 
   #queueError(subscriber, error, phase, fatal) {
@@ -841,6 +1223,7 @@ export class CommandQueueHub {
     }
     group.cursor = Math.min(...active.map((subscriber) => subscriber.cursor));
     group.ready = true;
+    this.#scheduleObservationWakes(authKey, group);
     this.#scheduleGroup(authKey, group, delay);
   }
 
@@ -862,6 +1245,11 @@ export class CommandQueueHub {
       const snapshotSeq = nonNegativeInteger(snapshot?.seq) ?? 0;
       subscriber.cursor = snapshotSeq;
       subscriber.ready = true;
+      if (subscriber.pendingObservationWake) {
+        const wake = subscriber.pendingObservationWake;
+        subscriber.pendingObservationWake = undefined;
+        this.#observeNativeWake(subscriber, wake);
+      }
       for (const event of subscriber.buffered) {
         const seq = nonNegativeInteger(event?.seq);
         if (seq === undefined || seq <= subscriber.cursor) continue;
@@ -908,7 +1296,7 @@ export class CommandQueueHub {
     return response.json();
   }
 
-  #projectObservation(subscriber, snapshot, readRevision, currentRead) {
+  #projectObservation(subscriber, snapshot, readRevision, currentRead, onAccepted) {
     const fence = subscriber.observationFence;
     if (!fence) return snapshot;
     const observation = snapshot?.observation;
@@ -945,6 +1333,7 @@ export class CommandQueueHub {
         ...(observation.state === "nativeOpen" ? { turnActive: true } : {}),
         ...(observation.state === "verifiedIdle" ? { turnActive: false } : {}),
       };
+      onAccepted?.(observation);
     }
     if (observation || fence.fields) {
       // Retain independently ordered queue facts. Never forward old legacy activity
@@ -955,7 +1344,7 @@ export class CommandQueueHub {
     return snapshot;
   }
 
-  async #refreshGroupSubscribers(group, generation, subscribers) {
+  async #refreshGroupSubscribers(group, generation, subscribers, observationWake = false) {
     const active = [...subscribers].filter(
       (subscriber) =>
       !subscriber.closed && !subscriber.failed && subscriber.ready,
@@ -972,12 +1361,26 @@ export class CommandQueueHub {
         || group.generation !== generation
         || !group.ready
       ) return "stale";
-      snapshot = this.#projectObservation(active[0], snapshot, observationRevision, true);
+      let freshObservation;
+      snapshot = this.#projectObservation(active[0], snapshot, observationRevision, true,
+        (observation) => { freshObservation = observation; });
       const sessionId = stringField(snapshot?.sessionId);
       for (const subscriber of active) {
         if (subscriber.closed) continue;
         subscriber.sessionId = sessionId;
         subscriber.handlers.onSnapshot(snapshot);
+        const wake = subscriber.lastObservationWake;
+        if (observationWake && freshObservation?.state === "verifiedIdle" &&
+            wake?.owner === freshObservation.owner && freshObservation.revision >= wake.revision) {
+          logStopTiming({
+            phase: "stop.gateway_verified_idle_snapshot_push",
+            session_id: sessionId,
+            ...(wake.stopId ? { stop_id: wake.stopId } : {}),
+            observation_owner: freshObservation.owner,
+            observation_revision: freshObservation.revision,
+            boundary: "snapshot_dispatch",
+          });
+        }
         this.#queueRestored(
           subscriber,
           "refresh",
@@ -1185,14 +1588,16 @@ class CommandFrames {
   #deps;
   #sessionInput;
   #sessionLane;
+  #signal;
   #replay = new Map();
 
-  constructor(socket, request, deps, sessionInput, sessionLane) {
+  constructor(socket, request, deps, sessionInput, sessionLane, signal) {
     this.#socket = socket;
     this.#request = request;
     this.#deps = deps;
     this.#sessionInput = sessionInput;
     this.#sessionLane = sessionLane;
+    this.#signal = signal;
   }
 
   async list(frame) {
@@ -1277,6 +1682,9 @@ class CommandFrames {
     const harness = await this.#harnessFor(target);
     const descriptor = findCommand(harness, name);
     if (!descriptor) return err(`unknown command: ${name}`, "unknown_command");
+    if (descriptor.class === "gateway" && target.node) {
+      return err("gateway commands are not supported on remote peer sessions", "invalid_args");
+    }
     const invalid = validateCommandArgs(descriptor, frame.args);
     if (invalid) return err(invalid, "invalid_args");
 
@@ -1288,17 +1696,19 @@ class CommandFrames {
     let done;
     try {
       const response = descriptor.class === "gateway"
-        ? await routeThroughFetchHandler(
-            this.#deps,
-            requestWithJson(
-              this.#request,
-              gatewayVerbPath(name),
-              {
-                ...sessionTargetRequestBody(target),
-                clientMessageId: clientCommandId,
-              },
-            ),
-          )
+        ? (name === "send_now" && this.#deps.acpLaneBridge
+            ? await this.#deps.acpLaneBridge.sendQueuedNow(this.#request, target, this.#signal)
+            : await routeThroughFetchHandler(
+                this.#deps,
+                requestWithJson(
+                  this.#request,
+                  gatewayVerbPath(name),
+                  {
+                    ...sessionTargetRequestBody(target),
+                    clientMessageId: clientCommandId,
+                  },
+                ),
+              ))
         : await this.#sessionInput(
             {
               mode: "session",
@@ -1312,7 +1722,7 @@ class CommandFrames {
         const body = await response.json();
         assertResponseSession(
           target,
-          descriptor.class === "gateway" ? body?.result : body?.receipt,
+          descriptor.class === "gateway" ? body?.result : body?.modelSwitch ? body : body?.receipt,
         );
       }
       done = response.ok
@@ -1377,9 +1787,10 @@ function defaultResolveHarness(deps) {
     if (!response.ok) return undefined;
     const members = await response.json();
     if (!Array.isArray(members)) return undefined;
+    const matchesNode = (row) => (lookup.node ? row?.node === lookup.node : !row?.remote);
     const member = lookup.agentId
-      ? members.find((row) => row?.agentId === lookup.agentId)
-      : members.find((row) => row?.name === lookup.name);
+      ? members.find((row) => row?.agentId === lookup.agentId && matchesNode(row))
+      : members.find((row) => row?.name === lookup.name && matchesNode(row));
     return typeof member?.agent === "string" ? member.agent : undefined;
   };
 }
@@ -1402,29 +1813,34 @@ class DeveloperEventSubscriptions {
   #closed = false;
   #deps;
 
-  constructor(socket, request, deps) {
+  constructor(socket, request, deps, remoteNode) {
     this.#socket = socket;
     this.#sessionName = sessionNameFromRequest(request);
     this.#deps = deps;
     this.#source = deps.developerEvents;
     this.#daemonToolCallSource = Object.prototype.hasOwnProperty.call(deps, "daemonToolCallEvents")
       ? deps.daemonToolCallEvents
-      :this.#sessionName ? createDaemonPushDeveloperEventSource(this.#sessionName) : undefined;
+      : !remoteNode && this.#sessionName
+        ? createDaemonPushDeveloperEventSource(this.#sessionName)
+        : undefined;
     this.#daemonFleetSource = Object.prototype.hasOwnProperty.call(deps, "daemonFleetStatusEvents")
       ? deps.daemonFleetStatusEvents
       : createDaemonPushDeveloperEventSource(FLEET_SESSION_KEY);
   }
 
-  bindSession(name) {
+  bindSession(name, remoteNode) {
     const canonicalName = stringField(name);
     if (!canonicalName) return;
     this.#sessionName = canonicalName;
     if (!Object.prototype.hasOwnProperty.call(this.#deps, "daemonToolCallEvents")) {
-      this.#daemonToolCallSource = createDaemonPushDeveloperEventSource(canonicalName);
+      this.#daemonToolCallSource = remoteNode
+        ? undefined
+        : createDaemonPushDeveloperEventSource(canonicalName);
     }
   }
 
   subscribe(frame) {
+    if (this.#closed) return;
     const topic = normalizeDeveloperTopic(frame.topic);
     if (!topic) {
       sendJson(this.#socket, { t: "subscribe.err", error: "subscribe.topic must be a sys.* topic" });
@@ -1520,6 +1936,9 @@ class DeveloperEventSubscriptions {
     }
     this.#topics.clear();
     this.#daemonToolCallActiveTopics.clear();
+    this.#toolCallRows.clear();
+    this.#toolCallNames.clear();
+    this.#toolCallSeq.clear();
   }
 
   observeAguiFrame(payload) {
@@ -1606,7 +2025,15 @@ class DeveloperEventSubscriptions {
     };
     this.#topics.set(topic, state);
     sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
-    state.daemonUnsubscribe = this.#daemonFleetSource.subscribe(topic, afterSeq, {
+    const unsubscribeRoster = gatewayChangeBus.subscribe("fleet-roster", () => {
+      if (!state.active || this.#closed) return;
+      // Invalidation only: retain the daemon cursor, never invent a fleet position.
+      this.#sendEvent(state, {
+        kind: "agent_lifecycle", topic, lifecycle: "resync", sessionId: FLEET_SESSION_KEY,
+        seq: state.cursor, ts: Date.now(), data: { reason: "identity_removed", source: "members" },
+      });
+    });
+    const unsubscribeDaemon = this.#daemonFleetSource.subscribe(topic, afterSeq, {
       onEvent: (event) => {
         if (!state.active || this.#closed) return;
         const seq = Number(event.seq ?? 0);
@@ -1633,6 +2060,7 @@ class DeveloperEventSubscriptions {
         // reconnect loop re-subscribes with its cursor, so nothing to do here.
       },
     });
+    state.daemonUnsubscribe = () => { unsubscribeRoster(); unsubscribeDaemon(); };
   }
 
   #sendEvent(state, event) {
@@ -1737,6 +2165,8 @@ class SessionLaneBinding {
   #request;
   #pathSessionId;
   #fallbackTarget;
+  #expectedNode;
+  #nodeError;
   #resolve;
   #settled = false;
   #ready;
@@ -1746,17 +2176,35 @@ class SessionLaneBinding {
     this.#pathSessionId = sessionIdFromPath(request);
     this.#fallbackTarget = sessionLaneTargetFromRequest(request);
     this.isSessionLane = Boolean(this.#pathSessionId || this.#fallbackTarget);
+    const { expectedNode, nodeError } = parseSessionRequestNode(request);
+    this.#expectedNode = expectedNode;
+    this.#nodeError = nodeError;
     this.#ready = this.isSessionLane
       ? new Promise((resolve) => { this.#resolve = resolve; })
       : Promise.resolve({ target: undefined });
   }
 
+  get expectedNode() {
+    return this.#expectedNode;
+  }
+
+  get nodeError() {
+    return this.#nodeError;
+  }
+
   bindResponse(response) {
     if (!this.isSessionLane || this.#settled) return undefined;
     const responseSessionId = stringField(response.headers.get("x-nexus-session-id"));
+    const responseNode = stringField(response.headers.get("x-nexus-remote-node"))?.toLowerCase();
+    if (this.#nodeError || responseNode !== this.#expectedNode) {
+      const error = this.#nodeError ?? "agent-session response node does not match requested namespace";
+      this.fail(error);
+      throw new Error(error);
+    }
     const responseTarget = normalizeSessionLookup(
       response.headers.get("x-nexus-agent-name"),
       response.headers.get("x-nexus-agent-id"),
+      responseNode,
     );
     {
       if (!responseSessionId ||
@@ -1764,14 +2212,20 @@ class SessionLaneBinding {
         (this.#fallbackTarget?.expectedSessionId &&
           responseSessionId !== this.#fallbackTarget.expectedSessionId) ||
         (this.#fallbackTarget?.agentId &&
-          responseTarget.agentId !== this.#fallbackTarget.agentId)
+          responseTarget.agentId !== this.#fallbackTarget.agentId) ||
+        (this.#fallbackTarget?.node &&
+          responseNode !== this.#fallbackTarget.node)
       ) {
         const error = "agent-session response is missing its canonical lane binding";
         this.fail(error);
         throw new Error(error);
       }
     }
-    const target = { ...responseTarget, expectedSessionId: responseSessionId };
+    const target = {
+      ...responseTarget,
+      expectedSessionId: responseSessionId,
+      ...(responseNode ? { node: responseNode } : {}),
+    };
     if (!target) {
       const error = "agent-session lane target is not materialized";
       this.fail(error);
@@ -1815,13 +2269,31 @@ class SessionLaneBinding {
         );
       }
     }
+    if (frame && typeof frame === "object" && "node" in frame) {
+      const fn = stringField(frame.node)?.toLowerCase();
+      if (fn !== canonical.node) {
+        throw new Error("frame node does not match the bound agent-session lane");
+      }
+    }
     if (frame?.target && typeof frame.target === "object") {
       if (("agentId" in frame.target || "expectedSessionId" in frame.target) &&
         (frame.target.agentId !== canonical.agentId || frame.target.expectedSessionId !== state.sessionId)) {
         throw new Error("frame target identity must be complete and match the bound agent-session lane");
       }
+      if ("node" in frame.target) {
+        const tn = stringField(frame.target.node)?.toLowerCase();
+        if (tn !== canonical.node) {
+          throw new Error("frame target node does not match the bound agent-session lane");
+        }
+      }
     }
     const explicit = normalizeSessionLookup(frame?.target);
+    if (explicit?.name) {
+      const qualifiedNode = parseQualifiedRemoteAddress(explicit.name)?.node ?? undefined;
+      if (qualifiedNode !== canonical.node) {
+        throw new Error("frame target node does not match the bound agent-session lane");
+      }
+    }
     if (!explicit) return canonical;
     if (canonical.agentId && explicit.agentId) {
       if (canonical.agentId !== explicit.agentId) {
@@ -1840,19 +2312,66 @@ class SessionLaneBinding {
   }
 }
 
+function parseSessionRequestNode(request) {
+  const url = new URL(request.url);
+  const params = url.searchParams;
+  if (params.getAll("node").length > 1) {
+    return { expectedNode: undefined, nodeError: "duplicate node parameter" };
+  }
+  let explicitNode;
+  if (params.has("node")) {
+    const raw = (params.get("node") ?? "").trim().toLowerCase();
+    if (!raw || !isValidNodeName(raw)) {
+      return { expectedNode: undefined, nodeError: `invalid remote node: ${params.get("node") ?? ""}` };
+    }
+    explicitNode = raw;
+  }
+  const session = stringField(params.get("session"));
+  const qualifiedSession = session ? parseQualifiedRemoteAddress(session) : null;
+  if (qualifiedSession && explicitNode && qualifiedSession.node !== explicitNode) {
+    return { expectedNode: undefined, nodeError: "session node does not match requested node" };
+  }
+  return {
+    expectedNode: explicitNode ?? qualifiedSession?.node,
+    nodeError: undefined,
+  };
+}
+
+const PEER_NODE_NAME_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function isValidNodeName(value) {
+  return PEER_NODE_NAME_REGEX.test(value);
+}
+
+function parseQualifiedRemoteAddress(value) {
+  const trimmed = value.trim();
+  const at = trimmed.lastIndexOf("@");
+  if (at <= 0 || at === trimmed.length - 1) return null;
+  const name = trimmed.slice(0, at);
+  const node = trimmed.slice(at + 1);
+  if (!name || name.includes("@") || !isValidNodeName(node)) return null;
+  return { name, node };
+}
+
 function sessionLaneTargetFromRequest(request) {
   const params = new URL(request.url).searchParams;
   const session = stringField(params.get("session"));
   const agentId = stringField(params.get("agentId"));
   const expectedSessionId = stringField(params.get("expectedSessionId"));
+  const node = stringField(params.get("node"))?.toLowerCase();
   if (session)
     return normalizeSessionLookup({
       name: session,
       agentId,
       expectedSessionId,
+      node,
     });
   if (!agentId || params.get("thread") || params.get("dm") || params.get("topic")) return undefined;
-  return { agentId, ...(expectedSessionId ? { expectedSessionId } : {}) };
+  return {
+    agentId,
+    ...(expectedSessionId ? { expectedSessionId } : {}),
+    ...(node ? { node } : {}),
+  };
 }
 
 function sessionIdFromPath(request) {
@@ -1865,17 +2384,19 @@ function sessionIdFromPath(request) {
   }
 }
 
-function normalizeSessionLookup(value, explicitAgentId) {
+function normalizeSessionLookup(value, explicitAgentId, explicitNode) {
   const name = typeof value === "string"
     ? stringField(value)
     : stringField(value?.name);
   const agentId = stringField(explicitAgentId) ?? stringField(value?.agentId);
   const expectedSessionId = stringField(value?.expectedSessionId);
+  const node = (stringField(explicitNode) ?? stringField(value?.node))?.toLowerCase();
   if (!name && !agentId) return undefined;
   return {
     ...(name ? { name } : {}),
     ...(agentId ? { agentId } : {}),
     ...(expectedSessionId ? { expectedSessionId } : {}),
+    ...(node ? { node } : {}),
   };
 }
 
@@ -1894,6 +2415,7 @@ function sessionTargetRequestBody(target) {
     ...(target.expectedSessionId
       ? { expectedSessionId: target.expectedSessionId }
       : {}),
+    ...(target.node ? { node: target.node } : {}),
   };
 }
 
@@ -1928,7 +2450,22 @@ function toolCallTopicAgent(topic) {
   return stringField(agent);
 }
 
+function isTerminalToolStatus(status) {
+  if (typeof status !== "string") return false;
+  const normalized = status.trim().toLowerCase();
+  return (
+    normalized === "completed" ||
+    normalized === "done" ||
+    normalized === "success" ||
+    normalized === "failed" ||
+    normalized === "error" ||
+    normalized === "cancelled" ||
+    normalized === "canceled"
+  );
+}
+
 function isInProgressToolResult(frame, status) {
+  if (isTerminalToolStatus(status)) return false;
   return ( frame.append === true || status === "in_progress" || status === "running"
   );
 }
@@ -2106,6 +2643,7 @@ function defaultSessionInput(deps) {
         ...(target.expectedSessionId
           ? { expectedSessionId: target.expectedSessionId }
           : {}),
+        ...(target.node ? { node: target.node } : {}),
         text: input.text,
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
       }),
@@ -2142,6 +2680,7 @@ function defaultSteerInput(deps) {
         ...(target.expectedSessionId
           ? { expectedSessionId: target.expectedSessionId }
           : {}),
+        ...(target.node ? { node: target.node } : {}),
         text: input.text,
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
       }),
@@ -2160,6 +2699,7 @@ function defaultInterruptInput(deps) {
         ...(target.expectedSessionId
           ? { expectedSessionId: target.expectedSessionId }
           : {}),
+        ...(target.node ? { node: target.node } : {}),
         clientMessageId: input.clientMessageId,
       }),
     );
@@ -2180,9 +2720,11 @@ function requestWithJson(parent, path, body, idempotencyKey, method = "POST") {
   });
 }
 
-function nodeUpgradeRequestToFetch(req) {
+function nodeUpgradeRequestToFetch(req, publicOrigin) {
   const host = req.headers.host ?? "127.0.0.1";
-  const url = new URL(req.url ?? "/", `http://${host}`);
+  const base = new URL(publicOrigin ?? `http://${host}`);
+  const url = new URL(req.url ?? "/", base);
+  if (url.origin !== base.origin || url.username || url.password || url.hash) throw new Error("invalid upgrade URL");
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (Array.isArray(value)) {
@@ -2239,6 +2781,15 @@ function closeCodeForStatus(status) {
 
 function messageForError(error) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Release diagnostic metadata only: never include request bodies, credentials or errors. */
+function logStopTiming(fields) {
+  try {
+    console.info(JSON.stringify({ ...fields, at_ms: Date.now() }));
+  } catch {
+    // Diagnostic output cannot alter delivery, authority, or websocket cleanup.
+  }
 }
 
 function stringField(value) {

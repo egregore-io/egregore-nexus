@@ -60,7 +60,7 @@ pub enum Command {
     /// Rename yourself on the bus (`nexus rename <new>`).
     Rename(commands::lifecycle::RenameArgs),
     // interactive attach
-    /// Bring a headed runtime back using its stored native resume id, without attaching.
+    /// Bring a stopped runtime back (headed or headless ACP) using its stored transport, mode, and native resume id, without attaching.
     Resume(commands::resume::ResumeArgs),
     Attach(commands::attach::AttachArgs),
     /// Attach the terminal (raw mode) to a daemon-owned PTY session (`nexus pty-attach <session>`),
@@ -107,6 +107,9 @@ pub enum Command {
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
     Gateway(commands::gateway::GatewayCmd),
+    /// Manage peer links with other Nexus nodes.
+    #[command(subcommand)]
+    Link(commands::link::LinkCmd),
     /// Manage the on-demand Nexus browser console.
     #[command(subcommand)]
     Webconsole(commands::webconsole::WebconsoleCmd),
@@ -116,6 +119,12 @@ pub enum Command {
     Listen(commands::listen::ListenArgs),
     // MCP stdio server: exposes bus tools to agents (§10)
     Mcp(commands::mcp::McpArgs),
+    /// Per-machine MCP Hub service (separate process behind the Gateway).
+    #[command(name = "mcp-hub")]
+    McpHub(commands::mcp_hub::McpHubArgs),
+    /// Streamable HTTP MCP stdio proxy to the local Nexus MCP Hub.
+    #[command(name = "mcp-proxy")]
+    McpProxy(commands::mcp_proxy::McpProxyArgs),
 }
 
 /// Parse → build DTO → dispatch through the store/read clients → render. Returns the process exit
@@ -282,6 +291,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             commands::agents::run(&store, &read, c, json).await
         }
         Command::Gateway(c) => commands::gateway::run(c, json).await,
+        Command::Link(c) => commands::link::run(c, json).await,
         Command::Webconsole(c) => commands::webconsole::run(c, json).await,
         Command::Update(a) => commands::update::run(a, json).await,
         Command::Listen(a) => match resolve_store_client().await {
@@ -289,6 +299,8 @@ pub async fn run(cli: Cli) -> ExitCode {
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
         },
         Command::Mcp(a) => commands::mcp::run_mcp(a).await,
+        Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
+        Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
     }
 }
 

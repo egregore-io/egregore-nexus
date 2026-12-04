@@ -140,4 +140,11 @@ pub mod codes {
     /// Native delivery may have occurred. Do not automatically retry this command: a timeout,
     /// lost response, or daemon restart cannot establish that the agent received nothing.
     pub const DELIVERY_UNCERTAIN: i32 = -32011;
+    /// A conditional write fence did not match the current authoritative entity state (HTTP 409).
+    pub const CONFLICT: i32 = -32012;
+    /// A conditional write precondition (If-Match / expectedRevision) did not match the current revision (HTTP 412).
+    pub const PRECONDITION_FAILED: i32 = -32014;
+    /// The caller is authenticated but may not perform this specific write (HTTP 403), e.g. a
+    /// non-operator changing an agent's operator-only `metadata.role`.
+    pub const FORBIDDEN: i32 = -32015;
 }

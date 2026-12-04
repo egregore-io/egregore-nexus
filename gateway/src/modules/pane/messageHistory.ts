@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { gatewayFetch } from "@app/gatewayClient";
 import type { Ack, SendTarget } from "@shared/types";
 
+import { gatewayError, parseQualifiedName } from "./remoteMember";
 import type { PaneMessage } from "./types";
 
 export interface GatewayHistoryRow {
@@ -29,6 +30,7 @@ export type GatewayMessagePoster = (
   target: SendTarget,
   text: string,
   clientMessageId: string,
+  mention?: string[],
 ) => Promise<Ack>;
 
 export interface UseGatewayMessageHistoryOptions {
@@ -64,12 +66,14 @@ export function historyRowsToPaneMessages(
 ): PaneMessage[] {
   return rows.map((row) => {
     const isYou = !!you && row.from === you.who;
+    const node = isYou ? undefined : parseQualifiedName(row.from)?.node;
     return {
       id: row.messageId,
       who: row.from,
       glyph: isYou ? you.glyph : row.from.charAt(0).toUpperCase() || "?",
       chip: isYou ? "you" : row.fromKind === "human" ? "human" : "agent",
       ...(isYou ? { isYou: true } : {}),
+      ...(node ? { node } : {}),
       time: row.when ? new Date(row.when).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : undefined,
       ...(row.cursor ? { messageCursor: row.cursor } : {}),
       blocks: [{ b: "p", runs: [{ t: "text", v: row.body }] }],
@@ -83,6 +87,22 @@ export function mergeHistoryMessages(
 ): PaneMessage[] {
   const canonicalIds = new Set(canonical.map((row) => row.id));
   return [...current.filter((row) => !canonicalIds.has(row.id)), ...canonical];
+}
+
+/**
+ * Settle an optimistic row once its send is acknowledged. When the committed row already
+ * arrived through history (a fast remote DM can commit and wake the long-poll before the
+ * POST returns), the optimistic copy is dropped; otherwise it takes the committed id.
+ */
+export function reconcileOptimistic(
+  rows: PaneMessage[],
+  clientMessageId: string,
+  messageId: string,
+): PaneMessage[] {
+  const committed = rows.some((row) => row.id === messageId && row.id !== clientMessageId);
+  return committed
+    ? rows.filter((row) => row.id !== clientMessageId)
+    : rows.map((row) => (row.id === clientMessageId ? { ...row, id: messageId } : row));
 }
 
 async function defaultLoadHistory(
@@ -100,6 +120,7 @@ async function defaultPostMessage(
   target: SendTarget,
   text: string,
   clientMessageId: string,
+  mention: string[] = [],
 ): Promise<Ack> {
   const response = await gatewayFetch("/api/v1/messages", {
     method: "POST",
@@ -107,9 +128,13 @@ async function defaultPostMessage(
       "content-type": "application/json",
       "idempotency-key": clientMessageId,
     },
-    body: JSON.stringify({ to: target, body: text, mention: [], idempotencyKey: clientMessageId }),
+    body: JSON.stringify({ to: target, body: text, mention, idempotencyKey: clientMessageId }),
   });
-  if (!response.ok) throw new Error(`Gateway message send failed (${response.status})`);
+  if (!response.ok) {
+    // Surface the Gateway's reason (e.g. 503 "peer node box2 is unreachable; message not
+    // delivered") instead of a bare status.
+    throw await gatewayError(response, `Gateway message send failed (${response.status})`);
+  }
   return response.json() as Promise<Ack>;
 }
 
@@ -131,7 +156,11 @@ function abortError(error: unknown): boolean {
  */
 export function useGatewayMessageHistory(
   options: UseGatewayMessageHistoryOptions,
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void> } {
+): {
+  messages: PaneMessage[];
+  live: boolean;
+  send: (text: string, options?: { mention?: string[] }) => Promise<void>;
+} {
   const {
     conversationId,
     target,
@@ -206,7 +235,7 @@ export function useGatewayMessageHistory(
     };
   }, [conversationId, loadHistory, you?.who, you?.glyph]);
 
-  const send = useCallback(async (text: string) => {
+  const send = useCallback(async (text: string, options?: { mention?: string[] }) => {
     const body = text.trim();
     if (!body) return;
     const clientMessageId = `web:${Date.now()}:${++sendSequence.current}`;
@@ -220,10 +249,20 @@ export function useGatewayMessageHistory(
     };
     rowsRef.current = [...rowsRef.current, optimistic];
     setMessages(rowsRef.current);
-    const ack = await postMessage(target, body, clientMessageId);
-    rowsRef.current = rowsRef.current.map((row) => row.id === clientMessageId
-      ? { ...row, id: ack.messageId }
-      : row);
+    let ack: Ack;
+    try {
+      const mention = options?.mention ?? [];
+      ack = mention.length > 0
+        ? await postMessage(target, body, clientMessageId, mention)
+        : await postMessage(target, body, clientMessageId);
+    } catch (error) {
+      // Not delivered: drop the optimistic echo so the thread never shows an unsent message
+      // as sent. The composer restores the text and shows the reason.
+      rowsRef.current = rowsRef.current.filter((row) => row.id !== clientMessageId);
+      setMessages(rowsRef.current);
+      throw error;
+    }
+    rowsRef.current = reconcileOptimistic(rowsRef.current, clientMessageId, ack.messageId);
     setMessages(rowsRef.current);
   }, [postMessage, target, you?.glyph, you?.who]);
 

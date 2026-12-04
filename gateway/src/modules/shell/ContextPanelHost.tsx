@@ -10,9 +10,11 @@ import { cn } from "@shared/ui";
 export interface ContextPanelHostProps {
   /** Receives the inner content node so routes can portal their ctx-view in. */
   onNode: (node: HTMLElement | null) => void;
+  /** The shell grid column this panel occupies (explicit, so a collapsed rail cannot shift it). */
+  gridColumn?: string;
 }
 
-export function ContextPanelHost({ onNode }: ContextPanelHostProps) {
+export function ContextPanelHost({ onNode, gridColumn }: ContextPanelHostProps) {
   // Callback ref → report the live node up to the shell for the context portal.
   const ref = useCallback(
     (node: HTMLDivElement | null) => onNode(node),
@@ -22,6 +24,7 @@ export function ContextPanelHost({ onNode }: ContextPanelHostProps) {
   return (
     <aside
       aria-label="Details"
+      style={gridColumn ? { gridColumn } : undefined}
       className="relative overflow-y-auto border-l border-border-subtle bg-bg-secondary px-3.5 py-3.5 lens-scroll"
     >
       {/* Idle state — hidden once the portal node has any content. */}

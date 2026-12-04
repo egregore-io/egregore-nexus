@@ -959,3 +959,94 @@ async fn reconnect_after_sanctioned_rename_resumes_under_the_new_name() {
         .unwrap();
     assert_eq!(row.name.as_deref(), Some("remy"));
 }
+
+#[tokio::test]
+async fn register_resume_preserves_harness_session_id_for_daemon_owned_transports() {
+    let (identity, store, _sink) = fixture().await;
+    let sessions = Sessions::new(&store);
+
+    // (a) Existing daemon-owned session with an authoritative native resume key.
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: SessionId("s_acp_keyed".into()),
+            name: Some("acp-keyed".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: Some("acp-native-uuid".into()),
+            client_key: Some("ck_acp".into()),
+            cwd: None,
+            project: "p_demo".into(),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+    let mut acp_hook = register_request("acp-keyed", "ck_acp");
+    acp_hook.harness_session_id = "ck_acp".into();
+    let resumed_keyed = identity.register(acp_hook).await.unwrap();
+    assert_eq!(resumed_keyed.session_id, SessionId("s_acp_keyed".into()));
+    let keyed_row = sessions
+        .find_by_session_id(&resumed_keyed.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        keyed_row.harness_session_id.as_deref(),
+        Some("acp-native-uuid"),
+        "daemon-owned transport resume must preserve native harness_session_id"
+    );
+    assert_eq!(keyed_row.transport.as_deref(), Some("acp"));
+
+    // (b) Existing daemon-owned session resumed during startup before set_resume_key.
+    sessions
+        .create(nexus_store::repos::NewSession {
+            session_id: SessionId("s_acp_init".into()),
+            name: Some("acp-init".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_acp_init".into()),
+            cwd: None,
+            project: "p_demo".into(),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+    let mut init_hook = register_request("acp-init", "ck_acp_init");
+    init_hook.harness_session_id = "ck_acp_init".into();
+    let resumed_init = identity.register(init_hook).await.unwrap();
+    assert_eq!(resumed_init.session_id, SessionId("s_acp_init".into()));
+    let init_row = sessions
+        .find_by_session_id(&resumed_init.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        init_row.harness_session_id, None,
+        "startup hook before set_resume_key must not pollute harness_session_id with client_key"
+    );
+    assert_eq!(init_row.transport.as_deref(), Some("acp"));
+
+    // (c) Self-registered (transport = None) sessions still update harness_session_id on reconnect.
+    let self_first = identity
+        .register(register_request("self-reg", "ck_self_reg"))
+        .await
+        .unwrap();
+    let mut self_reconnect = register_request("self-reg", "ck_self_reg");
+    self_reconnect.harness_session_id = "hs_self_reg_updated".into();
+    let self_resumed = identity.register(self_reconnect).await.unwrap();
+    assert_eq!(self_resumed.session_id, self_first.session_id);
+    let self_row = sessions
+        .find_by_session_id(&self_first.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(self_row.transport, None);
+    assert_eq!(
+        self_row.harness_session_id.as_deref(),
+        Some("hs_self_reg_updated")
+    );
+}

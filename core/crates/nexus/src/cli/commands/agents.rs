@@ -352,7 +352,7 @@ async fn runtimes(
                 "\n{:<11} {:<9} {:<9} {}",
                 runtime.runtime_id.0,
                 runtime.harness,
-                format!("{:?}", runtime.presence).to_lowercase(),
+                nexus_common::presence::presence_token(runtime.presence),
                 if runtime.active { "active" } else { "stopped" }
             ));
         }

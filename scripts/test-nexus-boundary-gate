@@ -68,6 +68,41 @@ echo 'nexus-harness-claude = { workspace = true }' \
   >"$fixture/core/crates/nexus-store/Cargo.toml"
 expect_rejected dep-bleed "$fixture" 'core/crates/nexus-store/Cargo.toml'
 
+# Both the canonical CLI token and the old GUI spelling are concrete harness
+# knowledge. Their dependencies and case variants must not escape measurement.
+for token in agy antigravity; do
+  fixture="$(new_fixture "$token-name-bleed")"
+  printf '// %s\n' "$token" >"$fixture/core/crates/nexus-common/src/lib.rs"
+  expect_rejected "$token-name-bleed" "$fixture" 'core/crates/nexus-common/src/lib.rs'
+
+  fixture="$(new_fixture "$token-dep-bleed")"
+  mkdir -p "$fixture/core/crates/nexus-store"
+  printf 'nexus-harness-%s = { workspace = true }\n' "$token" \
+    >"$fixture/core/crates/nexus-store/Cargo.toml"
+  expect_rejected "$token-dep-bleed" "$fixture" 'core/crates/nexus-store/Cargo.toml'
+  echo 'dep core/crates/nexus-store/Cargo.toml|1' \
+    >"$fixture/scripts/nexus-boundary-gate.allow"
+  expect_allowed "$token-dep-at-ceiling" "$fixture"
+  printf 'provider = { package = "nexus-harness-%s", version = "*" }\n' "$token" \
+    >>"$fixture/core/crates/nexus-store/Cargo.toml"
+  expect_rejected "$token-dep-above-ceiling" "$fixture" 'may only decrease'
+
+  fixture="$(new_fixture "$token-at-ceiling")"
+  printf '// %s\n// %s\n' "$token" "${token^^}" \
+    >"$fixture/core/crates/nexus-common/src/lib.rs"
+  echo 'name core/crates/nexus-common/src/lib.rs|2' \
+    >"$fixture/scripts/nexus-boundary-gate.allow"
+  expect_allowed "$token-at-ceiling" "$fixture"
+  printf '// %s\n' "$token" >>"$fixture/core/crates/nexus-common/src/lib.rs"
+  expect_rejected "$token-above-ceiling" "$fixture" 'may only decrease'
+done
+
+# Whole-word matching must not turn arbitrary user identifiers into harness bleed.
+fixture="$(new_fixture agy-word-boundaries)"
+printf '// agyish antigravityish my_agy my_antigravity\n' \
+  >"$fixture/core/crates/nexus-common/src/lib.rs"
+expect_allowed agy-word-boundaries "$fixture"
+
 # Path reach into crates/harness/ from a manifest is rejected.
 fixture="$(new_fixture path-reach)"
 mkdir -p "$fixture/core/crates/nexus-store"
@@ -104,10 +139,10 @@ fi
 # Exempt locations may name harnesses freely: the harness tree itself, test
 # directories, the workspace root manifest, and the integration test crate.
 fixture="$(new_fixture exemptions)"
-echo 'pub struct ClaudeHarness; // claude codex opencode hermes' \
+echo 'pub struct ClaudeHarness; // claude codex opencode hermes agy antigravity' \
   >"$fixture/core/crates/harness/claude/src/lib.rs"
 mkdir -p "$fixture/core/crates/nexus-common/tests"
-echo '// claude fixture' >"$fixture/core/crates/nexus-common/tests/claude.rs"
+echo '// claude agy antigravity fixture' >"$fixture/core/crates/nexus-common/tests/claude.rs"
 echo 'members = ["crates/harness/claude", "crates/harness/codex"]' \
   >"$fixture/core/Cargo.toml"
 mkdir -p "$fixture/core/tests"

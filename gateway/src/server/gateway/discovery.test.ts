@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ import {
   readLiveGatewayDiscovery,
   removeGatewayDiscovery,
   resolveGatewayPort,
+  verifyGatewayLocalBusToken,
   writeGatewayDiscovery,
 } from "./discovery";
 
@@ -50,6 +51,10 @@ describe("gateway serve discovery", () => {
 
       expect(first.instanceId).toBe("inst_test");
       expect(second.instanceId).toBe("inst_test");
+      expect(first.localBusToken.length).toBeGreaterThanOrEqual(32);
+      expect(second.localBusToken.length).toBeGreaterThanOrEqual(32);
+      expect(second.localBusToken).not.toBe(first.localBusToken);
+      expect((await stat(gatewayDiscoveryPath(home))).mode & 0o777).toBe(0o600);
       expect(second).toMatchObject({
         url: "http://localhost:4104",
         port: 4104,
@@ -58,6 +63,15 @@ describe("gateway serve discovery", () => {
         boundAt: 222,
       });
       await expect(readGatewayDiscovery(home)).resolves.toEqual(second);
+      await expect(
+        verifyGatewayLocalBusToken(second.localBusToken, { home, expectedPid: 456 }),
+      ).resolves.toBe(true);
+      await expect(
+        verifyGatewayLocalBusToken(second.localBusToken, { home, expectedPid: 999 }),
+      ).resolves.toBe(false);
+      await expect(
+        verifyGatewayLocalBusToken("wrong-token", { home, expectedPid: 456 }),
+      ).resolves.toBe(false);
       await expect(readFile(gatewayInstancePath(home), "utf8")).resolves.toContain("inst_test");
       await expect(readFile(gatewayDiscoveryPath(home), "utf8")).resolves.toContain(
         "http://localhost:4104",

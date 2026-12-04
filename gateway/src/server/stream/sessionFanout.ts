@@ -3,6 +3,37 @@ import {
   sharedDaemonPushConnector,
   type DaemonPushConnection,
 } from "../agui/daemonPushRelay.mjs";
+import {
+  HotCacheConsumerRunner,
+  type HotCacheStore,
+} from "../recording/hotCacheSqlite";
+import {
+  BlockingOutboundGate,
+  type BlockingGateStatus,
+  type BlockingHookRegistration,
+} from "../hooks/blockingOutboundGate";
+import { setGatewayBlockingGateStatus } from "../hooks/diagnostics";
+import type { HookVerdictStore } from "../store/repos/hookVerdicts";
+
+const FANOUT_HOTCACHE_LANE_PREFIX = "fanout:";
+const GATE_HOTCACHE_LANE_PREFIX = "gate:";
+
+export interface TrustedSessionBinding {
+  agentId: string;
+  sessionId: string;
+}
+
+export interface SessionFanoutOutboundGateConfig {
+  /** Trusted canonical lookup, resolved before opening the session upstream, never on raw ingest. */
+  resolveBinding(sessionId: string): TrustedSessionBinding | Promise<TrustedSessionBinding>;
+  store: HotCacheStore;
+  hooks: readonly BlockingHookRegistration[];
+  verdictStore?: HookVerdictStore;
+  consumerId?: string;
+  chainTimeoutMs?: number;
+  maxPayloadBytes?: number;
+  publishDiagnostics?: boolean;
+}
 
 export type SessionStreamView = "nexus" | "agui" | "terminal";
 
@@ -43,6 +74,7 @@ interface SessionState {
   subscribers: Set<SubscriberState>;
   droppedThrough: Map<string, number>;
   daemonBootId?: string;
+  binding?: TrustedSessionBinding;
 }
 
 export interface SessionCursor {
@@ -57,14 +89,183 @@ interface SubscriberState {
   closed: boolean;
 }
 
+interface ActiveOutboundGate {
+  store: HotCacheStore;
+  gate: BlockingOutboundGate;
+  publishDiagnostics: boolean;
+  resolveBinding: SessionFanoutOutboundGateConfig["resolveBinding"];
+  phase: "starting" | "ready" | "failed" | "closing";
+  ready: Promise<void>;
+}
+
 /** One bounded, process-wide semantic fanout per agent session. */
 export class SessionFanoutHub {
   private readonly sessions = new Map<string, SessionState>();
+  private hotCache?: { store: HotCacheStore; consumer: HotCacheConsumerRunner };
+  private outboundGate?: ActiveOutboundGate;
+  private outboundPolicyConfigured = false;
 
   constructor(
     private readonly upstream: SessionUpstreamFactory = daemonSessionUpstream,
     private readonly ringLimit = 512,
   ) {}
+
+  /**
+   * Attach a shared HotCacheStore so agent outbound frames land raw-first in SQLite
+   * and wake a non-blocking (`blocking: false`) HotCacheConsumerRunner in <1 ms via EventEmitter.
+   */
+  async attachHotCache(store: HotCacheStore, options: { consumerId?: string } = {}): Promise<void> {
+    await this.detachHotCache();
+    const consumer = new HotCacheConsumerRunner({
+      store,
+      spec: {
+        id: options.consumerId ?? "outbound-push",
+        blocking: false,
+        lanes: (laneKey) => laneKey.startsWith(FANOUT_HOTCACHE_LANE_PREFIX),
+      },
+      flushIntervalMs: 0,
+      onBatch: async ({ rows }) => {
+        for (const row of rows) {
+          const sessionId = row.laneKey.slice(FANOUT_HOTCACHE_LANE_PREFIX.length);
+          let frame: SessionFanoutFrame;
+          try {
+            frame = JSON.parse(row.payload.toString("utf8")) as SessionFanoutFrame;
+          } catch {
+            continue;
+          }
+          if (!this.outboundPolicyConfigured) this.commitFrame(sessionId, frame);
+        }
+      },
+    });
+    await consumer.start();
+    this.hotCache = { store, consumer };
+  }
+
+  async detachHotCache(): Promise<void> {
+    const active = this.hotCache;
+    if (!active) return;
+    this.hotCache = undefined;
+    await active.consumer.stop();
+  }
+
+  async drainHotCache(): Promise<void> {
+    await this.hotCache?.consumer.drain();
+  }
+
+  /**
+   * Attach a HotCacheStore-backed per-lane `blocking: true` outbound hook gate
+   * ahead of client push delivery on this fanout hub.
+   */
+  /** Reserve configured policy before async config/startup work; only a fresh unconfigured hub bypasses it. */
+  requireOutboundGate(): void {
+    if (!this.outboundPolicyConfigured) {
+      for (const state of this.sessions.values()) {
+        state.ring = [];
+        state.droppedThrough.clear();
+      }
+    }
+    this.outboundPolicyConfigured = true;
+  }
+
+  async attachOutboundGate(config: SessionFanoutOutboundGateConfig): Promise<void> {
+    this.requireOutboundGate();
+    const previous = this.outboundGate;
+    if (previous) {
+      previous.phase = "closing";
+      await previous.gate.close();
+    }
+    const gate = new BlockingOutboundGate({
+      store: config.store,
+      lanes: (laneKey) => laneKey.startsWith(GATE_HOTCACHE_LANE_PREFIX),
+      hooks: config.hooks,
+      ...(config.verdictStore ? { verdictStore: config.verdictStore } : {}),
+      ...(config.consumerId ? { consumerId: config.consumerId } : {}),
+      ...(config.chainTimeoutMs !== undefined ? { chainTimeoutMs: config.chainTimeoutMs } : {}),
+      ...(config.maxPayloadBytes !== undefined ? { maxPayloadBytes: config.maxPayloadBytes } : {}),
+      onDeliver: (delivered) => {
+        const frame = durableAgentFrame(delivered.payload, delivered.sessionId);
+        if (!frame || !delivered.sessionId) throw new Error("outbound_gate_invalid_frame");
+        if (!this.sessions.has(delivered.sessionId)) throw new Error("outbound_gate_session_unavailable");
+        // The gate validates immutable nested frame identity against the durable raw row.
+        this.commitFrame(delivered.sessionId, frame);
+      },
+      onBlocked: (notice) => {
+        const frame = durableAgentFrame(notice.originalPayload, notice.sessionId);
+        if (!frame || !notice.sessionId) throw new Error("outbound_gate_invalid_frame");
+        if (!this.sessions.has(notice.sessionId)) throw new Error("outbound_gate_session_unavailable");
+        this.commitFrame(notice.sessionId, {
+          lane: "agent",
+          epoch: frame.epoch,
+          id: frame.id,
+          cursor: frame.cursor,
+          event: {
+            type: "agent.update",
+            sessionId: notice.sessionId,
+            kind: "hook_blocked",
+            data: {
+              hookId: notice.hookId,
+              reason: notice.reason,
+              timedOut: notice.timedOut,
+              seq: notice.seq,
+              invocationId: notice.invocationId,
+              streamEventId: frame.id,
+            },
+          } as unknown as WsEvent,
+        });
+      },
+    });
+    const publishDiagnostics = config.publishDiagnostics ?? (this === sessionFanout);
+    const active: ActiveOutboundGate = {
+      store: config.store, gate, publishDiagnostics, resolveBinding: config.resolveBinding,
+      phase: "starting", ready: Promise.resolve(),
+    };
+    this.outboundGate = active;
+    for (const state of this.sessions.values()) state.binding = undefined;
+    active.ready = gate.start().then(async () => {
+      await Promise.all([...this.sessions].map(async ([sessionId, state]) => {
+        try {
+          const binding = await active.resolveBinding(sessionId);
+          assertTrustedBinding(binding, sessionId);
+          if (this.outboundGate === active && this.sessions.get(sessionId) === state) {
+            state.binding = { agentId: binding.agentId, sessionId };
+          }
+        } catch (error) {
+          for (const tracked of state.subscribers) tracked.subscriber.onError?.(error);
+        }
+      }));
+      if (active.phase === "starting") active.phase = "ready";
+    }).catch((error) => {
+      if (active.phase !== "closing") active.phase = "failed";
+      throw error;
+    });
+    if (publishDiagnostics) setGatewayBlockingGateStatus(() => ({
+      ...gate.status(),
+      ...(active.phase !== "ready" || active.store.isClosed ? { status: "degraded" as const } : {}),
+    }));
+    await active.ready;
+  }
+
+  async detachOutboundGate(): Promise<void> {
+    const active = this.outboundGate;
+    if (!active) return;
+    // Retain configured state throughout and after close. Detach is not authorization to bypass policy.
+    active.phase = "closing";
+    await active.ready.catch(() => undefined);
+    await active.gate.close();
+  }
+
+  async drainOutboundGate(): Promise<void> {
+    await this.outboundGate?.gate.drain();
+  }
+
+  outboundGateStatus(): BlockingGateStatus | undefined {
+    const active = this.outboundGate;
+    if (!active) return undefined;
+    return {
+      ...active.gate.status(),
+      ...(active.phase !== "ready" || active.store.isClosed ? { status: "degraded" as const } : {}),
+    };
+  }
 
   subscribe(sessionId: string, subscriber: FanoutSubscriber): SessionFanoutSubscription {
     const state = this.sessions.get(sessionId) ?? this.openSession(sessionId);
@@ -100,9 +301,33 @@ export class SessionFanoutHub {
     return this.sessions.size;
   }
 
-  close(): void {
+  stopIntake(): void {
     for (const state of this.sessions.values()) state.upstream.close();
+  }
+
+  close(): void {
+    this.stopIntake();
     this.sessions.clear();
+    void this.detachHotCache().catch(() => undefined);
+    void this.detachOutboundGate().catch(() => undefined);
+  }
+
+  private commitFrame(sessionId: string, frame: SessionFanoutFrame): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    if (state.daemonBootId && state.daemonBootId !== frame.epoch) {
+      state.droppedThrough.clear();
+    }
+    state.daemonBootId = frame.epoch;
+    state.ring.push(frame);
+    if (state.ring.length > this.ringLimit) {
+      const dropped = state.ring.splice(0, state.ring.length - this.ringLimit);
+      for (const old of dropped) recordDropped(state, old);
+    }
+    for (const tracked of [...state.subscribers]) {
+      if (!tracked.initialized || tracked.closed) continue;
+      deliverLive(state, tracked, frame);
+    }
   }
 
   private openSession(sessionId: string): SessionState {
@@ -112,29 +337,108 @@ export class SessionFanoutHub {
       subscribers: new Set<SubscriberState>(),
       droppedThrough: new Map<string, number>(),
     };
-    state.upstream = this.upstream(sessionId, {
+    this.sessions.set(sessionId, state);
+    const connect = () => this.upstream(sessionId, {
       onFrame: (frame) => {
-        if (state.daemonBootId && state.daemonBootId !== frame.epoch) {
-          state.droppedThrough.clear();
+        const activeGate = this.outboundGate;
+        if (this.outboundPolicyConfigured && frame.lane === "agent") {
+          if (!activeGate || activeGate.phase !== "ready" || activeGate.store.isClosed || !state.binding) {
+            for (const tracked of state.subscribers) {
+              tracked.subscriber.onError?.(new Error("outbound_gate_unavailable"));
+            }
+            return;
+          }
+          const { agentId } = state.binding;
+          if (state.binding.sessionId !== sessionId || (frame.event as { sessionId?: unknown }).sessionId !== sessionId) {
+            for (const tracked of state.subscribers) {
+              tracked.subscriber.onError?.(new Error("outbound_gate_session_mismatch"));
+            }
+            return;
+          }
+          const ev = frame.event as { kind?: unknown };
+          const eventKind = typeof ev.kind === "string" && ev.kind.trim().length > 0
+            ? ev.kind.trim()
+            : "agent.update";
+          const safeEpoch = frame.epoch.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 48) || "ep";
+          const safeSess = sessionId.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 48) || "s";
+          const invocationId = `fo_${safeEpoch}_${safeSess}_${frame.id}`.slice(0, 128);
+          activeGate.store.append({
+            laneKey: `${GATE_HOTCACHE_LANE_PREFIX}${JSON.stringify([agentId, sessionId])}`,
+            eventKind,
+            invocationId,
+            payload: {
+              protocol: "nexus.agent-hook/v1",
+              invocationId,
+              binding: { agentId, sessionId },
+              frame,
+            },
+          });
+          return;
         }
-        state.daemonBootId = frame.epoch;
-        state.ring.push(frame);
-        if (state.ring.length > this.ringLimit) {
-          const dropped = state.ring.splice(0, state.ring.length - this.ringLimit);
-          for (const old of dropped) recordDropped(state, old);
+        const activeCache = this.hotCache;
+        if (activeCache && !activeCache.store.isClosed && frame.lane === "agent") {
+          const ev = frame.event as { kind?: unknown };
+          const eventKind = typeof ev.kind === "string" && ev.kind.length > 0 ? ev.kind : "agent.update";
+          const safeEpoch = frame.epoch.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 40) || "ep";
+          const safeSess = sessionId.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 40) || "s";
+          activeCache.store.append({
+            laneKey: `${FANOUT_HOTCACHE_LANE_PREFIX}${sessionId}`,
+            eventKind,
+            invocationId: `fo_${safeEpoch}_${safeSess}_${frame.id}`.slice(0, 128),
+            payload: frame,
+          });
+          return;
         }
-        for (const tracked of [...state.subscribers]) {
-          if (!tracked.initialized || tracked.closed) continue;
-          deliverLive(state, tracked, frame);
-        }
+        this.commitFrame(sessionId, frame);
       },
       onError: (error) => {
         for (const tracked of state.subscribers) tracked.subscriber.onError?.(error);
       },
     });
-    this.sessions.set(sessionId, state);
+    if (this.outboundPolicyConfigured) {
+      const active = this.outboundGate;
+      let connected: SessionUpstream | undefined;
+      let closed = false;
+      const ready = Promise.resolve().then(async () => {
+        if (!active) throw new Error("outbound_gate_unavailable");
+        await active.ready;
+        if (active !== this.outboundGate || active.phase !== "ready" || active.store.isClosed) {
+          throw new Error("outbound_gate_unavailable");
+        }
+        const binding = state.binding ?? await active.resolveBinding(sessionId);
+        assertTrustedBinding(binding, sessionId);
+        if (closed) return;
+        if (active !== this.outboundGate || active.phase !== "ready" || active.store.isClosed) {
+          throw new Error("outbound_gate_unavailable");
+        }
+        state.binding = { agentId: binding.agentId, sessionId };
+        connected = connect();
+        await connected.ready;
+      });
+      state.upstream = {
+        ready,
+        daemonBootId: () => connected?.daemonBootId?.(),
+        close: () => { closed = true; connected?.close(); },
+      };
+    } else {
+      state.upstream = connect();
+    }
     return state;
   }
+}
+
+function assertTrustedBinding(binding: TrustedSessionBinding, sessionId: string): void {
+  if (!binding || binding.sessionId !== sessionId || !/^[A-Za-z0-9._:-]{1,128}$/.test(binding.agentId)) {
+    throw new Error("outbound_gate_binding_unavailable");
+  }
+}
+
+function durableAgentFrame(payload: unknown, sessionId: string | null): Extract<SessionFanoutFrame, { lane: "agent" }> | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const frame = (payload as { frame?: SessionFanoutFrame }).frame;
+  if (!frame || frame.lane !== "agent" || !frame.event || (frame.event as { sessionId?: unknown }).sessionId !== sessionId
+    || typeof frame.epoch !== "string" || !Number.isSafeInteger(frame.id) || typeof frame.cursor !== "string") return undefined;
+  return frame;
 }
 
 export const sessionFanout = new SessionFanoutHub();

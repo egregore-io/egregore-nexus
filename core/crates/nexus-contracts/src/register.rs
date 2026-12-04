@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+use crate::agents::RuntimeSubagentSummary;
 use crate::enums::{Kind, Locality, Presence, Tier};
 use crate::harness::HarnessId;
 use crate::ids::{AgentId, SessionId};
@@ -124,6 +125,9 @@ pub struct MemberSummary {
     /// `transport_unreachable` | `operator_fossil_sweep`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_reason: Option<String>,
+    /// Live subagents and worker processes attributed to this member's active runtime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<RuntimeSubagentSummary>,
 }
 
 /// `nexus members` request.

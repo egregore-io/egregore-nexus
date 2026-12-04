@@ -279,7 +279,9 @@ async function ensureHumanCallerForDaemonBoot(
   commandKind: string,
   caller: GatewayCallerIdentity | undefined,
   opts: CommandIngressOptions,
+  signal?: AbortSignal,
 ): Promise<GatewayCallerIdentity | undefined> {
+  signal?.throwIfAborted();
   if (
     opts.db ||
     commandKind === COMMAND_KINDS.identityRegister ||
@@ -294,16 +296,24 @@ async function ensureHumanCallerForDaemonBoot(
   let bootId: string;
   try {
     bootId = await (opts.daemonBootId ?? readDaemonBootId)(
-      opts.nexusHome ? { nexusHome: opts.nexusHome } : {},
+      { ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}), ...(signal ? { signal } : {}) },
     );
   } catch (error) {
     throw gatewayIpcError(error);
   }
+  signal?.throwIfAborted();
   const bindingKey = `${opts.nexusHome ?? "<default>"}:${caller.clientKey}`;
   const cached = humanDaemonBindings.get(bindingKey);
   const binding = cached?.bootId === bootId
     ? cached
-    : await rebindHumanCaller(bindingKey, bootId, caller, opts);
+    : signal
+      // Channel-scoped cancellation must not cancel a shared REST rebind or
+      // inherit its uncancellable wait. Core identity registration is keyed by
+      // the same existing stable client key; no agent prompt is submitted here.
+      ? await registerHumanCaller(bootId, caller, opts, signal)
+      : await rebindHumanCaller(bindingKey, bootId, caller, opts);
+  signal?.throwIfAborted();
+  if (signal) humanDaemonBindings.set(bindingKey, binding);
 
   const reboundCaller = {
     ...caller,
@@ -312,6 +322,17 @@ async function ensureHumanCallerForDaemonBoot(
   };
   delete reboundCaller.agentId;
   return reboundCaller;
+}
+
+/** Reuse the existing authenticated human binding without inventing operator authority.
+ * Query callers do not create a command-intent for the queried operation.
+ */
+export async function daemonQueryCaller(
+  caller: GatewayCallerIdentity,
+  options: CommandIngressOptions = {},
+  signal?: AbortSignal,
+): Promise<DaemonIpcCaller> {
+  return daemonCaller(callerRow(await ensureHumanCallerForDaemonBoot("agent.acp", caller, options, signal)));
 }
 
 async function rebindHumanCaller(
@@ -339,7 +360,9 @@ async function registerHumanCaller(
   bootId: string,
   caller: GatewayCallerIdentity,
   opts: CommandIngressOptions,
+  signal?: AbortSignal,
 ): Promise<HumanDaemonBinding> {
+  signal?.throwIfAborted();
   const invoke = opts.daemonCommand ?? callDaemonCommand;
   const clientKey = caller.clientKey as string;
   try {
@@ -361,8 +384,10 @@ async function registerHumanCaller(
         commandId: `cmd_${randomUUID()}`,
         ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
         timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
       },
     ) as { sessionId?: unknown };
+    signal?.throwIfAborted();
     if (typeof response?.sessionId !== "string" || !response.sessionId) {
       throw new GatewayError(502, "daemon human rebind returned no sessionId");
     }
@@ -635,8 +660,14 @@ function gatewayIpcError(error: unknown): unknown {
         ? 403
         : error.code === -32010
           ? 429
-          : 502;
-  return new GatewayError(status, error.message);
+          : error.code === -32012
+            ? 409
+            : error.code === -32014
+              ? 412
+              : error.code === -32015
+                ? 403
+                : 502;
+  return new GatewayError(status, error.message, error.data);
 }
 
 async function pollForResult<T>(

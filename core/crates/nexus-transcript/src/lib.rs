@@ -4,6 +4,7 @@
 mod claude;
 pub mod native_forward;
 pub mod producer_identity;
+pub mod tool_sanitize;
 pub use claude::parse_claude_line;
 pub use native_forward::{
     forward_record, DecodedRecord, NativeForwardCodec, NativeForwardObservation,
@@ -11,6 +12,12 @@ pub use native_forward::{
 };
 pub use producer_identity::{
     InMemoryProducerIdentityStore, ProducerIdentity, ProducerIdentityStore, Surface,
+};
+pub use tool_sanitize::{
+    is_oversized_or_base64, sanitize_tool_call_object, sanitize_tool_str, sanitize_tool_value,
+    MAX_PORTABLE_JSON_INTEGER, MAX_TOOL_AGGREGATE_ASCII_BYTES, MAX_TOOL_COLLECTION_ITEMS,
+    MAX_TOOL_FIELD_BYTES, MAX_TOOL_NODES, MAX_TOOL_OBJECT_AGGREGATE_ASCII_BYTES,
+    MAX_TOOL_VALUE_DEPTH, TOOL_DEPTH_TRUNCATED, TOOL_FIELD_OMITTED,
 };
 
 /// One renderable event parsed from a transcript line. `kind` is an `AgentUpdateKind` wire string

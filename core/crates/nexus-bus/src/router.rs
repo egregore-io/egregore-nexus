@@ -23,10 +23,10 @@ use libsql::params;
 use nexus_common::NexusError;
 use nexus_contracts::codes;
 use nexus_contracts::enums::Scope;
-use nexus_contracts::ids::{AgentId, SessionId, ThreadId, TopicId};
+use nexus_contracts::ids::{AgentId, MessageId, SessionId, ThreadId, TopicId};
 use nexus_contracts::notify::NotifyTarget;
 use nexus_contracts::ports::{Caller, IdentityPort};
-use nexus_contracts::send::SendTarget;
+use nexus_contracts::send::{is_remote_qualified_name, ReplyTarget, SendTarget};
 use nexus_store::repos::{AgentGroups, AgentRuntimes, Agents, Sessions, Threads, Topics};
 use nexus_store::Store;
 
@@ -88,6 +88,16 @@ impl Router {
         caller: &Caller,
         target: &SendTarget,
     ) -> Result<Resolved, NexusError> {
+        self.resolve_with_expected_thread_id(caller, target, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_with_expected_thread_id(
+        &self,
+        caller: &Caller,
+        target: &SendTarget,
+        expected_thread_id: Option<&str>,
+    ) -> Result<Resolved, NexusError> {
         match target {
             SendTarget::Dm { name, agent_id } => match agent_id {
                 Some(agent_id) => self.resolve_dm_agent_id(caller, agent_id.clone()).await,
@@ -95,10 +105,14 @@ impl Router {
                     let name = name.as_deref().ok_or_else(|| {
                         NexusError::Invalid("dm target requires name or agentId".into())
                     })?;
-                    self.resolve_name_target(caller, name).await
+                    self.resolve_name_target(caller, name, expected_thread_id)
+                        .await
                 }
             },
-            SendTarget::Post { thread } => self.resolve_thread(caller, thread).await,
+            SendTarget::Post { thread } => {
+                self.resolve_thread_checked(caller, thread, expected_thread_id)
+                    .await
+            }
             SendTarget::Publish { topic } => self.resolve_topic(caller, topic).await,
             SendTarget::Reply => self.resolve_reply(caller).await,
         }
@@ -187,9 +201,18 @@ impl Router {
         &self,
         caller: &Caller,
         name: &str,
+        expected_thread_id: Option<&str>,
     ) -> Result<Resolved, NexusError> {
         let threads = Threads::new(&self.store);
         if let Some(row) = threads.find_active_any_by_name(name).await? {
+            if let Some(expected) = expected_thread_id {
+                Threads::validate_expected_thread_id(expected)?;
+                if row.thread_id.0 != expected {
+                    return Err(NexusError::Conflict(format!(
+                        "thread:{name} expectedThreadId mismatch"
+                    )));
+                }
+            }
             let sessions = self
                 .thread_member_recipients(caller, &row.thread_id)
                 .await?;
@@ -207,6 +230,9 @@ impl Router {
     /// DM fallback: resolve the name to a single recipient session. A name that does not resolve is
     /// an explicit `NotFound` (never a silent drop), except the local-human `operator` sink used by
     /// the zero-auth local web console when no registered member owns that name.
+    ///
+    /// Cross-node `name@node` targets are explicitly refused on the local daemon/MCP path rather
+    /// than journaling a local-only ACK that would silently drop when the peer link is offline.
     async fn resolve_dm(&self, caller: &Caller, name: &str) -> Result<Resolved, NexusError> {
         match self.identity.resolve(&caller.project, name).await {
             Ok(recipient) => match recipient.agent_id {
@@ -222,6 +248,13 @@ impl Router {
                 if is_local_operator_name(name) {
                     return Ok(Resolved::LocalOperatorDm(name.to_string()));
                 }
+                if is_remote_qualified_name(name) {
+                    return Err(NexusError::Invalid(format!(
+                        "remote cross-node DM target '{name}' is not supported on the local \
+                         daemon/MCP route; send via Gateway /api/v1/messages so remote delivery \
+                         is acknowledged or refused"
+                    )));
+                }
                 Err(NexusError::from(err))
             }
             Err(err) => Err(NexusError::from(err)),
@@ -232,11 +265,19 @@ impl Router {
     /// is never delivered its own post — the same shared spine a DM uses) lives in
     /// [`broadcast_messages`]; this only names the candidate recipients.
     async fn resolve_thread(&self, caller: &Caller, thread: &str) -> Result<Resolved, NexusError> {
+        self.resolve_thread_checked(caller, thread, None).await
+    }
+
+    async fn resolve_thread_checked(
+        &self,
+        caller: &Caller,
+        thread: &str,
+        expected_thread_id: Option<&str>,
+    ) -> Result<Resolved, NexusError> {
         let threads = Threads::new(&self.store);
         let row = threads
-            .find_active_any_by_name(thread)
-            .await?
-            .ok_or_else(|| NexusError::NotFound(format!("thread:{thread}")))?;
+            .find_active_checked(thread, expected_thread_id)
+            .await?;
         let sessions = self
             .thread_member_recipients(caller, &row.thread_id)
             .await?;
@@ -276,6 +317,67 @@ impl Router {
         }
     }
 
+    /// Resolve the concrete target for an implicit [`SendTarget::Reply`] using the exact same
+    /// `reply_contexts` / `last_inbound` cursor as [`Self::resolve_reply`].
+    pub async fn resolve_reply_target(&self, caller: &Caller) -> Result<ReplyTarget, NexusError> {
+        let (scope, from_name, from_agent_id, thread_id, message_id) =
+            self.last_inbound_with_message_id(caller).await?;
+        match scope {
+            Scope::Dm => {
+                if is_remote_qualified_name(&from_name) {
+                    return Ok(ReplyTarget::Dm {
+                        to_name: Some(from_name.trim().to_string()),
+                        to_agent_id: from_agent_id,
+                        message_id,
+                    });
+                }
+                if let Some(agent_id) = from_agent_id {
+                    let canonical_name = Agents::new(&self.store)
+                        .find_by_id(&agent_id.0)
+                        .await?
+                        .and_then(|agent| agent.name)
+                        .or_else(|| {
+                            let trimmed = from_name.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                        });
+                    return Ok(ReplyTarget::Dm {
+                        to_name: canonical_name,
+                        to_agent_id: Some(agent_id),
+                        message_id,
+                    });
+                }
+                let trimmed = from_name.trim();
+                if trimmed.is_empty() {
+                    return Err(NexusError::Invalid(
+                        "reply: DM message has no sender".into(),
+                    ));
+                }
+                Ok(ReplyTarget::Dm {
+                    to_name: Some(trimmed.to_string()),
+                    to_agent_id: None,
+                    message_id,
+                })
+            }
+            Scope::Thread => {
+                let tid = thread_id.ok_or_else(|| {
+                    NexusError::Invalid("reply: thread message has no thread".into())
+                })?;
+                let row = Threads::new(&self.store)
+                    .find_active_by_id(&tid)
+                    .await?
+                    .ok_or_else(|| NexusError::NotFound(format!("thread:{}", tid.0)))?;
+                Ok(ReplyTarget::Post {
+                    thread: row.name,
+                    thread_id: Some(row.thread_id.0),
+                    message_id,
+                })
+            }
+            Scope::Topic => Err(NexusError::Invalid(
+                "reply: cannot reply into a topic publish".into(),
+            )),
+        }
+    }
+
     /// Find the caller's most recent injected conversation from the bounded reply cursor. Legacy
     /// stores fall back to their newest rich `in_flight`/`messages` row. Returns
     /// `(scope, from_name, from_agent_id, thread_id)`.
@@ -283,6 +385,24 @@ impl Router {
         &self,
         caller: &Caller,
     ) -> Result<(Scope, String, Option<AgentId>, Option<ThreadId>), NexusError> {
+        let (scope, from_name, from_agent_id, thread_id, _) =
+            self.last_inbound_with_message_id(caller).await?;
+        Ok((scope, from_name, from_agent_id, thread_id))
+    }
+
+    async fn last_inbound_with_message_id(
+        &self,
+        caller: &Caller,
+    ) -> Result<
+        (
+            Scope,
+            String,
+            Option<AgentId>,
+            Option<ThreadId>,
+            Option<MessageId>,
+        ),
+        NexusError,
+    > {
         let recipient_key = caller
             .agent_id
             .as_ref()
@@ -292,7 +412,7 @@ impl Router {
             .store
             .conn
             .query(
-                "SELECT scope, from_name, from_agent_id, thread_id FROM reply_contexts \
+                "SELECT scope, from_name, from_agent_id, thread_id, message_id FROM reply_contexts \
                  WHERE recipient_key = ?1 OR recipient_key = ?2 \
                  ORDER BY CASE WHEN recipient_key = ?1 THEN 0 ELSE 1 END LIMIT 1",
                 params![recipient_key, caller.session.0.clone()],
@@ -310,11 +430,14 @@ impl Router {
                 row.get(2).map_err(|e| NexusError::Store(e.to_string()))?;
             let thread_id: Option<String> =
                 row.get(3).map_err(|e| NexusError::Store(e.to_string()))?;
+            let message_id: Option<String> =
+                row.get(4).map_err(|e| NexusError::Store(e.to_string()))?;
             return Ok((
                 scope_from_kind(&kind),
                 from_name,
                 from_agent_id.map(AgentId),
                 thread_id.map(ThreadId),
+                message_id.filter(|id| !id.is_empty()).map(MessageId),
             ));
         }
         drop(contexts);
@@ -339,7 +462,7 @@ impl Router {
             .store
             .conn
             .query(
-                "SELECT m.kind, m.from_name, m.from_agent_id, m.thread_id FROM in_flight f \
+                "SELECT m.kind, m.from_name, m.from_agent_id, m.thread_id, m.message_id FROM in_flight f \
                  JOIN messages m ON m.message_id = f.message_id \
                  WHERE ((f.recipient_agent_id IS NULL AND f.recipient_session = ?1) \
                    OR (?2 IS NOT NULL AND f.recipient_agent_id = ?2)) \
@@ -358,12 +481,15 @@ impl Router {
         let from_agent_id: Option<String> =
             row.get(2).map_err(|e| NexusError::Store(e.to_string()))?;
         let thread_id: Option<String> = row.get(3).map_err(|e| NexusError::Store(e.to_string()))?;
+        let message_id: Option<String> =
+            row.get(4).map_err(|e| NexusError::Store(e.to_string()))?;
         let scope = scope_from_kind(&kind);
         Ok((
             scope,
             from_name,
             from_agent_id.map(AgentId),
             thread_id.map(ThreadId),
+            message_id.filter(|id| !id.is_empty()).map(MessageId),
         ))
     }
 

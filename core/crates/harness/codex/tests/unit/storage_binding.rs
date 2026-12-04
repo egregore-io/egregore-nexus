@@ -101,6 +101,7 @@ async fn deferred_callback_write_finishes_before_replacement_publication() {
         codex_home: Some(home),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![],
     };
@@ -207,6 +208,7 @@ async fn sidecar_write_already_inside_helper_finishes_before_replacement_publica
         codex_home: Some(home),
         model: None,
         bus_mcp: None,
+        mcp_hub: None,
         cwd: None,
         env: vec![],
     };

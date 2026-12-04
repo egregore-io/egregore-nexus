@@ -61,6 +61,16 @@ impl HarnessInput for NativeQueueInput {
             .observe_hooks(&[submit.clone()], Some(offset), true);
         assert!(self.completion.accept_native_user_input(&submit).await);
         assert!(!self.completion.accept_native_user_input(&submit).await);
+        self.completion
+            .accept_transcript_inputs(&[
+                nexus_harness_claude::native::transcript::TranscriptUserInput {
+                    session_id: None,
+                    text: format!("{text}\n"),
+                    at_ms: None,
+                    end_offset: offset,
+                },
+            ])
+            .await;
         let gate = self.writer_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             // The real ClaudeNativeHarness still owns its input mutex until this
@@ -352,7 +362,9 @@ async fn bus_owned_turn_accepts_more_mail_without_interrupt_or_completing_origin
     f.enqueue("m_followup").await;
     f.wait_state("m_followup", "delivered").await;
     assert_eq!(f.input.interrupts.load(Ordering::SeqCst), 0);
-    assert_ne!(f.state("m_original").await, "delivered");
+    // T-539 round 3 (P0-3): an idle Claude's bus input is delivered at its own receipt, not at
+    // the Stop of the turn it starts.
+    assert_eq!(f.state("m_original").await, "delivered");
     assert_eq!(f.echoes(), 2);
     assert!(f.completion.has_open_turn());
     let first = f.input.submitted.lock().unwrap()[0]
@@ -360,7 +372,7 @@ async fn bus_owned_turn_accepts_more_mail_without_interrupt_or_completing_origin
         .clone()
         .unwrap();
     f.stop(first);
-    f.wait_state("m_original", "delivered").await;
+    assert_eq!(f.state("m_original").await, "delivered");
     assert!(
         f.completion.has_open_turn(),
         "original Stop must not finish the queued turn"
@@ -393,13 +405,14 @@ async fn held_bus_owned_writer_resumes_without_followup_and_settles_on_own_stop(
         .expect("released original writer must return when no second mail is queued")
         .unwrap();
     assert_eq!(f.input.interrupts.load(Ordering::SeqCst), 0);
-    assert_eq!(f.state("m_original").await, "injecting");
+    // Delivered at its receipt once the write returns (round 3, P0-3), before its Stop.
+    f.wait_state("m_original", "delivered").await;
+    assert!(f.completion.has_open_turn());
     let original = f.input.submitted.lock().unwrap()[0]
         .prompt_id
         .clone()
         .unwrap();
     f.stop(original);
-    f.wait_state("m_original", "delivered").await;
     assert!(!f.completion.has_open_turn());
     assert_eq!(f.echoes(), 1);
     assert_eq!(f.input.submitted.lock().unwrap().len(), 1);
@@ -417,7 +430,10 @@ async fn mid_turn_native_queue_keeps_polling_original_writer_holding_input_lock(
         .expect("original inner writer must enter while the real input mutex is held")
         .unwrap();
     f.enqueue("m_followup").await;
-    f.wait_claimed_once("m_followup").await;
+    // Round 3 (P0-3): the original is written through the queue path, which holds the lane
+    // through its receipt; the followup is not attempted until that write returns.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.attempts("m_followup").await, 0);
     assert_eq!(f.state("m_original").await, "injecting");
     assert_eq!(f.input.submitted.lock().unwrap().len(), 1);
     assert_eq!(f.echoes(), 1);
@@ -429,19 +445,19 @@ async fn mid_turn_native_queue_keeps_polling_original_writer_holding_input_lock(
         f.abort_loop().await;
     }
     returned
-        .expect("released original writer must return while the claimed followup waits for its input lock")
+        .expect("released original writer must return")
         .unwrap();
+    f.wait_state("m_original", "delivered").await;
     f.wait_state("m_followup", "delivered").await;
+    assert_eq!(f.attempts("m_followup").await, 1);
     assert_eq!(f.input.submitted.lock().unwrap().len(), 2);
     assert_eq!(f.echoes(), 2);
     assert_eq!(f.input.interrupts.load(Ordering::SeqCst), 0);
-    assert_eq!(f.state("m_original").await, "injecting");
     let original = f.input.submitted.lock().unwrap()[0]
         .prompt_id
         .clone()
         .unwrap();
     f.stop(original);
-    f.wait_state("m_original", "delivered").await;
     assert!(
         f.completion.has_open_turn(),
         "original Stop must not finish followup"
@@ -522,7 +538,7 @@ async fn queue_wait_does_not_disable_original_timeout_or_fabricate_acceptance() 
             .unwrap()
             .get::<String>(0)
             .unwrap(),
-        nexus_store::repos::inbox::COMPLETION_TIMEOUT_ERROR_CODE
+        nexus_store::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
     );
     drop(rows);
     assert!(
@@ -561,7 +577,9 @@ async fn aborting_loop_drops_held_writer_and_waiting_handoff_without_orphan_subm
         .unwrap()
         .unwrap();
     f.enqueue("m_followup").await;
-    f.wait_claimed_once("m_followup").await;
+    // Round 3: the original's write holds the lane; the followup is not attempted yet.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.attempts("m_followup").await, 0);
     f.abort_loop().await;
     assert!(
         held.release.send(()).is_err(),
@@ -574,7 +592,8 @@ async fn aborting_loop_drops_held_writer_and_waiting_handoff_without_orphan_subm
     assert_eq!(f.input.submitted.lock().unwrap().len(), 1);
     assert_eq!(f.echoes(), 1);
     assert_eq!(f.state("m_original").await, "injecting");
-    assert_eq!(f.state("m_followup").await, "injecting");
+    assert_ne!(f.state("m_followup").await, "injecting", "never claimed");
+    assert_eq!(f.attempts("m_followup").await, 0);
     assert_eq!(f.input.interrupts.load(Ordering::SeqCst), 0);
 }
 
@@ -608,7 +627,8 @@ async fn aborting_loop_drops_an_actively_writing_queued_handoff() {
     );
     assert_eq!(f.input.submitted.lock().unwrap().len(), 2);
     assert_eq!(f.echoes(), 2);
-    assert_eq!(f.state("m_original").await, "injecting");
+    // Round 3 (P0-3): the original was delivered at its receipt.
+    assert_eq!(f.state("m_original").await, "delivered");
     assert_eq!(f.state("m_followup").await, "injecting");
     assert_eq!(f.input.interrupts.load(Ordering::SeqCst), 0);
 }
@@ -633,6 +653,17 @@ async fn native_queue_settlement_requires_receipt_and_failure_never_replays() {
     f.completion
         .observe_hooks(&[receipt.clone()], Some(receipt.end_offset), true);
     assert!(f.completion.accept_native_user_input(&receipt).await);
+    assert_eq!(f.echoes(), 0, "hook alone must not confirm delivery");
+    f.completion
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: None,
+                text: receipt.prompt.clone().unwrap_or_default(),
+                at_ms: None,
+                end_offset: receipt.end_offset,
+            },
+        ])
+        .await;
     f.wait_state("m_waiting_receipt", "delivered").await;
     assert_eq!(f.echoes(), 1);
     f.input.hold_receipt.store(false, Ordering::SeqCst);
@@ -684,7 +715,8 @@ async fn native_queue_holds_leave_mail_unattempted_until_resume_despite_old_bell
             0
         );
         drop(rows);
-        assert_ne!(f.state("m_original").await, "delivered");
+        // Round 3 (P0-3): delivered at its receipt, not at its Stop.
+        f.wait_state("m_original", "delivered").await;
         f.service.deps().registry.set(&f.session, AgentState::Busy);
         f.service.deps().bell.ring(&f.session);
         f.wait_state("m_held", "delivered").await;
@@ -694,7 +726,7 @@ async fn native_queue_holds_leave_mail_unattempted_until_resume_despite_old_bell
             .clone()
             .unwrap();
         f.stop(first);
-        f.wait_state("m_original", "delivered").await;
+        assert_eq!(f.state("m_original").await, "delivered");
         assert_eq!(f.input.submitted.lock().unwrap().len(), 2);
     }
 }
