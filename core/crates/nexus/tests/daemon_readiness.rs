@@ -38,7 +38,7 @@ async fn delayed_pid_and_native_ipc_both_precede_ready() {
     store.migrate().await.unwrap();
     let state = AppState::wire(store, &Config::default());
     state.wait_for_runtime_identity_ready().await.unwrap();
-    let ipc = daemon_ipc::spawn_daemon_ipc(home.path(), state, "readiness-boot".into()).unwrap();
+    let ipc = daemon_ipc::spawn_daemon_ipc(state, "readiness-boot".into(), home.path()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), readiness)
         .await
         .unwrap()
