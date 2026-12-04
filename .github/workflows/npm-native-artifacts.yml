@@ -222,6 +222,10 @@ jobs:
             src/server/peer/busBridge.test.ts src/server/peer/talkOnly.test.ts \
             src/server/peer/ownerLinkRemoteThreads.test.ts src/server/peer/nodeIdentity.test.ts \
             src/server/store/migrations.test.ts
+      - name: Verify buffered projection across late subscription
+        run: |
+          pnpm --dir gateway exec vitest run src/server/projection/lateSubscribeBacklog.test.ts \
+            src/server/agui/daemonPushRelay.test.ts
       - name: Pack exactly three public packages
         shell: bash
         run: |
