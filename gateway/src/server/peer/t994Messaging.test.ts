@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import type { Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { GatewayError, type CommandIntentSender, type GatewayCallerIdentity } from "@server/api/http";
+import { handle } from "@server/api/router";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "@server/projection/apply";
 import { GatewayChangeBus } from "@server/store/changeBus";
@@ -167,6 +168,36 @@ describe("T994 linked-node messaging without peer grants", () => {
     })).rejects.toMatchObject({ code: "dm_recipient_mismatch" });
   });
 
+  it("routes a real original-human DM and the agent's canonical-parent reply back to that human on a talk link", async () => {
+    const desk = await node("desk");
+    const box = await node("box");
+    await seedAgent(box.db, "agent_box_claude", "claude");
+    await connect(desk, box);
+    const deps = (lane: Node) => ({ db: () => lane.db, canonicalDb: async () => lane.db,
+      commands: lane.commands, peerLinks: () => lane.manager, peerBus: () => lane.bridge });
+    const sent = await handle({ method: "POST", path: "/api/v1/messages", query: {}, headers: {},
+      caller: caller("earl"), body: { to: { verb: "dm", name: "claude@box" }, body: "original human message" },
+    }, deps(desk));
+    expect(sent.status).toBe(201);
+    const parent = (await box.db.execute("SELECT message_id,from_name,from_agent_id FROM bus_messages WHERE body='original human message'")).rows[0]!;
+    expect(parent.from_name).toBe("earl@desk");
+    expect(parent.from_agent_id).toBeNull();
+    const request = { method: "POST", path: "/api/v1/messages", query: {},
+      headers: { "idempotency-key": "original-human-reply" }, caller: caller("claude", "agent_box_claude"),
+      body: { to: { verb: "reply", messageId: String(parent.message_id) }, body: "reply to original human" } };
+    const reply = await handle(request, deps(box));
+    expect(reply.status).toBe(201);
+    expect(await handle(request, deps(box))).toEqual(reply);
+    const arrived = (await desk.db.execute("SELECT from_name,from_agent_id,to_name,to_agent_id FROM bus_messages WHERE body='reply to original human'")).rows;
+    expect(arrived).toHaveLength(1);
+    expect(arrived[0]).toMatchObject({ from_name: "claude@box", from_agent_id: "agent_box_claude",
+      to_name: "earl", to_agent_id: null });
+    expect(desk.received).toHaveLength(0); // Human mail never enters the agent-command sink.
+    const outsider = await handle({ ...request, headers: { "idempotency-key": "foreign-reply" },
+      caller: caller("outsider", "agent_other") }, deps(box));
+    expect(outsider.status).toBe(403);
+  });
+
   it("shares talk threads and carries immutable thread IDs through delivery, reconnect sync, and unshare", async () => {
     const desk = await node("desk");
     const box = await node("box");
@@ -193,14 +224,14 @@ describe("T994 linked-node messaging without peer grants", () => {
     await expect(box.bridge.shareThread("desk", "work")).rejects.toMatchObject({ code: "thread_unshared" });
   });
 
-  it("preserves owner-only operator and membership controls, origin checks, loops, and generation fences", async () => {
+  it("preserves disjoint operator targets, owner-only membership, origin checks, loops, and generation fences", async () => {
     const desk = await node("desk");
     const box = await node("box");
     await seedAgent(box.db, "agent_box_claude", "claude");
     await connect(desk, box);
     const frame = { deliveryId: "controls", originNode: "desk", via: ["desk"], from: "theo", body: "control" };
-    await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.dmSend, { ...frame, to: "earl", targetKind: "operator" }))
-      .rejects.toMatchObject({ code: "forbidden" });
+    await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.dmSend, { ...frame, to: "earl", toAgentId: "agent_box_claude", targetKind: "operator" }))
+      .rejects.toMatchObject({ code: "bad_request" });
     await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.threadMember, {
       action: "add", thread: "work", member: "claude", originThreadId: "remote-thread",
     })).rejects.toMatchObject({ code: "forbidden" });

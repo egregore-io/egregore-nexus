@@ -746,7 +746,6 @@ export class PeerBusBridge {
     const normalizedTargetName = target.remoteName.trim().toLowerCase();
     const knownPeerOwner = peerLink.ownerName?.trim().toLowerCase();
     const isOperatorTarget =
-      peerLink.mode === "owner" &&
       !effectiveRequest.to.agentId &&
       !target.agentId &&
       (normalizedTargetName === "operator" ||
@@ -2006,13 +2005,6 @@ export class PeerBusBridge {
           400,
         );
       }
-      if (link.mode !== "owner") {
-        throw new PeerLinkError(
-          "forbidden",
-          `peer ${ctx.peerNode} requires an owner link for operator DM delivery`,
-          403,
-        );
-      }
       if (!input.to || !this.matchesLocalOperatorName(input.to)) {
         throw new PeerLinkError(
           "dm_target_not_found",
@@ -2046,7 +2038,7 @@ export class PeerBusBridge {
           `remote DM agent recipient not found on ${this.manager.localNodeName}: ${input.toAgentId}`,
           404,
         );
-      } else if (link.mode === "owner" && input.to && this.matchesLocalOperatorName(input.to)) {
+      } else if (input.to && this.matchesLocalOperatorName(input.to)) {
         dmTarget = {
           kind: "operator",
           name: this.localOperatorName(),
@@ -2111,7 +2103,7 @@ export class PeerBusBridge {
         }
       }
 
-      // Disjoint operator-only sink path (verified owner link + explicit local operator target).
+      // Disjoint operator mail sink (approved link + exact local human target; never admin authority).
       const messageId = deterministicPeerMessageId("dm_in", linkNamespace, input.deliveryId);
       await insertCanonicalMessage(
         db,
