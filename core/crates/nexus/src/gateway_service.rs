@@ -3,6 +3,10 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::{Read, Write};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -23,6 +27,128 @@ const WINDOWS_TASK_NAME: &str = "EgregoreNexusGateway";
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_DEFINITION_BYTES: usize = 64 * 1024;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct DefinitionSnapshot {
+    bytes: Vec<u8>,
+    metadata: fs::Metadata,
+}
+
+/// Do not follow a dotfiles symlink or open a FIFO while detecting an automatic repair.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_definition(path: &Path) -> Result<Option<DefinitionSnapshot>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_DEFINITION_BYTES as u64 {
+        return Err("Gateway service definition must be a bounded regular non-symlink file".into());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    if !opened.is_file()
+        || opened.len() > MAX_DEFINITION_BYTES as u64
+        || opened.dev() != metadata.dev()
+        || opened.ino() != metadata.ino()
+    {
+        return Err("Gateway service definition changed during validation".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DEFINITION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let after = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_DEFINITION_BYTES
+        || !after.is_file()
+        || after.dev() != opened.dev()
+        || after.ino() != opened.ino()
+        || after.len() != opened.len()
+        || after.modified().ok() != opened.modified().ok()
+    {
+        return Err("Gateway service definition changed during validation".into());
+    }
+    Ok(Some(DefinitionSnapshot {
+        bytes,
+        metadata: opened,
+    }))
+}
+
+/// Replace the owned directory entry, never truncate an existing file or a symlink target.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn replace_definition(path: &Path, contents: &[u8]) -> Result<(), String> {
+    if contents.len() > MAX_DEFINITION_BYTES {
+        return Err("Gateway service definition exceeds its byte limit".into());
+    }
+    let original = read_definition(path)?;
+    let parent = path
+        .parent()
+        .ok_or("Gateway service definition has no parent")?;
+    let parent_directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|error| error.to_string())?;
+    let staged = parent.join(format!(".nexus-gateway-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staged)
+        .map_err(|error| error.to_string())?;
+    let result = (|| {
+        if let Some(original) = &original {
+            file.set_permissions(fs::Permissions::from_mode(original.metadata.mode() & 0o777))
+                .map_err(|error| error.to_string())?;
+        }
+        file.write_all(contents)
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        let current = read_definition(path)?;
+        let unchanged = match (&original, &current) {
+            (None, None) => true,
+            (Some(old), Some(now)) => {
+                old.metadata.dev() == now.metadata.dev()
+                    && old.metadata.ino() == now.metadata.ino()
+                    && old.bytes == now.bytes
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return Err("Gateway service definition changed before replacement".into());
+        }
+        let directory = parent_directory
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        let current_directory = fs::symlink_metadata(parent).map_err(|error| error.to_string())?;
+        let stage = fs::symlink_metadata(&staged).map_err(|error| error.to_string())?;
+        let written = file.metadata().map_err(|error| error.to_string())?;
+        if !current_directory.is_dir()
+            || current_directory.dev() != directory.dev()
+            || current_directory.ino() != directory.ino()
+            || !stage.is_file()
+            || stage.dev() != written.dev()
+            || stage.ino() != written.ino()
+        {
+            return Err("Gateway service definition directory changed before replacement".into());
+        }
+        fs::rename(&staged, path).map_err(|error| error.to_string())?;
+        parent_directory
+            .sync_all()
+            .map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
+}
 
 #[doc(hidden)]
 pub fn launchd_start_with(
@@ -412,6 +538,11 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
         let expected = windows_runner_script(spec);
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let expected = String::new();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return read_definition(&self.definition_path())?
+            .ok_or_else(|| "Gateway service definition disappeared".to_owned())
+            .map(|current| current.bytes == expected.as_bytes());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         fs::read(self.definition_path())
             .map(|current| current == expected.as_bytes())
             .map_err(|error| error.to_string())
@@ -423,10 +554,10 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         #[cfg(target_os = "linux")]
-        fs::write(&path, systemd_unit(spec)).map_err(|error| error.to_string())?;
+        replace_definition(&path, systemd_unit(spec).as_bytes())?;
         #[cfg(target_os = "macos")]
         {
-            fs::write(&path, launchd_plist(spec)).map_err(|error| error.to_string())?;
+            replace_definition(&path, launchd_plist(spec).as_bytes())?;
         }
         #[cfg(target_os = "windows")]
         {
@@ -574,7 +705,10 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
 
     fn installed(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return self.definition_path().is_file();
+        return match fs::symlink_metadata(self.definition_path()) {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
         #[cfg(target_os = "windows")]
         {
             return self

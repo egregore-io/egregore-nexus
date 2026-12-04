@@ -24,6 +24,7 @@ struct Fixture {
     calls: PathBuf,
     new_pid: PathBuf,
     timeline: PathBuf,
+    loaded: PathBuf,
     old: Child,
     daemon_handle: Option<OwnedFd>,
 }
@@ -39,6 +40,7 @@ impl Fixture {
         let calls = root.path().join("systemctl.log");
         let new_pid = root.path().join("owned-daemon.pid");
         let timeline = root.path().join("startup.log");
+        let loaded = root.path().join("loaded-systemd.properties");
         let binary = fs::canonicalize(env!("CARGO_BIN_EXE_nexus")).unwrap();
         fs::create_dir_all(&nexus_home).unwrap();
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
@@ -61,7 +63,28 @@ impl Fixture {
 set -eu
 printf '%s\n' "$*" >> "$NEXUS_FIXTURE_CALLS"
 case "$*" in
-  "--user daemon-reload") exit 0 ;;
+  "--user daemon-reload")
+    # Model manager-cached properties from the current main unit and ordered drop-ins.
+    # This fixture is not a native-systemd proof; production must query its manager.
+    if [ "${NEXUS_FIXTURE_SHOW_MODE:-}" = "stale" ]; then exit 0; fi
+    set -- "$NEXUS_FIXTURE_UNIT"
+    for dropin in "$NEXUS_FIXTURE_UNIT".d/*.conf; do
+      if [ -f "$dropin" ]; then set -- "$@" "$dropin"; fi
+    done
+    awk '
+      /^\[/ { section=$0 }
+      section == "[Service]" && /^KillMode=/ { mode=substr($0,10) }
+      section == "[Service]" && /^TimeoutStopSec=/ { timeout=substr($0,16) }
+      END { printf "KillMode=%s\nTimeoutStopUSec=%s\n",mode,timeout }
+    ' "$@" > "$NEXUS_FIXTURE_LOADED"
+    exit 0 ;;
+  "--user show --property=KillMode --property=TimeoutStopUSec nexus-daemon.service")
+    case "${NEXUS_FIXTURE_SHOW_MODE:-}" in
+      unknown) exit 0 ;;
+      error) exit 7 ;;
+      *) cat "$NEXUS_FIXTURE_LOADED" ;;
+    esac
+    exit 0 ;;
   "--user restart nexus-daemon.service")
     kill "$NEXUS_FIXTURE_OLD_PID" 2>/dev/null || true
     setsid /bin/sh -c 'sleep 0.25; printf "daemon-exec\n" >> "$NEXUS_FIXTURE_TIMELINE"; exec "$NEXUS_NATIVE_BIN" daemon run' </dev/null >"$NEXUS_HOME/daemon-fixture.log" 2>&1 &
@@ -78,6 +101,7 @@ esac
             fs::Permissions::from_mode(0o755),
         )
         .unwrap();
+        fs::write(&loaded, "KillMode=control-group\nTimeoutStopUSec=1s\n").unwrap();
         let old = std::process::Command::new("/bin/sleep")
             .arg("60")
             .stdin(Stdio::null())
@@ -97,6 +121,7 @@ esac
             calls,
             new_pid,
             timeline,
+            loaded,
             old,
             daemon_handle: None,
         };
@@ -115,6 +140,7 @@ esac
             .args(args)
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", self.fake_bin.display()))
+            .env("LC_ALL", "C")
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
@@ -127,6 +153,8 @@ esac
             .env("NEXUS_FIXTURE_CALLS", &self.calls)
             .env("NEXUS_FIXTURE_DAEMON_PID", &self.new_pid)
             .env("NEXUS_FIXTURE_TIMELINE", &self.timeline)
+            .env("NEXUS_FIXTURE_UNIT", &self.unit)
+            .env("NEXUS_FIXTURE_LOADED", &self.loaded)
             .env("NEXUS_FIXTURE_OLD_PID", self.old.id().to_string())
             .current_dir(&self.home)
             .stdin(Stdio::null())
@@ -195,6 +223,15 @@ async fn first_normal_cli_repairs_existing_service_waits_for_real_ipc_and_is_ide
     assert!(first.stderr.is_empty());
     assert!(started.elapsed() >= Duration::from_millis(200));
     assert_eq!(fixture.restart_count(), 1);
+    let calls = fs::read_to_string(&fixture.calls).unwrap();
+    let show = calls
+        .find("--user show --property=KillMode --property=TimeoutStopUSec nexus-daemon.service")
+        .unwrap();
+    assert!(show < calls.find("--user restart nexus-daemon.service").unwrap());
+    assert_eq!(
+        fs::read_to_string(&fixture.loaded).unwrap(),
+        "KillMode=mixed\nTimeoutStopUSec=60s\n"
+    );
     assert_eq!(
         fs::read_to_string(&fixture.timeline).unwrap(),
         "pid-published\ndaemon-exec\n"
@@ -287,5 +324,73 @@ async fn help_version_agent_and_noautostart_paths_do_not_repair_or_start_service
         assert!(!fixture.nexus_home.join("service-upgrade.json").exists());
         assert!(!fixture.nexus_home.join("service-upgrade.lock").exists());
         assert!(!fixture.nexus_home.join("first-run.json").exists());
+    }
+}
+
+#[tokio::test]
+async fn unsafe_or_unknown_systemd_stop_state_refuses_disruption_and_retains_pending_intent() {
+    for mode in ["foreign-unsafe", "stale", "unknown", "error"] {
+        let mut fixture = Fixture::new();
+        let dropin = fixture
+            .unit
+            .with_file_name("nexus-daemon.service.d")
+            .join("zz-operator.conf");
+        fs::create_dir_all(dropin.parent().unwrap()).unwrap();
+        let foreign = if mode == "foreign-unsafe" {
+            "[Service]\nKillMode=control-group\nTimeoutStopSec=1s\n"
+        } else {
+            "[Service]\nEnvironment=OPERATOR_SETTING=preserve-me\n"
+        };
+        fs::write(&dropin, foreign).unwrap();
+        for _ in 0..2 {
+            let mut command = fixture.command(&["--json", "members"]);
+            if mode != "foreign-unsafe" {
+                command.env("NEXUS_FIXTURE_SHOW_MODE", mode);
+            }
+            let refused = output(command).await;
+            assert!(!refused.status.success(), "mode={mode}");
+            assert!(refused.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("refusing to stop"),
+                "mode={mode}: {}",
+                String::from_utf8_lossy(&refused.stderr)
+            );
+            assert_eq!(fixture.restart_count(), 0);
+            let calls = fs::read_to_string(&fixture.calls).unwrap();
+            assert!(!calls.lines().any(
+                |line| line.starts_with("--user stop ") || line.starts_with("--user restart ")
+            ));
+            assert!(!fixture.new_pid.exists());
+            assert!(fixture.old.try_wait().unwrap().is_none());
+            assert_eq!(fs::read_to_string(&dropin).unwrap(), foreign);
+            assert!(!dropin.with_file_name("99-nexus-upgrade-stop.conf").exists());
+            let pending: Value = serde_json::from_slice(
+                &fs::read(fixture.nexus_home.join("service-upgrade.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(pending["complete"], false);
+            assert_eq!(pending["daemon"], true);
+            assert_eq!(pending["gateway"], false);
+        }
+        // A later operator correction makes the retained plan resumable; the bridge never
+        // edits that foreign file itself, and completion still requires a real serving daemon.
+        if mode == "foreign-unsafe" {
+            fs::write(&dropin, "[Service]\nKillMode=mixed\nTimeoutStopSec=60s\n").unwrap();
+        }
+        let resumed = output(fixture.command(&["--json", "members"])).await;
+        fixture.pin_started_daemon();
+        assert!(
+            resumed.status.success(),
+            "mode={mode}: {}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+        assert!(resumed.stderr.is_empty());
+        serde_json::from_slice::<MemberListResponse>(&resumed.stdout).unwrap();
+        assert_eq!(fixture.restart_count(), 1);
+        let complete: Value = serde_json::from_slice(
+            &fs::read(fixture.nexus_home.join("service-upgrade.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(complete["complete"], true);
     }
 }

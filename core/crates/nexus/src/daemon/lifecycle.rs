@@ -28,7 +28,8 @@ mod readiness;
 mod service_repair;
 pub use readiness::wait_for_daemon_ready;
 pub use service_repair::{
-    repair_installed_service_definition, repair_installed_service_definition_for_upgrade,
+    installed_service_definition_needs_refresh, repair_installed_service_definition,
+    repair_installed_service_definition_for_upgrade,
 };
 
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -328,6 +329,43 @@ pub async fn restart_after_update(binary: PathBuf) -> Result<(), LifecycleError>
     .await
 }
 
+/// Retains loaded systemd stop-safety evidence and any temporary safe-stop override across
+/// the whole upgrade sequence. Acquire before stopping dependent services, then retain through
+/// daemon/Gateway readiness and durable completion. It does not stop or restart any service.
+#[must_use = "retain the upgrade restart guard through dependent restoration and completion"]
+pub struct UpgradeRestartGuard {
+    #[cfg(target_os = "linux")]
+    _systemd_stop: Option<SystemdSafeStopGuard>,
+    _private: (),
+}
+
+/// Check the existing operator boundary and installed Linux supervisor's safe-stop discipline.
+/// Other supervisors need no systemd override and return an opaque no-op guard.
+pub fn acquire_upgrade_restart_guard(
+    binary: PathBuf,
+) -> Result<UpgradeRestartGuard, LifecycleError> {
+    ensure_operator_supervision_for("restart")?;
+    #[cfg(target_os = "linux")]
+    {
+        let paths = DaemonPaths::resolve();
+        let supervisor = select_control_supervisor(&paths, binary);
+        let guard = if supervisor.kind_label() == "systemd" {
+            SystemdSafeStopGuard::apply_if_legacy_unit()?
+        } else {
+            None
+        };
+        Ok(UpgradeRestartGuard {
+            _systemd_stop: guard,
+            _private: (),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = binary;
+        Ok(UpgradeRestartGuard { _private: () })
+    }
+}
+
 /// Replace the daemon during first-command upgrade repair without contaminating command stdout.
 /// Uses the same operator checks, shutdown attribution, supervisor and native readiness gate.
 pub async fn restart_for_upgrade(binary: PathBuf) -> Result<(), LifecycleError> {
@@ -412,6 +450,14 @@ async fn restart_with_announcement(
     write_shutdown_attribution(&paths, "restart")?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let supervisor = select_control_supervisor(&paths, binary);
+    // Automatic upgrade replacement must retain the installation path's child-survival
+    // discipline. Keep any temporary safe-stop override alive through restart and readiness.
+    #[cfg(target_os = "linux")]
+    let _safe_stop_guard = if !announce && supervisor.kind_label() == "systemd" {
+        SystemdSafeStopGuard::apply_if_legacy_unit()?
+    } else {
+        None
+    };
     supervisor.restart(args.force)?;
     wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await?;
     if announce {

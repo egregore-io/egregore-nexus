@@ -1,6 +1,48 @@
 //! Disk-only repair of an existing Nexus-owned per-user service definition.
 use super::*;
 
+/// Read-only preflight for a durable upgrade plan. Does not write files or reload the manager.
+/// Uses the same bounded regular-file checks and definition comparison as the repair itself.
+pub fn installed_service_definition_needs_refresh(
+    binary: PathBuf,
+    force: bool,
+) -> Result<bool, LifecycleError> {
+    // A refused read-only preflight must not write shutdown-attribution files either.
+    ensure_operator_supervision()?;
+    let paths = DaemonPaths::resolve();
+    #[cfg(target_os = "linux")]
+    {
+        let supervisor = SystemdUserSupervisor {
+            paths: paths.clone(),
+            binary: binary.clone(),
+        };
+        definition_needs_refresh(
+            &supervisor.unit_path(),
+            &systemd_unit(&binary, &paths),
+            false,
+            force,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let supervisor = LaunchdSupervisor {
+            paths: paths.clone(),
+            binary: binary.clone(),
+        };
+        definition_needs_refresh(
+            &supervisor.plist_path(),
+            &launchd_service_plist(&binary, &paths.home, &paths.log_file),
+            true,
+            force,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (binary, paths, force);
+        Ok(false)
+    }
+}
+
 /// Repair the installed daemon unit/plist to the current managed executable.
 /// Returns false for an absent or already-current definition. Never installs, enables,
 /// bootouts, starts or stops a service; the caller owns the guarded replacement sequence.
@@ -73,15 +115,10 @@ fn comparable_definition(body: &str, plist: bool) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn repair_definition(
-    path: &Path,
-    expected: &str,
-    plist: bool,
-    force: bool,
-) -> Result<bool, LifecycleError> {
+fn read_definition(path: &Path) -> Result<Option<(fs::Metadata, String)>, LifecycleError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 256 * 1024 {
@@ -98,10 +135,35 @@ pub(super) fn repair_definition(
             "daemon service definition is too large".into(),
         ));
     }
-    if current == expected
+    Ok(Some((metadata, current)))
+}
+
+fn definition_matches(current: &str, expected: &str, plist: bool, force: bool) -> bool {
+    current == expected
         || (!force
-            && comparable_definition(&current, plist) == comparable_definition(expected, plist))
-    {
+            && comparable_definition(current, plist) == comparable_definition(expected, plist))
+}
+
+pub(super) fn definition_needs_refresh(
+    path: &Path,
+    expected: &str,
+    plist: bool,
+    force: bool,
+) -> Result<bool, LifecycleError> {
+    Ok(read_definition(path)?
+        .is_some_and(|(_, current)| !definition_matches(&current, expected, plist, force)))
+}
+
+pub(super) fn repair_definition(
+    path: &Path,
+    expected: &str,
+    plist: bool,
+    force: bool,
+) -> Result<bool, LifecycleError> {
+    let Some((metadata, current)) = read_definition(path)? else {
+        return Ok(false);
+    };
+    if definition_matches(&current, expected, plist, force) {
         return Ok(false);
     }
     let temporary = path.with_extension(format!("nexus-repair-{}.tmp", uuid::Uuid::new_v4()));

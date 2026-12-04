@@ -15,6 +15,40 @@ fn stop_fake_service(home: &std::path::Path) {
     let _ = Command::new("kill").arg(pid.trim()).status();
 }
 
+#[cfg(target_os = "linux")]
+fn owned_sleep(home: &std::path::Path, managed: bool) -> std::process::Child {
+    // Native supervision requires an actual flock owner, not just a live PID-shaped file.
+    let mut command = Command::new("flock");
+    command.arg("--no-fork").arg(home.join("daemon.lock"))
+        .args(["/bin/sh", "-c", r#"printf '%s\n' "$$" > "$1"; if [ "$2" = managed ]; then export SYSTEMD_EXEC_PID=$$; fi; exec /bin/sleep 30"#, "daemon-fixture"])
+        .arg(home.join("daemon.pid")).arg(if managed { "managed" } else { "self" })
+        .env_remove("SYSTEMD_EXEC_PID");
+    if managed {
+        command.env("INVOCATION_ID", "11111111111111111111111111111111");
+    } else {
+        command.env_remove("INVOCATION_ID");
+    }
+    let mut child = command.spawn().unwrap();
+    for _ in 0..200 {
+        if fs::read_to_string(home.join("daemon.pid"))
+            .unwrap_or_default()
+            .trim()
+            == child.id().to_string()
+            && fs::read_link(format!("/proc/{}/exe", child.id())).ok()
+                == fs::canonicalize("/bin/sleep").ok()
+        {
+            return child;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("fixture did not acquire its daemon-home flock");
+}
+
 fn nexus() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nexus"));
     command.env("NEXUS_TEST_DAEMON_BINARY", env!("CARGO_BIN_EXE_nexus"));
@@ -27,7 +61,7 @@ fn self_daemon_stop_does_not_require_an_external_kill_program() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("nexus");
     fs::create_dir_all(&home).unwrap();
-    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut child = owned_sleep(&home, false);
     fs::write(home.join("daemon.pid"), child.id().to_string()).unwrap();
     let output = nexus()
         .args(["daemon", "stop"])
@@ -444,7 +478,7 @@ fn daemon_install_applies_safe_stop_dropin_before_stopping_legacy_systemd_unit()
     let gateway_unit_before = "[Unit]\nDescription=Gateway\n";
     fs::write(units.join("nexus-gateway.service"), gateway_unit_before).unwrap();
 
-    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut old_daemon = owned_sleep(&home, true);
     let old_pid = old_daemon.id();
     fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
 
@@ -455,7 +489,7 @@ fn daemon_install_applies_safe_stop_dropin_before_stopping_legacy_systemd_unit()
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             units.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -635,7 +669,7 @@ fn daemon_install_protects_mixed_unit_with_short_timeout_stop_sec() {
     )
     .unwrap();
 
-    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut old_daemon = owned_sleep(&home, true);
     let old_pid = old_daemon.id();
     fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
 
@@ -646,7 +680,7 @@ fn daemon_install_protects_mixed_unit_with_short_timeout_stop_sec() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             units.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -798,7 +832,7 @@ fn daemon_install_reloads_stale_loaded_systemd_state_when_disk_unit_is_safe() {
     )
     .unwrap();
 
-    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut old_daemon = owned_sleep(&home, true);
     let old_pid = old_daemon.id();
     fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
 
@@ -806,7 +840,7 @@ fn daemon_install_reloads_stale_loaded_systemd_state_when_disk_unit_is_safe() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             loaded_state.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -968,7 +1002,7 @@ fn daemon_install_allows_safe_disk_unit_with_already_safe_loaded_state_without_d
     )
     .unwrap();
 
-    let mut old_daemon = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut old_daemon = owned_sleep(&home, true);
     let old_pid = old_daemon.id();
     fs::write(home.join("daemon.pid"), format!("{old_pid}\n")).unwrap();
 
@@ -976,7 +1010,7 @@ fn daemon_install_allows_safe_disk_unit_with_already_safe_loaded_state_without_d
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             units.display(),
             dropin_at_stop.display(),
         ),

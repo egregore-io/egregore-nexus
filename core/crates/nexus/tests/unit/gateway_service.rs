@@ -526,7 +526,10 @@ fn installed_edited_definition_is_repaired_from_current_custom_prefix_without_st
     use nexus::gateway_service::{
         gateway_service_needs_refresh, rewrite_installed_gateway_service_definition,
     };
-    use std::{env, fs, os::unix::fs::PermissionsExt};
+    use std::{
+        env, fs,
+        os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    };
 
     // This integration target has no other environment-mutating tests. Restore inherited
     // supervision identity even if an assertion fails; never touch the operator's service files.
@@ -634,10 +637,20 @@ fn installed_edited_definition_is_repaired_from_current_custom_prefix_without_st
                 "[Service]\nEnvironment=PATH=/operator/edited/bin:/usr/bin\n",
             )
         };
-        fs::write(&definition, edited).unwrap();
+        fs::write(&definition, &edited).unwrap();
+        let retained = temp.path().join(format!("old-definition-{talk}"));
+        fs::hard_link(&definition, &retained).unwrap();
+        let old = fs::metadata(&definition).unwrap();
         assert!(gateway_service_needs_refresh().unwrap());
         assert!(rewrite_installed_gateway_service_definition().unwrap());
         assert_eq!(fs::read_to_string(&definition).unwrap(), render(&expected));
+        // Atomic replacement must not truncate a retained hard link to the old inode.
+        assert_eq!(fs::read_to_string(&retained).unwrap(), edited);
+        assert_ne!(fs::metadata(&definition).unwrap().ino(), old.ino());
+        assert_eq!(
+            fs::metadata(&definition).unwrap().mode() & 0o777,
+            old.mode() & 0o777
+        );
         let calls = fs::read_to_string(&commands).unwrap_or_default();
         assert!(!gateway_service_needs_refresh().unwrap());
         assert!(!rewrite_installed_gateway_service_definition().unwrap());
@@ -652,6 +665,57 @@ fn installed_edited_definition_is_repaired_from_current_custom_prefix_without_st
     } else {
         assert!(calls.is_empty());
     }
+
+    fs::remove_file(&definition).unwrap();
+    // Both plist and unit contents may be owned by a dotfiles manager at the symlink target.
+    for (index, contents) in [launchd_plist(&spec()), systemd_unit(&spec())]
+        .iter()
+        .enumerate()
+    {
+        let target = temp.path().join(format!("unrelated-definition-{index}"));
+        fs::write(&target, contents).unwrap();
+        symlink(&target, &definition).unwrap();
+        assert!(gateway_service_needs_refresh().is_err());
+        assert!(rewrite_installed_gateway_service_definition().is_err());
+        assert_eq!(fs::read_link(&definition).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), *contents);
+        fs::remove_file(&definition).unwrap();
+    }
+    let missing_target = temp.path().join("missing-dotfiles-target");
+    symlink(&missing_target, &definition).unwrap();
+    assert!(gateway_service_needs_refresh().is_err());
+    assert!(rewrite_installed_gateway_service_definition().is_err());
+    assert!(!missing_target.exists());
+    assert_eq!(fs::read_link(&definition).unwrap(), missing_target);
+    fs::remove_file(&definition).unwrap();
+
+    fs::create_dir(&definition).unwrap();
+    assert!(gateway_service_needs_refresh().is_err());
+    assert!(rewrite_installed_gateway_service_definition().is_err());
+    assert!(definition.is_dir());
+    fs::remove_dir(&definition).unwrap();
+
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let fifo = CString::new(definition.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(gateway_service_needs_refresh().is_err());
+    assert!(rewrite_installed_gateway_service_definition().is_err());
+    assert!(!fs::symlink_metadata(&definition).unwrap().is_file());
+    fs::remove_file(&definition).unwrap();
+
+    let oversized = vec![b'x'; 64 * 1024 + 1];
+    fs::write(&definition, &oversized).unwrap();
+    assert!(gateway_service_needs_refresh().is_err());
+    assert!(rewrite_installed_gateway_service_definition().is_err());
+    assert_eq!(fs::read(&definition).unwrap(), oversized);
+    assert_eq!(fs::read_to_string(&commands).unwrap_or_default(), calls);
+    assert!(fs::read_dir(definition.parent().unwrap())
+        .unwrap()
+        .all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".nexus-gateway-")));
     assert!(!home.join("daemon-ipc-endpoint.json").exists());
     assert!(!home.join("gateway.json").exists());
 }

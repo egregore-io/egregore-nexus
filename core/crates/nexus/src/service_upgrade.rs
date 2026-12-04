@@ -25,9 +25,12 @@ pub struct Services {
 #[doc(hidden)]
 pub trait UpgradeBackend {
     fn services(&mut self) -> Result<Services, String>;
+    fn daemon_needs_repair(&mut self, first: bool) -> Result<bool, String>;
+    fn gateway_needs_repair(&mut self) -> Result<bool, String>;
     fn rewrite_daemon(&mut self, first: bool) -> Result<bool, String>;
     fn rewrite_gateway(&mut self) -> Result<bool, String>;
     fn pending(&mut self, daemon: bool, gateway: bool) -> Result<(), String>;
+    fn prepare_daemon_restart(&mut self) -> Result<(), String>;
     fn stop_gateway(&mut self) -> Result<(), String>;
     async fn restart_daemon(&mut self) -> Result<(), String>;
     async fn restart_gateway(&mut self) -> Result<(), String>;
@@ -42,8 +45,8 @@ pub async fn repair_with(backend: &mut impl UpgradeBackend, first: bool) -> Resu
     if !services.daemon && !services.gateway {
         return Ok(false);
     }
-    let daemon_changed = services.daemon && backend.rewrite_daemon(first)?;
-    let gateway_changed = services.gateway && backend.rewrite_gateway()?;
+    let daemon_changed = services.daemon && backend.daemon_needs_repair(first)?;
+    let gateway_changed = services.gateway && backend.gateway_needs_repair()?;
     if !first && !daemon_changed && !gateway_changed {
         return Ok(false);
     }
@@ -55,7 +58,18 @@ pub async fn repair_with(backend: &mut impl UpgradeBackend, first: bool) -> Resu
     let gateway = services.gateway
         && (services.gateway_running || gateway_changed)
         && (first || gateway_changed || daemon);
+    // Read-only preflight retains the only evidence of a down stale Gateway. Persist its
+    // manager/restart obligation BEFORE the first definition write or daemon-reload can fail.
     backend.pending(daemon, gateway)?;
+    if services.daemon {
+        backend.rewrite_daemon(first)?;
+    }
+    if services.gateway {
+        backend.rewrite_gateway()?;
+    }
+    if daemon {
+        backend.prepare_daemon_restart()?;
+    }
     if daemon && services.gateway_running {
         backend.stop_gateway()?;
     }
@@ -92,6 +106,7 @@ struct SystemUpgrade {
     home: PathBuf,
     stamp: Stamp,
     pending: Option<(bool, bool)>,
+    restart_guard: Option<lifecycle::UpgradeRestartGuard>,
 }
 impl SystemUpgrade {
     fn save(&self, complete: bool, daemon: bool, gateway: bool) -> Result<(), String> {
@@ -149,6 +164,13 @@ impl UpgradeBackend for SystemUpgrade {
                     )),
         })
     }
+    fn daemon_needs_repair(&mut self, first: bool) -> Result<bool, String> {
+        lifecycle::installed_service_definition_needs_refresh(self.binary.clone(), first)
+            .map_err(|e| e.to_string())
+    }
+    fn gateway_needs_repair(&mut self) -> Result<bool, String> {
+        gateway_service::gateway_service_needs_refresh().map_err(|e| e.to_string())
+    }
     fn rewrite_daemon(&mut self, first: bool) -> Result<bool, String> {
         lifecycle::repair_installed_service_definition_for_upgrade(self.binary.clone(), first)
             .map_err(|e| e.to_string())
@@ -158,6 +180,13 @@ impl UpgradeBackend for SystemUpgrade {
     }
     fn pending(&mut self, daemon: bool, gateway: bool) -> Result<(), String> {
         self.save(false, daemon, gateway)
+    }
+    fn prepare_daemon_restart(&mut self) -> Result<(), String> {
+        self.restart_guard = Some(
+            lifecycle::acquire_upgrade_restart_guard(self.binary.clone())
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(())
     }
     fn stop_gateway(&mut self) -> Result<(), String> {
         gateway_service::stop_registered_gateway().map_err(|e| e.to_string())
@@ -274,6 +303,7 @@ pub async fn repair_npm_services() -> Result<bool, String> {
             home,
             stamp,
             pending,
+            restart_guard: None,
         };
         // The lock is retained through definition writes, real readiness and the durable completion.
         repair_with(&mut backend, first).await
