@@ -7,6 +7,7 @@ on:
       - main
       - ci/t955-nexus-0.2.0
       - ci/t955-t964-npm-0.2.1
+      - ci/nexus-0.2.2
 
 permissions:
   contents: read
