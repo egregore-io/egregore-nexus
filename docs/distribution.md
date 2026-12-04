@@ -41,6 +41,10 @@ It uses a hard link where possible and an exclusive copy on a different filesyst
 compatibility copy is generated locally; it is not included in the facade tarball. A fresh
 `--ignore-scripts` install can execute the selected optional package directly.
 
+Native release builds use ThinLTO, one codegen unit and optimization level 3, with symbol
+stripping. Unwinding remains enabled for the runtime's existing recovery boundaries. Native
+artifact size and install/update behavior must be qualified on each supported platform.
+
 Linux x64 and arm64 prebuilt binaries require glibc 2.35 or newer, including WSL's
 Linux distribution. Release builds pin Ubuntu 22.04 runners for both architectures,
 execute the packaged launcher on that baseline, and inspect ELF imported symbol

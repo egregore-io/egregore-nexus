@@ -34,6 +34,9 @@ wsl-target = "x86_64-unknown-linux-gnu"
 # Strip symbols in every native build. Linux packaging additionally removes the ELF `.comment`
 # section before npm assembly; Mach-O and PE/COFF do not carry that ELF section.
 strip = "symbols"
+lto = "thin"
+codegen-units = 1
+opt-level = 3
 
 [patch.crates-io]
 libsql = { path = "vendor/libsql" }
