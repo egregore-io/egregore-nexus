@@ -221,7 +221,9 @@ jobs:
           pnpm --dir gateway exec vitest run src/server/peer/peerLink.test.ts src/server/peer/sessionProxy.test.ts \
             src/server/peer/busBridge.test.ts src/server/peer/talkOnly.test.ts \
             src/server/peer/ownerLinkRemoteThreads.test.ts src/server/peer/nodeIdentity.test.ts \
-            src/server/store/migrations.test.ts
+            src/server/peer/t994LinkPolicy.test.ts src/server/peer/t994Messaging.test.ts \
+            src/server/api/peerMessagingControls.test.ts src/server/store/migrations.test.ts
+          node --test gateway/scripts/nexus-link.test.mjs
       - name: Verify buffered projection across late subscription
         run: |
           pnpm --dir gateway exec vitest run src/server/projection/lateSubscribeBacklog.test.ts \
