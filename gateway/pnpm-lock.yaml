@@ -5,27 +5,12 @@ settings:
   excludeLinksFromLockfile: false
 
 importers:
+
   .:
     dependencies:
       '@egregore/nexus-cli':
         specifier: 0.2.4
         version: link:../packages/nexus-cli
-    optionalDependencies:
-      '@libsql/linux-x64-gnu':
-        specifier: 0.5.29
-        version: 0.5.29
-      '@libsql/linux-arm64-gnu':
-        specifier: 0.5.29
-        version: 0.5.29
-      '@libsql/darwin-x64':
-        specifier: 0.5.29
-        version: 0.5.29
-      '@libsql/darwin-arm64':
-        specifier: 0.5.29
-        version: 0.5.29
-      '@libsql/win32-x64-msvc':
-        specifier: 0.5.29
-        version: 0.5.29
     devDependencies:
       '@ag-ui/client':
         specifier: ^0.0.57
@@ -150,30 +135,54 @@ importers:
       zustand:
         specifier: ^5.0.14
         version: 5.0.14(@types/react@19.2.17)(react@19.2.7)(use-sync-external-store@1.6.0(react@19.2.7))
+    optionalDependencies:
+      '@libsql/darwin-arm64':
+        specifier: 0.5.29
+        version: 0.5.29
+      '@libsql/darwin-x64':
+        specifier: 0.5.29
+        version: 0.5.29
+      '@libsql/linux-arm64-gnu':
+        specifier: 0.5.29
+        version: 0.5.29
+      '@libsql/linux-x64-gnu':
+        specifier: 0.5.29
+        version: 0.5.29
+      '@libsql/win32-x64-msvc':
+        specifier: 0.5.29
+        version: 0.5.29
+
   ../packages/nexus-cli:
     optionalDependencies:
-      '@egregore/nexus-cli-linux-x64-gnu':
-        specifier: 0.2.4
-        version: link:../nexus-cli-linux-x64-gnu
-      '@egregore/nexus-cli-linux-arm64-gnu':
-        specifier: 0.2.4
-        version: link:../nexus-cli-linux-arm64-gnu
-      '@egregore/nexus-cli-darwin-x64':
-        specifier: 0.2.4
-        version: link:../nexus-cli-darwin-x64
       '@egregore/nexus-cli-darwin-arm64':
         specifier: 0.2.4
         version: link:../nexus-cli-darwin-arm64
+      '@egregore/nexus-cli-darwin-x64':
+        specifier: 0.2.4
+        version: link:../nexus-cli-darwin-x64
+      '@egregore/nexus-cli-linux-arm64-gnu':
+        specifier: 0.2.4
+        version: link:../nexus-cli-linux-arm64-gnu
+      '@egregore/nexus-cli-linux-x64-gnu':
+        specifier: 0.2.4
+        version: link:../nexus-cli-linux-x64-gnu
       '@egregore/nexus-cli-win32-x64-msvc':
         specifier: 0.2.4
         version: link:../nexus-cli-win32-x64-msvc
-  gateway: {}
-  webconsole: {}
-  ../packages/nexus-cli-linux-x64-gnu: {}
-  ../packages/nexus-cli-linux-arm64-gnu: {}
-  ../packages/nexus-cli-darwin-x64: {}
+
   ../packages/nexus-cli-darwin-arm64: {}
+
+  ../packages/nexus-cli-darwin-x64: {}
+
+  ../packages/nexus-cli-linux-arm64-gnu: {}
+
+  ../packages/nexus-cli-linux-x64-gnu: {}
+
   ../packages/nexus-cli-win32-x64-msvc: {}
+
+  gateway: {}
+
+  webconsole: {}
 
 packages:
 
