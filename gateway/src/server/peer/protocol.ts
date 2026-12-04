@@ -6,8 +6,15 @@ export const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
 export const PEER_RELAY_REDACTED_FRAGMENT = "#…";
 export const MAX_PEER_FRAME_BYTES = 4 * 1024 * 1024;
 export const PEER_NODE_NAME_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const PEER_NODE_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const RELAY_SLOT_REGEX = /^[A-Za-z0-9_-]{22,128}$/;
 export const RELAY_SESSION_ID_REGEX = /^[A-Za-z0-9_-]{16,128}$/;
+
+const peerNodeUuidSchema = z
+  .string()
+  .trim()
+  .regex(PEER_NODE_UUID_REGEX)
+  .transform((value) => value.toLowerCase());
 
 export type PeerCapability = "roster" | "session-proxy" | "bus";
 export type PeerLinkMode = "owner" | "talk";
@@ -73,6 +80,7 @@ export type PeerCallerContext = z.infer<typeof peerCallerContextSchema>;
 export const peerInvitePayloadSchema = z.object({
   v: z.literal(PEER_PROTOCOL_VERSION),
   node: z.string().regex(PEER_NODE_NAME_REGEX),
+  nodeId: peerNodeUuidSchema.optional(),
   url: z.string().min(1).max(2048),
   token: z.string().min(16).max(512),
   mode: z.enum(["owner", "talk"]).default("talk"),
@@ -134,6 +142,7 @@ const peerHelloFrameSchema = z.object({
   t: z.literal("peer.hello"),
   version: z.literal(PEER_PROTOCOL_VERSION),
   node: z.string().regex(PEER_NODE_NAME_REGEX),
+  nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
   fingerprint: z.string().trim().min(1).max(64).optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(32).default([]),
@@ -143,6 +152,7 @@ const peerWelcomeFrameSchema = z.object({
   t: z.literal("peer.welcome"),
   version: z.literal(PEER_PROTOCOL_VERSION),
   node: z.string().regex(PEER_NODE_NAME_REGEX),
+  nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
   fingerprint: z.string().trim().min(1).max(64).optional(),
   approvalState: z.enum(["approved", "pending", "refused"]).optional(),
@@ -239,6 +249,7 @@ export type PeerFrame = z.infer<typeof peerFrameSchema>;
 export const peerAuthFrameSchema = z.object({
   t: z.literal("peer.auth"),
   node: z.string().regex(PEER_NODE_NAME_REGEX),
+  nodeId: peerNodeUuidSchema.optional(),
   token: z.string().min(16).max(512),
 });
 
@@ -283,6 +294,10 @@ export function sanitizeNodeName(raw: string): string {
 
 export function isValidNodeName(value: string): boolean {
   return PEER_NODE_NAME_REGEX.test(value);
+}
+
+export function isValidNodeUuid(value: string): boolean {
+  return PEER_NODE_UUID_REGEX.test(value.trim());
 }
 
 /** Parse a `name@node` qualified address into `{ name, node }`, or `null` if unqualified/invalid. */

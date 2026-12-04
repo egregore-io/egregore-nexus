@@ -98,6 +98,7 @@ fn status_exit_codes_are_scriptable() {
     };
     let base = DaemonStatus {
         paths,
+        node_id: None,
         supervisor: "self (no crash restart)".into(),
         running: true,
         pid: Some(1),

@@ -10,6 +10,7 @@ use nexus_common::NexusError;
 use nexus_contracts::entity_kind;
 
 use crate::error::{store_err, store_msg};
+use crate::peer_caller::{parse_peer_identity, parse_qualified_peer_name};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::{AgentRef, Agents, Sessions};
 use crate::state::Store;
@@ -1820,7 +1821,6 @@ fn matching_existing_command(
 ) -> Result<String, NexusError> {
     let matches = matching_idempotent_kind(&existing.kind, &requested.kind)
         && existing.project == requested.project
-        && existing.caller_name == requested.caller_name
         && existing.caller_session_id == requested.caller_session_id
         && existing.caller_agent_id == requested.caller_agent_id
         && existing.caller_runtime_id == requested.caller_runtime_id
@@ -1829,7 +1829,7 @@ fn matching_existing_command(
         && existing.caller_kind == requested.caller_kind
         && existing.caller_tier == requested.caller_tier
         && existing.idempotency_key == requested.idempotency_key
-        && existing.request_json == requested.request_json;
+        && matching_caller_and_request(existing, requested);
     if matches {
         Ok(existing.command_id.clone())
     } else {
@@ -1837,6 +1837,159 @@ fn matching_existing_command(
             "{identity} already belongs to a different command request"
         )))
     }
+}
+
+fn matching_caller_and_request(existing: &CommandIntentRow, requested: &NewCommandIntent) -> bool {
+    if existing.caller_name == requested.caller_name
+        && existing.request_json == requested.request_json
+    {
+        return true;
+    }
+    matching_renamed_delegated_peer_request(existing, requested)
+}
+
+/// Allow a delegated peer command retry whose immutable link namespace and sender match,
+/// when only the human-readable peer link label (`@<label>` and `metadata.peer` display fields)
+/// changed across a link rename between the original commit and the retry.
+fn matching_renamed_delegated_peer_request(
+    existing: &CommandIntentRow,
+    requested: &NewCommandIntent,
+) -> bool {
+    if existing.project != "default"
+        || existing.caller_agent_id.is_some()
+        || existing.caller_client_key.is_some()
+        || existing.caller_runtime_id != existing.caller_session_id
+        || existing.caller_tier.as_deref() != Some("agent")
+    {
+        return false;
+    }
+    if !matches!(
+        existing.caller_kind.as_deref().and_then(entity_kind::parse),
+        Some((
+            nexus_contracts::Locality::Trusted,
+            nexus_contracts::Kind::Human | nexus_contracts::Kind::Agent
+        ))
+    ) {
+        return false;
+    }
+    let Some((session_ns, _)) = existing
+        .caller_session_id
+        .as_deref()
+        .and_then(parse_peer_identity)
+    else {
+        return false;
+    };
+    let Some((principal_ns, _)) = existing
+        .caller_principal_id
+        .as_deref()
+        .and_then(parse_peer_identity)
+    else {
+        return false;
+    };
+    if session_ns != principal_ns {
+        return false;
+    }
+    let Some((existing_sender, existing_label)) = parse_qualified_peer_name(&existing.caller_name)
+    else {
+        return false;
+    };
+    let Some((requested_sender, requested_label)) =
+        parse_qualified_peer_name(&requested.caller_name)
+    else {
+        return false;
+    };
+    if existing_sender != requested_sender || existing_label == requested_label {
+        return false;
+    }
+    if existing.request_json == requested.request_json {
+        return true;
+    }
+    if existing.kind != crate::command_kinds::message_post::SEND
+        || requested.kind != crate::command_kinds::message_post::SEND
+    {
+        return false;
+    }
+    let (Ok(mut existing_json), Ok(requested_json)) = (
+        serde_json::from_str::<serde_json::Value>(&existing.request_json),
+        serde_json::from_str::<serde_json::Value>(&requested.request_json),
+    ) else {
+        return false;
+    };
+    normalize_peer_send_request_label(
+        &mut existing_json,
+        session_ns,
+        existing_sender,
+        existing_label,
+        requested_label,
+    ) && existing_json == requested_json
+}
+
+fn normalize_peer_send_request_label(
+    value: &mut serde_json::Value,
+    link_namespace: &str,
+    sender: &str,
+    existing_label: &str,
+    requested_label: &str,
+) -> bool {
+    let Some(peer) = value
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("metadata"))
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|meta| meta.get_mut("peer"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    if peer.get("originLinkId").and_then(serde_json::Value::as_str) != Some(link_namespace) {
+        return false;
+    }
+    if peer.get("originNode").and_then(serde_json::Value::as_str) != Some(existing_label) {
+        return false;
+    }
+    peer.insert(
+        "originNode".into(),
+        serde_json::Value::String(requested_label.to_string()),
+    );
+
+    if let Some(from_qualified_val) = peer.get("fromQualified") {
+        let Some(from_qualified) = from_qualified_val.as_str() else {
+            return false;
+        };
+        let from_name = match peer.get("fromName") {
+            Some(val) => {
+                let Some(name) = val.as_str() else {
+                    return false;
+                };
+                name
+            }
+            None => sender,
+        };
+        if from_name != sender || from_qualified != format!("{from_name}@{existing_label}") {
+            return false;
+        }
+        peer.insert(
+            "fromQualified".into(),
+            serde_json::Value::String(format!("{from_name}@{requested_label}")),
+        );
+    }
+
+    let Some(via) = peer
+        .get_mut("via")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut replaced_via = false;
+    for hop in via.iter_mut() {
+        let Some(hop_str) = hop.as_str() else {
+            return false;
+        };
+        if hop_str == existing_label {
+            *hop = serde_json::Value::String(requested_label.to_string());
+            replaced_via = true;
+        }
+    }
+    replaced_via
 }
 
 fn matching_existing_command_with_validation(

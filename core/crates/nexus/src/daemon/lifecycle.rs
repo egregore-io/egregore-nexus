@@ -1291,6 +1291,7 @@ impl CommandSpec {
 #[derive(Debug, Clone)]
 pub struct DaemonStatus {
     pub paths: DaemonPaths,
+    pub node_id: Option<String>,
     pub supervisor: String,
     pub running: bool,
     pub pid: Option<u32>,
@@ -1373,6 +1374,7 @@ async fn collect_status() -> DaemonStatus {
     let running = pid.is_some_and(process_alive);
     let gateway = gateway_status(&paths.gateway_file);
     let (
+        snapshot_node_id,
         lane_depths,
         wedged_intents,
         dead_letters,
@@ -1381,10 +1383,13 @@ async fn collect_status() -> DaemonStatus {
         memory,
         store_error,
     ) = collect_store_status().await;
+    let node_id =
+        snapshot_node_id.or_else(|| nexus_common::read_node_id(&paths.home).ok().flatten());
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
     let uptime_hint = pid.and_then(|_| file_age_hint(&paths.pid_file));
     DaemonStatus {
         paths,
+        node_id,
         supervisor: supervisor.kind_label().to_string(),
         running,
         pid,
@@ -1404,6 +1409,7 @@ async fn collect_status() -> DaemonStatus {
 }
 
 async fn collect_store_status() -> (
+    Option<String>,
     Vec<nexus_store::repos::CommandIntentDepth>,
     i64,
     DeadLetterStatus,
@@ -1446,6 +1452,7 @@ async fn collect_store_status() -> (
         Ok(response) => response,
         Err(error) => {
             return (
+                None,
                 Vec::new(),
                 0,
                 DeadLetterStatus::default(),
@@ -1458,6 +1465,7 @@ async fn collect_store_status() -> (
     };
     if let Some(error) = response.error {
         return (
+            None,
             Vec::new(),
             0,
             DeadLetterStatus::default(),
@@ -1472,6 +1480,7 @@ async fn collect_store_status() -> (
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return (
+                    None,
                     Vec::new(),
                     0,
                     DeadLetterStatus::default(),
@@ -1483,6 +1492,7 @@ async fn collect_store_status() -> (
             }
         };
     (
+        snapshot.node_id,
         snapshot
             .lane_depths
             .into_iter()
@@ -1521,6 +1531,9 @@ fn print_status(status: &DaemonStatus) {
         if status.running { "running" } else { "down" }
     );
     println!("supervisor: {}", status.supervisor);
+    if let Some(node_id) = &status.node_id {
+        println!("node_id: {node_id}");
+    }
     println!(
         "pid: {}",
         status

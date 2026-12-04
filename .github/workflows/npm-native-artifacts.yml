@@ -94,6 +94,13 @@ jobs:
             -p egregore-nexus --test daemon_ipc wsl_ambient_whoami_resolves_renamed_agent_by_stable_identity
           cargo test --locked --manifest-path core/Cargo.toml \
             -p egregore-nexus --test daemon_service_install wsl_install_transfers_a_running_self_daemon_to_systemd
+      - name: Verify peer identity and real daemon ingress
+        if: matrix.target == 'linux-x64-gnu'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml -p nexus-common --test node_identity
+          cargo test --locked --manifest-path core/Cargo.toml -p nexus-store --test peer_caller --test command_intents
+          cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus --test peer_delegated_ingress
       - name: Verify macOS native lifecycle and release contracts
         if: startsWith(matrix.target, 'darwin-')
         shell: bash
@@ -208,8 +215,11 @@ jobs:
         run: node --test packages/nexus-cli/tests/*.test.mjs
       - name: Build Gateway and WebUI
         run: pnpm --dir gateway install --frozen-lockfile
-      - name: Verify peer name collision and Talk linking
-        run: pnpm --dir gateway exec vitest run src/server/peer/peerLink.test.ts src/server/peer/talkOnly.test.ts
+      - name: Verify peer identity, name collision and Talk linking
+        run: |
+          pnpm --dir gateway exec vitest run src/server/peer/peerLink.test.ts src/server/peer/sessionProxy.test.ts \
+            src/server/peer/busBridge.test.ts src/server/peer/talkOnly.test.ts \
+            src/server/peer/ownerLinkRemoteThreads.test.ts src/server/store/migrations.test.ts
       - name: Pack exactly three public packages
         shell: bash
         run: |

@@ -41,6 +41,7 @@ async function createPeerNode(name: string): Promise<NodeFixture> {
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
+    nexusHome: folder,
     changeBus: bus,
     reconnectInitialMs: 60,
     reconnectMaxMs: 150,

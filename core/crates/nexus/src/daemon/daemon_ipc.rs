@@ -44,6 +44,8 @@ pub struct DaemonIpcEndpoint {
     pub token: String,
     pub daemon_boot_id: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 /// Store-backed diagnostics returned to the local lifecycle CLI without opening a second DB
@@ -51,6 +53,8 @@ pub struct DaemonIpcEndpoint {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStoreStatusSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub lane_depths: Vec<DaemonLaneDepth>,
     pub wedged_intents: i64,
     pub dead_letter_count: u64,
@@ -133,12 +137,14 @@ pub fn spawn_daemon_ipc(
     nexus_home: &Path,
 ) -> std::io::Result<DaemonIpcHandle> {
     std::fs::create_dir_all(nexus_home)?;
+    let node_id = nexus_common::load_or_create_node_id(nexus_home)?;
     let endpoint = DaemonIpcEndpoint {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         path: daemon_ipc_socket_path(nexus_home),
         token: Uuid::new_v4().to_string(),
         daemon_boot_id,
         created_at: now(),
+        node_id: Some(node_id),
     };
     cleanup_socket_path(&endpoint.path);
     let task = spawn_socket_listener(endpoint.clone(), state.clone())?;
@@ -553,7 +559,7 @@ pub async fn handle_request(
             params,
             idempotency_key,
         } => {
-            handle_command(
+            handle_command_boxed(
                 state,
                 request_id,
                 request.caller,
@@ -570,7 +576,7 @@ pub async fn handle_request(
             params,
             idempotency_key,
         } => {
-            handle_enqueue(
+            handle_enqueue_boxed(
                 state,
                 request_id,
                 request.caller,
@@ -582,9 +588,62 @@ pub async fn handle_request(
             .await
         }
         DaemonIpcCall::Query { method, params } => {
-            handle_query(state, request_id, request.caller, method, params).await
+            handle_query_boxed(state, request_id, request.caller, method, params).await
         }
     }
+}
+
+#[inline(never)]
+fn handle_command_boxed<'a>(
+    state: &'a AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    command_id: String,
+    kind: String,
+    params: Value,
+    idempotency_key: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
+    Box::pin(handle_command(
+        state,
+        request_id,
+        caller,
+        command_id,
+        kind,
+        params,
+        idempotency_key,
+    ))
+}
+
+#[inline(never)]
+fn handle_enqueue_boxed<'a>(
+    state: &'a AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    command_id: String,
+    kind: String,
+    params: Value,
+    idempotency_key: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
+    Box::pin(handle_enqueue(
+        state,
+        request_id,
+        caller,
+        command_id,
+        kind,
+        params,
+        idempotency_key,
+    ))
+}
+
+#[inline(never)]
+fn handle_query_boxed<'a>(
+    state: &'a AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    method: String,
+    params: Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
+    Box::pin(handle_query(state, request_id, caller, method, params))
 }
 
 async fn handle_enqueue(
@@ -1753,7 +1812,11 @@ async fn handle_local_daemon_status_query(
         .collect();
     let startup_revive = state.startup_revive_status().await;
     let memory = Some(crate::daemon::memory::collect_daemon_memory_report(state).await);
+    let node_id = nexus_common::read_node_id(state.nexus_home_path())
+        .ok()
+        .flatten();
     let snapshot = DaemonStoreStatusSnapshot {
+        node_id,
         lane_depths,
         wedged_intents,
         dead_letter_count: dead_letters.count,
@@ -2602,24 +2665,29 @@ fn is_gateway_local_bus_bridge_principal(kind: &str, caller: &DaemonIpcCaller) -
 /// The boot-token-authenticated local Gateway delegates a caller only after checking its peer
 /// link. Such a caller has no local client key and is never admitted as an operator.
 fn is_gateway_delegated_peer_principal(kind: &str, caller: &DaemonIpcCaller) -> bool {
-    let Some((name, node)) = caller
+    let Some(_) = caller
         .name
         .as_deref()
-        .and_then(|name| name.rsplit_once('@'))
+        .and_then(nexus_store::peer_caller::parse_qualified_peer_name)
     else {
         return false;
     };
-    let node_matches = |identity: Option<&str>| {
-        identity
-            .and_then(|value| value.strip_prefix("peer:"))
-            .and_then(|value| value.split_once(':'))
-            .is_some_and(|(owner, id)| owner == node && !id.is_empty())
+    let Some((session_ns, _)) = caller
+        .session_id
+        .as_deref()
+        .and_then(nexus_store::peer_caller::parse_peer_identity)
+    else {
+        return false;
+    };
+    let Some((principal_ns, _)) = caller
+        .principal_id
+        .as_deref()
+        .and_then(nexus_store::peer_caller::parse_peer_identity)
+    else {
+        return false;
     };
     super::command_worker::is_gateway_delegated_peer_command(kind)
-        && !name.is_empty()
-        && !node.is_empty()
-        && node_matches(caller.session_id.as_deref())
-        && node_matches(caller.principal_id.as_deref())
+        && session_ns == principal_ns
         && caller.runtime_id == caller.session_id
         && caller.agent_id.is_none()
         && caller.client_key.is_none()

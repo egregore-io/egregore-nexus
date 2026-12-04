@@ -39,6 +39,7 @@ export const GATEWAY_CANONICAL_TABLES = [
   "hotcache_gaps",
   "hook_verdicts",
   "peer_links",
+  "peer_retired_labels",
   "peer_remote_agents",
   "peer_shared_threads",
   "peer_thread_deliveries",

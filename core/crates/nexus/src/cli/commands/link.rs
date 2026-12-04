@@ -45,6 +45,15 @@ pub enum LinkCmd {
     Revoke(LinkRevokeArgs),
     /// Remove a peer link from the local Gateway.
     Remove { node: String },
+    /// Rename a peer link's local label on the local Gateway.
+    Rename {
+        /// Current local label of the peer link.
+        #[arg(value_name = "CURRENT")]
+        node: String,
+        /// New local label for the peer link.
+        #[arg(value_name = "NEW")]
+        label: String,
+    },
     /// List peer invites created on the local Gateway.
     Invites,
     /// Revoke an unused peer invite by ID.
@@ -408,6 +417,29 @@ async fn run_with(
                 .await
                 .map_err(LinkError::Http)?;
             Ok((data, format!("Removed peer link: {node}")))
+        }
+        LinkCmd::Rename { node, label } => {
+            let current = normalize_node(&node, "rename")?;
+            let next = label.trim().to_ascii_lowercase();
+            if next.is_empty() {
+                return Err(LinkError::Usage("rename requires <current> <new>".into()));
+            }
+            let client = discover_gateway(home)?;
+            let path = format!("/api/v1/links/{}/rename", encode_component(&current));
+            let data = client
+                .post_link_json(&path, &json!({ "label": next }))
+                .await
+                .map_err(LinkError::Http)?;
+            let resolved_node = data
+                .get("link")
+                .and_then(|l| l.get("node"))
+                .and_then(Value::as_str)
+                .unwrap_or(&next);
+            let human = format!(
+                "Renamed peer link {current} -> {resolved_node} ({})",
+                format_link_summary(data.get("link"))
+            );
+            Ok((data, human))
         }
         LinkCmd::Invites => {
             let client = discover_gateway(home)?;
@@ -1113,6 +1145,13 @@ fn format_links_list(res: &Value) -> String {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|node| {
+            let short_id = res
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| format!(" (id: {})", short_node_id(id)))
+                .unwrap_or_default();
             let owner = res
                 .get("ownerName")
                 .and_then(Value::as_str)
@@ -1125,7 +1164,7 @@ fn format_links_list(res: &Value) -> String {
                 .filter(|s| !s.is_empty())
                 .map(|f| format!(" [{f}]"))
                 .unwrap_or_default();
-            format!("Local node: {node}{owner}{fp}")
+            format!("Local node: {node}{short_id}{owner}{fp}")
         });
     let links = res
         .get("links")
@@ -1153,8 +1192,16 @@ fn format_links_list(res: &Value) -> String {
                 .filter(|s| !s.is_empty())
                 .map(mask_url)
                 .unwrap_or_else(|| "-".into());
+            let node_id = link
+                .get("remoteNodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(short_node_id)
+                .unwrap_or_else(|| "-".into());
             vec![
                 str_or(Some(link), "node", "-"),
+                node_id,
                 str_or(Some(link), "mode", "-"),
                 str_or(Some(link), "direction", "-"),
                 str_or(Some(link), "approvalState", "-"),
@@ -1164,13 +1211,25 @@ fn format_links_list(res: &Value) -> String {
         })
         .collect();
     let table = format_table(
-        &["NODE", "MODE", "DIRECTION", "APPROVAL", "CONNECTED", "URL"],
+        &[
+            "NODE",
+            "NODE ID",
+            "MODE",
+            "DIRECTION",
+            "APPROVAL",
+            "CONNECTED",
+            "URL",
+        ],
         &rows,
     );
     match header {
         Some(h) => format!("{h}\n{table}"),
         None => table,
     }
+}
+
+fn short_node_id(node_id: &str) -> String {
+    node_id.chars().take(8).collect()
 }
 
 fn format_link_detail(res: &Value) -> String {
@@ -1187,14 +1246,28 @@ fn format_link_detail(res: &Value) -> String {
         .filter(|s| !s.is_empty())
         .map(mask_url)
         .unwrap_or_else(|| "-".into());
-    let mut lines = vec![
-        format!("Node:       {}", str_or(link, "node", "-")),
+    let mut lines = vec![format!("Node:       {}", str_or(link, "node", "-"))];
+    if let Some(wire) = link
+        .and_then(|l| l.get("wireNodeName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Wire node:  {wire}"));
+    }
+    if let Some(node_id) = link
+        .and_then(|l| l.get("remoteNodeId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Node ID:    {node_id}"));
+    }
+    lines.extend([
         format!("Mode:       {}", str_or(link, "mode", "-")),
         format!("Direction:  {}", str_or(link, "direction", "-")),
         format!("Approval:   {}", str_or(link, "approvalState", "-")),
         format!("Connected:  {connected}"),
         format!("URL:        {url}"),
-    ];
+    ]);
     if let Some(owner) = link.and_then(|l| l.get("ownerName")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
         lines.push(format!("Owner:      {owner}"));
     }

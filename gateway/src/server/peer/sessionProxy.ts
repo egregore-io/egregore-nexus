@@ -25,6 +25,7 @@ import {
 import {
   findProjectedRemoteAgent,
   findProjectedRemoteAgentBySession,
+  getPeerLink,
   isPeerAuthorizedForAgent,
   type ProjectedRemoteAgentRow,
 } from "./store";
@@ -185,15 +186,17 @@ export function authorizeOriginRemoteSessionCaller(
 export function buildDelegatedPeerCaller(
   peerNode: string,
   caller: PeerCallerContext,
+  linkNamespace?: string,
 ): GatewayCallerIdentity {
   const baseName = stripNodeSuffix(caller.name);
   const qualifiedName = formatQualifiedRemoteName(baseName, peerNode);
+  const namespace = linkNamespace?.trim() || peerNode;
   const safeBase = baseName.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "caller";
-  const safeSession = (caller.originSessionId ?? safeBase)
+  const safeSession = (caller.originSessionId?.trim() || safeBase)
     .replace(/[^A-Za-z0-9._:-]/g, "_")
     .slice(0, 96);
-  const principalId = `peer:${peerNode}:${safeBase}`;
-  const sessionId = `peer:${peerNode}:${safeSession}`;
+  const principalId = `peer:${namespace}:${safeBase}`;
+  const sessionId = `peer:${namespace}:${safeSession}`;
   return {
     id: principalId,
     name: qualifiedName,
@@ -330,6 +333,14 @@ export function registerPeerSessionHandlers(
     close: (reason: string) => void;
   }>();
 
+  manager.onLinkRenamed(({ fromLabel, toLabel }) => {
+    for (const entry of activeStreams) {
+      if (entry.peerNode === fromLabel) {
+        entry.peerNode = toLabel;
+      }
+    }
+  });
+
   manager.onGrantChanged(async ({ node, subjectKind, subjectId }) => {
     if (subjectKind !== "agent") return;
     const db = await Promise.resolve(home.db());
@@ -363,10 +374,11 @@ export function registerPeerSessionHandlers(
         401,
       );
     }
-    if (parsedCaller.data.node !== ctx.peerNode) {
+    const expectedWireNode = ctx.wireNodeName ?? ctx.peerNode;
+    if (parsedCaller.data.node !== expectedWireNode) {
       throw new PeerLinkError(
         "forbidden_caller",
-        `caller node ${parsedCaller.data.node} does not match authenticated peer ${ctx.peerNode}`,
+        `caller node ${parsedCaller.data.node} does not match authenticated peer ${expectedWireNode}`,
         403,
       );
     }
@@ -434,7 +446,11 @@ export function registerPeerSessionHandlers(
       );
     }
 
-    const delegated = buildDelegatedPeerCaller(ctx.peerNode, parsedCaller.data);
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved" || !link.linkId) {
+      throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
+    }
+    const delegated = buildDelegatedPeerCaller(ctx.peerNode, parsedCaller.data, link.linkId);
     return {
       p,
       auth: {
@@ -678,11 +694,12 @@ export function registerPeerSessionHandlers(
 
   manager.registerStreamHandler(
     PEER_SESSION_STREAM_KINDS.events,
-    async (rawParams, { streamId, emitter, signal, peerNode, linkGeneration, linkMode }) => {
+    async (rawParams, { streamId, emitter, signal, peerNode, wireNodeName, linkGeneration, linkMode }) => {
       let authorized: { p: Record<string, unknown>; auth: PeerHomeAuthorizedContext };
       try {
         authorized = await authorizeHomeCall(rawParams, "session.events", "session.read", {
           peerNode,
+          wireNodeName,
           linkGeneration,
           linkMode,
         });
@@ -803,11 +820,12 @@ export function registerPeerSessionHandlers(
 
   manager.registerStreamHandler(
     PEER_SESSION_STREAM_KINDS.acpRequests,
-    async (rawParams, { emitter, signal, peerNode, linkGeneration, linkMode }) => {
+    async (rawParams, { emitter, signal, peerNode, wireNodeName, linkGeneration, linkMode }) => {
       let authorized: { p: Record<string, unknown>; auth: PeerHomeAuthorizedContext };
       try {
         authorized = await authorizeHomeCall(rawParams, "session.acpRequests", "session.hitl", {
           peerNode,
+          wireNodeName,
           linkGeneration,
           linkMode,
         });

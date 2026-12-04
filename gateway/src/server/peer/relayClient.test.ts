@@ -347,6 +347,7 @@ async function createPeerNode(
   const manager = new PeerLinkManager({
     db: () => (options.dbFactory ? options.dbFactory(db) : db),
     localNodeName: name,
+    nexusHome: folder,
     localOwnerName: () => ownerName,
     allowTalkMode: options.allowTalkMode ?? true,
     relayUrl: options.relayUrl ?? "",

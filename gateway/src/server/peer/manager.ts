@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_PEER_CAPABILITIES,
   MAX_PEER_FRAME_BYTES,
+  PEER_NODE_UUID_REGEX,
   PEER_PROTOCOL_VERSION,
   RELAY_SESSION_ID_REGEX,
   decodePeerInviteCode,
@@ -34,6 +35,7 @@ import {
   formatRelayInviteUrl,
   isRelayPeerUrl,
   isValidNodeName,
+  isValidNodeUuid,
   parsePeerAuthFrame,
   parsePeerFrame,
   redactPeerText,
@@ -61,6 +63,8 @@ import {
   RELAY_SLOT_HEADER,
 } from "./relay";
 import {
+  PeerNodeIdConflictError,
+  PeerNodeIdMismatchError,
   PeerNodeNameConflictError,
   authenticateInboundPeerToken,
   computePeerFingerprint,
@@ -81,6 +85,8 @@ import {
   listPeerLinks,
   listPeerLinkSecrets,
   markAllPeerLinksDisconnected,
+  pinPeerRemoteNodeId,
+  renamePeerLink,
   replacePeerRemoteAgents,
   revokeAllPeerGrants,
   revokePeerGrant,
@@ -100,14 +106,18 @@ import {
   type PeerLinkSecretRecord,
 } from "./store";
 
+import { loadOrCreateLocalNodeId, resolveNexusHome } from "./nodeIdentity";
+
 export interface PeerLinkRequestContext {
   peerNode: string;
+  wireNodeName?: string;
   linkGeneration: number;
   linkMode: PeerLinkMode;
 }
 
 export interface PeerInvitePreviewResult {
   machine: string;
+  nodeId?: string;
   owner?: string;
   mode: PeerLinkMode;
   fingerprint?: string;
@@ -140,6 +150,8 @@ export type PeerBusDeliveryHandler = (
 export interface PeerLinkManagerOptions {
   db: () => Promise<Client> | Client;
   localNodeName?: string;
+  localNodeId?: string;
+  nexusHome?: string;
   localOwnerName?: () => string;
   publicUrl?: string;
   relayUrl?: string;
@@ -173,6 +185,7 @@ interface ClientStreamSubscription {
 
 interface ActivePeerConnection {
   node: string;
+  wireNodeName: string;
   generation: number;
   mode: PeerLinkMode;
   approvalState: PeerLinkApprovalState;
@@ -192,6 +205,7 @@ type InboundPeerAuthResult =
   | {
       ok: true;
       node: string;
+      wireNodeName: string;
       generation: number;
       mode: PeerLinkMode;
       approvalState: PeerLinkApprovalState;
@@ -230,6 +244,7 @@ export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): stri
  */
 export class PeerLinkManager {
   readonly localNodeName: string;
+  readonly localNodeId: string;
   readonly localFingerprint: string;
   readonly allowTalkMode: boolean;
   private readonly getDb: () => Promise<Client> | Client;
@@ -280,6 +295,9 @@ export class PeerLinkManager {
   private readonly grantListeners = new Set<
     (event: { node: string; subjectKind: PeerGrantSubjectKind; subjectId: string }) => Promise<void> | void
   >();
+  private readonly renameListeners = new Set<
+    (event: { fromLabel: string; toLabel: string }) => void
+  >();
   private readonly activePresence = new Map<string, PeerActiveSessionPresence>();
   private readonly lastPrompters = new Map<string, PeerLastPrompter>();
 
@@ -295,6 +313,15 @@ export class PeerLinkManager {
     this.localNodeName = sanitizeNodeName(
       options.localNodeName ?? resolveLocalNodeName(),
     );
+    if (options.localNodeId !== undefined) {
+      const cleanId = options.localNodeId.trim().toLowerCase();
+      if (!PEER_NODE_UUID_REGEX.test(cleanId)) {
+        throw new Error(`invalid localNodeId: ${options.localNodeId}`);
+      }
+      this.localNodeId = cleanId;
+    } else {
+      this.localNodeId = loadOrCreateLocalNodeId(options.nexusHome ?? resolveNexusHome());
+    }
     this.localOwnerNameFn = options.localOwnerName ?? resolveLocalOperatorName;
     this.localFingerprint = computePeerFingerprint(this.localNodeName);
     this.allowTalkMode = options.allowTalkMode ?? (process.env.NEXUS_ALLOW_TALK_LINKS === "1");
@@ -382,6 +409,15 @@ export class PeerLinkManager {
     this.grantListeners.add(listener);
     return () => {
       this.grantListeners.delete(listener);
+    };
+  }
+
+  onLinkRenamed(
+    listener: (event: { fromLabel: string; toLabel: string }) => void,
+  ): () => void {
+    this.renameListeners.add(listener);
+    return () => {
+      this.renameListeners.delete(listener);
     };
   }
 
@@ -568,20 +604,26 @@ export class PeerLinkManager {
     node: string,
     explicitToken?: string,
     mode: PeerLinkMode = "owner",
+    options: { label?: string } = {},
   ): Promise<{ link: PeerLinkRow; token: string }> {
     this.assertModeAllowed(mode);
     const normalized = node.trim().toLowerCase();
     if (!isValidNodeName(normalized)) {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
     }
+    const requestedLabel = options.label?.trim().toLowerCase();
+    if (requestedLabel !== undefined && !isValidNodeName(requestedLabel)) {
+      throw new PeerLinkError("invalid_node", `invalid peer label: ${options.label}`, 400);
+    }
+    const localLabel = requestedLabel || normalized;
     const db = await this.getDb();
-    if (normalized === this.localNodeName) {
-      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+    if (localLabel === this.localNodeName) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, localLabel, this.localNodeName);
       throw new PeerLinkError(
         "node_name_conflict",
-        `peer node name "${normalized}" conflicts with this node's own name; try renaming one node to "${suggestedAlias}"`,
+        `peer node name "${localLabel}" conflicts with this node's own name; try renaming one node to "${suggestedAlias}"`,
         409,
-        { conflictingNode: normalized, reason: "local_node", suggestedAlias },
+        { conflictingNode: localLabel, reason: "local_node", suggestedAlias },
       );
     }
     const token = explicitToken?.trim() || generatePeerToken();
@@ -592,20 +634,21 @@ export class PeerLinkManager {
         400,
       );
     }
-    const existingLink = await getPeerLink(db, normalized);
+    const existingLink = await getPeerLink(db, localLabel);
     if (existingLink) {
-      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+      const suggestedAlias = await suggestAvailableNodeAlias(db, localLabel, this.localNodeName);
       throw new PeerLinkError(
         "node_name_conflict",
-        `peer link already exists for node "${normalized}"; remove the existing link first or use alias "${suggestedAlias}"`,
+        `peer link already exists for node "${localLabel}"; remove the existing link first or use alias "${suggestedAlias}"`,
         409,
-        { conflictingNode: normalized, reason: "existing_link", suggestedAlias },
+        { conflictingNode: localLabel, reason: "existing_link", suggestedAlias },
       );
     }
     let link: PeerLinkRow;
     try {
       link = await insertPeerLink(db, {
-        node: normalized,
+        node: localLabel,
+        wireNodeName: normalized,
         direction: "inbound",
         mode,
         approvalState: "approved",
@@ -624,10 +667,10 @@ export class PeerLinkManager {
       throw error;
     }
     // Mutate in-memory state ONLY after the insert wins.
-    this.cancelReconnect(normalized);
-    this.outboundTargets.delete(normalized);
-    this.lastRosterDigestByPeer.delete(normalized);
-    this.linkGenerations.set(normalized, link.generation);
+    this.cancelReconnect(link.node);
+    this.outboundTargets.delete(link.node);
+    this.lastRosterDigestByPeer.delete(link.node);
+    this.linkGenerations.set(link.node, link.generation);
     this.notifyRosterChanged();
     return { link, token };
   }
@@ -722,12 +765,33 @@ export class PeerLinkManager {
       approvalState?: PeerLinkApprovalState;
       ownerName?: string;
       fingerprint?: string;
+      expectedRemoteNodeId?: string;
+      label?: string;
+      autoDisambiguate?: boolean;
     } = {},
   ): Promise<{ link: PeerLinkRow }> {
     this.assertModeAllowed(mode);
     const normalized = node.trim().toLowerCase();
     if (!isValidNodeName(normalized)) {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
+    }
+    const requestedLabel = options.label?.trim().toLowerCase();
+    if (requestedLabel !== undefined && !isValidNodeName(requestedLabel)) {
+      throw new PeerLinkError("invalid_node", `invalid peer label: ${options.label}`, 400);
+    }
+    const localLabel = requestedLabel || normalized;
+    const autoDisambiguate = options.autoDisambiguate === true && !requestedLabel;
+    const expectedRemoteNodeId = options.expectedRemoteNodeId?.trim().toLowerCase() || undefined;
+    if (expectedRemoteNodeId !== undefined && !isValidNodeUuid(expectedRemoteNodeId)) {
+      throw new PeerLinkError("invalid_node_id", `invalid peer nodeId: ${options.expectedRemoteNodeId}`, 400);
+    }
+    if (expectedRemoteNodeId !== undefined && expectedRemoteNodeId === this.localNodeId) {
+      throw new PeerLinkError(
+        "node_id_conflict",
+        `cannot link to this node's own nodeId (${expectedRemoteNodeId})`,
+        409,
+        { conflictingNodeId: expectedRemoteNodeId, reason: "local_node" },
+      );
     }
     try {
       resolvePeerTransportTarget(rawUrl);
@@ -747,40 +811,53 @@ export class PeerLinkManager {
       );
     }
     const db = await this.getDb();
-    if (normalized === this.localNodeName) {
-      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
-      throw new PeerLinkError(
-        "node_name_conflict",
-        `peer node name "${normalized}" conflicts with this node's own name; try renaming one node to "${suggestedAlias}"`,
-        409,
-        { conflictingNode: normalized, reason: "local_node", suggestedAlias },
-      );
-    }
-    const existingLink = await getPeerLink(db, normalized);
-    if (existingLink) {
-      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
-      throw new PeerLinkError(
-        "node_name_conflict",
-        `peer link already exists for node "${normalized}"; remove the existing link first or use alias "${suggestedAlias}"`,
-        409,
-        { conflictingNode: normalized, reason: "existing_link", suggestedAlias },
-      );
+    if (!autoDisambiguate) {
+      if (localLabel === this.localNodeName) {
+        const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+        throw new PeerLinkError(
+          "node_name_conflict",
+          `peer node name "${localLabel}" conflicts with this node's own name; try renaming one node to "${suggestedAlias}"`,
+          409,
+          { conflictingNode: localLabel, reason: "local_node", suggestedAlias },
+        );
+      }
+      const existingLink = await getPeerLink(db, localLabel);
+      if (existingLink) {
+        const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+        throw new PeerLinkError(
+          "node_name_conflict",
+          `peer link already exists for node "${localLabel}"; remove the existing link first or use alias "${suggestedAlias}"`,
+          409,
+          { conflictingNode: localLabel, reason: "existing_link", suggestedAlias },
+        );
+      }
     }
     let link: PeerLinkRow;
     try {
       link = await insertPeerLink(db, {
-        node: normalized,
+        node: localLabel,
+        wireNodeName: normalized,
+        autoDisambiguate,
         url: rawUrl.trim(),
         direction: "outbound",
         mode,
         approvalState: options.approvalState ?? "approved",
         ownerName: options.ownerName,
         fingerprint: options.fingerprint,
+        remoteNodeId: expectedRemoteNodeId,
         token: cleanToken,
         now: this.now(),
         localNodeName: this.localNodeName,
+        localNodeId: this.localNodeId,
       });
     } catch (error) {
+      if (error instanceof PeerNodeIdConflictError) {
+        throw new PeerLinkError("node_id_conflict", error.message, 409, {
+          conflictingNodeId: error.remoteNodeId,
+          reason: error.reason,
+          ...(error.existingNode ? { existingNode: error.existingNode } : {}),
+        });
+      }
       if (error instanceof PeerNodeNameConflictError) {
         throw new PeerLinkError("node_name_conflict", error.message, 409, {
           conflictingNode: error.node,
@@ -791,17 +868,19 @@ export class PeerLinkManager {
       throw error;
     }
     // Mutate in-memory state and dial ONLY after the insert wins.
-    this.cancelReconnect(normalized);
-    this.lastRosterDigestByPeer.delete(normalized);
-    this.linkGenerations.set(normalized, link.generation);
-    const existing = this.active.get(normalized);
+    this.cancelReconnect(link.node);
+    this.lastRosterDigestByPeer.delete(link.node);
+    this.linkGenerations.set(link.node, link.generation);
+    const existing = this.active.get(link.node);
     if (existing) {
-      this.active.delete(normalized);
+      this.active.delete(link.node);
       this.cleanupConnectionState(existing, "link updated");
       void closeWebSocketQuietly(existing.ws, 1000, "link updated");
     }
     const secret: PeerLinkSecretRecord = {
-      node: normalized,
+      node: link.node,
+      linkId: link.linkId,
+      wireNodeName: link.wireNodeName,
       url: rawUrl.trim(),
       direction: "outbound",
       mode: link.mode,
@@ -814,8 +893,9 @@ export class PeerLinkManager {
       status: "disconnected",
       rosterSynced: false,
       rosterRevision: 0,
+      remoteNodeId: link.remoteNodeId,
     };
-    this.outboundTargets.set(normalized, secret);
+    this.outboundTargets.set(link.node, secret);
     if (!this.stopped) {
       this.dialOutbound(secret);
     }
@@ -913,6 +993,7 @@ export class PeerLinkManager {
       ? encodePeerInviteCode({
           v: PEER_PROTOCOL_VERSION,
           node: this.localNodeName,
+          nodeId: this.localNodeId,
           url: advertiseUrl,
           token,
           mode: invite.mode,
@@ -957,13 +1038,14 @@ export class PeerLinkManager {
    * NEVER consumes the single-use invite token.
    */
   async inspectInviteToken(token: string): Promise<
-    PeerInviteInspection & { machine: string; owner: string; fingerprint: string }
+    PeerInviteInspection & { machine: string; nodeId: string; owner: string; fingerprint: string }
   > {
     const db = await this.getDb();
     const res = await inspectInboundPeerInvite(db, token, this.now());
     return {
       ...res,
       machine: this.localNodeName,
+      nodeId: this.localNodeId,
       owner: res.ownerName ?? this.localOwnerName,
       fingerprint: this.localFingerprint,
     };
@@ -1054,6 +1136,7 @@ export class PeerLinkManager {
 
     return {
       machine: decoded.node,
+      ...(decoded.nodeId ? { nodeId: decoded.nodeId } : {}),
       ...(owner ? { owner } : {}),
       mode,
       ...(fingerprint ? { fingerprint } : {}),
@@ -1068,16 +1151,19 @@ export class PeerLinkManager {
   async acceptInvite(input: {
     inviteCode?: string;
     node?: string;
+    label?: string;
     url?: string;
     token?: string;
     mode?: PeerLinkMode;
   }): Promise<{ link: PeerLinkRow }> {
     let node = input.node?.trim().toLowerCase();
+    const label = input.label?.trim().toLowerCase() || undefined;
     let url = input.url?.trim();
     let token = input.token?.trim();
     let mode: PeerLinkMode = input.mode ?? (this.allowTalkMode ? "talk" : "owner");
     let ownerName: string | undefined;
     let fingerprint: string | undefined;
+    let expectedRemoteNodeId: string | undefined;
 
     if (input.inviteCode) {
       const decoded = decodePeerInviteCode(input.inviteCode);
@@ -1087,12 +1173,22 @@ export class PeerLinkManager {
       if (decoded.expiresAt !== undefined && decoded.expiresAt <= this.now()) {
         throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
       }
-      node = node || decoded.node;
+      node = decoded.node;
       url = url || decoded.url;
       token = token || decoded.token;
       mode = input.mode ?? decoded.mode;
       ownerName = decoded.owner;
       fingerprint = decoded.fingerprint;
+      expectedRemoteNodeId = decoded.nodeId;
+    }
+
+    if (expectedRemoteNodeId && expectedRemoteNodeId === this.localNodeId) {
+      throw new PeerLinkError(
+        "node_id_conflict",
+        `cannot accept invite from this node's own nodeId (${expectedRemoteNodeId})`,
+        409,
+        { conflictingNodeId: expectedRemoteNodeId, reason: "local_node" },
+      );
     }
 
     if (!node || !url || !token) {
@@ -1106,6 +1202,8 @@ export class PeerLinkManager {
       approvalState: mode === "owner" ? "approved" : "pending",
       ownerName,
       fingerprint,
+      expectedRemoteNodeId,
+      ...(label ? { label } : { autoDisambiguate: true }),
     });
   }
 
@@ -1336,6 +1434,94 @@ export class PeerLinkManager {
     return listPeerGrants(db, node?.trim().toLowerCase());
   }
 
+  async renameLink(fromLabel: string, toLabel: string): Promise<PeerLinkRow> {
+    const cleanFrom = fromLabel.trim().toLowerCase();
+    const cleanTo = toLabel.trim().toLowerCase();
+    if (!isValidNodeName(cleanFrom)) {
+      throw new PeerLinkError("invalid_node", `invalid peer node name: ${fromLabel}`, 400);
+    }
+    if (!isValidNodeName(cleanTo)) {
+      throw new PeerLinkError("invalid_node", `invalid peer node label: ${toLabel}`, 400);
+    }
+    const db = await this.getDb();
+    let result: Awaited<ReturnType<typeof renamePeerLink>>;
+    try {
+      result = await renamePeerLink(db, {
+        fromLabel: cleanFrom,
+        toLabel: cleanTo,
+        localNodeName: this.localNodeName,
+        now: this.now(),
+      });
+    } catch (error) {
+      if (error instanceof PeerNodeNameConflictError) {
+        throw new PeerLinkError("node_name_conflict", error.message, 409, {
+          conflictingNode: error.node,
+          reason: error.reason,
+          suggestedAlias: error.suggestedAlias,
+        });
+      }
+      throw error;
+    }
+    if (!result.ok) {
+      throw new PeerLinkError("not_found", `peer link not found: ${cleanFrom}`, 404);
+    }
+
+    if (cleanFrom !== cleanTo) {
+      const gen = this.linkGenerations.get(cleanFrom) ?? result.link.generation;
+      this.linkGenerations.delete(cleanFrom);
+      this.linkGenerations.set(cleanTo, gen);
+
+      const digest = this.lastRosterDigestByPeer.get(cleanFrom);
+      this.lastRosterDigestByPeer.delete(cleanFrom);
+      if (digest !== undefined) {
+        this.lastRosterDigestByPeer.set(cleanTo, digest);
+      }
+
+      const conn = this.active.get(cleanFrom);
+      if (conn) {
+        this.active.delete(cleanFrom);
+        conn.node = cleanTo;
+        conn.wireNodeName = result.link.wireNodeName;
+        this.active.set(cleanTo, conn);
+      }
+
+      const target = this.outboundTargets.get(cleanFrom);
+      if (target) {
+        this.outboundTargets.delete(cleanFrom);
+        target.node = cleanTo;
+        target.wireNodeName = result.link.wireNodeName;
+        this.outboundTargets.set(cleanTo, target);
+      }
+
+      const hadTimer = this.reconnectTimers.has(cleanFrom);
+      const attempts = this.reconnectAttempts.get(cleanFrom);
+      this.clearReconnectTimer(cleanFrom);
+      this.reconnectAttempts.delete(cleanFrom);
+      if (attempts !== undefined) {
+        this.reconnectAttempts.set(cleanTo, attempts);
+      }
+      if (hadTimer && !this.stopped) {
+        this.scheduleReconnect(cleanTo, gen);
+      }
+
+      for (const entry of this.activePresence.values()) {
+        if (entry.peerNode === cleanFrom) {
+          entry.peerNode = cleanTo;
+        }
+      }
+      for (const listener of [...this.renameListeners]) {
+        try {
+          listener({ fromLabel: cleanFrom, toLabel: cleanTo });
+        } catch {
+          // Rename listener errors must never break rename.
+        }
+      }
+    }
+
+    this.notifyRosterChanged();
+    return result.link;
+  }
+
   async removeLink(node: string): Promise<boolean> {
     const normalized = node.trim().toLowerCase();
     // Fence immediately so any in-flight async work from this link is inert.
@@ -1383,8 +1569,13 @@ export class PeerLinkManager {
     const claimedNodeHeader = typeof req.headers["x-nexus-peer-node"] === "string"
       ? req.headers["x-nexus-peer-node"].trim().toLowerCase()
       : undefined;
+    const rawClaimedNodeId = typeof req.headers["x-nexus-peer-node-id"] === "string"
+      ? req.headers["x-nexus-peer-node-id"].trim().toLowerCase()
+      : undefined;
+    const claimedNodeIdHeader =
+      rawClaimedNodeId && isValidNodeUuid(rawClaimedNodeId) ? rawClaimedNodeId : undefined;
 
-    const auth = await this.verifyInboundPeerAuth(token, claimedNodeHeader);
+    const auth = await this.verifyInboundPeerAuth(token, claimedNodeHeader, claimedNodeIdHeader);
     if (!auth.ok) {
       rejectUpgrade(socket, auth.httpStatus, auth.httpText);
       return;
@@ -1412,6 +1603,7 @@ export class PeerLinkManager {
         ws,
         "inbound",
         auth.claimedNode,
+        auth.wireNodeName,
       );
     });
   }
@@ -1419,6 +1611,7 @@ export class PeerLinkManager {
   private async verifyInboundPeerAuth(
     token: string,
     claimedNode?: string,
+    claimedNodeId?: string,
   ): Promise<InboundPeerAuthResult> {
     if (this.stopped) {
       return {
@@ -1440,6 +1633,7 @@ export class PeerLinkManager {
       };
     }
     const cleanClaimedNode = claimedNode?.trim().toLowerCase() || undefined;
+    const cleanClaimedNodeId = claimedNodeId?.trim().toLowerCase() || undefined;
 
     let link: PeerLinkSecretRecord | null;
     try {
@@ -1450,8 +1644,21 @@ export class PeerLinkManager {
         cleanClaimedNode,
         this.now(),
         this.localNodeName,
+        {
+          claimedNodeId: cleanClaimedNodeId,
+          localNodeId: this.localNodeId,
+        },
       );
     } catch (error) {
+      if (error instanceof PeerNodeIdConflictError) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          httpText: "Conflict",
+          wsCloseCode: 4409,
+          wsReason: `node_id_conflict: ${error.message}`,
+        };
+      }
       if (error instanceof PeerNodeNameConflictError) {
         return {
           ok: false,
@@ -1554,6 +1761,7 @@ export class PeerLinkManager {
     return {
       ok: true,
       node: link.node,
+      wireNodeName: link.wireNodeName,
       generation: link.generation,
       mode: link.mode,
       approvalState: capturedApprovalState,
@@ -2233,7 +2441,7 @@ export class PeerLinkManager {
         return;
       }
 
-      void this.verifyInboundPeerAuth(authFrame.token, authFrame.node)
+      void this.verifyInboundPeerAuth(authFrame.token, authFrame.node, authFrame.nodeId)
         .then((auth) => {
           if (authSettled) return;
           const framesToReplay = queuedPostAuthFrames.splice(0);
@@ -2258,6 +2466,7 @@ export class PeerLinkManager {
             encrypted,
             "inbound",
             auth.claimedNode,
+            auth.wireNodeName,
           );
           if (this.active.get(auth.node)?.ws === encrypted) {
             for (const queued of framesToReplay) {
@@ -2316,6 +2525,7 @@ export class PeerLinkManager {
           : {
               authorization: `Bearer ${link.tokenSecret}`,
               "x-nexus-peer-node": this.localNodeName,
+              "x-nexus-peer-node-id": this.localNodeId,
             },
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
@@ -2355,7 +2565,16 @@ export class PeerLinkManager {
 
     const completeAttach = (peerWs: PeerSocket) => {
       attached = true;
-      this.attachConnection(link.node, gen, link.mode, link.approvalState, peerWs, "outbound");
+      this.attachConnection(
+        link.node,
+        gen,
+        link.mode,
+        link.approvalState,
+        peerWs,
+        "outbound",
+        undefined,
+        link.wireNodeName,
+      );
     };
 
     ws.once("open", () => {
@@ -2412,6 +2631,7 @@ export class PeerLinkManager {
             JSON.stringify({
               t: "peer.auth",
               node: this.localNodeName,
+              nodeId: this.localNodeId,
               token: link.tokenSecret!,
             }),
           );
@@ -2443,14 +2663,26 @@ export class PeerLinkManager {
       consumeEarlyFrames();
       this.pendingDialSockets.delete(ws);
       if (attached || !this.isCurrentGeneration(link.node, gen)) return;
+      const closeDetail = reason.toString("utf8").trim();
+      const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
       const relayCloseMessage = describeRelayCloseReason(code, reason);
-      void this.markStatusBestEffort(link.node, gen, "disconnected", {
-        ...(relayCloseMessage ? { lastError: relayCloseMessage } : {}),
+      if (nonReconnectable) {
+        this.cancelReconnect(link.node);
+        this.outboundTargets.delete(link.node);
+      }
+      void this.markStatusBestEffort(link.node, gen, nonReconnectable ? "error" : "disconnected", {
+        ...(relayCloseMessage
+          ? { lastError: relayCloseMessage }
+          : nonReconnectable
+            ? { lastError: closeDetail || defaultCloseErrorForCode(code) }
+            : {}),
         resetRosterSync: true,
       }).then((updated) => {
         if (updated) this.notifyRosterChanged();
       });
-      this.scheduleReconnect(link.node, gen);
+      if (!nonReconnectable) {
+        this.scheduleReconnect(link.node, gen);
+      }
     });
   }
 
@@ -2462,6 +2694,7 @@ export class PeerLinkManager {
     ws: PeerSocket,
     direction: "inbound" | "outbound",
     claimedRemoteNode?: string,
+    wireNodeName?: string,
   ): void {
     attachSocketErrorGuard(ws);
     if (!this.allowTalkMode && mode === "talk") {
@@ -2485,12 +2718,13 @@ export class PeerLinkManager {
 
     const conn: ActivePeerConnection = {
       node,
+      wireNodeName: wireNodeName ?? claimedRemoteNode ?? node,
       generation,
       mode,
       approvalState,
       ws,
       direction,
-      remoteNodeId: claimedRemoteNode,
+      remoteNodeId: undefined,
       handshakeComplete: false,
       controlChain: Promise.resolve(),
       lastActivityAt: this.now(),
@@ -2501,10 +2735,11 @@ export class PeerLinkManager {
     this.active.set(node, conn);
 
     conn.pingTimer = setInterval(() => {
+      const currentLabel = conn.node;
       if (
         this.stopped ||
-        this.active.get(node) !== conn ||
-        !this.isCurrentGeneration(node, generation)
+        this.active.get(currentLabel) !== conn ||
+        !this.isCurrentGeneration(currentLabel, generation)
       ) {
         clearInterval(conn.pingTimer);
         return;
@@ -2519,7 +2754,8 @@ export class PeerLinkManager {
     }, this.pingIntervalMs);
 
     ws.on("message", (raw) => {
-      if (!this.isCurrentGeneration(node, generation) || this.active.get(node) !== conn) {
+      const currentLabel = conn.node;
+      if (!this.isCurrentGeneration(currentLabel, generation) || this.active.get(currentLabel) !== conn) {
         return;
       }
       conn.lastActivityAt = this.now();
@@ -2549,24 +2785,37 @@ export class PeerLinkManager {
     });
 
     ws.once("close", (code, reason) => {
-      const wasActive = this.active.get(node) === conn;
+      const currentLabel = conn.node;
+      const wasActive = this.active.get(currentLabel) === conn;
       if (wasActive) {
-        this.active.delete(node);
+        this.active.delete(currentLabel);
       }
-      this.cleanupConnectionState(conn, "peer link disconnected");
-      if (wasActive && !this.stopped && this.isCurrentGeneration(node, generation)) {
-        this.lastRosterDigestByPeer.delete(node);
+      this.cleanupConnectionState(conn, "peer link disconnected", {
+        clearSharedPresence: wasActive,
+      });
+      if (wasActive && !this.stopped && this.isCurrentGeneration(currentLabel, generation)) {
+        this.lastRosterDigestByPeer.delete(currentLabel);
+        const closeDetail = reason.toString("utf8").trim();
+        const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
         const relayCloseMessage = describeRelayCloseReason(code, reason);
-        void this.markStatusBestEffort(node, generation, "disconnected", {
-          ...(relayCloseMessage ? { lastError: relayCloseMessage } : {}),
+        if (nonReconnectable) {
+          this.cancelReconnect(currentLabel);
+          this.outboundTargets.delete(currentLabel);
+        }
+        void this.markStatusBestEffort(currentLabel, generation, nonReconnectable ? "error" : "disconnected", {
+          ...(relayCloseMessage
+            ? { lastError: relayCloseMessage }
+            : nonReconnectable
+              ? { lastError: closeDetail || defaultCloseErrorForCode(code) }
+              : {}),
           resetRosterSync: true,
         }).then((updated) => {
           // Remote agents stay in SQLite and project as `presence: "unreachable"`.
           if (updated) this.notifyRosterChanged();
         });
-        const target = this.outboundTargets.get(node);
-        if (direction === "outbound" && target && target.generation === generation) {
-          this.scheduleReconnect(node, generation);
+        const target = this.outboundTargets.get(currentLabel);
+        if (!nonReconnectable && direction === "outbound" && target && target.generation === generation) {
+          this.scheduleReconnect(currentLabel, generation);
         }
       }
     });
@@ -2576,6 +2825,7 @@ export class PeerLinkManager {
         t: "peer.hello",
         version: PEER_PROTOCOL_VERSION,
         node: this.localNodeName,
+        nodeId: this.localNodeId,
         ownerName: this.localOwnerName,
         fingerprint: this.localFingerprint,
         capabilities: [...DEFAULT_PEER_CAPABILITIES],
@@ -2608,14 +2858,17 @@ export class PeerLinkManager {
           void closeWebSocketQuietly(conn.ws, 1008, "unexpected peer.hello on outbound link");
           return;
         }
-        // Strict configured peer identity binding across authenticated pairing & negotiated node.
-        if (frame.node !== conn.node) {
+        // Strict configured peer identity binding across authenticated pairing & negotiated wire node.
+        const expectedWireNode = conn.wireNodeName ?? conn.node;
+        if (frame.node !== expectedWireNode) {
           void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
           return;
         }
-        conn.remoteNodeId = frame.node;
-        conn.handshakeComplete = true;
         const db = await this.getDb();
+        if (!(await this.verifyAndPinRemoteNodeId(db, conn, frame.nodeId))) {
+          return;
+        }
+        conn.handshakeComplete = true;
         if (frame.ownerName || frame.fingerprint) {
           await setPeerLinkMetadata(db, conn.node, {
             ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
@@ -2628,6 +2881,7 @@ export class PeerLinkManager {
           t: "peer.welcome",
           version: PEER_PROTOCOL_VERSION,
           node: this.localNodeName,
+          nodeId: this.localNodeId,
           ownerName: this.localOwnerName,
           fingerprint: this.localFingerprint,
           approvalState: conn.approvalState,
@@ -2635,7 +2889,6 @@ export class PeerLinkManager {
         });
         // Keep `roster_synced = 0` until the current connection commits a fresh snapshot.
         await this.markStatusBestEffort(conn.node, conn.generation, "connected", {
-          remoteNodeId: frame.node,
           lastError: null,
           resetRosterSync: true,
         });
@@ -2661,16 +2914,19 @@ export class PeerLinkManager {
           void closeWebSocketQuietly(conn.ws, 1008, "peer.welcome is host-originated only");
           return;
         }
-        if (frame.node !== conn.node) {
+        const expectedWireNode = conn.wireNodeName ?? conn.node;
+        if (frame.node !== expectedWireNode) {
           void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
           return;
         }
-        conn.remoteNodeId = frame.node;
+        const db = await this.getDb();
+        if (!(await this.verifyAndPinRemoteNodeId(db, conn, frame.nodeId))) {
+          return;
+        }
         conn.handshakeComplete = true;
         this.reconnectAttempts.delete(conn.node);
         const nextApproval = frame.approvalState ?? conn.approvalState;
         conn.approvalState = nextApproval;
-        const db = await this.getDb();
         await setPeerLinkMetadata(db, conn.node, {
           ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
           ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
@@ -2680,7 +2936,6 @@ export class PeerLinkManager {
         });
         // Keep `roster_synced = 0` until the current connection commits a fresh snapshot.
         await this.markStatusBestEffort(conn.node, conn.generation, "connected", {
-          remoteNodeId: frame.node,
           lastError: null,
           resetRosterSync: true,
         });
@@ -2743,7 +2998,8 @@ export class PeerLinkManager {
       }
       case "roster.snapshot": {
         if (!conn.handshakeComplete) return;
-        if (frame.node !== conn.node) {
+        const expectedWireNode = conn.wireNodeName ?? conn.node;
+        if (frame.node !== expectedWireNode) {
           void closeWebSocketQuietly(conn.ws, 1008, "roster snapshot node mismatch");
           return;
         }
@@ -2791,6 +3047,7 @@ export class PeerLinkManager {
         try {
           const result = await handler(frame.params, {
             peerNode: conn.node,
+            wireNodeName: conn.wireNodeName ?? conn.node,
             linkGeneration: conn.generation,
             linkMode: conn.mode,
           });
@@ -2878,6 +3135,7 @@ export class PeerLinkManager {
         void Promise.resolve(
           handler(frame.params, {
             peerNode: conn.node,
+            wireNodeName: conn.wireNodeName ?? conn.node,
             linkGeneration: conn.generation,
             linkMode: conn.mode,
             streamId: frame.streamId,
@@ -2909,20 +3167,159 @@ export class PeerLinkManager {
       }
       case "bus.deliver": {
         if (!conn.handshakeComplete || conn.approvalState !== "approved") return;
+        const wireName = conn.wireNodeName ?? conn.node;
+        const normalizedOriginNode = frame.originNode === wireName ? conn.node : frame.originNode;
+        const normalizedVia = frame.via.map((entry) => (entry === wireName ? conn.node : entry));
         // Loop guard: reject any frame that already traversed this node.
-        if (frame.via.includes(this.localNodeName) || frame.originNode === this.localNodeName) {
+        if (
+          normalizedVia.includes(this.localNodeName) ||
+          normalizedOriginNode === this.localNodeName
+        ) {
           return;
         }
         if (this.busHandler && this.isCurrentGeneration(conn.node, conn.generation)) {
-          await this.busHandler(frame, {
-            peerNode: conn.node,
-            linkGeneration: conn.generation,
-            linkMode: conn.mode,
-          });
+          await this.busHandler(
+            {
+              ...frame,
+              originNode: normalizedOriginNode,
+              via: normalizedVia,
+            },
+            {
+              peerNode: conn.node,
+              wireNodeName: wireName,
+              linkGeneration: conn.generation,
+              linkMode: conn.mode,
+            },
+          );
         }
         return;
       }
     }
+  }
+
+  private async verifyAndPinRemoteNodeId(
+    db: Client,
+    conn: ActivePeerConnection,
+    frameNodeId: string | undefined,
+  ): Promise<boolean> {
+    if (frameNodeId !== undefined && frameNodeId === this.localNodeId) {
+      await this.failClosedIdentityError(
+        conn,
+        4409,
+        "node_id_conflict",
+        `node_id_conflict: remote peer presented this node's own nodeId (${frameNodeId})`,
+      );
+      return false;
+    }
+
+    const persisted = await getPeerLink(db, conn.node);
+    if (
+      this.stopped ||
+      this.active.get(conn.node) !== conn ||
+      !this.isCurrentGeneration(conn.node, conn.generation)
+    ) {
+      return false;
+    }
+    if (!persisted || persisted.generation !== conn.generation) {
+      this.active.delete(conn.node);
+      this.cleanupConnectionState(conn, "link superseded");
+      void closeWebSocketQuietly(conn.ws, 1008, "link superseded");
+      return false;
+    }
+
+    const pinnedNodeId = persisted.remoteNodeId?.trim().toLowerCase();
+    if (pinnedNodeId) {
+      if (!frameNodeId || frameNodeId !== pinnedNodeId) {
+        const lastError = frameNodeId
+          ? `node_id_mismatch: expected ${pinnedNodeId}, got ${frameNodeId}`
+          : `node_id_mismatch: peer omitted nodeId (expected ${pinnedNodeId})`;
+        await this.failClosedIdentityError(conn, 4403, "node_id_mismatch", lastError);
+        return false;
+      }
+      conn.remoteNodeId = pinnedNodeId;
+      return true;
+    }
+
+    if (!frameNodeId) {
+      // Legacy peer without nodeId on an unpinned link: allow compatibility mode.
+      conn.remoteNodeId = undefined;
+      return true;
+    }
+
+    try {
+      const pinned = await pinPeerRemoteNodeId(db, {
+        node: conn.node,
+        remoteNodeId: frameNodeId,
+        expectedGeneration: conn.generation,
+        now: this.now(),
+      });
+      if (
+        this.stopped ||
+        this.active.get(conn.node) !== conn ||
+        !this.isCurrentGeneration(conn.node, conn.generation)
+      ) {
+        return false;
+      }
+      if (!pinned) {
+        this.active.delete(conn.node);
+        this.cleanupConnectionState(conn, "link superseded");
+        void closeWebSocketQuietly(conn.ws, 1008, "link superseded");
+        return false;
+      }
+      conn.remoteNodeId = frameNodeId;
+      const target = this.outboundTargets.get(conn.node);
+      if (target && target.generation === conn.generation) {
+        target.remoteNodeId = frameNodeId;
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof PeerNodeIdConflictError) {
+        await this.failClosedIdentityError(
+          conn,
+          4409,
+          "node_id_conflict",
+          `node_id_conflict: ${error.message}`,
+        );
+        return false;
+      }
+      if (error instanceof PeerNodeIdMismatchError) {
+        await this.failClosedIdentityError(
+          conn,
+          4403,
+          "node_id_mismatch",
+          `node_id_mismatch: ${error.message}`,
+        );
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  private async failClosedIdentityError(
+    conn: ActivePeerConnection,
+    closeCode: number,
+    closeReason: string,
+    lastError: string,
+  ): Promise<void> {
+    const ownsActiveLink =
+      !this.stopped &&
+      this.active.get(conn.node) === conn &&
+      this.isCurrentGeneration(conn.node, conn.generation);
+    if (!ownsActiveLink) {
+      this.cleanupConnectionState(conn, lastError, { clearSharedPresence: false });
+      void closeWebSocketQuietly(conn.ws, closeCode, closeReason);
+      return;
+    }
+    this.cleanupConnectionState(conn, lastError, { clearSharedPresence: true });
+    this.active.delete(conn.node);
+    this.cancelReconnect(conn.node);
+    this.outboundTargets.delete(conn.node);
+    await this.markStatusBestEffort(conn.node, conn.generation, "error", {
+      lastError,
+      resetRosterSync: true,
+    });
+    this.notifyRosterChanged();
+    void closeWebSocketQuietly(conn.ws, closeCode, closeReason);
   }
 
   private async pushLocalRosterTo(conn: ActivePeerConnection): Promise<void> {
@@ -2996,7 +3393,11 @@ export class PeerLinkManager {
     this.reconnectAttempts.delete(node);
   }
 
-  private cleanupConnectionState(conn: ActivePeerConnection, reason: string): void {
+  private cleanupConnectionState(
+    conn: ActivePeerConnection,
+    reason: string,
+    options: { clearSharedPresence?: boolean } = {},
+  ): void {
     if (conn.pingTimer) {
       clearInterval(conn.pingTimer);
       conn.pingTimer = undefined;
@@ -3013,6 +3414,9 @@ export class PeerLinkManager {
     for (const [id, abort] of conn.inboundStreams.entries()) {
       conn.inboundStreams.delete(id);
       abort.abort();
+    }
+    if (options.clearSharedPresence === false) {
+      return;
     }
     let clearedPresence = false;
     for (const [key, entry] of [...this.activePresence.entries()]) {
@@ -3262,9 +3666,32 @@ function parseUpgradeHttpStatus(error: Error): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+function isNonReconnectablePeerClose(code: number, detail: string): boolean {
+  if (code === 4403) return true;
+  if (
+    code === 4409 &&
+    (detail === "node_id_conflict" ||
+      detail.startsWith("node_id_conflict:") ||
+      detail.startsWith("node_name_conflict:"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function defaultCloseErrorForCode(code: number): string {
+  return code === 4403 ? "node_id_mismatch" : "node_id_conflict";
+}
+
 function describeRelayCloseReason(code: number, reason: Buffer): string | undefined {
   const detail = reason.toString("utf8").trim();
-  if (detail.startsWith("node_name_conflict:")) {
+  if (
+    detail === "node_id_mismatch" ||
+    detail.startsWith("node_id_mismatch:") ||
+    detail === "node_id_conflict" ||
+    detail.startsWith("node_id_conflict:") ||
+    detail.startsWith("node_name_conflict:")
+  ) {
     return detail;
   }
   switch (code) {

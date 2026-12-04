@@ -126,6 +126,7 @@ async function createOwnerNode(
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
+    nexusHome: folder,
     localOwnerName: () => ownerName,
     changeBus,
     reconnectInitialMs: 50,
@@ -963,6 +964,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
     const restartedDesk = new PeerLinkManager({
       db: () => desk.db,
       localNodeName: "desk",
+      localNodeId: desk.manager.localNodeId,
       localOwnerName: () => "Earl",
       changeBus: desk.changeBus,
       reconnectInitialMs: 50,
@@ -971,6 +973,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
     const restartedBox2 = new PeerLinkManager({
       db: () => box2.db,
       localNodeName: "box2",
+      localNodeId: box2.manager.localNodeId,
       localOwnerName: () => "Earl",
       changeBus: box2.changeBus,
       reconnectInitialMs: 50,

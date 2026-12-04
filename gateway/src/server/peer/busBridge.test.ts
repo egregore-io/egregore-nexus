@@ -21,7 +21,7 @@ import {
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
-import { PeerBusBridge } from "./busBridge";
+import { PEER_BUS_RPC_METHODS, PeerBusBridge } from "./busBridge";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
 
@@ -88,6 +88,7 @@ async function createBusNode(
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
+    nexusHome: folder,
     ...(options.allowTalkMode !== undefined ? { allowTalkMode: options.allowTalkMode } : {}),
     changeBus: bus,
     reconnectInitialMs: 60,
@@ -1545,5 +1546,458 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       routerDepsFor(desk),
     );
     expect(offlineRestRes.status).toBe(503);
+  });
+
+  it("R1: historical human/operator DM and daemon implicit replies stay bound to peer A across rename + retired-label reuse attempt with zero delivery to B", async () => {
+    const earl = await createBusNode("earl", "Earl", { allowTalkMode: true });
+    const milanA = await createBusNode("milan", "MilanOwnerA", { allowTalkMode: true });
+    const milanB = await createBusNode("milan", "MilanOwnerB", { allowTalkMode: true });
+    expect(milanA.manager.localNodeId).not.toBe(milanB.manager.localNodeId);
+
+    await seedLocalAgent(earl.db, { agentId: "a_earl_ada", name: "ada" });
+
+    // Connect peer A ("milan") as owner link to earl.
+    await earl.manager.createInboundLink("milan", "nxlink_r1_peer_a_owner_123456", "owner");
+    await milanA.manager.addOutboundLink(
+      "earl",
+      earl.url,
+      "nxlink_r1_peer_a_owner_123456",
+      "owner",
+    );
+    await waitFor(
+      () => earl.manager.isPeerConnected("milan") && milanA.manager.isPeerConnected("earl"),
+    );
+    await earl.manager.syncLocalRosterNow(true);
+    await milanA.manager.syncLocalRosterNow(true);
+
+    // 1. Peer A's human operator (no agentId) sends a DM to earl's operator AND a DM to local agent `ada`.
+    const sendOpRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { to: { verb: "dm", name: "Earl@earl" }, body: "from-A-to-operator" },
+      },
+      routerDepsFor(milanA),
+    );
+    expect(sendOpRes.status).toBe(201);
+
+    const sendAgRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("operator"),
+        body: { to: { verb: "dm", name: "ada@earl" }, body: "from-A-to-ada" },
+      },
+      routerDepsFor(milanA),
+    );
+    expect(sendAgRes.status).toBe(201);
+
+    const parentHumanRow = (
+      await earl.db.execute(
+        "SELECT message_id, from_name, from_agent_id FROM bus_messages WHERE body = 'from-A-to-operator' LIMIT 1",
+      )
+    ).rows[0]!;
+    const parentHumanMsgId = String(parentHumanRow.message_id);
+    expect(parentHumanRow.from_name).toBe("operator@milan");
+    expect(parentHumanRow.from_agent_id).toBeNull();
+
+    const parentAgentRow = (
+      await earl.db.execute(
+        "SELECT message_id, from_name FROM bus_messages WHERE body = 'from-A-to-ada' LIMIT 1",
+      )
+    ).rows[0]!;
+    const parentAgentMsgId = String(parentAgentRow.message_id);
+    expect(parentAgentRow.from_name).toBe("operator@milan");
+
+    // 2. Rename peer A from "milan" -> "milan-laptop" on earl.
+    const renameRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/milan/rename",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: { label: "milan-laptop" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(renameRes.status).toBe(200);
+
+    // 3. Distinct peer B tries to claim retired label "milan":
+    //    - Explicit add for "milan" fails closed 409 node_name_conflict.
+    const explicitAddB = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: {
+          node: "milan",
+          url: milanB.url,
+          token: "nxlink_r1_peer_b_explicit_12345",
+          mode: "owner",
+        },
+      },
+      routerDepsFor(earl),
+    );
+    expect(explicitAddB.status).toBe(409);
+    expect(explicitAddB.body).toMatchObject({ error: { code: "node_name_conflict" } });
+
+    //    - Owner invite from peer B (wire name "milan") auto-disambiguates to "milan-2" (NEVER "milan").
+    const invB = await milanB.manager.createInvite({
+      node: "earl",
+      mode: "owner",
+      publicUrl: milanB.url,
+    });
+    const acceptedB = await earl.manager.acceptInvite({ inviteCode: invB.inviteCode });
+    expect(acceptedB.link.node).toBe("milan-2");
+    expect(acceptedB.link.wireNodeName).toBe("milan");
+    await waitFor(
+      () => earl.manager.isPeerConnected("milan-2") && milanB.manager.isPeerConnected("earl"),
+    );
+
+    // 4. Local operator explicitly replies to A's pre-rename human/no-agent-ID DM -> goes to A ("milan-laptop"), ZERO to B!
+    const replyHumanRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: {
+          to: { verb: "reply", messageId: parentHumanMsgId },
+          body: "reply-to-A-human",
+        },
+      },
+      routerDepsFor(earl),
+    );
+    expect(replyHumanRes.status).toBe(201);
+    expect(
+      (await milanA.db.execute("SELECT body FROM bus_messages WHERE body = 'reply-to-A-human'"))
+        .rows,
+    ).toHaveLength(1);
+    expect(
+      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'reply-to-A-human'"))
+        .rows,
+    ).toHaveLength(0);
+
+    // 5. Local agent `ada` sends implicit daemon reply (`to: { verb: "reply" }`) whose daemon
+    //    `reply_contexts` still holds `from_name = "operator@milan"` -> goes to A, ZERO to B!
+    const adaCaller: GatewayCallerIdentity = {
+      id: "a_earl_ada",
+      agentId: "a_earl_ada",
+      name: "ada",
+      project: "default",
+      kind: Kind.Agent,
+      locality: Locality.Local,
+      tier: Tier.Agent,
+      sessionId: "s_a_earl_ada",
+      runtimeId: "rt_a_earl_ada",
+      credentialFacet: "local",
+    };
+    const implicitRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: adaCaller,
+        body: { to: { verb: "reply" }, body: "implicit-reply-to-A" },
+      },
+      {
+        ...routerDepsFor(earl),
+        resolveReplyTarget: async () => ({
+          kind: "dm",
+          toName: "operator@milan",
+          messageId: parentAgentMsgId,
+        }),
+      },
+    );
+    expect(implicitRes.status).toBe(201);
+    expect(
+      (await milanA.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-reply-to-A'"))
+        .rows,
+    ).toHaveLength(1);
+    expect(
+      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-reply-to-A'"))
+        .rows,
+    ).toHaveLength(0);
+
+    // 6. Implicit daemon reply even without projected `messageId` still fences via retired-label witness -> A, ZERO to B!
+    const implicitNoIdRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: adaCaller,
+        body: { to: { verb: "reply" }, body: "implicit-no-id-to-A" },
+      },
+      {
+        ...routerDepsFor(earl),
+        resolveReplyTarget: async () => ({
+          kind: "dm",
+          toName: "operator@milan",
+        }),
+      },
+    );
+    expect(implicitNoIdRes.status).toBe(201);
+    expect(
+      (await milanA.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-no-id-to-A'"))
+        .rows,
+    ).toHaveLength(1);
+    expect(
+      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-no-id-to-A'"))
+        .rows,
+    ).toHaveLength(0);
+
+    // 7. Even if a rogue/legacy row were manually forced under "milan" with a different link_id,
+    //    immutable witness on `parentHumanMsgId` refuses 409 with zero delivery to B!
+    await earl.manager.removeLink("milan-laptop");
+    await earl.db.execute({
+      sql: `INSERT INTO peer_links
+            (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name,
+             fingerprint, generation, token_hash, status, roster_synced, roster_revision,
+             remote_node_id, created_at, updated_at)
+            VALUES ('milan', 'lnk_rogue_b', 'milan', NULL, 'inbound', 'owner', 'approved', 'MilanOwnerB',
+                    'fp_b', 1, '0000', 'connected', 1, 1, '44444444-4444-4444-8444-444444444444', 1, 1)`,
+      args: [],
+    });
+    const refusedAfterDelete = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: {
+          to: { verb: "reply", messageId: parentHumanMsgId },
+          body: "must-not-reach-rogue-milan",
+        },
+      },
+      routerDepsFor(earl),
+    );
+    expect(refusedAfterDelete.status).toBe(409);
+    expect(refusedAfterDelete.body).toMatchObject({ error: { code: "dm_recipient_mismatch" } });
+    expect(
+      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'must-not-reach-rogue-milan'"))
+        .rows,
+    ).toHaveLength(0);
+  });
+
+  it("R2: retried inbound DM (operator sink + agent DM) and shared-thread delivery after rename produce one effect and stable receipt across restart", async () => {
+    const earl = await createBusNode("earl", "Earl");
+    const milan = await createBusNode("milan", "MilanOwner");
+    await seedLocalAgent(earl.db, { agentId: "a_earl_ada", name: "ada" });
+
+    // Wrap earl.commands.submit to assert caller.principalId + idempotencyKey scoping matches gateway_ingress.
+    const scopedIdempotency = new Map<string, string>();
+    const recordedCalls: Array<{
+      idempotencyKey?: string;
+      principalId?: string;
+      sessionId?: string;
+    }> = [];
+    const innerCommands = earl.commands;
+    const scopedCommands: CommandIntentSender = {
+      async submit<T = unknown>(
+        kind: string,
+        req: unknown,
+        caller?: GatewayCallerIdentity,
+        opts?: { idempotencyKey?: string },
+      ): Promise<T> {
+        const p = (req ?? {}) as { idempotencyKey?: string };
+        const idemKey = opts?.idempotencyKey ?? p.idempotencyKey;
+        recordedCalls.push({
+          idempotencyKey: idemKey,
+          principalId: caller?.principalId,
+          sessionId: caller?.sessionId,
+        });
+        if (idemKey) {
+          const scopeKey = `${kind}:${caller?.principalId ?? caller?.name ?? ""}:${idemKey}`;
+          const existingId = scopedIdempotency.get(scopeKey);
+          if (existingId) {
+            return { messageId: existingId } as T;
+          }
+          const res = (await innerCommands.submit<T>(kind, req, caller, opts)) as {
+            messageId?: string;
+          };
+          if (res?.messageId) {
+            scopedIdempotency.set(scopeKey, res.messageId);
+          }
+          return res as T;
+        }
+        return innerCommands.submit<T>(kind, req, caller, opts);
+      },
+    };
+    const bridgeV1 = new PeerBusBridge({
+      manager: earl.manager,
+      db: () => earl.db,
+      commands: scopedCommands,
+      changeBus: earl.bus,
+      localOperatorName: () => earl.operatorName,
+    });
+    bridgeV1.register();
+
+    await earl.manager.createInboundLink("milan", "nxlink_r2_idempotent_rename_1234", "owner");
+    await milan.manager.addOutboundLink(
+      "earl",
+      earl.url,
+      "nxlink_r2_idempotent_rename_1234",
+      "owner",
+    );
+    await waitFor(
+      () => earl.manager.isPeerConnected("milan") && milan.manager.isPeerConnected("earl"),
+    );
+    await earl.manager.syncLocalRosterNow(true);
+    await milan.manager.syncLocalRosterNow(true);
+
+    // Share thread "ops" from earl -> milan.
+    await earl.commands.submit(
+      COMMAND_KINDS.threadCreate,
+      { name: "ops" },
+      humanCaller("Earl"),
+    );
+    const shareRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/milan/threads",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: { thread: "ops" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(shareRes.status).toBe(201);
+    const opsShare = (
+      await earl.db.execute(
+        "SELECT thread_id, remote_thread_id FROM peer_shared_threads WHERE thread_name = 'ops' AND node_name = 'milan' LIMIT 1",
+      )
+    ).rows[0]!;
+
+    // 1. Initial deliveries BEFORE rename (operator DM, agent DM, shared thread).
+    const opPayload = {
+      deliveryId: "d_op_retry_1",
+      originNode: "milan",
+      via: ["milan"],
+      to: "Earl",
+      targetKind: "operator",
+      from: "operator@milan",
+      fromKind: "human",
+      body: "r2-op-msg",
+      mention: [],
+      createdAt: 1000,
+    };
+    const agPayload = {
+      deliveryId: "d_ag_retry_1",
+      originNode: "milan",
+      via: ["milan"],
+      to: "ada",
+      toAgentId: "a_earl_ada",
+      from: "operator@milan",
+      fromKind: "human",
+      body: "r2-ag-msg",
+      mention: [],
+      createdAt: 1001,
+    };
+    const thPayload = {
+      deliveryId: "d_th_retry_1",
+      originNode: "milan",
+      via: ["milan"],
+      thread: "ops",
+      originThreadId: String(opsShare.remote_thread_id),
+      expectedRemoteThreadId: String(opsShare.thread_id),
+      from: "operator@milan",
+      fromKind: "human",
+      body: "r2-th-msg",
+      mention: [],
+    };
+
+    const opAck1 = await milan.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "earl",
+      PEER_BUS_RPC_METHODS.dmSend,
+      opPayload,
+    );
+    const agAck1 = await milan.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "earl",
+      PEER_BUS_RPC_METHODS.dmSend,
+      agPayload,
+    );
+    const thAck1 = await milan.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "earl",
+      PEER_BUS_RPC_METHODS.threadDeliver,
+      thPayload,
+    );
+
+    expect(recordedCalls).toHaveLength(2);
+    const firstAgCall = recordedCalls[0]!;
+    const firstThCall = recordedCalls[1]!;
+
+    // 2. Rename "milan" -> "milan-laptop" on earl, and simulate Gateway restart with a fresh
+    //    PeerBusBridge (empty in-memory `seenInbound` cache).
+    const renameRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/milan/rename",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: { label: "milan-laptop" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(renameRes.status).toBe(200);
+
+    const bridgeAfterRestart = new PeerBusBridge({
+      manager: earl.manager,
+      db: () => earl.db,
+      commands: scopedCommands,
+      changeBus: earl.bus,
+      localOperatorName: () => earl.operatorName,
+    });
+    bridgeAfterRestart.register();
+
+    // 3. Retry the exact same authenticated wire frames / deliveryIds after rename.
+    const opAck2 = await milan.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "earl",
+      PEER_BUS_RPC_METHODS.dmSend,
+      opPayload,
+    );
+    const agAck2 = await milan.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "earl",
+      PEER_BUS_RPC_METHODS.dmSend,
+      agPayload,
+    );
+    const thAck2 = await milan.manager.callRpc<{ ok: boolean; messageId: string }>(
+      "earl",
+      PEER_BUS_RPC_METHODS.threadDeliver,
+      thPayload,
+    );
+
+    expect(opAck2.messageId).toBe(opAck1.messageId);
+    expect(agAck2.messageId).toBe(agAck1.messageId);
+    expect(thAck2.messageId).toBe(thAck1.messageId);
+
+    // Caller principalId/sessionId + idempotencyKey sent to command ingress MUST stay identical across rename!
+    expect(recordedCalls).toHaveLength(4);
+    expect(recordedCalls[2]).toEqual(firstAgCall);
+    expect(recordedCalls[3]).toEqual(firstThCall);
+
+    // Exactly ONE canonical message row each in bus_messages!
+    expect(
+      (await earl.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-op-msg'")).rows,
+    ).toHaveLength(1);
+    expect(
+      (await earl.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-ag-msg'")).rows,
+    ).toHaveLength(1);
+    expect(
+      (await earl.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-th-msg'")).rows,
+    ).toHaveLength(1);
   });
 });

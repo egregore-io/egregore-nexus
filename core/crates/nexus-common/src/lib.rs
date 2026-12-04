@@ -13,6 +13,7 @@ pub mod ids;
 pub mod input_receipt;
 pub mod log;
 pub mod mcp_hub;
+pub mod node_identity;
 pub mod presence;
 pub mod process_ids;
 pub mod provenance;
@@ -53,6 +54,10 @@ pub use mcp_hub::{
     MCP_HUB_DISCOVERY_FILE, MCP_HUB_ENTRY_NAME, MCP_HUB_STATE_SUBDIR, NEXUS_MCP_HUB_ALLOW_STUB_ENV,
     NEXUS_MCP_HUB_REQUIRED_ENV, NEXUS_MCP_SUPPRESSED_SERVERS_ENV, NEXUS_MCP_TOKEN_ENV,
     NEXUS_MCP_URL_ENV,
+};
+pub use node_identity::{
+    load_or_create_node_id, node_identity_path, parse_canonical_node_uuid, read_node_id,
+    NODE_IDENTITY_FILE, NODE_IDENTITY_VERSION,
 };
 pub use process_ids::{ProcessIdentity, ProcessIdentityProbe, RuntimeProcessIds};
 pub use provenance::{

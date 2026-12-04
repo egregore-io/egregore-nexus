@@ -292,7 +292,66 @@ pub async fn wait_for_active_turns(state: &AppState) {
 
 /// Claim and execute at most one pending command. Returns `true` when a row was claimed.
 pub async fn process_next(state: &AppState) -> Result<bool, NexusError> {
-    process_next_for_lane(state, WorkerLane::Any).await
+    process_next_for_lane_boxed(state, WorkerLane::Any).await
+}
+
+#[inline(never)]
+fn process_next_for_lane_boxed<'a>(
+    state: &'a AppState,
+    lane: WorkerLane,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, NexusError>> + Send + 'a>> {
+    Box::pin(process_next_for_lane(state, lane))
+}
+
+#[inline(never)]
+fn complete_claimed_row_boxed<'a>(
+    state: &'a AppState,
+    row: CommandIntentRow,
+    lane: WorkerLane,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ClaimedRowDisposition, NexusError>> + Send + 'a>,
+> {
+    Box::pin(complete_claimed_row(state, row, lane))
+}
+
+#[inline(never)]
+fn execute_prompt_attempt_boxed<'a>(
+    state: &'a AppState,
+    row: CommandIntentRow,
+    started_at: i64,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (
+                    PromptAttemptOutcome,
+                    Option<Arc<routing::PromptDeliveryEvents>>,
+                ),
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(execute_prompt_attempt(state, row, started_at))
+}
+
+#[inline(never)]
+fn execute_rpc_boxed<'a>(
+    state: &'a AppState,
+    row: CommandIntentRow,
+    attempt: Option<&'a PromptAttempt>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send + 'a>> {
+    Box::pin(execute_rpc(state, row, attempt))
+}
+
+#[inline(never)]
+fn route_request_for_prompt_attempt_boxed<'a>(
+    state: &'a AppState,
+    caller: Option<Caller>,
+    request: Request,
+    attempt: Option<&'a PromptAttempt>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = nexus_contracts::Response> + Send + 'a>> {
+    Box::pin(routing::route_request_for_prompt_attempt(
+        state, caller, request, attempt,
+    ))
 }
 
 async fn supervise_worker_lanes(state: AppState) {
@@ -398,7 +457,7 @@ impl Drop for LaneHandle {
 
 fn spawn_lane_task(state: AppState, lane: WorkerLane) -> JoinHandle<WorkerLane> {
     tokio::spawn(async move {
-        let result = AssertUnwindSafe(run_worker_loop(state, lane))
+        let result = AssertUnwindSafe(Box::pin(run_worker_loop(state, lane)))
             .catch_unwind()
             .await;
         match result {
@@ -469,7 +528,8 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
                 Ok(Some(session_id)) => {
                     if let Err(row) = actors.spawn(state.clone(), session_id, row) {
                         if let Err(err) =
-                            complete_claimed_row(&state, row, WorkerLane::HarnessPrompt).await
+                            complete_claimed_row_boxed(&state, row, WorkerLane::HarnessPrompt)
+                                .await
                         {
                             tracing::warn!(
                                 error = %err,
@@ -480,7 +540,7 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
                 }
                 Ok(None) => {
                     if let Err(err) =
-                        complete_claimed_row(&state, row, WorkerLane::HarnessPrompt).await
+                        complete_claimed_row_boxed(&state, row, WorkerLane::HarnessPrompt).await
                     {
                         tracing::warn!(
                             error = %err,
@@ -495,7 +555,7 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
                         "failed to resolve harness prompt target session"
                     );
                     if let Err(err) =
-                        complete_claimed_row(&state, row, WorkerLane::HarnessPrompt).await
+                        complete_claimed_row_boxed(&state, row, WorkerLane::HarnessPrompt).await
                     {
                         tracing::warn!(
                             error = %err,
@@ -577,7 +637,7 @@ impl PromptActorSet {
         }
         let actor_session_id = session_id.clone();
         let handle = tokio::spawn(async move {
-            run_harness_prompt_session_actor(state, actor_session_id, row).await;
+            Box::pin(run_harness_prompt_session_actor(state, actor_session_id, row)).await;
         });
         self.handles.insert(session_id, handle);
         Ok(())
@@ -712,7 +772,7 @@ async fn process_next_for_lane(state: &AppState, lane: WorkerLane) -> Result<boo
     let Some(row) = claim_next_for_lane(state, lane).await? else {
         return Ok(false);
     };
-    complete_claimed_row(state, row, lane).await?;
+    complete_claimed_row_boxed(state, row, lane).await?;
     Ok(true)
 }
 
@@ -906,7 +966,7 @@ async fn complete_claimed_row(
         }
         let mut disposition = ClaimedRowDisposition::Continue;
         let (outcome, tracked_delivery) =
-            execute_prompt_attempt(state, row.clone(), started_at).await;
+            execute_prompt_attempt_boxed(state, row.clone(), started_at).await;
         let settled_delivery_track = matches!(
             outcome,
             PromptAttemptOutcome::Completed(_) | PromptAttemptOutcome::AcceptedByTransport(_)
@@ -999,7 +1059,7 @@ async fn complete_claimed_row(
             return Ok(ClaimedRowDisposition::Continue);
         }
     }
-    match execute_rpc(state, row, None).await {
+    match execute_rpc_boxed(state, row, None).await {
         Ok(result) => {
             if let Some(claimed_at) = claimed_at {
                 if !repo
@@ -1103,7 +1163,7 @@ async fn execute(
     row: CommandIntentRow,
     attempt: Option<&PromptAttempt>,
 ) -> Result<Value, ContractError> {
-    execute_rpc(state, row, attempt)
+    execute_rpc_boxed(state, row, attempt)
         .await
         .map_err(|error| ContractError {
             code: error.code,
@@ -1204,7 +1264,7 @@ async fn execute_rpc(
             .into()
         });
     }
-    let response = routing::route_request_for_prompt_attempt(
+    let response = route_request_for_prompt_attempt_boxed(
         state,
         caller,
         Request {
@@ -2099,20 +2159,32 @@ fn is_gateway_local_bus_bridge_principal(row: &CommandIntentRow) -> bool {
 }
 
 /// Gateway-authenticated remote peer caller for cross-node session/bus operations.
-/// Strictly non-admin (`Tier::Agent`), `Locality::Trusted`, bound by `peer:*` session and
-/// principal identifiers, and restricted to the explicit border command allowlist.
+/// Strictly non-admin (`Tier::Agent`), `Locality::Trusted`, bound by matching `peer:<ns>:*`
+/// session and principal identifiers, and restricted to the explicit border command allowlist.
 fn is_gateway_delegated_peer_principal(row: &CommandIntentRow) -> bool {
-    is_gateway_delegated_peer_command(&row.kind) && row
+    let Some(_) = nexus_store::peer_caller::parse_qualified_peer_name(&row.caller_name) else {
+        return false;
+    };
+    let Some((session_ns, _)) = row
         .caller_session_id
         .as_deref()
-        .is_some_and(|session_id| session_id.starts_with("peer:") && session_id.len() > 5)
+        .and_then(nexus_store::peer_caller::parse_peer_identity)
+    else {
+        return false;
+    };
+    let Some((principal_ns, _)) = row
+        .caller_principal_id
+        .as_deref()
+        .and_then(nexus_store::peer_caller::parse_peer_identity)
+    else {
+        return false;
+    };
+    is_gateway_delegated_peer_command(&row.kind)
+        && row.project == "default"
+        && session_ns == principal_ns
         && row.caller_runtime_id == row.caller_session_id
         && row.caller_agent_id.is_none()
         && row.caller_client_key.is_none()
-        && row
-            .caller_principal_id
-            .as_deref()
-            .is_some_and(|principal_id| principal_id.starts_with("peer:") && principal_id.len() > 5)
         && matches!(
             row.caller_kind.as_deref(),
             Some(kind)

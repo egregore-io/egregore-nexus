@@ -75,6 +75,7 @@ async function createNode(
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
+    nexusHome: folder,
     ...(options.allowTalkMode !== undefined ? { allowTalkMode: options.allowTalkMode } : {}),
     changeBus: bus,
     reconnectInitialMs: 50,

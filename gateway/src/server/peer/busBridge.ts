@@ -26,8 +26,11 @@ import {
   getPeerDmDelivery,
   getPeerGrant,
   getPeerLink,
+  getPeerLinkByLinkId,
+  getPeerLinkByRemoteNodeId,
   getPeerSharedThread,
   getPriorSharedThread,
+  getRetiredPeerLabel,
   isPeerAuthorizedForAgent,
   isPeerAuthorizedForThread,
   listPeerGrants,
@@ -40,6 +43,7 @@ import {
   unshareThreadWithPeer,
   upsertPeerGrant,
   type PeerDmDeliveryRecord,
+  type PeerLinkRow,
   type PeerSharedThreadRow,
 } from "./store";
 
@@ -59,11 +63,21 @@ function isOperatorBindingMarker(value: string | undefined): boolean {
 
 export interface PeerMessageStamp {
   originNode: string;
+  originLinkId?: string;
+  originNodeId?: string;
+  peerLinkId?: string;
+  peerNodeId?: string;
   via: string[];
   deliveryId: string;
   remoteMessageId?: string;
   fromName?: string;
   fromAgentId?: string;
+}
+
+export interface PeerDmRouteWitness {
+  linkId?: string;
+  nodeId?: string;
+  originNode?: string;
 }
 
 export interface PeerThreadTargetsStamp {
@@ -674,10 +688,17 @@ export class PeerBusBridge {
     request: SendRequest,
     caller: GatewayCallerIdentity,
     idempotencyKey?: string,
+    options: { peerWitness?: PeerDmRouteWitness } = {},
   ): Promise<Ack | null> {
     if (request.to.verb !== "dm") return null;
     const db = await this.getDb();
-    const lookup = request.to.agentId ?? request.to.name;
+    const { effectiveRequest, pinnedLink } = await this.resolveWitnessedDmRequest(
+      db,
+      { ...request, to: request.to },
+      options.peerWitness,
+    );
+    if (effectiveRequest.to.verb !== "dm") return null;
+    const lookup = effectiveRequest.to.agentId ?? effectiveRequest.to.name;
     if (!lookup) return null;
 
     const callerKey = caller.agentId ?? caller.sessionId ?? caller.id ?? caller.name;
@@ -694,7 +715,7 @@ export class PeerBusBridge {
       ? await getPeerDmDelivery(db, this.manager.localNodeName, deliveryId)
       : undefined;
     if (existing) {
-      this.assertDmTargetMatchesBinding(request, existing, deliveryId);
+      this.assertDmTargetMatchesBinding(effectiveRequest, existing, deliveryId);
       if (existing.remoteMessageId) {
         await this.ensureOriginDmHistory(db, {
           localMessageId: existing.localMessageId,
@@ -704,8 +725,8 @@ export class PeerBusBridge {
           targetName: existing.targetName,
           targetAgentId: existing.targetAgentId,
           caller,
-          summary: request.summary,
-          body: request.body,
+          summary: effectiveRequest.summary,
+          body: effectiveRequest.body,
           createdAt: existing.createdAt,
         });
         return { messageId: existing.localMessageId };
@@ -713,9 +734,12 @@ export class PeerBusBridge {
     }
 
     let target: ResolvedRemoteMember | null = null;
-    if (request.to.agentId) {
-      const qualified = request.to.name ? parseQualifiedRemoteAddress(request.to.name) : null;
-      const projected = await findProjectedRemoteAgent(db, request.to.agentId, qualified?.node);
+    if (effectiveRequest.to.agentId) {
+      const qualified = effectiveRequest.to.name
+        ? parseQualifiedRemoteAddress(effectiveRequest.to.name)
+        : null;
+      const lookupNode = pinnedLink?.node ?? qualified?.node;
+      const projected = await findProjectedRemoteAgent(db, effectiveRequest.to.agentId, lookupNode);
       if (projected) {
         target = {
           node: projected.node,
@@ -737,17 +761,17 @@ export class PeerBusBridge {
         // An explicit agentId must NEVER fall back to resolving `request.to.name` (which could
         // retarget a stale ID onto a same-name replacement). Refuse remote-qualified names
         // immediately, and let local-only IDs fall through to exact local ID resolution.
-        if (qualified && qualified.node !== this.manager.localNodeName) {
+        if (pinnedLink || (qualified && qualified.node !== this.manager.localNodeName)) {
           throw new PeerLinkError(
             "dm_target_not_found",
-            `remote agentId ${request.to.agentId} was not found; refusing name fallback`,
+            `remote agentId ${effectiveRequest.to.agentId} was not found; refusing name fallback`,
             404,
           );
         }
         return null;
       }
-    } else if (request.to.name) {
-      target = await this.resolveRemoteMember(request.to.name);
+    } else if (effectiveRequest.to.name) {
+      target = await this.resolveRemoteMember(effectiveRequest.to.name);
       if (target && !target.agentId && existing) {
         target = {
           ...target,
@@ -765,12 +789,26 @@ export class PeerBusBridge {
     if (!peerLink) {
       throw new PeerLinkError("not_found", `unknown peer node: ${target.node}`, 404);
     }
+    if (pinnedLink) {
+      if (
+        peerLink.linkId !== pinnedLink.linkId ||
+        (pinnedLink.remoteNodeId &&
+          peerLink.remoteNodeId &&
+          peerLink.remoteNodeId !== pinnedLink.remoteNodeId)
+      ) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `reply target link ${pinnedLink.linkId} does not match ${peerLink.node} (${peerLink.linkId})`,
+          409,
+        );
+      }
+    }
 
     if (existing) {
       if (
         existing.peerNode !== target.node ||
         existing.targetName.toLowerCase() !== target.remoteName.toLowerCase() ||
-        (request.to.agentId && existing.targetAgentId !== request.to.agentId)
+        (effectiveRequest.to.agentId && existing.targetAgentId !== effectiveRequest.to.agentId)
       ) {
         throw new PeerLinkError(
           "dm_recipient_mismatch",
@@ -791,7 +829,7 @@ export class PeerBusBridge {
     const knownPeerOwner = peerLink.ownerName?.trim().toLowerCase();
     const isOperatorTarget =
       peerLink.mode === "owner" &&
-      !request.to.agentId &&
+      !effectiveRequest.to.agentId &&
       !target.agentId &&
       (normalizedTargetName === "operator" ||
         (Boolean(knownPeerOwner) && normalizedTargetName === knownPeerOwner));
@@ -833,7 +871,7 @@ export class PeerBusBridge {
     if (
       bound.peerNode !== target.node ||
       bound.targetName.toLowerCase() !== target.remoteName.toLowerCase() ||
-      (request.to.agentId && bound.targetAgentId !== request.to.agentId)
+      (effectiveRequest.to.agentId && bound.targetAgentId !== effectiveRequest.to.agentId)
     ) {
       throw new PeerLinkError(
         "dm_recipient_mismatch",
@@ -847,11 +885,13 @@ export class PeerBusBridge {
         deliveryId,
         remoteMessageId: bound.remoteMessageId,
         peerNode: bound.peerNode,
+        peerLinkId: peerLink.linkId,
+        peerNodeId: peerLink.remoteNodeId,
         targetName: bound.targetName,
         targetAgentId: bound.targetAgentId,
         caller,
-        summary: request.summary,
-        body: request.body,
+        summary: effectiveRequest.summary,
+        body: effectiveRequest.body,
         createdAt: bound.createdAt,
       });
       return { messageId: bound.localMessageId };
@@ -892,9 +932,9 @@ export class PeerBusBridge {
         fromQualified,
         fromKind: caller.kind === Kind.Agent ? "agent" : "human",
         ...(caller.agentId ? { fromAgentId: caller.agentId } : {}),
-        ...(request.summary !== undefined ? { summary: request.summary } : {}),
-        body: request.body,
-        mention: request.mention ?? [],
+        ...(effectiveRequest.summary !== undefined ? { summary: effectiveRequest.summary } : {}),
+        body: effectiveRequest.body,
+        mention: effectiveRequest.mention ?? [],
         createdAt,
       },
     );
@@ -915,11 +955,13 @@ export class PeerBusBridge {
       deliveryId,
       remoteMessageId: confirmedRemoteId,
       peerNode: target.node,
+      peerLinkId: peerLink.linkId,
+      peerNodeId: peerLink.remoteNodeId,
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       caller,
-      summary: request.summary,
-      body: request.body,
+      summary: effectiveRequest.summary,
+      body: effectiveRequest.body,
       createdAt,
     });
     this.seenOutboundDm.set(bound.localMessageId, bound.localMessageId);
@@ -934,6 +976,103 @@ export class PeerBusBridge {
     }
 
     return { messageId: bound.localMessageId };
+  }
+
+  private async resolveWitnessedDmRequest(
+    db: Client,
+    request: SendRequest & { to: Extract<SendRequest["to"], { verb: "dm" }> },
+    peerWitness?: PeerDmRouteWitness,
+  ): Promise<{
+    effectiveRequest: SendRequest & { to: Extract<SendRequest["to"], { verb: "dm" }> };
+    pinnedLink?: PeerLinkRow;
+  }> {
+    const qualified = request.to.name ? parseQualifiedRemoteAddress(request.to.name) : null;
+    if (peerWitness?.linkId || peerWitness?.nodeId) {
+      let pinnedLink = peerWitness.linkId
+        ? await getPeerLinkByLinkId(db, peerWitness.linkId)
+        : undefined;
+      if (!pinnedLink && !peerWitness.linkId && peerWitness.nodeId) {
+        pinnedLink = await getPeerLinkByRemoteNodeId(db, peerWitness.nodeId);
+      }
+      if (!pinnedLink) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          "reply target peer link no longer exists; refusing fallback to current label",
+          409,
+        );
+      }
+      if (peerWitness.linkId && pinnedLink.linkId !== peerWitness.linkId) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `reply target link ${peerWitness.linkId} does not match ${pinnedLink.linkId}`,
+          409,
+        );
+      }
+      if (
+        peerWitness.nodeId &&
+        pinnedLink.remoteNodeId &&
+        pinnedLink.remoteNodeId !== peerWitness.nodeId
+      ) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `reply target peer nodeId ${peerWitness.nodeId} does not match ${pinnedLink.remoteNodeId}`,
+          409,
+        );
+      }
+      const effectiveRequest: SendRequest & { to: Extract<SendRequest["to"], { verb: "dm" }> } = qualified
+        ? {
+            ...request,
+            to: {
+              ...request.to,
+              name: formatQualifiedRemoteName(qualified.name, pinnedLink.node),
+            },
+          }
+        : request;
+      return { effectiveRequest, pinnedLink };
+    }
+
+    const nodeCandidate =
+      qualified && qualified.node !== this.manager.localNodeName
+        ? qualified.node
+        : peerWitness?.originNode;
+    if (nodeCandidate && nodeCandidate !== this.manager.localNodeName) {
+      const retired = await getRetiredPeerLabel(db, nodeCandidate);
+      if (retired) {
+        const directLink = await getPeerLink(db, nodeCandidate);
+        if (directLink && directLink.linkId !== retired.linkId) {
+          throw new PeerLinkError(
+            "dm_recipient_mismatch",
+            `peer label ${nodeCandidate} was retired by link ${retired.linkId} and cannot route to ${directLink.linkId}`,
+            409,
+          );
+        }
+        const originalLink = await getPeerLinkByLinkId(db, retired.linkId);
+        if (
+          !originalLink ||
+          (retired.remoteNodeId &&
+            originalLink.remoteNodeId &&
+            originalLink.remoteNodeId !== retired.remoteNodeId)
+        ) {
+          throw new PeerLinkError(
+            "dm_recipient_mismatch",
+            `peer label ${nodeCandidate} was retired and its original link is no longer active`,
+            409,
+          );
+        }
+        const effectiveRequest: SendRequest & { to: Extract<SendRequest["to"], { verb: "dm" }> } = qualified
+          ? {
+              ...request,
+              to: {
+                ...request.to,
+                name: formatQualifiedRemoteName(qualified.name, originalLink.node),
+              },
+            }
+          : request;
+        return { effectiveRequest, pinnedLink: originalLink };
+      }
+    }
+
+    return { effectiveRequest: request };
   }
 
   private assertDmTargetMatchesBinding(
@@ -983,6 +1122,8 @@ export class PeerBusBridge {
     deliveryId: string;
     remoteMessageId: string;
     peerNode: string;
+    peerLinkId?: string;
+    peerNodeId?: string;
     targetName: string;
     targetAgentId?: string;
     caller: GatewayCallerIdentity;
@@ -1008,6 +1149,8 @@ export class PeerBusBridge {
           via: [this.manager.localNodeName],
           deliveryId: input.deliveryId,
           remoteMessageId: input.remoteMessageId,
+          ...(input.peerLinkId ? { peerLinkId: input.peerLinkId } : {}),
+          ...(input.peerNodeId ? { peerNodeId: input.peerNodeId } : {}),
         },
       },
       createdAt: input.createdAt,
@@ -1021,6 +1164,8 @@ export class PeerBusBridge {
       deliveryId: string;
       remoteMessageId: string;
       peerNode: string;
+      peerLinkId?: string;
+      peerNodeId?: string;
       targetName: string;
       targetAgentId?: string;
       caller: GatewayCallerIdentity;
@@ -1340,13 +1485,18 @@ export class PeerBusBridge {
     }
     const action = params.action;
     const thread = requireThreadName(typeof params.thread === "string" ? params.thread : "");
-    const callerBase = stripNodeSuffix(optionalString(params.callerName) ?? ctx.peerNode);
-    const peerCaller = this.delegatedPeerSenderCaller(ctx.peerNode, callerBase, "human");
     const db = await this.getDb();
     const link = await getPeerLink(db, ctx.peerNode);
     if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
       throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
     }
+    const callerBase = stripNodeSuffix(optionalString(params.callerName) ?? ctx.peerNode);
+    const peerCaller = this.delegatedPeerSenderCaller(
+      ctx.peerNode,
+      callerBase,
+      "human",
+      link.linkId,
+    );
     // On Talk links, only the host owner may alter host thread consent; an inbound Talk peer
     // cannot share, rebind, or unshare host-owned threads over RPC.
     if (ctx.linkMode === "talk" && link.direction === "inbound") {
@@ -1437,6 +1587,10 @@ export class PeerBusBridge {
     }
 
     const db = await this.getDb();
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
+      throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
+    }
     const canManage = await isPeerAuthorizedForThread(db, {
       peerNode: ctx.peerNode,
       threadName: thread,
@@ -1459,7 +1613,12 @@ export class PeerBusBridge {
       );
     }
     const callerBase = stripNodeSuffix(optionalString(params.callerName) ?? ctx.peerNode);
-    const peerCaller = this.delegatedPeerSenderCaller(ctx.peerNode, callerBase, "human");
+    const peerCaller = this.delegatedPeerSenderCaller(
+      ctx.peerNode,
+      callerBase,
+      "human",
+      link.linkId,
+    );
 
     if (action === "add") {
       const originThreadId = optionalString(params.originThreadId);
@@ -1594,7 +1753,12 @@ export class PeerBusBridge {
     frame: Extract<PeerFrame, { t: "bus.deliver" }>,
     ctx: PeerLinkRequestContext,
   ): Promise<void> {
-    if (frame.originNode === this.manager.localNodeName || frame.via.includes(this.manager.localNodeName)) {
+    const expectedWireNode = ctx.wireNodeName ?? ctx.peerNode;
+    const normalizedOrigin = frame.originNode === expectedWireNode ? ctx.peerNode : frame.originNode;
+    const normalizedVia = frame.via.map((entry) =>
+      entry === expectedWireNode ? ctx.peerNode : entry,
+    );
+    if (normalizedOrigin === this.manager.localNodeName || normalizedVia.includes(this.manager.localNodeName)) {
       return;
     }
     if (frame.kind === "thread") {
@@ -1608,8 +1772,8 @@ export class PeerBusBridge {
         await this.deliverInboundDm(
           {
             deliveryId: frame.deliveryId,
-            originNode: frame.originNode,
-            via: frame.via,
+            originNode: normalizedOrigin,
+            via: normalizedVia,
             to: optionalString(p.to),
             toAgentId: optionalString(p.toAgentId),
             targetKind: parseRemoteDmTargetKind(p.targetKind),
@@ -1763,10 +1927,13 @@ export class PeerBusBridge {
     },
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
-    if (input.originNode === this.manager.localNodeName || input.via.includes(this.manager.localNodeName)) {
+    const expectedWireNode = ctx.wireNodeName ?? ctx.peerNode;
+    const originNode = input.originNode === expectedWireNode ? ctx.peerNode : input.originNode;
+    const via = input.via.map((entry) => (entry === expectedWireNode ? ctx.peerNode : entry));
+    if (originNode === this.manager.localNodeName || via.includes(this.manager.localNodeName)) {
       throw new PeerLinkError("loop_detected", "rejected looped peer thread frame", 400);
     }
-    if (input.originNode !== ctx.peerNode) {
+    if (originNode !== ctx.peerNode) {
       throw new PeerLinkError(
         "forbidden_origin",
         `peer ${ctx.peerNode} cannot originate thread post claiming node ${input.originNode}`,
@@ -1778,6 +1945,10 @@ export class PeerBusBridge {
     }
 
     const db = await this.getDb();
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
+      throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
+    }
     // Strict border enforcement: require an immutable-thread-id share row matching the live thread.
     const share = await getPeerSharedThread(db, input.thread, ctx.peerNode);
     if (!share) {
@@ -1827,9 +1998,10 @@ export class PeerBusBridge {
 
     const approvedThreadId = share.threadId;
     const fromBase = stripNodeSuffix(input.from);
-    const dedupeKey = `thread:${input.originNode}:${fromBase}:${approvedThreadId}:${input.deliveryId}`;
+    const linkNamespace = link.linkId;
+    const dedupeKey = `thread:${linkNamespace}:${fromBase}:${approvedThreadId}:${input.deliveryId}`;
     return this.runDeduplicatedInbound(dedupeKey, async () => {
-      const idempotencyKey = `peer:thread:${input.originNode}:${approvedThreadId}:${input.deliveryId}`;
+      const idempotencyKey = `peer:thread:${linkNamespace}:${approvedThreadId}:${input.deliveryId}`;
       const ack = await this.commands.submit<Ack>(
         COMMAND_KINDS.messagePostSend,
         {
@@ -1840,12 +2012,14 @@ export class PeerBusBridge {
           ...(input.mention.length > 0 ? { mention: input.mention } : {}),
           metadata: {
             peer: {
-              originNode: input.originNode,
-              via: input.via,
+              originNode,
+              originLinkId: link.linkId,
+              ...(link.remoteNodeId ? { originNodeId: link.remoteNodeId } : {}),
+              via,
               deliveryId: input.deliveryId,
               ...(input.remoteMessageId ? { remoteMessageId: input.remoteMessageId } : {}),
               fromName: fromBase,
-              fromQualified: formatQualifiedRemoteName(fromBase, input.originNode),
+              fromQualified: formatQualifiedRemoteName(fromBase, originNode),
               ...(input.fromAgentId ? { fromAgentId: input.fromAgentId } : {}),
             },
           },
@@ -1855,6 +2029,7 @@ export class PeerBusBridge {
           ctx.peerNode,
           fromBase,
           input.fromKind === "agent" || Boolean(input.fromAgentId) ? "agent" : "human",
+          linkNamespace,
         ),
         { idempotencyKey },
       );
@@ -1884,10 +2059,13 @@ export class PeerBusBridge {
     },
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
-    if (input.originNode === this.manager.localNodeName || input.via.includes(this.manager.localNodeName)) {
+    const expectedWireNode = ctx.wireNodeName ?? ctx.peerNode;
+    const originNode = input.originNode === expectedWireNode ? ctx.peerNode : input.originNode;
+    const via = input.via.map((entry) => (entry === expectedWireNode ? ctx.peerNode : entry));
+    if (originNode === this.manager.localNodeName || via.includes(this.manager.localNodeName)) {
       throw new PeerLinkError("loop_detected", "rejected looped peer DM frame", 400);
     }
-    if (input.originNode !== ctx.peerNode) {
+    if (originNode !== ctx.peerNode) {
       throw new PeerLinkError(
         "forbidden_origin",
         `peer ${ctx.peerNode} cannot originate DM claiming node ${input.originNode}`,
@@ -1911,7 +2089,7 @@ export class PeerBusBridge {
     }
 
     const fromBase = stripNodeSuffix(input.from);
-    const fromQualified = formatQualifiedRemoteName(fromBase, input.originNode);
+    const fromQualified = formatQualifiedRemoteName(fromBase, originNode);
     const senderKind: "agent" | "human" =
       input.fromKind === "agent" || Boolean(input.fromAgentId) ? "agent" : "human";
 
@@ -2006,12 +2184,13 @@ export class PeerBusBridge {
       }
     }
 
+    const linkNamespace = link.linkId;
     const exactTargetKey =
       dmTarget.kind === "agent" ? `agent:${dmTarget.agentId}` : `operator:${dmTarget.name}`;
-    const dedupeKey = `dm:${input.originNode}:${fromBase}:${exactTargetKey}:${input.deliveryId}`;
+    const dedupeKey = `dm:${linkNamespace}:${fromBase}:${exactTargetKey}:${input.deliveryId}`;
 
     return this.runDeduplicatedInbound(dedupeKey, async () => {
-      const idempotencyKey = `peer:dm:${input.originNode}:${exactTargetKey}:${input.deliveryId}`;
+      const idempotencyKey = `peer:dm:${linkNamespace}:${exactTargetKey}:${input.deliveryId}`;
       if (dmTarget.kind === "agent") {
         try {
           const ack = await this.commands.submit<Ack>(
@@ -2023,8 +2202,10 @@ export class PeerBusBridge {
               ...(input.mention.length > 0 ? { mention: input.mention } : {}),
               metadata: {
                 peer: {
-                  originNode: input.originNode,
-                  via: input.via,
+                  originNode,
+                  originLinkId: link.linkId,
+                  ...(link.remoteNodeId ? { originNodeId: link.remoteNodeId } : {}),
+                  via,
                   deliveryId: input.deliveryId,
                   ...(input.remoteMessageId ? { remoteMessageId: input.remoteMessageId } : {}),
                   fromName: fromBase,
@@ -2034,7 +2215,7 @@ export class PeerBusBridge {
               },
               idempotencyKey,
             } satisfies SendRequest,
-            this.delegatedPeerSenderCaller(ctx.peerNode, fromBase, senderKind),
+            this.delegatedPeerSenderCaller(ctx.peerNode, fromBase, senderKind, linkNamespace),
             { idempotencyKey },
           );
           if (!ack?.messageId) {
@@ -2055,7 +2236,7 @@ export class PeerBusBridge {
       }
 
       // Disjoint operator-only sink path (verified owner link + explicit local operator target).
-      const messageId = deterministicPeerMessageId("dm_in", input.originNode, input.deliveryId);
+      const messageId = deterministicPeerMessageId("dm_in", linkNamespace, input.deliveryId);
       await insertCanonicalMessage(
         db,
         {
@@ -2071,8 +2252,10 @@ export class PeerBusBridge {
             kind: senderKind === "agent" ? Kind.Agent : Kind.Human,
             locality: Locality.Trusted,
             peer: {
-              originNode: input.originNode,
-              via: input.via,
+              originNode,
+              originLinkId: link.linkId,
+              ...(link.remoteNodeId ? { originNodeId: link.remoteNodeId } : {}),
+              via,
               deliveryId: input.deliveryId,
               ...(input.remoteMessageId ? { remoteMessageId: input.remoteMessageId } : {}),
             },
@@ -2129,13 +2312,18 @@ export class PeerBusBridge {
     peerNode: string,
     fromBase: string,
     kind: "human" | "agent",
+    linkNamespace?: string,
   ): GatewayCallerIdentity {
-    return buildDelegatedPeerCaller(peerNode, {
-      name: fromBase,
-      node: peerNode,
-      kind,
-      tier: "agent",
-    });
+    return buildDelegatedPeerCaller(
+      peerNode,
+      {
+        name: fromBase,
+        node: peerNode,
+        kind,
+        tier: "agent",
+      },
+      linkNamespace,
+    );
   }
 
   /**
@@ -2237,6 +2425,10 @@ export function extractPeerStamp(metadata: unknown): PeerMessageStamp | null {
   if (!originNode || !deliveryId || via.length === 0) return null;
   return {
     originNode,
+    originLinkId: optionalString(peer.originLinkId),
+    originNodeId: optionalString(peer.originNodeId),
+    peerLinkId: optionalString(peer.peerLinkId),
+    peerNodeId: optionalString(peer.peerNodeId),
     via,
     deliveryId,
     remoteMessageId: optionalString(peer.remoteMessageId),

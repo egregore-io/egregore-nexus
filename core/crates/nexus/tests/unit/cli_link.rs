@@ -150,8 +150,17 @@ async fn spawn_mock_gateway(
                 st.lock().unwrap().requests.push(("GET".into(), "/api/v1/links".into(), None, false));
                 Json(json!({
                     "node": "milan",
+                    "nodeId": "11111111-1111-4111-8111-111111111111",
                     "ownerName": "Milan",
-                    "links": [{ "node": "earl", "mode": "talk", "direction": "outbound", "approvalState": "approved", "status": "connected" }]
+                    "links": [{
+                        "node": "earl-2",
+                        "wireNodeName": "earl",
+                        "remoteNodeId": "abcdef12-3456-4789-9abc-def123456789",
+                        "mode": "talk",
+                        "direction": "outbound",
+                        "approvalState": "approved",
+                        "status": "connected"
+                    }]
                 }))
             }),
         )
@@ -177,8 +186,45 @@ async fn spawn_mock_gateway(
             post(|| async { Json(json!({ "ok": true, "link": { "node": "earl", "mode": "talk", "direction": "inbound", "approvalState": "approved", "status": "connected" } })) }),
         )
         .route(
+            "/api/v1/links/earl-2/rename",
+            post(|State(st): State<Arc<Mutex<MockGatewayState>>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
+                st.lock().unwrap().requests.push(("POST".into(), "/api/v1/links/earl-2/rename".into(), Some(body.clone()), has_ipc));
+                let next = body.get("label").and_then(Value::as_str).unwrap_or("earl-laptop");
+                Json(json!({
+                    "ok": true,
+                    "from": "earl-2",
+                    "to": next,
+                    "link": {
+                        "node": next,
+                        "wireNodeName": "earl",
+                        "remoteNodeId": "abcdef12-3456-4789-9abc-def123456789",
+                        "mode": "talk",
+                        "direction": "outbound",
+                        "approvalState": "approved",
+                        "status": "connected"
+                    }
+                }))
+            }),
+        )
+        .route(
             "/api/v1/links/earl",
-            get(|| async { Json(json!({ "link": { "node": "earl", "mode": "talk", "direction": "outbound", "approvalState": "approved", "status": "connected" }, "grants": [], "sharedThreads": [], "remoteAgents": [] })) })
+            get(|| async {
+                Json(json!({
+                    "link": {
+                        "node": "earl",
+                        "wireNodeName": "earl",
+                        "remoteNodeId": "abcdef12-3456-4789-9abc-def123456789",
+                        "mode": "talk",
+                        "direction": "outbound",
+                        "approvalState": "approved",
+                        "status": "connected"
+                    },
+                    "grants": [],
+                    "sharedThreads": [],
+                    "remoteAgents": []
+                }))
+            })
             .delete(|| async { Json(json!({ "ok": true, "node": "earl" })) }),
         )
         .with_state(state.clone());
@@ -398,4 +444,64 @@ async fn accept_bootstraps_gateway_with_talk_when_missing() {
     assert!(msg.contains("Accepted peer link"));
     assert_eq!(*boot.started.lock().unwrap(), vec![true]);
     assert!(allow_talk_links_configured(dir.path()));
+}
+
+#[tokio::test]
+async fn list_shows_short_node_id_show_prints_full_ids_and_rename_calls_api() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, _server) = spawn_mock_gateway(true).await;
+    std::fs::write(
+        dir.path().join("gateway.json"),
+        serde_json::to_string(&json!({ "url": url, "localBusToken": "secret_ipc_tok" })).unwrap(),
+    )
+    .unwrap();
+
+    let boot = TestBootstrap {
+        talk_flag: Arc::new(Mutex::new(true)),
+        started_calls: Arc::new(Mutex::new(Vec::new())),
+        restart_calls: Arc::new(Mutex::new(0)),
+    };
+
+    let (_, list_out) = run_with(dir.path(), &boot, LinkCmd::List).await.unwrap();
+    assert!(list_out.contains("NODE ID"));
+    assert!(list_out.contains("abcdef12"));
+    assert!(list_out.contains("earl-2"));
+    assert!(list_out.contains("11111111"));
+
+    let (_, show_out) = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Show {
+            node: "earl".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(show_out.contains("Wire node:  earl"));
+    assert!(show_out.contains("Node ID:    abcdef12-3456-4789-9abc-def123456789"));
+
+    let (rename_json, rename_out) = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Rename {
+            node: "earl-2".into(),
+            label: "Earl-Laptop".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rename_out.contains("Renamed peer link earl-2 -> earl-laptop"));
+    assert_eq!(rename_json["to"], "earl-laptop");
+
+    let reqs = state.lock().unwrap();
+    assert!(reqs.requests.iter().any(|(method, path, body, ipc)| {
+        method == "POST"
+            && path == "/api/v1/links/earl-2/rename"
+            && body
+                .as_ref()
+                .and_then(|b| b.get("label"))
+                .and_then(Value::as_str)
+                == Some("earl-laptop")
+            && !ipc
+    }));
 }

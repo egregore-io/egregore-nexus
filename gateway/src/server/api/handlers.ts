@@ -16,7 +16,12 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
-import type { ResolvedRemoteMember } from "@server/peer/busBridge";
+import {
+  extractPeerStamp,
+  type PeerDmRouteWitness,
+  type PeerMessageStamp,
+  type ResolvedRemoteMember,
+} from "@server/peer/busBridge";
 import { PeerLinkError } from "@server/peer/manager";
 import { isValidNodeName } from "@server/peer/protocol";
 import { emptyPeerRelayStats } from "@server/peer/relay";
@@ -94,6 +99,7 @@ import {
   agentMemorySettingsSchema,
   agentMemoryAgentOverrideSchema,
   peerLinkUpsertSchema,
+  peerLinkRenameSchema,
   peerInviteCreateSchema,
   peerInvitePreviewSchema,
   peerInviteInspectSchema,
@@ -517,6 +523,19 @@ interface ReplyParentRow {
   toName?: string;
   toAgentId?: string;
   threadId?: string;
+  peerStamp?: PeerMessageStamp;
+}
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function mapReplyParentRow(row: Record<string, unknown> | undefined): ReplyParentRow | undefined {
@@ -525,6 +544,9 @@ function mapReplyParentRow(row: Record<string, unknown> | undefined): ReplyParen
   if (!kind) return undefined;
   const opt = (value: unknown): string | undefined =>
     typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+  const metaPeer = extractPeerStamp(parseJsonObject(row.metadata_json));
+  const provPeer = extractPeerStamp(parseJsonObject(row.provenance_json));
+  const peerStamp = metaPeer ?? provPeer ?? undefined;
   return {
     kind,
     fromName: opt(row.from_name),
@@ -532,6 +554,28 @@ function mapReplyParentRow(row: Record<string, unknown> | undefined): ReplyParen
     toName: opt(row.to_name),
     toAgentId: opt(row.to_agent_id),
     threadId: opt(row.thread_id),
+    ...(peerStamp ? { peerStamp } : {}),
+  };
+}
+
+function replyPeerWitnessForParent(
+  parent: ReplyParentRow,
+  matchesRecipient: boolean,
+): PeerDmRouteWitness | undefined {
+  const stamp = parent.peerStamp;
+  if (!stamp) return undefined;
+  if (matchesRecipient) {
+    if (!stamp.originLinkId && !stamp.originNodeId && !stamp.originNode) return undefined;
+    return {
+      ...(stamp.originLinkId ? { linkId: stamp.originLinkId } : {}),
+      ...(stamp.originNodeId ? { nodeId: stamp.originNodeId } : {}),
+      ...(stamp.originNode ? { originNode: stamp.originNode } : {}),
+    };
+  }
+  if (!stamp.peerLinkId && !stamp.peerNodeId) return undefined;
+  return {
+    ...(stamp.peerLinkId ? { linkId: stamp.peerLinkId } : {}),
+    ...(stamp.peerNodeId ? { nodeId: stamp.peerNodeId } : {}),
   };
 }
 
@@ -540,7 +584,8 @@ async function lookupReplyParentById(
   messageId: string,
 ): Promise<ReplyParentRow | undefined> {
   const res = await db.execute({
-    sql: `SELECT kind, from_name, from_agent_id, to_name, to_agent_id, thread_id
+    sql: `SELECT kind, from_name, from_agent_id, to_name, to_agent_id, thread_id,
+                 provenance_json, metadata_json
           FROM bus_messages
           WHERE message_id = ?
           LIMIT 1`,
@@ -589,6 +634,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
   let mirrorThreadName: string | undefined =
     effectiveRequestBody.to.verb === "post" ? effectiveRequestBody.to.thread : undefined;
   let pinnedThreadId: string | undefined;
+  let replyPeerWitness: PeerDmRouteWitness | undefined;
 
   if (requestBody.to.verb === "reply") {
     const explicitMessageId =
@@ -621,6 +667,16 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           return fail(404, "no conversation to reply to", "not_found");
         }
         if (resolved.kind === "dm") {
+          if (resolved.messageId && deps.canonicalDb) {
+            const parent = await lookupReplyParentById(
+              await deps.canonicalDb(),
+              resolved.messageId,
+            );
+            if (parent && parent.kind === "dm") {
+              const participant = isDmParticipant(parent, rest.req.caller);
+              replyPeerWitness = replyPeerWitnessForParent(parent, participant.matchesRecipient);
+            }
+          }
           effectiveRequestBody = {
             ...effectiveRequestBody,
             to: {
@@ -671,6 +727,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
             "bad_request",
           );
         }
+        replyPeerWitness = replyPeerWitnessForParent(parent, participant.matchesRecipient);
         effectiveRequestBody = {
           ...effectiveRequestBody,
           to: {
@@ -733,6 +790,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         effectiveRequestBody,
         rest.req.caller,
         idempotencyKey,
+        replyPeerWitness ? { peerWitness: replyPeerWitness } : undefined,
       );
       if (remoteAck) {
         return ok({ messageId: remoteAck.messageId }, 201);
@@ -2096,6 +2154,7 @@ export const getLinks: Handler = async ({ deps }) => {
     const links = await manager.listLinks();
     return ok({
       node: manager.localNodeName,
+      nodeId: manager.localNodeId,
       ownerName: manager.localOwnerName,
       fingerprint: manager.localFingerprint,
       links: links.map((link) => ({
@@ -2174,6 +2233,25 @@ export const postLinkRefuse: Handler = async ({ deps, params }) => {
   }
 };
 
+export const postLinkRename: Handler = async ({ deps, params, ...rest }) => {
+  const body = parseBody({ deps, params, ...rest }, peerLinkRenameSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  try {
+    const link = await manager.renameLink(node, body.label);
+    return ok({ ok: true, from: node, to: link.node, link });
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code, error.extra);
+    }
+    throw error;
+  }
+};
+
 export const postPeerInvitePreview: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, peerInviteInspectSchema);
   const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
@@ -2213,10 +2291,14 @@ export const postLink: Handler = async ({ deps, ...rest }) => {
   try {
     const mode = body.mode ?? "owner";
     if (body.url) {
-      const result = await manager.addOutboundLink(body.node, body.url, body.token!, mode);
+      const result = await manager.addOutboundLink(body.node, body.url, body.token!, mode, {
+        ...(body.label ? { label: body.label } : {}),
+      });
       return ok({ ...result, localNode: manager.localNodeName }, 201);
     }
-    const result = await manager.createInboundLink(body.node, body.token, mode);
+    const result = await manager.createInboundLink(body.node, body.token, mode, {
+      ...(body.label ? { label: body.label } : {}),
+    });
     return ok({ ...result, localNode: manager.localNodeName }, 201);
   } catch (error) {
     if (error instanceof PeerLinkError) {

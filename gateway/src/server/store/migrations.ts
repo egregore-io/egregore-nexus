@@ -48,6 +48,8 @@ const HOOK_VERDICTS_COLUMNS = [
 const PEER_LINK_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS peer_links (
     node_name TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    wire_node_name TEXT,
     url TEXT,
     direction TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'talk',
@@ -66,6 +68,12 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     remote_node_id TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_retired_labels (
+    label TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    remote_node_id TEXT,
+    retired_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS peer_remote_agents (
     node_name TEXT NOT NULL,
@@ -1279,6 +1287,9 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_links", "generation", "INTEGER NOT NULL DEFAULT 1"],
     ["peer_links", "roster_synced", "INTEGER NOT NULL DEFAULT 0"],
     ["peer_links", "roster_revision", "INTEGER NOT NULL DEFAULT 0"],
+    ["peer_links", "remote_node_id", "TEXT"],
+    ["peer_links", "wire_node_name", "TEXT"],
+    ["peer_links", "link_id", "TEXT"],
     ["peer_remote_agents", "model_report_revision", "INTEGER"],
     ["peer_shared_threads", "thread_id", "TEXT"],
     ["peer_shared_threads", "remote_thread_id", "TEXT"],
@@ -1296,6 +1307,7 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
       "peer_links",
       [
         "node_name",
+        "link_id",
         "direction",
         "mode",
         "approval_state",
@@ -1306,10 +1318,13 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
         "status",
         "roster_synced",
         "roster_revision",
+        "remote_node_id",
+        "wire_node_name",
         "created_at",
         "updated_at",
       ],
     ],
+    ["peer_retired_labels", ["label", "link_id", "remote_node_id", "retired_at"]],
     [
       "peer_remote_agents",
       [
@@ -1367,6 +1382,35 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
   }
   if (!(await objectExists(db, "index", "idx_peer_remote_agents_agent_id"))) {
     throw new Error("invalid peer_remote_agents schema index idx_peer_remote_agents_agent_id");
+  }
+  await db.execute(
+    `UPDATE peer_links
+     SET remote_node_id = NULL
+     WHERE remote_node_id IS NOT NULL
+       AND (
+         length(remote_node_id) <> 36
+         OR lower(remote_node_id) NOT GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+       )`,
+  );
+  await db.execute(
+    `UPDATE peer_links
+     SET link_id = node_name
+     WHERE link_id IS NULL OR trim(link_id) = ''`,
+  );
+  await db.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_link_id
+     ON peer_links(link_id)`,
+  );
+  if (!(await objectExists(db, "index", "idx_peer_links_link_id"))) {
+    throw new Error("invalid peer_links schema index idx_peer_links_link_id");
+  }
+  await db.execute(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_remote_node_id
+     ON peer_links(remote_node_id)
+     WHERE remote_node_id IS NOT NULL`,
+  );
+  if (!(await objectExists(db, "index", "idx_peer_links_remote_node_id"))) {
+    throw new Error("invalid peer_links schema index idx_peer_links_remote_node_id");
   }
 }
 

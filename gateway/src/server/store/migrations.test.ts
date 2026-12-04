@@ -567,6 +567,64 @@ describe("Gateway v0.1.0 store baseline", () => {
       db.close();
     }
   });
+
+  it("enforces partial unique index on peer_links.remote_node_id across fresh and legacy stores", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+
+      // Multiple NULL remote_node_id rows (legacy/unpinned links) are allowed.
+      await db.execute(
+        `INSERT INTO peer_links
+         (node_name, link_id, direction, mode, approval_state, generation, token_hash, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at)
+         VALUES ('alpha', 'lnk_alpha', 'inbound', 'owner', 'approved', 1, 'h1', 'disconnected', 0, 0, NULL, 1, 1)`,
+      );
+      await db.execute(
+        `INSERT INTO peer_links
+         (node_name, link_id, direction, mode, approval_state, generation, token_hash, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at)
+         VALUES ('beta', 'lnk_beta', 'inbound', 'owner', 'approved', 1, 'h2', 'disconnected', 0, 0, NULL, 1, 1)`,
+      );
+
+      // Duplicate non-null remote_node_id fails the unique partial index.
+      await db.execute(
+        `INSERT INTO peer_links
+         (node_name, link_id, direction, mode, approval_state, generation, token_hash, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at)
+         VALUES ('gamma', 'lnk_gamma', 'inbound', 'owner', 'approved', 1, 'h3', 'disconnected', 0, 0, '11111111-1111-4111-8111-111111111111', 1, 1)`,
+      );
+      await expect(
+        db.execute(
+          `INSERT INTO peer_links
+           (node_name, link_id, direction, mode, approval_state, generation, token_hash, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at)
+           VALUES ('delta', 'lnk_delta', 'inbound', 'owner', 'approved', 1, 'h4', 'disconnected', 0, 0, '11111111-1111-4111-8111-111111111111', 1, 1)`,
+        ),
+      ).rejects.toThrow(/UNIQUE/i);
+
+      // Simulate a legacy DB missing idx_peer_links_remote_node_id, idx_peer_links_link_id,
+      // link_id backfill, and containing a non-UUID remote_node_id.
+      await db.execute("DROP INDEX idx_peer_links_remote_node_id");
+      await db.execute("DROP INDEX idx_peer_links_link_id");
+      await db.execute("UPDATE peer_links SET remote_node_id = 'alpha', link_id = '' WHERE node_name = 'alpha'");
+      await migrateGatewayStore(db);
+
+      const alphaRow = await db.execute(
+        "SELECT remote_node_id, wire_node_name, link_id FROM peer_links WHERE node_name = 'alpha'",
+      );
+      expect(alphaRow.rows[0]?.remote_node_id).toBeNull();
+      expect(alphaRow.rows[0]?.wire_node_name).toBeNull();
+      expect(alphaRow.rows[0]?.link_id).toBe("alpha");
+      const idx = await db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_peer_links_remote_node_id'",
+      );
+      expect(idx.rows).toHaveLength(1);
+      const linkIdIdx = await db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_peer_links_link_id'",
+      );
+      expect(linkIdIdx.rows).toHaveLength(1);
+      expect(await tableExists(db, "peer_retired_labels")).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 async function tableExists(db: Client, table: string): Promise<boolean> {

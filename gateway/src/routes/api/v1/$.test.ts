@@ -2036,6 +2036,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
         ["POST", "/api/v1/links/invites", { mode: "owner" }],
         ["POST", "/api/v1/links/box2/approve", undefined],
         ["POST", "/api/v1/links/box2/refuse", undefined],
+        ["POST", "/api/v1/links/box2/rename", { label: "box2-renamed" }],
         ["POST", "/api/v1/links/box2/grants", { subjectKind: "agent", subjectId: "a_1" }],
         ["GET", "/api/v1/links/box2/threads", undefined],
       ] as const) {

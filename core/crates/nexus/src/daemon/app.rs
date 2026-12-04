@@ -1674,6 +1674,10 @@ impl AppState {
         self
     }
 
+    pub fn nexus_home_path(&self) -> &std::path::Path {
+        std::path::Path::new(&self.nexus_home)
+    }
+
     /// Snapshot the current agent memory settings as the normalized wire response.
     pub fn agent_memory_settings_response(&self) -> nexus_common::AgentMemorySettingsResponse {
         self.agent_memory.read().unwrap().to_response()

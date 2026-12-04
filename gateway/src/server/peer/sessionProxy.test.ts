@@ -59,6 +59,7 @@ async function createProxyNode(name: string): Promise<ProxyNode> {
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
+    nexusHome: folder,
     changeBus: bus,
     reconnectInitialMs: 80,
     reconnectMaxMs: 200,
@@ -387,6 +388,8 @@ describe("Gateway two-node peer session proxy + HITL forwarding (Slice 2)", () =
     expect(receivedPrompts[0]!.auth.caller.tier).toBe(Tier.Agent);
     expect(receivedPrompts[0]!.auth.caller.locality).toBe(Locality.Trusted);
     expect(receivedPrompts[0]!.auth.caller.name).toMatch(/@desk$/);
+    expect(receivedPrompts[0]!.auth.caller.principalId).toMatch(/^peer:lnk_[0-9a-f-]+:/);
+    expect(receivedPrompts[0]!.auth.caller.sessionId).toMatch(/^peer:lnk_[0-9a-f-]+:/);
 
     const interruptRes = await handleConversationInterruptPost(
       new Request("http://127.0.0.1/api/conversation/interrupt", {

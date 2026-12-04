@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,8 +19,27 @@ import {
 import { handle } from "@server/api/router";
 import { Kind, Tier } from "@shared/types";
 import { collectLocalAgentSnapshots, PeerLinkError, PeerLinkManager } from "./manager";
-import { PEER_WS_PATH, parseQualifiedRemoteAddress, resolvePeerWsUrl } from "./protocol";
-import { replacePeerRemoteAgents, setPeerLinkStatus } from "./store";
+import { loadOrCreateLocalNodeId, nodeIdentityPath } from "./nodeIdentity";
+import {
+  PEER_NODE_UUID_REGEX,
+  PEER_WS_PATH,
+  decodePeerInviteCode,
+  parseQualifiedRemoteAddress,
+  resolvePeerWsUrl,
+} from "./protocol";
+import {
+  PeerNodeIdConflictError,
+  PeerNodeIdMismatchError,
+  getPeerGrant,
+  getPeerLink,
+  getPeerLinkByRemoteNodeId,
+  getPeerSharedThread,
+  insertPeerLink,
+  pinPeerRemoteNodeId,
+  replacePeerRemoteAgents,
+  setPeerLinkStatus,
+  upsertPeerGrant,
+} from "./store";
 
 interface NodeHarness {
   name: string;
@@ -54,6 +73,7 @@ async function createNode(
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
+    nexusHome: folder,
     ...(options.allowTalkMode !== undefined ? { allowTalkMode: options.allowTalkMode } : {}),
     changeBus: bus,
     reconnectInitialMs: 60,
@@ -593,6 +613,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     const box2Reborn = new PeerLinkManager({
       db: () => box2.db,
       localNodeName: "box2",
+      localNodeId: box2.manager.localNodeId,
       changeBus: box2.bus,
       reconnectInitialMs: 60,
       reconnectMaxMs: 150,
@@ -847,6 +868,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     const box2Reborn = new PeerLinkManager({
       db: () => box2.db,
       localNodeName: "box2",
+      localNodeId: box2.manager.localNodeId,
       allowTalkMode: true,
       changeBus: box2.bus,
       reconnectInitialMs: 60,
@@ -948,6 +970,662 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       sharedThreads: [],
       remoteAgents: [],
       inUse: [],
+    });
+  });
+
+  it("loadOrCreateLocalNodeId creates 0o600 node.json, persists across restarts, and refuses corrupt files", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "nexus-node-id-test-"));
+    try {
+      const first = loadOrCreateLocalNodeId(folder);
+      expect(first).toMatch(PEER_NODE_UUID_REGEX);
+
+      const filePath = nodeIdentityPath(folder);
+      const raw = await readFile(filePath, "utf8");
+      expect(JSON.parse(raw)).toEqual({ version: 1, nodeId: first });
+      const fileStat = await stat(filePath);
+      expect(fileStat.mode & 0o777).toBe(0o600);
+
+      expect(loadOrCreateLocalNodeId(folder)).toBe(first);
+
+      const corruptCases = [
+        "{bad-json",
+        JSON.stringify({ version: 2, nodeId: first }),
+        JSON.stringify({ version: 1, nodeId: "not-a-uuid" }),
+        JSON.stringify({ version: 1, nodeId: "" }),
+      ];
+      for (const body of corruptCases) {
+        const corruptDir = await mkdtemp(join(tmpdir(), "nexus-node-id-corrupt-"));
+        try {
+          const corruptPath = nodeIdentityPath(corruptDir);
+          await writeFile(corruptPath, body, "utf8");
+          expect(() => loadOrCreateLocalNodeId(corruptDir)).toThrow();
+          expect(await readFile(corruptPath, "utf8")).toBe(body);
+        } finally {
+          await rm(corruptDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+
+  it("IDENTITY-PUBLICATION: unsupported-hardlink fallback publishes atomically via lock+rename with 0o600 and cleans up lock", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "nexus-node-id-fallback-"));
+    try {
+      const enotsupLink = () => {
+        const err = new Error("ENOTSUP: operation not supported") as NodeJS.ErrnoException;
+        err.code = "ENOTSUP";
+        throw err;
+      };
+      const first = loadOrCreateLocalNodeId(folder, { linkFile: enotsupLink });
+      expect(first).toMatch(PEER_NODE_UUID_REGEX);
+
+      const filePath = nodeIdentityPath(folder);
+      const raw = await readFile(filePath, "utf8");
+      expect(JSON.parse(raw)).toEqual({ version: 1, nodeId: first });
+      const fileStat = await stat(filePath);
+      expect(fileStat.mode & 0o777).toBe(0o600);
+
+      // Init lock must not remain after fallback publication.
+      await expect(access(join(folder, ".node.json.init.lock"))).rejects.toThrow();
+
+      // Re-invoking (even via fallback) returns the winner without clobbering.
+      expect(loadOrCreateLocalNodeId(folder, { linkFile: enotsupLink })).toBe(first);
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+
+  it("invites carry nodeId, self-invite is rejected 409 node_id_conflict, accept pins remoteNodeId, and GET /api/v1/links exposes nodeId", async () => {
+    const desk = await createNode("desk");
+    const box2 = await createNode("box2");
+
+    const { inviteCode } = await box2.manager.createInvite({
+      node: "desk",
+      mode: "owner",
+      publicUrl: box2.url,
+    });
+    expect(inviteCode).toBeTruthy();
+    const decoded = decodePeerInviteCode(inviteCode!);
+    expect(decoded?.nodeId).toBe(box2.manager.localNodeId);
+
+    // Same nodeId (even on a manager with a distinct localNodeName) is rejected 409 node_id_conflict.
+    const sameIdDir = await mkdtemp(join(tmpdir(), "nexus-same-node-id-"));
+    const sameIdDb = await createGatewayStore({ url: pathToFileURL(join(sameIdDir, "peer.sqlite")).href });
+    const sameIdManager = new PeerLinkManager({
+      db: () => sameIdDb,
+      localNodeName: "box2-alias",
+      localNodeId: box2.manager.localNodeId,
+      changeBus: new GatewayChangeBus(),
+    });
+    await sameIdManager.start();
+    try {
+      await expect(sameIdManager.acceptInvite({ inviteCode })).rejects.toMatchObject({
+        code: "node_id_conflict",
+        status: 409,
+      });
+    } finally {
+      await sameIdManager.stop();
+      sameIdDb.close();
+      await rm(sameIdDir, { recursive: true, force: true });
+    }
+
+    const accepted = await desk.manager.acceptInvite({ inviteCode });
+    expect(accepted.link.remoteNodeId).toBe(box2.manager.localNodeId);
+
+    await waitFor(() => desk.manager.isPeerConnected("box2") && box2.manager.isPeerConnected("desk"));
+
+    const linksRes = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/links",
+        query: {},
+        headers: {},
+        caller: adminCaller,
+      },
+      {
+        db: async () => {
+          throw new Error("ReadDb must not be called");
+        },
+        canonicalDb: () => desk.db,
+        peerLinks: () => desk.manager,
+      },
+    );
+    expect(linksRes.status).toBe(200);
+    expect(linksRes.body).toMatchObject({
+      node: "desk",
+      nodeId: desk.manager.localNodeId,
+      links: [
+        expect.objectContaining({
+          node: "box2",
+          remoteNodeId: box2.manager.localNodeId,
+        }),
+      ],
+    });
+    expect(await getPeerLinkByRemoteNodeId(desk.db, box2.manager.localNodeId)).toMatchObject({
+      node: "box2",
+      remoteNodeId: box2.manager.localNodeId,
+    });
+  });
+
+  it("pins remoteNodeId on first handshake and fails closed 4403 node_id_mismatch on mismatched or missing nodeId without reconnecting", async () => {
+    const desk = await createNode("desk");
+    const box2 = await createNode("box2");
+    const sharedToken = "nxlink_pin_mismatch_shared_secret_123456";
+
+    await box2.manager.createInboundLink("desk", sharedToken, "owner");
+    const added = await desk.manager.addOutboundLink("box2", box2.url, sharedToken, "owner");
+    expect(added.link.remoteNodeId).toBeUndefined();
+
+    await waitFor(() => desk.manager.isPeerConnected("box2") && box2.manager.isPeerConnected("desk"));
+    expect((await getPeerLink(desk.db, "box2"))?.remoteNodeId).toBe(box2.manager.localNodeId);
+    expect((await getPeerLink(box2.db, "desk"))?.remoteNodeId).toBe(desk.manager.localNodeId);
+
+    // Replace box2 with a server that impersonates node "box2" with (a) wrong nodeId, then (b) omitted nodeId.
+    const box2Port = box2.port;
+    await box2.manager.stop();
+    await box2.stopServer();
+    await desk.manager.stop();
+    await waitFor(() => !desk.manager.isPeerConnected("box2"));
+
+    for (const impersonatedNodeId of ["99999999-9999-4999-8999-999999999999", undefined]) {
+      let seenHellos = 0;
+      const closeCodes: number[] = [];
+      const wss = new WebSocketServer({ noServer: true });
+      const fakeServer = createServer((_req, res) => {
+        res.statusCode = 404;
+        res.end();
+      });
+      fakeServer.on("upgrade", (req, socket, head) => {
+        if (req.headers.authorization !== `Bearer ${sharedToken}`) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          ws.on("message", (raw) => {
+            const msg = JSON.parse(raw.toString()) as { t?: string };
+            if (msg.t === "peer.hello") {
+              seenHellos += 1;
+              ws.send(
+                JSON.stringify({
+                  t: "peer.welcome",
+                  version: 1,
+                  node: "box2",
+                  ...(impersonatedNodeId !== undefined ? { nodeId: impersonatedNodeId } : {}),
+                  approvalState: "approved",
+                  capabilities: ["roster", "session-proxy", "bus"],
+                }),
+              );
+            }
+          });
+          ws.on("close", (code) => {
+            closeCodes.push(code);
+          });
+        });
+      });
+      await new Promise<void>((resolve) => fakeServer.listen(box2Port, "127.0.0.1", () => resolve()));
+
+      // Fresh manager reusing desk's persisted DB (pinned remoteNodeId) to observe dial + 4403 refusal.
+      const deskProbe = new PeerLinkManager({
+        db: () => desk.db,
+        localNodeName: "desk",
+        localNodeId: desk.manager.localNodeId,
+        changeBus: desk.bus,
+        reconnectInitialMs: 40,
+        reconnectMaxMs: 80,
+      });
+      await deskProbe.start();
+      try {
+        await waitFor(() => closeCodes.includes(4403), 4_000);
+        expect(deskProbe.isPeerConnected("box2")).toBe(false);
+        const linkRow = await getPeerLink(desk.db, "box2");
+        expect(linkRow?.status).toBe("error");
+        expect(linkRow?.lastError).toContain("node_id_mismatch");
+        expect(linkRow?.remoteNodeId).toBe(box2.manager.localNodeId);
+
+        // 4403 is non-reconnectable: no second hello dial occurs after the refusal.
+        await new Promise((r) => setTimeout(r, 250));
+        expect(seenHellos).toBe(1);
+      } finally {
+        await deskProbe.stop();
+        await new Promise<void>((resolve) => fakeServer.close(() => resolve()));
+      }
+    }
+  });
+
+  it("rejects duplicate remoteNodeId across links at insert, pin, and handshake, and rejects self-connection 4409", async () => {
+    const desk = await createNode("desk");
+    const box2 = await createNode("box2");
+    const dupNodeId = "22222222-2222-4222-8222-222222222222";
+
+    await insertPeerLink(desk.db, {
+      node: "box2-primary",
+      direction: "inbound",
+      mode: "owner",
+      remoteNodeId: dupNodeId,
+      token: "nxlink_primary_dup_nodeid_123456",
+    });
+
+    // 1. Store-level insert rejects duplicate remoteNodeId with PeerNodeIdConflictError.
+    await expect(
+      insertPeerLink(desk.db, {
+        node: "box2-secondary",
+        direction: "inbound",
+        mode: "owner",
+        remoteNodeId: dupNodeId,
+        token: "nxlink_secondary_dup_nodeid_123456",
+      }),
+    ).rejects.toBeInstanceOf(PeerNodeIdConflictError);
+
+    // 2. Store-level pinPeerRemoteNodeId rejects duplicate remoteNodeId and mismatched UUID.
+    await insertPeerLink(desk.db, {
+      node: "box2-unpinned",
+      direction: "inbound",
+      mode: "owner",
+      token: "nxlink_unpinned_dup_nodeid_123456",
+    });
+    await expect(
+      pinPeerRemoteNodeId(desk.db, {
+        node: "box2-unpinned",
+        remoteNodeId: dupNodeId,
+        expectedGeneration: 1,
+      }),
+    ).rejects.toBeInstanceOf(PeerNodeIdConflictError);
+    await expect(
+      pinPeerRemoteNodeId(desk.db, {
+        node: "box2-primary",
+        remoteNodeId: "33333333-3333-4333-8333-333333333333",
+        expectedGeneration: 1,
+      }),
+    ).rejects.toBeInstanceOf(PeerNodeIdMismatchError);
+
+    // 3. Handshake-level pin fails closed 4409 node_id_conflict when peer presents an already-pinned nodeId.
+    const dupToken = "nxlink_handshake_dup_conflict_123456";
+    const impersonatorDir = await mkdtemp(join(tmpdir(), "nexus-dup-impersonator-"));
+    const impersonatorDb = await createGatewayStore({
+      url: pathToFileURL(join(impersonatorDir, "peer.sqlite")).href,
+    });
+    const impersonator = new PeerLinkManager({
+      db: () => impersonatorDb,
+      localNodeName: "box2-impostor",
+      localNodeId: dupNodeId,
+      changeBus: new GatewayChangeBus(),
+      reconnectInitialMs: 40,
+      reconnectMaxMs: 80,
+    });
+    await impersonator.start();
+    try {
+      await desk.manager.createInboundLink("box2-impostor", dupToken, "owner");
+      await impersonator.addOutboundLink("desk", desk.url, dupToken, "owner");
+
+      await waitFor(async () => {
+        const link = await getPeerLink(desk.db, "box2-impostor");
+        return link?.status === "error" && Boolean(link.lastError?.includes("node_id_conflict"));
+      }, 4_000);
+      expect(desk.manager.isPeerConnected("box2-impostor")).toBe(false);
+      expect((await getPeerLink(desk.db, "box2-impostor"))?.remoteNodeId).toBeUndefined();
+    } finally {
+      await impersonator.stop();
+      impersonatorDb.close();
+      await rm(impersonatorDir, { recursive: true, force: true });
+    }
+
+    // 4. Self-connection over WS (peer presents desk's own localNodeId) fails closed 4409 node_id_conflict.
+    const selfToken = "nxlink_self_ws_conflict_123456";
+    const cloneDir = await mkdtemp(join(tmpdir(), "nexus-self-ws-clone-"));
+    const cloneDb = await createGatewayStore({
+      url: pathToFileURL(join(cloneDir, "peer.sqlite")).href,
+    });
+    const clone = new PeerLinkManager({
+      db: () => cloneDb,
+      localNodeName: "desk-clone",
+      localNodeId: desk.manager.localNodeId,
+      changeBus: new GatewayChangeBus(),
+      reconnectInitialMs: 40,
+      reconnectMaxMs: 80,
+    });
+    await clone.start();
+    try {
+      await desk.manager.createInboundLink("desk-clone", selfToken, "owner");
+      await clone.addOutboundLink("desk", desk.url, selfToken, "owner");
+
+      await waitFor(async () => {
+        const link = await getPeerLink(desk.db, "desk-clone");
+        return link?.status === "error" && Boolean(link.lastError?.includes("node_id_conflict"));
+      }, 4_000);
+      expect(desk.manager.isPeerConnected("desk-clone")).toBe(false);
+    } finally {
+      await clone.stop();
+      cloneDb.close();
+      await rm(cloneDir, { recursive: true, force: true });
+      await box2.manager.stop();
+    }
+  });
+
+  it("accepts a legacy peer omitting nodeId on an unpinned link in compatibility mode", async () => {
+    const desk = await createNode("desk");
+    const legacyToken = "nxlink_legacy_no_nodeid_123456";
+    const wss = new WebSocketServer({ noServer: true });
+    const legacyServer = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    legacyServer.on("upgrade", (req, socket, head) => {
+      if (req.headers.authorization !== `Bearer ${legacyToken}`) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(raw.toString()) as { t?: string };
+          if (msg.t === "peer.hello") {
+            ws.send(
+              JSON.stringify({
+                t: "peer.welcome",
+                version: 1,
+                node: "legacy-box",
+                approvalState: "approved",
+                capabilities: ["roster", "session-proxy", "bus"],
+              }),
+            );
+          }
+        });
+      });
+    });
+    await new Promise<void>((resolve) => legacyServer.listen(0, "127.0.0.1", () => resolve()));
+    const legacyPort = (legacyServer.address() as AddressInfo).port;
+    try {
+      await desk.manager.addOutboundLink(
+        "legacy-box",
+        `http://127.0.0.1:${legacyPort}`,
+        legacyToken,
+        "owner",
+      );
+      await waitFor(() => desk.manager.isPeerConnected("legacy-box"));
+      const link = await getPeerLink(desk.db, "legacy-box");
+      expect(link?.status).toBe("connected");
+      expect(link?.remoteNodeId).toBeUndefined();
+    } finally {
+      await desk.manager.stop();
+      await new Promise<void>((resolve) => legacyServer.close(() => resolve()));
+    }
+  });
+
+  it("STALE-REFUSAL-OWNER: stale replaced connection hitting failClosedIdentityError never clobbers replacement link", async () => {
+    const desk = await createNode("desk");
+    const box2 = await createNode("box2");
+    const token = "nxlink_stale_owner_fence_1234567";
+
+    await box2.manager.createInboundLink("desk", token, "owner");
+    await desk.manager.addOutboundLink("box2", box2.url, token, "owner");
+    await waitFor(() => desk.manager.isPeerConnected("box2"));
+
+    const replacementConn = (desk.manager as unknown as {
+      active: Map<string, unknown>;
+    }).active.get("box2") as Record<string, unknown>;
+    expect(replacementConn).toBeTruthy();
+
+    // Seed replacement activePresence for box2; a stale connection refusal MUST NOT clear it.
+    const activePresence = (desk.manager as unknown as {
+      activePresence: Map<string, { peerNode: string; sessionId: string }>;
+    }).activePresence;
+    activePresence.set("s_box2_rep", {
+      peerNode: "box2",
+      sessionId: "s_box2_rep",
+    });
+
+    // Construct a stale/replaced connection object claiming the same node & generation (e.g. a superseded socket).
+    const fakeStaleWs = new WebSocketServer({ noServer: true });
+    let closedStale = false;
+    const staleConn = {
+      node: "box2",
+      wireNodeName: "box2",
+      generation: 1,
+      mode: "owner" as const,
+      approvalState: "approved" as const,
+      ws: {
+        readyState: WebSocket.OPEN,
+        close: () => {
+          closedStale = true;
+        },
+        terminate: () => {
+          closedStale = true;
+        },
+        once: () => undefined,
+        on: () => undefined,
+        removeListener: () => undefined,
+      },
+      direction: "outbound" as const,
+      handshakeComplete: false,
+      controlChain: Promise.resolve(),
+      lastActivityAt: Date.now(),
+      pendingRpcs: new Map(),
+      outboundStreams: new Map(),
+      inboundStreams: new Map(),
+    };
+    fakeStaleWs.close();
+
+    await (desk.manager as unknown as {
+      failClosedIdentityError: (
+        conn: unknown,
+        closeCode: number,
+        closeReason: string,
+        lastError: string,
+      ) => Promise<void>;
+    }).failClosedIdentityError(
+      staleConn,
+      4409,
+      "node_id_conflict",
+      "node_id_conflict: stale socket error",
+    );
+
+    expect(closedStale).toBe(true);
+    // Replacement active connection, activePresence, outbound target, and DB connected status remain untouched.
+    expect(desk.manager.isPeerConnected("box2")).toBe(true);
+    expect(activePresence.get("s_box2_rep")).toMatchObject({
+      peerNode: "box2",
+      sessionId: "s_box2_rep",
+    });
+    expect(
+      (desk.manager as unknown as { active: Map<string, unknown> }).active.get("box2"),
+    ).toBe(replacementConn);
+    expect(
+      (desk.manager as unknown as { outboundTargets: Map<string, unknown> }).outboundTargets.has("box2"),
+    ).toBe(true);
+    const linkRow = await getPeerLink(desk.db, "box2");
+    expect(linkRow?.status).toBe("connected");
+    expect(linkRow?.lastError).toBeUndefined();
+  });
+
+  it("auto-disambiguates colliding wire node names, supports atomic POST /api/v1/links/:node/rename, and preserves live connection & state", async () => {
+    const earlA = await createNode("earl", { allowTalkMode: true });
+    const earlB = await createNode("earl", { allowTalkMode: true });
+    await seedLocalAgent(earlB.db, earlB.bus, {
+      agentId: "a_earlb_1",
+      name: "coder",
+      sessionId: "s_earlb_1",
+      harness: "claude",
+      status: "online",
+    });
+
+    const inv = await earlA.manager.createInvite({
+      mode: "talk",
+      publicUrl: earlA.url,
+    });
+    expect(inv.inviteCode).toBeTruthy();
+
+    // Even though earlB has localNodeName === "earl" (same as earlA!), distinct localNodeId auto-disambiguates to "earl-2".
+    const accepted = await earlB.manager.acceptInvite({ inviteCode: inv.inviteCode });
+    expect(accepted.link.node).toBe("earl-2");
+    expect(accepted.link.wireNodeName).toBe("earl");
+    expect(accepted.link.remoteNodeId).toBe(earlA.manager.localNodeId);
+
+    await waitFor(async () => {
+      const a = await getPeerLink(earlA.db, "earl-2");
+      return Boolean(a && a.status === "connected");
+    });
+    await earlA.manager.approveLink("earl-2");
+    await earlB.manager.grantPeerAccess("earl-2", "agent", "a_earlb_1");
+
+    await waitFor(
+      () => earlA.manager.isPeerConnected("earl-2") && earlB.manager.isPeerConnected("earl-2"),
+    );
+
+    const earlALink = await getPeerLink(earlA.db, "earl-2");
+    expect(earlALink?.wireNodeName).toBe("earl");
+    expect(earlALink?.remoteNodeId).toBe(earlB.manager.localNodeId);
+
+    // earlA immediately sees coder@earl-2 in members.
+    await waitFor(async () =>
+      (await canonicalMembers(earlA.db)).some(
+        (m) => m.name === "coder@earl-2" && m.presence === "online",
+      ),
+    );
+
+    // Seed grants, shared thread, and delivery rows on earlA for "earl-2" and verify atomic rename cascades all of them.
+    await upsertPeerGrant(earlA.db, {
+      node: "earl-2",
+      subjectKind: "agent",
+      subjectId: "a_local_grant_1",
+      capabilities: ["dm", "session.read"],
+    });
+    await earlA.db.execute({
+      sql: `INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
+            VALUES ('proj', 'earl-2', 'th_local_1', 'th_remote_1', NULL, 100)`,
+    });
+    await earlA.db.execute({
+      sql: `INSERT INTO peer_thread_deliveries (peer_node, message_id, thread_name, origin_thread_id, remote_thread_id, remote_message_id, created_at)
+            VALUES ('earl-2', 'm_1', 'proj', 'th_local_1', 'th_remote_1', 'rm_1', 100)`,
+    });
+    await earlA.db.execute({
+      sql: `INSERT INTO peer_dm_deliveries (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id, remote_message_id, local_message_id, created_at)
+            VALUES ('earl', 'd_1', 'earl', 'earl-2', 'coder', 'a_earlb_1', 'rm_dm_1', 'lm_dm_1', 100)`,
+    });
+
+    // Colliding rename to localNodeName returns 409 node_name_conflict.
+    const conflictRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/earl-2/rename",
+        query: {},
+        headers: { "content-type": "application/json" },
+        body: { label: "earl" },
+        caller: adminCaller,
+      },
+      {
+        db: async () => {
+          throw new Error("ReadDb must not be called");
+        },
+        canonicalDb: () => earlA.db,
+        peerLinks: () => earlA.manager,
+      },
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.body).toMatchObject({ error: { code: "node_name_conflict" } });
+
+    // Valid rename to "earl-laptop" via POST /api/v1/links/earl-2/rename preserves everything + live connection.
+    const renameRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links/earl-2/rename",
+        query: {},
+        headers: { "content-type": "application/json" },
+        body: { label: "earl-laptop" },
+        caller: adminCaller,
+      },
+      {
+        db: async () => {
+          throw new Error("ReadDb must not be called");
+        },
+        canonicalDb: () => earlA.db,
+        peerLinks: () => earlA.manager,
+      },
+    );
+    expect(renameRes.status).toBe(200);
+    expect(renameRes.body).toMatchObject({
+      ok: true,
+      from: "earl-2",
+      to: "earl-laptop",
+      link: {
+        node: "earl-laptop",
+        wireNodeName: "earl",
+        remoteNodeId: earlB.manager.localNodeId,
+        generation: 1,
+        status: "connected",
+      },
+    });
+    expect(earlA.manager.isPeerConnected("earl-laptop")).toBe(true);
+    expect(earlA.manager.isPeerConnected("earl-2")).toBe(false);
+    expect(await getPeerLink(earlA.db, "earl-2")).toBeUndefined();
+    expect(await getPeerGrant(earlA.db, "earl-laptop", "agent", "a_local_grant_1")).toBeTruthy();
+    expect(await getPeerSharedThread(earlA.db, "proj", "earl-laptop")).toMatchObject({
+      threadId: "th_local_1",
+      remoteThreadId: "th_remote_1",
+    });
+    expect(
+      (await earlA.db.execute("SELECT peer_node FROM peer_thread_deliveries WHERE message_id = 'm_1'"))
+        .rows[0]?.peer_node,
+    ).toBe("earl-laptop");
+    expect(
+      (await earlA.db.execute("SELECT peer_node FROM peer_dm_deliveries WHERE delivery_id = 'd_1'"))
+        .rows[0]?.peer_node,
+    ).toBe("earl-laptop");
+    expect(
+      (await canonicalMembers(earlA.db)).some(
+        (m) => m.name === "coder@earl-laptop" && m.presence === "online",
+      ),
+    ).toBe(true);
+
+    // Explicit POST /api/v1/links without distinct label still conflicts 409; with distinct label succeeds.
+    const explicitConflict = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links",
+        query: {},
+        headers: { "content-type": "application/json" },
+        body: { node: "earl", url: "http://127.0.0.1:49991", token: "nxlink_explicit_conflict_123456" },
+        caller: adminCaller,
+      },
+      {
+        db: async () => {
+          throw new Error("ReadDb must not be called");
+        },
+        canonicalDb: () => earlA.db,
+        peerLinks: () => earlA.manager,
+      },
+    );
+    expect(explicitConflict.status).toBe(409);
+
+    const explicitLabeled = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/links",
+        query: {},
+        headers: { "content-type": "application/json" },
+        body: {
+          node: "earl",
+          label: "earl-desk",
+          url: "http://127.0.0.1:49991",
+          token: "nxlink_explicit_labeled_123456",
+        },
+        caller: adminCaller,
+      },
+      {
+        db: async () => {
+          throw new Error("ReadDb must not be called");
+        },
+        canonicalDb: () => earlA.db,
+        peerLinks: () => earlA.manager,
+      },
+    );
+    expect(explicitLabeled.status).toBe(201);
+    expect(explicitLabeled.body).toMatchObject({
+      link: {
+        node: "earl-desk",
+        wireNodeName: "earl",
+      },
     });
   });
 });

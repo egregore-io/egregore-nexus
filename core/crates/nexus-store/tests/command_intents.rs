@@ -2090,3 +2090,440 @@ async fn harness_prompt_name_target_rejects_global_ambiguity() {
         .expect_err("ambiguous global names must fail closed");
     assert!(error.to_string().contains("ambiguous"));
 }
+
+fn delegated_peer_send_intent(
+    command_id: &str,
+    link_namespace: &str,
+    link_label: &str,
+    sender: &str,
+    body: &str,
+    idempotency_key: &str,
+) -> NewCommandIntent {
+    let qualified = format!("{sender}@{link_label}");
+    let principal = format!("peer:{link_namespace}:{sender}");
+    let request = serde_json::json!({
+        "to": { "verb": "dm", "agentId": "a_earl_ada", "name": "ada" },
+        "body": body,
+        "metadata": {
+            "peer": {
+                "originNode": link_label,
+                "originLinkId": link_namespace,
+                "via": [link_label],
+                "deliveryId": "d_retry_rename_1",
+                "fromName": sender,
+                "fromQualified": qualified,
+            }
+        },
+        "idempotencyKey": idempotency_key,
+    });
+    NewCommandIntent {
+        command_id: command_id.to_string(),
+        kind: command_kinds::message_post::SEND.to_string(),
+        project: "default".to_string(),
+        caller_name: qualified,
+        caller_session_id: Some(principal.clone()),
+        caller_agent_id: None,
+        caller_runtime_id: Some(principal.clone()),
+        caller_client_key: None,
+        caller_principal_id: Some(principal),
+        caller_kind: Some("trusted.human".to_string()),
+        caller_tier: Some("agent".to_string()),
+        idempotency_key: Some(idempotency_key.to_string()),
+        request_json: request.to_string(),
+        created_at: 1,
+    }
+}
+
+#[tokio::test]
+async fn delegated_peer_pending_ingress_retry_survives_link_rename_and_rejects_conflicts() {
+    for (label, namespace) in [
+        ("fresh-uuid", "lnk_550e8400-e29b-41d4-a716-446655440000"),
+        ("legacy-backfill", "milan"),
+    ] {
+        let store = migrated().await;
+        let repo = CommandIntents::new(&store);
+        let idempotency_key = format!("peer:dm:{namespace}:agent:a_earl_ada:d_retry_rename_1");
+        let first = delegated_peer_send_intent(
+            "cmd_peer_1",
+            namespace,
+            "milan",
+            "operator",
+            "hello across rename",
+            &idempotency_key,
+        );
+        assert_eq!(
+            repo.insert_pending_or_resume(first).await.unwrap(),
+            "cmd_peer_1",
+            "{label}"
+        );
+
+        // 1. Same command_id pending-ingress retry after link rename ("milan" -> "milan-laptop").
+        let same_cmd_retry = delegated_peer_send_intent(
+            "cmd_peer_1",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "hello across rename",
+            &idempotency_key,
+        );
+        assert_eq!(
+            repo.insert_pending_or_resume(same_cmd_retry).await.unwrap(),
+            "cmd_peer_1",
+            "{label}: same command_id retry across rename must resume"
+        );
+
+        // 2. Fresh command_id with same immutable idempotency_key after link rename.
+        let idempotent_retry = delegated_peer_send_intent(
+            "cmd_peer_2",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "hello across rename",
+            &idempotency_key,
+        );
+        assert_eq!(
+            repo.insert_pending_or_resume(idempotent_retry)
+                .await
+                .unwrap(),
+            "cmd_peer_1",
+            "{label}: idempotency key retry across rename must resume"
+        );
+
+        // 3. Conflicting retries after rename MUST fail closed!
+        let mut wrong_body = delegated_peer_send_intent(
+            "cmd_peer_1",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "mutated body!",
+            &idempotency_key,
+        );
+        assert!(
+            repo.insert_pending_or_resume(wrong_body.clone())
+                .await
+                .is_err(),
+            "{label}: altered body must fail closed"
+        );
+        wrong_body.command_id = "cmd_peer_3".into();
+        assert!(
+            repo.insert_pending_or_resume(wrong_body).await.is_err(),
+            "{label}: altered body on idempotency retry must fail closed"
+        );
+
+        let wrong_sender = delegated_peer_send_intent(
+            "cmd_peer_1",
+            namespace,
+            "milan-laptop",
+            "mallory",
+            "hello across rename",
+            &idempotency_key,
+        );
+        assert!(
+            repo.insert_pending_or_resume(wrong_sender).await.is_err(),
+            "{label}: altered sender must fail closed"
+        );
+
+        let mut wrong_origin_link = delegated_peer_send_intent(
+            "cmd_peer_1",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "hello across rename",
+            &idempotency_key,
+        );
+        wrong_origin_link.request_json = wrong_origin_link
+            .request_json
+            .replace(namespace, "lnk_rogue");
+        assert!(
+            repo.insert_pending_or_resume(wrong_origin_link)
+                .await
+                .is_err(),
+            "{label}: altered originLinkId must fail closed"
+        );
+
+        let mut rows = store
+            .conn
+            .query("SELECT COUNT(*) FROM command_intents", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            1
+        );
+    }
+}
+
+fn delegated_peer_thread_send_intent(
+    command_id: &str,
+    link_namespace: &str,
+    link_label: &str,
+    sender: &str,
+    thread_id: &str,
+    body: &str,
+    idempotency_key: &str,
+) -> NewCommandIntent {
+    let qualified = format!("{sender}@{link_label}");
+    let principal = format!("peer:{link_namespace}:{sender}");
+    let request = serde_json::json!({
+        "to": { "verb": "post", "thread": "ops" },
+        "expectedThreadId": thread_id,
+        "body": body,
+        "metadata": {
+            "peer": {
+                "originNode": link_label,
+                "originLinkId": link_namespace,
+                "via": [link_label],
+                "deliveryId": "d_th_rename_1",
+                "fromName": sender,
+                "fromQualified": qualified,
+            }
+        },
+        "idempotencyKey": idempotency_key,
+    });
+    NewCommandIntent {
+        command_id: command_id.to_string(),
+        kind: command_kinds::message_post::SEND.to_string(),
+        project: "default".to_string(),
+        caller_name: qualified,
+        caller_session_id: Some(principal.clone()),
+        caller_agent_id: None,
+        caller_runtime_id: Some(principal.clone()),
+        caller_client_key: None,
+        caller_principal_id: Some(principal),
+        caller_kind: Some("trusted.human".to_string()),
+        caller_tier: Some("agent".to_string()),
+        idempotency_key: Some(idempotency_key.to_string()),
+        request_json: request.to_string(),
+        created_at: 1,
+    }
+}
+
+fn delegated_peer_prompt_intent(
+    command_id: &str,
+    link_namespace: &str,
+    link_label: &str,
+    sender: &str,
+    session_id: &str,
+    text: &str,
+    client_message_id: &str,
+) -> NewCommandIntent {
+    let qualified = format!("{sender}@{link_label}");
+    let principal = format!("peer:{link_namespace}:{sender}");
+    let peer_session = format!("peer:{link_namespace}:{session_id}");
+    let request = serde_json::json!({
+        "name": "ada",
+        "agentId": "a_earl_ada",
+        "expectedSessionId": "s_ada_1",
+        "expectedRuntimeId": "s_ada_1",
+        "text": text,
+        "clientMessageId": client_message_id,
+    });
+    NewCommandIntent {
+        command_id: command_id.to_string(),
+        kind: command_kinds::harness::PROMPT.to_string(),
+        project: "default".to_string(),
+        caller_name: qualified,
+        caller_session_id: Some(peer_session.clone()),
+        caller_agent_id: None,
+        caller_runtime_id: Some(peer_session),
+        caller_client_key: None,
+        caller_principal_id: Some(principal),
+        caller_kind: Some("trusted.human".to_string()),
+        caller_tier: Some("agent".to_string()),
+        idempotency_key: Some(client_message_id.to_string()),
+        request_json: request.to_string(),
+        created_at: 1,
+    }
+}
+
+#[tokio::test]
+async fn delegated_peer_thread_and_prompt_crash_recovery_survive_link_rename_without_replay() {
+    use nexus_store::repos::daemon_state::PendingPromptReceipt;
+
+    let store = migrated().await;
+    let repo = CommandIntents::new(&store);
+    let namespace = "lnk_550e8400-e29b-41d4-a716-446655440000";
+
+    // 1. Thread post retry across rename resumes without replay and rejects thread witness drift.
+    let th_idem = format!("peer:thread:{namespace}:t_ops_1:d_th_rename_1");
+    let th_first = delegated_peer_thread_send_intent(
+        "cmd_peer_th_1",
+        namespace,
+        "milan",
+        "operator",
+        "t_ops_1",
+        "thread across rename",
+        &th_idem,
+    );
+    assert_eq!(
+        repo.insert_pending_or_resume(th_first).await.unwrap(),
+        "cmd_peer_th_1"
+    );
+    assert_eq!(
+        repo.insert_pending_or_resume(delegated_peer_thread_send_intent(
+            "cmd_peer_th_1",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "t_ops_1",
+            "thread across rename",
+            &th_idem,
+        ))
+        .await
+        .unwrap(),
+        "cmd_peer_th_1"
+    );
+    assert_eq!(
+        repo.insert_pending_or_resume(delegated_peer_thread_send_intent(
+            "cmd_peer_th_2",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "t_ops_1",
+            "thread across rename",
+            &th_idem,
+        ))
+        .await
+        .unwrap(),
+        "cmd_peer_th_1"
+    );
+    assert!(repo
+        .insert_pending_or_resume(delegated_peer_thread_send_intent(
+            "cmd_peer_th_1",
+            namespace,
+            "milan-laptop",
+            "operator",
+            "t_ops_wrong",
+            "thread across rename",
+            &th_idem,
+        ))
+        .await
+        .is_err());
+
+    // 2. Armed prompt without native receipt reaps to DELIVERY_UNCERTAIN across shutdown;
+    //    post-rename retry resumes that fail-closed uncertainty without re-queuing or replaying.
+    let uncertain_first = delegated_peer_prompt_intent(
+        "cmd_peer_prompt_uncertain",
+        namespace,
+        "milan",
+        "operator",
+        "origin_sess_1",
+        "run checks",
+        "cm_uncertain_1",
+    );
+    assert_eq!(
+        repo.insert_pending_or_resume_bounded_session_prompt(uncertain_first, 8)
+            .await
+            .unwrap(),
+        "cmd_peer_prompt_uncertain"
+    );
+    let claim_uncertain = repo
+        .claim_next_kind(100, 30, command_kinds::harness::PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim_uncertain.command_id, "cmd_peer_prompt_uncertain");
+    assert!(repo
+        .mark_prompt_started_for_claim(&claim_uncertain, 101)
+        .await
+        .unwrap());
+    repo.reap_claimed_for_shutdown(102).await.unwrap();
+
+    for retry_cmd_id in ["cmd_peer_prompt_uncertain", "cmd_peer_prompt_uncertain_2"] {
+        let resumed = repo
+            .insert_pending_or_resume_bounded_session_prompt(
+                delegated_peer_prompt_intent(
+                    retry_cmd_id,
+                    namespace,
+                    "milan-laptop",
+                    "operator",
+                    "origin_sess_1",
+                    "run checks",
+                    "cm_uncertain_1",
+                ),
+                8,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, "cmd_peer_prompt_uncertain");
+    }
+    let uncertain_row = repo
+        .get("cmd_peer_prompt_uncertain")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(uncertain_row.status, "error");
+    assert_eq!(uncertain_row.attempts, 1);
+    let err_json: serde_json::Value =
+        serde_json::from_str(uncertain_row.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_json["code"], nexus_contracts::codes::DELIVERY_UNCERTAIN);
+
+    // 3. Armed prompt with PendingPromptReceipt recovers to transport_written receipt on shutdown;
+    //    post-rename retry resumes that recovered receipt without replaying.
+    let receipt_first = delegated_peer_prompt_intent(
+        "cmd_peer_prompt_receipt",
+        namespace,
+        "milan",
+        "operator",
+        "origin_sess_1",
+        "run deploy",
+        "cm_receipt_1",
+    );
+    assert_eq!(
+        repo.insert_pending_or_resume_bounded_session_prompt(receipt_first, 8)
+            .await
+            .unwrap(),
+        "cmd_peer_prompt_receipt"
+    );
+    let claim_receipt = repo
+        .claim_next_kind(200, 30, command_kinds::harness::PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim_receipt.command_id, "cmd_peer_prompt_receipt");
+    assert!(repo
+        .mark_prompt_started_for_claim(&claim_receipt, 201)
+        .await
+        .unwrap());
+    PendingPromptReceipt {
+        command_id: claim_receipt.command_id.clone(),
+        attempt: claim_receipt.attempts,
+        message_id: "cm_receipt_1".into(),
+        session: "s_ada_1".into(),
+        harness: "claude".into(),
+    }
+    .arm(&store)
+    .await
+    .unwrap();
+    repo.reap_claimed_for_shutdown(202).await.unwrap();
+
+    for retry_cmd_id in ["cmd_peer_prompt_receipt", "cmd_peer_prompt_receipt_2"] {
+        let resumed = repo
+            .insert_pending_or_resume_bounded_session_prompt(
+                delegated_peer_prompt_intent(
+                    retry_cmd_id,
+                    namespace,
+                    "milan-laptop",
+                    "operator",
+                    "origin_sess_1",
+                    "run deploy",
+                    "cm_receipt_1",
+                ),
+                8,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, "cmd_peer_prompt_receipt");
+    }
+    let receipt_row = repo.get("cmd_peer_prompt_receipt").await.unwrap().unwrap();
+    assert_eq!(receipt_row.status, "done");
+    assert_eq!(receipt_row.attempts, 1);
+    let res_json: serde_json::Value =
+        serde_json::from_str(receipt_row.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res_json["receipt"], "transport_written");
+    assert!(repo
+        .claim_next_kind(300, 30, command_kinds::harness::PROMPT)
+        .await
+        .unwrap()
+        .is_none());
+}

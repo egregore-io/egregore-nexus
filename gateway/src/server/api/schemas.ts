@@ -768,6 +768,12 @@ export const peerLinkUpsertSchema = z
       .trim()
       .toLowerCase()
       .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "node must be a valid lowercase slug"),
+    label: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "label must be a valid lowercase slug")
+      .optional(),
     url: z.string().trim().min(1).optional(),
     token: z.string().trim().min(16, "pairing token must be at least 16 characters").optional(),
     mode: z.enum(["owner", "talk"]).optional(),
@@ -832,6 +838,12 @@ export const peerInviteAcceptSchema = z
       .toLowerCase()
       .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "node must be a valid lowercase slug")
       .optional(),
+    label: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "label must be a valid lowercase slug")
+      .optional(),
     url: z.string().trim().min(1).optional(),
     token: z.string().trim().min(16).optional(),
     mode: z.enum(["owner", "talk"]).optional(),
@@ -852,6 +864,16 @@ export const peerGrantUpsertSchema = z
     subjectKind: z.enum(["agent", "thread"]),
     subjectId: z.string().trim().min(1).max(256),
     capabilities: z.array(peerGrantCapabilitySchema).max(16).optional(),
+  })
+  .strict();
+
+export const peerLinkRenameSchema = z
+  .object({
+    label: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "label must be a valid lowercase slug"),
   })
   .strict();
 

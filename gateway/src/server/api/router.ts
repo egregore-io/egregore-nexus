@@ -232,6 +232,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/links/:node", projection: { read: "peer.link.detail" }, handler: h.getLinkDetail },
   { method: "POST", pattern: "/links/:node/approve", projection: { command: "gateway.peer.link.approve" }, handler: h.postLinkApprove },
   { method: "POST", pattern: "/links/:node/refuse", projection: { command: "gateway.peer.link.refuse" }, handler: h.postLinkRefuse },
+  { method: "POST", pattern: "/links/:node/rename", projection: { command: "gateway.peer.link.rename" }, handler: h.postLinkRename },
   { method: "DELETE", pattern: "/links/:node", projection: { command: "gateway.peer.link.remove" }, handler: h.deleteLink },
   { method: "GET", pattern: "/links/:node/grants", projection: { read: "peer.link.grants.list" }, handler: h.getLinkGrants },
   { method: "POST", pattern: "/links/:node/grants", projection: { command: "gateway.peer.grant.upsert", status: 201 }, handler: h.postLinkGrant },

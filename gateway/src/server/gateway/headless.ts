@@ -62,6 +62,7 @@ import { publishGatewayTransportHost } from "../transport/registry";
 import { createCommandIngressSubmitter } from "../command/ingress";
 import { PeerBusBridge } from "../peer/busBridge";
 import { PeerLinkManager } from "../peer/manager";
+import { resolveNexusHome } from "../peer/nodeIdentity";
 import { PeerRelay } from "../peer/relay";
 import {
   publishGatewayPeerBusBridge,
@@ -202,6 +203,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   startPeerLinks: async () => {
     const manager = new PeerLinkManager({
       db: getGatewayStore,
+      nexusHome: resolveNexusHome(),
       publicUrl: process.env.NEXUS_PUBLIC_URL?.trim() || process.env.NEXUS_WEB_PUBLIC_URL?.trim() || undefined,
       relayUrl: process.env.NEXUS_PEER_RELAY_URL?.trim() || undefined,
       relayToken: process.env.NEXUS_PEER_RELAY_TOKEN?.trim() || undefined,

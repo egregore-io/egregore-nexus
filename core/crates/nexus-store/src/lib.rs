@@ -15,6 +15,7 @@ pub mod daemon_store;
 mod error;
 pub mod events;
 pub mod migrate;
+pub mod peer_caller;
 pub mod repos;
 pub mod search_index;
 pub mod state;
