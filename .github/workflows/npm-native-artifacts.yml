@@ -280,14 +280,16 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
+            node: 22.21.1
           - runner: macos-15-intel
             arch: x64
+            node: 24
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - uses: actions/download-artifact@v4
         with:
           name: nexus-npm
