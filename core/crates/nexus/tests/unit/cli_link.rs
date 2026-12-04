@@ -156,6 +156,19 @@ async fn spawn_mock_gateway(
             post(|| async { Json(json!({ "ok": true, "link": { "node": "earl", "mode": "talk", "direction": "inbound", "approvalState": "approved", "status": "connected" } })) }),
         )
         .route(
+            "/api/v1/links/earl-2/visibility",
+            post(|State(st): State<Arc<Mutex<MockGatewayState>>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                let ipc = headers.contains_key("x-nexus-local-ipc-token");
+                st.lock().unwrap().requests.push(("POST".into(), "/api/v1/links/earl-2/visibility".into(), Some(body.clone()), ipc));
+                if body["visibility"] == "old-protocol" {
+                    return (StatusCode::CONFLICT, Json(json!({"error": {
+                        "code":"peer_protocol_upgrade_required", "message":"Peer requires Nexus >= 0.2.3; renew the link"
+                    }})));
+                }
+                (StatusCode::OK, Json(json!({"link":{"node":"earl-2","visibility":body["visibility"]}})))
+            }),
+        )
+        .route(
             "/api/v1/links/earl-2/rename",
             post(|State(st): State<Arc<Mutex<MockGatewayState>>>, headers: HeaderMap, Json(body): Json<Value>| async move {
                 let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
@@ -308,6 +321,7 @@ async fn accept_and_invite_talk_persist_setting_and_restart_on_501() {
             node: None,
             ttl: Some("15m".into()),
             public_url: None,
+            visibility: None,
         }),
     )
     .await
@@ -505,4 +519,152 @@ fn link_keeps_invite_modes_lifecycle_and_explicit_thread_mapping_commands() {
             "supported command rejected: {args:?}"
         );
     }
+}
+
+#[test]
+fn visibility_cli_parses_opaque_strings_and_help_has_no_side_effects() {
+    let dir = TempDir::new().unwrap();
+    for raw in ["all", "none", " Alice, a_immutable ; @operators "] {
+        let parsed = Cli::try_parse_from(["nexus", "link", "invite", "--visibility", raw]).unwrap();
+        match parsed.command {
+            crate::cli::Command::Link(LinkCmd::Invite(args)) => {
+                assert_eq!(args.visibility.as_deref(), Some(raw))
+            }
+            _ => panic!("expected invite"),
+        }
+        let parsed = Cli::try_parse_from(["nexus", "link", "visibility", "earl-2", raw]).unwrap();
+        match parsed.command {
+            crate::cli::Command::Link(LinkCmd::Visibility { node, visibility }) => {
+                assert_eq!(node, "earl-2");
+                assert_eq!(visibility, raw);
+            }
+            _ => panic!("expected visibility"),
+        }
+    }
+    match Cli::try_parse_from(["nexus", "link", "invite"])
+        .unwrap()
+        .command
+    {
+        crate::cli::Command::Link(LinkCmd::Invite(args)) => assert!(args.visibility.is_none()),
+        _ => panic!("expected invite"),
+    }
+    for args in [
+        vec!["nexus", "link", "invite", "--help"],
+        vec!["nexus", "link", "visibility", "--help"],
+    ] {
+        let help = Cli::try_parse_from(args).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help.to_string().to_ascii_lowercase().contains("visibility"));
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn invite_visibility_is_optional_and_passed_unchanged_to_existing_api() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, server) = spawn_mock_gateway(true).await;
+    std::fs::write(
+        dir.path().join("gateway.json"),
+        json!({"url":url}).to_string(),
+    )
+    .unwrap();
+    let boot = TestBootstrap {
+        talk_flag: Arc::new(Mutex::new(true)),
+        started_calls: Arc::new(Mutex::new(Vec::new())),
+        restart_calls: Arc::new(Mutex::new(0)),
+    };
+    for visibility in [None, Some(" Alice, a_immutable ; @operators ".to_string())] {
+        run_with(
+            dir.path(),
+            &boot,
+            LinkCmd::Invite(LinkInviteArgs {
+                mode: Some("owner".into()),
+                node: None,
+                ttl: None,
+                public_url: None,
+                visibility: visibility.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let captured = state.lock().unwrap().requests.last().unwrap().clone();
+        assert_eq!(captured.0, "POST");
+        assert_eq!(captured.1, "/api/v1/links/invites");
+        assert_eq!(
+            captured
+                .2
+                .as_ref()
+                .unwrap()
+                .get("visibility")
+                .and_then(Value::as_str),
+            visibility.as_deref()
+        );
+        assert!(!captured.3);
+    }
+    assert!(boot.started_calls.lock().unwrap().is_empty());
+    assert_eq!(*boot.restart_calls.lock().unwrap(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn visibility_update_posts_raw_selector_and_keeps_gateway_version_error_actionable() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, server) = spawn_mock_gateway(true).await;
+    std::fs::write(
+        dir.path().join("gateway.json"),
+        json!({"url":url}).to_string(),
+    )
+    .unwrap();
+    let boot = TestBootstrap {
+        talk_flag: Arc::new(Mutex::new(true)),
+        started_calls: Arc::new(Mutex::new(Vec::new())),
+        restart_calls: Arc::new(Mutex::new(0)),
+    };
+    let raw = " Alice, a_immutable ; @operators ";
+    run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Visibility {
+            node: "Earl-2".into(),
+            visibility: raw.into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().requests.last().unwrap().clone(),
+        (
+            "POST".into(),
+            "/api/v1/links/earl-2/visibility".into(),
+            Some(json!({"visibility":raw})),
+            false
+        )
+    );
+    let error = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Visibility {
+            node: "earl-2".into(),
+            visibility: "old-protocol".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error
+        .format_message()
+        .contains("peer_protocol_upgrade_required"));
+    assert!(error
+        .format_message()
+        .contains("Peer requires Nexus >= 0.2.3; renew the link"));
+    assert!(boot.started_calls.lock().unwrap().is_empty());
+    assert_eq!(*boot.restart_calls.lock().unwrap(), 0);
+    server.abort();
+}
+
+#[test]
+fn link_list_and_status_keep_protocol_renewal_last_error_visible() {
+    let error = "Peer requires Nexus >= 0.2.3; renew the link";
+    let link = json!({"node":"earl-2","status":"error","lastError":error});
+    assert!(format_links_list(&json!({"links":[link.clone()]})).contains(error));
+    assert!(format_link_detail(&json!({"link":link})).contains(error));
 }

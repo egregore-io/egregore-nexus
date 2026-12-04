@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import type { Client, Row } from "@libsql/client";
 
 import {
+  LINK_PROTOCOL_VERSION,
+  MIN_LINK_PROTOCOL_VERSION,
   DEFAULT_TALK_AGENT_CAPABILITIES,
   DEFAULT_TALK_THREAD_CAPABILITIES,
   formatQualifiedRemoteName,
@@ -22,6 +24,57 @@ export type PeerLinkDirection = "inbound" | "outbound";
 export type PeerLinkStatus = "connecting" | "connected" | "disconnected" | "error";
 export type PeerGrantSubjectKind = "agent" | "thread";
 
+/** Local agents advertised to this peer; selected values are immutable local agent IDs. */
+export interface PeerVisibility {
+  mode: "all" | "none" | "selected";
+  agentIds: string[];
+  /** Existing Nexus admin group names; membership is resolved at export time. */
+  groups?: string[];
+}
+
+export const LEGACY_PEER_LINK_RENEWAL_ERROR = "Peer link needs renewal: update both nodes to Nexus 0.2.3, remove this link and re-link with a new invite.";
+
+/** Bound durable selectors; callers resolve exact local identities and existing admin groups. */
+export function normalizePeerVisibility(value: unknown): PeerVisibility {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("invalid peer visibility");
+  }
+  const visibility = value as Record<string, unknown>;
+  if (visibility.mode !== "all" && visibility.mode !== "none" && visibility.mode !== "selected") {
+    throw new Error("peer visibility mode must be all, none or selected");
+  }
+  const groups = visibility.groups ?? [];
+  if (!Array.isArray(visibility.agentIds) || !Array.isArray(groups)
+    || visibility.agentIds.length + groups.length > 512) {
+    throw new Error("peer visibility requires at most 512 agent or group selectors");
+  }
+  const validSelector = (id: unknown, maxLength: number): id is string =>
+    typeof id === "string" && id.trim().length > 0 && id.length <= maxLength && !/[\u0000-\u001f\u007f-\u009f]/.test(id);
+  if (visibility.agentIds.some((id) => !validSelector(id, 256))) {
+    throw new Error("peer visibility requires bounded immutable agent IDs without control characters");
+  }
+  if (groups.some((group) => !validSelector(group, 128))) {
+    throw new Error("peer visibility requires bounded group names without control characters");
+  }
+  return visibility.mode === "selected"
+    ? {
+        mode: "selected",
+        agentIds: [...new Set(visibility.agentIds as string[])].sort(),
+        groups: [...new Set(groups as string[])].sort(),
+      }
+    : { mode: visibility.mode, agentIds: [] };
+}
+
+function readPeerVisibility(value: unknown): PeerVisibility {
+  if (value === null || value === undefined) return { mode: "all", agentIds: [] };
+  try {
+    return normalizePeerVisibility(JSON.parse(String(value)));
+  } catch {
+    // Malformed durable policy must never widen what a peer can see.
+    return { mode: "none", agentIds: [] };
+  }
+}
+
 export interface PeerLinkRow {
   node: string;
   linkId: string;
@@ -33,6 +86,8 @@ export interface PeerLinkRow {
   ownerName?: string;
   fingerprint?: string;
   generation: number;
+  protocolVersion: number;
+  visibility: PeerVisibility;
   status: PeerLinkStatus;
   rosterSynced: boolean;
   rosterRevision: number;
@@ -56,6 +111,8 @@ export interface PeerLinkSecretRecord {
   ownerName?: string;
   fingerprint?: string;
   generation: number;
+  protocolVersion: number;
+  visibility: PeerVisibility;
   tokenHash: string;
   tokenSecret?: string;
   status: PeerLinkStatus;
@@ -146,6 +203,8 @@ export interface PeerInviteGrantSpec {
 }
 
 export interface PeerInviteRow {
+  protocolVersion: number;
+  visibility: PeerVisibility;
   inviteId: string;
   node: string;
   mode: PeerLinkMode;
@@ -340,7 +399,7 @@ function isRemoteNodeIdUniqueConstraintError(error: unknown): boolean {
 }
 
 const PEER_LINK_SELECT_SQL = `SELECT l.node_name, l.link_id, l.wire_node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
-       l.generation, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
+       l.generation, l.protocol_version, l.visibility_json, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
        l.last_connected_at, l.last_disconnected_at, l.last_error,
        l.created_at, l.updated_at,
        (SELECT COUNT(*) FROM peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count
@@ -450,6 +509,7 @@ export async function insertPeerLink(
     now?: number;
     localNodeName?: string;
     localNodeId?: string;
+    visibility?: PeerVisibility;
   },
 ): Promise<PeerLinkRow> {
   const cleanRequestedNode = input.node.trim().toLowerCase();
@@ -480,6 +540,7 @@ export async function insertPeerLink(
   const mode: PeerLinkMode = input.mode === "owner" ? "owner" : "talk";
   const approvalState: PeerLinkApprovalState =
     input.approvalState ?? (mode === "owner" ? "approved" : "approved");
+  const visibility = normalizePeerVisibility(input.visibility ?? { mode: "all", agentIds: [] });
   const tokenHash = hashPeerToken(input.token);
   const tokenSecret = input.direction === "outbound" ? input.token : null;
 
@@ -528,8 +589,8 @@ export async function insertPeerLink(
       sql: `INSERT INTO peer_links
             (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
              token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id,
-             created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'disconnected', 0, 0, ?, ?, ?)`,
+             created_at, updated_at, protocol_version, visibility_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
       args: [
         targetNode,
         linkId,
@@ -545,6 +606,7 @@ export async function insertPeerLink(
         cleanRemoteNodeId,
         ts,
         ts,
+        JSON.stringify(visibility),
       ],
     });
     const row = await readPeerLinkRow(tx, targetNode);
@@ -580,7 +642,7 @@ export async function insertPeerLink(
 
 export type RotateInboundPeerLinkResult =
   | { ok: true; link: PeerLinkRow }
-  | { ok: false; reason: "not_found" | "not_inbound" | "mode_mismatch" | "generation_mismatch"; currentGeneration?: number };
+  | { ok: false; reason: "not_found" | "not_inbound" | "mode_mismatch" | "generation_mismatch" | "needs_renewal"; currentGeneration?: number };
 
 export async function rotateInboundPeerLink(
   db: Client,
@@ -608,13 +670,17 @@ export async function rotateInboundPeerLink(
   const tx = await db.transaction("write");
   try {
     const existingRes = await tx.execute({
-      sql: "SELECT direction, mode, approval_state, generation FROM peer_links WHERE node_name = ? LIMIT 1",
+      sql: "SELECT direction, mode, approval_state, generation, protocol_version FROM peer_links WHERE node_name = ? LIMIT 1",
       args: [input.node],
     });
     const existing = existingRes.rows[0];
     if (!existing) {
       await tx.rollback();
       return { ok: false, reason: "not_found" };
+    }
+    if (Number(existing.protocol_version ?? 1) < MIN_LINK_PROTOCOL_VERSION) {
+      await tx.rollback();
+      return { ok: false, reason: "needs_renewal" };
     }
     if (String(existing.direction) !== "inbound") {
       await tx.rollback();
@@ -667,6 +733,64 @@ export async function rotateInboundPeerLink(
     }
     await tx.commit();
     return { ok: true, link: row };
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Retain obsolete links for renewal UX while permanently excluding their credentials. */
+export async function expireLegacyPeerLinks(db: Client, now = Date.now()): Promise<void> {
+  if (!(await peerTablesExist(db))) return;
+  const tx = await db.transaction("write");
+  try {
+    await tx.execute({
+      sql: `UPDATE peer_links
+            SET generation = CASE WHEN last_error = ? THEN generation ELSE generation + 1 END,
+                status = 'error', roster_synced = 0, roster_revision = 0,
+                last_error = ?, last_disconnected_at = ?, updated_at = ?
+            WHERE NOT (typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION})
+              AND (last_error IS NOT ? OR status <> 'error' OR roster_synced <> 0 OR roster_revision <> 0)`,
+      args: [LEGACY_PEER_LINK_RENEWAL_ERROR, LEGACY_PEER_LINK_RENEWAL_ERROR, now, now, LEGACY_PEER_LINK_RENEWAL_ERROR],
+    });
+    await tx.execute({
+      sql: `UPDATE peer_invites SET revoked_at = ?
+            WHERE NOT (typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}) AND revoked_at IS NULL`,
+      args: [now],
+    });
+    await tx.commit();
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function getPeerVisibility(db: Client, node: string): Promise<PeerVisibility> {
+  if (!(await peerTablesExist(db))) return { mode: "all", agentIds: [] };
+  const result = await db.execute({
+    sql: "SELECT visibility_json FROM peer_links WHERE node_name = ? LIMIT 1",
+    args: [node],
+  });
+  return readPeerVisibility(result.rows[0]?.visibility_json);
+}
+
+export async function setPeerVisibility(
+  db: Client,
+  node: string,
+  visibility: PeerVisibility,
+  now = Date.now(),
+): Promise<PeerLinkRow | null> {
+  const canonical = normalizePeerVisibility(visibility);
+  if (!(await peerTablesExist(db))) return null;
+  const tx = await db.transaction("write");
+  try {
+    const result = await tx.execute({
+      sql: "UPDATE peer_links SET visibility_json = ?, updated_at = ? WHERE node_name = ?",
+      args: [JSON.stringify(canonical), now, node],
+    });
+    const link = Number(result.rowsAffected ?? 0) > 0 ? await readPeerLinkRow(tx, node) : undefined;
+    await tx.commit();
+    return link ?? null;
   } catch (error) {
     await tx.rollback().catch(() => undefined);
     throw error;
@@ -948,8 +1072,9 @@ export async function listPeerLinkSecrets(db: Client): Promise<PeerLinkSecretRec
   if (!(await peerTablesExist(db))) return [];
   const result = await db.execute(`
     SELECT node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
-           token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id
+           protocol_version, visibility_json, token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id
     FROM peer_links
+    WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
     ORDER BY node_name ASC
   `);
   return result.rows.map((row) => ({
@@ -963,6 +1088,8 @@ export async function listPeerLinkSecrets(db: Client): Promise<PeerLinkSecretRec
     ownerName: optionalString(row.owner_name),
     fingerprint: optionalString(row.fingerprint),
     generation: Number(row.generation ?? 1),
+    protocolVersion: Number(row.protocol_version ?? 1),
+    visibility: readPeerVisibility(row.visibility_json),
     tokenHash: String(row.token_hash),
     tokenSecret: optionalString(row.token_secret),
     status: parsePeerLinkStatus(row.status),
@@ -988,7 +1115,7 @@ export async function setPeerLinkApproval(
   const res = await db.execute({
     sql: `UPDATE peer_links
           SET approval_state = ?, updated_at = ?
-          WHERE node_name = ?${genClause}`,
+          WHERE node_name = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}${genClause}`,
     args,
   });
   if (Number(res.rowsAffected ?? 0) === 0) return undefined;
@@ -1028,7 +1155,7 @@ export async function setPeerLinkMetadata(
     args.push(input.expectedGeneration);
   }
   const res = await db.execute({
-    sql: `UPDATE peer_links SET ${sets.join(", ")} WHERE node_name = ?${genClause}`,
+    sql: `UPDATE peer_links SET ${sets.join(", ")} WHERE node_name = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}${genClause}`,
     args,
   });
   return Number(res.rowsAffected ?? 0) > 0;
@@ -1042,13 +1169,14 @@ export async function approveConsumedPeerInviteLinks(db: Client, now = Date.now(
   if (!(await peerTablesExist(db))) return;
   await db.execute({
     sql: `UPDATE peer_links SET approval_state = 'approved', updated_at = ?
-          WHERE direction = 'inbound' AND approval_state = 'pending'
+          WHERE direction = 'inbound' AND approval_state = 'pending' AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
             AND EXISTS (
               SELECT 1 FROM peer_invites AS invite
               WHERE invite.token_hash = peer_links.token_hash
                 AND invite.mode = peer_links.mode
                 AND invite.consumed_at = peer_links.created_at
                 AND invite.revoked_at IS NULL
+                AND typeof(invite.protocol_version) = 'integer' AND invite.protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
             )`,
     args: [now],
   });
@@ -1135,7 +1263,7 @@ export async function setPeerLinkStatus(
               last_disconnected_at = COALESCE(?, last_disconnected_at),
               last_error = CASE WHEN ? THEN NULL ELSE COALESCE(?, last_error) END,
               updated_at = ?
-          WHERE node_name = ?${genClause}`,
+          WHERE node_name = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}${genClause}`,
     args,
   });
   return Number(res.rowsAffected ?? 0) > 0;
@@ -1150,7 +1278,8 @@ export async function markAllPeerLinksDisconnected(db: Client, now = Date.now())
               roster_revision = 0,
               last_disconnected_at = COALESCE(last_disconnected_at, ?),
               updated_at = ?
-          WHERE status <> 'disconnected' OR roster_synced <> 0 OR roster_revision <> 0`,
+          WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
+            AND (status <> 'disconnected' OR roster_synced <> 0 OR roster_revision <> 0)`,
     args: [now, now],
   });
 }
@@ -1229,7 +1358,7 @@ export async function replacePeerRemoteAgents(
   const tx = await db.transaction("write");
   try {
     const linkRes = await tx.execute({
-      sql: "SELECT generation, status, roster_synced, roster_revision FROM peer_links WHERE node_name = ? LIMIT 1",
+      sql: `SELECT generation, status, roster_synced, roster_revision FROM peer_links WHERE node_name = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} LIMIT 1`,
       args: [node],
     });
     const linkRow = linkRes.rows[0];
@@ -2238,6 +2367,7 @@ export async function createPeerInvite(
     ownerName?: string;
     expiresInMs?: number;
     grants?: readonly PeerInviteGrantSpec[];
+    visibility?: PeerVisibility;
     now?: number;
   },
 ): Promise<{ invite: PeerInviteRow; token: string }> {
@@ -2271,14 +2401,17 @@ export async function createPeerInvite(
     }
   }
   const ownerName = input.ownerName?.trim() || undefined;
+  const visibility = normalizePeerVisibility(input.visibility ?? { mode: "all", agentIds: [] });
   await db.execute({
     sql: `INSERT INTO peer_invites
-          (invite_id, node_name, mode, owner_name, token_hash, expires_at, consumed_at, revoked_at, grants_json, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-    args: [inviteId, node, mode, ownerName ?? null, tokenHash, expiresAt, JSON.stringify(grants), now],
+          (invite_id, node_name, mode, owner_name, token_hash, expires_at, consumed_at, revoked_at, grants_json, created_at, protocol_version, visibility_json)
+          VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
+    args: [inviteId, node, mode, ownerName ?? null, tokenHash, expiresAt, JSON.stringify(grants), now, JSON.stringify(visibility)],
   });
   return {
     invite: {
+      protocolVersion: LINK_PROTOCOL_VERSION,
+      visibility,
       inviteId,
       node,
       mode,
@@ -2294,7 +2427,7 @@ export async function createPeerInvite(
 export async function listPeerInvites(db: Client): Promise<PeerInviteRow[]> {
   if (!(await peerTablesExist(db))) return [];
   const res = await db.execute(
-    `SELECT invite_id, node_name, mode, owner_name, expires_at, consumed_at, revoked_at, grants_json, created_at
+    `SELECT invite_id, node_name, mode, owner_name, expires_at, consumed_at, revoked_at, grants_json, created_at, protocol_version, visibility_json
      FROM peer_invites
      ORDER BY created_at DESC`,
   );
@@ -2314,7 +2447,7 @@ export async function inspectInboundPeerInvite(
     return { status: "invalid" };
   }
   const res = await db.execute(
-    `SELECT invite_id, node_name, mode, owner_name, token_hash, expires_at, consumed_at, revoked_at
+    `SELECT invite_id, node_name, mode, owner_name, token_hash, expires_at, consumed_at, revoked_at, protocol_version
      FROM peer_invites`,
   );
   let matched: Row | undefined;
@@ -2333,7 +2466,7 @@ export async function inspectInboundPeerInvite(
   const expiresAt = Number(matched.expires_at);
   const revokedAt = optionalNumber(matched.revoked_at);
   const consumedAt = optionalNumber(matched.consumed_at);
-  if (revokedAt !== undefined) {
+  if (Number(matched.protocol_version ?? 1) < MIN_LINK_PROTOCOL_VERSION || revokedAt !== undefined) {
     return { status: "refused", inviteId, mode, ownerName, expiresAt, timeLeftMs: 0 };
   }
   if (consumedAt !== undefined) {
@@ -2395,9 +2528,9 @@ export async function consumeInboundPeerInvite(
     throw new PeerNodeIdConflictError(rawClaimedNodeId, "local_node");
   }
   const candidates = await db.execute({
-    sql: `SELECT invite_id, node_name, mode, owner_name, token_hash, expires_at, grants_json
+    sql: `SELECT invite_id, node_name, mode, owner_name, token_hash, expires_at, grants_json, visibility_json
           FROM peer_invites
-          WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+          WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
     args: [now],
   });
   let matched: Row | undefined;
@@ -2479,7 +2612,7 @@ export async function consumeInboundPeerInvite(
     const consumeRes = await tx.execute({
       sql: `UPDATE peer_invites
             SET consumed_at = ?, node_name = ?
-            WHERE invite_id = ? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+            WHERE invite_id = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
       args: [now, node, inviteId, now],
     });
     if (Number(consumeRes.rowsAffected ?? 0) === 0) {
@@ -2489,13 +2622,13 @@ export async function consumeInboundPeerInvite(
     await tx.execute({
       sql: `INSERT INTO peer_links
             (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
-             token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at)
-            VALUES (?, ?, ?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?)`,
-      args: [node, linkId, wireNode, mode, approvalState, fingerprint, tokenHash, rawClaimedNodeId, now, now],
+             token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at, protocol_version, visibility_json)
+            VALUES (?, ?, ?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
+      args: [node, linkId, wireNode, mode, approvalState, fingerprint, tokenHash, rawClaimedNodeId, now, now, JSON.stringify(readPeerVisibility(matched.visibility_json))],
     });
     const created = await tx.execute({
       sql: `SELECT node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint,
-                   generation, token_hash, token_secret, status, roster_synced, roster_revision,
+                   generation, protocol_version, visibility_json, token_hash, token_secret, status, roster_synced, roster_revision,
                    remote_node_id
             FROM peer_links WHERE node_name = ? LIMIT 1`,
       args: [node],
@@ -2514,6 +2647,8 @@ export async function consumeInboundPeerInvite(
       ownerName: optionalString(row.owner_name),
       fingerprint: optionalString(row.fingerprint),
       generation: Number(row.generation ?? 1),
+      protocolVersion: Number(row.protocol_version ?? 1),
+      visibility: readPeerVisibility(row.visibility_json),
       tokenHash: String(row.token_hash),
       tokenSecret: undefined,
       status: parsePeerLinkStatus(row.status),
@@ -2624,12 +2759,12 @@ export async function listInboundPeerCandidatePsks(
     db.execute(
       `SELECT token_hash
        FROM peer_links
-       WHERE direction = 'inbound' AND approval_state <> 'refused'`,
+       WHERE direction = 'inbound' AND approval_state <> 'refused' AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}`,
     ),
     db.execute({
       sql: `SELECT token_hash
             FROM peer_invites
-            WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+            WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
       args: [now],
     }),
   ]);
@@ -2642,6 +2777,29 @@ export async function listInboundPeerCandidatePsks(
     psks.push(Buffer.from(hex, "hex"));
   }
   return psks;
+}
+
+/**
+ * Legacy PSKs may decrypt only enough of an E2E handshake to deliver a protocol
+ * rejection. They are never application authentication or invite credentials.
+ * Refused links and all invites are excluded; excess legacy rows fail closed.
+ */
+export async function listLegacyPeerRejectionPsks(db: Client): Promise<Buffer[]> {
+  if (!(await peerTablesExist(db))) return [];
+  const result = await db.execute(`
+    SELECT token_hash FROM peer_links
+    WHERE direction = 'inbound' AND approval_state <> 'refused'
+      AND NOT (typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION})
+    ORDER BY node_name ASC
+    LIMIT 513
+  `);
+  if (result.rows.length > 512) return [];
+  const hashes = new Set<string>();
+  for (const row of result.rows) {
+    const hex = typeof row.token_hash === "string" ? row.token_hash.trim().toLowerCase() : "";
+    if (/^[0-9a-f]{64}$/.test(hex)) hashes.add(hex);
+  }
+  return [...hashes].map((hex) => Buffer.from(hex, "hex"));
 }
 
 export async function createPeerRelayMember(
@@ -2758,6 +2916,8 @@ function toPeerLinkRow(row: Row): PeerLinkRow {
     ownerName: optionalString(row.owner_name),
     fingerprint: optionalString(row.fingerprint),
     generation: Number(row.generation ?? 1),
+    protocolVersion: Number(row.protocol_version ?? 1),
+    visibility: readPeerVisibility(row.visibility_json),
     status: parsePeerLinkStatus(row.status),
     rosterSynced: Number(row.roster_synced ?? 0) !== 0,
     rosterRevision: Number(row.roster_revision ?? 0),
@@ -2822,6 +2982,8 @@ function toPeerGrantRow(row: Row): PeerGrantRow {
 
 function toPeerInviteRow(row: Row): PeerInviteRow {
   return {
+    protocolVersion: Number(row.protocol_version ?? 1),
+    visibility: readPeerVisibility(row.visibility_json),
     inviteId: String(row.invite_id),
     node: String(row.node_name),
     mode: parsePeerLinkMode(row.mode),

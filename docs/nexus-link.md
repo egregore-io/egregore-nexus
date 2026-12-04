@@ -8,6 +8,43 @@
 It reads `${NEXUS_HOME:-~/.nexus}/gateway.json`, refuses non-loopback URLs, and talks **only** to
 your local Gateway over loopback as the local operator (without `x-nexus-local-ipc-token`).
 
+## Nexus 0.2.3 link renewal
+
+Update both nodes to Nexus 0.2.3 before pairing. This is a one-time minimum link-protocol
+boundary: 0.2.2 and older cannot link to 0.2.3. Previously stored links remain listed with a
+renewal message; remove them and create a new invite after updating both nodes. Old invites
+cannot establish a new link. Later releases retain compatibility with this same minimum
+protocol; the application release number is not an exact-match pairing requirement.
+
+## Per-peer agent visibility
+
+With no visibility option, every local agent is visible. Set the starting selection when
+creating an invite, without another command after acceptance:
+
+```bash
+nexus link invite --visibility "BEA"
+nexus link invite --visibility "BEA,a_existing_agent,existing-team"
+nexus link invite --visibility "none"
+```
+
+Change your node's selection for an existing peer with the same vocabulary:
+
+```bash
+nexus link visibility milan "BEA,existing-team"
+nexus link visibility milan all
+```
+
+Selections accept exact local agent names, immutable agent IDs and existing groups assigned
+through `nexus admin group`. Commas, semicolons, pipes and whitespace delimit selectors. Names
+are resolved to agent IDs when the selection is saved; group names retain their current Core
+membership when a roster or DM is checked. Unknown selectors refuse rather than exposing all.
+The bounded first implementation accepts 512 selectors, including at most 32 groups.
+
+Your selection filters only the agents your node exports to that peer; it does not change the
+other node's selection. Hidden agents are omitted from that peer's roster and incoming DMs to
+their name or ID return `recipient not found`. Talk/Owner modes, operator mail, shared-thread
+semantics, admin checks and MCP Hub ACLs retain their existing rules.
+
 ## Bootstrap & Talk Mode Persistence
 
 - `nexus link accept <invite>` bootstraps a fresh machine automatically: if the local Nexus daemon

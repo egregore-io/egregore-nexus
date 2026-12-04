@@ -1022,6 +1022,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
         const ws = new WebSocket(resolvePeerWsUrl(box2HttpUrl), {
           headers: {
             authorization: `Bearer ${talkToken}`,
+            "x-nexus-link-protocol": "2",
             "x-nexus-peer-node": "desk",
           },
         });

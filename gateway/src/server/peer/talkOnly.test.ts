@@ -516,7 +516,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     await new Promise(resolve => setTimeout(resolve, 120));
     expect((await getPeerLink(earl.db, "manual-peer"))?.approvalState).toBe("pending");
     await waitFor(pendingConnected);
-    socket().send(JSON.stringify({ t: "peer.welcome", version: 1, node: "manual-peer", approvalState: "approved", capabilities: [] }));
+    socket().send(JSON.stringify({ t: "peer.welcome", linkProtocolVersion: 2, version: 1, node: "manual-peer", approvalState: "approved", capabilities: [] }));
     await new Promise(resolve => setTimeout(resolve, 120));
     expect((await getPeerLink(earl.db, "manual-peer"))?.approvalState).toBe("pending");
     await waitFor(pendingConnected);
@@ -1300,6 +1300,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       const ws = new WebSocket(`${earl.url.replace(/^http:/, "ws:")}${PEER_WS_PATH}`, {
         headers: {
           authorization: `Bearer ${inv2Token}`,
+          "x-nexus-link-protocol": "2",
           "x-nexus-peer-node": milan1.manager.localNodeName,
           "x-nexus-peer-node-id": milan1.manager.localNodeId,
         },

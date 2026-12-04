@@ -245,7 +245,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       { authorization: "Bearer wrong-token-1234567890" },
     ] as Array<Record<string, string>>) {
       const statusCode = await new Promise<number>((resolve, reject) => {
-        const ws = new WebSocket(resolvePeerWsUrl(box2.url), { headers });
+        const ws = new WebSocket(resolvePeerWsUrl(box2.url), { headers: { ...headers, "x-nexus-link-protocol": "2" } });
         ws.once("unexpected-response", (_req, res) => {
           resolve(res.statusCode ?? 0);
           ws.close();
@@ -266,6 +266,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       const ws = new WebSocket(resolvePeerWsUrl(box2.url), {
         headers: {
           authorization: `Bearer ${token}`,
+          "x-nexus-link-protocol": "2",
           "x-nexus-peer-node": "impostor",
         },
       });
@@ -449,6 +450,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       const ws = new WebSocket(resolvePeerWsUrl(host.url), {
         headers: {
           authorization: `Bearer ${inviteRes.token}`,
+          "x-nexus-link-protocol": "2",
           "x-nexus-peer-node": "impostor",
         },
       });
@@ -712,6 +714,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         if (msg.t === "peer.hello") {
           ws.send(JSON.stringify({
             t: "peer.welcome",
+            linkProtocolVersion: 2,
             version: 1,
             node: "box2",
             ownerName: "earl",
@@ -1112,6 +1115,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
               ws.send(
                 JSON.stringify({
                   t: "peer.welcome",
+                  linkProtocolVersion: 2,
                   version: 1,
                   node: "box2",
                   ...(impersonatedNodeId !== undefined ? { nodeId: impersonatedNodeId } : {}),
@@ -1286,6 +1290,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
             ws.send(
               JSON.stringify({
                 t: "peer.welcome",
+                linkProtocolVersion: 2,
                 version: 1,
                 node: "legacy-box",
                 approvalState: "approved",

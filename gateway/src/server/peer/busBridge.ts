@@ -2065,6 +2065,10 @@ export class PeerBusBridge {
       }
     }
 
+    if (dmTarget.kind === "agent" && !await this.manager.isAgentVisibleToPeer(ctx.peerNode, dmTarget.agentId)) {
+      throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
+    }
+
     const linkNamespace = link.linkId;
     const exactTargetKey =
       dmTarget.kind === "agent" ? `agent:${dmTarget.agentId}` : `operator:${dmTarget.name}`;

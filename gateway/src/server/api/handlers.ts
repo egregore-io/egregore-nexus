@@ -100,6 +100,7 @@ import {
   agentMemoryAgentOverrideSchema,
   peerLinkUpsertSchema,
   peerLinkRenameSchema,
+  peerLinkVisibilitySchema,
   peerInviteCreateSchema,
   peerInvitePreviewSchema,
   peerInviteInspectSchema,
@@ -2261,6 +2262,25 @@ export const postLinkRename: Handler = async ({ deps, params, ...rest }) => {
   }
 };
 
+export const postLinkVisibility: Handler = async ({ deps, params, ...rest }) => {
+  const body = parseBody({ deps, params, ...rest }, peerLinkVisibilitySchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  try {
+    const link = await manager.setVisibility(node, body.visibility);
+    return ok({ ok: true, link });
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code, error.extra);
+    }
+    throw error;
+  }
+};
+
 export const postPeerInvitePreview: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, peerInviteInspectSchema);
   const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
@@ -2268,7 +2288,7 @@ export const postPeerInvitePreview: Handler = async ({ deps, ...rest }) => {
     return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
   }
   try {
-    const inspected = await manager.inspectInviteToken(body.token);
+    const inspected = await manager.inspectInviteToken(body.token, body.linkProtocolVersion);
     if (inspected.status === "invalid") {
       return fail(400, "peer invite is invalid", "invite_malformed");
     }

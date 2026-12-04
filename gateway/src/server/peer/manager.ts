@@ -29,6 +29,10 @@ import {
   MAX_PEER_FRAME_BYTES,
   PEER_NODE_UUID_REGEX,
   PEER_PROTOCOL_VERSION,
+  LINK_PROTOCOL_VERSION,
+  LINK_PROTOCOL_UPDATE_MESSAGE,
+  LINK_PROTOCOL_CLOSE_REASON,
+  isCompatibleLinkProtocol,
   RELAY_SESSION_ID_REGEX,
   decodePeerInviteCode,
   encodePeerInviteCode,
@@ -73,14 +77,17 @@ import {
   generatePeerToken,
   getOrCreatePeerRelaySlot,
   getPeerLink,
+  getPeerVisibility,
   hashPeerTokenRaw,
   insertPeerLink,
   inspectInboundPeerInvite,
   listInboundPeerCandidatePsks,
+  listLegacyPeerRejectionPsks,
   listPeerInvites,
   listPeerLinks,
   listPeerLinkSecrets,
   markAllPeerLinksDisconnected,
+  expireLegacyPeerLinks,
   pinPeerRemoteNodeId,
   approveConsumedPeerInviteLinks,
   renamePeerLink,
@@ -90,6 +97,7 @@ import {
   setPeerLinkApproval,
   setPeerLinkMetadata,
   setPeerLinkStatus,
+  setPeerVisibility,
   suggestAvailableNodeAlias,
   type PeerGrantRow,
   type PeerGrantSubjectKind,
@@ -99,6 +107,7 @@ import {
   type PeerLinkRow,
   type PeerLinkSecretRecord,
 } from "./store";
+import { filterVisiblePeerAgents, resolveVisibilitySelection, InvalidVisibility } from "./visibility";
 
 import { deriveLocalNodeId, NodeIdentityUnavailableError } from "./nodeIdentity";
 
@@ -298,6 +307,7 @@ export class PeerLinkManager {
   private unsubscribes: Array<() => void> = [];
   private rosterDebounceTimer?: ReturnType<typeof setTimeout>;
   private readonly lastRosterDigestByPeer = new Map<string, string>();
+  private visibilityRevision = 0;
   private localRosterRevision = 0;
   private started = false;
   private stopped = false;
@@ -512,6 +522,7 @@ export class PeerLinkManager {
     this.started = true;
     this.stopped = false;
     const db = await this.getDb();
+    await expireLegacyPeerLinks(db, this.now());
     await approveConsumedPeerInviteLinks(db, this.now());
     await markAllPeerLinksDisconnected(db, this.now());
 
@@ -735,6 +746,7 @@ export class PeerLinkManager {
       now: this.now(),
     });
     if (!rotated.ok) {
+      if (rotated.reason === "needs_renewal") throw new PeerLinkError("link_needs_renewal", LINK_PROTOCOL_UPDATE_MESSAGE, 409);
       if (rotated.reason === "not_found") {
         throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
       }
@@ -904,6 +916,8 @@ export class PeerLinkManager {
       node: link.node,
       linkId: link.linkId,
       wireNodeName: link.wireNodeName,
+      protocolVersion: link.protocolVersion,
+      visibility: link.visibility,
       url: rawUrl.trim(),
       direction: "outbound",
       mode: link.mode,
@@ -938,6 +952,7 @@ export class PeerLinkManager {
     grants?: readonly PeerInviteGrantSpec[];
     publicUrl?: string;
     ownerName?: string;
+    visibility?: string;
   }): Promise<{ invite: PeerInviteRow; token: string; inviteCode?: string }> {
     const mode: PeerLinkMode = input.mode ?? (this.allowTalkMode ? "talk" : "owner");
     this.assertModeAllowed(mode);
@@ -952,6 +967,12 @@ export class PeerLinkManager {
 
     const ownerName = input.ownerName?.trim() || this.localOwnerName;
     const db = await this.getDb();
+    let visibility;
+    try { visibility = await resolveVisibilitySelection(input.visibility, await collectLocalAgentSnapshots(db)); }
+    catch (error) {
+      if (error instanceof InvalidVisibility) throw new PeerLinkError("invalid_visibility", error.message, 400);
+      throw error;
+    }
     if (normalized !== "*") {
       if (normalized === this.localNodeName) {
         const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
@@ -980,6 +1001,7 @@ export class PeerLinkManager {
         node: normalized,
         mode,
         ownerName,
+        visibility,
         expiresInMs: input.expiresInMs,
         now: this.now(),
       }));
@@ -1002,6 +1024,7 @@ export class PeerLinkManager {
     const inviteCode = advertiseUrl
       ? encodePeerInviteCode({
           v: PEER_PROTOCOL_VERSION,
+          linkProtocolVersion: LINK_PROTOCOL_VERSION,
           node: this.localNodeName,
           nodeId: this.localNodeId,
           url: advertiseUrl,
@@ -1038,6 +1061,38 @@ export class PeerLinkManager {
     });
   }
 
+  /** Local link configuration only. Visibility neither creates grants nor changes link mode. */
+  async setVisibility(node: string, raw: string): Promise<PeerLinkRow> {
+    const normalized = node.trim().toLowerCase();
+    const db = await this.getDb();
+    const existing = await getPeerLink(db, normalized);
+    if (!existing) throw new PeerLinkError("not_found", "peer link not found", 404);
+    if (!isCompatibleLinkProtocol(existing.protocolVersion)) throw new PeerLinkError("link_needs_renewal", LINK_PROTOCOL_UPDATE_MESSAGE, 409);
+    let visibility;
+    try { visibility = await resolveVisibilitySelection(raw, await collectLocalAgentSnapshots(db)); }
+    catch (error) {
+      if (error instanceof InvalidVisibility) throw new PeerLinkError("invalid_visibility", error.message, 400);
+      throw error;
+    }
+    const link = await setPeerVisibility(db, normalized, visibility, this.now());
+    if (!link) throw new PeerLinkError("not_found", "peer link not found", 404);
+    this.visibilityRevision++;
+    this.lastRosterDigestByPeer.delete(normalized);
+    await this.syncLocalRosterNow(true);
+    this.notifyRosterChanged();
+    return link;
+  }
+
+  /** Hidden agents are indistinguishable from missing recipients to the requesting peer. */
+  async isAgentVisibleToPeer(node: string, agentId: string): Promise<boolean> {
+    const db = await this.getDb();
+    const link = await getPeerLink(db, node);
+    if (!link || !isCompatibleLinkProtocol(link.protocolVersion) || link.approvalState !== "approved") return false;
+    const revision = this.visibilityRevision;
+    const visible = await filterVisiblePeerAgents(await getPeerVisibility(db, node), await collectLocalAgentSnapshots(db));
+    return revision === this.visibilityRevision && visible.some(agent => agent.agentId === agentId);
+  }
+
   async revokeInvite(inviteId: string): Promise<boolean> {
     const db = await this.getDb();
     return revokePeerInvite(db, inviteId.trim(), this.now());
@@ -1047,9 +1102,10 @@ export class PeerLinkManager {
    * Read-only inspection on the inviter side (backs `POST /api/v1/peer/invite-preview`).
    * NEVER consumes the single-use invite token.
    */
-  async inspectInviteToken(token: string): Promise<
-    PeerInviteInspection & { machine: string; nodeId: string; owner: string; fingerprint: string }
+  async inspectInviteToken(token: string, linkProtocolVersion?: unknown): Promise<
+    PeerInviteInspection & { machine: string; nodeId: string; owner: string; fingerprint: string; linkProtocolVersion: number }
   > {
+    if (!isCompatibleLinkProtocol(linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
     const db = await this.getDb();
     const res = await inspectInboundPeerInvite(db, token, this.now());
     return {
@@ -1058,6 +1114,7 @@ export class PeerLinkManager {
       nodeId: this.localNodeId,
       owner: res.ownerName ?? this.localOwnerName,
       fingerprint: this.localFingerprint,
+      linkProtocolVersion: LINK_PROTOCOL_VERSION,
     };
   }
 
@@ -1075,6 +1132,7 @@ export class PeerLinkManager {
     if (!decoded) {
       throw new PeerLinkError("invite_malformed", "malformed or incomplete peer invite code", 400);
     }
+    if (!isCompatibleLinkProtocol(decoded.linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
     const now = this.now();
     if (decoded.expiresAt !== undefined && decoded.expiresAt <= now) {
       throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
@@ -1104,10 +1162,14 @@ export class PeerLinkManager {
         const res = await fetch(previewUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ token: decoded.token }),
+          body: JSON.stringify({ token: decoded.token, linkProtocolVersion: LINK_PROTOCOL_VERSION }),
           signal: controller.signal,
         });
         const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (res.status === 426) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
+        if (!res.ok) throw new PeerLinkError(res.status === 400 ? "invite_malformed" : "invite_refused",
+          "peer invite preview was refused", res.status >= 400 && res.status < 500 ? res.status : 503);
+        if (!isCompatibleLinkProtocol(data?.linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
         const status = typeof data?.status === "string" ? data.status : undefined;
         if (status === "expired") {
           throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
@@ -1181,6 +1243,7 @@ export class PeerLinkManager {
       if (!decoded) {
         throw new PeerLinkError("invite_malformed", "malformed peer invite code", 400);
       }
+      if (!isCompatibleLinkProtocol(decoded.linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
       if (decoded.expiresAt !== undefined && decoded.expiresAt <= this.now()) {
         throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
       }
@@ -1226,6 +1289,7 @@ export class PeerLinkManager {
     if (!existing) {
       throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
     }
+    if (!isCompatibleLinkProtocol(existing.protocolVersion)) throw new PeerLinkError("link_needs_renewal", LINK_PROTOCOL_UPDATE_MESSAGE, 409);
     this.assertModeAllowed(existing.mode);
     if (existing.direction !== "inbound") {
       throw new PeerLinkError(
@@ -1457,6 +1521,19 @@ export class PeerLinkManager {
     const token = match?.[1]?.trim();
     if (!token) {
       rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+    const protocolHeader = req.headers["x-nexus-link-protocol"];
+    const linkProtocolVersion = typeof protocolHeader === "string" && /^[1-9][0-9]{0,8}$/.test(protocolHeader)
+      ? Number(protocolHeader) : undefined;
+    if (!isCompatibleLinkProtocol(linkProtocolVersion)) {
+      // Old binaries understand close 4403 and retain its reason. Do not authenticate or
+      // consume the invite merely to explain why this bounded upgrade cannot become a link.
+      process.stderr.write(`[gateway:peer] ${LINK_PROTOCOL_UPDATE_MESSAGE}\n`);
+      this.wss.handleUpgrade(req, socket, head, ws => {
+        attachSocketErrorGuard(ws);
+        void closeWebSocketQuietly(ws, 4403, LINK_PROTOCOL_CLOSE_REASON);
+      });
       return;
     }
     const claimedNodeHeader = typeof req.headers["x-nexus-peer-node"] === "string"
@@ -1845,10 +1922,9 @@ export class PeerLinkManager {
 
     for (const conn of connected) {
       if (!this.isCurrentGeneration(conn.node, conn.generation)) continue;
-      const visibleAgents = await filterAgentsForPeer(
-        conn.approvalState,
-        allLocalAgents,
-      );
+      const visibilityRevision = this.visibilityRevision;
+      const visibleAgents = await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents);
+      if (visibilityRevision !== this.visibilityRevision || !this.isCurrentGeneration(conn.node, conn.generation)) continue;
       const digest = digestLocalRoster(visibleAgents);
       if (!force && digest === this.lastRosterDigestByPeer.get(conn.node)) {
         continue;
@@ -2250,7 +2326,9 @@ export class PeerLinkManager {
       encrypted = await acceptEncryptedPeerSocket(ws, {
         candidatePsks: async () => {
           const db = await this.getDb();
-          return listInboundPeerCandidatePsks(db, this.now());
+          // A retired application's transport PSK can decrypt only the pre-auth explanation.
+          // The durable protocol fence below still refuses all application authentication.
+          return [...await listInboundPeerCandidatePsks(db, this.now()), ...await listLegacyPeerRejectionPsks(db)];
         },
         handshakeTimeoutMs: this.e2eHandshakeTimeoutMs,
         maxFrameBytes: MAX_PEER_FRAME_BYTES,
@@ -2338,6 +2416,12 @@ export class PeerLinkManager {
       if (!authFrame) {
         cleanupAuth();
         void closeWebSocketQuietly(encrypted, 4401, "");
+        return;
+      }
+      if (!isCompatibleLinkProtocol(authFrame.linkProtocolVersion)) {
+        cleanupAuth();
+        process.stderr.write(`[gateway:peer] ${LINK_PROTOCOL_UPDATE_MESSAGE}\n`);
+        void closeWebSocketQuietly(encrypted, 4403, LINK_PROTOCOL_CLOSE_REASON);
         return;
       }
 
@@ -2438,6 +2522,7 @@ export class PeerLinkManager {
               authorization: `Bearer ${link.tokenSecret}`,
               "x-nexus-peer-node": this.localNodeName,
               "x-nexus-peer-node-id": localNodeId,
+              "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
             },
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
@@ -2542,6 +2627,7 @@ export class PeerLinkManager {
           encrypted.send(
             JSON.stringify({
               t: "peer.auth",
+              linkProtocolVersion: LINK_PROTOCOL_VERSION,
               node: this.localNodeName,
               nodeId: this.localNodeId,
               token: link.tokenSecret!,
@@ -2736,6 +2822,7 @@ export class PeerLinkManager {
       this.sendFrame(ws, {
         t: "peer.hello",
         version: PEER_PROTOCOL_VERSION,
+        linkProtocolVersion: LINK_PROTOCOL_VERSION,
         node: this.localNodeName,
         nodeId: this.localNodeId,
         ownerName: this.localOwnerName,
@@ -2751,6 +2838,16 @@ export class PeerLinkManager {
       this.active.get(conn.node) !== conn ||
       !this.isCurrentGeneration(conn.node, conn.generation)
     ) {
+      return;
+    }
+    if ((frame.t === "peer.hello" || frame.t === "peer.welcome")
+      && !isCompatibleLinkProtocol(frame.linkProtocolVersion)) {
+      this.cancelReconnect(conn.node);
+      this.outboundTargets.delete(conn.node);
+      void this.markStatusBestEffort(conn.node, conn.generation, "error", {
+        lastError: LINK_PROTOCOL_UPDATE_MESSAGE, resetRosterSync: true,
+      });
+      void closeWebSocketQuietly(conn.ws, 4403, LINK_PROTOCOL_CLOSE_REASON);
       return;
     }
 
@@ -2792,6 +2889,7 @@ export class PeerLinkManager {
         this.sendFrame(conn.ws, {
           t: "peer.welcome",
           version: PEER_PROTOCOL_VERSION,
+          linkProtocolVersion: LINK_PROTOCOL_VERSION,
           node: this.localNodeName,
           nodeId: this.localNodeId,
           ownerName: this.localOwnerName,
@@ -3246,11 +3344,9 @@ export class PeerLinkManager {
     const db = await this.getDb();
     const allLocalAgents = await collectLocalAgentSnapshots(db);
     if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
-    const visibleAgents = await filterAgentsForPeer(
-      conn.approvalState,
-      allLocalAgents,
-    );
-    if (!this.isCurrentGeneration(conn.node, conn.generation)) return;
+    const visibilityRevision = this.visibilityRevision;
+    const visibleAgents = await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents);
+    if (visibilityRevision !== this.visibilityRevision || !this.isCurrentGeneration(conn.node, conn.generation)) return;
     this.lastRosterDigestByPeer.set(conn.node, digestLocalRoster(visibleAgents));
     const revision = ++this.localRosterRevision;
     this.sendFrame(conn.ws, {
@@ -3287,6 +3383,11 @@ export class PeerLinkManager {
       }
     }, delay);
     this.reconnectTimers.set(node, timer);
+  }
+
+  private async filterAgentsForPeer(node: string, approval: PeerLinkApprovalState, agents: readonly PeerAgentSnapshot[]): Promise<PeerAgentSnapshot[]> {
+    if (approval !== "approved") return [];
+    return filterVisiblePeerAgents(await getPeerVisibility(await this.getDb(), node), agents);
   }
 
   private clearReconnectTimer(node: string): void {
@@ -3410,13 +3511,6 @@ export class PeerLinkManager {
       ),
     );
   }
-}
-
-async function filterAgentsForPeer(
-  approvalState: PeerLinkApprovalState,
-  allLocalAgents: readonly PeerAgentSnapshot[],
-): Promise<PeerAgentSnapshot[]> {
-  return approvalState === "approved" ? [...allLocalAgents] : [];
 }
 
 /**
