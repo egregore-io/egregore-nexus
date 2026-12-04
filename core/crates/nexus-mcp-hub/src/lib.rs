@@ -93,7 +93,15 @@ pub struct McpHub {
     vault: Arc<dyn SecretVault>,
     providers: RwLock<BTreeMap<String, Arc<dyn McpProvider>>>,
     dynamic_providers: RwLock<BTreeMap<String, Arc<DynamicProvider>>>,
+    /// Bounded, expiring record of dynamic provider ids removed by unregister (T-896): a fresh
+    /// `tools/call` to one of their tools reports `ProviderOffline` (-32004, like an in-flight
+    /// call interrupted by the removal) instead of `UnknownTool` (-32601).
+    removed_dynamic: std::sync::Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
 }
+
+/// How many removed dynamic provider ids are remembered, and for how long (T-896).
+pub const REMOVED_DYNAMIC_TOMBSTONES: usize = 256;
+pub const REMOVED_DYNAMIC_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl McpHub {
     /// Construct a hub with the built-in `nexus_bus` provider wired to `broker` (in-memory tokens).
@@ -139,6 +147,7 @@ impl McpHub {
             vault,
             providers: RwLock::new(BTreeMap::new()),
             dynamic_providers: RwLock::new(BTreeMap::new()),
+            removed_dynamic: std::sync::Mutex::new(std::collections::VecDeque::new()),
         });
         let bus_provider: Arc<dyn McpProvider> = Arc::new(NexusBusProvider::new(broker));
         hub.register_provider(bus_provider)?;
@@ -277,6 +286,7 @@ impl McpHub {
         };
         if let Some(d) = removed_dyn {
             d.mark_offline(RegistrationEnd::Unregistered);
+            self.remember_removed_dynamic(provider_id);
         }
         if removed.is_some() {
             self.sessions.notify_tools_list_changed_all();
@@ -334,6 +344,7 @@ impl McpHub {
                 }
                 provider.inherit_superseded(prev);
             }
+            self.forget_removed_dynamic(&id);
             let prev = dyn_map.insert(id.clone(), Arc::clone(&provider));
             providers.insert(id, provider as Arc<dyn McpProvider>);
             prev
@@ -396,9 +407,37 @@ impl McpHub {
         };
         if let Some(d) = removed {
             d.mark_offline(RegistrationEnd::Unregistered);
+            self.remember_removed_dynamic(provider_id);
             self.sessions.notify_tools_list_changed_all();
         }
         Ok(())
+    }
+
+    fn remember_removed_dynamic(&self, provider_id: &str) {
+        let Ok(mut tombstones) = self.removed_dynamic.lock() else {
+            return;
+        };
+        tombstones.retain(|(id, _)| id != provider_id);
+        tombstones.push_back((provider_id.to_string(), std::time::Instant::now()));
+        while tombstones.len() > REMOVED_DYNAMIC_TOMBSTONES {
+            tombstones.pop_front();
+        }
+    }
+
+    fn forget_removed_dynamic(&self, provider_id: &str) {
+        if let Ok(mut tombstones) = self.removed_dynamic.lock() {
+            tombstones.retain(|(id, _)| id != provider_id);
+        }
+    }
+
+    /// Whether `provider_id` names a dynamic provider unregistered within the tombstone window.
+    pub fn was_recently_removed_dynamic(&self, provider_id: &str) -> bool {
+        let Ok(mut tombstones) = self.removed_dynamic.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        tombstones.retain(|(_, at)| now.duration_since(*at) < REMOVED_DYNAMIC_TOMBSTONE_TTL);
+        tombstones.iter().any(|(id, _)| id == provider_id)
     }
 
     /// List all tools visible to `caller` after applying the caller's soft focus toggle.

@@ -48,6 +48,11 @@ pub const MAX_TOOLS_PER_PROVIDER: usize = 256;
 pub const MAX_DYNAMIC_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum queued pull invocations per dynamic provider before rejecting excess load.
 pub const MAX_PENDING_PULL_INVOCATIONS: usize = 64;
+/// Total admitted `pull` invocations per provider: queued plus polled-but-not-completed (T-896).
+/// `MAX_PENDING_PULL_INVOCATIONS` bounds only the unpolled queue; this bounds the whole lifetime.
+pub const MAX_IN_FLIGHT_PULL_INVOCATIONS: usize = 256;
+/// Total serialized payload bytes of admitted `pull` invocations per provider (T-896).
+pub const MAX_IN_FLIGHT_PULL_BYTES: usize = 8 * 1024 * 1024;
 /// Default long-poll wait duration (ms) for `pull` providers.
 pub const DEFAULT_POLL_WAIT_MS: u64 = 25_000;
 /// Maximum long-poll wait duration (ms) for `pull` providers.
@@ -409,9 +414,57 @@ fn wall_expiry_ms(ttl: Duration) -> u64 {
         .as_millis() as u64
 }
 
+struct PullInFlight {
+    tx: oneshot::Sender<Result<ToolCallOutcome, HubError>>,
+    bytes: usize,
+}
+
 struct PullQueue {
     queue: VecDeque<DynamicInvokePayload>,
-    in_flight: HashMap<String, oneshot::Sender<Result<ToolCallOutcome, HubError>>>,
+    /// Every admitted invocation, queued or polled, until it completes, times out, is cancelled
+    /// or the provider goes offline.
+    in_flight: HashMap<String, PullInFlight>,
+    /// Sum of `bytes` over `in_flight` (kept in step by `admit` / `take`).
+    in_flight_bytes: usize,
+}
+
+impl PullQueue {
+    /// Admit one invocation under the queue, count and byte budgets (T-896).
+    fn admit(
+        &mut self,
+        provider_id: &str,
+        payload: DynamicInvokePayload,
+        bytes: usize,
+        tx: oneshot::Sender<Result<ToolCallOutcome, HubError>>,
+    ) -> Result<(), HubError> {
+        if self.queue.len() >= MAX_PENDING_PULL_INVOCATIONS {
+            return Err(HubError::Upstream(format!(
+                "provider '{provider_id}' invocation queue is full"
+            )));
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT_PULL_INVOCATIONS
+            || self.in_flight_bytes.saturating_add(bytes) > MAX_IN_FLIGHT_PULL_BYTES
+        {
+            return Err(HubError::Upstream(format!(
+                "provider '{provider_id}' has too much work in flight"
+            )));
+        }
+        self.in_flight_bytes += bytes;
+        self.in_flight
+            .insert(payload.request_id.clone(), PullInFlight { tx, bytes });
+        self.queue.push_back(payload);
+        Ok(())
+    }
+
+    /// Remove one admitted invocation, releasing its budget.
+    fn take(
+        &mut self,
+        request_id: &str,
+    ) -> Option<oneshot::Sender<Result<ToolCallOutcome, HubError>>> {
+        let entry = self.in_flight.remove(request_id)?;
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(entry.bytes);
+        Some(entry.tx)
+    }
 }
 
 struct PullState {
@@ -425,6 +478,7 @@ impl PullState {
             inner: StdMutex::new(PullQueue {
                 queue: VecDeque::new(),
                 in_flight: HashMap::new(),
+                in_flight_bytes: 0,
             }),
             work_notify: Notify::new(),
         }
@@ -433,9 +487,12 @@ impl PullState {
     fn drain_offline(&self, provider_id: &str) {
         if let Ok(mut q) = self.inner.lock() {
             q.queue.clear();
-            for (_, tx) in q.in_flight.drain() {
-                let _ = tx.send(Err(HubError::ProviderOffline(provider_id.to_string())));
+            for (_, entry) in q.in_flight.drain() {
+                let _ = entry
+                    .tx
+                    .send(Err(HubError::ProviderOffline(provider_id.to_string())));
             }
+            q.in_flight_bytes = 0;
         }
         self.work_notify.notify_waiters();
     }
@@ -477,7 +534,7 @@ impl Drop for PullPendingGuard {
     fn drop(&mut self) {
         if self.armed {
             if let Ok(mut q) = self.state.inner.lock() {
-                q.in_flight.remove(&self.request_id);
+                q.take(&self.request_id);
                 q.queue.retain(|item| item.request_id != self.request_id);
             }
         }
@@ -801,6 +858,13 @@ impl DynamicProvider {
 
     /// Deliver the execution outcome for a previously polled `request_id` (`pull` transport).
     /// Returns `Ok(true)` if delivered to an active caller, or `Ok(false)` if unknown/expired.
+    /// Complete one admitted `pull` invocation.
+    ///
+    /// Completion rule (T-896, explicit sweep grace): a result is accepted for as long as its
+    /// invocation is still admitted, even if the lease's deadline has passed, until the online ->
+    /// offline transition (reaper sweep, unregister, replacement or shutdown) drains every admitted
+    /// invocation with `ProviderOffline`. After that the request id is unknown (`Ok(false)`). New
+    /// invocations and polls, by contrast, check the exact lease deadline (`online()`).
     pub fn submit_invocation_result(
         &self,
         request_id: &str,
@@ -814,11 +878,7 @@ impl DynamicProvider {
             )));
         };
         let outcome = result_req.into_result(&self.id);
-        let tx = state
-            .inner
-            .lock()
-            .ok()
-            .and_then(|mut q| q.in_flight.remove(request_id));
+        let tx = state.inner.lock().ok().and_then(|mut q| q.take(request_id));
         match tx {
             Some(sender) => {
                 let _ = sender.send(outcome);
@@ -917,14 +977,7 @@ impl McpProvider for DynamicProvider {
                     if !self.online() {
                         return Err(HubError::ProviderOffline(self.id.clone()));
                     }
-                    if q.queue.len() >= MAX_PENDING_PULL_INVOCATIONS {
-                        return Err(HubError::Upstream(format!(
-                            "provider '{}' invocation queue is full",
-                            self.id
-                        )));
-                    }
-                    q.in_flight.insert(payload.request_id.clone(), tx);
-                    q.queue.push_back(payload);
+                    q.admit(&self.id, payload, body_bytes.len(), tx)?;
                 }
                 let mut guard = PullPendingGuard::new(Arc::clone(state), req.request_id);
                 state.work_notify.notify_one();
