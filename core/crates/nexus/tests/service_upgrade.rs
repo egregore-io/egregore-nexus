@@ -149,7 +149,11 @@ async fn lost_disk_change_after_failed_reload_still_restarts_and_checks_gateway_
     assert!(f.events.contains(&"gateway ready"));
     assert!(f.completed);
     assert_eq!(f.retained, None);
-    assert!(!f.events.contains(&"daemon ready"));
+    // Retained Gateway restoration also needs its installed daemon dependency ready.
+    assert!(
+        f.events.iter().position(|e| *e == "daemon ready").unwrap()
+            < f.events.iter().position(|e| *e == "gateway ready").unwrap()
+    );
 }
 #[tokio::test]
 async fn failed_pending_write_has_zero_definition_mutations_and_retry_retains_original_plan() {
