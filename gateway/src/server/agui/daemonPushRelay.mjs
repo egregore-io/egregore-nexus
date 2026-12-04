@@ -18,6 +18,10 @@ import { createConnection } from "node:net";
 let sharedConnection;
 const RECONNECT_BASE_MS = 100;
 const RECONNECT_MAX_MS = 5_000;
+// Projection frames that arrive before the Gateway projection service subscribes are held, not
+// dropped: the daemon sends one batch and waits for its ACK before sending the next (T-995).
+const MAX_HELD_PROJECTION_FRAMES = 1024;
+const MAX_HELD_PROJECTION_BYTES = 8 * 1024 * 1024;
 
 export function createDaemonPushAgentSessionRelay(sessionId, deps = {}) {
   return ({ onEvent, onGap = () => {} }) => {
@@ -165,6 +169,10 @@ class DaemonPushConnection {
   #readManifest;
   #subscriptions = new Map();
   #projectionHandlers = new Set();
+  #heldProjectionFrames = [];
+  #heldProjectionBytes = 0;
+  #projectionReplayNeeded = false;
+  #projectionReleaseQueued = false;
   #hookProvider;
   #hookReadiness;
   #agentHook;
@@ -233,7 +241,53 @@ class DaemonPushConnection {
 
   subscribeProjections(handlers) {
     this.#projectionHandlers.add(handlers);
+    if (this.#projectionReplayNeeded) {
+      // The hold overflowed before anyone subscribed. Never deliver a partial prefix; reconnect so
+      // the daemon replays its unacknowledged backlog from the last ACK to this subscriber.
+      this.#dropHeldProjections();
+      this.resyncProjections();
+    } else if (this.#heldProjectionFrames.length > 0) {
+      this.#queueProjectionRelease();
+    }
     return () => this.#projectionHandlers.delete(handlers);
+  }
+
+  #holdProjectionFrame(frame) {
+    if (this.#projectionReplayNeeded) return;
+    const bytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
+    if (this.#heldProjectionFrames.length >= MAX_HELD_PROJECTION_FRAMES
+        || this.#heldProjectionBytes + bytes > MAX_HELD_PROJECTION_BYTES) {
+      this.#dropHeldProjections();
+      this.#projectionReplayNeeded = true;
+      // With a subscriber already present, replay now; otherwise the first subscribe does it.
+      if (this.#projectionHandlers.size > 0) this.resyncProjections();
+      return;
+    }
+    this.#heldProjectionFrames.push(frame);
+    this.#heldProjectionBytes += bytes;
+  }
+
+  #queueProjectionRelease() {
+    if (this.#projectionReleaseQueued) return;
+    this.#projectionReleaseQueued = true;
+    // Deliver after subscribeProjections returns, in daemon order. Frames routed meanwhile join
+    // the hold behind the earlier ones (see #routeFrame), so ordering is preserved.
+    queueMicrotask(() => {
+      this.#projectionReleaseQueued = false;
+      if (this.#projectionHandlers.size === 0) return;
+      const frames = this.#heldProjectionFrames;
+      this.#heldProjectionFrames = [];
+      this.#heldProjectionBytes = 0;
+      for (const frame of frames) {
+        for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
+      }
+    });
+  }
+
+  #dropHeldProjections() {
+    this.#heldProjectionFrames = [];
+    this.#heldProjectionBytes = 0;
+    this.#projectionReplayNeeded = false;
   }
 
   async ackProjection(ack) {
@@ -315,6 +369,7 @@ class DaemonPushConnection {
     this.#buffer = Buffer.alloc(0);
     this.#subscriptions.clear();
     this.#projectionHandlers.clear();
+    this.#dropHeldProjections();
     this.#hookProvider = undefined;
     this.#hookReadiness?.resolve();
     this.#hookReadiness = undefined;
@@ -457,6 +512,9 @@ class DaemonPushConnection {
         // Length-prefixed bytes are boot/socket scoped. A partial old frame must never prefix the
         // first frame from the replacement daemon endpoint.
         this.#buffer = Buffer.alloc(0);
+        // Held projection frames are socket scoped too: the replacement socket's daemon replays
+        // every unacknowledged event, so keeping old copies would only deliver duplicates.
+        this.#dropHeldProjections();
         if (!protocolReady) {
           if (renegotiating && !this.#closed) {
             // Transfer readiness ownership to the replacement handshake inside #connect()'s loop
@@ -548,6 +606,14 @@ class DaemonPushConnection {
       return;
     }
     if (frame.t === "projection" || frame.t === "projection.gap") {
+      if (this.#projectionHandlers.size === 0 || this.#heldProjectionFrames.length > 0
+          || this.#projectionReplayNeeded) {
+        this.#holdProjectionFrame(frame);
+        if (this.#projectionHandlers.size > 0 && !this.#projectionReplayNeeded) {
+          this.#queueProjectionRelease();
+        }
+        return;
+      }
       for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
       return;
     }
