@@ -36,7 +36,7 @@ import {
   listPeerGrants,
   listPeerInvites,
   listPeerLinkSecrets,
-  revokePeerGrant,
+  setPeerLinkApproval,
   upsertPeerGrant,
 } from "./store";
 import {
@@ -458,143 +458,97 @@ async function createTalkNode(name: string, ownerName: string): Promise<TalkNode
   return node;
 }
 
-describe("Talk-only teammate link (preview, host-only approval, terminal boundary, sanitized HITL, grants, DMs & threads)", () => {
-  it("supports invite preview, enforces host-only approval direction (blocking invitee self-approval and forged frames), and filters roster by grant", async () => {
+async function reconnectTalkNode(node: TalkNode): Promise<{ manager: PeerLinkManager; bridge: PeerBusBridge }> {
+  const manager = new PeerLinkManager({ db: () => node.db, localNodeName: node.name,
+    localNodeId: node.manager.localNodeId, localOwnerName: () => node.ownerName, publicUrl: node.url,
+    allowTalkMode: true, changeBus: node.bus, reconnectInitialMs: 50, reconnectMaxMs: 150, rosterDebounceMs: 15 });
+  const bridge = new PeerBusBridge({ manager, db: () => node.db, commands: node.commands,
+    changeBus: node.bus, localOperatorName: () => node.ownerName });
+  bridge.register();
+  const close = node.close;
+  node.close = async () => { await manager.stop(); await close(); };
+  await manager.start();
+  return { manager, bridge };
+}
+
+describe("Talk-only links (approved invites, manual approval, owner boundaries, messaging and thread identity)", () => {
+  it("approves own invites, exports all agents, and preserves manual pending, forged-frame and refused-link controls", async () => {
     const earl = await createTalkNode("earl-host", "Earl");
     const dana = await createTalkNode("dana-desktop", "Dana");
     const eve = await createTalkNode("eve-laptop", "Eve");
-
+    const manual = await createTalkNode("manual-peer", "Manual");
     await seedLocalAgent(earl.db, earl.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
     await seedLocalAgent(earl.db, earl.bus, { agentId: "a_private", name: "private-bot", sessionId: "s_private" });
-
-    // 1. Malformed invite preview fails with `invite_malformed` (400).
-    const malformed = await jsonRequest(dana, "POST", "/api/v1/links/accept/preview", {
-      inviteCode: "nxinvite_not-valid-base64",
-    });
+    const malformed = await jsonRequest(dana, "POST", "/api/v1/links/accept/preview", { inviteCode: "nxinvite_not-valid-base64" });
     expect(malformed.status).toBe(400);
     expect(JSON.stringify(malformed.body)).toContain("invite_malformed");
-
-    // 2. Create Talk-only invite with initial grant for `a_shared` only, and preview BEFORE accepting.
-    const createRes = await jsonRequest(earl, "POST", "/api/v1/links/invites", {
-      mode: "talk",
-      expiresInMs: 60_000,
-      grants: [{ subjectKind: "agent", subjectId: "a_shared" }],
-    });
-    expect(createRes.status).toBe(201);
-    const inviteCode = (createRes.body as { inviteCode: string }).inviteCode;
+    const created = await jsonRequest(earl, "POST", "/api/v1/links/invites", { mode: "talk", expiresInMs: 60_000 });
+    expect(created.status).toBe(201);
+    const inviteCode = (created.body as { inviteCode: string }).inviteCode;
     expect(inviteCode).toMatch(/^nxinvite_/);
-
-    const previewRes = await jsonRequest(dana, "POST", "/api/v1/links/accept/preview", { inviteCode });
-    expect(previewRes.status).toBe(200);
-    expect(previewRes.body).toMatchObject({
-      machine: "earl-host",
-      owner: "Earl",
-      mode: "talk",
-      fingerprint: earl.manager.localFingerprint,
-      status: "valid",
+    const preview = await jsonRequest(dana, "POST", "/api/v1/links/accept/preview", { inviteCode });
+    expect(preview.status).toBe(200);
+    expect(preview.body).toMatchObject({ machine: "earl-host", owner: "Earl", mode: "talk",
+      fingerprint: earl.manager.localFingerprint, status: "valid" });
+    expect((await jsonRequest(dana, "POST", "/api/v1/links/accept", { inviteCode })).status).toBe(201);
+    await waitFor(async () => (await earl.manager.listLinks()).some(link =>
+      link.node === "dana-desktop" && link.approvalState === "approved" && link.status === "connected"));
+    await waitFor(async () => {
+      const members = await canonicalMembers(dana.db);
+      return ["shared-bot@earl-host", "private-bot@earl-host"].every(name => members.some(member => member.name === name && member.presence === "online"));
     });
+    const used = await jsonRequest(eve, "POST", "/api/v1/links/accept/preview", { inviteCode });
+    expect(used.status).toBe(409);
+    expect(JSON.stringify(used.body)).toContain("invite_used");
 
-    // 3. Dana accepts -> enters `pending` approval state; ZERO agents exported until Earl approves.
-    const acceptRes = await jsonRequest(dana, "POST", "/api/v1/links/accept", { inviteCode });
-    expect(acceptRes.status).toBe(201);
-
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some(
-        (l) => l.node === "dana-desktop" && l.approvalState === "pending" && l.status === "connected",
-      ),
-    );
-
-    // Previewing the consumed single-use invite reports `invite_used` (409).
-    const usedPreview = await jsonRequest(eve, "POST", "/api/v1/links/accept/preview", { inviteCode });
-    expect(usedPreview.status).toBe(409);
-    expect(JSON.stringify(usedPreview.body)).toContain("invite_used");
-
-    // 4. Invitee CANNOT approve its own outbound link via REST (403) OR via forged wire frames.
-    const inviteeApprove = await jsonRequest(dana, "POST", "/api/v1/links/earl-host/approve");
-    expect(inviteeApprove.status).toBe(403);
-
-    const danaActive = (dana.manager as unknown as {
+    // Manual links retain independent host approval; own-invite approval must not upgrade them.
+    const pair = await earl.manager.createInboundLink("manual-peer", undefined, "talk");
+    await setPeerLinkApproval(earl.db, "manual-peer", "pending");
+    await manual.manager.acceptInvite({ node: "earl-host", url: earl.url, token: pair.token, mode: "talk" });
+    const pendingConnected = async () => (await earl.manager.listLinks()).some(link =>
+      link.node === "manual-peer" && link.approvalState === "pending" && link.status === "connected");
+    await waitFor(pendingConnected);
+    expect((await jsonRequest(manual, "POST", "/api/v1/links/earl-host/approve")).status).toBe(403);
+    const socket = () => (manual.manager as unknown as {
       active: Map<string, { ws: { send(data: string): void } }>;
-    }).active.get("earl-host");
-    expect(danaActive).toBeTruthy();
-    danaActive!.ws.send(JSON.stringify({ t: "peer.approval", state: "approved", ownerName: "Dana" }));
+    }).active.get("earl-host")!.ws;
+    socket().send(JSON.stringify({ t: "peer.approval", state: "approved", ownerName: "Manual" }));
+    await new Promise(resolve => setTimeout(resolve, 120));
+    expect((await getPeerLink(earl.db, "manual-peer"))?.approvalState).toBe("pending");
+    await waitFor(pendingConnected);
+    socket().send(JSON.stringify({ t: "peer.welcome", version: 1, node: "manual-peer", approvalState: "approved", capabilities: [] }));
+    await new Promise(resolve => setTimeout(resolve, 120));
+    expect((await getPeerLink(earl.db, "manual-peer"))?.approvalState).toBe("pending");
+    await waitFor(pendingConnected);
+    await expect(manual.manager.callRpc("earl-host", "session.history", {}))
+      .rejects.toMatchObject({ code: "link_pending_approval", status: 403 });
+    expect((await canonicalMembers(manual.db)).filter(member => member.name.endsWith("@earl-host"))).toHaveLength(0);
+    expect((await jsonRequest(earl, "POST", "/api/v1/links/manual-peer/approve")).status).toBe(200);
+    await waitFor(async () => (await canonicalMembers(manual.db)).some(member => member.name === "private-bot@earl-host"));
 
-    // Earl MUST stay pending and reject the forged frame rather than transitioning to approved.
-    await new Promise((r) => setTimeout(r, 120));
-    const earlLinkAfterForge = (await earl.manager.listLinks()).find((l) => l.node === "dana-desktop");
-    expect(earlLinkAfterForge?.approvalState).toBe("pending");
-    expect((await canonicalMembers(dana.db)).filter((m) => m.name.endsWith("@earl-host"))).toHaveLength(0);
-
-    // Wait for Dana to reconnect while still pending; forged `peer.welcome` must ALSO be rejected.
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some(
-        (l) => l.node === "dana-desktop" && l.approvalState === "pending" && l.status === "connected",
-      ),
-    );
-    const danaActive2 = (dana.manager as unknown as {
-      active: Map<string, { ws: { send(data: string): void } }>;
-    }).active.get("earl-host");
-    danaActive2?.ws.send(
-      JSON.stringify({
-        t: "peer.welcome",
-        version: 1,
-        node: "dana-desktop",
-        approvalState: "approved",
-        capabilities: [],
-      }),
-    );
-    await new Promise((r) => setTimeout(r, 120));
-    expect((await earl.manager.listLinks()).find((l) => l.node === "dana-desktop")?.approvalState).toBe("pending");
-
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some(
-        (l) => l.node === "dana-desktop" && l.approvalState === "pending" && l.status === "connected",
-      ),
-    );
-    await expect(
-      dana.manager.callRpc("earl-host", "session.history", {}),
-    ).rejects.toMatchObject({ code: "link_pending_approval", status: 403 });
-
-    // 5. Inviter (Earl) approves Dana's link -> Dana receives ONLY `a_shared`.
-    const approveRes = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/approve");
-    expect(approveRes.status).toBe(200);
-
-    await waitFor(async () =>
-      (await canonicalMembers(dana.db)).some((m) => m.name === "shared-bot@earl-host" && m.presence === "online"),
-    );
-    const danaMembers = await canonicalMembers(dana.db);
-    expect(danaMembers.some((m) => m.name === "private-bot@earl-host")).toBe(false);
-
-    // 6. Separate invite for Eve -> Earl refuses -> Eve sees `refused` and preview reports `invite_refused` (403).
-    const eveInvite = await earl.manager.createInvite({ node: "eve-laptop", mode: "talk", expiresInMs: 60_000 });
-    await eve.manager.acceptInvite({ inviteCode: eveInvite.inviteCode });
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some((l) => l.node === "eve-laptop" && l.approvalState === "pending"),
-    );
-    const refuseRes = await jsonRequest(earl, "POST", "/api/v1/links/eve-laptop/refuse");
-    expect(refuseRes.status).toBe(200);
-    await waitFor(async () =>
-      (await eve.manager.listLinks()).some((l) => l.node === "earl-host" && l.approvalState === "refused"),
-    );
-    const refusedPreview = await jsonRequest(eve, "POST", "/api/v1/links/accept/preview", {
-      inviteCode: eveInvite.inviteCode,
-    });
-    expect(refusedPreview.status).toBe(403);
-    expect(JSON.stringify(refusedPreview.body)).toContain("invite_refused");
+    const invitation = await earl.manager.createInvite({ node: "eve-laptop", mode: "talk", expiresInMs: 60_000 });
+    await eve.manager.acceptInvite({ inviteCode: invitation.inviteCode });
+    await waitFor(async () => (await earl.manager.listLinks()).some(link => link.node === "eve-laptop" && link.approvalState === "approved"));
+    expect((await jsonRequest(earl, "POST", "/api/v1/links/eve-laptop/refuse")).status).toBe(200);
+    await waitFor(async () => (await eve.manager.listLinks()).some(link => link.node === "earl-host" && link.approvalState === "refused"));
+    const refused = await jsonRequest(eve, "POST", "/api/v1/links/accept/preview", { inviteCode: invitation.inviteCode });
+    expect(refused.status).toBe(403);
+    expect(JSON.stringify(refused.body)).toContain("invite_refused");
+    await expect(eve.manager.callRpc("earl-host", "bus.dm.send", { toAgentId: "a_shared", body: "refused" }))
+      .rejects.toMatchObject({ code: "peer_unreachable", status: 503 });
   });
 
-  it("blocks raw terminal streams/recordings on Talk (keeping Owner separate), enforces Owner-only HITL, serves real sanitized hitl-status without false idle, and aborts streams on revoke-all", async () => {
+  it("blocks raw terminal streams/recordings on Talk (keeping Owner separate), enforces Owner-only HITL, serves real sanitized hitl-status without false idle, and aborts streams when the link is refused", async () => {
     const earl = await createTalkNode("earl-host", "Earl");
     const dana = await createTalkNode("dana-desktop", "Dana");
     const ownerLaptop = await createTalkNode("earl-laptop", "Earl");
     await seedLocalAgent(earl.db, earl.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
     await seedLocalAgent(earl.db, earl.bus, { agentId: "a_private", name: "private-bot", sessionId: "s_private" });
 
-    // Connect Talk peer Dana with grant on `a_shared` only.
+    // Session operations retain historical nonmessaging policy independently of roster visibility.
     const inv = await earl.manager.createInvite({
       node: "dana-desktop",
       mode: "talk",
-      grants: [{ subjectKind: "agent", subjectId: "a_shared" }],
     });
     await dana.manager.acceptInvite({ inviteCode: inv.inviteCode });
     await waitFor(async () =>
@@ -604,6 +558,10 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     await waitFor(async () =>
       (await canonicalMembers(dana.db)).some((m) => m.name === "shared-bot@earl-host" && m.presence === "online"),
     );
+
+    // Legacy session policy is persisted directly; retired grant routes are not setup APIs.
+    await upsertPeerGrant(earl.db, { node: "dana-desktop", subjectKind: "agent", subjectId: "a_shared",
+      capabilities: ["session.read", "session.prompt", "session.interrupt"] });
 
     // Connect Owner link for explicit Owner vs Talk contrast.
     const ownerPair = await earl.manager.createInboundLink("earl-laptop", undefined, "owner");
@@ -751,10 +709,9 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     expect(JSON.stringify(unavailableRes.body)).toContain("hitl_status_unavailable");
     earl.setHitlFailure(null);
 
-    // 7. Revoke-all immediately aborts open SSE stream, clears `inUse`, empties Dana's roster, and keeps link intact.
-    const revokeAllRes = await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/grants");
-    expect(revokeAllRes.status).toBe(200);
-    expect((revokeAllRes.body as { revokedCount: number }).revokedCount).toBe(1);
+    // Refusal closes current streams and clears presence/roster despite retained session policy.
+    const refused = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/refuse");
+    expect(refused.status).toBe(200);
 
     // Drain any buffered keep-alive chunk until stream closes.
     let done = false;
@@ -775,154 +732,73 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     expect((await earl.manager.listLinks()).some((l) => l.node === "dana-desktop")).toBe(true);
   });
 
-  it("enforces per-agent DM grants, denies Talk inbound thread share/unshare/rebind mutations on host, and reconciles offline thread grants on reconnect", async () => {
+  it("permits agent DMs without grants, retains host thread controls, and reconciles established mappings on reconnect", async () => {
     const earl = await createTalkNode("earl-host", "Earl");
     const dana = await createTalkNode("dana-desktop", "Dana");
     await seedLocalAgent(earl.db, earl.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
     await seedLocalAgent(earl.db, earl.bus, { agentId: "a_private", name: "private-bot", sessionId: "s_private" });
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "ops" }, humanCaller("Earl"));
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "offline-ops" }, humanCaller("Earl"));
+    for (const name of ["ops", "offline-ops", "new-offline"]) {
+      await earl.commands.submit(COMMAND_KINDS.threadCreate, { name }, humanCaller("Earl"));
+    }
+    const invitation = await earl.manager.createInvite({ node: "dana-desktop", mode: "talk" });
+    await dana.manager.acceptInvite({ inviteCode: invitation.inviteCode });
+    await waitFor(async () => (await canonicalMembers(dana.db)).some(member => member.name === "private-bot@earl-host"));
+    for (const thread of ["ops", "offline-ops"]) {
+      expect((await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread })).status).toBe(201);
+    }
+    for (const [agentId, name] of [["a_shared", "shared-bot"], ["a_private", "private-bot"]]) {
+      expect((await jsonRequest(dana, "POST", "/api/v1/messages", {
+        to: { verb: "dm", agentId, name: `${name}@earl-host` }, body: `hello ${name}`,
+      })).status).toBe(201);
+    }
+    const dmRows = await earl.db.execute("SELECT to_agent_id FROM bus_messages WHERE kind='dm'");
+    expect(dmRows.rows.map(row => row.to_agent_id).sort()).toEqual(["a_private", "a_shared"]);
+    await expect(dana.manager.callRpc("earl-host", "bus.dm.send", {
+      deliveryId: "operator-control", originNode: "dana-desktop", via: ["dana-desktop"],
+      to: "Earl", toAgentId: "a_shared", targetKind: "operator", from: "Dana", body: "mixed recipient envelope",
+    })).rejects.toMatchObject({ code: "bad_request", status: 400 });
 
-    const inv = await earl.manager.createInvite({
-      node: "dana-desktop",
-      mode: "talk",
-      grants: [
-        { subjectKind: "agent", subjectId: "a_shared" },
-        { subjectKind: "thread", subjectId: "ops" },
-      ],
-    });
-    await dana.manager.acceptInvite({ inviteCode: inv.inviteCode });
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some((l) => l.node === "dana-desktop" && l.status === "connected"),
-    );
-    await earl.manager.approveLink("dana-desktop");
-    await waitFor(async () =>
-      (await canonicalMembers(dana.db)).some((m) => m.name === "shared-bot@earl-host" && m.presence === "online"),
-    );
-    await waitFor(async () => {
-      const res = await dana.db.execute("SELECT 1 FROM threads WHERE name = 'ops' LIMIT 1");
-      return res.rows.length === 1;
-    });
+    const original = await getPeerSharedThread(earl.db, "ops", "dana-desktop");
+    for (const params of [
+      { action: "share", thread: "unapproved-thread", originThreadId: "th_fake" },
+      { action: "share", thread: "ops", originThreadId: "th_replacement" },
+      { action: "unshare", thread: "ops" },
+    ]) {
+      await expect(dana.manager.callRpc("earl-host", "bus.thread.share", params))
+        .rejects.toMatchObject({ code: "forbidden", status: 403 });
+    }
+    await expect(dana.manager.callRpc("earl-host", "bus.thread.member", {
+      action: "add", thread: "ops", member: "private-bot", originThreadId: "th_fake",
+    })).rejects.toMatchObject({ code: "forbidden", status: 403 });
+    expect(await getPeerSharedThread(earl.db, "ops", "dana-desktop")).toEqual(original);
+    expect((await jsonRequest(dana, "POST", "/api/v1/messages", {
+      to: { verb: "post", thread: "ops" }, body: "hello from Dana",
+    })).status).toBe(201);
+    expect((await canonicalThreadHistory(earl.db, "ops", { limit: 20 })).rows[0]?.body).toBe("hello from Dana");
+    expect((await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/threads/ops")).status).toBe(200);
+    await waitFor(async () => !(await getPeerSharedThread(dana.db, "ops", "earl-host")));
+    await expect(dana.manager.callRpc("earl-host", "bus.thread.deliver", {
+      deliveryId: "after-unshare", originNode: "dana-desktop", via: ["dana-desktop"], thread: "ops",
+      originThreadId: original!.remoteThreadId, expectedRemoteThreadId: original!.threadId, from: "Dana", body: "blocked",
+    })).rejects.toMatchObject({ code: "forbidden", status: 403 });
 
-    // 1. Exact per-agent DM grant succeeds (`a_shared`), ungranted `a_private` and local operator refuse 403.
-    const okDm = await jsonRequest(dana, "POST", "/api/v1/messages", {
-      to: { verb: "dm", agentId: "a_shared", name: "shared-bot@earl-host" },
-      body: "hi shared-bot",
-    });
-    expect(okDm.status).toBe(201);
-    const dmRows = await earl.db.execute("SELECT from_name, to_agent_id FROM bus_messages WHERE kind = 'dm'");
-    expect(dmRows.rows).toHaveLength(1);
-    expect(String(dmRows.rows[0]!.to_agent_id)).toBe("a_shared");
-
-    expect(
-      (
-        await jsonRequest(dana, "POST", "/api/v1/messages", {
-          to: { verb: "dm", name: "private-bot@earl-host" },
-          body: "sneaky dm",
-        })
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await jsonRequest(dana, "POST", "/api/v1/messages", {
-          to: { verb: "dm", name: "Earl@earl-host" },
-          body: "ungranted operator dm",
-        })
-      ).status,
-    ).toBe(403);
-
-    // 2. Talk peer CANNOT mutate host thread consent — neither ungranted share, nor rebind of
-    //    granted `#ops`, nor unshare of host's `#ops`, nor `bus.thread.member`!
-    const hostShareBefore = (await earl.bridge.listSharedThreads("dana-desktop")).threads.find(
-      (t) => t.threadName === "ops",
-    );
-    expect(hostShareBefore?.remoteThreadId).toBeTruthy();
-
-    await expect(
-      dana.manager.callRpc("earl-host", "bus.thread.share", {
-        action: "share",
-        thread: "unapproved-thread",
-        originNode: "dana-desktop",
-        originThreadId: "th_dana_fake",
-      }),
-    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
-
-    await expect(
-      dana.manager.callRpc("earl-host", "bus.thread.share", {
-        action: "share",
-        thread: "ops",
-        originNode: "dana-desktop",
-        originThreadId: "th_dana_hijack_rebind",
-      }),
-    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
-
-    await expect(
-      dana.manager.callRpc("earl-host", "bus.thread.share", {
-        action: "unshare",
-        thread: "ops",
-        originNode: "dana-desktop",
-      }),
-    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
-
-    await expect(
-      dana.manager.callRpc("earl-host", "bus.thread.member", {
-        action: "add",
-        thread: "ops",
-        member: "private-bot",
-        originNode: "dana-desktop",
-        originThreadId: "th_dana_1",
-      }),
-    ).rejects.toMatchObject({ code: "forbidden", status: 403 });
-
-    // Host's `#ops` share binding is completely unchanged.
-    const hostShareAfter = (await earl.bridge.listSharedThreads("dana-desktop")).threads.find(
-      (t) => t.threadName === "ops",
-    );
-    expect(hostShareAfter?.remoteThreadId).toBe(hostShareBefore?.remoteThreadId);
-
-    // 3. Dana posts in granted `#ops` -> mirrors to Earl; revoking `#ops` blocks further posts (403).
-    const postRes = await jsonRequest(dana, "POST", "/api/v1/messages", {
-      to: { verb: "post", thread: "ops" },
-      body: "hello from Dana",
-    });
-    expect(postRes.status).toBe(201);
-    const earlOps = await canonicalThreadHistory(earl.db, "ops", { limit: 20 });
-    expect(earlOps.rows).toHaveLength(1);
-    expect(earlOps.rows[0]!.body).toBe("hello from Dana");
-
-    expect(await earl.manager.revokePeerAccess("dana-desktop", "thread", "ops")).toBe(true);
-    await waitFor(async () => (await dana.bridge.listSharedThreads("earl-host")).threads.length === 0);
-
-    // 4. Offline thread grant reconciles automatically on reconnect!
-    const danaActive = (dana.manager as unknown as {
-      active: Map<string, { ws: { close(code?: number, reason?: string): void } }>;
-    }).active.get("earl-host");
-    danaActive?.ws.close(1012, "simulated disconnect");
+    const offlineMapping = await getPeerSharedThread(earl.db, "offline-ops", "dana-desktop");
+    await dana.manager.stop();
     await waitFor(async () => !earl.manager.isPeerConnected("dana-desktop"));
-
-    // Grant `#offline-ops` on Earl while Dana is disconnected.
-    const grantOffline = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-      subjectKind: "thread",
-      subjectId: "offline-ops",
+    expect((await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread: "new-offline" })).status).toBe(503);
+    const reconnected = await reconnectTalkNode(dana);
+    await waitFor(async () => reconnected.manager.isPeerConnected("earl-host") && earl.manager.isPeerConnected("dana-desktop"));
+    await earl.bridge.syncSharedThreadsForPeer("dana-desktop");
+    expect(await getPeerSharedThread(earl.db, "offline-ops", "dana-desktop")).toEqual(offlineMapping);
+    await reconnected.manager.callRpc("earl-host", "bus.thread.deliver", {
+      deliveryId: "after-reconnect", originNode: "dana-desktop", via: ["dana-desktop"], thread: "offline-ops",
+      originThreadId: offlineMapping!.remoteThreadId, expectedRemoteThreadId: offlineMapping!.threadId,
+      from: "Dana", body: "reconciled after reconnect",
     });
-    expect(grantOffline.status).toBe(201);
-
-    // Dana reconnects -> `#offline-ops` reconciles automatically and mirrors posts to Earl!
-    await waitFor(async () => {
-      const res = await dana.db.execute("SELECT 1 FROM threads WHERE name = 'offline-ops' LIMIT 1");
-      return res.rows.length === 1;
-    });
-    const postReconciled = await jsonRequest(dana, "POST", "/api/v1/messages", {
-      to: { verb: "post", thread: "offline-ops" },
-      body: "reconciled after reconnect",
-    });
-    expect(postReconciled.status).toBe(201);
-    const earlOfflineOps = await canonicalThreadHistory(earl.db, "offline-ops", { limit: 20 });
-    expect(earlOfflineOps.rows).toHaveLength(1);
-    expect(earlOfflineOps.rows[0]!.body).toBe("reconciled after reconnect");
+    expect((await canonicalThreadHistory(earl.db, "offline-ops", { limit: 20 })).rows[0]?.body).toBe("reconciled after reconnect");
   });
 
-  it("pins thread_id on invites and grants so replaced threads never materialize on reconnect, preserves tombstones on offline unshare and revoke-all, and enforces local hitl-status session ACL", async () => {
+  it("pins established thread incarnations across reconnect, preserves offline unshare tombstones, and enforces local hitl-status session ACL", async () => {
     const earl = await createTalkNode("earl-host", "Earl");
     const dana = await createTalkNode("dana-desktop", "Dana");
     await seedLocalAgent(earl.db, earl.bus, {
@@ -993,322 +869,79 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       pendingCount: 0,
     });
 
-    // (a-1) Invite-time pinned thread_id: replacing a thread before approval blocks materialization on Dana.
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "invite-replaced" }, humanCaller("Earl"));
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "invite-valid" }, humanCaller("Earl"));
-    const inv = await earl.manager.createInvite({
-      node: "dana-desktop",
-      mode: "talk",
-      grants: [
-        { subjectKind: "thread", subjectId: "invite-replaced" },
-        { subjectKind: "thread", subjectId: "invite-valid" },
-      ],
-    });
-    // Replace `invite-replaced` with a new thread_id BEFORE Dana redeems/Earl approves.
-    await earl.db.execute({
-      sql: "UPDATE threads SET thread_id = 'th_earl_replaced_before_invite' WHERE name = 'invite-replaced'",
-    });
-    await dana.manager.acceptInvite({ inviteCode: inv.inviteCode });
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some((l) => l.node === "dana-desktop" && l.status === "connected"),
-    );
-    await earl.manager.approveLink("dana-desktop");
-    await waitFor(async () => {
-      const res = await dana.db.execute("SELECT 1 FROM threads WHERE name = 'invite-valid' LIMIT 1");
-      return res.rows.length === 1;
-    });
-    expect(
-      (await dana.db.execute("SELECT 1 FROM threads WHERE name = 'invite-replaced' LIMIT 1")).rows,
-    ).toHaveLength(0);
-
-    // (a-2) Offline first-time thread grant replaced with a new thread_id before reconnect does NOT materialize on Dana.
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "offline-replaced" }, humanCaller("Earl"));
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "offline-valid" }, humanCaller("Earl"));
-
-    // Pause Dana's outbound connection deterministically by stopping Dana's manager, then restarting with a fresh manager on the same DB.
-    await dana.manager.stop();
-    await waitFor(async () => !earl.manager.isPeerConnected("dana-desktop"));
-
-    const grantReplacedRes = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-      subjectKind: "thread",
-      subjectId: "offline-replaced",
-    });
-    expect(grantReplacedRes.status).toBe(201);
-    const grantValidRes = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-      subjectKind: "thread",
-      subjectId: "offline-valid",
-    });
-    expect(grantValidRes.status).toBe(201);
-
-    // Replace `offline-replaced` on Earl while Dana is still offline.
-    await earl.db.execute({
-      sql: "UPDATE threads SET thread_id = 'th_earl_replaced_offline' WHERE name = 'offline-replaced'",
-    });
-
-    const danaReconnectedManager = new PeerLinkManager({
-      db: () => dana.db,
-      localNodeName: dana.name,
-      localNodeId: dana.manager.localNodeId,
-      localOwnerName: () => dana.ownerName,
-      publicUrl: dana.url,
-      allowTalkMode: true,
-      changeBus: dana.bus,
-      reconnectInitialMs: 50,
-      reconnectMaxMs: 150,
-      rosterDebounceMs: 15,
-    });
-    const danaReconnectedBridge = new PeerBusBridge({
-      manager: danaReconnectedManager,
-      db: () => dana.db,
-      commands: dana.commands,
-      changeBus: dana.bus,
-      localOperatorName: () => dana.ownerName,
-    });
-    danaReconnectedBridge.register();
-    await danaReconnectedManager.start();
-    try {
-      await waitFor(async () => {
-        const res = await dana.db.execute("SELECT 1 FROM threads WHERE name = 'offline-valid' LIMIT 1");
-        return res.rows.length === 1;
-      });
-      expect(
-        (await dana.db.execute("SELECT 1 FROM threads WHERE name = 'offline-replaced' LIMIT 1")).rows,
-      ).toHaveLength(0);
-      expect(
-        (await earl.bridge.listSharedThreads("dana-desktop")).threads.some(
-          (t) => t.threadName === "offline-replaced",
-        ),
-      ).toBe(false);
-
-      // (b) Offline host Unshare revokes the thread grant AND preserves the tombstone so reconnect does NOT re-share.
-      await danaReconnectedManager.stop();
-      await waitFor(async () => !earl.manager.isPeerConnected("dana-desktop"));
-
-      const offlineUnshare = await jsonRequest(
-        earl,
-        "DELETE",
-        "/api/v1/links/dana-desktop/threads/offline-valid",
-      );
-      expect(offlineUnshare.status).toBe(200);
-      expect(await getPeerGrant(earl.db, "dana-desktop", "thread", "offline-valid")).toBeUndefined();
-      const revokedGrants = await listPeerGrants(earl.db, "dana-desktop", { includeRevoked: true });
-      expect(
-        revokedGrants.find((g) => g.subjectKind === "thread" && g.subjectId === "offline-valid")?.revokedAt,
-      ).toBeTruthy();
-      expect(await getPriorSharedThread(earl.db, "offline-valid", "dana-desktop")).toBeTruthy();
-
-      // Re-granting the unshared thread name refuses 409 thread_unshared.
-      const regrantOffline = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-        subjectKind: "thread",
-        subjectId: "offline-valid",
-      });
-      expect(regrantOffline.status).toBe(409);
-
-      // Reconnect Dana -> Earl does NOT re-share `offline-valid` and reconciles removal on Dana.
-      const danaReconnected2 = new PeerLinkManager({
-        db: () => dana.db,
-        localNodeName: dana.name,
-        localNodeId: dana.manager.localNodeId,
-        localOwnerName: () => dana.ownerName,
-        publicUrl: dana.url,
-        allowTalkMode: true,
-        changeBus: dana.bus,
-        reconnectInitialMs: 50,
-        reconnectMaxMs: 150,
-        rosterDebounceMs: 15,
-      });
-      const danaBridge2 = new PeerBusBridge({
-        manager: danaReconnected2,
-        db: () => dana.db,
-        commands: dana.commands,
-        changeBus: dana.bus,
-        localOperatorName: () => dana.ownerName,
-      });
-      danaBridge2.register();
-      await danaReconnected2.start();
-      try {
-        await waitFor(async () =>
-          earl.manager.isPeerConnected("dana-desktop") &&
-          (await danaBridge2.listSharedThreads("earl-host")).threads.every(
-            (t) => t.threadName !== "offline-valid",
-          ),
-        );
-        expect(
-          (await earl.bridge.listSharedThreads("dana-desktop")).threads.some(
-            (t) => t.threadName === "offline-valid",
-          ),
-        ).toBe(false);
-
-        // (c) Revoke-all preserves `unshared_at` tombstones on `peer_shared_threads`.
-        const revokeAll = await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/grants");
-        expect(revokeAll.status).toBe(200);
-        expect(await getPriorSharedThread(earl.db, "invite-valid", "dana-desktop")).toBeTruthy();
-        expect(await getPriorSharedThread(earl.db, "offline-valid", "dana-desktop")).toBeTruthy();
-
-        const regrantAfterRevokeAll = await jsonRequest(
-          earl,
-          "POST",
-          "/api/v1/links/dana-desktop/grants",
-          { subjectKind: "thread", subjectId: "invite-valid" },
-        );
-        expect(regrantAfterRevokeAll.status).toBe(409);
-      } finally {
-        await danaReconnected2.stop();
-      }
-    } finally {
-      await danaReconnectedManager.stop();
-    }
-  });
-
-  it("writes durable tombstones when revoking or unsharing an offline Talk thread grant before first materialization", async () => {
-    const earl = await createTalkNode("earl-host", "Earl");
-    const dana = await createTalkNode("dana-desktop", "Dana");
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "premat-revoke" }, humanCaller("Earl"));
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "premat-unshare" }, humanCaller("Earl"));
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "premat-revoke-all" }, humanCaller("Earl"));
-    await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "premat-control" }, humanCaller("Earl"));
-
     const inv = await earl.manager.createInvite({ node: "dana-desktop", mode: "talk" });
     await dana.manager.acceptInvite({ inviteCode: inv.inviteCode });
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some((l) => l.node === "dana-desktop" && l.status === "connected"),
-    );
-    await earl.manager.approveLink("dana-desktop");
-    await waitFor(async () =>
-      (await dana.manager.listLinks()).some((l) => l.node === "earl-host" && l.approvalState === "approved"),
-    );
-
-    // Take Dana offline BEFORE granting any threads so none have materialized on either node yet.
+    await waitFor(async () => earl.manager.isPeerConnected("dana-desktop"));
+    for (const name of ["replaced", "valid", "offline-unshare"]) {
+      await earl.commands.submit(COMMAND_KINDS.threadCreate, { name }, humanCaller("Earl"));
+      expect((await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread: name })).status).toBe(201);
+    }
+    const original = (await getPeerSharedThread(earl.db, "replaced", "dana-desktop"))!;
+    const valid = (await getPeerSharedThread(earl.db, "valid", "dana-desktop"))!;
     await dana.manager.stop();
     await waitFor(async () => !earl.manager.isPeerConnected("dana-desktop"));
-
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-          subjectKind: "thread",
-          subjectId: "premat-revoke",
-        })
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-          subjectKind: "thread",
-          subjectId: "premat-unshare",
-        })
-      ).status,
-    ).toBe(201);
-
-    // Neither thread has any `peer_shared_threads` row prior to revocation/unshare.
-    expect(
-      (await earl.db.execute("SELECT 1 FROM peer_shared_threads WHERE node_name = 'dana-desktop'")).rows,
-    ).toHaveLength(0);
-
-    // Revoke one offline thread grant and unshare the other before materialization.
-    expect(
-      (await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/grants/thread/premat-revoke")).status,
-    ).toBe(200);
-    expect(
-      (await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/threads/premat-unshare")).status,
-    ).toBe(200);
-
-    expect(await getPriorSharedThread(earl.db, "premat-revoke", "dana-desktop")).toBeTruthy();
-    expect(await getPriorSharedThread(earl.db, "premat-unshare", "dana-desktop")).toBeTruthy();
-    expect(await getPeerGrant(earl.db, "dana-desktop", "thread", "premat-revoke")).toBeUndefined();
-    expect(await getPeerGrant(earl.db, "dana-desktop", "thread", "premat-unshare")).toBeUndefined();
-
-    // Re-granting either tombstoned thread refuses 409 thread_unshared.
-    const regrantRevoked = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-      subjectKind: "thread",
-      subjectId: "premat-revoke",
+    await earl.db.execute("UPDATE threads SET thread_id='th_replacement' WHERE name='replaced'");
+    expect((await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/threads/offline-unshare")).status).toBe(200);
+    expect(await getPriorSharedThread(earl.db, "offline-unshare", "dana-desktop")).toBeTruthy();
+    const reconnected = await reconnectTalkNode(dana);
+    await waitFor(async () => reconnected.manager.isPeerConnected("earl-host") && earl.manager.isPeerConnected("dana-desktop"));
+    await earl.bridge.syncSharedThreadsForPeer("dana-desktop");
+    await waitFor(async () => !(await getPeerSharedThread(dana.db, "offline-unshare", "earl-host")));
+    expect(await getPeerSharedThread(earl.db, "replaced", "dana-desktop")).toEqual(original);
+    expect((await getPeerSharedThread(dana.db, "replaced", "earl-host"))?.remoteThreadId).toBe(original.threadId);
+    await expect(earl.bridge.shareThread("dana-desktop", "replaced", "Earl", original.threadId))
+      .rejects.toMatchObject({ code: "thread_identity_mismatch", status: 409 });
+    await expect(reconnected.manager.callRpc("earl-host", "bus.thread.deliver", {
+      deliveryId: "stale-local-incarnation", originNode: "dana-desktop", via: ["dana-desktop"],
+      thread: "replaced", originThreadId: original.remoteThreadId, expectedRemoteThreadId: original.threadId,
+      from: "Dana", body: "must not adopt replacement",
+    })).rejects.toMatchObject({ code: "thread_identity_mismatch", status: 409 });
+    expect((await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread: "offline-unshare" })).status).toBe(409);
+    await reconnected.manager.callRpc("earl-host", "bus.thread.deliver", {
+      deliveryId: "valid-reconnect", originNode: "dana-desktop", via: ["dana-desktop"], thread: "valid",
+      originThreadId: valid.remoteThreadId, expectedRemoteThreadId: valid.threadId, from: "Dana", body: "valid mapping",
     });
-    expect(regrantRevoked.status).toBe(409);
-    expect(JSON.stringify(regrantRevoked.body)).toContain("thread_unshared");
-
-    const regrantUnshared = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-      subjectKind: "thread",
-      subjectId: "premat-unshare",
-    });
-    expect(regrantUnshared.status).toBe(409);
-    expect(JSON.stringify(regrantUnshared.body)).toContain("thread_unshared");
-
-    // Also verify revoke-all tombstones an offline pre-materialized thread grant, then add a valid control grant.
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-          subjectKind: "thread",
-          subjectId: "premat-revoke-all",
-        })
-      ).status,
-    ).toBe(201);
-    expect((await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/grants")).status).toBe(200);
-    expect(await getPriorSharedThread(earl.db, "premat-revoke-all", "dana-desktop")).toBeTruthy();
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-          subjectKind: "thread",
-          subjectId: "premat-revoke-all",
-        })
-      ).status,
-    ).toBe(409);
-
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-          subjectKind: "thread",
-          subjectId: "premat-control",
-        })
-      ).status,
-    ).toBe(201);
-
-    // Reconnect Dana -> only `premat-control` materializes; none of the tombstoned grants materialize.
-    const danaReconnected = new PeerLinkManager({
-      db: () => dana.db,
-      localNodeName: dana.name,
-      localNodeId: dana.manager.localNodeId,
-      localOwnerName: () => dana.ownerName,
-      publicUrl: dana.url,
-      allowTalkMode: true,
-      changeBus: dana.bus,
-      reconnectInitialMs: 50,
-      reconnectMaxMs: 150,
-      rosterDebounceMs: 15,
-    });
-    const danaReconnectedBridge = new PeerBusBridge({
-      manager: danaReconnected,
-      db: () => dana.db,
-      commands: dana.commands,
-      changeBus: dana.bus,
-      localOperatorName: () => dana.ownerName,
-    });
-    danaReconnectedBridge.register();
-    await danaReconnected.start();
-    try {
-      await waitFor(async () => {
-        const res = await dana.db.execute("SELECT 1 FROM threads WHERE name = 'premat-control' LIMIT 1");
-        return res.rows.length === 1;
-      });
-      for (const blocked of ["premat-revoke", "premat-unshare", "premat-revoke-all"]) {
-        expect(
-          (
-            await dana.db.execute({
-              sql: "SELECT 1 FROM threads WHERE name = ? LIMIT 1",
-              args: [blocked],
-            })
-          ).rows,
-        ).toHaveLength(0);
-        expect(
-          (await earl.bridge.listSharedThreads("dana-desktop")).threads.some(
-            (t) => t.threadName === blocked,
-          ),
-        ).toBe(false);
-      }
-    } finally {
-      await danaReconnected.stop();
-    }
+    expect((await canonicalThreadHistory(earl.db, "valid", { limit: 10 })).rows[0]?.body).toBe("valid mapping");
   });
 
-  it("fails closed with share_revoked and sends compensating unshare if a Talk thread grant is revoked while sync RPC is in flight", async () => {
+  it("tombstones offline threads before first materialization and keeps a live control share usable", async () => {
+    const earl = await createTalkNode("earl-host", "Earl");
+    const dana = await createTalkNode("dana-desktop", "Dana");
+    for (const name of ["premat-one", "premat-two", "premat-control"]) {
+      await earl.commands.submit(COMMAND_KINDS.threadCreate, { name }, humanCaller("Earl"));
+    }
+    const invitation = await earl.manager.createInvite({ node: "dana-desktop", mode: "talk" });
+    await dana.manager.acceptInvite({ inviteCode: invitation.inviteCode });
+    await waitFor(async () => earl.manager.isPeerConnected("dana-desktop"));
+    await dana.manager.stop();
+    await waitFor(async () => !earl.manager.isPeerConnected("dana-desktop"));
+    expect((await earl.db.execute("SELECT 1 FROM peer_shared_threads")).rows).toHaveLength(0);
+    for (const thread of ["premat-one", "premat-two"]) {
+      expect((await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread })).status).toBe(503);
+      expect((await jsonRequest(earl, "DELETE", `/api/v1/links/dana-desktop/threads/${thread}`)).status).toBe(200);
+      expect(await getPriorSharedThread(earl.db, thread, "dana-desktop")).toBeTruthy();
+    }
+    const reconnected = await reconnectTalkNode(dana);
+    await waitFor(async () => reconnected.manager.isPeerConnected("earl-host") && earl.manager.isPeerConnected("dana-desktop"));
+    await earl.bridge.syncSharedThreadsForPeer("dana-desktop");
+    for (const thread of ["premat-one", "premat-two"]) {
+      expect((await dana.db.execute({ sql: "SELECT 1 FROM threads WHERE name=?", args: [thread] })).rows).toHaveLength(0);
+      expect(await getPeerSharedThread(earl.db, thread, "dana-desktop")).toBeUndefined();
+      const retry = await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread });
+      expect(retry.status).toBe(409);
+      expect(JSON.stringify(retry.body)).toContain("thread_unshared");
+    }
+    expect((await jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread: "premat-control" })).status).toBe(201);
+    expect(await getPeerSharedThread(dana.db, "premat-control", "earl-host")).toBeTruthy();
+    const mapping = (await getPeerSharedThread(earl.db, "premat-control", "dana-desktop"))!;
+    await reconnected.manager.callRpc("earl-host", "bus.thread.deliver", {
+      deliveryId: "premat-control-post", originNode: "dana-desktop", via: ["dana-desktop"], thread: "premat-control",
+      originThreadId: mapping.remoteThreadId, expectedRemoteThreadId: mapping.threadId, from: "Dana", body: "live control",
+    });
+    expect((await canonicalThreadHistory(earl.db, "premat-control", { limit: 10 })).rows[0]?.body).toBe("live control");
+  });
+
+  it("fails closed with share_revoked and compensates when a current unshare races an in-flight share RPC", async () => {
     const earl = await createTalkNode("earl-host", "Earl");
     const dana = await createTalkNode("dana-desktop", "Dana");
     await earl.commands.submit(COMMAND_KINDS.threadCreate, { name: "inflight-revoke" }, humanCaller("Earl"));
@@ -1366,94 +999,39 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       return origCallRpc(node, method, params, timeoutMs) as Promise<T>;
     }) as typeof earl.manager.callRpc;
 
-    // 1. Trigger via REST grant -> onGrantChanged -> syncGrantedThread; revoke in DB mid-flight so
-    //    ONLY the post-RPC re-fence handles compensating unshare and suppresses share persistence.
+    // A current unshare must win over the already acknowledged remote creation.
     const firstPause = setupPause("inflight-revoke");
-    const grantReq = jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/grants", {
-      subjectKind: "thread",
-      subjectId: "inflight-revoke",
-    });
+    const shareRequest = jsonRequest(earl, "POST", "/api/v1/links/dana-desktop/threads", { thread: "inflight-revoke" });
     try {
       await firstPause.entered;
-      // Dana materialized the share during the in-flight RPC before Earl noticed the revocation.
-      expect(
-        (await dana.bridge.listSharedThreads("earl-host")).threads.some(
-          (t) => t.threadName === "inflight-revoke",
-        ),
-      ).toBe(true);
-      expect(
-        await revokePeerGrant(earl.db, "dana-desktop", "thread", "inflight-revoke", Date.now()),
-      ).toBe(true);
+      expect(await getPeerSharedThread(dana.db, "inflight-revoke", "earl-host")).toBeTruthy();
+      expect((await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/threads/inflight-revoke")).status).toBe(200);
     } finally {
       firstPause.release();
     }
-    const grantRes = await grantReq;
-    expect(grantRes.status).toBe(201);
-
+    const response = await shareRequest;
+    expect(response.status).toBe(409);
+    expect(JSON.stringify(response.body)).toContain("share_revoked");
     expect(unshareRpcCalls).toContain("inflight-revoke");
-    expect(
-      (await earl.bridge.listSharedThreads("dana-desktop")).threads.some(
-        (t) => t.threadName === "inflight-revoke",
-      ),
-    ).toBe(false);
-    expect(await getPeerGrant(earl.db, "dana-desktop", "thread", "inflight-revoke")).toBeUndefined();
+    expect(await getPeerSharedThread(earl.db, "inflight-revoke", "dana-desktop")).toBeUndefined();
+    expect(await getPeerSharedThread(dana.db, "inflight-revoke", "earl-host")).toBeUndefined();
     expect(await getPriorSharedThread(earl.db, "inflight-revoke", "dana-desktop")).toBeTruthy();
-    expect(
-      (await dana.bridge.listSharedThreads("earl-host")).threads.some(
-        (t) => t.threadName === "inflight-revoke",
-      ),
-    ).toBe(false);
-    expect(await getPeerGrant(dana.db, "earl-host", "thread", "inflight-revoke")).toBeUndefined();
 
-    // 2. Directly invoke syncGrantedThread and revoke via manager.revokePeerAccess mid-flight ->
-    //    explicitly rejects 409 share_revoked and leaves zero active shares or grants on either node.
-    const directRow = await earl.db.execute({
-      sql: "SELECT thread_id FROM threads WHERE name = 'inflight-revoke-direct' LIMIT 1",
-    });
-    const directThreadId = String(directRow.rows[0]!.thread_id);
-    await upsertPeerGrant(earl.db, {
-      node: "dana-desktop",
-      subjectKind: "thread",
-      subjectId: "inflight-revoke-direct",
-      threadId: directThreadId,
-    });
-
+    // The public bridge method enforces the same atomic fence with an exact local ID.
+    const directRow = await earl.db.execute("SELECT thread_id FROM threads WHERE name='inflight-revoke-direct'");
     const secondPause = setupPause("inflight-revoke-direct");
-    const syncPromise = (
-      earl.bridge as unknown as {
-        syncGrantedThread(node: string, thread: string, expectedThreadId?: string): Promise<unknown>;
-      }
-    ).syncGrantedThread("dana-desktop", "inflight-revoke-direct", directThreadId);
+    const sharePromise = earl.bridge.shareThread("dana-desktop", "inflight-revoke-direct", "Earl", String(directRow.rows[0]!.thread_id));
     try {
       await secondPause.entered;
-      expect(
-        await earl.manager.revokePeerAccess("dana-desktop", "thread", "inflight-revoke-direct"),
-      ).toBe(true);
+      expect((await jsonRequest(earl, "DELETE", "/api/v1/links/dana-desktop/threads/inflight-revoke-direct")).status).toBe(200);
     } finally {
       secondPause.release();
     }
-    await expect(syncPromise).rejects.toMatchObject({ code: "share_revoked", status: 409 });
-
+    await expect(sharePromise).rejects.toMatchObject({ code: "share_revoked", status: 409 });
     expect(unshareRpcCalls).toContain("inflight-revoke-direct");
-    expect(
-      (await earl.bridge.listSharedThreads("dana-desktop")).threads.some(
-        (t) => t.threadName === "inflight-revoke-direct",
-      ),
-    ).toBe(false);
-    expect(
-      await getPeerGrant(earl.db, "dana-desktop", "thread", "inflight-revoke-direct"),
-    ).toBeUndefined();
-    expect(
-      await getPriorSharedThread(earl.db, "inflight-revoke-direct", "dana-desktop"),
-    ).toBeTruthy();
-    expect(
-      (await dana.bridge.listSharedThreads("earl-host")).threads.some(
-        (t) => t.threadName === "inflight-revoke-direct",
-      ),
-    ).toBe(false);
-    expect(
-      await getPeerGrant(dana.db, "earl-host", "thread", "inflight-revoke-direct"),
-    ).toBeUndefined();
+    expect(await getPeerSharedThread(earl.db, "inflight-revoke-direct", "dana-desktop")).toBeUndefined();
+    expect(await getPeerSharedThread(dana.db, "inflight-revoke-direct", "earl-host")).toBeUndefined();
+    expect(await getPriorSharedThread(earl.db, "inflight-revoke-direct", "dana-desktop")).toBeTruthy();
   });
 
   it("fences compensating unshare by thread incarnation/generation and rejects late tombstones atomically in commitFencedPeerThreadShare", async () => {
@@ -1472,7 +1050,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       (await dana.manager.listLinks()).some((l) => l.node === "earl-host" && l.approvalState === "approved"),
     );
 
-    // Share `incarnation-check` so Dana materializes an active share + grant.
+    // Materialize an immutable mapping without any per-thread grant.
     const shareRes = await earl.bridge.shareThread("dana-desktop", "incarnation-check", "Earl");
     expect(shareRes.shared).toBe(true);
     const activeDanaShare = await getPeerSharedThread(dana.db, "incarnation-check", "earl-host");
@@ -1495,7 +1073,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     expect(staleOriginRes).toEqual({ ok: true, thread: "incarnation-check", shared: false });
     expect(await getPeerSharedThread(dana.db, "incarnation-check", "earl-host")).toBeTruthy();
     expect(await getPriorSharedThread(dana.db, "incarnation-check", "earl-host")).toBeUndefined();
-    expect(await getPeerGrant(dana.db, "earl-host", "thread", "incarnation-check")).toBeTruthy();
+    expect(await getPeerSharedThread(dana.db, "incarnation-check", "earl-host")).toEqual(activeDanaShare);
 
     const staleRemoteRes = await earl.manager.callRpc<{ ok: boolean; shared: boolean }>(
       "dana-desktop",
@@ -1540,8 +1118,6 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       expectedGeneration: currentGen,
       expectedLocalThreadId: atomicThreadId,
       remoteThreadId: "th_dana_atomic",
-      requireActiveGrant: false,
-      hadExistingGrant: false,
       expectedLinkMode: "talk",
     });
     expect(atomicCommit).toEqual({ ok: false, reason: "thread_unshared" });
@@ -1582,63 +1158,29 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     expect(await getPeerGrant(dana.db, "earl-host", "thread", "atomic-race")).toBeUndefined();
   });
 
-  it("exports dialer-granted agent to inviter roster after approval while keeping non-granted agents hidden", async () => {
+  it("exports all dialer agents immediately and treats retired grant routes as unavailable without altering visibility", async () => {
     const earl = await createTalkNode("earl", "Earl");
     const milan = await createTalkNode("milan", "Milan");
-
-    await seedLocalAgent(milan.db, milan.bus, {
-      agentId: "a_milan_shared",
-      name: "claude-shared",
-      sessionId: "s_milan_shared",
+    await seedLocalAgent(milan.db, milan.bus, { agentId: "a_milan_shared", name: "claude-shared", sessionId: "s_milan_shared" });
+    await seedLocalAgent(milan.db, milan.bus, { agentId: "a_milan_private", name: "claude-private", sessionId: "s_milan_private" });
+    const invitation = await earl.manager.createInvite({ mode: "talk", expiresInMs: 60_000 });
+    expect((await jsonRequest(milan, "POST", "/api/v1/links/accept", { inviteCode: invitation.inviteCode })).status).toBe(201);
+    await waitFor(async () => {
+      const members = await canonicalMembers(earl.db);
+      return ["claude-shared@milan", "claude-private@milan"].every(name => members.some(member => member.name === name && member.presence === "online"));
     });
-    await seedLocalAgent(milan.db, milan.bus, {
-      agentId: "a_milan_private",
-      name: "claude-private",
-      sessionId: "s_milan_private",
-    });
-
-    const invRes = await jsonRequest(earl, "POST", "/api/v1/links/invites", {
-      mode: "talk",
-      expiresInMs: 60_000,
-    });
-    expect(invRes.status).toBe(201);
-    const inviteCode = (invRes.body as { inviteCode: string }).inviteCode;
-
-    const acceptRes = await jsonRequest(milan, "POST", "/api/v1/links/accept", { inviteCode });
-    expect(acceptRes.status).toBe(201);
-
-    await waitFor(async () =>
-      (await earl.manager.listLinks()).some(
-        (l) => l.node === "milan" && l.approvalState === "pending" && l.status === "connected",
-      ),
-    );
-
-    const approveRes = await jsonRequest(earl, "POST", "/api/v1/links/milan/approve");
-    expect(approveRes.status).toBe(200);
-
-    await waitFor(async () =>
-      (await milan.manager.listLinks()).some(
-        (l) => l.node === "earl" && l.approvalState === "approved" && l.status === "connected",
-      ),
-    );
-
-    // Before Milan grants any agent, Earl sees nothing from Milan.
-    expect((await canonicalMembers(earl.db)).filter((m) => m.name.endsWith("@milan"))).toHaveLength(0);
-
-    // Milan grants ONLY `a_milan_shared` to Earl.
-    const grantRes = await jsonRequest(milan, "POST", "/api/v1/links/earl/grants", {
-      subjectKind: "agent",
-      subjectId: "a_milan_shared",
-    });
-    expect(grantRes.status).toBe(201);
-
-    await waitFor(async () =>
-      (await canonicalMembers(earl.db)).some(
-        (m) => m.name === "claude-shared@milan" && m.presence === "online",
-      ),
-    );
-    const earlMembers = await canonicalMembers(earl.db);
-    expect(earlMembers.some((m) => m.name === "claude-private@milan")).toBe(false);
+    expect((await getPeerLink(earl.db, "milan"))?.approvalState).toBe("approved");
+    for (const [method, path, body] of [
+      ["GET", "/api/v1/links/earl/grants", undefined],
+      ["POST", "/api/v1/links/earl/grants", { subjectKind: "agent", subjectId: "a_milan_shared" }],
+      ["DELETE", "/api/v1/links/earl/grants/agent/a_milan_shared", undefined],
+      ["DELETE", "/api/v1/links/earl/grants", undefined],
+    ] as const) {
+      expect((await jsonRequest(milan, method, path, body)).status).toBe(404);
+    }
+    expect(await listPeerGrants(milan.db, "earl")).toHaveLength(0);
+    const members = await canonicalMembers(earl.db);
+    expect(members.some(member => member.name === "claude-private@milan")).toBe(true);
   });
 
   it("auto-disambiguates colliding peer labels without overwriting, rejects duplicate nodeId 409, exchanges DMs, and renames live links", async () => {
@@ -1693,14 +1235,6 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       ),
     );
     expect((await jsonRequest(earl, "POST", "/api/v1/links/earl-2/approve")).status).toBe(200);
-    expect(
-      (
-        await jsonRequest(sameAsEarl, "POST", "/api/v1/links/earl-2/grants", {
-          subjectKind: "agent",
-          subjectId: "a_same_earl_1",
-        })
-      ).status,
-    ).toBe(201);
     await waitFor(async () =>
       (await canonicalMembers(earl.db)).some(
         (m) => m.name === "alt-agent@earl-2" && m.presence === "online",
@@ -1724,22 +1258,6 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       (await earl.manager.listLinks()).some((l) => l.node === "milan" && l.status === "connected"),
     );
     expect((await jsonRequest(earl, "POST", "/api/v1/links/milan/approve")).status).toBe(200);
-    expect(
-      (
-        await jsonRequest(milan1, "POST", "/api/v1/links/earl/grants", {
-          subjectKind: "agent",
-          subjectId: "a_milan1_1",
-        })
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/milan/grants", {
-          subjectKind: "agent",
-          subjectId: "a_earl_1",
-        })
-      ).status,
-    ).toBe(201);
 
     // 3. Explicit POST /api/v1/links duplicate node name (without label) STILL fails 409 node_name_conflict.
     const dupAdd = await jsonRequest(milan1, "POST", "/api/v1/links", {
@@ -1806,22 +1324,6 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       ),
     );
     expect((await jsonRequest(earl, "POST", "/api/v1/links/milan-2/approve")).status).toBe(200);
-    expect(
-      (
-        await jsonRequest(milan2, "POST", "/api/v1/links/earl/grants", {
-          subjectKind: "agent",
-          subjectId: "a_milan2_1",
-        })
-      ).status,
-    ).toBe(201);
-    expect(
-      (
-        await jsonRequest(earl, "POST", "/api/v1/links/milan-2/grants", {
-          subjectKind: "agent",
-          subjectId: "a_earl_1",
-        })
-      ).status,
-    ).toBe(201);
 
     await waitFor(async () => {
       const members = await canonicalMembers(earl.db);
@@ -1835,7 +1337,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     const milan1Link = (await listPeerLinkSecrets(earl.db)).find((l) => l.node === "milan");
     expect(milan1Link?.tokenHash).toBe(hashPeerToken(invMilan1Token));
     expect(milan1Link?.remoteNodeId).toBe(milan1.manager.localNodeId);
-    expect(await getPeerGrant(earl.db, "milan", "agent", "a_earl_1")).toBeTruthy();
+    expect(await listPeerGrants(earl.db, "milan")).toHaveLength(0);
 
     // Send DMs from earl -> claude@milan-2 AND from milan2 -> host-agent@earl!
     const dmOutRes = await earl.dispatch(
@@ -2008,7 +1510,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
         tokenSecret: winnerToken,
       });
 
-      // Attach a grant + shared thread to `earl`, then issue an explicit conflicting addOutboundLink -> 409!
+      // Preserve historical nonmessaging session policy and immutable thread mapping across a conflicting add.
       await upsertPeerGrant(rawDb, {
         node: "earl",
         subjectKind: "agent",
@@ -2123,11 +1625,11 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
 
       const firstClaimNode = c1!.node;
       const secondClaimNode = c2!.node;
-      expect((await getPeerGrant(rawDb, firstClaimNode, "agent", "a_local_1"))?.capabilities).toEqual(["dm"]);
-      expect((await getPeerGrant(rawDb, secondClaimNode, "agent", "a_local_1"))?.capabilities).toEqual([
-        "dm",
-        "session.read",
-      ]);
+      // Historical invite metadata does not install peer grants or hide roster entries.
+      expect(await listPeerGrants(rawDb, firstClaimNode)).toHaveLength(0);
+      expect(await listPeerGrants(rawDb, secondClaimNode)).toHaveLength(0);
+      expect((await getPeerLink(rawDb, firstClaimNode))?.approvalState).toBe("approved");
+      expect((await getPeerLink(rawDb, secondClaimNode))?.approvalState).toBe("approved");
       const invitesAfter = await listPeerInvites(rawDb);
       expect(invitesAfter.find((i) => i.inviteId === inv1.invite.inviteId)?.consumedAt).toBeDefined();
       expect(invitesAfter.find((i) => i.inviteId === inv2.invite.inviteId)?.consumedAt).toBeDefined();

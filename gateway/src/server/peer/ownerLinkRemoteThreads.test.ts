@@ -497,20 +497,25 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       status: 501,
     });
 
-    // Link desk <-> box2 via owner link.
-    const { token } = await box2.manager.createInboundLink("desk", undefined, "owner");
-    await desk.manager.addOutboundLink("box2", box2.url, token, "owner");
+    // Redeeming box2's own invite establishes the owner link without another approval.
+    const { inviteCode } = await box2.manager.createInvite({
+      node: "desk", mode: "owner", publicUrl: box2.url,
+    });
+    expect(inviteCode).toBeDefined();
+    const accepted = await desk.manager.acceptInvite({ inviteCode: inviteCode! });
+    expect(accepted.link.approvalState).toBe("approved");
     await waitFor(
       async () => desk.manager.isPeerConnected("box2") && box2.manager.isPeerConnected("desk"),
     );
     // Both sides automatically learned peer ownerName ("Earl") from peer.hello/peer.welcome.
     await waitFor(async () => {
       const box2Links = await box2.manager.listLinks();
-      return box2Links.some((l) => l.node === "desk" && l.ownerName === "Earl");
+      return box2Links.some((l) => l.node === "desk" && l.ownerName === "Earl" && l.approvalState === "approved");
     });
 
-    // 2. Seed local agent `claude` on box2 and wait for projection on desk.
+    // 2. Every local agent enters the linked roster without individual grants.
     await seedLocalAgent(box2, "a_box2_claude", "claude", "ck_box2_claude");
+    await seedLocalAgent(box2, "a_box2_roster", "roster-only", "ck_box2_roster");
     await waitFor(async () => {
       const res = await desk.dispatch(
         new Request("http://127.0.0.1/api/v1/members?includeOffline=true", {
@@ -519,7 +524,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       );
       if (res.status !== 200) return false;
       const rows = (await res.json()) as Array<{ name: string; remote?: boolean }>;
-      return rows.some((m) => m.name === "claude@box2" && m.remote === true);
+      return ["claude@box2", "roster-only@box2"].every((name) => rows.some((m) => m.name === name && m.remote === true));
     });
 
     // 3. Earl creates an existing local thread `#proj` on desk, then adds `claude@box2`.
@@ -1032,21 +1037,21 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       });
       expect(upgradeStatus).toBe(403);
 
-      // approveLink and grantPeerAccess on a persisted Talk link fail with 501 talk_mode_disabled.
+      // Talk approval still requires explicit opt-in.
       await expect(restartedBox2.approveLink("desk")).rejects.toMatchObject({
         code: "talk_mode_disabled",
         status: 501,
       });
-      await expect(
-        restartedBox2.grantPeerAccess("desk", "agent", "a_any"),
-      ).rejects.toMatchObject({
-        code: "talk_mode_disabled",
-        status: 501,
-      });
+      // Grant management is retired independently of the link's mode or approval state.
+      for (const operation of [
+        () => restartedBox2.grantPeerAccess("desk", "agent", "a_any"),
+        () => restartedBox2.revokePeerAccess("desk", "agent", "a_any"),
+        () => restartedBox2.revokeAllPeerAccess("desk"),
+        () => restartedBox2.listGrants("desk"),
+      ]) await expect(operation()).rejects.toMatchObject({ code: "peer_grants_retired", status: 410 });
 
-      // Operator inspection, grant revocation, refusal, and link deletion still succeed on persisted Talk links.
+      // Operator inspection, refusal, and link deletion still succeed on persisted Talk links.
       expect(await restartedBox2.listLinks()).toHaveLength(1);
-      expect(await restartedBox2.revokeAllPeerAccess("desk")).toBe(0);
       expect(await restartedBox2.refuseLink("desk")).toMatchObject({
         node: "desk",
         mode: "talk",

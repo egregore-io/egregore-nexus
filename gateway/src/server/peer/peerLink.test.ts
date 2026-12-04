@@ -390,7 +390,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     expect(staleGenRoster).toBe(false);
   });
 
-  it("refuses owner-only capabilities on Talk invites/grants and supports single-use expiring Owner invites", async () => {
+  it("retires peer grants and supports single-use expiring Owner invites", async () => {
     const host = await createNode("host", { allowTalkMode: true });
     const peer = await createNode("peer", { allowTalkMode: true });
     await seedLocalAgent(host.db, host.bus, {
@@ -400,7 +400,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       harness: "claude",
     });
 
-    // Talk-only invites and grants MUST reject owner-only `session.hitl` and `thread.manage` (403).
+    // Bundled grants and the compatibility management API are retired, including owner-only capabilities.
     await expect(
       host.manager.createInvite({
         node: "peer",
@@ -409,8 +409,8 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         grants: [{ subjectKind: "agent", subjectId: "a_shared", capabilities: ["session.hitl"] }],
       }),
     ).rejects.toMatchObject({
-      code: "forbidden",
-      status: 403,
+      code: "peer_grants_retired",
+      status: 410,
     });
     await expect(
       host.manager.createInvite({
@@ -420,14 +420,14 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         grants: [{ subjectKind: "thread", subjectId: "ops", capabilities: ["thread.manage"] }],
       }),
     ).rejects.toMatchObject({
-      code: "forbidden",
-      status: 403,
+      code: "peer_grants_retired",
+      status: 410,
     });
     await expect(
       host.manager.grantPeerAccess("peer", "agent", "a_shared"),
     ).rejects.toMatchObject({
-      code: "not_found",
-      status: 404,
+      code: "peer_grants_retired",
+      status: 410,
     });
 
     // Explicit single-use expiring Owner invite connects cleanly and rejects replay.
@@ -968,11 +968,11 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         node: "box2",
         mode: "owner",
       }),
-      grants: [],
       sharedThreads: [],
       remoteAgents: [],
       inUse: [],
     });
+    expect(res.body).not.toHaveProperty("grants");
   });
 
   it("deriveLocalNodeId derives a deterministic UUIDv5 without creating node.json and fails closed when machine ID is missing", async () => {
@@ -1412,6 +1412,14 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       status: "online",
     });
 
+    await seedLocalAgent(earlB.db, earlB.bus, {
+      agentId: "a_earlb_2",
+      name: "reviewer",
+      sessionId: "s_earlb_2",
+      harness: "claude",
+      status: "online",
+    });
+
     const inv = await earlA.manager.createInvite({
       mode: "talk",
       publicUrl: earlA.url,
@@ -1423,13 +1431,12 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     expect(accepted.link.node).toBe("earl-2");
     expect(accepted.link.wireNodeName).toBe("earl");
     expect(accepted.link.remoteNodeId).toBe(earlA.manager.localNodeId);
+    expect(accepted.link.approvalState).toBe("approved");
 
     await waitFor(async () => {
       const a = await getPeerLink(earlA.db, "earl-2");
-      return Boolean(a && a.status === "connected");
+      return Boolean(a && a.status === "connected" && a.approvalState === "approved");
     });
-    await earlA.manager.approveLink("earl-2");
-    await earlB.manager.grantPeerAccess("earl-2", "agent", "a_earlb_1");
 
     await waitFor(
       () => earlA.manager.isPeerConnected("earl-2") && earlB.manager.isPeerConnected("earl-2"),
@@ -1439,14 +1446,16 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     expect(earlALink?.wireNodeName).toBe("earl");
     expect(earlALink?.remoteNodeId).toBe(earlB.manager.localNodeId);
 
-    // earlA immediately sees coder@earl-2 in members.
-    await waitFor(async () =>
-      (await canonicalMembers(earlA.db)).some(
-        (m) => m.name === "coder@earl-2" && m.presence === "online",
-      ),
-    );
+    // Own-invite consumption approves both ends and exports every local agent without grants.
+    await waitFor(async () => {
+      const members = await canonicalMembers(earlA.db);
+      return ["coder@earl-2", "reviewer@earl-2"].every(
+        (name) => members.some((member) => member.name === name && member.presence === "online"),
+      );
+    });
+    expect((await getPeerLink(earlB.db, "earl-2"))?.approvalState).toBe("approved");
 
-    // Seed grants, shared thread, and delivery rows on earlA for "earl-2" and verify atomic rename cascades all of them.
+    // Seed historical grant storage, shared thread, and delivery rows on earlA for "earl-2" and verify atomic rename cascades all of them.
     await upsertPeerGrant(earlA.db, {
       node: "earl-2",
       subjectKind: "agent",
@@ -1534,9 +1543,10 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       (await earlA.db.execute("SELECT peer_node FROM peer_dm_deliveries WHERE delivery_id = 'd_1'"))
         .rows[0]?.peer_node,
     ).toBe("earl-laptop");
+    const renamedMembers = await canonicalMembers(earlA.db);
     expect(
-      (await canonicalMembers(earlA.db)).some(
-        (m) => m.name === "coder@earl-laptop" && m.presence === "online",
+      ["coder@earl-laptop", "reviewer@earl-laptop"].every(
+        (name) => renamedMembers.some((member) => member.name === name && member.presence === "online"),
       ),
     ).toBe(true);
 
