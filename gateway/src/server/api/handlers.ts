@@ -2150,7 +2150,7 @@ export const postLinkApprove: Handler = async ({ deps, params }) => {
     return ok({ ok: true, link });
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2168,7 +2168,7 @@ export const postLinkRefuse: Handler = async ({ deps, params }) => {
     return ok({ ok: true, link });
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2198,7 +2198,7 @@ export const postLinkAcceptPreview: Handler = async ({ deps, ...rest }) => {
     return ok(preview);
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2220,7 +2220,7 @@ export const postLink: Handler = async ({ deps, ...rest }) => {
     return ok({ ...result, localNode: manager.localNodeName }, 201);
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2248,7 +2248,7 @@ export const postLinkInvite: Handler = async ({ deps, ...rest }) => {
     return ok({ ...result, localNode: manager.localNodeName }, 201);
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2277,7 +2277,7 @@ export const postLinkAccept: Handler = async ({ deps, ...rest }) => {
     return ok({ ...result, localNode: manager.localNodeName }, 201);
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2305,7 +2305,7 @@ export const postLinkGrant: Handler = async ({ deps, params, ...rest }) => {
     return ok({ grant }, 201);
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2339,7 +2339,7 @@ export const deleteLinkGrantsAll: Handler = async ({ deps, params }) => {
     return ok({ ok: true, node, revokedCount });
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2474,7 +2474,7 @@ export const getLinkThreads: Handler = async ({ deps, params }) => {
     return ok(await peerBus.listSharedThreads(params.node ?? ""));
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2490,7 +2490,7 @@ export const postLinkThread: Handler = async ({ deps, params, ...rest }) => {
     return ok(await peerBus.shareThread(params.node ?? "", thread, rest.req.caller?.name), 201);
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }
@@ -2505,7 +2505,7 @@ export const deleteLinkThread: Handler = async ({ deps, params }) => {
     return ok(await peerBus.unshareThread(params.node ?? "", params.thread ?? ""));
   } catch (error) {
     if (error instanceof PeerLinkError) {
-      return fail(error.status, error.message, error.code);
+      return fail(error.status, error.message, error.code, error.extra);
     }
     throw error;
   }

@@ -14,6 +14,7 @@ pub mod attach;
 pub mod discover;
 pub mod gateway;
 pub mod lifecycle;
+pub mod link;
 pub mod listen;
 pub mod mcp;
 pub mod mcp_hub;

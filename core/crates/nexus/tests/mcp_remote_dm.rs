@@ -12,7 +12,7 @@ use nexus::cli::commands::mcp::{mcp_identity, tools};
 use nexus::cli::read_client::ReadClient;
 use nexus::cli::store_client::StoreClient;
 use nexus::daemon::{command_worker, daemon_ipc, AppState};
-use nexus_common::Config;
+use nexus_common::{now, Config};
 use nexus_contracts::{
     codes, is_remote_qualified_name, AgentId, Caller, CreateThreadRequest, DaemonIpcCall,
     DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, MemberListRequest, MemberListResponse,
@@ -20,7 +20,7 @@ use nexus_contracts::{
     ThreadMembersResponse, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::command_kinds;
-use nexus_store::repos::{Agents, NewAgent, NewSession, Sessions};
+use nexus_store::repos::{Agents, DaemonState, NewAgent, NewSession, Sessions};
 use nexus_store::Store;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -162,6 +162,18 @@ async fn app_state() -> AppState {
         .await
         .expect("runtime identity ready");
     state
+}
+
+async fn spawn_daemon_ipc_with_boot_epoch(
+    state: AppState,
+    boot_epoch: &str,
+    home: &Path,
+) -> daemon_ipc::DaemonIpcHandle {
+    DaemonState::new(&state.store)
+        .set_boot_epoch(boot_epoch, now())
+        .await
+        .expect("seed daemon boot epoch");
+    daemon_ipc::spawn_daemon_ipc(state, boot_epoch.to_string(), home).expect("spawn daemon ipc")
 }
 
 fn local_operator_caller() -> DaemonIpcCaller {
@@ -733,14 +745,16 @@ async fn daemon_thread_add_member_accepts_remote_qualified_name_without_local_dm
     daemon_ipc_handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_gateway_absent() {
-    // 1. With gateway.json present, `mcp post` and `mcp reply` forward concrete targets to
-    //    Gateway `/api/v1/messages` with localBusToken + X-Nexus-Client-Key + Idempotency-Key.
-    //    `mcp reply` resolves its authoritative target from daemon IPC `local.reply.target` first.
-    let home = tempfile::tempdir().unwrap();
-    let state_p1 = app_state().await;
-    Agents::new(&state_p1.store)
+async fn setup_ada_daemon(
+    home: &Path,
+    boot_epoch: &str,
+) -> (
+    AppState,
+    daemon_ipc::DaemonIpcHandle,
+    tokio::task::JoinHandle<()>,
+) {
+    let state = app_state().await;
+    Agents::new(&state.store)
         .create(NewAgent {
             agent_id: "a_ada".into(),
             project: "default".into(),
@@ -752,7 +766,7 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
         })
         .await
         .unwrap();
-    Sessions::new(&state_p1.store)
+    Sessions::new(&state.store)
         .create(NewSession {
             session_id: SessionId("s_ada".into()),
             name: Some("ada".into()),
@@ -768,14 +782,59 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
         })
         .await
         .unwrap();
-    Sessions::new(&state_p1.store)
+    Sessions::new(&state.store)
         .set_agent_id(&SessionId("s_ada".into()), "a_ada")
         .await
         .unwrap();
-    let daemon_ipc_p1 =
-        daemon_ipc::spawn_daemon_ipc(state_p1.clone(), "boot_test_p1".into(), home.path())
-            .expect("spawn daemon ipc");
-    let worker_p1 = command_worker::spawn(state_p1.clone());
+    let daemon_ipc_handle = spawn_daemon_ipc_with_boot_epoch(state.clone(), boot_epoch, home).await;
+    let worker = command_worker::spawn(state.clone());
+    (state, daemon_ipc_handle, worker)
+}
+
+fn run_on_16mib_stack<F>(name: &str, make_future: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()>,
+{
+    // Unoptimized debug futures in `tools::dispatch_with_idempotency` + `daemon_ipc` exceed
+    // Rust's default 2 MiB test thread stack; run the current-thread Tokio runtime on a 16 MiB
+    // stack with the root future boxed.
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime")
+                .block_on(Box::pin(make_future()));
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread panicked");
+}
+
+#[test]
+fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_gateway_absent() {
+    run_on_16mib_stack("mcp_post_and_reply_gateway_test", || async {
+        let identity = mcp_identity("ada", "default", Some("ck_ada"), Some("claude"));
+
+        // 1. With gateway.json present, `mcp post` and `mcp reply` forward concrete
+        //    targets to Gateway `/api/v1/messages` with localBusToken +
+        //    X-Nexus-Client-Key + Idempotency-Key. `mcp reply` resolves its
+        //    authoritative target from daemon IPC `local.reply.target` first.
+        Box::pin(run_gateway_post_and_reply_forward(identity.clone())).await;
+
+        // 2. When Gateway returns 503 peer_unreachable, `post` and `reply` MUST
+        //    propagate the error and NEVER fall back to the running local daemon IPC!
+        // 3. When no gateway.json exists, `mcp post` and `mcp reply` continue using
+        //    daemon IPC cleanly.
+        Box::pin(run_gateway_503_and_daemon_fallback(identity)).await;
+    });
+}
+
+async fn run_gateway_post_and_reply_forward(identity: nexus_contracts::RegisterRequest) {
+    let home = tempfile::tempdir().unwrap();
+    let (state_p1, daemon_ipc_p1, worker_p1) = setup_ada_daemon(home.path(), "boot_test_p1").await;
     let daemon_secret_p1 = daemon_ipc_p1.endpoint().token.clone();
 
     let operator_p1 = StoreClient::from_daemon_for_tests(home.path().to_path_buf());
@@ -820,11 +879,8 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
     )
     .await;
 
-    let identity = mcp_identity("ada", "default", Some("ck_ada"), Some("claude"));
-    let store_client = StoreClient::from_daemon_with_identity_for_tests(
-        home.path().to_path_buf(),
-        identity.clone(),
-    );
+    let store_client =
+        StoreClient::from_daemon_with_identity_for_tests(home.path().to_path_buf(), identity);
 
     let post_out = tools::dispatch_with_idempotency(
         None,
@@ -880,54 +936,16 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
         assert_eq!(posts[1].body["body"], "reply via mcp");
     }
 
+    server.abort();
     command_worker::begin_shutdown(&state_p1).await;
     let _ = worker_p1.await;
     daemon_ipc_p1.shutdown().await;
+}
 
-    // 2. When Gateway returns 503 peer_unreachable, `post` and `reply` MUST propagate the error and
-    //    NEVER fall back to the running local daemon IPC!
-    server.abort();
+async fn run_gateway_503_and_daemon_fallback(identity: nexus_contracts::RegisterRequest) {
     let home_live = tempfile::tempdir().unwrap();
-    let state = app_state().await;
-    Agents::new(&state.store)
-        .create(NewAgent {
-            agent_id: "a_ada".into(),
-            project: "default".into(),
-            name: Some("ada".into()),
-            default_harness: Some("claude".into()),
-            role: None,
-            tier: Some("agent".into()),
-            owner: None,
-        })
-        .await
-        .unwrap();
-    Sessions::new(&state.store)
-        .create(NewSession {
-            session_id: SessionId("s_ada".into()),
-            name: Some("ada".into()),
-            agent: Some("claude".into()),
-            kind: "agent".into(),
-            role: None,
-            tier: "agent".into(),
-            harness_session_id: Some("ck_ada".into()),
-            client_key: Some("ck_ada".into()),
-            cwd: None,
-            project: "default".into(),
-            transport: Some("pty".into()),
-        })
-        .await
-        .unwrap();
-    Sessions::new(&state.store)
-        .set_agent_id(&SessionId("s_ada".into()), "a_ada")
-        .await
-        .unwrap();
-    let daemon_ipc_handle = daemon_ipc::spawn_daemon_ipc(
-        state.clone(),
-        "boot_test_post_reply".into(),
-        home_live.path(),
-    )
-    .expect("spawn daemon ipc");
-    let worker = command_worker::spawn(state.clone());
+    let (state, daemon_ipc_handle, worker) =
+        setup_ada_daemon(home_live.path(), "boot_test_post_reply").await;
 
     let operator_client = StoreClient::from_daemon_for_tests(home_live.path().to_path_buf());
     operator_client
@@ -940,16 +958,30 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
         )
         .await
         .unwrap();
-    // Seed an inbound DM to `ada` so `reply_contexts` exists on daemon if fallback were ever attempted.
-    operator_client
-        .message_post_send(&SendRequest {
-            to: SendTarget::dm_name("ada"),
-            summary: None,
-            body: "inbound context".into(),
-            mention: vec![],
-            metadata: None,
-            idempotency_key: None,
-        })
+    // Seed an inbound DM to `ada` from canonical `"operator"` so `reply_contexts` and local
+    // daemon `SendTarget::Reply` do not depend on host `operator.json` / `$USER`.
+    state
+        .bus
+        .send(
+            &Caller {
+                agent_id: None,
+                session: SessionId("local-operator".into()),
+                name: "operator".into(),
+                project: "default".into(),
+                tier: Tier::Admin,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            },
+            SendRequest {
+                to: SendTarget::dm_name("ada"),
+                summary: None,
+                body: "inbound context".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+            },
+        )
         .await
         .unwrap();
 
@@ -961,10 +993,8 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
     )
     .await;
 
-    let live_client = StoreClient::from_daemon_with_identity_for_tests(
-        home_live.path().to_path_buf(),
-        identity.clone(),
-    );
+    let live_client =
+        StoreClient::from_daemon_with_identity_for_tests(home_live.path().to_path_buf(), identity);
 
     let err_post = tools::dispatch_with_idempotency(
         None,
@@ -1046,346 +1076,347 @@ async fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_g
     daemon_ipc_handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() {
-    let home = tempfile::tempdir().unwrap();
-    let state = app_state().await;
-    for (agent_id, name, session_id, client_key) in [
-        ("a_ada", "ada", "s_ada", "ck_ada"),
-        ("a_bob", "bob", "s_bob", "ck_bob"),
-    ] {
-        Agents::new(&state.store)
-            .create(NewAgent {
-                agent_id: agent_id.into(),
-                project: "default".into(),
-                name: Some(name.into()),
-                default_harness: Some("claude".into()),
-                role: None,
-                tier: Some("agent".into()),
-                owner: None,
-            })
-            .await
-            .unwrap();
-        Sessions::new(&state.store)
-            .create(NewSession {
-                session_id: SessionId(session_id.into()),
-                name: Some(name.into()),
-                agent: Some("claude".into()),
-                kind: "agent".into(),
-                role: None,
-                tier: "agent".into(),
-                harness_session_id: Some(client_key.into()),
-                client_key: Some(client_key.into()),
-                cwd: None,
-                project: "default".into(),
-                transport: Some("pty".into()),
-            })
-            .await
-            .unwrap();
-        Sessions::new(&state.store)
-            .set_agent_id(&SessionId(session_id.into()), agent_id)
-            .await
-            .unwrap();
-    }
+#[test]
+fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() {
+    run_on_16mib_stack("store_client_implicit_reply_test", || async {
+        let home = tempfile::tempdir().unwrap();
+        let state = app_state().await;
+        for (agent_id, name, session_id, client_key) in [
+            ("a_ada", "ada", "s_ada", "ck_ada"),
+            ("a_bob", "bob", "s_bob", "ck_bob"),
+        ] {
+            Agents::new(&state.store)
+                .create(NewAgent {
+                    agent_id: agent_id.into(),
+                    project: "default".into(),
+                    name: Some(name.into()),
+                    default_harness: Some("claude".into()),
+                    role: None,
+                    tier: Some("agent".into()),
+                    owner: None,
+                })
+                .await
+                .unwrap();
+            Sessions::new(&state.store)
+                .create(NewSession {
+                    session_id: SessionId(session_id.into()),
+                    name: Some(name.into()),
+                    agent: Some("claude".into()),
+                    kind: "agent".into(),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: Some(client_key.into()),
+                    client_key: Some(client_key.into()),
+                    cwd: None,
+                    project: "default".into(),
+                    transport: Some("pty".into()),
+                })
+                .await
+                .unwrap();
+            Sessions::new(&state.store)
+                .set_agent_id(&SessionId(session_id.into()), agent_id)
+                .await
+                .unwrap();
+        }
 
-    let daemon_ipc_handle =
-        daemon_ipc::spawn_daemon_ipc(state.clone(), "boot_test_reply_context".into(), home.path())
-            .expect("spawn daemon ipc");
-    let worker = command_worker::spawn(state.clone());
+        let daemon_ipc_handle =
+            spawn_daemon_ipc_with_boot_epoch(state.clone(), "boot_test_reply_context", home.path())
+                .await;
+        let worker = command_worker::spawn(state.clone());
 
-    let operator_client = StoreClient::from_daemon_for_tests(home.path().to_path_buf());
-    for thread in ["thread-a", "thread-b"] {
-        operator_client
-            .command::<_, serde_json::Value>(
-                command_kinds::thread::CREATE,
-                &CreateThreadRequest {
-                    name: thread.into(),
-                    members: vec!["ada".into()],
+        let operator_client = StoreClient::from_daemon_for_tests(home.path().to_path_buf());
+        for thread in ["thread-a", "thread-b"] {
+            operator_client
+                .command::<_, serde_json::Value>(
+                    command_kinds::thread::CREATE,
+                    &CreateThreadRequest {
+                        name: thread.into(),
+                        members: vec!["ada".into()],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // Inject thread-a into ada's `reply_contexts` via `in_flight` -> `injecting`.
+        let thread_a_ack = operator_client
+            .message_post_send(&SendRequest {
+                to: SendTarget::Post {
+                    thread: "thread-a".into(),
                 },
+                summary: None,
+                body: "first injected thread".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE in_flight SET state = 'injecting' WHERE message_id = ?1",
+                libsql::params![thread_a_ack.message_id.0.clone()],
             )
             .await
             .unwrap();
-    }
 
-    // Inject thread-a into ada's `reply_contexts` via `in_flight` -> `injecting`.
-    let thread_a_ack = operator_client
-        .message_post_send(&SendRequest {
-            to: SendTarget::Post {
-                thread: "thread-a".into(),
+        // Enqueue newer messages to thread-b and a newer DM from bob WITHOUT injecting them.
+        // `reply_contexts` MUST still point to thread-a (never overridden by pending queue rows).
+        operator_client
+            .message_post_send(&SendRequest {
+                to: SendTarget::Post {
+                    thread: "thread-b".into(),
+                },
+                summary: None,
+                body: "newer uninjected thread-b".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        let bob_client = StoreClient::from_daemon_with_identity_for_tests(
+            home.path().to_path_buf(),
+            mcp_identity("bob", "default", Some("ck_bob"), Some("claude")),
+        );
+        bob_client
+            .message_post_send(&SendRequest {
+                to: SendTarget::dm_name("ada"),
+                summary: None,
+                body: "newer uninjected dm from bob".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+
+        // Authorization checks on `local.reply.target`.
+        let unauth = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-unauth".into(),
+                caller: None,
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({}),
+                },
             },
-            summary: None,
-            body: "first injected thread".into(),
-            mention: vec![],
-            metadata: None,
-            idempotency_key: None,
-        })
-        .await
-        .unwrap();
-    state
-        .store
-        .conn
-        .execute(
-            "UPDATE in_flight SET state = 'injecting' WHERE message_id = ?1",
-            libsql::params![thread_a_ack.message_id.0.clone()],
         )
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(unauth.error.unwrap().code, codes::UNAUTHORIZED);
 
-    // Enqueue newer messages to thread-b and a newer DM from bob WITHOUT injecting them.
-    // `reply_contexts` MUST still point to thread-a (never overridden by pending queue rows).
-    operator_client
-        .message_post_send(&SendRequest {
-            to: SendTarget::Post {
-                thread: "thread-b".into(),
-            },
-            summary: None,
-            body: "newer uninjected thread-b".into(),
-            mention: vec![],
-            metadata: None,
-            idempotency_key: None,
-        })
-        .await
-        .unwrap();
-    let bob_client = StoreClient::from_daemon_with_identity_for_tests(
-        home.path().to_path_buf(),
-        mcp_identity("bob", "default", Some("ck_bob"), Some("claude")),
-    );
-    bob_client
-        .message_post_send(&SendRequest {
-            to: SendTarget::dm_name("ada"),
-            summary: None,
-            body: "newer uninjected dm from bob".into(),
-            mention: vec![],
-            metadata: None,
-            idempotency_key: None,
-        })
-        .await
-        .unwrap();
-
-    // Authorization checks on `local.reply.target`.
-    let unauth = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-unauth".into(),
-            caller: None,
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({}),
-            },
-        },
-    )
-    .await;
-    assert_eq!(unauth.error.unwrap().code, codes::UNAUTHORIZED);
-
-    let spoof = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-spoof".into(),
-            caller: Some(DaemonIpcCaller {
-                name: Some("ada".into()),
-                project: "default".into(),
-                session_id: None,
-                runtime_id: None,
-                agent_id: None,
-                client_key: Some("ck_ada".into()),
-                kind: Kind::Agent,
-                locality: Locality::Local,
-                access: None,
-                principal_id: None,
-                tier: Tier::Agent,
-            }),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({ "clientKey": "ck_bob" }),
-            },
-        },
-    )
-    .await;
-    assert_eq!(spoof.error.unwrap().code, codes::UNAUTHORIZED);
-
-    let op_for_ada = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-op".into(),
-            caller: Some(local_operator_caller()),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({ "clientKey": "ck_ada" }),
-            },
-        },
-    )
-    .await;
-    assert!(
-        op_for_ada.error.is_none(),
-        "unexpected error: {:?}",
-        op_for_ada.error
-    );
-    let op_target = op_for_ada.result.unwrap();
-    assert_eq!(op_target["kind"], "post");
-    assert_eq!(op_target["thread"], "thread-a");
-    assert_eq!(op_target["messageId"], thread_a_ack.message_id.0);
-
-    // Non-operator callers MUST be rejected UNAUTHORIZED when passing `params.caller`.
-    let spoof_caller = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-spoof-caller".into(),
-            caller: Some(DaemonIpcCaller {
-                name: Some("ada".into()),
-                project: "default".into(),
-                session_id: None,
-                runtime_id: None,
-                agent_id: None,
-                client_key: Some("ck_ada".into()),
-                kind: Kind::Agent,
-                locality: Locality::Local,
-                access: None,
-                principal_id: None,
-                tier: Tier::Agent,
-            }),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({
-                    "caller": {
-                        "name": "bob",
-                        "project": "default",
-                        "sessionId": "s_bob",
-                        "runtimeId": "s_bob",
-                        "agentId": "a_bob",
-                        "clientKey": "ck_bob",
-                        "kind": "agent",
-                        "locality": "local",
-                        "tier": "agent"
-                    }
+        let spoof = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-spoof".into(),
+                caller: Some(DaemonIpcCaller {
+                    name: Some("ada".into()),
+                    project: "default".into(),
+                    session_id: None,
+                    runtime_id: None,
+                    agent_id: None,
+                    client_key: Some("ck_ada".into()),
+                    kind: Kind::Agent,
+                    locality: Locality::Local,
+                    access: None,
+                    principal_id: None,
+                    tier: Tier::Agent,
                 }),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({ "clientKey": "ck_bob" }),
+                },
             },
-        },
-    )
-    .await;
-    assert_eq!(spoof_caller.error.unwrap().code, codes::UNAUTHORIZED);
+        )
+        .await;
+        assert_eq!(spoof.error.unwrap().code, codes::UNAUTHORIZED);
 
-    // Gateway (`local-operator`) querying `local.reply.target` via `params.caller` (with clientKey)
-    // honors ada's `reply_contexts` even after bob's newer uninjected DM arrived.
-    let op_for_ada_caller = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-op-caller".into(),
-            caller: Some(local_operator_caller()),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({
-                    "caller": {
-                        "name": "ada",
-                        "project": "default",
-                        "sessionId": "s_ada",
-                        "runtimeId": "s_ada",
-                        "agentId": "a_ada",
-                        "clientKey": "ck_ada",
-                        "kind": "agent",
-                        "locality": "local",
-                        "tier": "agent"
-                    }
+        let op_for_ada = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-op".into(),
+                caller: Some(local_operator_caller()),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({ "clientKey": "ck_ada" }),
+                },
+            },
+        )
+        .await;
+        assert!(
+            op_for_ada.error.is_none(),
+            "unexpected error: {:?}",
+            op_for_ada.error
+        );
+        let op_target = op_for_ada.result.unwrap();
+        assert_eq!(op_target["kind"], "post");
+        assert_eq!(op_target["thread"], "thread-a");
+        assert_eq!(op_target["messageId"], thread_a_ack.message_id.0);
+
+        // Non-operator callers MUST be rejected UNAUTHORIZED when passing `params.caller`.
+        let spoof_caller = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-spoof-caller".into(),
+                caller: Some(DaemonIpcCaller {
+                    name: Some("ada".into()),
+                    project: "default".into(),
+                    session_id: None,
+                    runtime_id: None,
+                    agent_id: None,
+                    client_key: Some("ck_ada".into()),
+                    kind: Kind::Agent,
+                    locality: Locality::Local,
+                    access: None,
+                    principal_id: None,
+                    tier: Tier::Agent,
                 }),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({
+                        "caller": {
+                            "name": "bob",
+                            "project": "default",
+                            "sessionId": "s_bob",
+                            "runtimeId": "s_bob",
+                            "agentId": "a_bob",
+                            "clientKey": "ck_bob",
+                            "kind": "agent",
+                            "locality": "local",
+                            "tier": "agent"
+                        }
+                    }),
+                },
             },
-        },
-    )
-    .await;
-    assert!(
-        op_for_ada_caller.error.is_none(),
-        "unexpected error: {:?}",
-        op_for_ada_caller.error
-    );
-    let op_caller_target = op_for_ada_caller.result.unwrap();
-    assert_eq!(op_caller_target["kind"], "post");
-    assert_eq!(op_caller_target["thread"], "thread-a");
-    assert_eq!(op_caller_target["messageId"], thread_a_ack.message_id.0);
+        )
+        .await;
+        assert_eq!(spoof_caller.error.unwrap().code, codes::UNAUTHORIZED);
 
-    // Gateway (`local-operator`) querying `local.reply.target` via `params.caller` WITHOUT `clientKey`
-    // (bearer/REST principal) also resolves ada's authoritative `reply_contexts` target.
-    let op_for_ada_bearer = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-op-bearer".into(),
-            caller: Some(local_operator_caller()),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({
-                    "caller": {
-                        "name": "ada",
-                        "project": "default",
-                        "sessionId": "s_ada",
-                        "runtimeId": "s_ada",
-                        "agentId": "a_ada",
-                        "kind": "agent",
-                        "locality": "local",
-                        "tier": "agent"
-                    }
-                }),
+        // Gateway (`local-operator`) querying `local.reply.target` via `params.caller` (with clientKey)
+        // honors ada's `reply_contexts` even after bob's newer uninjected DM arrived.
+        let op_for_ada_caller = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-op-caller".into(),
+                caller: Some(local_operator_caller()),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({
+                        "caller": {
+                            "name": "ada",
+                            "project": "default",
+                            "sessionId": "s_ada",
+                            "runtimeId": "s_ada",
+                            "agentId": "a_ada",
+                            "clientKey": "ck_ada",
+                            "kind": "agent",
+                            "locality": "local",
+                            "tier": "agent"
+                        }
+                    }),
+                },
             },
-        },
-    )
-    .await;
-    assert!(
-        op_for_ada_bearer.error.is_none(),
-        "unexpected error: {:?}",
-        op_for_ada_bearer.error
-    );
-    let op_bearer_target = op_for_ada_bearer.result.unwrap();
-    assert_eq!(op_bearer_target["kind"], "post");
-    assert_eq!(op_bearer_target["thread"], "thread-a");
-    assert_eq!(op_bearer_target["messageId"], thread_a_ack.message_id.0);
+        )
+        .await;
+        assert!(
+            op_for_ada_caller.error.is_none(),
+            "unexpected error: {:?}",
+            op_for_ada_caller.error
+        );
+        let op_caller_target = op_for_ada_caller.result.unwrap();
+        assert_eq!(op_caller_target["kind"], "post");
+        assert_eq!(op_caller_target["thread"], "thread-a");
+        assert_eq!(op_caller_target["messageId"], thread_a_ack.message_id.0);
 
-    // Caller with no inbound reply context returns NOT_FOUND so Gateway maps cleanly to 404.
-    let op_for_bob_none = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-op-bob-none".into(),
-            caller: Some(local_operator_caller()),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({
-                    "caller": {
-                        "name": "bob",
-                        "project": "default",
-                        "sessionId": "s_bob",
-                        "runtimeId": "s_bob",
-                        "agentId": "a_bob",
-                        "clientKey": "ck_bob",
-                        "kind": "agent",
-                        "locality": "local",
-                        "tier": "agent"
-                    }
-                }),
+        // Gateway (`local-operator`) querying `local.reply.target` via `params.caller` WITHOUT `clientKey`
+        // (bearer/REST principal) also resolves ada's authoritative `reply_contexts` target.
+        let op_for_ada_bearer = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-op-bearer".into(),
+                caller: Some(local_operator_caller()),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({
+                        "caller": {
+                            "name": "ada",
+                            "project": "default",
+                            "sessionId": "s_ada",
+                            "runtimeId": "s_ada",
+                            "agentId": "a_ada",
+                            "kind": "agent",
+                            "locality": "local",
+                            "tier": "agent"
+                        }
+                    }),
+                },
             },
-        },
-    )
-    .await;
-    assert_eq!(op_for_bob_none.error.unwrap().code, codes::NOT_FOUND);
+        )
+        .await;
+        assert!(
+            op_for_ada_bearer.error.is_none(),
+            "unexpected error: {:?}",
+            op_for_ada_bearer.error
+        );
+        let op_bearer_target = op_for_ada_bearer.result.unwrap();
+        assert_eq!(op_bearer_target["kind"], "post");
+        assert_eq!(op_bearer_target["thread"], "thread-a");
+        assert_eq!(op_bearer_target["messageId"], thread_a_ack.message_id.0);
 
-    // Seed a `reply_contexts` cursor for `local-operator` to verify that identity-less
-    // Human+Admin delegated callers only inherit `local-operator` when `locality == local`.
-    state
+        // Caller with no inbound reply context returns NOT_FOUND so Gateway maps cleanly to 404.
+        let op_for_bob_none = daemon_ipc::handle_request(
+            &state,
+            &daemon_ipc_handle.endpoint().token,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: daemon_ipc_handle.endpoint().token.clone(),
+                request_id: "req-reply-op-bob-none".into(),
+                caller: Some(local_operator_caller()),
+                call: DaemonIpcCall::Query {
+                    method: "local.reply.target".into(),
+                    params: json!({
+                        "caller": {
+                            "name": "bob",
+                            "project": "default",
+                            "sessionId": "s_bob",
+                            "runtimeId": "s_bob",
+                            "agentId": "a_bob",
+                            "clientKey": "ck_bob",
+                            "kind": "agent",
+                            "locality": "local",
+                            "tier": "agent"
+                        }
+                    }),
+                },
+            },
+        )
+        .await;
+        assert_eq!(op_for_bob_none.error.unwrap().code, codes::NOT_FOUND);
+
+        // Seed a `reply_contexts` cursor for `local-operator` to verify that identity-less
+        // Human+Admin delegated callers only inherit `local-operator` when `locality == local`.
+        state
         .store
         .conn
         .execute(
@@ -1396,23 +1427,53 @@ async fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messa
         .await
         .unwrap();
 
-    for locality in ["external", "trusted"] {
-        let non_local_admin = daemon_ipc::handle_request(
+        for locality in ["external", "trusted"] {
+            let non_local_admin = daemon_ipc::handle_request(
+                &state,
+                &daemon_ipc_handle.endpoint().token,
+                DaemonIpcRequest {
+                    version: DAEMON_IPC_PROTOCOL_VERSION,
+                    token: daemon_ipc_handle.endpoint().token.clone(),
+                    request_id: format!("req-reply-op-nonlocal-{locality}"),
+                    caller: Some(local_operator_caller()),
+                    call: DaemonIpcCall::Query {
+                        method: "local.reply.target".into(),
+                        params: json!({
+                            "caller": {
+                                "name": "remote-admin",
+                                "project": "default",
+                                "kind": "human",
+                                "locality": locality,
+                                "tier": "admin"
+                            }
+                        }),
+                    },
+                },
+            )
+            .await;
+            assert_eq!(
+            non_local_admin.error.unwrap().code,
+            codes::INVALID_PARAMS,
+            "non-local ({locality}) Human+Admin caller without identity must not inherit local-operator reply_contexts"
+        );
+        }
+
+        let local_admin = daemon_ipc::handle_request(
             &state,
             &daemon_ipc_handle.endpoint().token,
             DaemonIpcRequest {
                 version: DAEMON_IPC_PROTOCOL_VERSION,
                 token: daemon_ipc_handle.endpoint().token.clone(),
-                request_id: format!("req-reply-op-nonlocal-{locality}"),
+                request_id: "req-reply-op-local-fallback".into(),
                 caller: Some(local_operator_caller()),
                 call: DaemonIpcCall::Query {
                     method: "local.reply.target".into(),
                     params: json!({
                         "caller": {
-                            "name": "remote-admin",
+                            "name": "operator",
                             "project": "default",
                             "kind": "human",
-                            "locality": locality,
+                            "locality": "local",
                             "tier": "admin"
                         }
                     }),
@@ -1420,142 +1481,113 @@ async fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messa
             },
         )
         .await;
-        assert_eq!(
-            non_local_admin.error.unwrap().code,
-            codes::INVALID_PARAMS,
-            "non-local ({locality}) Human+Admin caller without identity must not inherit local-operator reply_contexts"
+        assert!(
+            local_admin.error.is_none(),
+            "unexpected error: {:?}",
+            local_admin.error
         );
-    }
+        let local_admin_target = local_admin.result.unwrap();
+        assert_eq!(local_admin_target["kind"], "dm");
+        assert_eq!(local_admin_target["toName"], "ada");
+        assert_eq!(local_admin_target["toAgentId"], "a_ada");
+        assert_eq!(local_admin_target["messageId"], "m_op_ctx_1");
 
-    let local_admin = daemon_ipc::handle_request(
-        &state,
-        &daemon_ipc_handle.endpoint().token,
-        DaemonIpcRequest {
-            version: DAEMON_IPC_PROTOCOL_VERSION,
-            token: daemon_ipc_handle.endpoint().token.clone(),
-            request_id: "req-reply-op-local-fallback".into(),
-            caller: Some(local_operator_caller()),
-            call: DaemonIpcCall::Query {
-                method: "local.reply.target".into(),
-                params: json!({
-                    "caller": {
-                        "name": "operator",
-                        "project": "default",
-                        "kind": "human",
-                        "locality": "local",
-                        "tier": "admin"
-                    }
-                }),
-            },
-        },
-    )
-    .await;
-    assert!(
-        local_admin.error.is_none(),
-        "unexpected error: {:?}",
-        local_admin.error
-    );
-    let local_admin_target = local_admin.result.unwrap();
-    assert_eq!(local_admin_target["kind"], "dm");
-    assert_eq!(local_admin_target["toName"], "ada");
-    assert_eq!(local_admin_target["toAgentId"], "a_ada");
-    assert_eq!(local_admin_target["messageId"], "m_op_ctx_1");
+        let (recorded, gw_server) = serve_mock_gateway(
+            home.path(),
+            Some("gw-bus-secret-ctx"),
+            StatusCode::CREATED,
+            json!({ "messageId": "m_gw_ctx_1" }),
+        )
+        .await;
 
-    let (recorded, gw_server) = serve_mock_gateway(
-        home.path(),
-        Some("gw-bus-secret-ctx"),
-        StatusCode::CREATED,
-        json!({ "messageId": "m_gw_ctx_1" }),
-    )
-    .await;
-
-    let ada_client = StoreClient::from_daemon_with_identity_for_tests(
-        home.path().to_path_buf(),
-        mcp_identity("ada", "default", Some("ck_ada"), Some("claude")),
-    );
-    let thread_reply = tools::dispatch_with_idempotency(
-        None,
-        Some(&ada_client),
-        "reply",
-        &json!({ "message": "answering thread-a" }),
-        Some("mcp:ada:ctx-thread-a"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(thread_reply["messageId"], "m_gw_ctx_1");
-
-    // Now inject an inbound remote DM from `Earl@desk` -> updates `reply_contexts` to DM `Earl@desk`.
-    let remote_dm_ack = state
-        .bus
-        .send(
-            &Caller {
-                agent_id: None,
-                session: SessionId("peer:desk:Earl".into()),
-                name: "Earl@desk".into(),
-                project: "default".into(),
-                tier: Tier::Agent,
-                locality: Locality::Trusted,
-                access: Some("peer".into()),
-                principal_id: Some("peer:desk:Earl".into()),
-            },
-            SendRequest {
-                to: SendTarget::dm_agent(AgentId("a_ada".into()), Some("ada".into())),
-                summary: None,
-                body: "hello from Earl@desk".into(),
-                mention: vec![],
-                metadata: None,
-                idempotency_key: None,
-            },
+        let ada_client = StoreClient::from_daemon_with_identity_for_tests(
+            home.path().to_path_buf(),
+            mcp_identity("ada", "default", Some("ck_ada"), Some("claude")),
+        );
+        let thread_reply = tools::dispatch_with_idempotency(
+            None,
+            Some(&ada_client),
+            "reply",
+            &json!({ "message": "answering thread-a" }),
+            Some("mcp:ada:ctx-thread-a"),
         )
         .await
         .unwrap();
-    state
-        .store
-        .conn
-        .execute(
-            "UPDATE in_flight SET state = 'injecting' WHERE message_id = ?1",
-            libsql::params![remote_dm_ack.message_id.0.clone()],
+        assert_eq!(thread_reply["messageId"], "m_gw_ctx_1");
+
+        // Now inject an inbound remote DM from `Earl@desk` -> updates `reply_contexts` to DM `Earl@desk`.
+        let remote_dm_ack = state
+            .bus
+            .send(
+                &Caller {
+                    agent_id: None,
+                    session: SessionId("peer:desk:Earl".into()),
+                    name: "Earl@desk".into(),
+                    project: "default".into(),
+                    tier: Tier::Agent,
+                    locality: Locality::Trusted,
+                    access: Some("peer".into()),
+                    principal_id: Some("peer:desk:Earl".into()),
+                },
+                SendRequest {
+                    to: SendTarget::dm_agent(AgentId("a_ada".into()), Some("ada".into())),
+                    summary: None,
+                    body: "hello from Earl@desk".into(),
+                    mention: vec![],
+                    metadata: None,
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE in_flight SET state = 'injecting' WHERE message_id = ?1",
+                libsql::params![remote_dm_ack.message_id.0.clone()],
+            )
+            .await
+            .unwrap();
+
+        let dm_reply = tools::dispatch_with_idempotency(
+            None,
+            Some(&ada_client),
+            "reply",
+            &json!({ "message": "answering Earl@desk" }),
+            Some("mcp:ada:ctx-remote-dm"),
         )
         .await
         .unwrap();
+        assert_eq!(dm_reply["messageId"], "m_gw_ctx_1");
 
-    let dm_reply = tools::dispatch_with_idempotency(
-        None,
-        Some(&ada_client),
-        "reply",
-        &json!({ "message": "answering Earl@desk" }),
-        Some("mcp:ada:ctx-remote-dm"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dm_reply["messageId"], "m_gw_ctx_1");
+        {
+            let posts = recorded.posts.lock().await;
+            assert_eq!(posts.len(), 2);
+            assert_eq!(
+                posts[0].idempotency_key.as_deref(),
+                Some("mcp:ada:ctx-thread-a")
+            );
+            assert_eq!(
+                posts[0].body["to"],
+                json!({ "verb": "post", "thread": "thread-a" })
+            );
+            assert_eq!(posts[0].body["body"], "answering thread-a");
 
-    {
-        let posts = recorded.posts.lock().await;
-        assert_eq!(posts.len(), 2);
-        assert_eq!(
-            posts[0].idempotency_key.as_deref(),
-            Some("mcp:ada:ctx-thread-a")
-        );
-        assert_eq!(
-            posts[0].body["to"],
-            json!({ "verb": "post", "thread": "thread-a" })
-        );
-        assert_eq!(posts[0].body["body"], "answering thread-a");
+            assert_eq!(
+                posts[1].idempotency_key.as_deref(),
+                Some("mcp:ada:ctx-remote-dm")
+            );
+            assert_eq!(
+                posts[1].body["to"],
+                json!({ "verb": "dm", "name": "Earl@desk" })
+            );
+            assert_eq!(posts[1].body["body"], "answering Earl@desk");
+        }
 
-        assert_eq!(
-            posts[1].idempotency_key.as_deref(),
-            Some("mcp:ada:ctx-remote-dm")
-        );
-        assert_eq!(
-            posts[1].body["to"],
-            json!({ "verb": "dm", "name": "Earl@desk" })
-        );
-        assert_eq!(posts[1].body["body"], "answering Earl@desk");
-    }
-
-    gw_server.abort();
-    command_worker::begin_shutdown(&state).await;
-    let _ = worker.await;
-    daemon_ipc_handle.shutdown().await;
+        gw_server.abort();
+        command_worker::begin_shutdown(&state).await;
+        let _ = worker.await;
+        daemon_ipc_handle.shutdown().await;
+    });
 }

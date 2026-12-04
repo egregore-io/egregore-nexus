@@ -71,6 +71,11 @@ impl AppState {
             }
             Some(AgentRef::Name(name)) => {
                 let _ = identity_policy;
+                if name.contains('@') {
+                    return Err(NexusError::Invalid(
+                        "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                    ));
+                }
                 if let Some(agent) = agents.find_by_project_name(default_project, &name).await? {
                     if agent.disabled_at.is_some() {
                         return Err(NexusError::Unauthorized);

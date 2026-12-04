@@ -278,11 +278,23 @@ fn service_definitions_include_node_and_script_args_when_present() {
     assert!(ps.contains("& '/opt/homebrew/bin/node' '/repo/gateway/scripts/nexus-gateway.mjs'"));
 }
 
+#[test]
+fn service_definitions_inject_talk_links_env_when_enabled() {
+    let talk_spec = GatewayServiceSpec {
+        allow_talk_links: true,
+        ..spec()
+    };
+    assert!(systemd_unit(&talk_spec).contains("Environment=NEXUS_ALLOW_TALK_LINKS=1"));
+    assert!(launchd_plist(&talk_spec).contains("<key>NEXUS_ALLOW_TALK_LINKS</key><string>1</string>"));
+    assert!(windows_runner_script(&talk_spec).contains("$env:NEXUS_ALLOW_TALK_LINKS = '1'"));
+}
+
 fn spec() -> GatewayServiceSpec {
     GatewayServiceSpec {
         executable: PathBuf::from("/opt/egregore gateway/nexus-gateway"),
         args: Vec::new(),
         home: PathBuf::from("/home/ada/.nexus"),
         log: PathBuf::from("/home/ada/.nexus/gateway.log"),
+        allow_talk_links: false,
     }
 }

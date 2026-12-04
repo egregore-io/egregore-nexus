@@ -74,7 +74,36 @@ struct GatewayErrorEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct GatewayErrorBody {
+    #[serde(default)]
+    code: Option<String>,
     message: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GatewayHttpError {
+    pub status: Option<StatusCode>,
+    pub code: Option<String>,
+    pub message: String,
+    pub body: Option<serde_json::Value>,
+}
+
+impl GatewayHttpError {
+    pub(crate) fn is_connection_error(&self) -> bool {
+        self.status.is_none()
+    }
+
+    pub(crate) fn into_contract_error(self) -> ContractError {
+        let code = match self.status {
+            Some(StatusCode::NOT_FOUND) => codes::NOT_FOUND,
+            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => codes::UNAUTHORIZED,
+            Some(StatusCode::BAD_REQUEST) => codes::INVALID_PARAMS,
+            _ => codes::INTERNAL_ERROR,
+        };
+        ContractError {
+            code,
+            message: self.message,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -119,6 +148,18 @@ impl GatewayReadClient {
                 .filter(|token| !token.is_empty()),
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
+    }
+
+    pub(crate) fn discover_loopback(home: &Path) -> Result<Self, ContractError> {
+        let client = Self::discover(home)?;
+        ensure_loopback_for_local_auth(&client.base_url).map_err(|err| ContractError {
+            code: err.code,
+            message: format!(
+                "refusing non-loopback Gateway url {}: {}",
+                client.base_url, err.message
+            ),
+        })?;
+        Ok(client)
     }
 
     pub(crate) async fn search(
@@ -206,6 +247,31 @@ impl GatewayReadClient {
 
     pub(crate) async fn delete_json(&self, path: &str) -> Result<serde_json::Value, ContractError> {
         self.request_json(Method::DELETE, path, &[], None).await
+    }
+
+    pub(crate) async fn get_link_json(
+        &self,
+        path: &str,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_json_detailed(Method::GET, path, &[], None, &[], true)
+            .await
+    }
+
+    pub(crate) async fn post_link_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_json_detailed(Method::POST, path, &[], Some(body), &[], true)
+            .await
+    }
+
+    pub(crate) async fn delete_link_json(
+        &self,
+        path: &str,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_json_detailed(Method::DELETE, path, &[], None, &[], true)
+            .await
     }
 
     pub(crate) async fn send_message(
@@ -326,6 +392,20 @@ impl GatewayReadClient {
         extra_headers: &[(&str, String)],
         suppress_bearer: bool,
     ) -> Result<T, ContractError> {
+        self.request_json_detailed(method, path, query, body, extra_headers, suppress_bearer)
+            .await
+            .map_err(GatewayHttpError::into_contract_error)
+    }
+
+    async fn request_json_detailed<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        extra_headers: &[(&str, String)],
+        suppress_bearer: bool,
+    ) -> Result<T, GatewayHttpError> {
         let suffix = if query.is_empty() {
             String::new()
         } else {
@@ -361,43 +441,62 @@ impl GatewayReadClient {
         let bytes = body
             .map(serde_json::to_vec)
             .transpose()
-            .map_err(|error| unavailable(&format!("cannot encode request: {error}")))?
+            .map_err(|error| GatewayHttpError {
+                status: None,
+                code: None,
+                message: unavailable(&format!("cannot encode request: {error}")).message,
+                body: None,
+            })?
             .unwrap_or_default();
         let request = builder
             .body(Full::new(Bytes::from(bytes)))
-            .map_err(|error| unavailable(&format!("invalid request: {error}")))?;
+            .map_err(|error| GatewayHttpError {
+                status: None,
+                code: None,
+                message: unavailable(&format!("invalid request: {error}")).message,
+                body: None,
+            })?;
         let response = self
             .client
             .request(request)
             .await
-            .map_err(|error| unavailable(&format!("request failed: {error}")))?;
+            .map_err(|error| GatewayHttpError {
+                status: None,
+                code: Some("connection_failed".into()),
+                message: unavailable(&format!("request failed: {error}")).message,
+                body: None,
+            })?;
         let status = response.status();
         let bytes = response
             .into_body()
             .collect()
             .await
-            .map_err(|error| unavailable(&format!("response failed: {error}")))?
+            .map_err(|error| GatewayHttpError {
+                status: Some(status),
+                code: None,
+                message: unavailable(&format!("response failed: {error}")).message,
+                body: None,
+            })?
             .to_bytes();
         if !status.is_success() {
-            let message = serde_json::from_slice::<GatewayErrorEnvelope>(&bytes)
-                .map(|body| body.error.message)
-                .unwrap_or_else(|_| format!("Gateway returned HTTP {status}"));
-            return Err(ContractError {
-                code: if status == StatusCode::NOT_FOUND {
-                    codes::NOT_FOUND
-                } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    codes::UNAUTHORIZED
-                } else if status == StatusCode::BAD_REQUEST {
-                    codes::INVALID_PARAMS
-                } else {
-                    codes::INTERNAL_ERROR
-                },
+            let parsed_body = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            let envelope = serde_json::from_slice::<GatewayErrorEnvelope>(&bytes).ok();
+            let code = envelope.as_ref().and_then(|e| e.error.code.clone());
+            let message = envelope
+                .map(|e| e.error.message)
+                .unwrap_or_else(|| format!("Gateway returned HTTP {status}"));
+            return Err(GatewayHttpError {
+                status: Some(status),
+                code,
                 message,
+                body: parsed_body,
             });
         }
-        serde_json::from_slice(&bytes).map_err(|error| ContractError {
-            code: codes::INTERNAL_ERROR,
+        serde_json::from_slice(&bytes).map_err(|error| GatewayHttpError {
+            status: Some(status),
+            code: None,
             message: format!("Gateway returned an invalid response: {error}"),
+            body: None,
         })
     }
 }
@@ -450,7 +549,7 @@ fn unavailable(detail: &str) -> ContractError {
     }
 }
 
-fn encode_component(value: &str) -> String {
+pub(crate) fn encode_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

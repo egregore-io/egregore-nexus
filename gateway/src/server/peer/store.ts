@@ -191,7 +191,105 @@ export function verifyPeerTokenHash(token: string, expectedHexHash: string): boo
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export async function upsertPeerLink(
+export class PeerNodeNameConflictError extends Error {
+  constructor(
+    readonly node: string,
+    readonly reason: "local_node" | "existing_link",
+    readonly suggestedAlias: string,
+  ) {
+    super(
+      reason === "local_node"
+        ? `peer node name "${node}" conflicts with this node's own name (suggested alias: "${suggestedAlias}")`
+        : `peer link already exists for node "${node}" (suggested alias: "${suggestedAlias}")`,
+    );
+    this.name = "PeerNodeNameConflictError";
+  }
+}
+
+export async function suggestAvailableNodeAlias(
+  db: Pick<Client, "execute">,
+  baseNode: string,
+  localNodeName?: string,
+): Promise<string> {
+  const taken = new Set<string>();
+  const cleanLocal = localNodeName?.trim().toLowerCase();
+  if (cleanLocal) taken.add(cleanLocal);
+  if (await peerTablesExist(db)) {
+    const res = await db.execute("SELECT node_name FROM peer_links");
+    for (const row of res.rows) {
+      const name = optionalString(row.node_name)?.toLowerCase();
+      if (name) taken.add(name);
+    }
+  }
+  const cleanBase = baseNode.trim().toLowerCase() || "node";
+  for (let suffixNum = 2; suffixNum < 10_000; suffixNum += 1) {
+    const suffix = `-${suffixNum}`;
+    const maxPrefixLen = Math.max(1, 64 - suffix.length);
+    const prefix = cleanBase.slice(0, maxPrefixLen).replace(/[-._]+$/, "") || "node";
+    const candidate = `${prefix}${suffix}`;
+    if (!taken.has(candidate) && isValidNodeName(candidate)) {
+      return candidate;
+    }
+  }
+  return `${cleanBase.slice(0, 56)}-alt`;
+}
+
+function isPeerLinkUniqueConstraintError(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  let cur: unknown = error;
+  while (cur && typeof cur === "object" && !visited.has(cur)) {
+    visited.add(cur);
+    const rec = cur as { code?: unknown; rawCode?: unknown; message?: unknown; cause?: unknown };
+    for (const rawCode of [rec.code, rec.rawCode]) {
+      if (typeof rawCode === "string") {
+        const upper = rawCode.toUpperCase();
+        if (
+          upper === "SQLITE_CONSTRAINT_PRIMARYKEY" ||
+          upper === "SQLITE_CONSTRAINT_UNIQUE" ||
+          upper === "SQLITE_CONSTRAINT"
+        ) {
+          return true;
+        }
+      }
+    }
+    if (typeof rec.message === "string") {
+      const msg = rec.message.toUpperCase();
+      if (
+        msg.includes("UNIQUE CONSTRAINT FAILED") ||
+        msg.includes("PRIMARY KEY CONSTRAINT FAILED") ||
+        msg.includes("SQLITE_CONSTRAINT_PRIMARYKEY") ||
+        msg.includes("SQLITE_CONSTRAINT_UNIQUE")
+      ) {
+        return true;
+      }
+    }
+    cur = rec.cause;
+  }
+  return false;
+}
+
+const PEER_LINK_SELECT_SQL = `SELECT l.node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
+       l.generation, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
+       l.last_connected_at, l.last_disconnected_at, l.last_error,
+       l.created_at, l.updated_at,
+       (SELECT COUNT(*) FROM peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count
+FROM peer_links l`;
+
+async function readPeerLinkRow(
+  executor: Pick<Client, "execute">,
+  node: string,
+): Promise<PeerLinkRow | undefined> {
+  const result = await executor.execute({
+    sql: `${PEER_LINK_SELECT_SQL}
+          WHERE l.node_name = ?
+          LIMIT 1`,
+    args: [node],
+  });
+  const row = result.rows[0];
+  return row ? toPeerLinkRow(row) : undefined;
+}
+
+export async function insertPeerLink(
   db: Client,
   input: {
     node: string;
@@ -203,6 +301,7 @@ export async function upsertPeerLink(
     fingerprint?: string;
     token: string;
     now?: number;
+    localNodeName?: string;
   },
 ): Promise<PeerLinkRow> {
   if (!isValidNodeName(input.node)) {
@@ -211,6 +310,11 @@ export async function upsertPeerLink(
   if (!input.token || input.token.trim().length < 16) {
     throw new Error("peer pairing token must be at least 16 characters");
   }
+  const cleanLocal = input.localNodeName?.trim().toLowerCase();
+  if (cleanLocal && input.node === cleanLocal) {
+    const suggestedAlias = await suggestAvailableNodeAlias(db, input.node, cleanLocal);
+    throw new PeerNodeNameConflictError(input.node, "local_node", suggestedAlias);
+  }
   const ts = input.now ?? Date.now();
   const mode: PeerLinkMode = input.mode === "owner" ? "owner" : "talk";
   const approvalState: PeerLinkApprovalState =
@@ -218,54 +322,142 @@ export async function upsertPeerLink(
   const tokenHash = hashPeerToken(input.token);
   const tokenSecret = input.direction === "outbound" ? input.token : null;
   const fingerprint = input.fingerprint?.trim() || computePeerFingerprint(`${input.node}:${tokenHash}`);
-  await db.execute({
-    sql: `INSERT INTO peer_links
-          (node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
-           token_hash, token_secret, status, roster_synced, roster_revision, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'disconnected', 0, 0, ?, ?)
-          ON CONFLICT(node_name) DO UPDATE SET
-            url = excluded.url,
-            direction = excluded.direction,
-            mode = excluded.mode,
-            approval_state = excluded.approval_state,
-            owner_name = COALESCE(excluded.owner_name, peer_links.owner_name),
-            fingerprint = COALESCE(excluded.fingerprint, peer_links.fingerprint),
-            generation = peer_links.generation + 1,
-            token_hash = excluded.token_hash,
-            token_secret = excluded.token_secret,
-            status = 'disconnected',
-            roster_synced = 0,
-            roster_revision = 0,
-            last_error = NULL,
-            updated_at = excluded.updated_at`,
-    args: [
-      input.node,
-      input.url ?? null,
-      input.direction,
-      mode,
-      approvalState,
-      input.ownerName?.trim() || null,
-      fingerprint,
-      tokenHash,
-      tokenSecret,
-      ts,
-      ts,
-    ],
-  });
-  const row = await getPeerLink(db, input.node);
-  if (!row) throw new Error(`failed to load peer link after upsert: ${input.node}`);
-  return row;
+
+  const tx = await db.transaction("write");
+  try {
+    await tx.execute({
+      sql: `INSERT INTO peer_links
+            (node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
+             token_hash, token_secret, status, roster_synced, roster_revision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'disconnected', 0, 0, ?, ?)`,
+      args: [
+        input.node,
+        input.url ?? null,
+        input.direction,
+        mode,
+        approvalState,
+        input.ownerName?.trim() || null,
+        fingerprint,
+        tokenHash,
+        tokenSecret,
+        ts,
+        ts,
+      ],
+    });
+    const row = await readPeerLinkRow(tx, input.node);
+    if (!row) {
+      throw new Error(`failed to load peer link after insert: ${input.node}`);
+    }
+    await tx.commit();
+    return row;
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    if (isPeerLinkUniqueConstraintError(error)) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, input.node, cleanLocal);
+      throw new PeerNodeNameConflictError(input.node, "existing_link", suggestedAlias);
+    }
+    throw error;
+  }
+}
+
+export type RotateInboundPeerLinkResult =
+  | { ok: true; link: PeerLinkRow }
+  | { ok: false; reason: "not_found" | "not_inbound" | "mode_mismatch" | "generation_mismatch"; currentGeneration?: number };
+
+export async function rotateInboundPeerLink(
+  db: Client,
+  input: {
+    node: string;
+    expectedGeneration: number;
+    mode?: PeerLinkMode;
+    approvalState?: PeerLinkApprovalState;
+    ownerName?: string;
+    fingerprint?: string;
+    token: string;
+    now?: number;
+  },
+): Promise<RotateInboundPeerLinkResult> {
+  if (!isValidNodeName(input.node)) {
+    throw new Error(`invalid peer node name: ${input.node}`);
+  }
+  if (!input.token || input.token.trim().length < 16) {
+    throw new Error("peer pairing token must be at least 16 characters");
+  }
+  const ts = input.now ?? Date.now();
+  const tokenHash = hashPeerToken(input.token);
+  const fingerprint = input.fingerprint?.trim() || computePeerFingerprint(`${input.node}:${tokenHash}`);
+
+  const tx = await db.transaction("write");
+  try {
+    const existingRes = await tx.execute({
+      sql: "SELECT direction, mode, approval_state, generation FROM peer_links WHERE node_name = ? LIMIT 1",
+      args: [input.node],
+    });
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      await tx.rollback();
+      return { ok: false, reason: "not_found" };
+    }
+    if (String(existing.direction) !== "inbound") {
+      await tx.rollback();
+      return { ok: false, reason: "not_inbound" };
+    }
+    const existingMode = parsePeerLinkMode(existing.mode);
+    if (input.mode && existingMode !== input.mode) {
+      await tx.rollback();
+      return { ok: false, reason: "mode_mismatch" };
+    }
+    const currentGeneration = Number(existing.generation ?? 1);
+    if (currentGeneration !== input.expectedGeneration) {
+      await tx.rollback();
+      return { ok: false, reason: "generation_mismatch", currentGeneration };
+    }
+    const approvalState = input.approvalState ?? parsePeerLinkApprovalState(existing.approval_state);
+    const updateRes = await tx.execute({
+      sql: `UPDATE peer_links
+            SET url = NULL,
+                approval_state = ?,
+                owner_name = COALESCE(?, owner_name),
+                fingerprint = ?,
+                generation = generation + 1,
+                token_hash = ?,
+                token_secret = NULL,
+                status = 'disconnected',
+                roster_synced = 0,
+                roster_revision = 0,
+                last_error = NULL,
+                updated_at = ?
+            WHERE node_name = ? AND direction = 'inbound' AND mode = ? AND generation = ?`,
+      args: [
+        approvalState,
+        input.ownerName?.trim() || null,
+        fingerprint,
+        tokenHash,
+        ts,
+        input.node,
+        existingMode,
+        input.expectedGeneration,
+      ],
+    });
+    if (Number(updateRes.rowsAffected ?? 0) === 0) {
+      await tx.rollback();
+      return { ok: false, reason: "generation_mismatch" };
+    }
+    const row = await readPeerLinkRow(tx, input.node);
+    if (!row) {
+      throw new Error(`failed to load peer link after rotate: ${input.node}`);
+    }
+    await tx.commit();
+    return { ok: true, link: row };
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function listPeerLinks(db: Client): Promise<PeerLinkRow[]> {
   if (!(await peerTablesExist(db))) return [];
-  const result = await db.execute(`
-    SELECT l.node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
-           l.generation, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
-           l.last_connected_at, l.last_disconnected_at, l.last_error,
-           l.created_at, l.updated_at,
-           (SELECT COUNT(*) FROM peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count
-    FROM peer_links l
+  const result = await db.execute(`${PEER_LINK_SELECT_SQL}
     ORDER BY l.node_name ASC
   `);
   return result.rows.map(toPeerLinkRow);
@@ -273,19 +465,7 @@ export async function listPeerLinks(db: Client): Promise<PeerLinkRow[]> {
 
 export async function getPeerLink(db: Client, node: string): Promise<PeerLinkRow | undefined> {
   if (!(await peerTablesExist(db))) return undefined;
-  const result = await db.execute({
-    sql: `SELECT l.node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
-                 l.generation, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
-                 l.last_connected_at, l.last_disconnected_at, l.last_error,
-                 l.created_at, l.updated_at,
-                 (SELECT COUNT(*) FROM peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count
-          FROM peer_links l
-          WHERE l.node_name = ?
-          LIMIT 1`,
-    args: [node],
-  });
-  const row = result.rows[0];
-  return row ? toPeerLinkRow(row) : undefined;
+  return readPeerLinkRow(db, node);
 }
 
 export async function listPeerLinkSecrets(db: Client): Promise<PeerLinkSecretRecord[]> {
@@ -387,6 +567,7 @@ export async function authenticateInboundPeerToken(
   token: string,
   claimedNode?: string,
   now = Date.now(),
+  localNodeName?: string,
 ): Promise<PeerLinkSecretRecord | null> {
   const candidates = await listPeerLinkSecrets(db);
   for (const link of candidates) {
@@ -400,7 +581,7 @@ export async function authenticateInboundPeerToken(
   }
 
   // Fallback: single-use expiring invite redemption.
-  return consumeInboundPeerInvite(db, token, claimedNode, now);
+  return consumeInboundPeerInvite(db, token, claimedNode, now, localNodeName);
 }
 
 /**
@@ -1741,6 +1922,7 @@ export async function consumeInboundPeerInvite(
   token: string,
   claimedNode?: string,
   now = Date.now(),
+  localNodeName?: string,
 ): Promise<PeerLinkSecretRecord | null> {
   if (!(await peerTablesExist(db))) return null;
   const candidates = await db.execute({
@@ -1773,6 +1955,11 @@ export async function consumeInboundPeerInvite(
     }
     node = rawInviteNode;
   }
+  const cleanLocalNode = localNodeName?.trim().toLowerCase();
+  if (cleanLocalNode && node === cleanLocalNode) {
+    const suggestedAlias = await suggestAvailableNodeAlias(db, node, cleanLocalNode);
+    throw new PeerNodeNameConflictError(node, "local_node", suggestedAlias);
+  }
   const mode = parsePeerLinkMode(matched.mode);
   const approvalState: PeerLinkApprovalState = mode === "owner" ? "approved" : "pending";
   const tokenHash = String(matched.token_hash);
@@ -1781,6 +1968,15 @@ export async function consumeInboundPeerInvite(
 
   const tx = await db.transaction("write");
   try {
+    const existingLink = await tx.execute({
+      sql: "SELECT 1 FROM peer_links WHERE node_name = ? LIMIT 1",
+      args: [node],
+    });
+    if (existingLink.rows.length > 0) {
+      await tx.rollback();
+      const suggestedAlias = await suggestAvailableNodeAlias(db, node, cleanLocalNode);
+      throw new PeerNodeNameConflictError(node, "existing_link", suggestedAlias);
+    }
     const consumeRes = await tx.execute({
       sql: `UPDATE peer_invites
             SET consumed_at = ?, node_name = ?
@@ -1795,21 +1991,7 @@ export async function consumeInboundPeerInvite(
       sql: `INSERT INTO peer_links
             (node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
              token_hash, token_secret, status, roster_synced, roster_revision, created_at, updated_at)
-            VALUES (?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?)
-            ON CONFLICT(node_name) DO UPDATE SET
-              url = NULL,
-              direction = 'inbound',
-              mode = excluded.mode,
-              approval_state = excluded.approval_state,
-              fingerprint = excluded.fingerprint,
-              generation = peer_links.generation + 1,
-              token_hash = excluded.token_hash,
-              token_secret = NULL,
-              status = 'disconnected',
-              roster_synced = 0,
-              roster_revision = 0,
-              last_error = NULL,
-              updated_at = excluded.updated_at`,
+            VALUES (?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?)`,
       args: [node, mode, approvalState, fingerprint, tokenHash, now, now],
     });
     for (const grant of grants) {
@@ -1876,6 +2058,10 @@ export async function consumeInboundPeerInvite(
     };
   } catch (error) {
     await tx.rollback().catch(() => undefined);
+    if (isPeerLinkUniqueConstraintError(error)) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, node, cleanLocalNode);
+      throw new PeerNodeNameConflictError(node, "existing_link", suggestedAlias);
+    }
     throw error;
   }
 }

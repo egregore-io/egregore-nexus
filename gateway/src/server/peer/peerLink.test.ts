@@ -208,7 +208,16 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
 
   it("rejects unauthorized or wrong-token peer WS upgrades fail-closed with 401", async () => {
     const box2 = await createNode("box2");
-    await box2.manager.createInboundLink("desk");
+    const { token } = await box2.manager.createInboundLink("desk", undefined, "owner");
+
+    // Duplicate createInboundLink on an existing name must refuse with 409 node_name_conflict.
+    await expect(
+      box2.manager.createInboundLink("desk", undefined, "owner"),
+    ).rejects.toMatchObject({
+      code: "node_name_conflict",
+      status: 409,
+      extra: { conflictingNode: "desk", reason: "existing_link", suggestedAlias: "desk-2" },
+    });
 
     for (const headers of [
       {},
@@ -232,7 +241,6 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     }
 
     // Wrong x-nexus-peer-node header with valid token must also fail 401 (strict identity binding).
-    const { token } = await box2.manager.createInboundLink("desk", undefined, "owner");
     const mismatchStatus = await new Promise<number>((resolve, reject) => {
       const ws = new WebSocket(resolvePeerWsUrl(box2.url), {
         headers: {
@@ -325,9 +333,31 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       "unreachable",
     );
 
+    // Implicit createInboundLink on an existing name refuses 409; explicit generation-fenced rotation succeeds.
+    await expect(
+      desk.manager.createInboundLink("box2", undefined, "owner"),
+    ).rejects.toMatchObject({ code: "node_name_conflict", status: 409 });
+
+    // Disallowed mode, wrong mode, or stale generation must refuse rotation without mutating the slot.
+    await expect(
+      desk.manager.rotateInboundLink("box2", gen1, undefined, "talk"),
+    ).rejects.toMatchObject({ code: "talk_mode_disabled", status: 501 });
+    await expect(
+      desk.manager.rotateInboundLink("box2", gen1 + 99, undefined, "owner"),
+    ).rejects.toMatchObject({ code: "generation_conflict", status: 409 });
+
+    const talkEnabledHost = await createNode("talkhost", { allowTalkMode: true });
+    const talkSlot = await talkEnabledHost.manager.createInboundLink("peer1", undefined, "talk");
+    await expect(
+      talkEnabledHost.manager.rotateInboundLink("peer1", talkSlot.link.generation, undefined, "owner"),
+    ).rejects.toMatchObject({ code: "mode_conflict", status: 409 });
+
     // Link rotation bumps generation -> writes fenced to gen1 become completely inert.
-    const rotated = await desk.manager.createInboundLink("box2", undefined, "owner");
+    const rotated = await desk.manager.rotateInboundLink("box2", gen1, undefined, "owner");
     expect(rotated.link.generation).toBeGreaterThan(gen1);
+    await expect(
+      desk.manager.rotateInboundLink("box2", gen1, undefined, "owner"),
+    ).rejects.toMatchObject({ code: "generation_conflict", status: 409 });
     const staleGenStatus = await setPeerLinkStatus(desk.db, "box2", "connected", {
       expectedGeneration: gen1,
     });

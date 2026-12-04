@@ -217,6 +217,9 @@ pub struct LaunchArgs {
     /// `pty` (accepted as a backward-compatible alias for `mux`).
     #[arg(long, default_value = "mux", value_parser = ["mux", "pty"])]
     pub backend: String,
+    /// Grant a linked peer node Talk access to ONLY this launched agent (repeatable).
+    #[arg(long = "share-with", value_name = "NODE")]
+    pub share_with: Vec<String>,
 }
 
 /// `nexus register` — bind an ALREADY-RUNNING harness process to the bus (register-once;
@@ -393,6 +396,21 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         eprintln!("error: {message}");
         return ExitCode::from(1);
     }
+    if let Some(explicit_name) = a.name.as_deref() {
+        if explicit_name.contains('@') {
+            eprintln!(
+                "error: local agent name must not contain '@' (`name@node` is reserved for linked remote agents)"
+            );
+            return ExitCode::from(1);
+        }
+    }
+    let share_nodes = match normalize_share_with_nodes(&a.share_with) {
+        Ok(nodes) => nodes,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(1);
+        }
+    };
     let (request_name, identity_policy) =
         launch_identity_fields(&a.kind, a.name.clone(), resolved.resume.as_deref());
     let spawn_req = SpawnRequest {
@@ -443,6 +461,28 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
                  retry via the metadata.set API against agent {name}",
                 e.message
             );
+        }
+    }
+
+    if !share_nodes.is_empty() {
+        let agent_id = match resolve_launched_agent_id(read, &session_id).await {
+            Ok(id) => id,
+            Err(message) => {
+                eprintln!(
+                    "error: agent {name}:{} is running, but --share-with failed: {message}",
+                    session_id.0
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let home = nexus_common::resolve_nexus_home();
+        if let Err(message) = share_launched_agent_with_peers(&home, &agent_id, &share_nodes).await
+        {
+            eprintln!(
+                "error: agent {name}:{} is running, but --share-with failed: {message}",
+                session_id.0
+            );
+            return ExitCode::from(1);
         }
     }
 
@@ -533,6 +573,107 @@ async fn launch_display_name(
             .and_then(|member| member.name.or(member.agent_id.map(|id| id.0)))
     })
     .unwrap_or_else(|| session_id.0.clone())
+}
+
+pub(crate) fn normalize_share_with_nodes(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut nodes = Vec::new();
+    for entry in raw {
+        let clean = entry.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Err("--share-with requires a non-empty peer node name".into());
+        }
+        if !nodes.contains(&clean) {
+            nodes.push(clean);
+        }
+    }
+    Ok(nodes)
+}
+
+async fn resolve_launched_agent_id(
+    read: &ReadClient,
+    session_id: &nexus_contracts::SessionId,
+) -> Result<String, String> {
+    for attempt in 0..10 {
+        if let Ok(members) = read
+            .members(nexus_contracts::MemberListRequest {
+                project: None,
+                include_offline: Some(true),
+                include_dead: None,
+            })
+            .await
+        {
+            if let Some(id) = members
+                .members
+                .into_iter()
+                .find(|member| member.session_id == *session_id)
+                .and_then(|member| member.agent_id)
+                .map(|id| id.0)
+                .filter(|id| !id.is_empty())
+            {
+                return Ok(id);
+            }
+        }
+        if attempt < 9 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    Err(format!(
+        "could not resolve agentId for launched session {}",
+        session_id.0
+    ))
+}
+
+pub(crate) async fn share_launched_agent_with_peers(
+    home: &std::path::Path,
+    agent_id: &str,
+    nodes: &[String],
+) -> Result<(), String> {
+    let gateway = crate::cli::gateway_read_client::GatewayReadClient::discover_loopback(home)
+        .map_err(|err| err.message)?;
+    for node in nodes {
+        grant_launched_agent_to_peer(&gateway, node, agent_id).await?;
+    }
+    Ok(())
+}
+
+async fn grant_launched_agent_to_peer(
+    gateway: &crate::cli::gateway_read_client::GatewayReadClient,
+    node: &str,
+    agent_id: &str,
+) -> Result<(), String> {
+    let path = format!(
+        "/api/v1/links/{}/grants",
+        crate::cli::gateway_read_client::encode_component(node)
+    );
+    let body = serde_json::json!({
+        "subjectKind": "agent",
+        "subjectId": agent_id,
+    });
+    for attempt in 0..30 {
+        match gateway.post_link_json(&path, &body).await {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if err.status == Some(hyper::StatusCode::NOT_FOUND)
+                    && err.message.contains("local agent not found")
+                    && attempt < 29 =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                return Err(match err.status {
+                    Some(status) => format!(
+                        "peer \"{node}\" grant failed (HTTP {}): {}",
+                        status.as_u16(),
+                        err.message
+                    ),
+                    None => format!("peer \"{node}\" grant failed: {}", err.message),
+                });
+            }
+        }
+    }
+    Err(format!(
+        "peer \"{node}\" grant timed out waiting for agent {agent_id} projection in Gateway"
+    ))
 }
 
 /// `nexus register` — bind a name (register-once, idempotent on the client key).

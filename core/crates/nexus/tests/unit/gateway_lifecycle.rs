@@ -604,6 +604,93 @@ fn missing_gateway_error_lists_exact_searched_locations() {
         .contains(&outside_exe.display().to_string()));
 }
 
+#[test]
+fn persist_allow_talk_links_updates_nexus_toml_without_clobbering_existing_settings() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("nexus.toml");
+    fs::write(
+        &config_path,
+        "# Operator configuration\ndrain_limit = 77\nreap_interval = \"weekly\"\n",
+    )
+    .unwrap();
+
+    assert!(!allow_talk_links_configured(temp.path()));
+    persist_allow_talk_links(temp.path(), true).unwrap();
+    assert!(allow_talk_links_configured(temp.path()));
+
+    let updated = fs::read_to_string(&config_path).unwrap();
+    assert!(
+        updated.contains("# Operator configuration"),
+        "comments must be preserved: {updated}"
+    );
+    let parsed: toml::Table = updated.parse().unwrap();
+    assert_eq!(parsed["drain_limit"].as_integer(), Some(77));
+    assert_eq!(parsed["reap_interval"].as_str(), Some("weekly"));
+    assert_eq!(
+        parsed["peer"]["allow_talk_links"].as_bool(),
+        Some(true)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "nexus.toml must be private 0600");
+    }
+
+    // Subsequent update inside existing [peer] section also preserves inline comments and sibling keys.
+    fs::write(
+        &config_path,
+        "# header\ndrain_limit = 77\n\n[peer]\n# peer section comment\nnode = \"milan\"\nallow_talk_links = false # default\n",
+    )
+    .unwrap();
+    persist_allow_talk_links(temp.path(), true).unwrap();
+    let second = fs::read_to_string(&config_path).unwrap();
+    assert!(second.contains("# header"), "{second}");
+    assert!(second.contains("# peer section comment"), "{second}");
+    assert!(second.contains("# default"), "{second}");
+    let second_parsed: toml::Table = second.parse().unwrap();
+    assert_eq!(second_parsed["peer"]["node"].as_str(), Some("milan"));
+    assert_eq!(
+        second_parsed["peer"]["allow_talk_links"].as_bool(),
+        Some(true)
+    );
+}
+
+#[test]
+fn persist_allow_talk_links_preserves_original_config_byte_identically_on_replace_failure() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("nexus.toml");
+    let original_bytes =
+        b"# Critical operator settings\ndb_path = \"/var/lib/nexus/nexus.db\"\ndrain_limit = 42\n";
+    fs::write(&config_path, original_bytes).unwrap();
+
+    let err = persist_allow_talk_links_with_replace(temp.path(), true, |_tmp, _dst| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "simulated atomic rename failure",
+        ))
+    })
+    .unwrap_err();
+    assert!(err.message().contains("simulated atomic rename failure"));
+
+    let after_bytes = fs::read(&config_path).unwrap();
+    assert_eq!(
+        after_bytes.as_slice(),
+        original_bytes,
+        "failed atomic replace must leave nexus.toml byte-identical"
+    );
+
+    let leftover_entries: Vec<String> = fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        leftover_entries,
+        vec!["nexus.toml".to_string()],
+        "failed atomic replace must clean up temporary files"
+    );
+}
+
 #[cfg(unix)]
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;

@@ -171,11 +171,80 @@ pub fn is_loopback_http_url(url: &str) -> bool {
     }
 }
 
+/// Atomically replace `destination` with `temporary` without pre-deleting `destination`,
+/// syncing the parent directory on Unix where supported.
+pub fn replace_file_atomically(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src_wide: Vec<u16> = temporary
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both pointers are valid, NUL-terminated UTF-16 paths for the call duration.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(temporary, destination)?;
+        #[cfg(unix)]
+        {
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(dir) = std::fs::File::open(parent) {
+                if let Err(err) = dir.sync_all() {
+                    if !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Atomically write a secret-bearing config file with owner-only (`0600`) permissions on Unix.
 pub fn write_private_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    write_private_file_atomic_with_replace(path, content, replace_file_atomically)
+}
+
+/// Test/seam variant of [`write_private_file_atomic`] accepting a custom atomic replacement fn.
+pub fn write_private_file_atomic_with_replace<F>(
+    path: &Path,
+    content: &str,
+    replace: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     use std::io::Write as _;
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let file_name = path
@@ -183,13 +252,9 @@ pub fn write_private_file_atomic(path: &Path, content: &str) -> std::io::Result<
         .and_then(|n| n.to_str())
         .unwrap_or("mcp-config");
     let nonce = format!(
-        "{}.{}.{:x}.tmp",
-        file_name,
+        ".{file_name}.{}.{}.tmp",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        uuid::Uuid::new_v4().simple()
     );
     let tmp = path.with_file_name(nonce);
     let mut opts = std::fs::OpenOptions::new();
@@ -218,43 +283,9 @@ pub fn write_private_file_atomic(path: &Path, content: &str) -> std::io::Result<
             return Err(err);
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let src_wide: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: Both pointers are valid, NUL-terminated UTF-16 paths for the call duration.
-        let ok = unsafe {
-            MoveFileExW(
-                src_wide.as_ptr(),
-                dst_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
+    if let Err(err) = replace(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
 }

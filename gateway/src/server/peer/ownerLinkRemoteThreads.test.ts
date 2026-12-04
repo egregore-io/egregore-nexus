@@ -20,7 +20,7 @@ import { initSchema as initConversationSchema } from "@server/conversation/store
 import { issueBearerToken } from "@server/identity/bearer";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "@server/projection/apply";
 import { canonicalThreadMembers } from "@server/read/canonical";
-import { gatewayChangeBus } from "@server/store/changeBus";
+import { GatewayChangeBus, gatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { publishCanonicalMessageKeys } from "@server/store/repos/messages";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
@@ -28,7 +28,7 @@ import { makeDispatch } from "../../routes/api/v1/$";
 import { PeerBusBridge } from "./busBridge";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH, resolvePeerWsUrl } from "./protocol";
-import { getPeerSharedThread, upsertPeerLink } from "./store";
+import { getPeerSharedThread, insertPeerLink } from "./store";
 
 interface LocalThreadState {
   threadId: string;
@@ -43,6 +43,7 @@ interface OwnerNodeHarness {
   ownerBearerToken: string;
   db: Client;
   authDb: Client;
+  changeBus: GatewayChangeBus;
   manager: PeerLinkManager;
   bridge: PeerBusBridge;
   commands: CommandIntentSender;
@@ -78,7 +79,11 @@ afterEach(async () => {
   }
 });
 
-async function createOwnerNode(name: string, ownerName = "Earl"): Promise<OwnerNodeHarness> {
+async function createOwnerNode(
+  name: string,
+  ownerName = "Earl",
+  changeBus = new GatewayChangeBus(),
+): Promise<OwnerNodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-owner-threads-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "gateway.sqlite")).href });
   const authDb = await createGatewayStore({ url: pathToFileURL(join(folder, "auth.sqlite")).href });
@@ -122,7 +127,7 @@ async function createOwnerNode(name: string, ownerName = "Earl"): Promise<OwnerN
     db: () => db,
     localNodeName: name,
     localOwnerName: () => ownerName,
-    changeBus: gatewayChangeBus,
+    changeBus,
     reconnectInitialMs: 50,
     reconnectMaxMs: 120,
     pingIntervalMs: 5_000,
@@ -147,7 +152,7 @@ async function createOwnerNode(name: string, ownerName = "Earl"): Promise<OwnerN
     };
     const applied = await applyCanonicalProjection(db, event);
     if (applied === "applied" && kind === "message.accepted") {
-      publishCanonicalMessageKeys(gatewayChangeBus, {
+      publishCanonicalMessageKeys(changeBus, {
         messageId: String(payload.messageId),
         kind: String(payload.scope),
         fromName: typeof payload.fromName === "string" ? payload.fromName : undefined,
@@ -335,7 +340,7 @@ async function createOwnerNode(name: string, ownerName = "Earl"): Promise<OwnerN
     db: () => db,
     manager,
     commands,
-    changeBus: gatewayChangeBus,
+    changeBus,
     localOperatorName: () => ownerName,
   });
   bridge.register();
@@ -382,6 +387,7 @@ async function createOwnerNode(name: string, ownerName = "Earl"): Promise<OwnerN
     ownerBearerToken,
     db,
     authDb,
+    changeBus,
     manager,
     bridge,
     commands,
@@ -437,8 +443,8 @@ async function seedLocalAgent(
     locality: "local",
     tier: "agent",
   });
-  gatewayChangeBus.publish("runtime-snapshots");
-  gatewayChangeBus.publish("fleet-roster");
+  node.changeBus.publish("runtime-snapshots");
+  node.changeBus.publish("fleet-roster");
 }
 
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 4_000): Promise<void> {
@@ -452,7 +458,9 @@ async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 4_000): Pr
 
 describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
   it("runs the full two-node owner-link loop: Talk disabled by default (501), add remote member to existing thread, bidirectional post/reply, DM + reply to Earl@desk with Idempotency-Key, and live DM long-poll wakeup", async () => {
-    const desk = await createOwnerNode("desk", "Earl");
+    // The HTTP history handler subscribes to the process bus. Keep box2's
+    // invalidations private so its commit cannot wake desk before desk commits.
+    const desk = await createOwnerNode("desk", "Earl", gatewayChangeBus);
     const box2 = await createOwnerNode("box2", "Earl");
 
     // 1. Talk-only mode is disabled by default (owner links only).
@@ -767,16 +775,20 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
     expect(Date.now() - replyPollStartedAt).toBeLessThan(2_000);
     expect(replyPollRes.status).toBe(200);
     const replyPollRows = (await replyPollRes.json()) as Array<{
-      fromName?: string;
-      toName?: string;
+      messageId: string;
+      from: string;
       body: string;
     }>;
     expect(replyPollRows).toHaveLength(1);
     expect(replyPollRows[0]).toMatchObject({
-      fromName: "claude@box2",
-      toName: "Earl",
+      from: "claude@box2",
       body: "all green Earl via dm",
     });
+    const projectedReply = await desk.db.execute({
+      sql: "SELECT to_name FROM bus_messages WHERE message_id = ?",
+      args: [replyPollRows[0]!.messageId],
+    });
+    expect(projectedReply.rows[0]?.to_name).toBe("Earl");
 
     // 7c. claude on box2 also answers via `verb: "reply"` (replying to Earl's inbound DM messageId with Idempotency-Key!).
     const claudeDmReplyRes = await box2.dispatch(
@@ -845,7 +857,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       }),
     );
     expect(finalDmHistory.status).toBe(200);
-    const finalDmRows = (await finalDmHistory.json()) as Array<{ fromName?: string; body: string }>;
+    const finalDmRows = (await finalDmHistory.json()) as Array<{ body: string }>;
     expect(finalDmRows.map((r) => r.body)).toEqual([
       "status check dm",
       "all green Earl via dm",
@@ -927,7 +939,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
     const talkToken = "nxlink_persisted_talk_token_1234567890";
 
     // Seed persisted `mode='talk'` rows directly in SQLite (simulating pre-existing DB state).
-    await upsertPeerLink(box2.db, {
+    await insertPeerLink(box2.db, {
       node: "desk",
       direction: "inbound",
       mode: "talk",
@@ -935,7 +947,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       token: talkToken,
       now: Date.now(),
     });
-    await upsertPeerLink(desk.db, {
+    await insertPeerLink(desk.db, {
       node: "box2",
       url: box2.url,
       direction: "outbound",
@@ -952,7 +964,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       db: () => desk.db,
       localNodeName: "desk",
       localOwnerName: () => "Earl",
-      changeBus: gatewayChangeBus,
+      changeBus: desk.changeBus,
       reconnectInitialMs: 50,
       reconnectMaxMs: 120,
     });
@@ -960,7 +972,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       db: () => box2.db,
       localNodeName: "box2",
       localOwnerName: () => "Earl",
-      changeBus: gatewayChangeBus,
+      changeBus: box2.changeBus,
       reconnectInitialMs: 50,
       reconnectMaxMs: 120,
     });

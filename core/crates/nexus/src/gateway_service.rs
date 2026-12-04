@@ -79,6 +79,7 @@ pub struct GatewayServiceSpec {
     pub args: Vec<OsString>,
     pub home: PathBuf,
     pub log: PathBuf,
+    pub allow_talk_links: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -336,6 +337,9 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
             args: installation.args,
             home: self.paths.home.clone(),
             log: self.paths.log.clone(),
+            allow_talk_links: crate::gateway_lifecycle::allow_talk_links_configured(
+                &self.paths.home,
+            ),
         })
     }
 
@@ -497,10 +501,16 @@ pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
         )
         .collect::<Vec<_>>()
         .join(" ");
+    let talk_env = if spec.allow_talk_links {
+        "Environment=NEXUS_ALLOW_TALK_LINKS=1\n"
+    } else {
+        ""
+    };
     format!(
-        "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\nRestart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\n{}Restart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
         exec_start,
         systemd_quote_value(&format!("NEXUS_HOME={}", spec.home.display())),
+        talk_env,
         systemd_quote_value(&format!("append:{}", spec.log.display())),
         systemd_quote_value(&format!("append:{}", spec.log.display())),
     )
@@ -515,11 +525,17 @@ pub fn launchd_plist(spec: &GatewayServiceSpec) -> String {
         )
         .map(|arg| format!("<string>{}</string>", xml_escape(&arg)))
         .collect::<String>();
+    let talk_env = if spec.allow_talk_links {
+        "<key>NEXUS_ALLOW_TALK_LINKS</key><string>1</string>"
+    } else {
+        ""
+    };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string>{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
         LAUNCHD_LABEL,
         program_arguments,
         xml_escape(&spec.home.to_string_lossy()),
+        talk_env,
         xml_escape(&spec.log.to_string_lossy()),
         xml_escape(&spec.log.to_string_lossy()),
     )
@@ -550,9 +566,15 @@ pub fn windows_runner_script(spec: &GatewayServiceSpec) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let invocation = format!("& {command_parts}");
+    let talk_env = if spec.allow_talk_links {
+        "$env:NEXUS_ALLOW_TALK_LINKS = '1'\n"
+    } else {
+        ""
+    };
     format!(
-        "$env:NEXUS_HOME = {}\n$env:NEXUS_GATEWAY_DISCOVERY = 'write'\n{}\nexit $LASTEXITCODE\n",
+        "$env:NEXUS_HOME = {}\n$env:NEXUS_GATEWAY_DISCOVERY = 'write'\n{}{}\nexit $LASTEXITCODE\n",
         powershell_literal(&spec.home.to_string_lossy()),
+        talk_env,
         invocation,
     )
 }

@@ -107,6 +107,9 @@ pub enum Command {
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
     Gateway(commands::gateway::GatewayCmd),
+    /// Manage peer links with other Nexus nodes.
+    #[command(subcommand)]
+    Link(commands::link::LinkCmd),
     /// Manage the on-demand Nexus browser console.
     #[command(subcommand)]
     Webconsole(commands::webconsole::WebconsoleCmd),
@@ -288,6 +291,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             commands::agents::run(&store, &read, c, json).await
         }
         Command::Gateway(c) => commands::gateway::run(c, json).await,
+        Command::Link(c) => commands::link::run(c, json).await,
         Command::Webconsole(c) => commands::webconsole::run(c, json).await,
         Command::Update(a) => commands::update::run(a, json).await,
         Command::Listen(a) => match resolve_store_client().await {

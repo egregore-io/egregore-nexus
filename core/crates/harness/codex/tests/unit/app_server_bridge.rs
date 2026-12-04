@@ -238,7 +238,7 @@ async fn wait_for_owned_child_exit_fires_promptly_when_child_exits() {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn short-lived child");
-    let mut server = CodexAppServer {
+    let mut server = ServerRef::Exclusive(CodexAppServer {
         sock: PathBuf::new(),
         codex_home: PathBuf::new(),
         child: Some(child),
@@ -250,18 +250,18 @@ async fn wait_for_owned_child_exit_fires_promptly_when_child_exits() {
         detached: false,
         scope_unit: None,
         adopted_witness: None,
-    };
+    });
     let started = std::time::Instant::now();
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        wait_for_owned_child_exit(&mut server),
-    )
-    .await
-    .expect("wait_for_owned_child_exit must observe child exit promptly");
+    tokio::time::timeout(Duration::from_secs(3), wait_for_server_exit(&mut server))
+        .await
+        .expect("wait_for_server_exit must observe child exit promptly");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "child exit should be detected promptly, took {:?}",
         started.elapsed()
     );
+    let ServerRef::Exclusive(mut server) = server else {
+        unreachable!("the fixture owns an exclusive server");
+    };
     server.shutdown().await;
 }

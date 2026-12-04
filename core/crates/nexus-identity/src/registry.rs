@@ -102,6 +102,14 @@ async fn select_register(
     let req_name = req.name.as_deref().ok_or_else(|| {
         NexusError::Invalid("register name is required before whoami staging is active".into())
     })?;
+    if req.kind.unwrap_or(nexus_contracts::Kind::Agent) == nexus_contracts::Kind::Agent
+        && req.locality == nexus_contracts::Locality::Local
+        && req_name.contains('@')
+    {
+        return Err(NexusError::Invalid(
+            "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+        ));
+    }
 
     if !req.harness_session_id.is_empty() {
         let harness = req.harness.as_str();

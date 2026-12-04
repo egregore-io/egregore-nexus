@@ -56,6 +56,14 @@ impl std::str::FromStr for GatewayProjectionDeliveryMode {
     }
 }
 
+/// Peer-link configuration (`[peer]` in `~/.nexus/nexus.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PeerConfig {
+    /// Allow Talk-only peer links (`NEXUS_ALLOW_TALK_LINKS=1` when starting Gateway).
+    #[serde(default)]
+    pub allow_talk_links: bool,
+}
+
 /// Capacity controls for the daemon's volatile Gateway projection backlog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayProjectionBacklogConfig {
@@ -137,6 +145,9 @@ pub struct Config {
     /// Per-agent / per-harness systemd memory limits (`MemoryHigh`/`MemoryMax`) and launch env.
     #[serde(default, skip_serializing)]
     pub agent_memory: crate::agent_memory::AgentMemorySettings,
+    /// Peer-link node settings (`[peer]` in `~/.nexus/nexus.toml`).
+    #[serde(default)]
+    pub peer: PeerConfig,
 }
 
 /// Resolve the Nexus home directory from `NEXUS_HOME` (when set and non-empty, tilde-expanded),
@@ -191,6 +202,7 @@ impl Default for Config {
             revive_attempt_timeout_ms: 30_000,
             revive_crash_loop_window_ms: 15_000,
             agent_memory: crate::agent_memory::AgentMemorySettings::default(),
+            peer: PeerConfig::default(),
         }
     }
 }
@@ -260,6 +272,14 @@ impl Config {
                 .map_err(figment::Error::from)?
         {
             cfg.agent_memory = settings;
+        }
+        if let Ok(val) = std::env::var("NEXUS_ALLOW_TALK_LINKS") {
+            let trimmed = val.trim();
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                cfg.peer.allow_talk_links = true;
+            } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                cfg.peer.allow_talk_links = false;
+            }
         }
         cfg.validate().map_err(figment::Error::from)?;
         Ok(cfg)

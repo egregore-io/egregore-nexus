@@ -333,6 +333,11 @@ impl GatewayBackend for SystemGatewayBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
+        if allow_talk_links_configured(&self.paths.home) {
+            command.env("NEXUS_ALLOW_TALK_LINKS", "1");
+        } else {
+            command.env_remove("NEXUS_ALLOW_TALK_LINKS");
+        }
         lifecycle_process::spawn_detached(&mut command)
             .map(|_| ())
             .map_err(Into::into)
@@ -643,6 +648,187 @@ fn follow_file_tail(path: &Path, lines: usize) -> io::Result<()> {
         print!("{chunk}");
         io::stdout().flush()?;
         printed = len;
+    }
+}
+
+/// Return whether Talk-only peer links are enabled for `home`.
+///
+/// An explicit `[peer].allow_talk_links` boolean in `<home>/nexus.toml` takes precedence over
+/// `NEXUS_ALLOW_TALK_LINKS` in the environment so persisted link-bootstrap choices win over
+/// inherited process defaults.
+pub fn allow_talk_links_configured(home: &Path) -> bool {
+    let config_path = home.join("nexus.toml");
+    if let Ok(raw) = fs::read_to_string(&config_path) {
+        if let Ok(table) = raw.parse::<toml::Table>() {
+            if let Some(enabled) = table
+                .get("peer")
+                .and_then(|value| value.as_table())
+                .and_then(|peer| peer.get("allow_talk_links"))
+                .and_then(|value| value.as_bool())
+            {
+                return enabled;
+            }
+        }
+    }
+    env::var("NEXUS_ALLOW_TALK_LINKS")
+        .ok()
+        .map(|val| {
+            let trimmed = val.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+pub fn persist_allow_talk_links(home: &Path, enabled: bool) -> Result<(), GatewayLifecycleError> {
+    persist_allow_talk_links_with_replace(home, enabled, nexus_common::replace_file_atomically)
+}
+
+fn persist_allow_talk_links_with_replace<F>(
+    home: &Path,
+    enabled: bool,
+    replace: F,
+) -> Result<(), GatewayLifecycleError>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    fs::create_dir_all(home)?;
+    let config_path = home.join("nexus.toml");
+    let existing_raw = match fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let rendered = render_nexus_toml_with_allow_talk_links(&existing_raw, &config_path, enabled)?;
+    nexus_common::write_private_file_atomic_with_replace(&config_path, &rendered, replace)?;
+    Ok(())
+}
+
+fn render_nexus_toml_with_allow_talk_links(
+    existing_raw: &str,
+    config_path: &Path,
+    enabled: bool,
+) -> Result<String, GatewayLifecycleError> {
+    if existing_raw.trim().is_empty() {
+        return Ok(format!("[peer]\nallow_talk_links = {enabled}\n"));
+    }
+    let mut table = existing_raw.parse::<toml::Table>().map_err(|error| {
+        GatewayLifecycleError::lifecycle(format!("cannot parse {}: {error}", config_path.display()))
+    })?;
+    let peer_entry = table
+        .entry("peer")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let peer_table = peer_entry.as_table_mut().ok_or_else(|| {
+        GatewayLifecycleError::lifecycle(format!(
+            "{}: [peer] must be a TOML table",
+            config_path.display()
+        ))
+    })?;
+    peer_table.insert(
+        "allow_talk_links".into(),
+        toml::Value::Boolean(enabled),
+    );
+    let fallback = toml::to_string_pretty(&table).map_err(|error| {
+        GatewayLifecycleError::lifecycle(format!(
+            "cannot serialize {}: {error}",
+            config_path.display()
+        ))
+    })?;
+
+    if let Some(preserved) = try_preserve_comments_allow_talk_links(existing_raw, enabled) {
+        if let Ok(parsed) = preserved.parse::<toml::Table>() {
+            if parsed == table {
+                return Ok(preserved);
+            }
+        }
+    }
+    Ok(fallback)
+}
+
+fn strip_toml_inline_comment(line: &str) -> (&str, &str) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+        } else if !in_double && ch == '\'' {
+            in_single = !in_single;
+        } else if !in_single && !in_double && ch == '#' {
+            return (&line[..idx], &line[idx..]);
+        }
+    }
+    (line, "")
+}
+
+fn try_preserve_comments_allow_talk_links(raw: &str, enabled: bool) -> Option<String> {
+    if raw.contains("\"\"\"") || raw.contains("'''") {
+        return None;
+    }
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+        .collect();
+    let mut peer_header_idx: Option<usize> = None;
+    let mut peer_end_idx: Option<usize> = None;
+    let mut in_peer = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let (code, _) = strip_toml_inline_comment(line);
+        let trimmed = code.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == "[peer]" {
+                if peer_header_idx.is_some() {
+                    return None;
+                }
+                peer_header_idx = Some(idx);
+                in_peer = true;
+            } else if in_peer {
+                peer_end_idx = Some(idx);
+                in_peer = false;
+            }
+        }
+    }
+    if let Some(header_idx) = peer_header_idx {
+        let end_idx = peer_end_idx.unwrap_or(lines.len());
+        let mut updated_key = false;
+        for line in &mut lines[header_idx + 1..end_idx] {
+            let (code, comment) = strip_toml_inline_comment(line);
+            let trimmed = code.trim();
+            if let Some(rest) = trimmed.strip_prefix("allow_talk_links") {
+                if rest.trim_start().starts_with('=') {
+                    let indent_len = line.len() - line.trim_start().len();
+                    let indent = &line[..indent_len];
+                    let suffix = if comment.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {comment}")
+                    };
+                    *line = format!("{indent}allow_talk_links = {enabled}{suffix}");
+                    updated_key = true;
+                    break;
+                }
+            }
+        }
+        if !updated_key {
+            lines.insert(header_idx + 1, format!("allow_talk_links = {enabled}"));
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        Some(out)
+    } else {
+        let mut out = raw.trim_end_matches(['\r', '\n']).to_owned();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("[peer]\nallow_talk_links = {enabled}\n"));
+        Some(out)
     }
 }
 

@@ -2046,6 +2046,11 @@ impl IdentityPort for Identity {
             if new_name.is_empty() {
                 return Err(NexusError::Invalid("name must not be empty".into()));
             }
+            if row.is_agent() && row.entity_kind()?.0 == Locality::Local && new_name.contains('@') {
+                return Err(NexusError::Invalid(
+                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                ));
+            }
             // Staged (unnamed) callers may claim their FIRST name themselves, as long as the
             // name is free. `previous = None` is the self-service
             // first-naming path; the availability guard below is the only gate.
@@ -2131,6 +2136,11 @@ impl IdentityPort for Identity {
                         .into(),
                 ));
             }
+            if new_name.contains('@') {
+                return Err(NexusError::Invalid(
+                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                ));
+            }
 
             let (row, agent) = self.resolve_admin_rename_source(source).await?;
             let agent_id = AgentId(agent.agent_id.clone());
@@ -2200,6 +2210,11 @@ impl IdentityPort for Identity {
             let new_name = req.name.trim().to_string();
             if new_name.is_empty() {
                 return Err(NexusError::Invalid("name must not be empty".into()));
+            }
+            if new_name.contains('@') {
+                return Err(NexusError::Invalid(
+                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+                ));
             }
             let id = req.id.trim();
             // Names are ambiguous here by design (the assignee has none); ids only.

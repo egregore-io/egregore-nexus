@@ -2562,3 +2562,29 @@ async fn staged_caller_cannot_claim_a_taken_name() {
         "unexpected error: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn local_agent_register_and_rename_reject_at_sign() {
+    let (identity, store, _sink) = fixture().await;
+
+    let reg_err = identity
+        .register(req("claude@milan", "ck_at"))
+        .await
+        .expect_err("local agent registration with @ must fail");
+    assert_eq!(reg_err.code, nexus_contracts::codes::INVALID_PARAMS);
+    assert!(reg_err.message.contains('@'));
+
+    identity.register(req("claude", "ck_ok")).await.unwrap();
+    let caller = caller_for(&store, "claude").await;
+    let ren_err = identity
+        .rename(
+            &caller,
+            RenameRequest {
+                name: "claude@earl".into(),
+            },
+        )
+        .await
+        .expect_err("local agent rename with @ must fail");
+    assert_eq!(ren_err.code, nexus_contracts::codes::INVALID_PARAMS);
+    assert!(ren_err.message.contains('@'));
+}

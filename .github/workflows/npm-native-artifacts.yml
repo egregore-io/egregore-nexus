@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - ci/t955-nexus-0.2.0
+      - ci/t955-t964-npm-0.2.1
 
 permissions:
   contents: read
@@ -130,6 +131,7 @@ jobs:
             --binary "core/target/${{ matrix.rust_target }}/release/${{ matrix.executable }}" \
             --output packages/nexus-cli
           node packages/nexus-cli/bin/nexus.mjs --version
+          node packages/nexus-cli/bin/nexus.mjs link --help
           if [ "$RUNNER_OS" != macOS ]; then
             node packages/nexus-cli/bin/nexus.mjs daemon install --help
             node scripts/nexus-cli-command-surface-smoke.mjs packages/nexus-cli/bin/nexus.mjs
@@ -206,6 +208,8 @@ jobs:
         run: node --test packages/nexus-cli/tests/*.test.mjs
       - name: Build Gateway and WebUI
         run: pnpm --dir gateway install --frozen-lockfile
+      - name: Verify peer name collision and Talk linking
+        run: pnpm --dir gateway exec vitest run src/server/peer/peerLink.test.ts src/server/peer/talkOnly.test.ts
       - name: Pack exactly three public packages
         shell: bash
         run: |

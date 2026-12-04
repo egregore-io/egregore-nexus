@@ -909,6 +909,11 @@ impl IdentityAdminService {
         if name.is_empty() {
             return Err(Self::invalid_agent_params("agent name is required"));
         }
+        if name.contains('@') {
+            return Err(Self::invalid_agent_params(
+                "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)",
+            ));
+        }
         let project = req.project.unwrap_or_else(|| caller.project.clone());
         let default_harness = req.default_harness.map(Self::harness_to_store);
         let row_id = Agents::new(&self.store)

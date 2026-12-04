@@ -61,6 +61,7 @@ import {
   RELAY_SLOT_HEADER,
 } from "./relay";
 import {
+  PeerNodeNameConflictError,
   authenticateInboundPeerToken,
   computePeerFingerprint,
   createPeerInvite,
@@ -71,6 +72,7 @@ import {
   getPeerLink,
   getPriorSharedThread,
   hashPeerTokenRaw,
+  insertPeerLink,
   inspectInboundPeerInvite,
   listGrantedAgentIdsForPeer,
   listInboundPeerCandidatePsks,
@@ -83,11 +85,12 @@ import {
   revokeAllPeerGrants,
   revokePeerGrant,
   revokePeerInvite,
+  rotateInboundPeerLink,
   setPeerLinkApproval,
   setPeerLinkMetadata,
   setPeerLinkStatus,
+  suggestAvailableNodeAlias,
   upsertPeerGrant,
-  upsertPeerLink,
   type PeerGrantRow,
   type PeerGrantSubjectKind,
   type PeerInviteGrantSpec,
@@ -207,6 +210,7 @@ export class PeerLinkError extends Error {
     readonly code: string,
     message: string,
     readonly status = 502,
+    readonly extra?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "PeerLinkError";
@@ -555,9 +559,10 @@ export class PeerLinkManager {
   }
 
   /**
-   * Create (or rotate) an inbound pairing slot for a remote node and return the one-time
-   * pairing token. Only the SHA-256 hash is stored in SQLite. Defaults to `"talk"` mode
-   * (least privilege); pass `mode: "owner"` explicitly for same-owner machine links.
+   * Create a new inbound pairing slot for a remote node and return the one-time
+   * pairing token. Only the SHA-256 hash is stored in SQLite. Insert-only: refuses
+   * existing node names with 409 `node_name_conflict`. Use `rotateInboundLink` for
+   * explicit generation-fenced token rotation.
    */
   async createInboundLink(
     node: string,
@@ -569,6 +574,16 @@ export class PeerLinkManager {
     if (!isValidNodeName(normalized)) {
       throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
     }
+    const db = await this.getDb();
+    if (normalized === this.localNodeName) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+      throw new PeerLinkError(
+        "node_name_conflict",
+        `peer node name "${normalized}" conflicts with this node's own name; try renaming one node to "${suggestedAlias}"`,
+        409,
+        { conflictingNode: normalized, reason: "local_node", suggestedAlias },
+      );
+    }
     const token = explicitToken?.trim() || generatePeerToken();
     if (token.length < 16) {
       throw new PeerLinkError(
@@ -577,20 +592,112 @@ export class PeerLinkManager {
         400,
       );
     }
+    const existingLink = await getPeerLink(db, normalized);
+    if (existingLink) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+      throw new PeerLinkError(
+        "node_name_conflict",
+        `peer link already exists for node "${normalized}"; remove the existing link first or use alias "${suggestedAlias}"`,
+        409,
+        { conflictingNode: normalized, reason: "existing_link", suggestedAlias },
+      );
+    }
+    let link: PeerLinkRow;
+    try {
+      link = await insertPeerLink(db, {
+        node: normalized,
+        direction: "inbound",
+        mode,
+        approvalState: "approved",
+        token,
+        now: this.now(),
+        localNodeName: this.localNodeName,
+      });
+    } catch (error) {
+      if (error instanceof PeerNodeNameConflictError) {
+        throw new PeerLinkError("node_name_conflict", error.message, 409, {
+          conflictingNode: error.node,
+          reason: error.reason,
+          suggestedAlias: error.suggestedAlias,
+        });
+      }
+      throw error;
+    }
+    // Mutate in-memory state ONLY after the insert wins.
     this.cancelReconnect(normalized);
     this.outboundTargets.delete(normalized);
     this.lastRosterDigestByPeer.delete(normalized);
+    this.linkGenerations.set(normalized, link.generation);
+    this.notifyRosterChanged();
+    return { link, token };
+  }
+
+  /**
+   * Explicitly rotate the pairing token of an existing inbound peer link, fenced to its
+   * exact `expectedGeneration` (and optional `mode`) so stale writers or unintended cross-peer
+   * replacements fail closed without mutating the slot.
+   */
+  async rotateInboundLink(
+    node: string,
+    expectedGeneration: number,
+    explicitToken?: string,
+    mode?: PeerLinkMode,
+  ): Promise<{ link: PeerLinkRow; token: string }> {
+    if (mode !== undefined) {
+      this.assertModeAllowed(mode);
+    }
+    const normalized = node.trim().toLowerCase();
+    if (!isValidNodeName(normalized)) {
+      throw new PeerLinkError("invalid_node", `invalid peer node name: ${node}`, 400);
+    }
+    if (!Number.isInteger(expectedGeneration) || expectedGeneration < 1) {
+      throw new PeerLinkError("bad_request", "expectedGeneration must be a positive integer", 400);
+    }
+    const token = explicitToken?.trim() || generatePeerToken();
+    if (token.length < 16) {
+      throw new PeerLinkError(
+        "invalid_token",
+        "pairing token must be at least 16 characters",
+        400,
+      );
+    }
     const db = await this.getDb();
-    const link = await upsertPeerLink(db, {
+    const rotated = await rotateInboundPeerLink(db, {
       node: normalized,
-      direction: "inbound",
+      expectedGeneration,
       mode,
-      approvalState: "approved",
       token,
       now: this.now(),
     });
+    if (!rotated.ok) {
+      if (rotated.reason === "not_found") {
+        throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+      }
+      if (rotated.reason === "not_inbound") {
+        throw new PeerLinkError(
+          "forbidden",
+          `cannot rotate outbound link "${normalized}" as inbound`,
+          403,
+        );
+      }
+      if (rotated.reason === "mode_mismatch") {
+        throw new PeerLinkError(
+          "mode_conflict",
+          `peer link "${normalized}" mode does not match requested rotation mode`,
+          409,
+        );
+      }
+      throw new PeerLinkError(
+        "generation_conflict",
+        `peer link "${normalized}" generation mismatch (expected ${expectedGeneration})`,
+        409,
+      );
+    }
     // Fence old generation BEFORE closing the previous socket so its close callback is inert.
-    this.linkGenerations.set(normalized, link.generation);
+    this.cancelReconnect(normalized);
+    this.outboundTargets.delete(normalized);
+    this.lastRosterDigestByPeer.delete(normalized);
+    this.linkGenerations.set(normalized, rotated.link.generation);
     const existing = this.active.get(normalized);
     if (existing) {
       this.active.delete(normalized);
@@ -598,7 +705,7 @@ export class PeerLinkManager {
       void closeWebSocketQuietly(existing.ws, 1000, "link rotated");
     }
     this.notifyRosterChanged();
-    return { link, token };
+    return { link: rotated.link, token };
   }
 
   /**
@@ -639,21 +746,53 @@ export class PeerLinkManager {
         400,
       );
     }
+    const db = await this.getDb();
+    if (normalized === this.localNodeName) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+      throw new PeerLinkError(
+        "node_name_conflict",
+        `peer node name "${normalized}" conflicts with this node's own name; try renaming one node to "${suggestedAlias}"`,
+        409,
+        { conflictingNode: normalized, reason: "local_node", suggestedAlias },
+      );
+    }
+    const existingLink = await getPeerLink(db, normalized);
+    if (existingLink) {
+      const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+      throw new PeerLinkError(
+        "node_name_conflict",
+        `peer link already exists for node "${normalized}"; remove the existing link first or use alias "${suggestedAlias}"`,
+        409,
+        { conflictingNode: normalized, reason: "existing_link", suggestedAlias },
+      );
+    }
+    let link: PeerLinkRow;
+    try {
+      link = await insertPeerLink(db, {
+        node: normalized,
+        url: rawUrl.trim(),
+        direction: "outbound",
+        mode,
+        approvalState: options.approvalState ?? "approved",
+        ownerName: options.ownerName,
+        fingerprint: options.fingerprint,
+        token: cleanToken,
+        now: this.now(),
+        localNodeName: this.localNodeName,
+      });
+    } catch (error) {
+      if (error instanceof PeerNodeNameConflictError) {
+        throw new PeerLinkError("node_name_conflict", error.message, 409, {
+          conflictingNode: error.node,
+          reason: error.reason,
+          suggestedAlias: error.suggestedAlias,
+        });
+      }
+      throw error;
+    }
+    // Mutate in-memory state and dial ONLY after the insert wins.
     this.cancelReconnect(normalized);
     this.lastRosterDigestByPeer.delete(normalized);
-    const db = await this.getDb();
-    const link = await upsertPeerLink(db, {
-      node: normalized,
-      url: rawUrl.trim(),
-      direction: "outbound",
-      mode,
-      approvalState: options.approvalState ?? "approved",
-      ownerName: options.ownerName,
-      fingerprint: options.fingerprint,
-      token: cleanToken,
-      now: this.now(),
-    });
-    // Fence old generation BEFORE closing the previous socket.
     this.linkGenerations.set(normalized, link.generation);
     const existing = this.active.get(normalized);
     if (existing) {
@@ -722,6 +861,27 @@ export class PeerLinkManager {
     }
     const ownerName = input.ownerName?.trim() || this.localOwnerName;
     const db = await this.getDb();
+    if (normalized !== "*") {
+      if (normalized === this.localNodeName) {
+        const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+        throw new PeerLinkError(
+          "node_name_conflict",
+          `peer node name "${normalized}" conflicts with this node's own name; try "${suggestedAlias}"`,
+          409,
+          { conflictingNode: normalized, reason: "local_node", suggestedAlias },
+        );
+      }
+      const existingLink = await getPeerLink(db, normalized);
+      if (existingLink) {
+        const suggestedAlias = await suggestAvailableNodeAlias(db, normalized, this.localNodeName);
+        throw new PeerLinkError(
+          "node_name_conflict",
+          `peer link already exists for node "${normalized}"; remove the existing link first or use alias "${suggestedAlias}"`,
+          409,
+          { conflictingNode: normalized, reason: "existing_link", suggestedAlias },
+        );
+      }
+    }
     let invite: PeerInviteRow;
     let token: string;
     try {
@@ -1284,8 +1444,23 @@ export class PeerLinkManager {
     let link: PeerLinkSecretRecord | null;
     try {
       const db = await this.getDb();
-      link = await authenticateInboundPeerToken(db, cleanToken, cleanClaimedNode, this.now());
-    } catch {
+      link = await authenticateInboundPeerToken(
+        db,
+        cleanToken,
+        cleanClaimedNode,
+        this.now(),
+        this.localNodeName,
+      );
+    } catch (error) {
+      if (error instanceof PeerNodeNameConflictError) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          httpText: "Conflict",
+          wsCloseCode: 4409,
+          wsReason: `node_name_conflict: ${error.message}`,
+        };
+      }
       return {
         ok: false,
         httpStatus: 503,
@@ -3089,6 +3264,9 @@ function parseUpgradeHttpStatus(error: Error): number | undefined {
 
 function describeRelayCloseReason(code: number, reason: Buffer): string | undefined {
   const detail = reason.toString("utf8").trim();
+  if (detail.startsWith("node_name_conflict:")) {
+    return detail;
+  }
   switch (code) {
     case RELAY_CLOSE_MEMBER_REVOKED:
       return detail ? `relay member revoked: ${detail}` : "relay member revoked";

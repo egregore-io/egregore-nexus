@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import type { AddressInfo } from "node:net";
 import type { Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { GatewayError, type CommandIntentSender, type GatewayCallerIdentity } from "@server/api/http";
@@ -23,11 +24,18 @@ import { PeerBusBridge } from "./busBridge";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH, type PeerHitlStatusSummary } from "./protocol";
 import {
+  PeerNodeNameConflictError,
   commitFencedPeerThreadShare,
+  consumeInboundPeerInvite,
+  createPeerInvite,
   getPeerGrant,
+  getPeerLink,
   getPeerSharedThread,
   getPriorSharedThread,
+  hashPeerToken,
   listPeerGrants,
+  listPeerInvites,
+  listPeerLinkSecrets,
   revokePeerGrant,
   upsertPeerGrant,
 } from "./store";
@@ -1040,6 +1048,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       localNodeName: dana.name,
       localOwnerName: () => dana.ownerName,
       publicUrl: dana.url,
+      allowTalkMode: true,
       changeBus: dana.bus,
       reconnectInitialMs: 50,
       reconnectMaxMs: 150,
@@ -1098,6 +1107,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
         localNodeName: dana.name,
         localOwnerName: () => dana.ownerName,
         publicUrl: dana.url,
+        allowTalkMode: true,
         changeBus: dana.bus,
         reconnectInitialMs: 50,
         reconnectMaxMs: 150,
@@ -1253,6 +1263,7 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
       localNodeName: dana.name,
       localOwnerName: () => dana.ownerName,
       publicUrl: dana.url,
+      allowTalkMode: true,
       changeBus: dana.bus,
       reconnectInitialMs: 50,
       reconnectMaxMs: 150,
@@ -1564,5 +1575,390 @@ describe("Talk-only teammate link (preview, host-only approval, terminal boundar
     expect(await getPeerSharedThread(earl.db, "atomic-race", "dana-desktop")).toBeUndefined();
     expect(await getPeerSharedThread(dana.db, "atomic-race", "earl-host")).toBeUndefined();
     expect(await getPeerGrant(dana.db, "earl-host", "thread", "atomic-race")).toBeUndefined();
+  });
+
+  it("exports dialer-granted agent to inviter roster after approval while keeping non-granted agents hidden", async () => {
+    const earl = await createTalkNode("earl", "Earl");
+    const milan = await createTalkNode("milan", "Milan");
+
+    await seedLocalAgent(milan.db, milan.bus, {
+      agentId: "a_milan_shared",
+      name: "claude-shared",
+      sessionId: "s_milan_shared",
+    });
+    await seedLocalAgent(milan.db, milan.bus, {
+      agentId: "a_milan_private",
+      name: "claude-private",
+      sessionId: "s_milan_private",
+    });
+
+    const invRes = await jsonRequest(earl, "POST", "/api/v1/links/invites", {
+      mode: "talk",
+      expiresInMs: 60_000,
+    });
+    expect(invRes.status).toBe(201);
+    const inviteCode = (invRes.body as { inviteCode: string }).inviteCode;
+
+    const acceptRes = await jsonRequest(milan, "POST", "/api/v1/links/accept", { inviteCode });
+    expect(acceptRes.status).toBe(201);
+
+    await waitFor(async () =>
+      (await earl.manager.listLinks()).some(
+        (l) => l.node === "milan" && l.approvalState === "pending" && l.status === "connected",
+      ),
+    );
+
+    const approveRes = await jsonRequest(earl, "POST", "/api/v1/links/milan/approve");
+    expect(approveRes.status).toBe(200);
+
+    await waitFor(async () =>
+      (await milan.manager.listLinks()).some(
+        (l) => l.node === "earl" && l.approvalState === "approved" && l.status === "connected",
+      ),
+    );
+
+    // Before Milan grants any agent, Earl sees nothing from Milan.
+    expect((await canonicalMembers(earl.db)).filter((m) => m.name.endsWith("@milan"))).toHaveLength(0);
+
+    // Milan grants ONLY `a_milan_shared` to Earl.
+    const grantRes = await jsonRequest(milan, "POST", "/api/v1/links/earl/grants", {
+      subjectKind: "agent",
+      subjectId: "a_milan_shared",
+    });
+    expect(grantRes.status).toBe(201);
+
+    await waitFor(async () =>
+      (await canonicalMembers(earl.db)).some(
+        (m) => m.name === "claude-shared@milan" && m.presence === "online",
+      ),
+    );
+    const earlMembers = await canonicalMembers(earl.db);
+    expect(earlMembers.some((m) => m.name === "claude-private@milan")).toBe(false);
+  });
+
+  it("refuses node-name collisions with 409 node_name_conflict and suggested alias, keeping wildcard invites unconsumed", async () => {
+    const earl = await createTalkNode("earl", "Earl");
+    const sameAsEarl = await createTalkNode("earl", "Impostor");
+    const milan = await createTalkNode("milan", "Milan");
+    const secondMilan = await createTalkNode("milan", "Milan2");
+
+    // 1. Accepting an invite whose inviter node name equals local node name fails 409 node_name_conflict.
+    const inv1 = await jsonRequest(earl, "POST", "/api/v1/links/invites", {
+      mode: "talk",
+      expiresInMs: 60_000,
+    });
+    expect(inv1.status).toBe(201);
+    const inv1Code = (inv1.body as { inviteCode: string }).inviteCode;
+
+    const selfCollisionAccept = await jsonRequest(sameAsEarl, "POST", "/api/v1/links/accept", {
+      inviteCode: inv1Code,
+    });
+    expect(selfCollisionAccept.status).toBe(409);
+    expect(selfCollisionAccept.body).toMatchObject({
+      error: {
+        code: "node_name_conflict",
+        suggestedAlias: "earl-2",
+      },
+    });
+    expect(await sameAsEarl.manager.listLinks()).toHaveLength(0);
+
+    // 2. Wildcard invite dialed by a peer claiming host's own node name is refused (409) and stays unconsumed.
+    const rawToken = (inv1.body as { token: string }).token;
+    const wsSelfStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${earl.url.replace(/^http:/, "ws:")}${PEER_WS_PATH}`, {
+        headers: {
+          authorization: `Bearer ${rawToken}`,
+          "x-nexus-peer-node": "earl",
+        },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        resolve(res.statusCode ?? 0);
+        ws.close();
+      });
+      ws.once("open", () => {
+        ws.close();
+        reject(new Error("expected colliding node upgrade to fail"));
+      });
+      ws.once("error", () => {});
+    });
+    expect(wsSelfStatus).toBe(409);
+    const inv1List = await earl.manager.listInvites();
+    expect(inv1List.find((i) => i.inviteId === (inv1.body as { invite: { inviteId: string } }).invite.inviteId)?.status).toBe("active");
+
+    // Invite is still usable by a non-colliding node `milan`.
+    const milanAccept = await jsonRequest(milan, "POST", "/api/v1/links/accept", {
+      inviteCode: inv1Code,
+    });
+    expect(milanAccept.status).toBe(201);
+    await waitFor(async () =>
+      (await earl.manager.listLinks()).some((l) => l.node === "milan" && l.status === "connected"),
+    );
+
+    // 3. Accepting/adding a link to a node name that already has a link fails 409 node_name_conflict.
+    const dupAdd = await jsonRequest(milan, "POST", "/api/v1/links", {
+      node: "earl",
+      url: "http://127.0.0.1:49999",
+      token: "nxlink_duplicate_test_token_123456",
+      mode: "talk",
+    });
+    expect(dupAdd.status).toBe(409);
+    expect(dupAdd.body).toMatchObject({
+      error: {
+        code: "node_name_conflict",
+        suggestedAlias: "earl-2",
+      },
+    });
+
+    // 4. Another node claiming existing linked node `milan` on a fresh wildcard invite is refused (409) and keeps invite unconsumed.
+    const inv2 = await jsonRequest(earl, "POST", "/api/v1/links/invites", {
+      mode: "talk",
+      expiresInMs: 60_000,
+    });
+    expect(inv2.status).toBe(201);
+    const inv2Token = (inv2.body as { token: string }).token;
+    const inv2Id = (inv2.body as { invite: { inviteId: string } }).invite.inviteId;
+
+    const wsDupStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${earl.url.replace(/^http:/, "ws:")}${PEER_WS_PATH}`, {
+        headers: {
+          authorization: `Bearer ${inv2Token}`,
+          "x-nexus-peer-node": secondMilan.manager.localNodeName,
+        },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        resolve(res.statusCode ?? 0);
+        ws.close();
+      });
+      ws.once("open", () => {
+        ws.close();
+        reject(new Error("expected duplicate node upgrade to fail"));
+      });
+      ws.once("error", () => {});
+    });
+    expect(wsDupStatus).toBe(409);
+    expect((await earl.manager.listInvites()).find((i) => i.inviteId === inv2Id)?.status).toBe("active");
+  });
+
+  it("interleaving control: concurrent accept/add, inbound create, and invite consumption allow exactly one winner without overwriting identity or grants", async () => {
+    const hostA = await createTalkNode("earl", "EarlA");
+    const hostB = await createTalkNode("earl", "EarlB");
+    await seedLocalAgent(hostA.db, hostA.bus, {
+      agentId: "a_hostA_1",
+      name: "alpha",
+      sessionId: "s_hostA_1",
+    });
+
+    const invA = await jsonRequest(hostA, "POST", "/api/v1/links/invites", {
+      mode: "talk",
+      expiresInMs: 60_000,
+    });
+    const invB = await jsonRequest(hostB, "POST", "/api/v1/links/invites", {
+      mode: "talk",
+      expiresInMs: 60_000,
+    });
+    expect(invA.status).toBe(201);
+    expect(invB.status).toBe(201);
+    const codeA = (invA.body as { inviteCode: string }).inviteCode;
+    const tokenA = (invA.body as { token: string }).token;
+    const codeB = (invB.body as { inviteCode: string }).inviteCode;
+    const tokenB = (invB.body as { token: string }).token;
+
+    // 1. Outbound accept/add interleaving: hold two creates AFTER both pass getPeerLink absence check.
+    const rawFolder = await mkdtemp(join(tmpdir(), "nexus-talk-race-milan-"));
+    const rawDb = await createGatewayStore({ url: pathToFileURL(join(rawFolder, "race.sqlite")).href });
+    const bus = new GatewayChangeBus();
+    let heldWrites = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    let interceptActive = true;
+    const racedDb = new Proxy(rawDb, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (mode?: "write" | "read" | "deferred") => {
+            if (interceptActive && mode === "write") {
+              heldWrites += 1;
+              if (heldWrites === 2) {
+                releaseBarrier();
+              }
+              await barrier;
+            }
+            return target.transaction(mode);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const raceManager = new PeerLinkManager({
+      db: () => racedDb,
+      changeBus: bus,
+      localNodeName: "milan",
+      localOwnerName: () => "Milan",
+      allowTalkMode: true,
+    });
+
+    try {
+      const [resA, resB] = await Promise.allSettled([
+        raceManager.acceptInvite({ inviteCode: codeA }),
+        raceManager.acceptInvite({ inviteCode: codeB }),
+      ]);
+      interceptActive = false;
+
+      const fulfilled = [resA, resB].filter(
+        (r): r is PromiseFulfilledResult<{ link: Awaited<ReturnType<PeerLinkManager["acceptInvite"]>>["link"] }> =>
+          r.status === "fulfilled",
+      );
+      const rejected = [resA, resB].filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]!.reason).toMatchObject({
+        code: "node_name_conflict",
+        status: 409,
+        extra: {
+          conflictingNode: "earl",
+          reason: "existing_link",
+          suggestedAlias: "earl-2",
+        },
+      });
+
+      const winnerIsA = resA.status === "fulfilled";
+      const winnerUrl = winnerIsA ? hostA.url : hostB.url;
+      const winnerToken = winnerIsA ? tokenA : tokenB;
+      const winnerLink = fulfilled[0]!.value.link;
+      expect(winnerLink.node).toBe("earl");
+      expect(winnerLink.generation).toBe(1);
+      expect(winnerLink.url).toBe(winnerUrl);
+
+      const secretsBefore = await listPeerLinkSecrets(rawDb);
+      expect(secretsBefore).toHaveLength(1);
+      expect(secretsBefore[0]).toMatchObject({
+        node: "earl",
+        url: winnerUrl,
+        generation: 1,
+        tokenHash: hashPeerToken(winnerToken),
+        tokenSecret: winnerToken,
+      });
+
+      // Attach a grant + shared thread to the winning link, then issue another conflicting add/create.
+      await upsertPeerGrant(rawDb, {
+        node: "earl",
+        subjectKind: "agent",
+        subjectId: "a_winner_only",
+        capabilities: ["dm", "session.read"],
+      });
+      await rawDb.execute({
+        sql: `INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
+              VALUES (?, ?, ?, NULL, NULL, ?)`,
+        args: ["winner-thread", "earl", "th_winner_1", Date.now()],
+      });
+
+      await expect(
+        raceManager.addOutboundLink("earl", "http://127.0.0.1:49998", "nxlink_impostor_overwrite_123456", "talk"),
+      ).rejects.toMatchObject({
+        code: "node_name_conflict",
+        status: 409,
+        extra: { suggestedAlias: "earl-2" },
+      });
+
+      const secretsAfter = await listPeerLinkSecrets(rawDb);
+      expect(secretsAfter).toEqual(secretsBefore);
+      expect(await listPeerGrants(rawDb, "earl")).toHaveLength(1);
+      expect(await getPeerGrant(rawDb, "earl", "agent", "a_winner_only")).toMatchObject({
+        subjectId: "a_winner_only",
+        revokedAt: undefined,
+      });
+      expect(await getPeerSharedThread(rawDb, "winner-thread", "earl")).toMatchObject({
+        threadId: "th_winner_1",
+      });
+
+      // 2. Concurrent createInboundLink race on a fresh name: one wins, one gets 409.
+      heldWrites = 0;
+      let releaseInbound!: () => void;
+      const inboundBarrier = new Promise<void>((resolve) => {
+        releaseInbound = resolve;
+      });
+      const inboundRacedDb = new Proxy(rawDb, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (mode?: "write" | "read" | "deferred") => {
+              if (mode === "write") {
+                heldWrites += 1;
+                if (heldWrites === 2) {
+                  releaseInbound();
+                }
+                await inboundBarrier;
+              }
+              return target.transaction(mode);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const inboundRaceManager = new PeerLinkManager({
+        db: () => inboundRacedDb,
+        changeBus: bus,
+        localNodeName: "milan",
+        localOwnerName: () => "Milan",
+        allowTalkMode: true,
+      });
+      const [inA, inB] = await Promise.allSettled([
+        inboundRaceManager.createInboundLink("peer-in", "nxlink_inbound_winner_a_123456", "talk"),
+        inboundRaceManager.createInboundLink("peer-in", "nxlink_inbound_loser_b_123456", "talk"),
+      ]);
+      await inboundRaceManager.stop();
+      const inWon = [inA, inB].filter((r) => r.status === "fulfilled");
+      const inLost = [inA, inB].filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(inWon).toHaveLength(1);
+      expect(inLost).toHaveLength(1);
+      expect(inLost[0]!.reason).toMatchObject({
+        code: "node_name_conflict",
+        status: 409,
+        extra: { conflictingNode: "peer-in", reason: "existing_link", suggestedAlias: "peer-in-2" },
+      });
+      const persistedInbound = await getPeerLink(rawDb, "peer-in");
+      expect(persistedInbound?.generation).toBe(1);
+
+      // 3. Concurrent consumeInboundPeerInvite claiming the same node across two invites:
+      //    one consumes + creates link + grants, the other fails PeerNodeNameConflictError and rolls back its invite.
+      await seedLocalAgent(rawDb, bus, {
+        agentId: "a_local_1",
+        name: "local-agent",
+        sessionId: "s_local_1",
+      });
+      const inv1 = await createPeerInvite(rawDb, {
+        node: "*",
+        mode: "talk",
+        grants: [{ subjectKind: "agent", subjectId: "a_local_1", capabilities: ["dm"] }],
+      });
+      const inv2 = await createPeerInvite(rawDb, {
+        node: "*",
+        mode: "talk",
+        grants: [{ subjectKind: "agent", subjectId: "a_local_1", capabilities: ["dm", "session.read"] }],
+      });
+      const [c1, c2] = await Promise.allSettled([
+        consumeInboundPeerInvite(rawDb, inv1.token, "claim-race", Date.now(), "milan"),
+        consumeInboundPeerInvite(rawDb, inv2.token, "claim-race", Date.now(), "milan"),
+      ]);
+      const cWon = [c1, c2].filter((r) => r.status === "fulfilled");
+      const cLost = [c1, c2].filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(cWon).toHaveLength(1);
+      expect(cLost).toHaveLength(1);
+      expect(cLost[0]!.reason).toBeInstanceOf(PeerNodeNameConflictError);
+      expect((cLost[0]!.reason as PeerNodeNameConflictError).suggestedAlias).toBe("claim-race-2");
+      const claimRow = await getPeerLink(rawDb, "claim-race");
+      expect(claimRow?.generation).toBe(1);
+      const claimGrant = await getPeerGrant(rawDb, "claim-race", "agent", "a_local_1");
+      expect(claimGrant?.capabilities).toEqual(c1.status === "fulfilled" ? ["dm"] : ["dm", "session.read"]);
+      const invitesAfter = await listPeerInvites(rawDb);
+      const loserInviteId = c1.status === "fulfilled" ? inv2.invite.inviteId : inv1.invite.inviteId;
+      expect(invitesAfter.find((i) => i.inviteId === loserInviteId)?.consumedAt).toBeUndefined();
+    } finally {
+      await raceManager.stop();
+      rawDb.close();
+      await rm(rawFolder, { recursive: true, force: true });
+    }
   });
 });
