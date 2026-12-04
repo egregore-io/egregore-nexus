@@ -24,6 +24,16 @@ use sha2::{Digest, Sha256};
 
 use crate::lifecycle_process;
 
+mod readiness;
+mod service_repair;
+pub use readiness::wait_for_daemon_ready;
+pub use service_repair::{
+    installed_service_definition_needs_refresh, repair_installed_service_definition,
+    repair_installed_service_definition_for_upgrade,
+};
+
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[cfg(target_os = "linux")]
 mod linux_stop;
 
@@ -37,8 +47,6 @@ const OPERATOR_ONLY: &str = "daemon supervision is operator-only";
 const SHUTDOWN_ATTRIBUTION: &str = "daemon-shutdown-request.json";
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
 const FORCE_STOP_GRACE: Duration = Duration::from_secs(10);
-const SERVICE_START_GRACE: Duration = Duration::from_secs(5);
-const SERVICE_STABILITY_GRACE: Duration = Duration::from_millis(500);
 const SERVICE_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 // Cold Windows PowerShell + CIM registration can exceed the ordinary query budget.
 #[cfg(windows)]
@@ -255,6 +263,7 @@ async fn start_with_announcement(args: StartArgs, announce: bool) -> Result<(), 
     let binary = args.binary.unwrap_or(current_exe()?);
     let supervisor = select_control_supervisor(&paths, binary);
     supervisor.start()?;
+    wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await?;
     let status = collect_status().await;
     let pid = status
         .pid
@@ -276,7 +285,7 @@ async fn start_with_announcement(args: StartArgs, announce: bool) -> Result<(), 
 pub async fn ensure_running() -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("gateway-start")?;
     if dependency_running() {
-        return Ok(());
+        return wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await;
     }
     start_with_announcement(
         StartArgs {
@@ -286,6 +295,20 @@ pub async fn ensure_running() -> Result<(), LifecycleError> {
         false,
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn ensure_unmanaged_daemon_ready() -> Result<(), LifecycleError> {
+    ensure_operator_supervision_for("start")?;
+    let paths = DaemonPaths::resolve();
+    if !dependency_running() {
+        SelfDaemonSupervisor {
+            paths: paths.clone(),
+            binary: current_exe()?,
+        }
+        .start()?;
+    }
+    readiness::wait_for_daemon_ready_paths(&paths, None, DAEMON_READY_TIMEOUT).await
 }
 
 /// Cheap process-only daemon dependency probe used by gateway lifecycle status.
@@ -306,6 +329,56 @@ pub async fn restart_after_update(binary: PathBuf) -> Result<(), LifecycleError>
     .await
 }
 
+/// Retains loaded systemd stop-safety evidence and any temporary safe-stop override across
+/// the whole upgrade sequence. Acquire before stopping dependent services, then retain through
+/// daemon/Gateway readiness and durable completion. It does not stop or restart any service.
+#[must_use = "retain the upgrade restart guard through dependent restoration and completion"]
+pub struct UpgradeRestartGuard {
+    #[cfg(target_os = "linux")]
+    _systemd_stop: Option<SystemdSafeStopGuard>,
+    _private: (),
+}
+
+/// Check the existing operator boundary and installed Linux supervisor's safe-stop discipline.
+/// Other supervisors need no systemd override and return an opaque no-op guard.
+pub fn acquire_upgrade_restart_guard(
+    binary: PathBuf,
+) -> Result<UpgradeRestartGuard, LifecycleError> {
+    ensure_operator_supervision_for("restart")?;
+    #[cfg(target_os = "linux")]
+    {
+        let paths = DaemonPaths::resolve();
+        let supervisor = select_control_supervisor(&paths, binary);
+        let guard = if supervisor.kind_label() == "systemd" {
+            SystemdSafeStopGuard::apply_if_legacy_unit()?
+        } else {
+            None
+        };
+        Ok(UpgradeRestartGuard {
+            _systemd_stop: guard,
+            _private: (),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = binary;
+        Ok(UpgradeRestartGuard { _private: () })
+    }
+}
+
+/// Replace the daemon during first-command upgrade repair without contaminating command stdout.
+/// Uses the same operator checks, shutdown attribution, supervisor and native readiness gate.
+pub async fn restart_for_upgrade(binary: PathBuf) -> Result<(), LifecycleError> {
+    restart_with_announcement(
+        RestartArgs {
+            binary: Some(binary),
+            force: false,
+        },
+        false,
+    )
+    .await
+}
+
 /// Ensure the native per-user daemon service exists and is healthy for a dependent facet.
 pub async fn ensure_service_installed() -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("install")?;
@@ -320,13 +393,8 @@ pub async fn ensure_service_installed() -> Result<(), LifecycleError> {
     }
     if !dependency_running() {
         supervisor.start()?;
-        if !wait_until_running(&paths.pid_file, SERVICE_START_GRACE) {
-            return Err(LifecycleError::Command(
-                "nexus daemon service did not become healthy".into(),
-            ));
-        }
     }
-    Ok(())
+    wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await
 }
 
 /// Whether the native per-user daemon service definition is installed.
@@ -369,18 +437,36 @@ async fn stop(args: StopArgs) -> Result<(), LifecycleError> {
 }
 
 async fn restart(args: RestartArgs) -> Result<(), LifecycleError> {
+    restart_with_announcement(args, true).await
+}
+
+async fn restart_with_announcement(
+    args: RestartArgs,
+    announce: bool,
+) -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("restart")?;
     let paths = DaemonPaths::resolve();
     fs::create_dir_all(&paths.home)?;
     write_shutdown_attribution(&paths, "restart")?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let supervisor = select_control_supervisor(&paths, binary);
+    // Automatic upgrade replacement must retain the installation path's child-survival
+    // discipline. Keep any temporary safe-stop override alive through restart and readiness.
+    #[cfg(target_os = "linux")]
+    let _safe_stop_guard = if !announce && supervisor.kind_label() == "systemd" {
+        SystemdSafeStopGuard::apply_if_legacy_unit()?
+    } else {
+        None
+    };
     supervisor.restart(args.force)?;
-    println!(
-        "nexus daemon restarted supervisor={} log={}",
-        supervisor.kind_label(),
-        paths.log_file.display()
-    );
+    wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await?;
+    if announce {
+        println!(
+            "nexus daemon restarted supervisor={} log={}",
+            supervisor.kind_label(),
+            paths.log_file.display()
+        );
+    }
     Ok(())
 }
 
@@ -424,12 +510,12 @@ async fn install_service_inner(
     }
     supervisor.install()?;
     supervisor.start()?;
-    if !wait_until_running(&paths.pid_file, SERVICE_START_GRACE) {
-        return Err(LifecycleError::Command(format!(
+    wait_for_daemon_ready(DAEMON_READY_TIMEOUT).await.map_err(|_| {
+        LifecycleError::Command(format!(
             "nexus daemon service was installed but did not become healthy ({0}); inspect `nexus daemon logs` and the {0} service manager",
             supervisor.kind_label()
-        )));
-    }
+        ))
+    })?;
     println!(
         "nexus daemon service installed and started ({})",
         supervisor.kind_label()
@@ -630,7 +716,11 @@ trait Supervisor {
     fn stop(&self, force: bool) -> Result<(), LifecycleError>;
     fn restart(&self, force: bool) -> Result<(), LifecycleError> {
         self.stop(force)?;
-        wait_until_down(&self.paths().pid_file, FORCE_STOP_GRACE);
+        if !wait_until_down(&self.paths().pid_file, FORCE_STOP_GRACE) {
+            return Err(LifecycleError::Command(
+                "existing daemon did not stop; refusing to start replacement".into(),
+            ));
+        }
         self.start()
     }
     fn logs_command(&self, _lines: usize, _follow: bool) -> Option<CommandSpec> {
@@ -1079,7 +1169,6 @@ impl Supervisor for WindowsTaskSupervisor {
     }
 }
 
-#[cfg(any(windows, test))]
 async fn wait_for_ready_probe<F, Fut>(timeout: Duration, mut probe: F) -> io::Result<()>
 where
     F: FnMut() -> Fut,
@@ -1122,20 +1211,12 @@ fn wait_for_windows_daemon_ready(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(wait_for_ready_probe(startup_timeout, || async {
-                let Ok(Some(pid)) = read_pid(&paths.pid_file) else {
-                    return false;
-                };
-                if expected_pid.is_some_and(|expected| expected != pid) || !process_alive(pid) {
-                    return false;
-                }
-                // Uses the boot-authenticated local IPC query; Gateway state, queue depth and
-                // dead letters are not startup gates. Recheck the same PID after the await.
-                let (.., error) = collect_store_status().await;
-                error.is_none()
-                    && read_pid(&paths.pid_file).ok().flatten() == Some(pid)
-                    && process_alive(pid)
-            }))
+            .block_on(readiness::wait_for_daemon_ready_paths(
+                &paths,
+                expected_pid,
+                startup_timeout,
+            ))
+            .map_err(io::Error::other)
     })
     .join()
     .map_err(|_| io::Error::other("daemon readiness thread failed"))??;
@@ -1875,23 +1956,6 @@ fn wait_until_down(path: &Path, timeout: Duration) -> bool {
     while start.elapsed() < timeout {
         if !read_pid(path).ok().flatten().is_some_and(process_alive) {
             return true;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
-fn wait_until_running(path: &Path, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
-    let mut stable_since = None;
-    while start.elapsed() < timeout {
-        if read_pid(path).ok().flatten().is_some_and(process_alive) {
-            let stable_since = stable_since.get_or_insert_with(std::time::Instant::now);
-            if stable_since.elapsed() >= SERVICE_STABILITY_GRACE {
-                return true;
-            }
-        } else {
-            stable_since = None;
         }
         thread::sleep(Duration::from_millis(100));
     }

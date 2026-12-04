@@ -48,6 +48,8 @@ pub enum LinkCmd {
         #[arg(value_name = "NEW")]
         label: String,
     },
+    /// Set roster visibility: all, none, or delimited agent names/IDs and existing admin groups.
+    Visibility { node: String, visibility: String },
     /// List peer invites created on the local Gateway.
     Invites,
     /// Revoke an unused peer invite by ID.
@@ -74,6 +76,9 @@ pub struct LinkInviteArgs {
     /// Public URL advertised inside the `nxinvite_` code.
     #[arg(long = "public-url")]
     pub public_url: Option<String>,
+    /// Roster visibility: all (default), none, or delimited agents/existing admin groups; resolved by the server.
+    #[arg(long)]
+    pub visibility: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -334,6 +339,20 @@ async fn run_with(
             );
             Ok((data, human))
         }
+        LinkCmd::Visibility { node, visibility } => {
+            let node = normalize_node(&node, "visibility")?;
+            let client = discover_gateway(home)?;
+            let path = format!("/api/v1/links/{}/visibility", encode_component(&node));
+            let data = client
+                .post_link_json(&path, &json!({ "visibility": visibility }))
+                .await
+                .map_err(LinkError::Http)?;
+            let human = format!(
+                "Updated peer visibility: {}",
+                format_link_summary(data.get("link"))
+            );
+            Ok((data, human))
+        }
         LinkCmd::Invites => {
             let client = discover_gateway(home)?;
             let data = client
@@ -442,6 +461,9 @@ async fn handle_invite(
     }
     if let Some(url) = public_url {
         body.insert("publicUrl".into(), Value::String(url));
+    }
+    if let Some(visibility) = args.visibility {
+        body.insert("visibility".into(), Value::String(visibility));
     }
     let body_value = Value::Object(body);
 
@@ -891,10 +913,20 @@ fn format_links_list(res: &Value) -> String {
         ],
         &rows,
     );
-    match header {
+    let mut output = match header {
         Some(h) => format!("{h}\n{table}"),
         None => table,
+    };
+    for link in links {
+        if let Some(error) = link
+            .get("lastError")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            output.push_str(&format!("\n{}: {error}", str_or(Some(link), "node", "-")));
+        }
     }
+    output
 }
 
 fn short_node_id(node_id: &str) -> String {

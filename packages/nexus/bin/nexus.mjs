@@ -1,13 +1,25 @@
 #!/usr/bin/env node
 
-import { dirname } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { setNpmLauncherContext } from "@egregore/nexus-cli/lib/install-context.mjs";
 
 const launcherPath = fileURLToPath(import.meta.url);
+const packageRoot = dirname(dirname(launcherPath));
+
+// Keep the user's PATH order and include the Node and user executable directories.
+const path = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+if (!path.includes(dirname(process.execPath))) path.push(dirname(process.execPath));
+if (process.platform !== "win32") {
+  const userBin = join(homedir(), ".local", "bin");
+  if (!path.includes(userBin)) path.push(userBin);
+  process.env.NEXUS_GATEWAY_BIN ||= join(packageRoot, "bin", "nexus-gateway.mjs");
+}
+process.env.PATH = path.join(delimiter);
 setNpmLauncherContext({
   packageName: "@egregore/nexus",
-  packageRoot: dirname(dirname(launcherPath)),
+  packageRoot,
   launcherPath,
 });
 await import("@egregore/nexus-cli/bin/nexus.mjs");

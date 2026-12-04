@@ -7,7 +7,7 @@ on:
       - main
       - ci/t955-nexus-0.2.0
       - ci/t955-t964-npm-0.2.1
-      - ci/nexus-0.2.2
+      - 'ci/nexus-*'
 
 permissions:
   contents: read
@@ -102,6 +102,12 @@ jobs:
           cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus-common --test node_identity
           cargo test --locked --manifest-path core/Cargo.toml -p nexus-store --test peer_caller --test command_intents
           cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus --test peer_delegated_ingress
+      - name: Verify managed npm service upgrade and daemon readiness
+        if: matrix.target == 'linux-x64-gnu'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml -p egregore-nexus \
+            --test daemon_readiness --test npm_upgrade_cli --test gateway_node_pin --test service_upgrade
       - name: Verify macOS native lifecycle and release contracts
         if: startsWith(matrix.target, 'darwin-')
         shell: bash
@@ -111,7 +117,7 @@ jobs:
           export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build-home"
           cargo test --locked --release --target "$RUST_TARGET" --manifest-path core/Cargo.toml \
             -p egregore-nexus --test daemon_service_install --test gateway_service \
-            --test webconsole_lifecycle --test cli_release_surface
+            --test webconsole_lifecycle --test cli_release_surface --test update_package_manager
       - name: Verify Windows local transport
         if: matrix.target == 'win32-x64-msvc'
         shell: bash
@@ -255,14 +261,15 @@ jobs:
             "./dist/npm/egregore-nexus-gateway-${VERSION}.tgz" \
             "./dist/npm/egregore-nexus-${VERSION}.tgz"
           dist/npm-global-smoke/bin/nexus daemon install --help
-          npm install --global --prefix dist/npm-path-smoke --foreground-scripts --no-audit --no-fund \
+          mkdir -p dist/npm-path-home
+          HOME="$PWD/dist/npm-path-home" SHELL=/bin/bash \
+            npm install --global --prefix dist/npm-path-smoke --foreground-scripts --no-audit --no-fund \
             "./dist/npm/egregore-nexus-cli-${VERSION}.tgz" \
             "./dist/npm/egregore-nexus-gateway-${VERSION}.tgz" \
             "./dist/npm/egregore-nexus-${VERSION}.tgz" >dist/npm-path-smoke.log
-          grep -Fq 'Nexus installed successfully, but its command directory is not on PATH' \
-            dist/npm-path-smoke.log
-          grep -Fq "$PWD/dist/npm-path-smoke/bin" dist/npm-path-smoke.log
-          dist/npm-path-smoke/bin/nexus daemon install --help
+          grep -Fq "Nexus added $PWD/dist/npm-path-smoke/bin to PATH for new terminals." dist/npm-path-smoke.log
+          HOME="$PWD/dist/npm-path-home" bash --noprofile --rcfile "$PWD/dist/npm-path-home/.bashrc" \
+            -ic 'test "$(command -v nexus)" = "$PWD/dist/npm-path-smoke/bin/nexus" && nexus daemon install --help'
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-npm
@@ -279,14 +286,16 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
+            node: 22.21.1
           - runner: macos-15-intel
             arch: x64
+            node: 24
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - uses: actions/download-artifact@v4
         with:
           name: nexus-npm
@@ -299,6 +308,18 @@ jobs:
           node scripts/nexus-macos-npm-install-smoke.mjs --mode candidate \
             --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
             --tarballs dist/npm --runtime launchd-e2e --output "dist/macos-candidate-${{ matrix.arch }}.json"
+      - name: Verify npm upgrade from 0.2.2 with an edited LaunchAgent and a custom npm prefix
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          node scripts/nexus-macos-npm-update-smoke.mjs dist/npm \
+            "$(tr -d '\r\n' < VERSION)" dist/macos-npm-upgrade-arm64.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: macos-npm-upgrade-arm64
+          path: dist/macos-npm-upgrade-arm64.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:

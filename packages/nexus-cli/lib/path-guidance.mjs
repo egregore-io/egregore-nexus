@@ -10,6 +10,7 @@ export function pathGuidance({
   pathValue = "",
   prefix,
   home,
+  profileConfigured = false,
   probeExecutable = defaultProbeExecutable,
   resolveRealpath = defaultResolveRealpath,
 }) {
@@ -28,7 +29,9 @@ export function pathGuidance({
 
   const sections = [];
   if (!onPath) {
-    sections.push(missingPathGuidance({ platform, shell, binDir, home }));
+    sections.push(profileConfigured
+      ? `Nexus added ${binDir} to PATH for new terminals. Open a new terminal to use it.`
+      : missingPathGuidance({ platform, shell, binDir, home }));
   }
 
   const shadowWarning = shadowedBinaryWarning({ binDir, onPath, preceding, trailing });

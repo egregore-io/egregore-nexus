@@ -2127,7 +2127,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
               "x-nexus-csrf": remoteLoginBody.csrfToken,
               "x-forwarded-for": "203.0.113.5",
             },
-            body: JSON.stringify({ token: "nxinvite_invalid" }),
+            body: JSON.stringify({ token: "nxinvite_invalid", linkProtocolVersion: 2 }),
           })),
       );
       expect(invitePreviewRes.status).toBe(400);

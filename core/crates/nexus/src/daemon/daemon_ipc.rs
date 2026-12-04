@@ -24,6 +24,8 @@ use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod peer_visibility_group;
+
 use crate::daemon::AppState;
 use crate::local_operator::{
     display_name as local_operator_display_name, LOCAL_OPERATOR_SESSION_ID,
@@ -710,6 +712,9 @@ async fn handle_query(
     method: String,
     params: Value,
 ) -> DaemonIpcResponse {
+    if method == "local.peerVisibility.resolveGroup" {
+        return peer_visibility_group::handle_query(state, request_id, caller, params).await;
+    }
     if method == "local.daemon.shutdown" {
         if !caller.as_ref().is_some_and(is_local_operator) {
             return failure(

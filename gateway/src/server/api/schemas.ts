@@ -788,6 +788,7 @@ export const peerInviteCreateSchema = z
       .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "node must be a valid lowercase slug")
       .optional(),
     mode: z.enum(["owner", "talk"]).optional(),
+    visibility: z.string().max(16_384).optional(),
     ownerName: z.string().trim().min(1).max(128).optional(),
     expiresInMs: z.number().int().min(1_000).max(7 * 24 * 60 * 60 * 1000).optional(),
     publicUrl: z.string().trim().min(1).optional(),
@@ -804,6 +805,7 @@ export const peerInvitePreviewSchema = z
 export const peerInviteInspectSchema = z
   .object({
     token: z.string().trim().min(1).max(512),
+    linkProtocolVersion: z.number().int().min(1).optional(),
   })
   .strict();
 
@@ -844,6 +846,12 @@ export const peerLinkRenameSchema = z
       .trim()
       .toLowerCase()
       .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "label must be a valid lowercase slug"),
+  })
+  .strict();
+
+export const peerLinkVisibilitySchema = z
+  .object({
+    visibility: z.string().max(16_384),
   })
   .strict();
 

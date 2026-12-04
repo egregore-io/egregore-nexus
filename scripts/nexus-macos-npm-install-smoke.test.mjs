@@ -179,7 +179,13 @@ test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', a
     if (!home) return installRun(command, argv, options);
     commands.push([command.split('/').at(-1), ...argv]);
     const plist = join(home, 'Library/LaunchAgents/io.egregore.nexus.daemon.plist');
+    const gatewayPlist = join(home, 'Library/LaunchAgents/io.egregore.nexus.gateway.plist');
+    const gatewayDefinition = `<key>ProgramArguments</key><array><string>${process.execPath}</string><string>${options.env.NEXUS_GATEWAY_BIN}</string></array>`;
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    if (command === '/usr/bin/plutil') {
+      assert.equal(fs.readFileSync(gatewayPlist, 'utf8'), gatewayDefinition);
+      return ok(process.execPath);
+    }
     if (command === '/bin/launchctl') {
       return running && argv[1].endsWith('.daemon')
         ? ok(`pid = ${pid}\n`)
@@ -198,8 +204,14 @@ test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', a
       if (argv[1] === 'stop') running = false;
       if (argv[1] === 'uninstall') fs.unlinkSync(plist);
     }
-    if (argv[0] === 'gateway' && argv[1] === 'start') {
-      fs.writeFileSync(join(home, 'gateway.json'), '{"url":"http://127.0.0.1:31928"}');
+    if (argv[0] === 'gateway') {
+      if (argv[1] === 'install') fs.writeFileSync(gatewayPlist, gatewayDefinition);
+      if (argv[1] === 'start') {
+        assert.equal(fs.readFileSync(gatewayPlist, 'utf8'), gatewayDefinition.replace(`<string>${process.execPath}</string>`, ''));
+        fs.writeFileSync(gatewayPlist, gatewayDefinition);
+        fs.writeFileSync(join(home, 'gateway.json'), '{"url":"http://127.0.0.1:31928"}');
+      }
+      if (argv[1] === 'uninstall') fs.unlinkSync(gatewayPlist);
     }
     if (argv[0]?.endsWith('/nexus-macos-echo-smoke.mjs')) {
       return ok('{"harness":"other","requestId":"m_request","replyId":"m_reply"}');
@@ -210,10 +222,13 @@ test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', a
   assert.equal(receipt.runtime.status, 'passed');
   assert.equal(receipt.runtime.launchd.installedPid, '401');
   assert.equal(receipt.runtime.launchd.startedPid, '402');
+  assert.equal(receipt.runtime.launchd.gatewayNode, process.execPath);
+  assert.equal(receipt.runtime.launchd.legacyGatewayDefinitionUpgraded, true);
   assert.deepEqual(receipt.runtime.echo, { harness: 'other', requestId: 'm_request', replyId: 'm_reply' });
   assert.deepEqual(commands.filter(([command]) => command === 'nexus'), [
     ['nexus', 'daemon', 'install'], ['nexus', 'daemon', 'stop'], ['nexus', 'daemon', 'start'],
-    ['nexus', 'gateway', 'start'], ['nexus', 'gateway', 'stop', '--force'],
+    ['nexus', 'gateway', 'install'], ['nexus', 'gateway', 'stop'], ['nexus', 'gateway', 'start'],
+    ['nexus', 'gateway', 'stop', '--force'], ['nexus', 'gateway', 'uninstall'],
     ['nexus', 'daemon', 'stop'], ['nexus', 'daemon', 'uninstall'],
   ]);
   assert.equal(running, false);

@@ -680,11 +680,7 @@ export class PeerBusBridge {
         // retarget a stale ID onto a same-name replacement). Refuse remote-qualified names
         // immediately, and let local-only IDs fall through to exact local ID resolution.
         if (pinnedLink || (qualified && qualified.node !== this.manager.localNodeName)) {
-          throw new PeerLinkError(
-            "dm_target_not_found",
-            `remote agentId ${effectiveRequest.to.agentId} was not found; refusing name fallback`,
-            404,
-          );
+          throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
         }
         return null;
       }
@@ -757,11 +753,7 @@ export class PeerBusBridge {
     }
     if (!pinnedTargetAgentId) {
       if (cleanIdempotencyKey) {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM ${target.qualifiedName} lacks a projected exact agent identity; cannot bind idempotent delivery`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       }
     }
 
@@ -1462,18 +1454,31 @@ export class PeerBusBridge {
     throw new PeerLinkError("bad_request", "bus.thread.share action must be share or unshare", 400);
   }
 
+  /** True only when this node's own approved, current-generation Talk link to the caller is outbound. */
+  private async isTalkHostCaller(ctx: PeerLinkRequestContext): Promise<boolean> {
+    const link = await getPeerLink(await this.getDb(), ctx.peerNode);
+    return Boolean(link && link.mode === "talk" && link.direction === "outbound"
+      && link.approvalState === "approved" && link.generation === ctx.linkGeneration);
+  }
+
   private async handleInboundThreadMemberRpc(
     rawParams: unknown,
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; thread: string; threadId?: string; member: string; shared: boolean }> {
-    if (ctx.linkMode !== "owner") {
+    const params = asPlainObject(rawParams);
+    // T-1000: on a Talk link this node DIALED (outbound), the caller is the host it joined. The
+    // host may add this node's agents to a host thread; consent still goes through the same
+    // materialize/verify path as a host-offered share. An invitee (the host's inbound side) still
+    // cannot modify host membership, and removal stays owner-only.
+    const talkHostAdd = ctx.linkMode === "talk" && params?.action === "add"
+      && await this.isTalkHostCaller(ctx);
+    if (ctx.linkMode !== "owner" && !talkHostAdd) {
       throw new PeerLinkError(
         "forbidden",
         `peer ${ctx.peerNode} requires an owner link to modify thread membership`,
         403,
       );
     }
-    const params = asPlainObject(rawParams);
     if (!params) {
       throw new PeerLinkError("bad_request", "bus.thread.member params must be an object", 400);
     }
@@ -1497,7 +1502,7 @@ export class PeerBusBridge {
     if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved") {
       throw new PeerLinkError("forbidden", "peer link is not approved or no longer active", 403);
     }
-    const canManage = await isPeerAuthorizedForThread(db, {
+    const canManage = talkHostAdd || await isPeerAuthorizedForThread(db, {
       peerNode: ctx.peerNode,
       threadName: thread,
       capability: "thread.manage",
@@ -2006,11 +2011,7 @@ export class PeerBusBridge {
         );
       }
       if (!input.to || !this.matchesLocalOperatorName(input.to)) {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM operator recipient not found on ${this.manager.localNodeName}: ${input.to ?? ""}`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       }
       dmTarget = {
         kind: "operator",
@@ -2021,11 +2022,7 @@ export class PeerBusBridge {
 
       if (resolvedTarget.found) {
         if (input.toAgentId && resolvedTarget.agentId !== input.toAgentId) {
-          throw new PeerLinkError(
-            "dm_target_not_found",
-            `remote DM recipient agentId mismatch on ${this.manager.localNodeName}`,
-            404,
-          );
+          throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
         }
         dmTarget = {
           kind: "agent",
@@ -2033,23 +2030,19 @@ export class PeerBusBridge {
           name: resolvedTarget.name,
         };
       } else if (input.toAgentId) {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM agent recipient not found on ${this.manager.localNodeName}: ${input.toAgentId}`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       } else if (input.to && this.matchesLocalOperatorName(input.to)) {
         dmTarget = {
           kind: "operator",
           name: this.localOperatorName(),
         };
       } else {
-        throw new PeerLinkError(
-          "dm_target_not_found",
-          `remote DM recipient not found on ${this.manager.localNodeName}: ${input.to}`,
-          404,
-        );
+        throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
       }
+    }
+
+    if (dmTarget.kind === "agent" && !await this.manager.isAgentVisibleToPeer(ctx.peerNode, dmTarget.agentId)) {
+      throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
     }
 
     const linkNamespace = link.linkId;
@@ -2093,11 +2086,7 @@ export class PeerBusBridge {
         } catch (error) {
           // Exact agent target NEVER falls back to operator/human DM on not-found!
           if (isNotFoundError(error)) {
-            throw new PeerLinkError(
-              "dm_target_not_found",
-              `remote DM agent recipient not found on ${this.manager.localNodeName}: ${dmTarget.agentId}`,
-              404,
-            );
+            throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
           }
           throw error;
         }

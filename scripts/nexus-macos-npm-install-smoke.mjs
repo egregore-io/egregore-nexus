@@ -179,6 +179,7 @@ function smokeRuntime(io, command, env, wrapper, native, receipt, mode) {
   const domain = `gui/${process.getuid?.()}`;
   const target = `${domain}/${DAEMON_LABEL}`;
   const plist = join(home, 'Library', 'LaunchAgents', `${DAEMON_LABEL}.plist`);
+  const gatewayPlist = join(home, 'Library', 'LaunchAgents', 'io.egregore.nexus.gateway.plist');
   const errors = [];
   let daemonAttempted = false;
   let gatewayAttempted = false;
@@ -210,7 +211,29 @@ function smokeRuntime(io, command, env, wrapper, native, receipt, mode) {
       invoke(wrapper, ['daemon', 'start']);
     }
     gatewayAttempted = true;
-    invoke(wrapper, ['gateway', 'start']);
+    if (launchd) {
+      invoke(wrapper, ['gateway', 'install']);
+      const node = invoke('/usr/bin/plutil', ['-extract', 'ProgramArguments.0', 'raw', gatewayPlist]).stdout.trim();
+      if (!isAbsolute(node) || io.realpathSync(node) !== io.realpathSync(receipt.host.nodeExecutable)) {
+        throw new Error('Gateway LaunchAgent must run the absolute Node executable used to install it');
+      }
+      const definition = io.readFileSync(gatewayPlist, 'utf8');
+      const legacy = definition.replace(
+        /(<key>ProgramArguments<\/key><array>)<string>[^<]+<\/string>(<string>[^<]+<\/string><\/array>)/,
+        '$1$2',
+      );
+      if (legacy === definition) throw new Error('Gateway LaunchAgent must put its npm launcher after Node');
+      invoke(wrapper, ['gateway', 'stop']);
+      io.writeFileSync(gatewayPlist, legacy);
+      invoke(wrapper, ['gateway', 'start']);
+      if (io.readFileSync(gatewayPlist, 'utf8') !== definition) {
+        throw new Error('Gateway start did not upgrade the old npm LaunchAgent to the absolute Node path');
+      }
+      receipt.runtime.launchd.gatewayNode = node;
+      receipt.runtime.launchd.legacyGatewayDefinitionUpgraded = true;
+    } else {
+      invoke(wrapper, ['gateway', 'start']);
+    }
     const { url } = readJSON(io, join(home, 'gateway.json'));
     if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(url)) {
       throw new Error('Gateway discovery did not report a loopback address');
@@ -229,6 +252,7 @@ function smokeRuntime(io, command, env, wrapper, native, receipt, mode) {
     for (const service of services) {
       try {
         invoke(wrapper, [service, 'stop', '--force']);
+        if (launchd) invoke(wrapper, ['gateway', 'uninstall']);
       } catch (error) {
         errors.push(error.message);
       }

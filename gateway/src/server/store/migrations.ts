@@ -57,6 +57,8 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     owner_name TEXT,
     fingerprint TEXT,
     generation INTEGER NOT NULL DEFAULT 1,
+    protocol_version INTEGER DEFAULT 1,
+    visibility_json TEXT DEFAULT '{"mode":"all","agentIds":[]}',
     token_hash TEXT NOT NULL,
     token_secret TEXT,
     status TEXT NOT NULL DEFAULT 'disconnected',
@@ -150,6 +152,8 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     consumed_at INTEGER,
     revoked_at INTEGER,
     grants_json TEXT,
+    protocol_version INTEGER DEFAULT 1,
+    visibility_json TEXT DEFAULT '{"mode":"all","agentIds":[]}',
     created_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS peer_relay_members (
@@ -1285,6 +1289,8 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_links", "owner_name", "TEXT"],
     ["peer_links", "fingerprint", "TEXT"],
     ["peer_links", "generation", "INTEGER NOT NULL DEFAULT 1"],
+    ["peer_links", "protocol_version", "INTEGER DEFAULT 1"],
+    ["peer_links", "visibility_json", `TEXT DEFAULT '{"mode":"all","agentIds":[]}'`],
     ["peer_links", "roster_synced", "INTEGER NOT NULL DEFAULT 0"],
     ["peer_links", "roster_revision", "INTEGER NOT NULL DEFAULT 0"],
     ["peer_links", "remote_node_id", "TEXT"],
@@ -1296,6 +1302,8 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_shared_threads", "unshared_at", "INTEGER"],
     ["peer_grants", "thread_id", "TEXT"],
     ["peer_invites", "owner_name", "TEXT"],
+    ["peer_invites", "protocol_version", "INTEGER DEFAULT 1"],
+    ["peer_invites", "visibility_json", `TEXT DEFAULT '{"mode":"all","agentIds":[]}'`],
   ];
   for (const [table, column, ddl] of additiveColumns) {
     if (!(await columnExists(db, table, column))) {
@@ -1314,6 +1322,8 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
         "owner_name",
         "fingerprint",
         "generation",
+        "protocol_version",
+        "visibility_json",
         "token_hash",
         "status",
         "roster_synced",
@@ -1368,7 +1378,7 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
       ],
     ],
     ["peer_grants", ["node_name", "subject_kind", "subject_id", "thread_id", "capabilities_json", "created_at"]],
-    ["peer_invites", ["invite_id", "node_name", "mode", "token_hash", "expires_at", "created_at"]],
+    ["peer_invites", ["invite_id", "node_name", "mode", "token_hash", "expires_at", "created_at", "protocol_version", "visibility_json"]],
     ["peer_relay_members", ["member_id", "label", "token_hash", "created_at", "revoked_at"]],
     ["peer_relay_state", ["id", "slot_id", "created_at"]],
   ];

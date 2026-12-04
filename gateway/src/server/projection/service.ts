@@ -36,6 +36,7 @@ const DEFAULT_RETRY_INITIAL_DELAY_MS = 250;
 const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
 const DEFAULT_MAX_PENDING_FRAMES = 256;
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
+const DAEMON_ENDPOINT_RETRY_MS = 250;
 
 export interface GatewayProjectionStatus {
   status: "ok" | "degraded";
@@ -627,6 +628,7 @@ function addKey(keys: string[], prefix: string, value: unknown): void {
 
 let processService: Promise<GatewayProjectionService | undefined> | undefined;
 let activeService: GatewayProjectionService | undefined;
+let endpointRetryTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Read-only status for the process-local projection consumer, if started. */
 export function gatewayProjectionStatus(): GatewayProjectionStatus | undefined {
@@ -638,15 +640,37 @@ export async function reconcileGatewayProjectionMembers(): Promise<void> {
   await activeService?.reconcileMembersNow();
 }
 
-/** Start the process singleton when the local daemon stream endpoint is installed. */
+/** Attach the process projection once the daemon publishes its stream endpoint. */
 export function startGatewayProjectionService(
   options: GatewayProjectionServiceOptions = {},
 ): Promise<GatewayProjectionService | undefined> {
-  processService ??= startProcessService(options);
+  if (processService) return processService;
+  if (endpointRetryTimer) return Promise.resolve(undefined);
+  const connection = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
+  if (!connection) {
+    // A Gateway can be healthy before the daemon is started. Keep its single
+    // owner waiting for the manifest rather than caching an absent projection.
+    endpointRetryTimer = setTimeout(() => {
+      endpointRetryTimer = undefined;
+      void startGatewayProjectionService(options).catch((error) => {
+        const diagnostic = formatErrorForLog(error, {
+          component: "projection",
+          operation: "late-start",
+          fallbackClass: "projection_error",
+        });
+        process.stderr.write(`[gateway:projection] startup error: ${diagnostic}\n`);
+      });
+    }, DAEMON_ENDPOINT_RETRY_MS);
+    endpointRetryTimer.unref?.();
+    return Promise.resolve(undefined);
+  }
+  processService = startProcessService(options, connection);
   return processService;
 }
 
 export async function stopGatewayProjectionService(): Promise<void> {
+  clearTimeout(endpointRetryTimer);
+  endpointRetryTimer = undefined;
   const service = await processService;
   processService = undefined;
   activeService = undefined;
@@ -655,11 +679,13 @@ export async function stopGatewayProjectionService(): Promise<void> {
 
 async function startProcessService(
   options: GatewayProjectionServiceOptions,
+  connection: DaemonPushConnection,
 ): Promise<GatewayProjectionService | undefined> {
-  const connection = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
   if (!connection?.subscribeProjections || !connection.ackProjection) return undefined;
   const projectionConnection: GatewayProjectionConnection = {
-    ready: connection.ready,
+    // A stale socket can fail the first handshake while the shared connector
+    // is already retrying. Keep the projection subscribed for the next replay.
+    ready: connection.ready.catch(() => undefined),
     subscribeProjections: (handlers) => connection.subscribeProjections!(handlers),
     ackProjection: (ack) => connection.ackProjection!(ack),
     resyncProjections: () => connection.resyncProjections?.(),

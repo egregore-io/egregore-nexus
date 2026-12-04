@@ -1,6 +1,20 @@
 import { z } from "zod";
 
 export const PEER_PROTOCOL_VERSION = 1;
+// Keep the v1 envelope readable by older peers so they can receive an actionable refusal.
+// Link compatibility is a separate floor, introduced with Nexus 0.2.3.
+export const LINK_PROTOCOL_VERSION = 2;
+export const MIN_LINK_PROTOCOL_VERSION = 2;
+export const LINK_PROTOCOL_UPDATE_MESSAGE = "peer runs Nexus 0.2.2 or older: update to 0.2.3 and re-link";
+export const LINK_PROTOCOL_CLOSE_REASON = "Nexus 0.2.2 or older is unsupported: update to 0.2.3 and re-link";
+
+export function isCompatibleLinkProtocol(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= MIN_LINK_PROTOCOL_VERSION;
+}
+
+export function linkProtocolCompatibilityError(value: unknown): string | null {
+  return isCompatibleLinkProtocol(value) ? null : LINK_PROTOCOL_UPDATE_MESSAGE;
+}
 export const PEER_WS_PATH = "/api/v1/peer/ws";
 export const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
 export const PEER_RELAY_REDACTED_FRAGMENT = "#…";
@@ -15,6 +29,9 @@ const peerNodeUuidSchema = z
   .trim()
   .regex(PEER_NODE_UUID_REGEX)
   .transform((value) => value.toLowerCase());
+
+// Missing/legacy declarations must remain parseable; admission enforces the floor separately.
+const linkProtocolVersionSchema = z.number().int().min(1).optional();
 
 export type PeerCapability = "roster" | "session-proxy" | "bus";
 export type PeerLinkMode = "owner" | "talk";
@@ -79,6 +96,7 @@ export type PeerCallerContext = z.infer<typeof peerCallerContextSchema>;
 
 export const peerInvitePayloadSchema = z.object({
   v: z.literal(PEER_PROTOCOL_VERSION),
+  linkProtocolVersion: linkProtocolVersionSchema,
   node: z.string().regex(PEER_NODE_NAME_REGEX),
   nodeId: peerNodeUuidSchema.optional(),
   url: z.string().min(1).max(2048),
@@ -141,6 +159,7 @@ export type PeerAgentSnapshot = z.infer<typeof peerAgentSnapshotSchema>;
 const peerHelloFrameSchema = z.object({
   t: z.literal("peer.hello"),
   version: z.literal(PEER_PROTOCOL_VERSION),
+  linkProtocolVersion: linkProtocolVersionSchema,
   node: z.string().regex(PEER_NODE_NAME_REGEX),
   nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
@@ -151,6 +170,7 @@ const peerHelloFrameSchema = z.object({
 const peerWelcomeFrameSchema = z.object({
   t: z.literal("peer.welcome"),
   version: z.literal(PEER_PROTOCOL_VERSION),
+  linkProtocolVersion: linkProtocolVersionSchema,
   node: z.string().regex(PEER_NODE_NAME_REGEX),
   nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
@@ -248,6 +268,7 @@ export type PeerFrame = z.infer<typeof peerFrameSchema>;
 
 export const peerAuthFrameSchema = z.object({
   t: z.literal("peer.auth"),
+  linkProtocolVersion: linkProtocolVersionSchema,
   node: z.string().regex(PEER_NODE_NAME_REGEX),
   nodeId: peerNodeUuidSchema.optional(),
   token: z.string().min(16).max(512),

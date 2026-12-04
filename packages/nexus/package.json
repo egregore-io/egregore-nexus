@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": false,
   "os": [
     "linux",
@@ -15,13 +15,15 @@
     "nexus-webui": "bin/nexus-webui.mjs"
   },
   "scripts": {
-    "prepack": "node scripts/check-version.mjs"
+    "prepack": "node scripts/check-version.mjs",
+    "postinstall": "node scripts/pin-gateway-node.mjs"
   },
   "files": [
     "bin/nexus.mjs",
     "bin/nexus-gateway.mjs",
     "bin/nexus-webui.mjs",
     "scripts/check-version.mjs",
+    "scripts/pin-gateway-node.mjs",
     "README.md"
   ],
   "engines": {
@@ -31,8 +33,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@egregore/nexus-cli": "0.2.2",
-    "@egregore/nexus-gateway": "0.2.2"
+    "@egregore/nexus-cli": "0.2.3",
+    "@egregore/nexus-gateway": "0.2.3"
   },
   "repository": {
     "type": "git",

@@ -30,9 +30,16 @@ npm install -g @egregore/nexus-cli
 
 Install the complete stack instead with `npm install -g @egregore/nexus`.
 
-The global installer checks whether npm's command directory is already on `PATH`. If it is not, it
-prints the exact command for the current shell without editing any profile. The equivalent manual
-commands are:
+Nexus uses the Claude Code already on your `PATH`. To install Claude Code separately, run
+`npm install -g @anthropic-ai/claude-code` with Node.js 22 or later, or follow the
+[Claude Code installation guide](https://code.claude.com/docs/en/setup). From a terminal,
+`nexus launch claude` opens Claude Code. Sign in there if prompted. On Linux without a reachable
+systemd user manager, that first launch starts the daemon and Gateway directly. Those processes
+run for the lifetime of the container or login environment that permits them to stay running.
+
+The global installer adds npm's command directory to new Bash and Zsh terminals when it can safely
+update the user's profile. An already-open terminal keeps its current PATH. Use the manual commands
+below when the profile is managed separately or the shell needs manual setup:
 
 ```bash
 # Bash

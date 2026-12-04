@@ -397,6 +397,16 @@ pub async fn start_gateway() -> Result<GatewayStatusReport, GatewayLifecycleErro
     Ok(report(&backend, runtime))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn ensure_unmanaged_gateway_ready() -> Result<(), GatewayLifecycleError> {
+    lifecycle::ensure_operator_supervision()?;
+    let backend = SystemGatewayBackend::new();
+    if !matches!(backend.status(), GatewayRuntimeStatus::Live { .. }) {
+        start_with(&backend).await?;
+    }
+    Ok(())
+}
+
 pub fn stop_gateway(force: bool) -> Result<GatewayStatusReport, GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
     if crate::gateway_service::gateway_service_installed() {
@@ -723,10 +733,7 @@ fn render_nexus_toml_with_allow_talk_links(
             config_path.display()
         ))
     })?;
-    peer_table.insert(
-        "allow_talk_links".into(),
-        toml::Value::Boolean(enabled),
-    );
+    peer_table.insert("allow_talk_links".into(), toml::Value::Boolean(enabled));
     let fallback = toml::to_string_pretty(&table).map_err(|error| {
         GatewayLifecycleError::lifecycle(format!(
             "cannot serialize {}: {error}",
@@ -859,7 +866,7 @@ pub fn resolve_gateway_installation_with_exe(
     if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
         let executable = PathBuf::from(explicit);
         if is_runnable_file(&executable, windows) {
-            return Ok(installation_for(executable));
+            return installation_for(executable, path.as_deref(), windows);
         }
         searched.push(format!("NEXUS_GATEWAY_BIN={}", executable.display()));
         return Err(GatewayLifecycleError::not_installed_searched(&searched));
@@ -877,7 +884,7 @@ pub fn resolve_gateway_installation_with_exe(
         &["nexus-gateway"]
     };
     if let Some(candidate) = find_in_path(gateway_names, path.as_deref(), windows) {
-        return Ok(installation_for(candidate));
+        return installation_for(candidate, path.as_deref(), windows);
     }
     searched.push(describe_path_search("nexus-gateway", path.as_deref()));
 
@@ -993,11 +1000,90 @@ fn absolutize_path(path: PathBuf) -> PathBuf {
     }
 }
 
-fn installation_for(executable: PathBuf) -> GatewayInstallation {
-    GatewayInstallation {
+fn installation_for(
+    executable: PathBuf,
+    path: Option<&OsStr>,
+    windows: bool,
+) -> Result<GatewayInstallation, GatewayLifecycleError> {
+    let executable = absolutize_path(executable);
+    if !windows && is_node_launcher(&executable) {
+        if let Some(node) = pinned_node_for_launcher(&executable)? {
+            return Ok(GatewayInstallation {
+                executable: node,
+                args: vec![executable.into_os_string()],
+            });
+        }
+        let node = find_in_path(&["node"], path, false).ok_or_else(|| {
+            GatewayLifecycleError::lifecycle(format!(
+                "Gateway launcher {} requires Node.js on the current PATH",
+                executable.display(),
+            ))
+        })?;
+        return Ok(GatewayInstallation {
+            executable: absolutize_path(node),
+            args: vec![executable.into_os_string()],
+        });
+    }
+    Ok(GatewayInstallation {
         executable,
         args: Vec::new(),
+    })
+}
+
+// Decode only the exact shell-word encoding produced by the npm postinstall hook. Never
+// execute shell text or use a manager's edited PATH in place of its pinned Node interpreter.
+fn pinned_node_for_launcher(path: &Path) -> Result<Option<PathBuf>, GatewayLifecycleError> {
+    const PREFIX: &str = "#!/bin/sh\n':' //; exec ";
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(65_537).read_to_end(&mut bytes)?;
+    if !bytes.starts_with(PREFIX.as_bytes()) {
+        return Ok(None);
     }
+    let invalid = || {
+        GatewayLifecycleError::lifecycle(
+            "Installed Gateway Node pin is invalid; reinstall @egregore/nexus",
+        )
+    };
+    let header = bytes[PREFIX.len()..]
+        .split(|byte| *byte == b'\n')
+        .next()
+        .ok_or_else(invalid)?;
+    if header.len() > 65_536 {
+        return Err(invalid());
+    }
+    let header = std::str::from_utf8(header).map_err(|_| invalid())?;
+    let word = header.strip_suffix(" \"$0\" \"$@\"").ok_or_else(invalid)?;
+    let encoded = word
+        .strip_prefix('\'')
+        .and_then(|word| word.strip_suffix('\''))
+        .ok_or_else(invalid)?;
+    let decoded = encoded.replace("'\\''", "'");
+    if format!("'{}'", decoded.replace('\'', "'\\''")) != word
+        || decoded.contains(['\n', '\r', '\0'])
+    {
+        return Err(invalid());
+    }
+    let node = PathBuf::from(decoded);
+    if !node.is_absolute() || !is_runnable_file(&node, false) {
+        return Err(GatewayLifecycleError::lifecycle(
+            "Installed Gateway Node interpreter is unavailable; reinstall @egregore/nexus",
+        ));
+    }
+    Ok(Some(node))
+}
+
+pub(crate) fn is_node_launcher(path: &Path) -> bool {
+    const ENV_NODE: &[u8] = b"#!/usr/bin/env node\n";
+    const PINNED_NODE: &[u8] = b"#!/bin/sh\n':' //; exec ";
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::with_capacity(PINNED_NODE.len());
+    file.take(PINNED_NODE.len() as u64)
+        .read_to_end(&mut header)
+        .is_ok()
+        && (header.starts_with(ENV_NODE) || header.starts_with(PINNED_NODE))
 }
 
 fn is_runnable_file(path: &Path, windows: bool) -> bool {

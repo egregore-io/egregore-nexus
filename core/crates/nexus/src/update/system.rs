@@ -203,8 +203,9 @@ impl UpdatePort for SystemUpdatePort {
 
     async fn verify_service(&mut self, service: ServiceFacet) -> Result<(), String> {
         match service {
-            ServiceFacet::Daemon if lifecycle::dependency_running() => Ok(()),
-            ServiceFacet::Daemon => Err("daemon is down after restart".into()),
+            ServiceFacet::Daemon => lifecycle::wait_for_daemon_ready(VERIFY_TIMEOUT)
+                .await
+                .map_err(|error| error.to_string()),
             ServiceFacet::Gateway => {
                 match gateway_status().map_err(|error| error.to_string())?.runtime {
                     GatewayRuntimeStatus::Live { .. } => Ok(()),

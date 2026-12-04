@@ -4,11 +4,28 @@
 
 ### Changed
 
+- Repair existing macOS LaunchAgent and Linux systemd definitions on the first ordinary command
+  after an npm upgrade, including edited service paths. Pin the Gateway's installed Node/script
+  and wait for real daemon IPC readiness before completing restarts or update verification.
+
+- Peer linking requires the minimum link protocol introduced in Nexus 0.2.3. Older links
+  remain listed as needing renewal; update both nodes and create a new invite. Later releases
+  sharing this protocol remain compatible.
+
+- On Linux without a systemd user manager, the complete npm package starts the daemon and Gateway
+  on first launch. Global npm install configures new Bash and Zsh terminals and installs the official
+  Claude Code npm package as an optional fallback.
+
 - Linked-node DMs, replies and shared-thread messaging no longer require peer grants. Own
   invites establish approved links directly; grant administration and launch sharing flags
   are removed. Talk/Owner modes, Hub ACLs and local admin checks remain unchanged.
 
 ### Added
+
+- Choose per-peer agent visibility with `nexus link invite --visibility all|none|<list>`
+  and change it later with `nexus link visibility <peer> <selection>`. Lists accept local
+  agent names, IDs and existing Nexus admin groups; the default is all. Hidden agents are
+  omitted from that peer's roster and return recipient-not-found for incoming DMs.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake

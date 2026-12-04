@@ -401,7 +401,7 @@ pub fn claude_command_in_context(
             |_| {
                 NexusError::Adapter(format!(
                     "Claude ACP adapter `{CLAUDE_ACP_ADAPTER_BINARY}` was not found on PATH; \
-                     install `@agentclientprotocol/claude-agent-acp` so `{CLAUDE_ACP_ADAPTER_BINARY}` is on PATH, \
+                     run `npm install -g @agentclientprotocol/claude-agent-acp`, \
                      or set `NEXUS_CLAUDE_ACP_CMD` (or explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`)"
                 ))
             },

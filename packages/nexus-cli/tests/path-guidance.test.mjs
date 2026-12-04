@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -211,3 +211,52 @@ function runPostinstall(overrides) {
     env: { ...process.env, ...overrides },
   });
 }
+
+test("global npm install makes Nexus available in fresh Bash shells without duplicating its PATH line", {
+  skip: !["linux", "darwin"].includes(process.platform) || process.getuid?.() === 0,
+}, () => {
+  const home = mkdtempSync(join(tmpdir(), "nx-path-setup-"));
+  try {
+    const prefix = join(home, "Milan's packages");
+    const bin = join(prefix, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "nexus"), "#!/bin/sh\nprintf 'found\\n'\n", { mode: 0o755 });
+    writeFileSync(join(home, ".bash_profile"), "# my login profile\n", { mode: 0o600 });
+    const env = {
+      npm_config_global: "true", npm_config_prefix: prefix,
+      PATH: "/usr/bin:/bin", SHELL: "/bin/bash", HOME: home,
+    };
+    for (let i = 0; i < 2; i++) assert.equal(runPostinstall(env).status, 0);
+    for (const profile of [".bashrc", ".bash_profile"]) {
+      assert.equal(readFileSync(join(home, profile), "utf8").match(/Egregore Nexus npm PATH/g)?.length, 1);
+      const shell = spawnSync("/bin/bash", [
+        "--noprofile", "--norc", "-c", '. "$HOME/$1"; nexus', "bash", profile,
+      ], { env, encoding: "utf8" });
+      assert.equal(shell.status, 0, shell.stderr);
+      assert.equal(shell.stdout, "found\n");
+    }
+    assert.match(readFileSync(join(home, ".bash_profile"), "utf8"), /^# my login profile\n/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("global npm install leaves a symlinked shell profile untouched", {
+  skip: !["linux", "darwin"].includes(process.platform) || process.getuid?.() === 0,
+}, () => {
+  const home = mkdtempSync(join(tmpdir(), "nx-path-symlink-"));
+  try {
+    const destination = join(home, "managed-zshrc");
+    writeFileSync(destination, "# managed\n");
+    symlinkSync(destination, join(home, ".zshrc"));
+    const install = runPostinstall({
+      npm_config_global: "true", npm_config_prefix: join(home, "npm"),
+      PATH: "/usr/bin:/bin", SHELL: "/bin/zsh", HOME: home,
+    });
+    assert.equal(install.status, 0);
+    assert.equal(readFileSync(destination, "utf8"), "# managed\n");
+    assert.match(install.stdout, /not on PATH/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -30,6 +30,7 @@ import {
 import { PeerLinkManager } from "./manager";
 import {
   PEER_PROTOCOL_VERSION,
+  LINK_PROTOCOL_CLOSE_REASON,
   PEER_RELAY_REDACTED_FRAGMENT,
   PEER_RELAY_WS_PATH,
   decodePeerInviteCode,
@@ -46,7 +47,10 @@ import {
   type PeerRelayLimits,
 } from "./relay";
 import { registerPeerSessionHandlers } from "./sessionProxy";
-import { getOrCreatePeerRelaySlot, hashPeerTokenRaw } from "./store";
+import {
+  authenticateInboundPeerToken, expireLegacyPeerLinks, getPeerLink,
+  getOrCreatePeerRelaySlot, hashPeerTokenRaw, LEGACY_PEER_LINK_RENEWAL_ERROR,
+} from "./store";
 
 interface CapturedRelayTraffic {
   upgradeHeaders: string[];
@@ -470,6 +474,48 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 
 }
 
 describe("Peer relay client + E2E integration", () => {
+  it("decrypts a legacy rejection PSK only to return an actionable 4403 before application admission", async () => {
+    const relay = await createRelayHarness();
+    const { token: relayToken } = await relay.relay.createMember("legacy-host");
+    const host = await createPeerNode("legacy-host", "Owner", { relayUrl: relay.httpUrl, relayToken });
+    const { token } = await host.manager.createInboundLink("legacy-guest", undefined, "talk");
+    await host.db.execute("UPDATE peer_links SET protocol_version=1 WHERE node_name='legacy-guest'");
+    await expireLegacyPeerLinks(host.db);
+    const retired = await getPeerLink(host.db, "legacy-guest");
+    expect(retired).toMatchObject({ protocolVersion: 1, status: "error", lastError: LEGACY_PEER_LINK_RENEWAL_ERROR });
+    expect(await authenticateInboundPeerToken(host.db, token, "legacy-guest", Date.now(), "legacy-host")).toBeNull();
+    const slot = await getOrCreatePeerRelaySlot(host.db);
+    await waitFor(() => relay.relay.getStats().activeListeners === 1);
+    const ws = new WebSocket(relay.wsUrl, { headers: { [RELAY_ROLE_HEADER]: "connect", [RELAY_SLOT_HEADER]: slot } });
+    ws.on("error", () => undefined);
+    let encrypted: Awaited<ReturnType<typeof connectEncryptedPeerSocket>> | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+      encrypted = await connectEncryptedPeerSocket(ws, { psk: hashPeerTokenRaw(token), handshakeTimeoutMs: 2000 });
+      const applicationFrames: string[] = [];
+      encrypted.on("message", data => applicationFrames.push(rawDataToBuffer(data).toString("utf8")));
+      encrypted.on("error", () => undefined);
+      const closed = new Promise<{ code: number; reason: string }>((resolve, reject) => {
+        const timer = setTimeout(() => { encrypted?.terminate(); reject(new Error("legacy relay rejection timed out")); }, 2000);
+        encrypted!.once("close", (code, reason) => { clearTimeout(timer); resolve({ code, reason: reason.toString("utf8") }); });
+      });
+      // Pre-floor binaries send this old peer.auth shape after the unchanged E2E handshake.
+      encrypted.send(JSON.stringify({ t: "peer.auth", node: "legacy-guest", token }));
+      expect(await closed).toEqual({ code: 4403, reason: LINK_PROTOCOL_CLOSE_REASON });
+      expect(applicationFrames).toEqual([]);
+      expect(host.manager.isPeerConnected("legacy-guest")).toBe(false);
+      expect(await getPeerLink(host.db, "legacy-guest")).toMatchObject({
+        protocolVersion: 1, status: "error", generation: retired!.generation,
+        lastError: LEGACY_PEER_LINK_RENEWAL_ERROR,
+      });
+      expect((await getPeerLink(host.db, "legacy-guest"))?.remoteNodeId).toBeUndefined();
+      expect((await host.db.execute("SELECT COUNT(*) AS n FROM peer_remote_agents")).rows[0]?.n).toBe(0);
+    } finally {
+      encrypted?.terminate();
+      ws.terminate();
+    }
+  });
+
   it("establishes a Talk link through the relay, delivers DMs without leaking token/plaintext, redacts slot, and reconnects after relay drop", async () => {
     const relayHarness = await createRelayHarness();
     const { token: ownerRelayToken } = await relayHarness.relay.createMember("owner-laptop");
@@ -517,7 +563,7 @@ describe("Peer relay client + E2E integration", () => {
       status: "valid",
     });
 
-    // 2. Milan accepts -> link goes `pending` and `connected` over E2E-encrypted relay splice.
+    // 2. Own-invite acceptance establishes an approved link over the E2E relay splice.
     const acceptRes = await jsonRequest(milan, "POST", "/api/v1/links/accept", {
       inviteCode: created.inviteCode,
     });
@@ -529,12 +575,12 @@ describe("Peer relay client + E2E integration", () => {
 
     await waitFor(async () =>
       (await hostNode.manager.listLinks()).some(
-        (l) => l.node === "milan" && l.approvalState === "pending" && l.status === "connected",
+        (l) => l.node === "milan" && l.approvalState === "approved" && l.status === "connected",
       ),
     );
     await waitFor(async () =>
       (await milan.manager.listLinks()).some(
-        (l) => l.node === "owner" && l.approvalState === "pending" && l.status === "connected",
+        (l) => l.node === "owner" && l.approvalState === "approved" && l.status === "connected",
       ),
     );
 
@@ -553,19 +599,7 @@ describe("Peer relay client + E2E integration", () => {
     expect(detailRes.status).toBe(200);
     expect(JSON.stringify(detailRes.body)).not.toContain(slot);
 
-    // Zero agents visible before Owner approves.
-    expect(await canonicalMembers(milan.db)).toHaveLength(0);
-
-    // 4. Owner approves Milan and grants `a_owner_claude`.
-    const approveRes = await jsonRequest(hostNode, "POST", "/api/v1/links/milan/approve");
-    expect(approveRes.status).toBe(200);
-
-    const grantRes = await jsonRequest(hostNode, "POST", "/api/v1/links/milan/grants", {
-      subjectKind: "agent",
-      subjectId: "a_owner_claude",
-    });
-    expect(grantRes.status).toBe(201);
-
+    // 4. Default visibility is all; no post-accept approval or retired grant is needed.
     await waitFor(async () =>
       (await canonicalMembers(milan.db)).some(
         (m) => m.name === "claude@owner" && m.presence === "online",
@@ -673,6 +707,7 @@ describe("Peer relay client + E2E integration", () => {
                 enc.send(
                   JSON.stringify({
                     t: "peer.welcome",
+                    linkProtocolVersion: 2,
                     version: PEER_PROTOCOL_VERSION,
                     node: "owner",
                     ownerName: "Owner",
@@ -932,6 +967,7 @@ describe("Peer relay client + E2E integration", () => {
         const client = new WebSocket(`ws://127.0.0.1:${directPort}/api/v1/peer/ws`, {
           headers: {
             authorization: `Bearer ${talkToken}`,
+            "x-nexus-link-protocol": "2",
             "x-nexus-peer-node": "milan",
           },
         });
@@ -1143,10 +1179,11 @@ describe("Peer relay client + E2E integration", () => {
         });
 
         // Coalesce `peer.auth` and `peer.hello` right after E2E confirm.
-        initEnc.send(JSON.stringify({ t: "peer.auth", node: "milan", token: linkToken }));
+        initEnc.send(JSON.stringify({ t: "peer.auth", linkProtocolVersion: 2, node: "milan", token: linkToken }));
         initEnc.send(
           JSON.stringify({
             t: "peer.hello",
+            linkProtocolVersion: 2,
             version: PEER_PROTOCOL_VERSION,
             node: "milan",
             ownerName: "Milan",
@@ -1334,7 +1371,7 @@ describe("Peer relay client + E2E integration", () => {
       // Session 1: hold auth DB, buffer 3 KiB (within 4 KiB per-channel and 5 KiB aggregate).
       d1 = await openDialer();
       holdNextAuthDb = true;
-      d1.send(JSON.stringify({ t: "peer.auth", node: "milan", token: linkToken }));
+      d1.send(JSON.stringify({ t: "peer.auth", linkProtocolVersion: 2, node: "milan", token: linkToken }));
       await waitFor(() => releaseAuthDb !== undefined);
       releaseFirstAuth = releaseAuthDb!;
       releaseAuthDb = undefined;
@@ -1344,7 +1381,7 @@ describe("Peer relay client + E2E integration", () => {
       // Session 2: hold auth DB, buffer 3 KiB -> aggregate 6 KiB > 5 KiB -> closes with 1008!
       const d2 = await openDialer();
       holdNextAuthDb = true;
-      d2.send(JSON.stringify({ t: "peer.auth", node: "milan", token: linkToken }));
+      d2.send(JSON.stringify({ t: "peer.auth", linkProtocolVersion: 2, node: "milan", token: linkToken }));
       await waitFor(() => releaseAuthDb !== undefined);
       releaseSecondAuth = releaseAuthDb!;
       releaseAuthDb = undefined;
@@ -1364,7 +1401,7 @@ describe("Peer relay client + E2E integration", () => {
 
       const d3 = await openDialer();
       holdNextAuthDb = true;
-      d3.send(JSON.stringify({ t: "peer.auth", node: "milan", token: linkToken }));
+      d3.send(JSON.stringify({ t: "peer.auth", linkProtocolVersion: 2, node: "milan", token: linkToken }));
       await waitFor(() => releaseAuthDb !== undefined);
       releaseThirdAuth = releaseAuthDb!;
       releaseAuthDb = undefined;
@@ -1420,6 +1457,7 @@ describe("Peer relay client + E2E integration", () => {
             ws.send(
               JSON.stringify({
                 t: "peer.welcome",
+                linkProtocolVersion: 2,
                 version: PEER_PROTOCOL_VERSION,
                 node: "host-r4",
                 ownerName: "Host",
