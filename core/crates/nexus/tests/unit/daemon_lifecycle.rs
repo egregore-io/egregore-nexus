@@ -525,3 +525,64 @@ fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
 
 #[path = "daemon_service_repair.rs"]
 mod installed_definition_repair;
+
+struct RestartRetirementFixture {
+    paths: DaemonPaths,
+    starts: std::cell::Cell<usize>,
+    stops: std::cell::Cell<usize>,
+}
+impl Supervisor for RestartRetirementFixture {
+    fn kind_label(&self) -> &'static str {
+        "launchd-absent-job-fixture"
+    }
+    fn installed(&self) -> bool {
+        true
+    }
+    fn install(&self) -> Result<(), LifecycleError> {
+        Ok(())
+    }
+    fn uninstall(&self) -> Result<(), LifecycleError> {
+        Ok(())
+    }
+    fn start(&self) -> Result<(), LifecycleError> {
+        self.starts.set(self.starts.get() + 1);
+        Ok(())
+    }
+    // launchctl print=ENOSERVICE can acknowledge stop while another same-home daemon still lives.
+    fn stop(&self, _: bool) -> Result<(), LifecycleError> {
+        self.stops.set(self.stops.get() + 1);
+        Ok(())
+    }
+    fn paths(&self) -> &DaemonPaths {
+        &self.paths
+    }
+}
+#[test]
+fn accepted_stop_without_native_retirement_refuses_bootstrap_of_a_second_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let _env = TestEnvGuard::new(&[("NEXUS_HOME", Some(root.path().to_str().unwrap()))]);
+    let paths = DaemonPaths::resolve();
+    std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
+    let fixture = RestartRetirementFixture {
+        paths,
+        starts: 0.into(),
+        stops: 0.into(),
+    };
+    let error = fixture.restart(false).unwrap_err();
+    assert!(error.to_string().contains("refusing to start replacement"));
+    assert_eq!(fixture.stops.get(), 1);
+    assert_eq!(fixture.starts.get(), 0);
+}
+#[test]
+fn retired_owner_allows_exactly_one_replacement_start() {
+    let root = tempfile::tempdir().unwrap();
+    let _env = TestEnvGuard::new(&[("NEXUS_HOME", Some(root.path().to_str().unwrap()))]);
+    let fixture = RestartRetirementFixture {
+        paths: DaemonPaths::resolve(),
+        starts: 0.into(),
+        stops: 0.into(),
+    };
+    fixture.restart(false).unwrap();
+    assert_eq!(fixture.stops.get(), 1);
+    assert_eq!(fixture.starts.get(), 1);
+}

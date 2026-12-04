@@ -716,7 +716,11 @@ trait Supervisor {
     fn stop(&self, force: bool) -> Result<(), LifecycleError>;
     fn restart(&self, force: bool) -> Result<(), LifecycleError> {
         self.stop(force)?;
-        wait_until_down(&self.paths().pid_file, FORCE_STOP_GRACE);
+        if !wait_until_down(&self.paths().pid_file, FORCE_STOP_GRACE) {
+            return Err(LifecycleError::Command(
+                "existing daemon did not stop; refusing to start replacement".into(),
+            ));
+        }
         self.start()
     }
     fn logs_command(&self, _lines: usize, _follow: bool) -> Option<CommandSpec> {
