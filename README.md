@@ -197,6 +197,16 @@ nexus update --check      # Check for a newer version without installing it
 nexus update              # Update the installation that runs this command
 ```
 
+For an existing npm installation on macOS or Linux, upgrade with
+`npm install -g @egregore/nexus`, then run a normal command such as `nexus members`
+or `nexus daemon start`. The new CLI repairs existing Nexus LaunchAgent/systemd definitions,
+including edited ones, to the installed binary and pinned Gateway Node/script paths. It waits
+for boot-authenticated daemon IPC and Gateway health before recording completion. No per-user
+repair script is required. Agent-originated commands, help/version, and explicit no-autostart
+mode do not perform this repair. Stopped current services stay stopped; interrupted repairs
+retain their restart intent for the next command.
+
+
 ***
 
 Nexus confirms headed bus and Lens prompt delivery by ID in the harness's own input

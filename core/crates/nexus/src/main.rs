@@ -81,6 +81,16 @@ fn main() -> ExitCode {
         return runtime.block_on(async move {
             if let Some(command) = daemon.command {
                 if !is_daemon_run {
+                    if matches!(
+                        &command,
+                        nexus::daemon::lifecycle::DaemonCommand::Start(_)
+                            | nexus::daemon::lifecycle::DaemonCommand::Restart(_)
+                    ) {
+                        if let Err(error) = nexus::service_upgrade::repair_npm_services().await {
+                            eprintln!("error: npm service upgrade incomplete: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
                     return nexus::daemon::lifecycle::run_lifecycle_command(command).await;
                 }
             }
@@ -105,6 +115,10 @@ fn main() -> ExitCode {
     };
     runtime.block_on(async move {
         if args.len() == 1 {
+            if let Err(error) = nexus::service_upgrade::repair_npm_services().await {
+                eprintln!("error: npm service upgrade incomplete: {error}");
+                return ExitCode::from(1);
+            }
             match nexus::first_run::maybe_setup(&[]).await {
                 Ok(true) => return ExitCode::SUCCESS,
                 Ok(false) => {}
@@ -115,6 +129,21 @@ fn main() -> ExitCode {
             }
         }
         let cli = Cli::parse();
+        // Explicit stop/uninstall/check paths stay read-only with respect to upgrade startup.
+        let repair = !matches!(
+            &cli.command,
+            cli::Command::Update(nexus::cli::commands::update::UpdateArgs { check: true })
+                | cli::Command::Gateway(
+                    nexus::cli::commands::gateway::GatewayCmd::Stop(_)
+                        | nexus::cli::commands::gateway::GatewayCmd::Uninstall
+                )
+        );
+        if repair {
+            if let Err(error) = nexus::service_upgrade::repair_npm_services().await {
+                eprintln!("error: npm service upgrade incomplete: {error}");
+                return ExitCode::from(1);
+            }
+        }
         let setup = async {
             if matches!(&cli.command, cli::Command::Launch(_))
                 && nexus::first_run::prepare_launch().await?

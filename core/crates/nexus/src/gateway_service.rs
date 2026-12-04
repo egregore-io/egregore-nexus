@@ -55,6 +55,18 @@ pub fn launchd_stop_with(
     }
 }
 
+/// A restart after a plist rewrite must replace launchd's cached ProgramArguments.
+#[doc(hidden)]
+pub fn launchd_restart_with(
+    domain: &str,
+    label: &str,
+    definition: &str,
+    mut run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+) -> Result<(), String> {
+    launchd_stop_with(&format!("{domain}/{label}"), &mut run)?;
+    launchd_start_with(domain, label, definition, false, run)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn launchd_command(args: &[&str]) -> Result<(), (Option<i32>, String)> {
     lifecycle_process::run_bounded(
@@ -96,9 +108,12 @@ pub struct GatewayServiceReport {
 pub trait GatewayServiceBackend {
     async fn ensure_daemon_service(&mut self) -> Result<(), String>;
     fn resolve_gateway(&mut self) -> Result<GatewayServiceSpec, String>;
+    fn definition_matches(&mut self, spec: &GatewayServiceSpec) -> Result<bool, String>;
     fn write_definition(&mut self, spec: &GatewayServiceSpec) -> Result<(), String>;
+    fn reload(&mut self) -> Result<(), String>;
     fn enable(&mut self) -> Result<(), String>;
     fn start(&mut self) -> Result<(), String>;
+    fn restart(&mut self) -> Result<(), String>;
     async fn wait_healthy(&mut self) -> Result<(), String>;
     fn stop(&mut self) -> Result<(), String>;
     fn disable(&mut self) -> Result<(), String>;
@@ -106,14 +121,74 @@ pub trait GatewayServiceBackend {
     fn installed(&self) -> bool;
 }
 
+/// Rewrite an existing managed definition without starting or stopping either service.
+#[doc(hidden)]
+pub fn rewrite_gateway_service_definition_with<B: GatewayServiceBackend>(
+    backend: &mut B,
+) -> Result<bool, String> {
+    if !backend.installed() {
+        return Ok(false);
+    }
+    let spec = backend.resolve_gateway()?;
+    if backend.definition_matches(&spec)? {
+        return Ok(false);
+    }
+    backend.write_definition(&spec)?;
+    backend.reload()?;
+    Ok(true)
+}
+
+/// Read-only detection for the first-command upgrade coordinator. A known managed definition
+/// may have an operator-edited PATH; its launcher still has to match this installation.
+pub fn gateway_service_needs_refresh() -> Result<bool, GatewayLifecycleError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut backend = SystemGatewayServiceBackend::new();
+        if !backend.installed() {
+            return Ok(false);
+        }
+        let spec = backend
+            .resolve_gateway()
+            .map_err(GatewayLifecycleError::lifecycle)?;
+        return backend
+            .definition_matches(&spec)
+            .map(|matches| !matches)
+            .map_err(GatewayLifecycleError::lifecycle);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Ok(false)
+}
+
+/// Repair only an installed Unix definition; preserve a stopped facet. The coordinator must
+/// explicitly restart previously running services and await their readiness after repair.
+pub fn rewrite_installed_gateway_service_definition() -> Result<bool, GatewayLifecycleError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut backend = SystemGatewayServiceBackend::new();
+        if !backend.installed() {
+            return Ok(false);
+        }
+        lifecycle::ensure_operator_supervision()?;
+        return rewrite_gateway_service_definition_with(&mut backend)
+            .map_err(GatewayLifecycleError::lifecycle);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Ok(false)
+}
+
 pub async fn install_gateway_service_with<B: GatewayServiceBackend>(
     backend: &mut B,
 ) -> Result<GatewayServiceReport, String> {
     backend.ensure_daemon_service().await?;
     let spec = backend.resolve_gateway()?;
+    let was_installed = backend.installed();
     backend.write_definition(&spec)?;
     backend.enable()?;
-    backend.start()?;
+    if was_installed && cfg!(any(target_os = "linux", target_os = "macos")) {
+        backend.restart()?;
+    } else {
+        backend.start()?;
+    }
     backend.wait_healthy().await?;
     Ok(GatewayServiceReport {
         installed: true,
@@ -169,17 +244,9 @@ pub fn uninstall_gateway_service() -> Result<GatewayServiceReport, GatewayLifecy
 }
 
 pub fn rewrite_gateway_service() -> Result<(), GatewayLifecycleError> {
-    let mut backend = SystemGatewayServiceBackend::new();
-    if !backend.installed() {
-        return Ok(());
-    }
-    let spec = backend
-        .resolve_gateway()
-        .map_err(GatewayLifecycleError::lifecycle)?;
-    backend
-        .write_definition(&spec)
-        .map_err(GatewayLifecycleError::lifecycle)?;
-    backend.enable().map_err(GatewayLifecycleError::lifecycle)
+    rewrite_gateway_service_definition_with(&mut SystemGatewayServiceBackend::new())
+        .map(|_| ())
+        .map_err(GatewayLifecycleError::lifecycle)
 }
 
 pub fn gateway_service_status() -> Result<GatewayServiceReport, GatewayLifecycleError> {
@@ -213,38 +280,18 @@ pub(crate) async fn start_registered_gateway(restart: bool) -> Result<(), Gatewa
         .ensure_daemon_service()
         .await
         .map_err(GatewayLifecycleError::lifecycle)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    backend
-        .refresh_legacy_node_launcher()
+    let changed = backend
+        .refresh_definition()
         .map_err(GatewayLifecycleError::lifecycle)?;
-    #[cfg(target_os = "linux")]
-    backend
-        .command_checked(
-            "systemctl",
-            &[
-                "--user".into(),
-                if restart { "restart" } else { "start" }.into(),
-                SYSTEMD_SERVICE.into(),
-            ],
-        )
-        .map_err(GatewayLifecycleError::lifecycle)?;
-    #[cfg(target_os = "macos")]
-    launchd_start_with(
-        &format!("gui/{}", current_uid()),
-        LAUNCHD_LABEL,
-        &backend.definition_path().display().to_string(),
-        restart,
-        launchd_command,
-    )
-    .map_err(GatewayLifecycleError::lifecycle)?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        if restart {
-            backend
-                .stop_checked()
-                .map_err(GatewayLifecycleError::lifecycle)?;
-        }
-        if restart || !gateway_service_status()?.running {
+    if restart || changed {
+        backend
+            .restart()
+            .map_err(GatewayLifecycleError::lifecycle)?;
+    } else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        backend.start().map_err(GatewayLifecycleError::lifecycle)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if !gateway_service_status()?.running {
             backend.start().map_err(GatewayLifecycleError::lifecycle)?;
         }
     }
@@ -272,37 +319,13 @@ impl SystemGatewayServiceBackend {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn refresh_legacy_node_launcher(&mut self) -> Result<(), String> {
-        let Ok(spec) = self.resolve_gateway() else {
-            return Ok(());
-        };
-        let [launcher] = spec.args.as_slice() else {
-            return Ok(());
-        };
-        if !crate::gateway_lifecycle::is_node_launcher(Path::new(launcher)) {
-            return Ok(());
+    fn refresh_definition(&mut self) -> Result<bool, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            return rewrite_gateway_service_definition_with(self);
         }
-        let render = if cfg!(target_os = "macos") {
-            launchd_plist
-        } else {
-            systemd_unit
-        };
-        let legacy = GatewayServiceSpec {
-            executable: PathBuf::from(launcher),
-            args: Vec::new(),
-            ..spec.clone()
-        };
-        // Refresh only a previous Nexus-generated definition. Keep edited units
-        // and manager-specific overrides in place.
-        let Ok(current) = fs::read(self.definition_path()) else {
-            return Ok(());
-        };
-        if current == render(&legacy).as_bytes() {
-            self.write_definition(&spec)?;
-            self.enable()?;
-        }
-        Ok(())
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Ok(false)
     }
 
     fn definition_path(&self) -> PathBuf {
@@ -380,6 +403,20 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
         })
     }
 
+    fn definition_matches(&mut self, spec: &GatewayServiceSpec) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        let expected = systemd_unit(spec);
+        #[cfg(target_os = "macos")]
+        let expected = launchd_plist(spec);
+        #[cfg(target_os = "windows")]
+        let expected = windows_runner_script(spec);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let expected = String::new();
+        fs::read(self.definition_path())
+            .map(|current| current == expected.as_bytes())
+            .map_err(|error| error.to_string())
+    }
+
     fn write_definition(&mut self, spec: &GatewayServiceSpec) -> Result<(), String> {
         let path = self.definition_path();
         if let Some(parent) = path.parent() {
@@ -389,13 +426,6 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
         fs::write(&path, systemd_unit(spec)).map_err(|error| error.to_string())?;
         #[cfg(target_os = "macos")]
         {
-            let _ = self.command_checked(
-                "launchctl",
-                &[
-                    "bootout".into(),
-                    format!("gui/{}/{}", current_uid(), LAUNCHD_LABEL),
-                ],
-            );
             fs::write(&path, launchd_plist(spec)).map_err(|error| error.to_string())?;
         }
         #[cfg(target_os = "windows")]
@@ -417,10 +447,17 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
         Ok(())
     }
 
+    fn reload(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        return self.command_checked("systemctl", &["--user".into(), "daemon-reload".into()]);
+        #[cfg(not(target_os = "linux"))]
+        Ok(())
+    }
+
     fn enable(&mut self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
-            self.command_checked("systemctl", &["--user".into(), "daemon-reload".into()])?;
+            self.reload()?;
             return self.command_checked(
                 "systemctl",
                 &["--user".into(), "enable".into(), SYSTEMD_SERVICE.into()],
@@ -443,13 +480,12 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
             &["--user".into(), "start".into(), SYSTEMD_SERVICE.into()],
         );
         #[cfg(target_os = "macos")]
-        return self.command_checked(
-            "launchctl",
-            &[
-                "bootstrap".into(),
-                format!("gui/{}", current_uid()),
-                self.definition_path().display().to_string(),
-            ],
+        return launchd_start_with(
+            &format!("gui/{}", current_uid()),
+            LAUNCHD_LABEL,
+            &self.definition_path().display().to_string(),
+            false,
+            launchd_command,
         );
         #[cfg(target_os = "windows")]
         return self.command_checked(
@@ -458,6 +494,30 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
         );
         #[allow(unreachable_code)]
         Err("Gateway service installation is unsupported on this platform".into())
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            // Also cover a definition-only rewrite performed by an earlier coordinator call.
+            self.reload()?;
+            return self.command_checked(
+                "systemctl",
+                &["--user".into(), "restart".into(), SYSTEMD_SERVICE.into()],
+            );
+        }
+        #[cfg(target_os = "macos")]
+        return launchd_restart_with(
+            &format!("gui/{}", current_uid()),
+            LAUNCHD_LABEL,
+            &self.definition_path().display().to_string(),
+            launchd_command,
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            self.stop_checked()?;
+            self.start()
+        }
     }
 
     async fn wait_healthy(&mut self) -> Result<(), String> {

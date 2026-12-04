@@ -522,3 +522,6 @@ fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
         vec![vec!["print".to_string(), expected_target]]
     );
 }
+
+#[path = "daemon_service_repair.rs"]
+mod installed_definition_repair;

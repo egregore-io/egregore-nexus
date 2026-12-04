@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Repair existing macOS LaunchAgent and Linux systemd definitions on the first ordinary command
+  after an npm upgrade, including edited service paths. Pin the Gateway's installed Node/script
+  and wait for real daemon IPC readiness before completing restarts or update verification.
+
 - Peer linking requires the minimum link protocol introduced in Nexus 0.2.3. Older links
   remain listed as needing renewal; update both nodes and create a new invite. Later releases
   sharing this protocol remain compatible.

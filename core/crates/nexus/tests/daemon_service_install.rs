@@ -16,7 +16,9 @@ fn stop_fake_service(home: &std::path::Path) {
 }
 
 fn nexus() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_nexus"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nexus"));
+    command.env("NEXUS_TEST_DAEMON_BINARY", env!("CARGO_BIN_EXE_nexus"));
+    command
 }
 
 #[cfg(target_os = "linux")]
@@ -137,7 +139,7 @@ fn daemon_install_enables_and_starts_the_systemd_user_service() {
     let systemctl = fake_bin.join("systemctl");
     fs::write(
         &systemctl,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n",
     )
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -350,7 +352,7 @@ fn wsl_install_transfers_a_running_self_daemon_to_systemd() {
     let systemctl = fake_bin.join("systemctl");
     fs::write(
         &systemctl,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n",
     )
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -453,7 +455,7 @@ fn daemon_install_applies_safe_stop_dropin_before_stopping_legacy_systemd_unit()
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             units.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -565,7 +567,7 @@ fn daemon_install_preserves_foreign_upgrade_dropin_on_collision_and_reload_error
         fs::write(
             &systemctl,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\n{reload_block}if [ \"$*\" = \"--user stop nexus-daemon.service\" ]; then\n  kill -9 {old_pid} 2>/dev/null || true\nfi\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n"
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\n{reload_block}if [ \"$*\" = \"--user stop nexus-daemon.service\" ]; then\n  kill -9 {old_pid} 2>/dev/null || true\nfi\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n"
             ),
         )
         .unwrap();
@@ -644,7 +646,7 @@ fn daemon_install_protects_mixed_unit_with_short_timeout_stop_sec() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             units.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -728,7 +730,7 @@ fn daemon_install_refuses_stop_when_later_dropin_overrides_safe_stop() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user stop nexus-daemon.service\" ]; then\n  kill -9 {old_pid} 2>/dev/null || true\nfi\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user stop nexus-daemon.service\" ]; then\n  kill -9 {old_pid} 2>/dev/null || true\nfi\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n"
         ),
     )
     .unwrap();
@@ -804,7 +806,7 @@ fn daemon_install_reloads_stale_loaded_systemd_state_when_disk_unit_is_safe() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             loaded_state.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -903,7 +905,7 @@ fn daemon_install_refuses_stop_when_loaded_systemd_state_remains_unsafe_after_re
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=control-group\\nTimeoutStopUSec=1s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=control-group\\nTimeoutStopUSec=1s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
         ),
     )
     .unwrap();
@@ -974,7 +976,7 @@ fn daemon_install_allows_safe_disk_unit_with_already_safe_loaded_state_without_d
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
             units.display(),
             dropin_at_stop.display(),
         ),
@@ -1055,7 +1057,7 @@ fn daemon_install_refuses_stop_when_show_returns_empty_stdout() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit 0\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit 0\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
         ),
     )
     .unwrap();
@@ -1126,7 +1128,7 @@ fn daemon_install_refuses_stop_when_show_exits_nonzero() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit 7\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit 7\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
         ),
     )
     .unwrap();
@@ -1200,7 +1202,7 @@ fn daemon_install_refuses_stop_when_legacy_post_reload_show_unavailable() {
         fs::write(
             &systemctl,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit {show_exit_code}\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid /bin/sleep 30 </dev/null >/dev/null 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show \"*)\n    exit {show_exit_code}\n    ;;\n  \"--user stop nexus-daemon.service\")\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n"
             ),
         )
         .unwrap();

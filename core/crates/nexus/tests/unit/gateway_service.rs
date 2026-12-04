@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use nexus::gateway_service::{
-    install_gateway_service_with, launchd_plist, systemd_unit, uninstall_gateway_service_with,
-    windows_registration_script, windows_runner_script, GatewayServiceBackend, GatewayServiceSpec,
+    install_gateway_service_with, launchd_plist, rewrite_gateway_service_definition_with,
+    systemd_unit, uninstall_gateway_service_with, windows_registration_script,
+    windows_runner_script, GatewayServiceBackend, GatewayServiceSpec,
 };
 
 #[cfg(unix)]
@@ -151,10 +152,69 @@ fn launchd_stop_is_idempotent_only_for_confirmed_missing_service() {
     );
 }
 
+#[test]
+fn launchd_definition_restart_unloads_cached_arguments_before_bootstrap() {
+    for initially_loaded in [false, true] {
+        let mut loaded = initially_loaded;
+        let mut calls = Vec::new();
+        nexus::gateway_service::launchd_restart_with(
+            "gui/501",
+            "label",
+            "/tmp/repaired.plist",
+            |args| {
+                calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+                match args[0] {
+                    "print" if !loaded => Err((Some(113), "absent".into())),
+                    "bootout" => {
+                        loaded = false;
+                        Ok(())
+                    }
+                    "bootstrap" => {
+                        loaded = true;
+                        Ok(())
+                    }
+                    "print" => Ok(()),
+                    _ => panic!("must not kickstart cached arguments"),
+                }
+            },
+        )
+        .unwrap();
+        assert!(loaded);
+        let mut expected = vec![vec!["print", "gui/501/label"]];
+        if initially_loaded {
+            expected.push(vec!["bootout", "gui/501/label"]);
+        }
+        expected.extend([
+            vec!["print", "gui/501/label"],
+            vec!["bootstrap", "gui/501", "/tmp/repaired.plist"],
+        ]);
+        assert_eq!(calls, expected);
+    }
+    let mut calls = Vec::new();
+    let error = nexus::gateway_service::launchd_restart_with(
+        "gui/501",
+        "label",
+        "/tmp/repaired.plist",
+        |args| {
+            calls.push(args[0].to_owned());
+            if args[0] == "print" {
+                Ok(())
+            } else {
+                Err((Some(5), "bootout denied".into()))
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "bootout denied");
+    assert_eq!(calls, ["print", "bootout"]);
+}
+
 #[derive(Default)]
 struct FakeBackend {
     calls: Vec<&'static str>,
     installed: bool,
+    current: bool,
+    failure: Option<&'static str>,
 }
 
 #[async_trait(?Send)]
@@ -169,9 +229,29 @@ impl GatewayServiceBackend for FakeBackend {
         Ok(spec())
     }
 
+    fn definition_matches(&mut self, _spec: &GatewayServiceSpec) -> Result<bool, String> {
+        self.calls.push("compare-definition");
+        if self.failure == Some("compare") {
+            return Err("definition unreadable".into());
+        }
+        Ok(self.current)
+    }
+
     fn write_definition(&mut self, _spec: &GatewayServiceSpec) -> Result<(), String> {
         self.calls.push("write-definition");
+        if self.failure == Some("write") {
+            return Err("write denied".into());
+        }
         self.installed = true;
+        self.current = true;
+        Ok(())
+    }
+
+    fn reload(&mut self) -> Result<(), String> {
+        self.calls.push("reload");
+        if self.failure == Some("reload") {
+            return Err("reload denied".into());
+        }
         Ok(())
     }
 
@@ -185,8 +265,19 @@ impl GatewayServiceBackend for FakeBackend {
         Ok(())
     }
 
+    fn restart(&mut self) -> Result<(), String> {
+        self.calls.push("restart");
+        if self.failure == Some("restart") {
+            return Err("restart denied".into());
+        }
+        Ok(())
+    }
+
     async fn wait_healthy(&mut self) -> Result<(), String> {
         self.calls.push("health");
+        if self.failure == Some("health") {
+            return Err("readiness failed".into());
+        }
         Ok(())
     }
 
@@ -230,6 +321,92 @@ async fn install_ensures_daemon_before_starting_gateway() {
             "health",
         ]
     );
+}
+
+#[test]
+fn definition_repair_never_installs_starts_or_enables_an_absent_or_current_service() {
+    let mut absent = FakeBackend::default();
+    assert!(!rewrite_gateway_service_definition_with(&mut absent).unwrap());
+    assert!(absent.calls.is_empty());
+    let mut current = FakeBackend {
+        installed: true,
+        current: true,
+        ..FakeBackend::default()
+    };
+    assert!(!rewrite_gateway_service_definition_with(&mut current).unwrap());
+    assert_eq!(current.calls, ["resolve-gateway", "compare-definition"]);
+}
+
+#[test]
+fn definition_repair_reloads_only_the_changed_definition_and_is_idempotent() {
+    let mut edited = FakeBackend {
+        installed: true,
+        ..FakeBackend::default()
+    };
+    assert!(rewrite_gateway_service_definition_with(&mut edited).unwrap());
+    assert_eq!(
+        edited.calls,
+        [
+            "resolve-gateway",
+            "compare-definition",
+            "write-definition",
+            "reload"
+        ]
+    );
+    edited.calls.clear();
+    assert!(!rewrite_gateway_service_definition_with(&mut edited).unwrap());
+    assert_eq!(edited.calls, ["resolve-gateway", "compare-definition"]);
+}
+
+#[test]
+fn definition_repair_propagates_read_write_and_reload_failures_without_starting() {
+    for failure in ["compare", "write", "reload"] {
+        let mut backend = FakeBackend {
+            installed: true,
+            failure: Some(failure),
+            ..FakeBackend::default()
+        };
+        assert!(rewrite_gateway_service_definition_with(&mut backend).is_err());
+        for forbidden in ["ensure-daemon", "enable", "start", "restart", "health"] {
+            assert!(!backend.calls.contains(&forbidden));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn reinstall_restarts_registered_service_and_requires_readiness() {
+    let mut backend = FakeBackend {
+        installed: true,
+        ..FakeBackend::default()
+    };
+    assert!(
+        install_gateway_service_with(&mut backend)
+            .await
+            .unwrap()
+            .running
+    );
+    assert_eq!(
+        backend.calls,
+        [
+            "ensure-daemon",
+            "resolve-gateway",
+            "write-definition",
+            "enable",
+            "restart",
+            "health"
+        ]
+    );
+    for failure in ["restart", "health"] {
+        let mut failing = FakeBackend {
+            installed: true,
+            failure: Some(failure),
+            ..FakeBackend::default()
+        };
+        assert!(install_gateway_service_with(&mut failing).await.is_err());
+        assert!(!failing.calls.contains(&"start"));
+        assert_eq!(failing.calls.contains(&"health"), failure == "health");
+    }
 }
 
 #[test]
@@ -337,8 +514,146 @@ fn service_definitions_inject_talk_links_env_when_enabled() {
         ..spec()
     };
     assert!(systemd_unit(&talk_spec).contains("Environment=NEXUS_ALLOW_TALK_LINKS=1"));
-    assert!(launchd_plist(&talk_spec).contains("<key>NEXUS_ALLOW_TALK_LINKS</key><string>1</string>"));
+    assert!(
+        launchd_plist(&talk_spec).contains("<key>NEXUS_ALLOW_TALK_LINKS</key><string>1</string>")
+    );
     assert!(windows_runner_script(&talk_spec).contains("$env:NEXUS_ALLOW_TALK_LINKS = '1'"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn installed_edited_definition_is_repaired_from_current_custom_prefix_without_starting() {
+    use nexus::gateway_service::{
+        gateway_service_needs_refresh, rewrite_installed_gateway_service_definition,
+    };
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    // This integration target has no other environment-mutating tests. Restore inherited
+    // supervision identity even if an assertion fails; never touch the operator's service files.
+    struct SavedEnv(Vec<(&'static str, Option<OsString>)>);
+    impl Drop for SavedEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
+    let _saved = SavedEnv(
+        [
+            "HOME",
+            "NEXUS_HOME",
+            "XDG_CONFIG_HOME",
+            "PATH",
+            "NEXUS_GATEWAY_BIN",
+            "NEXUS_ALLOW_TALK_LINKS",
+            "NEXUS_CLIENT_KEY",
+            "NEXUS_SESSION_ID",
+            "NEXUS_NAME",
+            "NEXUS_TEST_GATEWAY_COMMANDS",
+        ]
+        .into_iter()
+        .map(|key| (key, env::var_os(key)))
+        .collect(),
+    );
+    let temp = tempfile::TempDir::new().unwrap();
+    let home = temp.path().join("runtime");
+    let user = temp.path().join("user");
+    let config = temp.path().join("config");
+    let bin = temp.path().join("custom npm prefix/bin");
+    let node_dir = temp.path().join("current node/bin");
+    for dir in [&home, &user, &config, &bin, &node_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let gateway = bin.join("nexus-gateway");
+    let node = node_dir.join("node");
+    let commands = temp.path().join("service-commands");
+    fs::write(&gateway, "#!/usr/bin/env node\n").unwrap();
+    fs::write(&node, "#!/bin/sh\nexit 97\n").unwrap();
+    let manager = bin.join("systemctl");
+    fs::write(
+        &manager,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_GATEWAY_COMMANDS\"\n",
+    )
+    .unwrap();
+    for executable in [&gateway, &node, &manager] {
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    env::set_var("HOME", &user);
+    env::set_var("NEXUS_HOME", &home);
+    env::set_var("XDG_CONFIG_HOME", &config);
+    env::set_var("PATH", env::join_paths([&bin, &node_dir]).unwrap());
+    env::set_var("NEXUS_GATEWAY_BIN", &gateway);
+    env::set_var("NEXUS_TEST_GATEWAY_COMMANDS", &commands);
+    for key in ["NEXUS_CLIENT_KEY", "NEXUS_SESSION_ID", "NEXUS_NAME"] {
+        env::remove_var(key);
+    }
+
+    let definition = if cfg!(target_os = "macos") {
+        user.join("Library/LaunchAgents/io.egregore.nexus.gateway.plist")
+    } else {
+        config.join("systemd/user/nexus-gateway.service")
+    };
+    let render = if cfg!(target_os = "macos") {
+        launchd_plist
+    } else {
+        systemd_unit
+    };
+    assert!(!gateway_service_needs_refresh().unwrap());
+    assert!(!rewrite_installed_gateway_service_definition().unwrap());
+    assert!(!definition.exists());
+    assert!(!commands.exists());
+
+    fs::create_dir_all(definition.parent().unwrap()).unwrap();
+    for talk in [true, false] {
+        fs::write(
+            home.join("nexus.toml"),
+            format!("[peer]\nallow_talk_links = {talk}\n"),
+        )
+        .unwrap();
+        env::set_var("NEXUS_ALLOW_TALK_LINKS", if talk { "0" } else { "1" });
+        let expected = GatewayServiceSpec {
+            executable: node.clone(),
+            args: vec![gateway.clone().into_os_string()],
+            home: home.clone(),
+            log: home.join("gateway.log"),
+            allow_talk_links: talk,
+        };
+        let legacy = GatewayServiceSpec {
+            executable: gateway.clone(),
+            args: Vec::new(),
+            ..expected.clone()
+        };
+        let edited = if cfg!(target_os = "macos") {
+            render(&legacy).replace("<key>NEXUS_HOME</key>", "<key>PATH</key><string>/operator/edited/bin:/usr/bin</string><key>NEXUS_HOME</key>")
+        } else {
+            render(&legacy).replace(
+                "[Service]\n",
+                "[Service]\nEnvironment=PATH=/operator/edited/bin:/usr/bin\n",
+            )
+        };
+        fs::write(&definition, edited).unwrap();
+        assert!(gateway_service_needs_refresh().unwrap());
+        assert!(rewrite_installed_gateway_service_definition().unwrap());
+        assert_eq!(fs::read_to_string(&definition).unwrap(), render(&expected));
+        let calls = fs::read_to_string(&commands).unwrap_or_default();
+        assert!(!gateway_service_needs_refresh().unwrap());
+        assert!(!rewrite_installed_gateway_service_definition().unwrap());
+        assert_eq!(fs::read_to_string(&commands).unwrap_or_default(), calls);
+    }
+    let calls = fs::read_to_string(&commands).unwrap_or_default();
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["--user daemon-reload", "--user daemon-reload"]
+        );
+    } else {
+        assert!(calls.is_empty());
+    }
+    assert!(!home.join("daemon-ipc-endpoint.json").exists());
+    assert!(!home.join("gateway.json").exists());
 }
 
 fn spec() -> GatewayServiceSpec {
