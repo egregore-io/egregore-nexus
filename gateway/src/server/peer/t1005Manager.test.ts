@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AddressInfo } from "node:net";
-import type { Client } from "@libsql/client";
+import type { Client, InArgs, InStatement } from "@libsql/client";
 import WebSocket from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -149,11 +149,10 @@ describe("T1005 Manager visibility and T1006 real peer admission", () => {
     const entered = new Promise<void>(resolve => { enter = resolve; });
     const gate = new Promise<void>(resolve => { release = resolve; });
     let held = false;
-    const lookup = vi.spyOn(host.db, "execute").mockImplementation(async (...args) => {
-      const statement = args[0];
+    const lookup = vi.spyOn(host.db, "execute").mockImplementation(async (statement: InStatement, args?: InArgs) => {
       const sql = typeof statement === "string" ? statement : statement.sql;
       if (!held && sql.startsWith("SELECT visibility_json")) { held = true; enter(); await gate; }
-      return execute(...args);
+      return typeof statement === "string" ? execute(statement, args) : execute(statement);
     });
     const syncing = host.manager.syncLocalRosterNow(true);
     try {
