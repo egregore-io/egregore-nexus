@@ -216,6 +216,37 @@ impl<'a> CommandIntents<'a> {
         Ok(updated == 1)
     }
 
+    /// Mark an operator prompt interrupted after its un-replied text was cleared from a headed
+    /// composer before reply. Transitions the `command_intents` row to `'cancelled'`, stores the
+    /// structured interrupted `result_json` / `error_json`, and bumps `revision` so
+    /// `trg_command_intent_queue_update` emits a `cancelled` transition to `sessionQueue`.
+    pub async fn mark_prompt_interrupted(
+        &self,
+        command_id: &str,
+        attempts: i64,
+        result_json: &str,
+        error_json: &str,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        let updated = self
+            .store
+            .execute_identity_parameterized_write(
+                "mark_prompt_interrupted",
+                "UPDATE command_intents SET status = 'cancelled', result_json = ?3, \
+             error_json = ?4, completed_at = COALESCE(completed_at, ?5), \
+             lease_until = NULL, revision = revision + 1 \
+             WHERE command_id = ?1 AND attempts = ?2 \
+               AND kind IN ('harness.prompt', 'harness.steer') \
+               AND status IN ('claimed', 'done')",
+                params![command_id, attempts, result_json, error_json, now],
+            )
+            .await?;
+        if updated > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(updated == 1)
+    }
+
     /// Settle one attempt without permitting a late callback to overwrite a newer/terminal row.
     pub async fn settle_prompt_claim(
         &self,

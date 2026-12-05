@@ -950,6 +950,8 @@ export interface CommandQueueEntry {
 	error?: string;
 	/** Structured durable error code, never parsed from the display message. */
 	errorCode?: number;
+	/** Short structured error reason (e.g. `"interrupted"`), never parsed from the display message. */
+	errorReason?: string;
 	/** Computed by the read authority from the authenticated requester and stored caller. */
 	correlationOwned?: boolean;
 	/** The harness has admitted the text into its own queue. The matching user-input event is separate. */
@@ -1058,6 +1060,8 @@ export interface CommandQueueTransition {
 	mode: string;
 	revision: number;
 	correlationOwned?: boolean;
+	/** Short structured error reason (e.g. `"interrupted"`), never parsed from the display message. */
+	errorReason?: string;
 	/** The harness has admitted the text into its own queue. The matching user-input event is separate. */
 	nativeQueued?: boolean;
 }

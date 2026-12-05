@@ -19,6 +19,8 @@ mod claude_bus_queue;
 mod t539_delivery;
 #[path = "t539_harnesses.rs"]
 mod t539_harnesses;
+#[path = "t1021_interrupted_prompt.rs"]
+mod t1021_interrupted_prompt;
 
 #[cfg(unix)]
 #[path = "opencode_revival.rs"]
@@ -13099,6 +13101,7 @@ async fn submit_via_raw_input(
         headed_delivery::DeliveryScope {
             prewrite_deadline: Some(Instant::now() + prewrite_budget),
             held: None,
+            ..Default::default()
         },
         async move {
             match lane {

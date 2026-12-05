@@ -1,0 +1,1186 @@
+//! Stop-interrupted prompt origin tracking, matching, priority bus recovery, and non-cancellable
+//! operator interruption settlement.
+//!
+//! All concrete harness rendering rules stay behind the owning harness boundary; this module
+//! manages harness-neutral origin tracking, post-Stop keystroke proof, owned bus recovery
+//! obligations, and durable operator settlement reconciliation.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use nexus_common::input_receipt::InputReceiptKind;
+use nexus_harness_claude::native::{
+    forwarder::ClaudeForwarderStats,
+    model_reporting::ClaudeResponseModel,
+    turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
+};
+use nexus_pty::TurnAcceptanceObserver;
+
+use super::claude_native_forwarder::{
+    prune_transcript_accepted, ClaudeActivity, ClaudeTurnCompletion, PendingAcceptedInput,
+};
+
+const MAX_TRACKED_DELIVERED_PROMPTS: usize = 64;
+
+/// Origin of a prompt delivered to a headed session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveredPromptOrigin {
+    /// ALL `<nexus ...>` bus deliveries (DM, channel, thread, topic, notification).
+    Bus,
+    /// Raw operator chat `prompt` via `command_intents` / `admit_operator_prompt`.
+    Operator,
+}
+
+/// Target identity for an interrupted prompt match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterruptedMatchTarget {
+    Tracked(u64),
+    BusRecovery(u64),
+}
+
+/// Match result when a headed composer holds an interrupted Nexus-delivered prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InterruptedPromptMatch {
+    pub(crate) target: InterruptedMatchTarget,
+    pub(crate) pending_id: u64,
+    pub(crate) origin: DeliveredPromptOrigin,
+    pub(crate) raw_text: String,
+    pub(crate) was_native_queued: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackedDeliveredPrompt {
+    pub(crate) id: u64,
+    pub(crate) pending_id: u64,
+    pub(crate) origin: DeliveredPromptOrigin,
+    pub(crate) raw_text: String,
+    pub(crate) native_session: Option<String>,
+    pub(crate) prompt_id: Option<String>,
+    pub(crate) delivered_to_tui: bool,
+    pub(crate) replied: bool,
+    pub(crate) interrupted: bool,
+    pub(crate) interrupt_key_mark: Option<u64>,
+    pub(crate) was_native_queued: bool,
+    pub(crate) observer: Option<Arc<dyn TurnAcceptanceObserver>>,
+    pub(crate) interrupt_claimed: bool,
+}
+
+/// Original un-accepted queue receipt linked to an interrupted bus recovery obligation.
+#[derive(Clone)]
+pub(crate) struct LinkedOriginalBusReceipt {
+    pub(crate) pending_id: u64,
+    pub(crate) observer: Arc<dyn TurnAcceptanceObserver>,
+    pub(crate) settlement_override: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+/// Owned priority recovery obligation for an interrupted bus prompt.
+///
+/// Created before the first destructive composer clear and retained across cancellations and
+/// pre-entry deferrals until a fresh redelivery attempt either succeeds (`Accepted`/`Queued`) or
+/// crosses an uncertain Enter/session rotation.
+#[derive(Clone)]
+pub(crate) struct BusRecoveryObligation {
+    pub(crate) id: u64,
+    pub(crate) orig_pending_id: u64,
+    pub(crate) raw_text: String,
+    pub(crate) native_session: Option<String>,
+    pub(crate) interrupt_key_mark: Option<u64>,
+    pub(crate) clear_attempted: bool,
+    pub(crate) composer_cleared: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) linked_original: Option<LinkedOriginalBusReceipt>,
+}
+
+/// Retained operator interruption settlement obligation when a durable store write fails or is
+/// running asynchronously in a non-cancellable task.
+#[derive(Clone)]
+pub(crate) struct RetainedOperatorSettlement {
+    pub(crate) id: u64,
+    pub(crate) observer: Arc<dyn TurnAcceptanceObserver>,
+    pub(crate) reason: String,
+    pub(crate) delivered: bool,
+    pub(crate) in_flight: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct InterruptedPromptTracker {
+    pub(crate) prompts: VecDeque<TrackedDeliveredPrompt>,
+    pub(crate) bus_recoveries: VecDeque<BusRecoveryObligation>,
+    pub(crate) retained_operator_settlements: VecDeque<RetainedOperatorSettlement>,
+    next_id: u64,
+    next_recovery_id: u64,
+    next_settlement_id: u64,
+}
+
+impl InterruptedPromptTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            prompts: VecDeque::new(),
+            bus_recoveries: VecDeque::new(),
+            retained_operator_settlements: VecDeque::new(),
+            next_id: 1,
+            next_recovery_id: 1,
+            next_settlement_id: 1,
+        }
+    }
+
+    pub(crate) fn push_tracked(
+        &mut self,
+        pending_id: u64,
+        origin: DeliveredPromptOrigin,
+        raw_text: String,
+        native_session: Option<String>,
+        delivered_to_tui: bool,
+        observer: Option<Arc<dyn TurnAcceptanceObserver>>,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.prompts.push_back(TrackedDeliveredPrompt {
+            id,
+            pending_id,
+            origin,
+            raw_text,
+            native_session,
+            prompt_id: None,
+            delivered_to_tui,
+            replied: false,
+            interrupted: false,
+            interrupt_key_mark: None,
+            was_native_queued: false,
+            observer,
+            interrupt_claimed: false,
+        });
+        while self.prompts.len() > MAX_TRACKED_DELIVERED_PROMPTS {
+            self.prompts.pop_front();
+        }
+        id
+    }
+
+    pub(crate) fn remove_undelivered_for_pending(&mut self, pending_id: u64) {
+        self.prompts
+            .retain(|tracked| !(tracked.pending_id == pending_id && !tracked.delivered_to_tui));
+    }
+
+    pub(crate) fn mark_delivered_to_tui(&mut self, pending_id: u64, was_native_queued: bool) {
+        if let Some(tracked) = self
+            .prompts
+            .iter_mut()
+            .rev()
+            .find(|tracked| tracked.pending_id == pending_id)
+        {
+            tracked.delivered_to_tui = true;
+            if was_native_queued {
+                tracked.was_native_queued = true;
+            }
+        }
+    }
+
+    pub(crate) fn mark_interrupted_on_stop(
+        &mut self,
+        native_session: Option<&str>,
+        key_mark: Option<u64>,
+    ) {
+        for tracked in self.prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.replied
+                && (tracked.native_session.is_none()
+                    || native_session.is_none()
+                    || tracked.native_session.as_deref() == native_session)
+            {
+                tracked.interrupted = true;
+                tracked.interrupt_key_mark = match (tracked.interrupt_key_mark, key_mark) {
+                    (Some(prev), Some(next)) => Some(prev.min(next)),
+                    (None, next) => next,
+                    (prev, None) => prev,
+                };
+            }
+        }
+    }
+
+    pub(crate) fn mark_back_in_composer(&mut self, pending_ids: &[u64], key_mark: Option<u64>) {
+        if pending_ids.is_empty() {
+            return;
+        }
+        for tracked in self.prompts.iter_mut() {
+            if !tracked.replied && pending_ids.contains(&tracked.pending_id) {
+                tracked.interrupted = true;
+                tracked.was_native_queued = true;
+                if tracked.interrupt_key_mark.is_none() {
+                    tracked.interrupt_key_mark = key_mark;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retain_for_session(
+        &mut self,
+        native_session: Option<&str>,
+    ) -> Vec<LinkedOriginalBusReceipt> {
+        self.prompts
+            .retain(|tracked| tracked.native_session.as_deref() == native_session);
+        let mut dropped_links = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.bus_recoveries.len());
+        while let Some(ob) = self.bus_recoveries.pop_front() {
+            if ob.native_session.as_deref() == native_session {
+                kept.push_back(ob);
+            } else if let Some(link) = ob.linked_original {
+                dropped_links.push(link);
+            }
+        }
+        self.bus_recoveries = kept;
+        dropped_links
+    }
+
+    pub(crate) fn match_readable(
+        &self,
+        native_session: Option<&str>,
+        box_text: &str,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+        matcher: fn(&str, &str) -> bool,
+    ) -> Option<InterruptedPromptMatch> {
+        if let Some(tracked) = self.prompts.iter().rev().find(|tracked| {
+            tracked.delivered_to_tui
+                && !tracked.replied
+                && tracked.interrupted
+                && !tracked.interrupt_claimed
+                && tracked.interrupt_key_mark == Some(key_seq)
+                && (tracked.native_session.is_none()
+                    || native_session.is_none()
+                    || tracked.native_session.as_deref() == native_session)
+                && matcher(&tracked.raw_text, box_text)
+        }) {
+            return Some(InterruptedPromptMatch {
+                target: InterruptedMatchTarget::Tracked(tracked.id),
+                pending_id: tracked.pending_id,
+                origin: tracked.origin,
+                raw_text: tracked.raw_text.clone(),
+                was_native_queued: tracked.was_native_queued,
+            });
+        }
+        self.bus_recoveries
+            .iter()
+            .find(|ob| {
+                !ob.composer_cleared
+                    && (!ob.in_flight || active_obligation_id == Some(ob.id))
+                    && ob.interrupt_key_mark == Some(key_seq)
+                    && (ob.native_session.is_none()
+                        || native_session.is_none()
+                        || ob.native_session.as_deref() == native_session)
+                    && ((active_obligation_id == Some(ob.id) && ob.clear_attempted)
+                        || matcher(&ob.raw_text, box_text))
+            })
+            .map(|ob| InterruptedPromptMatch {
+                target: InterruptedMatchTarget::BusRecovery(ob.id),
+                pending_id: ob.orig_pending_id,
+                origin: DeliveredPromptOrigin::Bus,
+                raw_text: ob.raw_text.clone(),
+                was_native_queued: ob.linked_original.is_some(),
+            })
+    }
+
+    pub(crate) fn match_placeholder(
+        &self,
+        native_session: Option<&str>,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        if let Some(tracked) = self.prompts.iter().rev().find(|tracked| {
+            tracked.delivered_to_tui
+                && !tracked.replied
+                && tracked.interrupted
+                && !tracked.interrupt_claimed
+                && tracked.interrupt_key_mark == Some(key_seq)
+                && (tracked.native_session.is_none()
+                    || native_session.is_none()
+                    || tracked.native_session.as_deref() == native_session)
+        }) {
+            return Some(InterruptedPromptMatch {
+                target: InterruptedMatchTarget::Tracked(tracked.id),
+                pending_id: tracked.pending_id,
+                origin: tracked.origin,
+                raw_text: tracked.raw_text.clone(),
+                was_native_queued: tracked.was_native_queued,
+            });
+        }
+        self.bus_recoveries
+            .iter()
+            .find(|ob| {
+                !ob.composer_cleared
+                    && (!ob.in_flight || active_obligation_id == Some(ob.id))
+                    && ob.interrupt_key_mark == Some(key_seq)
+                    && (ob.native_session.is_none()
+                        || native_session.is_none()
+                        || ob.native_session.as_deref() == native_session)
+            })
+            .map(|ob| InterruptedPromptMatch {
+                target: InterruptedMatchTarget::BusRecovery(ob.id),
+                pending_id: ob.orig_pending_id,
+                origin: DeliveredPromptOrigin::Bus,
+                raw_text: ob.raw_text.clone(),
+                was_native_queued: ob.linked_original.is_some(),
+            })
+    }
+
+    pub(crate) fn claim_next_bus_recovery(&mut self) -> Option<(u64, String, bool)> {
+        let ob = self.bus_recoveries.iter_mut().find(|ob| !ob.in_flight)?;
+        ob.in_flight = true;
+        Some((ob.id, ob.raw_text.clone(), ob.composer_cleared))
+    }
+
+    pub(crate) fn stage_bus_recovery_from_tracked(
+        &mut self,
+        tracked_id: u64,
+        linked_original: Option<LinkedOriginalBusReceipt>,
+    ) -> Option<(u64, String, bool)> {
+        let pos = self.prompts.iter().position(|tracked| {
+            tracked.id == tracked_id && tracked.origin == DeliveredPromptOrigin::Bus
+        })?;
+        let tracked = self.prompts.remove(pos)?;
+        let id = self.next_recovery_id;
+        self.next_recovery_id += 1;
+        let raw_text = tracked.raw_text.clone();
+        self.bus_recoveries.push_back(BusRecoveryObligation {
+            id,
+            orig_pending_id: tracked.pending_id,
+            raw_text: tracked.raw_text,
+            native_session: tracked.native_session,
+            interrupt_key_mark: tracked.interrupt_key_mark,
+            clear_attempted: false,
+            composer_cleared: false,
+            in_flight: true,
+            linked_original,
+        });
+        Some((id, raw_text, false))
+    }
+
+    pub(crate) fn claim_existing_bus_recovery(
+        &mut self,
+        obligation_id: u64,
+    ) -> Option<(u64, String, bool)> {
+        let ob = self
+            .bus_recoveries
+            .iter_mut()
+            .find(|ob| ob.id == obligation_id && !ob.in_flight)?;
+        ob.in_flight = true;
+        Some((ob.id, ob.raw_text.clone(), ob.composer_cleared))
+    }
+
+    pub(crate) fn mark_bus_recovery_clear_attempted(&mut self, obligation_id: u64) {
+        if let Some(ob) = self
+            .bus_recoveries
+            .iter_mut()
+            .find(|ob| ob.id == obligation_id)
+        {
+            ob.clear_attempted = true;
+        }
+    }
+
+    pub(crate) fn mark_bus_recovery_composer_cleared(&mut self, obligation_id: u64) {
+        if let Some(ob) = self
+            .bus_recoveries
+            .iter_mut()
+            .find(|ob| ob.id == obligation_id)
+        {
+            ob.composer_cleared = true;
+        }
+    }
+
+    pub(crate) fn retire_bus_recovery(
+        &mut self,
+        obligation_id: u64,
+    ) -> Option<BusRecoveryObligation> {
+        let pos = self
+            .bus_recoveries
+            .iter()
+            .position(|ob| ob.id == obligation_id)?;
+        self.bus_recoveries.remove(pos)
+    }
+
+    pub(crate) fn release_bus_recovery_for_retry(
+        &mut self,
+        obligation_id: u64,
+        composer_still_cleared: bool,
+    ) {
+        if let Some(ob) = self
+            .bus_recoveries
+            .iter_mut()
+            .find(|ob| ob.id == obligation_id)
+        {
+            ob.in_flight = false;
+            if !composer_still_cleared {
+                ob.composer_cleared = false;
+            }
+        }
+    }
+
+    pub(crate) fn claim_operator_interrupt(&mut self, tracked_id: u64) -> Option<u64> {
+        let tracked = self.prompts.iter_mut().find(|tracked| {
+            tracked.id == tracked_id
+                && tracked.origin == DeliveredPromptOrigin::Operator
+                && !tracked.interrupt_claimed
+        })?;
+        tracked.interrupt_claimed = true;
+        Some(tracked.pending_id)
+    }
+
+    pub(crate) fn release_operator_interrupt(&mut self, tracked_id: u64) {
+        if let Some(tracked) = self.prompts.iter_mut().find(|t| t.id == tracked_id) {
+            tracked.interrupt_claimed = false;
+        }
+    }
+
+    pub(crate) fn take_operator_interrupt(
+        &mut self,
+        tracked_id: u64,
+    ) -> Option<TrackedDeliveredPrompt> {
+        let pos = self
+            .prompts
+            .iter()
+            .position(|tracked| tracked.id == tracked_id)?;
+        self.prompts.remove(pos)
+    }
+
+    pub(crate) fn stage_operator_settlement(
+        &mut self,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        reason: String,
+        delivered: bool,
+    ) -> u64 {
+        let id = self.next_settlement_id;
+        self.next_settlement_id += 1;
+        self.retained_operator_settlements
+            .push_back(RetainedOperatorSettlement {
+                id,
+                observer,
+                reason,
+                delivered,
+                in_flight: true,
+            });
+        id
+    }
+
+    pub(crate) fn complete_operator_settlement(&mut self, settlement_id: u64) {
+        self.retained_operator_settlements
+            .retain(|entry| entry.id != settlement_id);
+    }
+
+    pub(crate) fn release_failed_operator_settlement(&mut self, settlement_id: u64) {
+        if let Some(entry) = self
+            .retained_operator_settlements
+            .iter_mut()
+            .find(|entry| entry.id == settlement_id)
+        {
+            entry.in_flight = false;
+        }
+    }
+
+    pub(crate) fn claim_operator_settlements_for_reconcile(
+        &mut self,
+    ) -> Vec<(u64, Arc<dyn TurnAcceptanceObserver>, String, bool)> {
+        let mut out = Vec::new();
+        for entry in self.retained_operator_settlements.iter_mut() {
+            if !entry.in_flight {
+                entry.in_flight = true;
+                out.push((
+                    entry.id,
+                    entry.observer.clone(),
+                    entry.reason.clone(),
+                    entry.delivered,
+                ));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mark_active_prompts_replied(
+        &mut self,
+        native_session: Option<&str>,
+        prompt_id: Option<&str>,
+    ) {
+        mark_active_prompts_replied(&mut self.prompts, native_session, prompt_id);
+    }
+
+    pub(crate) fn mark_prompts_interrupted(
+        &mut self,
+        native_session: Option<&str>,
+        prompt_id: Option<&str>,
+        key_mark: Option<u64>,
+    ) {
+        mark_prompts_interrupted(&mut self.prompts, native_session, prompt_id, key_mark);
+    }
+
+    pub(crate) fn update_prompts_on_stop(
+        &mut self,
+        native_session: Option<&str>,
+        prompt_id: Option<&str>,
+        key_mark: Option<u64>,
+    ) {
+        update_prompts_on_stop(&mut self.prompts, native_session, prompt_id, key_mark);
+    }
+}
+
+pub(crate) fn mark_active_prompts_replied(
+    prompts: &mut VecDeque<TrackedDeliveredPrompt>,
+    native_session: Option<&str>,
+    prompt_id: Option<&str>,
+) {
+    let matches_session = |tracked: &TrackedDeliveredPrompt| {
+        tracked.native_session.is_none()
+            || native_session.is_none()
+            || tracked.native_session.as_deref() == native_session
+    };
+    if let Some(pid) = prompt_id {
+        let mut any = false;
+        for tracked in prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.was_native_queued
+                && matches_session(tracked)
+                && tracked.prompt_id.as_deref() == Some(pid)
+            {
+                tracked.replied = true;
+                tracked.interrupted = false;
+                any = true;
+            }
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
+        tracked.delivered_to_tui
+            && !tracked.was_native_queued
+            && matches_session(tracked)
+            && (prompt_id.is_none() || tracked.prompt_id.is_none())
+    }) {
+        tracked.replied = true;
+        tracked.interrupted = false;
+    }
+}
+
+pub(crate) fn mark_prompts_interrupted(
+    prompts: &mut VecDeque<TrackedDeliveredPrompt>,
+    native_session: Option<&str>,
+    prompt_id: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let matches_session = |tracked: &TrackedDeliveredPrompt| {
+        tracked.native_session.is_none()
+            || native_session.is_none()
+            || tracked.native_session.as_deref() == native_session
+    };
+    if let Some(pid) = prompt_id {
+        let mut any = false;
+        for tracked in prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.replied
+                && matches_session(tracked)
+                && tracked.prompt_id.as_deref() == Some(pid)
+            {
+                tracked.interrupted = true;
+                tracked.interrupt_key_mark = match (tracked.interrupt_key_mark, key_mark) {
+                    (Some(prev), Some(next)) => Some(prev.min(next)),
+                    (None, next) => next,
+                    (prev, None) => prev,
+                };
+                any = true;
+            }
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
+        tracked.delivered_to_tui
+            && !tracked.replied
+            && !tracked.was_native_queued
+            && matches_session(tracked)
+    }) {
+        tracked.interrupted = true;
+        if tracked.interrupt_key_mark.is_none() {
+            tracked.interrupt_key_mark = key_mark;
+        }
+    }
+}
+
+pub(crate) fn update_prompts_on_stop(
+    prompts: &mut VecDeque<TrackedDeliveredPrompt>,
+    native_session: Option<&str>,
+    prompt_id: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let matches_session = |tracked: &TrackedDeliveredPrompt| {
+        tracked.native_session.is_none()
+            || native_session.is_none()
+            || tracked.native_session.as_deref() == native_session
+    };
+    let handle = |tracked: &mut TrackedDeliveredPrompt| {
+        if tracked.replied {
+            tracked.interrupted = false;
+        } else {
+            tracked.interrupted = true;
+            if tracked.interrupt_key_mark.is_none() {
+                tracked.interrupt_key_mark = key_mark;
+            }
+        }
+    };
+    if let Some(pid) = prompt_id {
+        let mut any = false;
+        for tracked in prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.was_native_queued
+                && matches_session(tracked)
+                && tracked.prompt_id.as_deref() == Some(pid)
+            {
+                handle(tracked);
+                any = true;
+            }
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
+        tracked.delivered_to_tui && !tracked.was_native_queued && matches_session(tracked)
+    }) {
+        handle(tracked);
+    }
+}
+
+impl ClaudeTurnCompletion {
+    pub(crate) fn mark_prompt_delivered_to_tui(&self, pending_id: u64, was_native_queued: bool) {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .mark_delivered_to_tui(pending_id, was_native_queued);
+    }
+
+    /// Record an explicit interrupt (`interrupt_active_turn()`) on all un-replied delivered
+    /// prompts for this session and capture `key_seq` for post-Stop verification.
+    pub(crate) fn mark_interrupted_on_stop(&self, key_seq: Option<u64>) {
+        let key_mark = key_seq.or_else(|| self.current_key_seq());
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let session = state.native_session.clone();
+        state
+            .interrupted
+            .mark_interrupted_on_stop(session.as_deref(), key_mark);
+    }
+
+    /// Mark active non-queued turn(s) replied when assistant reply text or tool activity arrives.
+    pub(crate) fn observe_forwarder_stats(&self, stats: &ClaudeForwarderStats) {
+        if stats.text_events == 0 && stats.tool_call_events == 0 {
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let open_prompt_id = state.open.as_ref().and_then(|open| open.prompt_id.clone());
+        let session = state.native_session.clone();
+        state
+            .interrupted
+            .mark_active_prompts_replied(session.as_deref(), open_prompt_id.as_deref());
+    }
+
+    /// Check if `box_text` (extracted from `ComposerDraftState::Readable`) strictly matches an
+    /// un-replied interrupted prompt delivered by Nexus with zero post-Stop human keystrokes.
+    pub(crate) fn match_interrupted_readable(
+        &self,
+        box_text: &str,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let session = state.native_session.as_deref();
+        state.interrupted.match_readable(
+            session,
+            box_text,
+            key_seq,
+            active_obligation_id,
+            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text,
+        )
+    }
+
+    /// Check if a sole collapsed `[Pasted text #N +M lines]` placeholder matches an un-replied
+    /// interrupted prompt delivered by Nexus with zero intervening human keystrokes since Stop.
+    pub(crate) fn match_interrupted_placeholder(
+        &self,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let session = state.native_session.as_deref();
+        state
+            .interrupted
+            .match_placeholder(session, key_seq, active_obligation_id)
+    }
+
+    pub(crate) fn claim_operator_interrupt(&self, tracked_id: u64) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .claim_operator_interrupt(tracked_id)
+            .is_some()
+    }
+
+    pub(crate) fn release_operator_interrupt(&self, tracked_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        state.interrupted.release_operator_interrupt(tracked_id);
+    }
+
+    /// Retire an interrupted operator prompt after clearing it from the composer and settle its
+    /// durable state + observer inside a non-cancellable spawned completion task.
+    pub(crate) async fn finish_interrupted_operator(
+        &self,
+        tracked_id: u64,
+        reason: &str,
+    ) {
+        if let Some(handle) = self.spawn_interrupted_operator_settlement(tracked_id, reason) {
+            let _ = handle.await;
+        }
+    }
+
+    /// Launch a detached, non-cancellable settlement task for an interrupted operator prompt.
+    pub(crate) fn spawn_interrupted_operator_settlement(
+        &self,
+        tracked_id: u64,
+        reason: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (observer, delivered) = {
+            let mut state = self.activity.lock().unwrap();
+            let mut inputs = self.accepted_inputs.lock().unwrap();
+            let tracked = state.interrupted.take_operator_interrupt(tracked_id)?;
+            let mut native_recorded = tracked.prompt_id.is_some();
+            if let Some(input_pos) = inputs
+                .iter()
+                .position(|pending| pending.id == tracked.pending_id)
+            {
+                let pending = inputs.remove(input_pos).unwrap();
+                if pending.accepted.load(Ordering::SeqCst)
+                    || pending.receipt_bound.load(Ordering::SeqCst)
+                    || pending.transcript_credited
+                    || pending.receipt.is_some()
+                {
+                    native_recorded = true;
+                }
+                *pending.settlement_override.lock().unwrap() = Some(Ok(()));
+            }
+            (tracked.observer, native_recorded)
+        };
+        self.notify.notify_waiters();
+        let observer = observer?;
+        let reason = reason.to_string();
+        let settlement_id = {
+            let mut state = self.activity.lock().unwrap();
+            state
+                .interrupted
+                .stage_operator_settlement(observer.clone(), reason.clone(), delivered)
+        };
+        spawn_operator_settlement_task(
+            &self.activity,
+            settlement_id,
+            observer,
+            reason,
+            delivered,
+            "interrupted operator settlement failed durable commit; retaining obligation for reconciliation",
+        )
+    }
+
+    /// Synchronously claim retained operator interruption settlements and spawn an independent,
+    /// non-cancellable task for each so caller cancellation cannot strand or drop publication.
+    pub(crate) fn reconcile_interrupted_operator_settlements(
+        &self,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let items = {
+            let mut state = self.activity.lock().unwrap();
+            state.interrupted.claim_operator_settlements_for_reconcile()
+        };
+        let mut handles = Vec::with_capacity(items.len());
+        for (settlement_id, observer, reason, delivered) in items {
+            if let Some(handle) = spawn_operator_settlement_task(
+                &self.activity,
+                settlement_id,
+                observer,
+                reason,
+                delivered,
+                "retained operator interruption settlement retry failed",
+            ) {
+                handles.push(handle);
+            }
+        }
+        handles
+    }
+
+    pub(crate) fn retained_operator_settlements_count(&self) -> usize {
+        self.activity
+            .lock()
+            .unwrap()
+            .interrupted
+            .retained_operator_settlements
+            .len()
+    }
+
+    /// Claim any pending priority bus recovery obligation left behind by an earlier cancel or
+    /// pre-entry deferral.
+    pub(crate) fn claim_next_priority_bus_recovery(&self) -> Option<(u64, String, bool)> {
+        let mut state = self.activity.lock().unwrap();
+        state.interrupted.claim_next_bus_recovery()
+    }
+
+    /// Stage an owned priority bus recovery obligation BEFORE any destructive composer clear.
+    pub(crate) fn begin_redeliver_interrupted_bus(
+        &self,
+        target: InterruptedMatchTarget,
+    ) -> Option<(u64, String, bool)> {
+        let mut state = self.activity.lock().unwrap();
+        match target {
+            InterruptedMatchTarget::Tracked(tracked_id) => {
+                let pending_id = state
+                    .interrupted
+                    .prompts
+                    .iter()
+                    .find(|t| t.id == tracked_id && t.origin == DeliveredPromptOrigin::Bus)
+                    .map(|t| t.pending_id)?;
+                let mut inputs = self.accepted_inputs.lock().unwrap();
+                let linked = inputs
+                    .iter_mut()
+                    .find(|p| {
+                        p.id == pending_id
+                            && p.owner == self.owner
+                            && !p.accepted.load(Ordering::SeqCst)
+                            && !p.receipt_bound.load(Ordering::SeqCst)
+                            && !p.accepting
+                            && p.receipt.is_none()
+                    })
+                    .map(|p| {
+                        p.superseded_by_redelivery = true;
+                        p.retained_after_queue_admission = false;
+                        p.orphan_since = None;
+                        LinkedOriginalBusReceipt {
+                            pending_id: p.id,
+                            observer: p.observer.clone(),
+                            settlement_override: p.settlement_override.clone(),
+                        }
+                    });
+                state
+                    .interrupted
+                    .stage_bus_recovery_from_tracked(tracked_id, linked)
+            }
+            InterruptedMatchTarget::BusRecovery(obligation_id) => {
+                state.interrupted.claim_existing_bus_recovery(obligation_id)
+            }
+        }
+    }
+
+    pub(crate) fn mark_redeliver_clear_attempted(&self, obligation_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .mark_bus_recovery_clear_attempted(obligation_id);
+    }
+
+    pub(crate) fn mark_redeliver_composer_cleared(&self, obligation_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .mark_bus_recovery_composer_cleared(obligation_id);
+    }
+
+    /// Allocate a brand-new `PendingAcceptedInput` and fresh receipt probe for one redelivery
+    /// attempt of `obligation_id`, strictly isolated from any original callback/receipt.
+    pub(crate) fn arm_redeliver_bus_attempt(
+        &self,
+        obligation_id: u64,
+    ) -> Option<(u64, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        let (transcript_after_offset, transcript_file_id) =
+            self.snapshot_transcript_tail_for_registration();
+        let mut state = self.activity.lock().unwrap();
+        let after_offset = self.current_hook_offset(&state);
+        let (raw_text, linked_orig_pair, observer) = {
+            let ob = state
+                .interrupted
+                .bus_recoveries
+                .iter()
+                .find(|ob| ob.id == obligation_id)?;
+            let (observer, linked_orig) = match &ob.linked_original {
+                Some(link) => (
+                    link.observer.clone(),
+                    Some((link.pending_id, link.settlement_override.clone())),
+                ),
+                None => {
+                    struct NoopRedeliverObserver;
+                    #[async_trait]
+                    impl TurnAcceptanceObserver for NoopRedeliverObserver {
+                        async fn accepted(&self) {}
+                    }
+                    (
+                        Arc::new(NoopRedeliverObserver) as Arc<dyn TurnAcceptanceObserver>,
+                        None,
+                    )
+                }
+            };
+            (ob.raw_text.clone(), linked_orig, observer)
+        };
+        let now_ns = nexus_common::time::now_ns();
+        let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let receipt_bound = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(AtomicBool::new(false));
+        let settlement_override = Arc::new(Mutex::new(None));
+        let receipt_kind = InputReceiptKind::bus_from_envelope(&raw_text);
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        prune_transcript_accepted(&mut inputs);
+        inputs.push_back(PendingAcceptedInput {
+            id,
+            text: raw_text.clone(),
+            receipt_kind,
+            observer: observer.clone(),
+            accepted: accepted.clone(),
+            receipt_bound: receipt_bound.clone(),
+            owner: self.owner,
+            native_session: state.native_session.clone(),
+            after_offset,
+            transcript_after_offset,
+            transcript_file_id,
+            receipt: None,
+            accepting: false,
+            retained_after_queue_admission: false,
+            terminal,
+            registered_at_ns: now_ns,
+            transcript_credited: false,
+            hook_absorbed: false,
+            accepted_at: None,
+            orphan_since: None,
+            awaiting_enter: None,
+            bus_queue: false,
+            redelivering: true,
+            superseded_by_redelivery: false,
+            settlement_override,
+            linked_orig: linked_orig_pair,
+        });
+        let native_session = state.native_session.clone();
+        state.interrupted.push_tracked(
+            id,
+            DeliveredPromptOrigin::Bus,
+            raw_text,
+            native_session,
+            false,
+            Some(observer),
+        );
+        drop(inputs);
+        drop(state);
+        self.receipt_poll_wake.notify_waiters();
+        let probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            accepted.load(Ordering::SeqCst) || receipt_bound.load(Ordering::SeqCst)
+        });
+        Some((id, probe))
+    }
+
+    pub(crate) fn finish_redeliver_bus_accepted(
+        &self,
+        obligation_id: u64,
+        pending_id: Option<u64>,
+    ) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let ob = state.interrupted.retire_bus_recovery(obligation_id);
+        let mut resolved_orig = None;
+        if let Some(pid) = pending_id {
+            if let Some(pending) = inputs.iter_mut().find(|p| p.id == pid) {
+                pending.redelivering = false;
+                if !pending.accepted.load(Ordering::SeqCst) {
+                    pending.retained_after_queue_admission = true;
+                    pending.bus_queue = true;
+                    pending.orphan_since = None;
+                } else if let Some(link) = pending.linked_orig.take() {
+                    resolved_orig = Some(link);
+                }
+            }
+            state.interrupted.mark_delivered_to_tui(pid, false);
+        } else if let Some(link) = ob.and_then(|ob| ob.linked_original) {
+            resolved_orig = Some((link.pending_id, link.settlement_override));
+        }
+        if let Some((orig_id, orig_override)) = resolved_orig {
+            *orig_override.lock().unwrap() = Some(Ok(()));
+            inputs.retain(|p| p.id != orig_id);
+        }
+        drop(inputs);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn finish_redeliver_bus_queued(&self, obligation_id: u64, pending_id: Option<u64>) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let _ = state.interrupted.retire_bus_recovery(obligation_id);
+        if let Some(pid) = pending_id {
+            if let Some(pending) = inputs.iter_mut().find(|p| p.id == pid) {
+                pending.redelivering = false;
+                if !pending.accepted.load(Ordering::SeqCst) {
+                    pending.retained_after_queue_admission = true;
+                    pending.bus_queue = true;
+                    pending.orphan_since = None;
+                }
+            }
+            state.interrupted.mark_delivered_to_tui(pid, true);
+        }
+    }
+
+    pub(crate) fn abort_redeliver_bus(
+        &self,
+        obligation_id: u64,
+        pending_id: Option<u64>,
+        enter_attempted: bool,
+        paste_written: bool,
+        cancelled: bool,
+        err: &str,
+    ) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let retain_obligation = !enter_attempted
+            && (cancelled
+                || nexus_pty::parse_headed_pre_entry_deferred(err).is_some()
+                || nexus_pty::parse_headed_operator_action_deferred(err).is_some());
+        if retain_obligation {
+            if let Some(pid) = pending_id {
+                inputs.retain(|p| p.id != pid);
+                state.interrupted.remove_undelivered_for_pending(pid);
+            }
+            let composer_still_cleared = !paste_written;
+            state
+                .interrupted
+                .release_bus_recovery_for_retry(obligation_id, composer_still_cleared);
+            return;
+        }
+        // Enter was attempted or outcome is uncertain: retire obligation without blind replay.
+        let ob = state.interrupted.retire_bus_recovery(obligation_id);
+        let mut linked_orig = None;
+        if let Some(pid) = pending_id {
+            if let Some(pos) = inputs.iter().position(|p| p.id == pid) {
+                let mut pending = inputs.remove(pos).unwrap();
+                if let Some(link) = pending.linked_orig.take() {
+                    linked_orig = Some(link);
+                }
+            }
+            state.interrupted.remove_undelivered_for_pending(pid);
+        }
+        if linked_orig.is_none() {
+            if let Some(link) = ob.and_then(|ob| ob.linked_original) {
+                linked_orig = Some((link.pending_id, link.settlement_override));
+            }
+        }
+        if let Some((orig_id, orig_override)) = linked_orig {
+            let settle_err =
+                if cancelled && nexus_pty::parse_headed_delivery_uncertain(err).is_none() {
+                    nexus_pty::headed_delivery_uncertain_error(err)
+                } else {
+                    err.to_owned()
+                };
+            *orig_override.lock().unwrap() = Some(Err(settle_err));
+            inputs.retain(|p| p.id != orig_id);
+        }
+        drop(inputs);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+pub(super) fn observe_delivered_prompt_turn_records(
+    state: &mut ClaudeActivity,
+    records: &[(ClaudeResponseModel, u64)],
+    turn_records: &[(ClaudeNativeTurnRecord, u64)],
+    root: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let mut interrupted_ids: HashSet<String> = HashSet::new();
+    let mut saw_assistant = false;
+    for (record, _) in turn_records {
+        if root.is_some_and(|r| r != record.native_session_id) {
+            continue;
+        }
+        match &record.kind {
+            ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
+                interrupted_ids.insert(prompt_id.clone());
+                state.interrupted.mark_prompts_interrupted(
+                    root,
+                    Some(prompt_id.as_str()),
+                    key_mark,
+                );
+            }
+            ClaudeNativeTurnRecordKind::Assistant { .. } => {
+                saw_assistant = true;
+            }
+            ClaudeNativeTurnRecordKind::Input { .. } | ClaudeNativeTurnRecordKind::Link => {}
+        }
+    }
+    if !saw_assistant {
+        saw_assistant = records
+            .iter()
+            .any(|(record, _)| root.is_none_or(|r| r == record.native_session_id));
+    }
+    if saw_assistant {
+        if let Some(open) = state.open.as_ref() {
+            let pid = open.prompt_id.clone();
+            if pid
+                .as_deref()
+                .is_none_or(|id| !interrupted_ids.contains(id))
+            {
+                state
+                    .interrupted
+                    .mark_active_prompts_replied(root, pid.as_deref());
+            }
+        }
+    }
+}
+
+fn spawn_operator_settlement_task(
+    activity: &Arc<Mutex<ClaudeActivity>>,
+    settlement_id: u64,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+    reason: String,
+    delivered: bool,
+    failure_message: &'static str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let activity = Arc::clone(activity);
+        Some(handle.spawn(async move {
+            match observer.input_interrupted(&reason, delivered).await {
+                Ok(()) => {
+                    let mut state = activity.lock().unwrap();
+                    state
+                        .interrupted
+                        .complete_operator_settlement(settlement_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::interrupted_prompt",
+                        settlement_id,
+                        %err,
+                        "{failure_message}"
+                    );
+                    let mut state = activity.lock().unwrap();
+                    state
+                        .interrupted
+                        .release_failed_operator_settlement(settlement_id);
+                }
+            }
+        }))
+    } else {
+        let mut state = activity.lock().unwrap();
+        state
+            .interrupted
+            .release_failed_operator_settlement(settlement_id);
+        None
+    }
+}

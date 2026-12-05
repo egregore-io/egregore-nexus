@@ -598,10 +598,7 @@ async fn queue_entries(
                 .to_string(),
             state: command_queue_state(&status, started_at),
             native_queued: if status == "done" {
-                native_queued_receipt(
-                    get_opt_text(&row, 12)?.as_deref(),
-                    runtime_owner.as_ref(),
-                )
+                native_queued_receipt(get_opt_text(&row, 12)?.as_deref(), runtime_owner.as_ref())
             } else {
                 None
             },
@@ -628,6 +625,7 @@ async fn queue_entries(
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .and_then(|value| value.get("code").and_then(Value::as_i64))
                 .and_then(|code| i32::try_from(code).ok()),
+            error_reason: structured_error_reason(get_opt_text(&row, 4)?.as_deref()),
             correlation_owned: None,
         });
         // Validate ownership before applying the bounded viewport; another lane cannot starve it.
@@ -833,7 +831,7 @@ async fn queue_events_after(
             "SELECT e.seq, e.session_id, e.command_id, e.client_message_id, \
                     c.kind, c.caller_name, c.caller_session_id, c.caller_agent_id, \
                     c.caller_principal_id, c.caller_kind, e.state, e.mode, e.revision, c.request_json, \
-                    (SELECT session_id FROM command_intent_events first WHERE first.command_id = c.command_id ORDER BY seq LIMIT 1), c.result_json \
+                    (SELECT session_id FROM command_intent_events first WHERE first.command_id = c.command_id ORDER BY seq LIMIT 1), c.result_json, c.error_json \
              FROM command_intent_events e \
              LEFT JOIN command_intents c ON c.command_id = e.command_id \
              WHERE e.seq > ?1 ORDER BY e.seq LIMIT 500",
@@ -888,6 +886,7 @@ async fn queue_events_after(
             mode: get_text(&row, 11)?,
             revision: get_opt_int(&row, 12)?.unwrap_or_default(),
             correlation_owned: None,
+            error_reason: structured_error_reason(get_opt_text(&row, 16)?.as_deref()),
         });
     }
     Ok(CommandQueueEventsPage {
@@ -896,6 +895,12 @@ async fn queue_events_after(
         latest_seq,
         gap,
     })
+}
+
+fn structured_error_reason(raw: Option<&str>) -> Option<String> {
+    let value: Value = serde_json::from_str(raw?).ok()?;
+    let reason = value.get("reason")?.as_str()?.trim();
+    (!reason.is_empty() && reason.len() <= 64).then(|| reason.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -941,10 +946,7 @@ async fn runtime_queue_ownership(
     })
 }
 
-fn native_queued_receipt(
-    raw: Option<&str>,
-    owner: Option<&RuntimeQueueOwnership>,
-) -> Option<bool> {
+fn native_queued_receipt(raw: Option<&str>, owner: Option<&RuntimeQueueOwnership>) -> Option<bool> {
     let owner = owner?;
     if !owner.active {
         return None;

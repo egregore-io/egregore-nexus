@@ -182,6 +182,9 @@ pub struct CommandQueueEntry {
     /// Structured durable error code, never parsed from the display message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<i32>,
+    /// Short structured error reason (e.g. `"interrupted"`), never parsed from the display message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<String>,
     /// Computed by the read authority from the authenticated requester and stored caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_owned: Option<bool>,
@@ -355,6 +358,9 @@ pub struct CommandQueueTransition {
     pub revision: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_owned: Option<bool>,
+    /// Short structured error reason (e.g. `"interrupted"`), never parsed from the display message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<String>,
     /// The harness has admitted the text into its own queue. The matching user-input event is separate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_queued: Option<bool>,

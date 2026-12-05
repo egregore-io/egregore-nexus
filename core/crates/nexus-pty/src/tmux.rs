@@ -195,6 +195,37 @@ impl TuiSubmitStrategy {
         }
     }
 
+    /// Whether the live composer holds ONLY a single collapsed `[Pasted text #N +M lines]`
+    /// placeholder with no extra text, closed composer borders, and coherent panes.
+    pub fn is_sole_paste_placeholder(self, full_pane: &str, non_dim_pane: &str) -> bool {
+        let Some(full) = self.locate_composer_region(full_pane) else {
+            return false;
+        };
+        if !full.closed
+            || full.overflowed
+            || !panes_correspond_for_composer(full_pane, non_dim_pane, &full)
+        {
+            return false;
+        }
+        let (non_dim_region, non_dim_closed) = self.composer_region_from(
+            non_dim_pane,
+            full.prompt_idx,
+            full.prompt_prefix_chars,
+            full.end_idx,
+        );
+        if !non_dim_closed {
+            return false;
+        }
+        let normalize_placeholder = |region: &str| {
+            let trimmed = region
+                .strip_prefix('\u{a0}')
+                .or_else(|| region.strip_prefix(' '))
+                .unwrap_or(region);
+            sole_paste_placeholder(trimmed.trim())
+        };
+        normalize_placeholder(&full.region) && normalize_placeholder(&non_dim_region)
+    }
+
     /// A native dialog that owns the keyboard (a permission or question with numbered options,
     /// a selection list, an approval prompt), whether or not the hook-decision broker tracks it.
     /// No key may be written while one is visible. `pane` is the full visible screen.

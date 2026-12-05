@@ -597,6 +597,7 @@ function queueEntry(
 ): CommandQueueEntry {
   const request = parseObject(row.request_json);
   const completedAt = nullableNumber(row.completed_at);
+  const errorReason = structuredErrorReason(row.error_json);
   return {
     commandId: String(row.command_id),
     clientMessageId:
@@ -618,6 +619,7 @@ function queueEntry(
     completedAt,
     error: errorMessage(row.error_json),
     errorCode: structuredErrorCode(row.error_json),
+    ...(errorReason !== undefined ? { errorReason } : {}),
   };
 }
 
@@ -629,6 +631,13 @@ function structuredErrorCode(raw: unknown): number | undefined {
     code <= 2147483647
     ? code
     : undefined;
+}
+
+function structuredErrorReason(raw: unknown): string | undefined {
+  const reason = parseObject(raw).reason;
+  if (typeof reason !== "string") return undefined;
+  const trimmed = reason.trim();
+  return trimmed.length > 0 && trimmed.length <= 64 ? trimmed : undefined;
 }
 
 async function latestQueueSeq(
@@ -682,6 +691,7 @@ async function queueEvents(
           ? row.binding_epoch
           : "0",
     };
+    const errorReason = structuredErrorReason(row.error_json);
     events.push({
       seq: Number(row.seq),
       sessionId,
@@ -706,6 +716,7 @@ async function queueEvents(
       mode: String(row.mode),
     revision: Number(row.revision),
       correlationOwned: correlationOwned(row, requester),
+    ...(errorReason !== undefined ? { errorReason } : {}),
     });
   }
   return { events, scannedSeq: Number(result.rows.at(-1)?.seq ?? afterSeq) };
