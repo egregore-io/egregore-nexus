@@ -282,6 +282,7 @@ export class PeerLinkManager {
   private readonly reconnectAttempts = new Map<string, number>();
   private readonly outboundTargets = new Map<string, PeerLinkSecretRecord>();
   private readonly pendingDialSockets = new Set<PeerSocket>();
+  private readonly dialOwners = new Map<string, { generation: number; ws: PeerSocket }>();
   private readonly pendingRelayAccepts = new Set<PeerSocket>();
   private readonly pendingRelaySessions = new Set<string>();
   private readonly pendingRelayAbortFns = new Set<() => void>();
@@ -423,6 +424,29 @@ export class PeerLinkManager {
     return () => {
       this.connectListeners.delete(listener);
     };
+  }
+
+  /** Event-driven bounded wait; never dials or changes link authority. */
+  waitForPeerReady(node: string, generation: number, timeoutMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ready: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(ready);
+      };
+      const check = () => {
+        if (this.stopped || !this.isCurrentGeneration(node, generation)) return finish(false);
+        const conn = this.active.get(node);
+        if (conn?.generation === generation && conn.handshakeComplete &&
+            conn.approvalState === "approved" && conn.ws.readyState === WebSocket.OPEN) finish(true);
+      };
+      const unsubscribe = this.onPeerConnected((connected) => { if (connected === node) check(); });
+      const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+      check();
+    });
   }
 
   onLinkApproved(listener: (node: string) => Promise<void> | void): () => void {
@@ -575,6 +599,7 @@ export class PeerLinkManager {
     this.reconnectTimers.clear();
     this.reconnectAttempts.clear();
     this.outboundTargets.clear();
+    this.dialOwners.clear();
     this.lastRosterDigestByPeer.clear();
 
     if (this.relayListenReconnectTimer) {
@@ -1453,13 +1478,20 @@ export class PeerLinkManager {
       }
 
       const hadTimer = this.reconnectTimers.has(cleanFrom);
+      // Pending handshakes captured the old label. Retire them rather than letting a
+      // late completion replace the renamed, already-owned live connection.
+      const pendingDial = this.dialOwners.get(cleanFrom);
+      if (pendingDial) {
+        this.dialOwners.delete(cleanFrom);
+        void closeWebSocketQuietly(pendingDial.ws, 1000, "link renamed");
+      }
       const attempts = this.reconnectAttempts.get(cleanFrom);
       this.clearReconnectTimer(cleanFrom);
       this.reconnectAttempts.delete(cleanFrom);
       if (attempts !== undefined) {
         this.reconnectAttempts.set(cleanTo, attempts);
       }
-      if (hadTimer && !this.stopped) {
+      if ((hadTimer || pendingDial) && !this.stopped) {
         this.scheduleReconnect(cleanTo, gen);
       }
 
@@ -2506,6 +2538,9 @@ export class PeerLinkManager {
     }
     const target = this.outboundTargets.get(link.node);
     if (!target || target.generation !== gen) return;
+    const current = this.active.get(link.node);
+    if (current?.generation === gen && current.ws.readyState === WebSocket.OPEN) return;
+    if (this.dialOwners.get(link.node)?.generation === gen) return;
     this.clearReconnectTimer(link.node);
 
     let localNodeId: string;
@@ -2550,6 +2585,10 @@ export class PeerLinkManager {
     });
     attachSocketErrorGuard(ws);
     this.pendingDialSockets.add(ws);
+    const owner = { generation: gen, ws };
+    this.dialOwners.set(link.node, owner);
+    const ownsDial = () => this.dialOwners.get(link.node) === owner &&
+      !this.stopped && this.isCurrentGeneration(link.node, gen);
     let attached = false;
 
     const earlyFrames: BufferedRawFrame[] = [];
@@ -2583,6 +2622,11 @@ export class PeerLinkManager {
     };
 
     const completeAttach = (peerWs: PeerSocket) => {
+      if (!ownsDial()) {
+        void closeWebSocketQuietly(peerWs, 1000, "dial superseded");
+        return;
+      }
+      this.dialOwners.delete(link.node);
       attached = true;
       this.attachConnection(
         link.node,
@@ -2600,6 +2644,7 @@ export class PeerLinkManager {
       const currentTarget = this.outboundTargets.get(link.node);
       if (
         earlyOverflow ||
+        !ownsDial() ||
         this.stopped ||
         !this.isCurrentGeneration(link.node, gen) ||
         !currentTarget ||
@@ -2638,6 +2683,7 @@ export class PeerLinkManager {
           const latestTarget = this.outboundTargets.get(link.node);
           if (
             this.stopped ||
+            !ownsDial() ||
             !this.isCurrentGeneration(link.node, gen) ||
             !latestTarget ||
             latestTarget.generation !== gen ||
@@ -2661,7 +2707,7 @@ export class PeerLinkManager {
           psk.fill(0);
           consumeEarlyFrames();
           this.pendingDialSockets.delete(ws);
-          if (attached || this.stopped || !this.isCurrentGeneration(link.node, gen)) return;
+          if (attached || !ownsDial()) return;
           this.markDialStatus(link.node, gen, "error", {
             lastError: redactPeerText(
               error instanceof Error ? error.message : "e2e handshake failed",
@@ -2672,7 +2718,7 @@ export class PeerLinkManager {
     });
 
     ws.on("error", (error) => {
-      if (attached || !this.isCurrentGeneration(link.node, gen)) return;
+      if (attached || !ownsDial()) return;
       this.markDialStatus(link.node, gen, "error", {
         lastError: redactPeerText(error.message || "peer connection error"),
         resetRosterSync: true,
@@ -2682,7 +2728,8 @@ export class PeerLinkManager {
     ws.once("close", (code, reason) => {
       consumeEarlyFrames();
       this.pendingDialSockets.delete(ws);
-      if (attached || !this.isCurrentGeneration(link.node, gen)) return;
+      if (attached || !ownsDial()) return;
+      this.dialOwners.delete(link.node);
       const closeDetail = reason.toString("utf8").trim();
       const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
       const relayCloseMessage = describeRelayCloseReason(code, reason);
@@ -2728,6 +2775,14 @@ export class PeerLinkManager {
     if (this.stopped || !this.isCurrentGeneration(node, generation)) {
       void closeWebSocketQuietly(ws, 1008, "link superseded");
       return;
+    }
+    // An authenticated incoming socket or completed owned dial wins. Any queued
+    // timer / older in-flight dial must not replace it after an asynchronous await.
+    this.clearReconnectTimer(node);
+    const pendingDial = this.dialOwners.get(node);
+    if (pendingDial) {
+      this.dialOwners.delete(node);
+      void closeWebSocketQuietly(pendingDial.ws, 1000, "dial superseded");
     }
     const previous = this.active.get(node);
     if (previous && previous.ws !== ws) {

@@ -18,6 +18,20 @@ protocol; the application release number is not an exact-match pairing requireme
 
 ## Per-peer agent visibility
 
+### Lost DM receipts
+
+If a peer socket is replaced or a DM RPC times out after transmission, the Gateway makes a bounded
+receipt-recovery attempt with the original delivery ID and exact recipient on the same approved
+link generation. The receiver's durable idempotency fence returns the original receipt without
+delivering a second message. Other peer RPCs are not automatically replayed.
+
+If recovery cannot establish the outcome, the request returns `peer_delivery_uncertain` (504), not
+"not delivered". A retry must use the original idempotency key; a new key is a new message and may
+duplicate an already-delivered effect. Recovery does not queue messages for an offline node or
+cross a revoked, rotated, renamed or replaced peer link.
+
+### Visibility selection
+
 With no visibility option, every local agent is visible. Set the starting selection when
 creating an invite, without another command after acceptance:
 
