@@ -102,7 +102,9 @@ describe("durable DM receipt recovery", () => {
     let now = 0;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const f = fixture();
-    f.current.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => { now = 5001; });
+    f.current.mockImplementation(async () => {
+      if (f.ready.mock.calls.length > 0) now = 5001;
+    });
     f.call.mockRejectedValueOnce(new PeerLinkError("peer_timeout", "timeout", 504));
     await expect(f.send()).rejects.toMatchObject({ code: "peer_delivery_uncertain" });
     expect(f.call).toHaveBeenCalledTimes(1);
