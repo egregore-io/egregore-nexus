@@ -4377,9 +4377,6 @@ fn acp_session_update_hook_metadata(
     }
 }
 
-/// Preserve native tool input exactly. When a harness supplies only content/locations, retain
-/// those complete tool-call details rather than presenting an empty permission to the operator.
-/// Bound the entire request, including offered option labels, before it can enter policy.
 /// Synchronous retirement belongs to the exact offer, including when its waiting task is
 /// cancelled before completion. Dropping a decision future alone cannot close a remote offer.
 struct PermissionOfferRetirement {
@@ -4402,6 +4399,9 @@ impl Drop for PermissionOfferRetirement {
     }
 }
 
+/// Preserve native tool input exactly. When a harness supplies only content/locations, retain
+/// those complete tool-call details rather than presenting an empty permission to the operator.
+/// Bound the entire request, including offered option labels, before it can enter policy.
 fn permission_disclosure(request: &RequestPermissionRequest) -> Option<serde_json::Value> {
     const MAX_PERMISSION_REQUEST_BYTES: usize = 64 * 1024;
     let bytes = serde_json::to_vec(request).ok()?;

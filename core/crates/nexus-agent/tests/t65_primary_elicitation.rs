@@ -3,9 +3,10 @@ use async_trait::async_trait;
 use nexus_agent::adapter::engine::{AcpEngine, AcpHookContext, HarnessCommand, LaunchCtx};
 use nexus_contracts::{acp::AcpMessage, acp_ports::AcpSessionTarget, HarnessId};
 use nexus_harness_core::{
-    ElicitationBrokerPort, ElicitationDecisionOutcome, ElicitationRequestRecord, HarnessHookRecord,
-    HookDecisionPort, HookPortError, HookRecordPort, PermissionDecisionOutcome,
-    PermissionRequestRecord, RecordReceipt,
+    AcpMapping, ElicitationBrokerPort, ElicitationDecisionOutcome, ElicitationRequestRecord,
+    HarnessHookRecord, HarnessMode, HookDecisionPort, HookKind, HookPortError, HookRecordPort,
+    PermissionDecisionOutcome, PermissionRequestRecord, RecordReceipt,
+    HOOK_CONTRACT_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use std::{
@@ -62,6 +63,83 @@ impl HookRecordPort for Records {
         })
     }
 }
+// A shared captured port carries both the exact question audit and independent T341 listeners.
+// Check every record before selecting the per-request pair, including unexpected request IDs.
+fn elicitation_audits<'a>(
+    records: &'a [HarnessHookRecord],
+    requests: &[ElicitationRequestRecord],
+) -> Vec<&'a HarnessHookRecord> {
+    let mut audits = Vec::new();
+    for record in records {
+        assert_eq!(record.schema_version, HOOK_CONTRACT_SCHEMA_VERSION);
+        assert_eq!(record.harness, "claude");
+        assert_eq!(record.mode, HarnessMode::HeadlessAcp);
+        assert_eq!(record.runtime_id, "host-runtime");
+        assert_eq!(record.session_id, "native-root-1");
+        if matches!(
+            record.event.as_str(),
+            "elicitation/create" | "elicitation/create.settled"
+        ) {
+            let request_id = record.payload["requestId"]
+                .as_str()
+                .expect("audit request ID");
+            let request = requests
+                .iter()
+                .find(|request| request.permission_record.request_id == request_id)
+                .expect("no foreign elicitation audit may be ignored");
+            assert_eq!(record.session_id, request.permission_record.session_id);
+            assert_eq!(record.runtime_id, request.permission_record.runtime_id);
+            audits.push(record);
+        } else {
+            assert_eq!(record.kind, HookKind::Listener);
+            assert_eq!(record.acp_mapping, AcpMapping::SessionUpdate);
+            let keys: &[&str] = match record.event.as_str() {
+                "session/opened" => &["nativeSessionId", "openKind"],
+                "turn/started" => &["nativeSessionId", "strict"],
+                "turn/completed" => &["nativeSessionId", "reason", "modelEvents"],
+                "turn/error" => &["nativeSessionId", "errorKind"],
+                event => panic!("unexpected record family: {event}"),
+            };
+            assert_eq!(record.payload["nativeSessionId"], record.session_id);
+            assert!(
+                record
+                    .payload
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| keys.contains(&key.as_str())),
+                "lifecycle listeners must contain only body-free coarse metadata"
+            );
+        }
+    }
+    assert_eq!(audits.len(), requests.len() * 2);
+    for request in requests {
+        let request_id = &request.permission_record.request_id;
+        let pair: Vec<_> = audits
+            .iter()
+            .copied()
+            .filter(|record| record.payload["requestId"] == *request_id)
+            .collect();
+        assert_eq!(
+            pair.iter()
+                .map(|record| record.event.as_str())
+                .collect::<Vec<_>>(),
+            ["elicitation/create", "elicitation/create.settled"]
+        );
+        assert_eq!(pair[0], &request.hook_record);
+        assert_eq!(pair[0].kind, HookKind::Request);
+        assert_eq!(pair[0].acp_mapping, AcpMapping::ElicitationCreate);
+        assert_eq!(pair[1].kind, HookKind::Listener);
+        assert_eq!(pair[1].acp_mapping, AcpMapping::None);
+        assert_eq!(pair[0].occurrence_id, format!("{request_id}:observed"));
+        assert_eq!(pair[1].occurrence_id, format!("{request_id}:settled"));
+    }
+    let audit = serde_json::to_string(records).unwrap();
+    assert!(!audit.contains("QUESTION_SECRET") && !audit.contains("ANSWER_SECRET"));
+    assert!(!audit.contains("forged-agent") && !audit.contains("forged-runtime"));
+    audits
+}
+
 struct NoPermission;
 #[async_trait]
 impl HookDecisionPort for NoPermission {
@@ -247,9 +325,10 @@ async fn primary_elicitation_captures_host_identity_and_native_root_without_body
         json!({"action":"accept","content":{"answer":"ANSWER_SECRET"}})
     );
     let records = fixture.records.0.lock().unwrap();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[1].event, "elicitation/create.settled");
-    assert_eq!(records[1].payload["state"], "response_written_locally");
+    let audits = elicitation_audits(&records, &requests);
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[1].event, "elicitation/create.settled");
+    assert_eq!(audits[1].payload["state"], "response_written_locally");
     let audit = serde_json::to_string(&*records).unwrap();
     assert!(!audit.contains("QUESTION_SECRET") && !audit.contains("ANSWER_SECRET"));
     assert!(!audit.contains("forged-agent") && !audit.contains("forged-runtime"));
@@ -330,7 +409,7 @@ async fn malformed_native_elicitation_schema_never_opens_an_offer() {
         "malformed native schema closes the transport"
     );
     assert!(fixture.questions.requests.lock().unwrap().is_empty());
-    assert!(fixture.records.0.lock().unwrap().is_empty());
+    assert!(elicitation_audits(&fixture.records.0.lock().unwrap(), &[]).is_empty());
 }
 
 #[tokio::test]

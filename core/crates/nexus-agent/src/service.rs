@@ -321,7 +321,7 @@ impl Agent {
     }
 
     /// Late composition shares the same slot across all service clones. Existing native
-    /// bindings are never upgraded; only subsequent opens capture daemon hook recording authority.
+    /// bindings are never upgraded; only subsequent opens capture daemon recording and operator request authority.
     pub fn attach_acp_host(&self, factory: Arc<dyn crate::acp_host::AcpHostFactory>) -> bool {
         self.acp_host.set(factory).is_ok()
     }

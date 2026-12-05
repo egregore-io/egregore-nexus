@@ -7,9 +7,10 @@ use nexus_agent::adapter::{HermesAdapter, OpenCodeAdapter, SpawnSpecAdapter};
 use nexus_agent::{Adapter, LaunchCtx};
 use nexus_contracts::{AgentId, HarnessId, SessionId};
 use nexus_harness_core::{
-    ElicitationBrokerPort, ElicitationDecisionOutcome, ElicitationRequestRecord, HarnessHookRecord,
-    HookDecisionPort, HookPortError, HookRecordPort, PermissionDecisionOutcome,
-    PermissionRequestRecord, RecordReceipt,
+    AcpMapping, ElicitationBrokerPort, ElicitationDecisionOutcome, ElicitationRequestRecord,
+    HarnessHookRecord, HarnessMode, HookDecisionPort, HookKind, HookPortError, HookRecordPort,
+    PermissionDecisionOutcome, PermissionRequestRecord, RecordReceipt,
+    HOOK_CONTRACT_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,93 @@ fn context(ports: &Arc<Ports>) -> AcpHookContext {
         record_port: ports.clone(),
         elicitation_port: ports.clone(),
     }
+}
+
+// The captured record port also receives independent T341 lifecycle listeners. Validate those
+// separately without letting unrelated request families or request IDs disappear in a filter.
+fn assert_permission_records(
+    records: &[HarnessHookRecord],
+    requests: &[PermissionRequestRecord],
+    harness: &str,
+) {
+    let mut audits = Vec::new();
+    for record in records {
+        assert_eq!(record.schema_version, HOOK_CONTRACT_SCHEMA_VERSION);
+        assert_eq!(record.harness, harness);
+        assert_eq!(record.mode, HarnessMode::HeadlessAcp);
+        assert_eq!(record.runtime_id, "s_captured_runtime");
+        assert_eq!(record.session_id, "fake-session-1");
+        if matches!(
+            record.event.as_str(),
+            "session/request_permission" | "session/request_permission.settled"
+        ) {
+            let request_id = record.payload["requestId"]
+                .as_str()
+                .expect("audit request ID");
+            let request = requests
+                .iter()
+                .find(|request| request.request_id == request_id)
+                .expect("no foreign permission audit may be ignored");
+            assert_eq!(record.session_id, request.session_id);
+            assert_eq!(record.runtime_id, request.runtime_id);
+            assert_eq!(record.payload["toolCallId"], request.tool_call_id);
+            audits.push(record);
+        } else {
+            assert_eq!(record.kind, HookKind::Listener);
+            assert_eq!(record.acp_mapping, AcpMapping::SessionUpdate);
+            let keys: &[&str] = match record.event.as_str() {
+                "session/opened" => &["nativeSessionId", "openKind"],
+                "turn/started" => &["nativeSessionId", "strict"],
+                "session/update.plan" => &["nativeSessionId", "updateKind", "entryCount"],
+                "turn/completed" => &["nativeSessionId", "reason", "modelEvents"],
+                "turn/error" => &["nativeSessionId", "errorKind"],
+                event => panic!("unexpected record family: {event}"),
+            };
+            assert_eq!(record.payload["nativeSessionId"], record.session_id);
+            assert!(
+                record
+                    .payload
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| keys.contains(&key.as_str())),
+                "lifecycle listeners must contain only body-free coarse metadata"
+            );
+        }
+    }
+    assert_eq!(audits.len(), requests.len() * 2);
+    for request in requests {
+        let pair: Vec<_> = audits
+            .iter()
+            .copied()
+            .filter(|record| record.payload["requestId"] == request.request_id)
+            .collect();
+        assert_eq!(
+            pair.iter()
+                .map(|record| record.event.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "session/request_permission",
+                "session/request_permission.settled"
+            ]
+        );
+        assert_eq!(pair[0].kind, HookKind::Request);
+        assert_eq!(pair[0].acp_mapping, AcpMapping::SessionRequestPermission);
+        assert_eq!(pair[1].kind, HookKind::Listener);
+        assert_eq!(pair[1].acp_mapping, AcpMapping::None);
+        assert_eq!(
+            pair[0].occurrence_id,
+            format!("acp:{}:{}:observed", request.runtime_id, request.request_id)
+        );
+        assert_eq!(
+            pair[1].occurrence_id,
+            format!("acp:{}:{}:settled", request.runtime_id, request.request_id)
+        );
+        assert_eq!(pair[1].payload["state"], "response_written_locally");
+    }
+    let audit = serde_json::to_string(records).unwrap();
+    assert!(!audit.contains("a_forged_child") && !audit.contains("s_forged_child"));
+    assert!(!audit.contains("native tool disclosure") && !audit.contains("exact disclosure"));
 }
 
 struct Fixture(PathBuf);
@@ -181,7 +269,7 @@ async fn captured_runtime_and_ports_override_child_identity_and_lowlevel_port() 
     assert_eq!(permission.options[1].option_id, "native.allow.session");
     assert_eq!(permission.options[1].name, "Allow this session");
     let records = ports.records.lock().unwrap();
-    assert_eq!(records.len(), 2);
+    assert_permission_records(&records, &permissions, "codex");
     assert!(records
         .iter()
         .all(|record| record.runtime_id == "s_captured_runtime"));
@@ -258,7 +346,7 @@ async fn oversized_native_disclosure_never_reaches_allow_policy() {
     let response = run_engine(&engine, &command(&path, Some(input)), &path).await;
     assert_eq!(response["outcome"]["outcome"], "cancelled");
     assert!(ports.permissions.lock().unwrap().is_empty());
-    assert!(ports.records.lock().unwrap().is_empty());
+    assert_permission_records(&ports.records.lock().unwrap(), &[], "codex");
 }
 
 #[tokio::test]

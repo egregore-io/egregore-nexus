@@ -7,15 +7,16 @@
 //!   1. Fresh headless launches emit strictly body-free coarse lifecycle records to `broker`.
 //!   2. Revived/resumed headless launches emit coarse lifecycle records with collision-free
 //!      `occurrence_id`s to `broker`.
-//!   3. Permission authority stays fail-closed (`permission_port: None` -> `cancelled`, zero
-//!      operator offers created) while lifecycle records still reach `broker`.
+//!   3. An enrolled permission waits for its exact operator answer, preserves rejection, and
+//!      leaves no open offer while body-free lifecycle records still reach `broker`.
+//! Unenrolled cancellation is independently covered by `acp_host_permissions`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use nexus::daemon::hook_decisions::HookDecisionBroker;
+use nexus::daemon::hook_decisions::{DecisionReplyPayload, DecisionReplyResult, HookDecisionBroker};
 use nexus::daemon::AppState;
 use nexus_agent::adapter::{HarnessCommand, HermesAdapter, OpenCodeAdapter};
 use nexus_agent::{Adapter, AdapterRegistry, LaunchCtx};
@@ -407,7 +408,7 @@ async fn daemon_production_hermes_fresh_headless_acp_records_coarse_lifecycle() 
 }
 
 #[tokio::test]
-async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recording_lifecycle() {
+async fn daemon_production_headless_acp_rejected_permission_preserves_body_free_lifecycle() {
     let private = tempfile::tempdir().unwrap();
     let store = Arc::new(
         DaemonStore::open(private.path().join("identity.db").to_str().unwrap())
@@ -473,14 +474,35 @@ async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recor
             .await
             .unwrap();
 
-        state
-            .agent
-            .inject_turn(
-                &launched.session_id,
-                &secret_dm_batch("m_perm_1", "SECRET_PROD_PERM_PROMPT_333"),
-            )
-            .await
-            .unwrap();
+        let batch = secret_dm_batch("m_perm_1", "SECRET_PROD_PERM_PROMPT_333");
+        let injection = state.agent.inject_turn(&launched.session_id, &batch);
+        tokio::pin!(injection);
+        let pending = tokio::select! {
+            result = &mut injection => panic!("enrolled permission must wait for its operator: {result:?}"),
+            item = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = broker.open_pending_for_session(&launched.session_id.0).into_iter().next() {
+                        break item;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => item.expect("enrolled permission must reach its captured runtime's operator"),
+        };
+        assert_eq!(pending.runtime_id, launched.session_id.0);
+        assert!(!outcome_path.exists(), "no native answer before the operator decision");
+        assert!(matches!(
+            broker.respond_from_lens(
+                &pending.session_id,
+                &pending.request_id,
+                DecisionReplyPayload::Permission {
+                    runtime_id: pending.runtime_id.clone(),
+                    outcome: json!({"outcome":"selected", "optionId":"reject-once"}),
+                },
+            ).await,
+            DecisionReplyResult::Settled(_)
+        ));
+        tokio::time::timeout(Duration::from_secs(5), &mut injection)
+            .await.expect("rejected permission must settle the fixture prompt").unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while !outcome_path.exists() {
@@ -493,15 +515,16 @@ async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recor
         let native: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&outcome_path).unwrap()).unwrap();
         assert_eq!(
-            native["outcome"]["outcome"], "cancelled",
-            "production headless ACP launches without permission_port must remain fail-closed: {native}"
+            native["outcome"]["outcome"], "selected",
+            "native reply must preserve the offered rejection decision: {native}"
         );
+        assert_eq!(native["outcome"]["optionId"], "reject-once");
         assert!(
             broker.open_pending_all().is_empty()
                 && broker
                     .open_pending_for_session(&launched.session_id.0)
                     .is_empty(),
-            "zero operator permission offers may be created when permission_port is unattached"
+            "the exact rejected offer must retire rather than remain actionable"
         );
 
         let records = wait_for_records(&broker, "lifecycle records alongside fail-closed permission", |recs| {
@@ -512,7 +535,16 @@ async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recor
                 && recs.iter().any(|r| r.event == "turn/completed")
         })
         .await;
-        assert_body_free_acp_listener_records(&records, &launched.session_id.0, "opencode");
+        assert!(records.iter().any(|r| r.event == "session/request_permission.settled"
+            && r.runtime_id == launched.session_id.0), "the rejection must also retain its settlement audit");
+        assert!(!serde_json::to_string(&records).unwrap().contains("SECRET_PROD_"),
+            "permission/audit recording must not capture prompt or streamed bodies");
+        let lifecycle: Vec<_> = records.into_iter().filter(|r| {
+            matches!(r.event.as_str(), "session/opened" | "turn/started" | "turn/completed" | "turn/error")
+                || r.event.starts_with("session/update.")
+        }).collect();
+        assert!(!lifecycle.is_empty());
+        assert_body_free_acp_listener_records(&lifecycle, &launched.session_id.0, "opencode");
     })
     .catch_unwind()
     .await;
