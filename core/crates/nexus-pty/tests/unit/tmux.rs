@@ -98,6 +98,63 @@ fn t1030_quoted_prompt_in_paste_does_not_report_empty() {
             .inspect_composer_draft(&dim_non_placeholder_full, &claude_ghost_non_dim),
         ComposerDraftState::Uncertain(_)
     ));
+
+    // Antigravity: colored/masked partial mode hint ("Auto mode:") with footer witness classifies
+    // as Empty; dim-only "Auto mode:" without footer witness or arbitrary dim-only text stays
+    // Uncertain; unmasked default-fg "Auto mode:" stays Readable.
+    let agy_masked = format!("{rule}\n> \n{rule}\n? for shortcuts   auto · model\n");
+    let agy_hint_prefix_full =
+        format!("{rule}\n> Auto mode:\n{rule}\n? for shortcuts   auto · model\n");
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity.inspect_composer_draft(&agy_hint_prefix_full, &agy_masked),
+        ComposerDraftState::Empty
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity.composer_ink(&agy_hint_prefix_full, &agy_masked),
+        ComposerInk::Empty
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity
+            .inspect_composer_draft(&agy_hint_prefix_full, &agy_hint_prefix_full),
+        ComposerDraftState::Readable("Auto mode:".into())
+    );
+
+    let agy_no_footer_full = format!("{rule}\n> Auto mode:\n{rule}\n");
+    let agy_no_footer_masked = format!("{rule}\n> \n{rule}\n");
+    assert!(matches!(
+        TuiSubmitStrategy::Antigravity
+            .inspect_composer_draft(&agy_no_footer_full, &agy_no_footer_masked),
+        ComposerDraftState::Uncertain(_)
+    ));
+
+    let agy_dim_leftover_full =
+        format!("{rule}\n> leftover dim text\n{rule}\n? for shortcuts   auto · model\n");
+    assert!(matches!(
+        TuiSubmitStrategy::Antigravity.inspect_composer_draft(&agy_dim_leftover_full, &agy_masked),
+        ComposerDraftState::Uncertain(_)
+    ));
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity.composer_ink(&agy_dim_leftover_full, &agy_masked),
+        ComposerInk::Unclear
+    );
+
+    let agy_wrapped_masked = format!("{rule}\n> \n\n{rule}\n? for shortcuts   auto · model\n");
+    let agy_wrapped_hint_prefix_full =
+        format!("{rule}\n> Auto mode:\nedits & safe\n{rule}\n? for shortcuts   auto · model\n");
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity
+            .inspect_composer_draft(&agy_wrapped_hint_prefix_full, &agy_wrapped_masked),
+        ComposerDraftState::Empty
+    );
+
+    let agy_multiline_template_full = format!(
+        "{rule}\n> Auto mode: my notes\nstill typing (shift+tab to cycle)\n{rule}\n? for shortcuts   auto · model\n"
+    );
+    assert!(matches!(
+        TuiSubmitStrategy::Antigravity
+            .inspect_composer_draft(&agy_multiline_template_full, &agy_wrapped_masked),
+        ComposerDraftState::Uncertain(_)
+    ));
 }
 
 include!("owned_bus_paste.rs");

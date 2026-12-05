@@ -1243,6 +1243,29 @@ fn agy_prompt_span_above(screen: &MuxScreen, border: u16) -> Option<u16> {
     Some(prompt_row)
 }
 
+fn is_agy_pure_rule_border(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed.starts_with("────────") && trimmed.chars().all(|ch| ch == '─')
+}
+
+fn is_valid_agy_tray<S: AsRef<str>>(tray_lines: &[S]) -> bool {
+    if !(1..PROMPT_SCAN_TAIL_LINES).contains(&tray_lines.len()) {
+        return false;
+    }
+    if tray_lines
+        .iter()
+        .any(|line| is_caret_prompt_line(line.as_ref()))
+    {
+        return false;
+    }
+    let tray = tray_lines
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n");
+    !tray.trim().is_empty() && agy_dialog_marker(&tray).is_none()
+}
+
 fn agy_composer_hint_span(
     screen: &MuxScreen,
     last_border: u16,
@@ -1258,14 +1281,9 @@ fn agy_composer_hint_span(
     }
     let mut tray_lines = Vec::with_capacity(tray_rows);
     for r in (prev_border + 1)..last_border {
-        let line = screen.row_text(r);
-        if is_caret_prompt_line(&line) {
-            return None;
-        }
-        tray_lines.push(line);
+        tray_lines.push(screen.row_text(r));
     }
-    let tray = tray_lines.join("\n");
-    if tray.trim().is_empty() || agy_dialog_marker(&tray).is_some() {
+    if !is_valid_agy_tray(&tray_lines) {
         return None;
     }
     let prompt_row = agy_prompt_span_above(screen, prev_border)?;
@@ -1364,7 +1382,7 @@ fn is_agy_mode_hint_template(collapsed: &str) -> bool {
         && collapsed.ends_with("(shift+tab to cycle)")
 }
 
-fn is_agy_mode_hint_text(collapsed: &str) -> bool {
+fn is_agy_known_mode_hint_prefix(collapsed: &str) -> bool {
     if !collapsed.contains(" mode:") {
         return false;
     }
@@ -1372,15 +1390,15 @@ fn is_agy_mode_hint_text(collapsed: &str) -> bool {
         .trim_end_matches('…')
         .trim_end_matches("...")
         .trim_end();
-    if !prefix_candidate.is_empty()
+    !prefix_candidate.is_empty()
         && prefix_candidate.contains(" mode:")
         && AGY_MODE_HINTS
             .iter()
             .any(|known| known.starts_with(prefix_candidate))
-    {
-        return true;
-    }
-    is_agy_mode_hint_template(collapsed)
+}
+
+fn is_agy_mode_hint_text(collapsed: &str) -> bool {
+    is_agy_known_mode_hint_prefix(collapsed) || is_agy_mode_hint_template(collapsed)
 }
 
 /// Stricter Antigravity mode-hint check for text-only classification (without a footer color
@@ -1446,25 +1464,58 @@ fn is_never_draft_footer_line(raw_line: &str) -> bool {
     collapsed.starts_with("⏵⏵ ") && collapsed_lower.ends_with("(shift+tab to cycle)")
 }
 
-/// Treat harness mode-hint placeholders and footer/shortcut chrome rows as never-draft so
-/// draft preservation never captures and re-pastes TUI chrome into a live composer (T-665).
-///
-/// Only matches exact/column-separated chrome lines and never collapses arbitrary multiline
-/// user prose across newlines (so e.g. `esc to cancel\nplease preserve this actual draft` or
-/// `? for shortcuts: document the handler` remain real human drafts).
+fn is_agy_footer_witnessed_mode_hint(
+    full_pane: &str,
+    full: &LocatedComposerRegion,
+    full_draft: &str,
+) -> bool {
+    if !full.closed {
+        return false;
+    }
+    let collapsed = collapse_hint_whitespace(full_draft);
+    let hint_ok = is_agy_known_mode_hint_prefix(&collapsed)
+        || (!full_draft.contains('\n') && is_agy_mode_hint_template(&collapsed));
+    if !hint_ok {
+        return false;
+    }
+    let lines: Vec<&str> = full_pane.lines().collect();
+    let Some(last_non_empty) = lines.iter().rposition(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let Some(last_border) = lines[..=last_non_empty]
+        .iter()
+        .rposition(|line| is_agy_pure_rule_border(line))
+    else {
+        return false;
+    };
+    let footer_ok =
+        last_border + 1 <= last_non_empty && agy_footer_prefix(lines[last_border + 1].trim_start());
+    if !footer_ok {
+        return false;
+    }
+    last_border == full.end_idx
+        || (last_border > full.end_idx && is_valid_agy_tray(&lines[full.end_idx + 1..last_border]))
+}
+
 fn is_empty_dim_or_queue_hint(
     strategy: TuiSubmitStrategy,
     full_pane: &str,
     full: &LocatedComposerRegion,
 ) -> bool {
     let full_draft = normalize_extracted_composer_draft(&full.region);
-    is_known_dim_placeholder(strategy, &full_draft)
-        || (strategy == TuiSubmitStrategy::Claude
-            && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
+    if is_known_dim_placeholder(strategy, &full_draft) {
+        return true;
+    }
+    match strategy {
+        TuiSubmitStrategy::Claude => {
+            nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
                 full_pane,
                 full.prompt_idx,
                 full.end_idx,
-            ))
+            )
+        }
+        _ => is_agy_footer_witnessed_mode_hint(full_pane, full, &full_draft),
+    }
 }
 
 fn is_known_dim_placeholder(strategy: TuiSubmitStrategy, full_draft: &str) -> bool {
@@ -1482,6 +1533,12 @@ fn is_known_dim_placeholder(strategy: TuiSubmitStrategy, full_draft: &str) -> bo
         )
 }
 
+/// Treat harness mode-hint placeholders and footer/shortcut chrome rows as never-draft so
+/// draft preservation never captures and re-pastes TUI chrome into a live composer (T-665).
+///
+/// Only matches exact/column-separated chrome lines and never collapses arbitrary multiline
+/// user prose across newlines (so e.g. `esc to cancel\nplease preserve this actual draft` or
+/// `? for shortcuts: document the handler` remain real human drafts).
 fn is_never_draft_hint_or_footer(strategy: TuiSubmitStrategy, text: &str) -> bool {
     let collapsed = collapse_hint_whitespace(text);
     if collapsed.is_empty() {
@@ -1514,7 +1571,7 @@ fn is_never_draft_hint_or_footer(strategy: TuiSubmitStrategy, text: &str) -> boo
 fn agy_mode_hint_row(screen: &MuxScreen) -> Option<u16> {
     let (cols, rows) = screen.size();
     let last_non_empty = (0..rows).rfind(|r| !screen.row_text(*r).trim().is_empty())?;
-    let is_border = |text: String| text.starts_with("────────") && text.chars().all(|c| c == '─');
+    let is_border = |text: String| is_agy_pure_rule_border(&text);
     // Status text can wrap onto several physical rows. The composer bottom rule
     // (or the composer closing rule above a running-task/subagent tray) owns the
     // hint, while the footer row below the divider may also supply the foreground witness.
