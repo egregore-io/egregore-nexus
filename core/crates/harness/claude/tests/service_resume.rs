@@ -150,10 +150,24 @@ async fn claude_adapter_is_alive_reflects_engine_exit_and_missing_session() {
         program: FAKE_HARNESS.to_string(),
         args: vec![],
         cwd: None,
-        env: vec![(
-            "FAKE_ACP_PROMPT_ERROR_MESSAGE".to_string(),
-            "Resource not found".to_string(),
-        )],
+        env: vec![
+            (
+                "FAKE_ACP_RAW_NEW".to_string(),
+                serde_json::json!({"sessionId": "K-claude-missing"}).to_string(),
+            ),
+            (
+                "FAKE_ACP_PROMPT_ERROR_CODE".to_string(),
+                "-32002".to_string(),
+            ),
+            (
+                "FAKE_ACP_PROMPT_ERROR_MESSAGE".to_string(),
+                "Resource not found".to_string(),
+            ),
+            (
+                "FAKE_ACP_PROMPT_ERROR_DATA".to_string(),
+                serde_json::json!({"sessionId": "K-claude-missing"}).to_string(),
+            ),
+        ],
     };
     let missing_adapter = ClaudeAdapter::with_command(missing_cmd);
     assert!(
@@ -171,7 +185,7 @@ async fn claude_adapter_is_alive_reflects_engine_exit_and_missing_session() {
         .expect_err("missing session prompt must error");
     assert!(
         !missing_adapter.is_alive(),
-        "ClaudeAdapter::is_alive must flip false after -32603 Resource not found"
+        "ClaudeAdapter::is_alive must flip false after exact-session -32002 Resource not found"
     );
     missing_adapter.kill().await;
 
@@ -199,4 +213,62 @@ async fn claude_adapter_is_alive_reflects_engine_exit_and_missing_session() {
     .await
     .expect("ClaudeAdapter::is_alive must flip false after engine child exit");
     assert!(!exit_adapter.is_alive());
+}
+
+#[tokio::test]
+async fn claude_adapter_preserves_liveness_on_non_session_resource_not_found() {
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (label, code, data) in [
+        (
+            "uri",
+            "-32002",
+            Some(serde_json::json!({"uri": "file:///missing.txt"}).to_string()),
+        ),
+        ("generic", "-32603", None),
+    ] {
+        let marker = dir.join(format!("once_{label}"));
+        let mut env = vec![
+            (
+                "FAKE_ACP_RAW_NEW".to_string(),
+                serde_json::json!({"sessionId": format!("K-claude-{label}")}).to_string(),
+            ),
+            ("FAKE_ACP_PROMPT_ERROR_CODE".to_string(), code.to_string()),
+            (
+                "FAKE_ACP_PROMPT_ERROR_MESSAGE".to_string(),
+                "Resource not found".to_string(),
+            ),
+            (
+                "FAKE_ACP_PROMPT_ERROR_ONCE".to_string(),
+                marker.display().to_string(),
+            ),
+        ];
+        if let Some(data) = data {
+            env.push(("FAKE_ACP_PROMPT_ERROR_DATA".to_string(), data));
+        }
+        let adapter = ClaudeAdapter::with_command(HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env,
+        });
+        adapter.open_session().await.unwrap();
+        assert!(adapter.is_alive());
+        adapter
+            .inject("first".into())
+            .await
+            .expect_err("first prompt must surface injected error");
+        assert!(
+            adapter.is_alive(),
+            "{label} Resource not found without session attribution must preserve ClaudeAdapter::is_alive()"
+        );
+        adapter
+            .inject("second".into())
+            .await
+            .expect("subsequent turn on same live ClaudeAdapter must succeed");
+        adapter.kill().await;
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
 }

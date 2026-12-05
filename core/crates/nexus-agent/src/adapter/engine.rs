@@ -1267,26 +1267,124 @@ fn is_queue_backed_harness(harness: Option<&HarnessId>) -> bool {
     harness.is_some_and(|h| h.as_str() == "hermes")
 }
 
-fn is_acp_session_missing_error(err: &agent_client_protocol::Error) -> bool {
+fn is_acp_session_missing_error(
+    err: &agent_client_protocol::Error,
+    expected_session_id: Option<&str>,
+) -> bool {
+    let Some(expected_session_id) = expected_session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+
     let code: i32 = err.code.into();
-    if code == -32002 {
-        return true;
-    }
-    if code != -32603 {
+    if !matches!(code, -32002 | -32602 | -32603) {
         return false;
     }
-    let matches_missing = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        lower.contains("resource not found")
-            || lower.contains("session not found")
-            || lower.contains("no conversation found")
+
+    if let Some(data) = err.data.as_ref() {
+        if [
+            "uri",
+            "path",
+            "file",
+            "resource",
+            "configId",
+            "config_id",
+            "optionId",
+            "option_id",
+            "modeId",
+            "mode_id",
+            "model",
+            "modelId",
+            "model_id",
+        ]
+        .iter()
+        .any(|key| data.get(key).is_some_and(|v| !v.is_null()))
+        {
+            return false;
+        }
+        for key in ["sessionId", "session_id"] {
+            if let Some(val) = data.get(key).filter(|v| !v.is_null()) {
+                if val.as_str() != Some(expected_session_id) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let text_matches = |predicate: &dyn Fn(&str) -> bool| -> bool {
+        if predicate(&err.message) {
+            return true;
+        }
+        let Some(data) = err.data.as_ref() else {
+            return false;
+        };
+        if data.as_str().is_some_and(predicate) {
+            return true;
+        }
+        ["details", "message", "error"]
+            .iter()
+            .filter_map(|key| data.get(key).and_then(serde_json::Value::as_str))
+            .any(predicate)
     };
-    matches_missing(&err.message)
-        || err
-            .data
-            .as_ref()
+
+    let expected_lower = expected_session_id.to_ascii_lowercase();
+    let session_k_not_found = format!("session {expected_lower} not found");
+
+    let has_structured_session_match = err.data.as_ref().is_some_and(|data| {
+        data.get("sessionId")
+            .filter(|v| !v.is_null())
+            .or_else(|| data.get("session_id").filter(|v| !v.is_null()))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(matches_missing)
+            == Some(expected_session_id)
+    });
+
+    if has_structured_session_match {
+        if code == -32002 {
+            return true;
+        }
+        let has_missing_or_resource_text = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("resource not found")
+                || lower.contains("session not found")
+                || lower.contains("no conversation found")
+                || lower.contains("trajectory not found")
+                || lower.contains(&session_k_not_found)
+        };
+        if text_matches(&has_missing_or_resource_text) {
+            return true;
+        }
+    }
+
+    let contains_session_token = |haystack: &str, needle: &str| {
+        let is_token_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        let bytes = haystack.as_bytes();
+        let mut offset = 0;
+        while let Some(rel) = haystack[offset..].find(needle) {
+            let start = offset + rel;
+            let end = start + needle.len();
+            let before_ok = start == 0 || !is_token_byte(bytes[start - 1]);
+            let after_ok = end == bytes.len() || !is_token_byte(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+            offset = start + step;
+        }
+        false
+    };
+
+    let is_explicit_session_missing_text = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        contains_session_token(&lower, &expected_lower)
+            && (lower.contains("session not found")
+                || lower.contains("no conversation found")
+                || lower.contains("trajectory not found")
+                || lower.contains(&session_k_not_found))
+    };
+
+    text_matches(&is_explicit_session_missing_text)
 }
 
 /// Bounded evidence independent of caller lifetime, reply buffers and local turn locks.
@@ -1747,7 +1845,12 @@ impl AcpEngine {
             data: error.data,
         };
         let record_error = |error: &agent_client_protocol::Error| {
-            self.record_acp_error(&protocol, &owner, error);
+            self.record_acp_error(
+                &protocol,
+                &owner,
+                session_id.as_ref().map(|id| id.0.as_ref()),
+                error,
+            );
         };
         let response = match method {
             "session/set_config_option" => {
@@ -2100,7 +2203,7 @@ impl AcpEngine {
         protocol
             .send_legacy_notification(&connection, CancelNotification::new(session_id.clone()))
             .map_err(|e| {
-                self.record_acp_error(&protocol, &model_owner, &e);
+                self.record_acp_error(&protocol, &model_owner, Some(session_id.0.as_ref()), &e);
                 NexusError::Adapter(format!("session/cancel failed: {e}"))
             })?;
         {
@@ -2190,11 +2293,12 @@ impl AcpEngine {
         &self,
         protocol: &super::session_protocol::Bridge,
         connection_owner: &str,
+        expected_session_id: Option<&str>,
         err: &agent_client_protocol::Error,
     ) {
         if protocol.is_disconnected() {
             self.evidence.lock().unwrap().disconnected(connection_owner);
-        } else if is_acp_session_missing_error(err) {
+        } else if is_acp_session_missing_error(err, expected_session_id) {
             self.evidence
                 .lock()
                 .unwrap()
@@ -2705,7 +2809,16 @@ impl AcpEngine {
                     }
                 }
                 Ok(Err(error)) => {
-                    self.record_acp_error(&live.protocol, &live.model_connection_owner, &error);
+                    let expected_session_id = match live.session_id.as_ref() {
+                        Some(active) if active != &session_id => None,
+                        _ => Some(resume_key),
+                    };
+                    self.record_acp_error(
+                        &live.protocol,
+                        &live.model_connection_owner,
+                        expected_session_id,
+                        &error,
+                    );
                     return Err(NexusError::Adapter(format!("session/load failed: {error}")));
                 }
                 Err(_) => {
@@ -2831,7 +2944,16 @@ impl AcpEngine {
                     }
                 }
                 Ok(Err(error)) => {
-                    self.record_acp_error(&live.protocol, &live.model_connection_owner, &error);
+                    let expected_session_id = match live.session_id.as_ref() {
+                        Some(active) if active != &session_id => None,
+                        _ => Some(resume_key),
+                    };
+                    self.record_acp_error(
+                        &live.protocol,
+                        &live.model_connection_owner,
+                        expected_session_id,
+                        &error,
+                    );
                     return Err(NexusError::Adapter(format!(
                         "session/resume failed: {error}"
                     )));
@@ -2999,7 +3121,7 @@ impl AcpEngine {
                 .map_err(|e| {
                     if protocol.is_disconnected() {
                         evidence.disconnected(&model_owner);
-                    } else if is_acp_session_missing_error(&e) {
+                    } else if is_acp_session_missing_error(&e, Some(acp_session.as_ref())) {
                         evidence.invalidate_session(&model_owner);
                     }
                     NexusError::Adapter("native ACP prompt admission refused".into())
@@ -3245,7 +3367,7 @@ impl AcpEngine {
             }
             Ok(TurnEnd::Response(Err(e))) => {
                 warn!(target: "nexus_agent::acp", acp_session = %acp_session, error = %e, "ACP session/prompt failed");
-                self.record_acp_error(&protocol, &model_owner, &e);
+                self.record_acp_error(&protocol, &model_owner, Some(acp_session.as_ref()), &e);
                 let classified = self.harness.clone().and_then(|harness| {
                     let source = format!("{harness}.acp.prompt_error");
                     classify_acp_prompt_error(harness, &e, &source)
@@ -3764,7 +3886,7 @@ impl AcpEngine {
                                 .disconnected(&supervisor_connection_owner);
                             super::TurnErrorReason::Disconnected
                         } else {
-                            if is_acp_session_missing_error(&e) {
+                            if is_acp_session_missing_error(&e, Some(acp_session.as_ref())) {
                                 supervisor_evidence
                                     .lock()
                                     .unwrap()

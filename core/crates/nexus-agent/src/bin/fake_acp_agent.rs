@@ -361,17 +361,36 @@ async fn main() -> Result<()> {
                                 ]}]
                         }).to_string())
                     });
+                    if request.method.starts_with("session/set_") {
+                        let setter_code = std::env::var("FAKE_ACP_SETTER_ERROR_CODE")
+                            .ok()
+                            .and_then(|raw| raw.parse::<i32>().ok());
+                        let setter_message = std::env::var("FAKE_ACP_SETTER_ERROR").ok();
+                        let setter_data = std::env::var("FAKE_ACP_SETTER_ERROR_DATA")
+                            .ok()
+                            .map(|value| {
+                                serde_json::from_str::<serde_json::Value>(&value)
+                                    .unwrap_or_else(|_| serde_json::Value::String(value))
+                            });
+                        if setter_code.is_some() || setter_message.is_some() || setter_data.is_some()
+                        {
+                            fixture_gate("FAKE_ACP_SETTER_GATE").await;
+                            let code = setter_code.unwrap_or(-32042);
+                            let mut err = match setter_message {
+                                Some(message) => agent_client_protocol::Error::new(code, message),
+                                None => agent_client_protocol::Error::from(
+                                    agent_client_protocol::ErrorCode::from(code),
+                                ),
+                            };
+                            if let Some(data) = setter_data {
+                                err = err.data(data);
+                            }
+                            return Err(err);
+                        }
+                    }
                     if let Some(raw) = raw {
                         if request.method.starts_with("session/set_") {
                             fixture_gate("FAKE_ACP_SETTER_GATE").await;
-                            if let Ok(message) = std::env::var("FAKE_ACP_SETTER_ERROR") {
-                                let data = std::env::var("FAKE_ACP_SETTER_ERROR_DATA")
-                                    .ok()
-                                    .and_then(|value| serde_json::from_str(&value).ok());
-                                return Err(
-                                    agent_client_protocol::Error::new(-32042, message).data(data)
-                                );
-                            }
                             if let Ok(raw) = std::env::var("FAKE_ACP_SETTER_UPDATES") {
                                 let updates: Vec<serde_json::Value> = serde_json::from_str(&raw)
                                     .map_err(agent_client_protocol::util::internal_error)?;
@@ -540,16 +559,29 @@ async fn main() -> Result<()> {
                 let error_gate = std::env::var("FAKE_ACP_PROMPT_ERROR_ONCE").is_err()
                     || trigger_once("FAKE_ACP_PROMPT_ERROR_ONCE");
                 let prompt_error = if error_gate {
-                    std::env::var("FAKE_ACP_PROMPT_ERROR_MESSAGE")
+                    let code = std::env::var("FAKE_ACP_PROMPT_ERROR_CODE")
                         .ok()
-                        .map(|message| agent_client_protocol::Error::new(-32603, message))
-                        .or_else(|| {
-                            std::env::var("FAKE_ACP_PROMPT_ERROR_DATA").ok().map(|raw| {
-                                let data = serde_json::from_str::<serde_json::Value>(&raw)
-                                    .unwrap_or_else(|_| serde_json::Value::String(raw));
-                                agent_client_protocol::Error::internal_error().data(data)
-                            })
-                        })
+                        .and_then(|raw| raw.parse::<i32>().ok());
+                    let message = std::env::var("FAKE_ACP_PROMPT_ERROR_MESSAGE").ok();
+                    let data = std::env::var("FAKE_ACP_PROMPT_ERROR_DATA").ok().map(|raw| {
+                        serde_json::from_str::<serde_json::Value>(&raw)
+                            .unwrap_or_else(|_| serde_json::Value::String(raw))
+                    });
+                    if code.is_some() || message.is_some() || data.is_some() {
+                        let code = code.unwrap_or(-32603);
+                        let mut err = match message {
+                            Some(message) => agent_client_protocol::Error::new(code, message),
+                            None => agent_client_protocol::Error::from(
+                                agent_client_protocol::ErrorCode::from(code),
+                            ),
+                        };
+                        if let Some(data) = data {
+                            err = err.data(data);
+                        }
+                        Some(err)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };

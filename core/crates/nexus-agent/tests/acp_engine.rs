@@ -3020,85 +3020,98 @@ async fn acp_engine_is_alive_tracks_session_lifecycle_and_disconnect() {
     assert!(!load_engine.is_alive());
 }
 
+struct MissingSessionTestStubIdentity;
+
+#[async_trait::async_trait]
+impl nexus_contracts::IdentityPort for MissingSessionTestStubIdentity {
+    async fn register(
+        &self,
+        _r: nexus_contracts::RegisterRequest,
+    ) -> Result<nexus_contracts::RegisterResponse, nexus_contracts::ContractError> {
+        unimplemented!()
+    }
+    async fn whoami(
+        &self,
+        _c: &nexus_contracts::Caller,
+    ) -> Result<nexus_contracts::Whoami, nexus_contracts::ContractError> {
+        unimplemented!()
+    }
+    async fn resolve(
+        &self,
+        _p: &str,
+        name: &str,
+    ) -> Result<nexus_contracts::Caller, nexus_contracts::ContractError> {
+        Err(nexus_contracts::ContractError {
+            code: nexus_contracts::codes::NOT_FOUND,
+            message: name.into(),
+        })
+    }
+    async fn members(
+        &self,
+        _c: &nexus_contracts::Caller,
+        _r: nexus_contracts::MemberListRequest,
+    ) -> Result<nexus_contracts::MemberListResponse, nexus_contracts::ContractError> {
+        unimplemented!()
+    }
+    async fn status(
+        &self,
+        _c: &nexus_contracts::Caller,
+        _r: nexus_contracts::StatusRequest,
+    ) -> Result<nexus_contracts::StatusResponse, nexus_contracts::ContractError> {
+        unimplemented!()
+    }
+    async fn heartbeat(
+        &self,
+        _c: &nexus_contracts::Caller,
+    ) -> Result<nexus_contracts::HeartbeatResponse, nexus_contracts::ContractError> {
+        unimplemented!()
+    }
+    async fn assign_project(
+        &self,
+        _n: &str,
+        _t: &str,
+    ) -> Result<nexus_contracts::AssignProjectResponse, nexus_contracts::ContractError> {
+        unimplemented!()
+    }
+}
+
+#[derive(Default)]
+struct MissingSessionTestSink {
+    events: std::sync::Mutex<Vec<nexus_contracts::WsEvent>>,
+}
+
+#[async_trait::async_trait]
+impl nexus_contracts::EventSink for MissingSessionTestSink {
+    async fn emit(&self, event: nexus_contracts::WsEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+struct MissingSessionTestFenceGuard;
+
+impl nexus_contracts::ports::PromptEntryFenceGuard for MissingSessionTestFenceGuard {
+    fn try_enter(&self) -> bool {
+        true
+    }
+}
+
+struct MissingSessionTestFence;
+
+#[async_trait::async_trait]
+impl nexus_contracts::ports::PromptAcceptanceFence for MissingSessionTestFence {
+    async fn acquire_before_shutdown(&self) -> nexus_contracts::ports::PromptFenceDecision {
+        nexus_contracts::ports::PromptFenceDecision::Armed(Box::new(MissingSessionTestFenceGuard))
+    }
+    fn notify_turn_released(&self) {}
+}
+
 #[tokio::test]
 async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_transient_errors() {
-    use async_trait::async_trait;
     use nexus_agent::adapter::spawn_spec::SpawnSpecAdapter;
     use nexus_agent::registry::AdapterRegistry;
     use nexus_agent::service::Agent;
-    use nexus_contracts::ports::{
-        PromptAcceptanceFence, PromptAcceptanceOutcome, PromptEntryFenceGuard, PromptFenceDecision,
-        PromptTransportReceipt,
-    };
-    use nexus_contracts::{
-        AgentTurnExecutionPort, AssignProjectResponse, Caller, ContractError, EventSink,
-        HeartbeatResponse, IdentityPort, MemberListRequest, MemberListResponse, RegisterRequest,
-        RegisterResponse, StatusRequest, StatusResponse, Whoami, WsEvent,
-    };
-
-    struct TestStubIdentity;
-    #[async_trait]
-    impl IdentityPort for TestStubIdentity {
-        async fn register(&self, _r: RegisterRequest) -> Result<RegisterResponse, ContractError> {
-            unimplemented!()
-        }
-        async fn whoami(&self, _c: &Caller) -> Result<Whoami, ContractError> {
-            unimplemented!()
-        }
-        async fn resolve(&self, _p: &str, name: &str) -> Result<Caller, ContractError> {
-            Err(ContractError {
-                code: nexus_contracts::codes::NOT_FOUND,
-                message: name.into(),
-            })
-        }
-        async fn members(
-            &self,
-            _c: &Caller,
-            _r: MemberListRequest,
-        ) -> Result<MemberListResponse, ContractError> {
-            unimplemented!()
-        }
-        async fn status(
-            &self,
-            _c: &Caller,
-            _r: StatusRequest,
-        ) -> Result<StatusResponse, ContractError> {
-            unimplemented!()
-        }
-        async fn heartbeat(&self, _c: &Caller) -> Result<HeartbeatResponse, ContractError> {
-            unimplemented!()
-        }
-        async fn assign_project(
-            &self,
-            _n: &str,
-            _t: &str,
-        ) -> Result<AssignProjectResponse, ContractError> {
-            unimplemented!()
-        }
-    }
-
-    #[derive(Default)]
-    struct TestNoopSink;
-    #[async_trait]
-    impl EventSink for TestNoopSink {
-        async fn emit(&self, _e: WsEvent) {}
-    }
-
-    struct TestFenceGuard;
-    impl PromptEntryFenceGuard for TestFenceGuard {
-        fn try_enter(&self) -> bool {
-            true
-        }
-    }
-
-    struct TestFence;
-    #[async_trait]
-    impl PromptAcceptanceFence for TestFence {
-        async fn acquire_before_shutdown(&self) -> PromptFenceDecision {
-            PromptFenceDecision::Armed(Box::new(TestFenceGuard))
-        }
-        fn notify_turn_released(&self) {}
-    }
+    use nexus_contracts::ports::{PromptAcceptanceOutcome, PromptTransportReceipt};
+    use nexus_contracts::AgentTurnExecutionPort;
 
     // 1. Transient prompt error in inject_turn must NOT invalidate is_alive().
     let mut transient_cmd = fake_command();
@@ -3126,12 +3139,24 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
     );
     transient_engine.kill().await;
 
-    // 2. -32603 Resource not found in inject_turn must invalidate is_alive() while process stays up.
+    // 2. Exact-session -32002 Resource not found in inject_turn must invalidate is_alive() while
+    //    the child process stays connected.
     let mut missing_cmd = fake_command();
-    missing_cmd.env.push((
-        "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
-        "Resource not found".into(),
-    ));
+    missing_cmd.env.extend([
+        (
+            "FAKE_ACP_RAW_NEW".into(),
+            json!({"sessionId": "K-inject"}).to_string(),
+        ),
+        ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32002".into()),
+        (
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+            "Resource not found".into(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+            json!({"sessionId": "K-inject"}).to_string(),
+        ),
+    ]);
     let missing_engine = AcpEngine::new();
     missing_engine
         .spawn_and_initialize(&missing_cmd)
@@ -3145,7 +3170,7 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
     missing_engine.inject("missing".into()).await.unwrap_err();
     assert!(
         !missing_engine.is_alive(),
-        "-32603 Resource not found in inject_turn must flip is_alive() to false"
+        "exact-session -32002 Resource not found in inject_turn must flip is_alive() to false"
     );
     assert!(
         missing_engine.is_connected().await,
@@ -3153,13 +3178,24 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
     );
     missing_engine.kill().await;
 
-    // 3. -32603 with string data "Resource not found" in submit_prompt_for_acceptance must flip
+    // 3. Exact-session -32603 (codex-acp data.details) in submit_prompt_for_acceptance must flip
     //    is_alive() and cause subsequent admission to fail closed.
     let mut accept_cmd = fake_command();
-    accept_cmd.env.push((
-        "FAKE_ACP_PROMPT_ERROR_DATA".into(),
-        "Resource not found".into(),
-    ));
+    accept_cmd.env.extend([
+        (
+            "FAKE_ACP_RAW_NEW".into(),
+            json!({"sessionId": "K-accept"}).to_string(),
+        ),
+        ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32603".into()),
+        (
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+            "Internal error".into(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+            json!({"details": "Session K-accept not found"}).to_string(),
+        ),
+    ]);
     let adapter = Arc::new(SpawnSpecAdapter::new(
         HarnessId::new("claude").unwrap(),
         accept_cmd,
@@ -3169,15 +3205,15 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
 
     let agent = Agent::new(
         AdapterRegistry::default(),
-        Arc::new(TestStubIdentity),
-        Arc::new(TestNoopSink),
+        Arc::new(MissingSessionTestStubIdentity),
+        Arc::new(MissingSessionTestSink::default()),
     );
     let sid = SessionId("s_accept_missing".into());
     agent.bind_session(sid.clone(), "worker", "default", adapter.clone(), false);
     assert!(adapter.is_alive());
     assert!(agent.is_live(&sid));
 
-    let accepted_event = WsEvent::AgentUpdate {
+    let accepted_event = nexus_contracts::WsEvent::AgentUpdate {
         session_id: sid.clone(),
         kind: AgentUpdateKind::UserInput,
         data: json!({
@@ -3191,9 +3227,9 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
         .submit_prompt_for_acceptance(
             &sid,
             "hello".into(),
-            Arc::new(TestNoopSink),
+            Arc::new(MissingSessionTestSink::default()),
             accepted_event.clone(),
-            Arc::new(TestFence),
+            Arc::new(MissingSessionTestFence),
         )
         .await;
     let receipt = match outcome {
@@ -3212,15 +3248,15 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
         }
     })
     .await
-    .expect("supervisor Resource not found must invalidate adapter/agent liveness");
+    .expect("supervisor exact-session missing error must invalidate adapter/agent liveness");
 
     let second = agent
         .submit_prompt_for_acceptance(
             &sid,
             "second".into(),
-            Arc::new(TestNoopSink),
+            Arc::new(MissingSessionTestSink::default()),
             accepted_event,
-            Arc::new(TestFence),
+            Arc::new(MissingSessionTestFence),
         )
         .await;
     assert!(
@@ -3228,4 +3264,335 @@ async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_t
         "subsequent submit_prompt_for_acceptance on session-lost adapter must fail closed, got {second:?}"
     );
     adapter.kill().await;
+}
+
+#[tokio::test]
+async fn acp_engine_non_session_resource_not_found_and_setter_errors_preserve_session_liveness() {
+    use nexus_agent::adapter::spawn_spec::SpawnSpecAdapter;
+    use nexus_agent::adapter::Adapter;
+    use nexus_agent::registry::AdapterRegistry;
+    use nexus_agent::service::Agent;
+    use nexus_contracts::ports::{PromptAcceptanceOutcome, PromptTransportReceipt};
+    use nexus_contracts::AgentTurnExecutionPort;
+
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Non-session -32002 ResourceNotFound with data.uri (via acp_call config/mode setters AND
+    //    via inject_turn) must NOT poison is_alive(), and subsequent prompt admission succeeds on
+    //    the exact same session/PID.
+    let uri_once_marker = dir.join("uri_prompt_error_once");
+    let mut uri_cmd = fake_command();
+    uri_cmd.env.extend([
+        (
+            "FAKE_ACP_RAW_NEW".into(),
+            json!({
+                "sessionId": "K-uri",
+                "configOptions": [{
+                    "id": "effort",
+                    "name": "Effort",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+                }],
+                "modes": {
+                    "currentModeId": "ask",
+                    "availableModes": [{"id": "ask", "name": "Ask"}, {"id": "code", "name": "Code"}]
+                }
+            })
+            .to_string(),
+        ),
+        ("FAKE_ACP_SETTER_ERROR_CODE".into(), "-32002".into()),
+        ("FAKE_ACP_SETTER_ERROR".into(), "Resource not found".into()),
+        (
+            "FAKE_ACP_SETTER_ERROR_DATA".into(),
+            json!({"uri": "file:///missing.txt"}).to_string(),
+        ),
+        ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32002".into()),
+        (
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+            "Resource not found".into(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+            json!({"uri": "file:///missing.txt"}).to_string(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+            uri_once_marker.display().to_string(),
+        ),
+    ]);
+    let uri_engine = AcpEngine::new();
+    uri_engine.spawn_and_initialize(&uri_cmd).await.unwrap();
+    uri_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let uri_pid = uri_engine.spawned_pid().expect("spawned pid");
+    assert!(uri_engine.is_alive());
+
+    let cfg_err = uri_engine
+        .acp_call(
+            "session/set_config_option",
+            json!({"sessionId": "K-uri", "configId": "effort", "value": "high"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cfg_err.code, -32002);
+    assert!(
+        uri_engine.is_alive(),
+        "setter -32002 with data.uri must preserve session liveness"
+    );
+
+    let mode_err = uri_engine
+        .acp_call(
+            "session/set_mode",
+            json!({"sessionId": "K-uri", "modeId": "code"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mode_err.code, -32002);
+    assert!(
+        uri_engine.is_alive(),
+        "mode setter -32002 with data.uri must preserve session liveness"
+    );
+
+    uri_engine
+        .inject("first-prompt-hits-uri-error".into())
+        .await
+        .unwrap_err();
+    assert!(
+        uri_engine.is_alive(),
+        "prompt -32002 with data.uri must preserve session liveness"
+    );
+    uri_engine
+        .inject("second-prompt-after-uri-error".into())
+        .await
+        .expect("subsequent prompt on same session must succeed after data.uri error");
+    assert_eq!(uri_engine.spawned_pid(), Some(uri_pid));
+    let updates = uri_engine.take_updates();
+    assert!(
+        updates.iter().any(|ev| ev
+            .data
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t.contains("second-prompt-after-uri-error"))),
+        "subsequent turn must produce output on the same engine, got {updates:?}"
+    );
+    uri_engine.kill().await;
+
+    // 2. Generic -32603 "Resource not found" without session attribution in
+    //    submit_prompt_for_acceptance must preserve adapter/agent liveness and allow subsequent
+    //    prompt admission on the exact same session/PID.
+    let generic_once_marker = dir.join("generic_prompt_error_once");
+    let mut generic_cmd = fake_command();
+    generic_cmd.env.extend([
+        (
+            "FAKE_ACP_RAW_NEW".into(),
+            json!({"sessionId": "K-generic"}).to_string(),
+        ),
+        ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32603".into()),
+        (
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+            "Resource not found".into(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+            generic_once_marker.display().to_string(),
+        ),
+    ]);
+    let adapter = Arc::new(SpawnSpecAdapter::new(
+        HarnessId::new("claude").unwrap(),
+        generic_cmd,
+        LaunchCtx::default(),
+    ));
+    adapter.open_session().await.unwrap();
+    let generic_pid = adapter
+        .runtime_process_ids()
+        .expect("spawned adapter pid")
+        .os_pid;
+
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(MissingSessionTestStubIdentity),
+        Arc::new(MissingSessionTestSink::default()),
+    );
+    let sid = SessionId("s_generic_resource_not_found".into());
+    agent.bind_session(sid.clone(), "worker", "default", adapter.clone(), false);
+
+    let first_event = nexus_contracts::WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: json!({
+            "text": "first",
+            "clientMessageId": "cm_generic_1",
+            "name": "operator",
+            "kind": "local.human",
+        }),
+    };
+    let first_outcome = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "first".into(),
+            Arc::new(MissingSessionTestSink::default()),
+            first_event,
+            Arc::new(MissingSessionTestFence),
+        )
+        .await;
+    let first_receipt = match first_outcome {
+        PromptAcceptanceOutcome::Submitted(receipt) => receipt,
+        other => panic!("expected Submitted, got {other:?}"),
+    };
+    assert!(matches!(
+        first_receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    ));
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+
+    assert!(
+        adapter.is_alive(),
+        "generic -32603 Resource not found without session attribution must not flip is_alive()"
+    );
+    assert!(agent.is_live(&sid));
+
+    let second_sink = Arc::new(MissingSessionTestSink::default());
+    let second_event = nexus_contracts::WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: json!({
+            "text": "second-generic-ok",
+            "clientMessageId": "cm_generic_2",
+            "name": "operator",
+            "kind": "local.human",
+        }),
+    };
+    let second_outcome = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "second-generic-ok".into(),
+            second_sink.clone(),
+            second_event,
+            Arc::new(MissingSessionTestFence),
+        )
+        .await;
+    let second_receipt = match second_outcome {
+        PromptAcceptanceOutcome::Submitted(receipt) => receipt,
+        other => panic!("expected subsequent Submitted, got {other:?}"),
+    };
+    assert!(matches!(
+        second_receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    ));
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+    assert_eq!(
+        adapter.runtime_process_ids().map(|p| p.os_pid),
+        Some(generic_pid)
+    );
+    let emitted = second_sink.events.lock().unwrap().clone();
+    assert!(
+        emitted.iter().any(|ev| matches!(
+            ev,
+            nexus_contracts::WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                data,
+                ..
+            } if data.get("text").and_then(serde_json::Value::as_str).is_some_and(|t| t.contains("second-generic-ok"))
+        )),
+        "subsequent turn must complete on the same adapter, got {emitted:?}"
+    );
+    adapter.kill().await;
+
+    // 3. acp_call config setter: mismatched sessionId preserves liveness; exact sessionId flips
+    //    is_alive() to false.
+    let mut mismatch_cmd = fake_command();
+    mismatch_cmd.env.extend([
+        (
+            "FAKE_ACP_RAW_NEW".into(),
+            json!({
+                "sessionId": "K-setter-keep",
+                "configOptions": [{
+                    "id": "effort",
+                    "name": "Effort",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+                }]
+            })
+            .to_string(),
+        ),
+        ("FAKE_ACP_SETTER_ERROR_CODE".into(), "-32002".into()),
+        ("FAKE_ACP_SETTER_ERROR".into(), "Resource not found".into()),
+        (
+            "FAKE_ACP_SETTER_ERROR_DATA".into(),
+            json!({"sessionId": "other-session"}).to_string(),
+        ),
+    ]);
+    let mismatch_engine = AcpEngine::new();
+    mismatch_engine
+        .spawn_and_initialize(&mismatch_cmd)
+        .await
+        .unwrap();
+    mismatch_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    mismatch_engine
+        .acp_call(
+            "session/set_config_option",
+            json!({"sessionId": "K-setter-keep", "configId": "effort", "value": "high"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        mismatch_engine.is_alive(),
+        "setter -32002 with mismatched sessionId must preserve liveness"
+    );
+    mismatch_engine.kill().await;
+
+    let mut exact_setter_cmd = fake_command();
+    exact_setter_cmd.env.extend([
+        (
+            "FAKE_ACP_RAW_NEW".into(),
+            json!({
+                "sessionId": "K-setter-dead",
+                "configOptions": [{
+                    "id": "effort",
+                    "name": "Effort",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+                }]
+            })
+            .to_string(),
+        ),
+        ("FAKE_ACP_SETTER_ERROR_CODE".into(), "-32002".into()),
+        ("FAKE_ACP_SETTER_ERROR".into(), "Resource not found".into()),
+        (
+            "FAKE_ACP_SETTER_ERROR_DATA".into(),
+            json!({"sessionId": "K-setter-dead"}).to_string(),
+        ),
+    ]);
+    let exact_setter_engine = AcpEngine::new();
+    exact_setter_engine
+        .spawn_and_initialize(&exact_setter_cmd)
+        .await
+        .unwrap();
+    exact_setter_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    exact_setter_engine
+        .acp_call(
+            "session/set_config_option",
+            json!({"sessionId": "K-setter-dead", "configId": "effort", "value": "high"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !exact_setter_engine.is_alive(),
+        "setter -32002 attributed to active sessionId must flip is_alive() to false"
+    );
+    exact_setter_engine.kill().await;
+
+    let _ = std::fs::remove_dir_all(dir);
 }

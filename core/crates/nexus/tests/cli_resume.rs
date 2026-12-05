@@ -1548,7 +1548,7 @@ fn read_acp_method_journal(path: &std::path::Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn acp_resume_replaces_alive_zombie_adapter_when_session_returns_resource_not_found() {
+async fn t1031_acp_resume_replaces_alive_zombie_adapter_when_session_missing() {
     use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
     use nexus_common::process_ids::runtime_process_ids_for_pid;
     use nexus_harness_claude::ClaudeAdapter;
@@ -1585,9 +1585,14 @@ async fn acp_resume_replaces_alive_zombie_adapter_when_session_returns_resource_
                     "FAKE_ACP_RAW_NEW".into(),
                     serde_json::json!({"sessionId": "K1"}).to_string(),
                 ));
+                env.push(("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32002".into()));
                 env.push((
                     "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
                     "Resource not found".into(),
+                ));
+                env.push((
+                    "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+                    serde_json::json!({"sessionId": "K1"}).to_string(),
                 ));
             } else {
                 env.push((
@@ -1650,7 +1655,7 @@ async fn acp_resume_replaces_alive_zombie_adapter_when_session_returns_resource_
     let old_pid = old_adapter.runtime_process_ids().unwrap().os_pid;
     assert!(runtime_process_ids_for_pid(old_pid).is_some());
 
-    // Simulate missing ACP session on an alive adapter process (-32603 Resource not found).
+    // Simulate exact-session missing ACP error on an alive adapter process (-32002 + sessionId).
     state
         .agent
         .inject_turn(&sid, &acp_dm_batch("probe"))
@@ -1741,7 +1746,7 @@ async fn acp_resume_replaces_alive_zombie_adapter_when_session_returns_resource_
 
 #[cfg(unix)]
 #[tokio::test]
-async fn acp_resume_recovers_dead_adapter_with_retained_ready_binding_without_admin_remove() {
+async fn t1031_acp_resume_recovers_dead_adapter_with_retained_ready_binding_without_admin_remove() {
     use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
     use nexus_common::process_ids::runtime_process_ids_for_pid;
     use nexus_harness_claude::ClaudeAdapter;
@@ -1877,7 +1882,8 @@ async fn acp_resume_recovers_dead_adapter_with_retained_ready_binding_without_ad
 }
 
 #[tokio::test]
-async fn acp_resume_preserves_healthy_busy_turn_fences_stale_engine_and_rejects_mismatched_key() {
+async fn t1031_acp_resume_preserves_healthy_busy_turn_fences_stale_engine_and_rejects_mismatched_key(
+) {
     use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
     use nexus_common::process_ids::runtime_process_ids_for_pid;
     use nexus_harness_claude::ClaudeAdapter;
@@ -2048,16 +2054,23 @@ async fn acp_resume_preserves_healthy_busy_turn_fences_stale_engine_and_rejects_
         Some("K3-expected")
     );
 
-    // An unrelated stale engine returning -32603 Resource not found cannot invalidate the newer
-    // bound adapter for `sid`.
+    // An unrelated stale engine returning exact-session -32002 Resource not found cannot
+    // invalidate the newer bound adapter for `sid`.
     let stale_adapter = ClaudeAdapter::with_command(HarnessCommand {
         program: FAKE_ACP_MODEL_FIXTURE_BIN.into(),
         args: vec![],
         cwd: None,
-        env: vec![(
-            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
-            "Resource not found".into(),
-        )],
+        env: vec![
+            ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32002".into()),
+            (
+                "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+                "Resource not found".into(),
+            ),
+            (
+                "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+                serde_json::json!({"sessionId": "fake-session-1"}).to_string(),
+            ),
+        ],
     });
     stale_adapter.open_session().await.unwrap();
     stale_adapter.inject("stale-turn".into()).await.unwrap_err();
@@ -2090,6 +2103,244 @@ async fn acp_resume_preserves_healthy_busy_turn_fences_stale_engine_and_rejects_
         missing_resp.error.is_some(),
         "explicit ACP resume without a stored native key must fail closed"
     );
+
+    state.shutdown_startup_revive_coordinator().await;
+    state.teardown_owned_transports_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t1031_acp_resume_preserves_live_session_after_non_session_resource_not_found() {
+    use nexus_agent::adapter::engine::HarnessCommand;
+    use nexus_common::process_ids::runtime_process_ids_for_pid;
+    use nexus_contracts::AgentTurnExecutionPort;
+    use nexus_harness_claude::ClaudeAdapter;
+
+    let root = tempfile::tempdir().unwrap();
+    let project_cwd = root.path().join("non-session-resource-not-found");
+    std::fs::create_dir_all(&project_cwd).unwrap();
+    let cwd_str = project_cwd.to_string_lossy().into_owned();
+    let uri_prompt_once = root.path().join("uri-prompt-once");
+    let generic_prompt_once = root.path().join("generic-prompt-once");
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let spawned_by_name: Arc<Mutex<std::collections::HashMap<String, Vec<Arc<ClaudeAdapter>>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let spawned_factory = spawned_by_name.clone();
+    let uri_marker = uri_prompt_once.clone();
+    let generic_marker = generic_prompt_once.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        &hid("claude"),
+        Arc::new(move |ctx| {
+            let name = ctx.bus_name.clone().unwrap_or_default();
+            let env = if name == "uri-claude" {
+                vec![
+                    (
+                        "FAKE_ACP_RAW_NEW".into(),
+                        serde_json::json!({
+                            "sessionId": "K-uri",
+                            "configOptions": [{
+                                "id": "effort",
+                                "name": "Effort",
+                                "type": "select",
+                                "currentValue": "low",
+                                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    ("FAKE_ACP_SETTER_ERROR_CODE".into(), "-32002".into()),
+                    ("FAKE_ACP_SETTER_ERROR".into(), "Resource not found".into()),
+                    (
+                        "FAKE_ACP_SETTER_ERROR_DATA".into(),
+                        serde_json::json!({"uri": "file:///missing.txt"}).to_string(),
+                    ),
+                    ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32002".into()),
+                    (
+                        "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+                        "Resource not found".into(),
+                    ),
+                    (
+                        "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+                        serde_json::json!({"uri": "file:///missing.txt"}).to_string(),
+                    ),
+                    (
+                        "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+                        uri_marker.to_string_lossy().into_owned(),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "FAKE_ACP_RAW_NEW".into(),
+                        serde_json::json!({"sessionId": "K-generic"}).to_string(),
+                    ),
+                    ("FAKE_ACP_PROMPT_ERROR_CODE".into(), "-32603".into()),
+                    (
+                        "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+                        "Resource not found".into(),
+                    ),
+                    (
+                        "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+                        generic_marker.to_string_lossy().into_owned(),
+                    ),
+                ]
+            };
+            let cmd = HarnessCommand {
+                program: FAKE_ACP_MODEL_FIXTURE_BIN.into(),
+                args: vec![],
+                cwd: ctx.cwd.clone(),
+                env,
+            };
+            let adapter = Arc::new(ClaudeAdapter::with_command_and_context(cmd, ctx));
+            spawned_factory
+                .lock()
+                .unwrap()
+                .entry(name)
+                .or_default()
+                .push(adapter.clone());
+            adapter as Arc<dyn Adapter>
+        }),
+    );
+
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    // 1. Non-session -32002 ResourceNotFound with data.uri (via config setter AND via prompt)
+    //    must keep the session alive, preserve it as AlreadyLive on revive, and admit the next turn.
+    let uri_launch = state
+        .launch_agent(
+            SpawnRequest {
+                kind: hid("claude"),
+                name: Some("uri-claude".into()),
+                identity_policy: None,
+                cwd: Some(cwd_str.clone()),
+                project: Some("default".into()),
+                role: None,
+                initial_prompt: None,
+                resume: None,
+                harness_args: Vec::new(),
+                headless: true,
+                backend: Some("acp".into()),
+            },
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+    let sid_uri = uri_launch.session_id;
+    let pid_uri = spawned_by_name.lock().unwrap()["uri-claude"][0]
+        .runtime_process_ids()
+        .unwrap()
+        .os_pid;
+
+    let setter_err = state
+        .agent
+        .acp_call(
+            &sid_uri,
+            "session/set_config_option",
+            serde_json::json!({"sessionId": sid_uri.0, "configId": "effort", "value": "high"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(setter_err.code, -32002);
+    assert_eq!(state.agent.is_harness_alive(&sid_uri), Some(true));
+
+    state
+        .agent
+        .inject_turn(&sid_uri, &acp_dm_batch("uri-prompt-error"))
+        .await
+        .expect_err("first prompt must surface injected data.uri error");
+    assert_eq!(state.agent.is_harness_alive(&sid_uri), Some(true));
+    assert!(spawned_by_name.lock().unwrap()["uri-claude"][0].is_alive());
+
+    let uri_revive = explicit_acp_revive_response(&state, &sid_uri).await;
+    assert!(
+        uri_revive.error.is_none(),
+        "healthy session after data.uri error must return AlreadyLive, got: {:?}",
+        uri_revive.error
+    );
+    assert_eq!(spawned_by_name.lock().unwrap()["uri-claude"].len(), 1);
+    assert!(runtime_process_ids_for_pid(pid_uri).is_some());
+    assert_eq!(
+        spawned_by_name.lock().unwrap()["uri-claude"][0]
+            .acp_session_id()
+            .await
+            .as_deref(),
+        Some("K-uri")
+    );
+    state
+        .agent
+        .inject_turn(&sid_uri, &acp_dm_batch("post-uri-error"))
+        .await
+        .expect("subsequent turn must succeed on the preserved live session");
+
+    // 2. Generic -32603 "Resource not found" without session attribution must also preserve
+    //    liveness, return AlreadyLive on revive without teardown, and admit the next turn.
+    let gen_launch = state
+        .launch_agent(
+            SpawnRequest {
+                kind: hid("claude"),
+                name: Some("generic-claude".into()),
+                identity_policy: None,
+                cwd: Some(cwd_str),
+                project: Some("default".into()),
+                role: None,
+                initial_prompt: None,
+                resume: None,
+                harness_args: Vec::new(),
+                headless: true,
+                backend: Some("acp".into()),
+            },
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+    let sid_gen = gen_launch.session_id;
+    let pid_gen = spawned_by_name.lock().unwrap()["generic-claude"][0]
+        .runtime_process_ids()
+        .unwrap()
+        .os_pid;
+
+    state
+        .agent
+        .inject_turn(&sid_gen, &acp_dm_batch("generic-prompt-error"))
+        .await
+        .expect_err("first prompt must surface injected generic -32603 error");
+    assert_eq!(state.agent.is_harness_alive(&sid_gen), Some(true));
+    assert!(spawned_by_name.lock().unwrap()["generic-claude"][0].is_alive());
+
+    let gen_revive = explicit_acp_revive_response(&state, &sid_gen).await;
+    assert!(
+        gen_revive.error.is_none(),
+        "healthy session after generic Resource not found must return AlreadyLive, got: {:?}",
+        gen_revive.error
+    );
+    assert_eq!(spawned_by_name.lock().unwrap()["generic-claude"].len(), 1);
+    assert!(runtime_process_ids_for_pid(pid_gen).is_some());
+    assert_eq!(
+        spawned_by_name.lock().unwrap()["generic-claude"][0]
+            .acp_session_id()
+            .await
+            .as_deref(),
+        Some("K-generic")
+    );
+    state
+        .agent
+        .inject_turn(&sid_gen, &acp_dm_batch("post-generic-error"))
+        .await
+        .expect("subsequent turn must succeed on the preserved live session");
 
     state.shutdown_startup_revive_coordinator().await;
     state.teardown_owned_transports_for_shutdown().await;

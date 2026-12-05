@@ -168,3 +168,149 @@ fn turn_activity_stamps_consistent_item_ids_across_chunks_splits_and_resets_on_c
     let next_turn_id = next_turn[0].data["itemId"].as_str().expect("next turn id");
     assert_ne!(next_turn_id, after_tool_id);
 }
+
+#[test]
+fn is_acp_session_missing_error_rejects_unattributed_or_non_session_errors() {
+    let expected = Some("sess-k1");
+
+    // -32002 with data.uri (including a URI path containing the session id) is non-session.
+    let uri_err =
+        agent_client_protocol::Error::resource_not_found(Some("file:///missing.txt".into()));
+    assert!(!is_acp_session_missing_error(&uri_err, expected));
+
+    let uri_with_id_err = agent_client_protocol::Error::new(-32002, "Session not found: sess-k1")
+        .data(serde_json::json!({ "uri": "file:///tmp/sess-k1/missing.txt" }));
+    assert!(!is_acp_session_missing_error(&uri_with_id_err, expected));
+
+    // Bare -32002 "Resource not found" with data: None must not poison session_live.
+    let bare_resource_err = agent_client_protocol::Error::new(-32002, "Resource not found");
+    assert!(!is_acp_session_missing_error(&bare_resource_err, expected));
+
+    // -32002 with configId is a non-session resource/config error, even when sessionId is present.
+    let config_err = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "configId": "model" }));
+    assert!(!is_acp_session_missing_error(&config_err, expected));
+
+    let session_with_config_err = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "sessionId": "K-1", "configId": "model" }));
+    assert!(!is_acp_session_missing_error(
+        &session_with_config_err,
+        Some("K-1")
+    ));
+
+    let session_with_uri_err = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "sessionId": "K-1", "uri": "file:///missing.rs" }));
+    assert!(!is_acp_session_missing_error(
+        &session_with_uri_err,
+        Some("K-1")
+    ));
+
+    // Token-boundary matching: "K-1" must not match "Session K-10 not found".
+    let prefix_collision_err = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!({ "details": "Session K-10 not found" }));
+    assert!(!is_acp_session_missing_error(
+        &prefix_collision_err,
+        Some("K-1")
+    ));
+
+    // Generic -32603 "Resource not found" with None or string data must not match.
+    let generic_internal_none = agent_client_protocol::Error::new(-32603, "Resource not found");
+    assert!(!is_acp_session_missing_error(
+        &generic_internal_none,
+        expected
+    ));
+
+    let generic_internal_data = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!("resource not found"));
+    assert!(!is_acp_session_missing_error(
+        &generic_internal_data,
+        expected
+    ));
+
+    let unattributed_session_text = agent_client_protocol::Error::new(-32603, "Session not found");
+    assert!(!is_acp_session_missing_error(
+        &unattributed_session_text,
+        expected
+    ));
+
+    // Mismatched data.sessionId / data.session_id must be rejected even if message mentions expected.
+    let wrong_session_id = agent_client_protocol::Error::new(-32002, "Session not found: sess-k1")
+        .data(serde_json::json!({ "sessionId": "other-session" }));
+    assert!(!is_acp_session_missing_error(&wrong_session_id, expected));
+
+    let wrong_snake_session_id = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "session_id": "other-session" }));
+    assert!(!is_acp_session_missing_error(
+        &wrong_snake_session_id,
+        expected
+    ));
+
+    // -32602 with non-missing text must not match even if sessionId matches.
+    let invalid_params_same_session = agent_client_protocol::Error::new(-32602, "Invalid params")
+        .data(serde_json::json!({ "sessionId": "sess-k1" }));
+    assert!(!is_acp_session_missing_error(
+        &invalid_params_same_session,
+        expected
+    ));
+
+    // Missing or empty expected_session_id never matches.
+    let valid_session_missing = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "sessionId": "sess-k1" }));
+    assert!(!is_acp_session_missing_error(&valid_session_missing, None));
+    assert!(!is_acp_session_missing_error(
+        &valid_session_missing,
+        Some("   ")
+    ));
+}
+
+#[test]
+fn is_acp_session_missing_error_matches_exact_session_attributed_variants() {
+    let expected = Some("Sess-K1");
+
+    // claude-agent-acp: -32002 "Resource not found" with structured data.sessionId
+    let claude_err = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "sessionId": "Sess-K1" }));
+    assert!(is_acp_session_missing_error(&claude_err, expected));
+
+    let snake_case_err = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "session_id": "Sess-K1" }));
+    assert!(is_acp_session_missing_error(&snake_case_err, expected));
+
+    // codex-acp: -32603 "Internal error" with data.details = "Session <K> not found"
+    let codex_err = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!({ "details": "Session sess-k1 not found" }));
+    assert!(is_acp_session_missing_error(&codex_err, expected));
+
+    // opencode: -32602 "session not found: <K>" with data.sessionId
+    let opencode_err = agent_client_protocol::Error::new(-32602, "session not found: Sess-K1")
+        .data(serde_json::json!({ "sessionId": "Sess-K1" }));
+    assert!(is_acp_session_missing_error(&opencode_err, expected));
+
+    // agy: -32002 with "Session not found: <K>" / "trajectory not found: <K>"
+    let agy_session_err = agent_client_protocol::Error::new(-32002, "Session not found: sess-k1");
+    assert!(is_acp_session_missing_error(&agy_session_err, expected));
+
+    let agy_traj_err = agent_client_protocol::Error::new(-32002, "trajectory not found: Sess-K1");
+    assert!(is_acp_session_missing_error(&agy_traj_err, expected));
+
+    // data.{message,error} and string data with explicit session-missing text + session id
+    let data_message_err = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!({ "message": "No conversation found for sess-k1" }));
+    assert!(is_acp_session_missing_error(&data_message_err, expected));
+
+    let data_error_err = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!({ "error": "Session not found: Sess-K1" }));
+    assert!(is_acp_session_missing_error(&data_error_err, expected));
+
+    let data_string_err = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!("Session sess-k1 not found"));
+    assert!(is_acp_session_missing_error(&data_string_err, expected));
+
+    // -32603 with structured data.sessionId and "Resource not found" message
+    let structured_resource_err = agent_client_protocol::Error::new(-32603, "Resource not found")
+        .data(serde_json::json!({ "sessionId": "Sess-K1" }));
+    assert!(is_acp_session_missing_error(
+        &structured_resource_err,
+        expected
+    ));
+}
