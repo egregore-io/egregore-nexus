@@ -92,6 +92,10 @@
 
 ### Fixed
 
+- `nexus update` keeps the first failed step when an update fails. Text output, `--json`, and
+  `update-receipt.json` report its stage, affected service, and a fixed credential-safe diagnostic
+  as `error.cause`, and report a failed rollback step separately as `rollback.failure`. Exit codes,
+  error codes, and the recovery command are unchanged.
 - Preserve Stop-then-Delete and repeated offline cleanup using distinct untracked/uncertain
   teardown outcomes; finish shared Stop with dead viewers and guard direct shutdown detach.
 
