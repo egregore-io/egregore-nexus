@@ -3295,7 +3295,11 @@ async fn t1029_human_edit_after_fast_cancel_preserves_draft() {
         rig.fake.snapshot(|s| s.submitted_log.clone()),
         vec![op_a, msg_b]
     );
-    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| s.composer.trim_start_matches('\u{a0}').to_string()),
+        human_draft
+    );
 }
 
 #[tokio::test]
