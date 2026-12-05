@@ -35,9 +35,11 @@ fn queue_observation_preserves_exact_native_evidence_independent_of_queue_cursor
 
 #[test]
 fn queue_evidence_fields_are_strict_optional_wire_values() {
-    use nexus_contracts::CommandQueueEntry;
-    let wire = json!({"commandId":"cmd", "text":"retained", "state":"failed", "mode":"queue", "revision":2, "seq":3, "createdAt":1, "errorCode":-32602, "correlationOwned":true});
+    use nexus_contracts::{CommandQueueEntry, CommandQueueTransition};
+    let wire = json!({"commandId":"cmd", "text":"retained", "state":"failed", "mode":"queue", "revision":2, "seq":3, "createdAt":1, "errorCode":-32602, "errorReason":"interrupted", "correlationOwned":true});
     assert_absent_round_trip::<CommandQueueEntry>(wire.clone());
+    let transition_wire = json!({"seq":3, "commandId":"cmd", "commandKind":"harness.prompt", "callerName":"operator", "state":"cancelled", "mode":"queue", "revision":2, "correlationOwned":true, "errorReason":"interrupted"});
+    assert_absent_round_trip::<CommandQueueTransition>(transition_wire.clone());
     for invalid in [
         json!("-32602"),
         json!(true),
@@ -52,6 +54,14 @@ fn queue_evidence_fields_are_strict_optional_wire_values() {
         let mut bad = wire.clone();
         bad["correlationOwned"] = invalid;
         assert!(serde_json::from_value::<CommandQueueEntry>(bad).is_err());
+    }
+    for invalid in [json!(123), json!(true)] {
+        let mut bad_entry = wire.clone();
+        bad_entry["errorReason"] = invalid.clone();
+        assert!(serde_json::from_value::<CommandQueueEntry>(bad_entry).is_err());
+        let mut bad_transition = transition_wire.clone();
+        bad_transition["errorReason"] = invalid;
+        assert!(serde_json::from_value::<CommandQueueTransition>(bad_transition).is_err());
     }
 }
 

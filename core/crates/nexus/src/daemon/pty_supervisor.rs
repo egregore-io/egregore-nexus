@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -465,30 +466,171 @@ struct HeadedComposerProfile {
     label: &'static str,
 }
 
-pub(super) struct RedeliverBusPlan<'a> {
+use crate::daemon::interrupted_prompt::{
+    DeliveredPromptOrigin, InterruptedMatchTarget, InterruptedPromptMatch,
+};
+
+#[derive(Clone, Default)]
+struct RawRedeliveryScope {
+    active_obligation_id: Option<u64>,
+    receipt_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    paste_written: Option<Arc<AtomicBool>>,
+    enter_attempted: Option<Arc<AtomicBool>>,
+}
+
+tokio::task_local! {
+    static RAW_REDELIVERY_SCOPE: RawRedeliveryScope;
+}
+
+fn raw_active_redelivery_obligation() -> Option<u64> {
+    RAW_REDELIVERY_SCOPE
+        .try_with(|scope| scope.active_obligation_id)
+        .ok()
+        .flatten()
+}
+
+fn raw_redelivery_receipt_probe() -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+    RAW_REDELIVERY_SCOPE
+        .try_with(|scope| scope.receipt_probe.clone())
+        .ok()
+        .flatten()
+}
+
+fn mark_raw_redelivery_paste_written() {
+    let _ = RAW_REDELIVERY_SCOPE.try_with(|scope| {
+        if let Some(flag) = &scope.paste_written {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+fn mark_raw_redelivery_enter_attempted() {
+    let _ = RAW_REDELIVERY_SCOPE.try_with(|scope| {
+        if let Some(flag) = &scope.enter_attempted {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+pub(super) struct OperatorInterruptPlan<'a> {
     owner: &'a dyn HeadedTurnState,
-    pub(super) pending_id: u64,
-    pub(super) raw_text: String,
-    rearmed: bool,
-    pub(super) receipt_probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    tracked_id: u64,
+    reason: &'a str,
+    pub(super) write_attempted: Arc<AtomicBool>,
     settled: bool,
 }
 
-impl RedeliverBusPlan<'_> {
+impl<'a> OperatorInterruptPlan<'a> {
+    pub(super) fn claim(
+        owner: &'a dyn HeadedTurnState,
+        tracked_id: u64,
+        reason: &'a str,
+    ) -> Option<Self> {
+        owner.claim_operator_interrupt(tracked_id).then_some(Self {
+            owner,
+            tracked_id,
+            reason,
+            write_attempted: Arc::new(AtomicBool::new(false)),
+            settled: false,
+        })
+    }
+
+    pub(super) fn mark_write_attempted(&self) {
+        self.write_attempted.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) async fn finish(mut self) {
+        self.settled = true;
+        if let Some(handle) = self
+            .owner
+            .spawn_interrupted_operator_settlement(self.tracked_id, self.reason)
+        {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for OperatorInterruptPlan<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            if self.write_attempted.load(Ordering::SeqCst) {
+                let _ = self
+                    .owner
+                    .spawn_interrupted_operator_settlement(self.tracked_id, self.reason);
+            } else {
+                self.owner.release_operator_interrupt(self.tracked_id);
+            }
+        }
+    }
+}
+
+pub(super) struct RedeliverBusPlan<'a> {
+    owner: &'a dyn HeadedTurnState,
+    pub(super) obligation_id: u64,
+    pub(super) raw_text: String,
+    pub(super) composer_cleared: bool,
+    pub(super) pending_id: Option<u64>,
+    pub(super) paste_written: Arc<AtomicBool>,
+    pub(super) enter_attempted: Arc<AtomicBool>,
+    settled: bool,
+}
+
+impl<'a> RedeliverBusPlan<'a> {
+    fn new(
+        owner: &'a dyn HeadedTurnState,
+        obligation_id: u64,
+        raw_text: String,
+        composer_cleared: bool,
+    ) -> Self {
+        Self {
+            owner,
+            obligation_id,
+            raw_text,
+            composer_cleared,
+            pending_id: None,
+            paste_written: Arc::new(AtomicBool::new(false)),
+            enter_attempted: Arc::new(AtomicBool::new(false)),
+            settled: false,
+        }
+    }
+
+    pub(super) fn mark_clear_attempted(&self) {
+        self.owner.mark_redeliver_clear_attempted(self.obligation_id);
+    }
+
+    pub(super) fn mark_composer_cleared(&mut self) {
+        self.composer_cleared = true;
+        self.owner.mark_redeliver_composer_cleared(self.obligation_id);
+    }
+
+    pub(super) fn arm_attempt(&mut self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let (pending_id, probe) = self.owner.arm_redeliver_bus_attempt(self.obligation_id)?;
+        self.pending_id = Some(pending_id);
+        Some(probe)
+    }
+
     pub(super) fn finish_accepted(mut self) {
         self.settled = true;
-        self.owner.finish_redeliver_bus_accepted(self.pending_id);
+        self.owner
+            .finish_redeliver_bus_accepted(self.obligation_id, self.pending_id);
     }
 
     pub(super) fn finish_queued(mut self) {
         self.settled = true;
-        self.owner.finish_redeliver_bus_queued(self.pending_id);
+        self.owner
+            .finish_redeliver_bus_queued(self.obligation_id, self.pending_id);
     }
 
     pub(super) fn abort(mut self, err: &str) {
         self.settled = true;
-        self.owner
-            .abort_redeliver_bus(self.pending_id, self.rearmed, err);
+        self.owner.abort_redeliver_bus(
+            self.obligation_id,
+            self.pending_id,
+            self.enter_attempted.load(Ordering::SeqCst),
+            self.paste_written.load(Ordering::SeqCst),
+            false,
+            err,
+        );
     }
 }
 
@@ -496,15 +638,18 @@ impl Drop for RedeliverBusPlan<'_> {
     fn drop(&mut self) {
         if !self.settled {
             self.owner.abort_redeliver_bus(
+                self.obligation_id,
                 self.pending_id,
-                self.rearmed,
-                "headed_delivery_uncertain: redelivery cancelled",
+                self.enter_attempted.load(Ordering::SeqCst),
+                self.paste_written.load(Ordering::SeqCst),
+                true,
+                "redelivery cancelled",
             );
         }
     }
 }
 
-trait HeadedTurnState: Send + Sync {
+pub(super) trait HeadedTurnState: Send + Sync {
     fn raw_write_lane(&self) -> &Mutex<()>;
     fn is_current(&self) -> bool;
     fn has_open_turn(&self) -> bool;
@@ -546,28 +691,58 @@ trait HeadedTurnState: Send + Sync {
     fn match_interrupted_readable(
         &self,
         _box_text: &str,
-    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
+        _key_seq: u64,
+        _active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
         None
     }
     fn match_interrupted_placeholder(
         &self,
         _key_seq: u64,
-    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
+        _active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
         None
     }
-    fn finish_interrupted_operator<'a>(
-        &'a self,
+    fn claim_operator_interrupt(&self, _tracked_id: u64) -> bool {
+        false
+    }
+    fn release_operator_interrupt(&self, _tracked_id: u64) {}
+    fn spawn_interrupted_operator_settlement(
+        &self,
         _tracked_id: u64,
-        _reason: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async {})
-    }
-    fn begin_redeliver_interrupted_bus(&self, _tracked_id: u64) -> Option<RedeliverBusPlan<'_>> {
+        _reason: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         None
     }
-    fn finish_redeliver_bus_accepted(&self, _pending_id: u64) {}
-    fn finish_redeliver_bus_queued(&self, _pending_id: u64) {}
-    fn abort_redeliver_bus(&self, _pending_id: u64, _rearmed: bool, _err: &str) {}
+    fn claim_next_priority_bus_recovery(&self) -> Option<RedeliverBusPlan<'_>> {
+        None
+    }
+    fn begin_redeliver_interrupted_bus(
+        &self,
+        _target: InterruptedMatchTarget,
+    ) -> Option<RedeliverBusPlan<'_>> {
+        None
+    }
+    fn mark_redeliver_clear_attempted(&self, _obligation_id: u64) {}
+    fn mark_redeliver_composer_cleared(&self, _obligation_id: u64) {}
+    fn arm_redeliver_bus_attempt(
+        &self,
+        _obligation_id: u64,
+    ) -> Option<(u64, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        None
+    }
+    fn finish_redeliver_bus_accepted(&self, _obligation_id: u64, _pending_id: Option<u64>) {}
+    fn finish_redeliver_bus_queued(&self, _obligation_id: u64, _pending_id: Option<u64>) {}
+    fn abort_redeliver_bus(
+        &self,
+        _obligation_id: u64,
+        _pending_id: Option<u64>,
+        _enter_attempted: bool,
+        _paste_written: bool,
+        _cancelled: bool,
+        _err: &str,
+    ) {
+    }
 }
 
 impl HeadedTurnState for ClaudeTurnCompletion {
@@ -577,44 +752,95 @@ impl HeadedTurnState for ClaudeTurnCompletion {
     fn match_interrupted_readable(
         &self,
         box_text: &str,
-    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
-        ClaudeTurnCompletion::match_interrupted_readable(self, box_text)
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        ClaudeTurnCompletion::match_interrupted_readable(
+            self,
+            box_text,
+            key_seq,
+            active_obligation_id,
+        )
     }
     fn match_interrupted_placeholder(
         &self,
         key_seq: u64,
-    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
-        ClaudeTurnCompletion::match_interrupted_placeholder(self, key_seq)
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        ClaudeTurnCompletion::match_interrupted_placeholder(self, key_seq, active_obligation_id)
     }
-    fn finish_interrupted_operator<'a>(
-        &'a self,
+    fn claim_operator_interrupt(&self, tracked_id: u64) -> bool {
+        ClaudeTurnCompletion::claim_operator_interrupt(self, tracked_id)
+    }
+    fn release_operator_interrupt(&self, tracked_id: u64) {
+        ClaudeTurnCompletion::release_operator_interrupt(self, tracked_id);
+    }
+    fn spawn_interrupted_operator_settlement(
+        &self,
         tracked_id: u64,
-        reason: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(ClaudeTurnCompletion::finish_interrupted_operator(
-            self, tracked_id, reason,
+        reason: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        ClaudeTurnCompletion::spawn_interrupted_operator_settlement(self, tracked_id, reason)
+    }
+    fn claim_next_priority_bus_recovery(&self) -> Option<RedeliverBusPlan<'_>> {
+        let (obligation_id, raw_text, composer_cleared) =
+            ClaudeTurnCompletion::claim_next_priority_bus_recovery(self)?;
+        Some(RedeliverBusPlan::new(
+            self,
+            obligation_id,
+            raw_text,
+            composer_cleared,
         ))
     }
-    fn begin_redeliver_interrupted_bus(&self, tracked_id: u64) -> Option<RedeliverBusPlan<'_>> {
-        let (pending_id, raw_text, rearmed, receipt_probe) =
-            ClaudeTurnCompletion::begin_redeliver_interrupted_bus(self, tracked_id)?;
-        Some(RedeliverBusPlan {
-            owner: self,
-            pending_id,
+    fn begin_redeliver_interrupted_bus(
+        &self,
+        target: InterruptedMatchTarget,
+    ) -> Option<RedeliverBusPlan<'_>> {
+        let (obligation_id, raw_text, composer_cleared) =
+            ClaudeTurnCompletion::begin_redeliver_interrupted_bus(self, target)?;
+        Some(RedeliverBusPlan::new(
+            self,
+            obligation_id,
             raw_text,
-            rearmed,
-            receipt_probe,
-            settled: false,
-        })
+            composer_cleared,
+        ))
     }
-    fn finish_redeliver_bus_accepted(&self, pending_id: u64) {
-        ClaudeTurnCompletion::finish_redeliver_bus_accepted(self, pending_id);
+    fn mark_redeliver_clear_attempted(&self, obligation_id: u64) {
+        ClaudeTurnCompletion::mark_redeliver_clear_attempted(self, obligation_id);
     }
-    fn finish_redeliver_bus_queued(&self, pending_id: u64) {
-        ClaudeTurnCompletion::finish_redeliver_bus_queued(self, pending_id);
+    fn mark_redeliver_composer_cleared(&self, obligation_id: u64) {
+        ClaudeTurnCompletion::mark_redeliver_composer_cleared(self, obligation_id);
     }
-    fn abort_redeliver_bus(&self, pending_id: u64, rearmed: bool, err: &str) {
-        ClaudeTurnCompletion::abort_redeliver_bus(self, pending_id, rearmed, err);
+    fn arm_redeliver_bus_attempt(
+        &self,
+        obligation_id: u64,
+    ) -> Option<(u64, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        ClaudeTurnCompletion::arm_redeliver_bus_attempt(self, obligation_id)
+    }
+    fn finish_redeliver_bus_accepted(&self, obligation_id: u64, pending_id: Option<u64>) {
+        ClaudeTurnCompletion::finish_redeliver_bus_accepted(self, obligation_id, pending_id);
+    }
+    fn finish_redeliver_bus_queued(&self, obligation_id: u64, pending_id: Option<u64>) {
+        ClaudeTurnCompletion::finish_redeliver_bus_queued(self, obligation_id, pending_id);
+    }
+    fn abort_redeliver_bus(
+        &self,
+        obligation_id: u64,
+        pending_id: Option<u64>,
+        enter_attempted: bool,
+        paste_written: bool,
+        cancelled: bool,
+        err: &str,
+    ) {
+        ClaudeTurnCompletion::abort_redeliver_bus(
+            self,
+            obligation_id,
+            pending_id,
+            enter_attempted,
+            paste_written,
+            cancelled,
+            err,
+        );
     }
     fn recovery_owner(&self) -> Option<String> {
         Some(self.owner_id().to_string())
@@ -842,6 +1068,58 @@ fn write_headed_raw_prompt_with_recovery<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn execute_raw_redeliver_bus_plan(
+    input: &dyn HarnessInput,
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    mut plan: RedeliverBusPlan<'_>,
+    native_queue: bool,
+    config: HeadedDeliveryConfig,
+    timing: BusRecoveryTiming,
+) -> Result<(), String> {
+    let Some(receipt_probe) = plan.arm_attempt() else {
+        let err = nexus_pty::headed_delivery_uncertain_error(
+            "interrupted bus recovery obligation unavailable for redelivery",
+        );
+        plan.abort(&err);
+        return Err(err);
+    };
+    let scope = RawRedeliveryScope {
+        active_obligation_id: Some(plan.obligation_id),
+        receipt_probe: Some(receipt_probe),
+        paste_written: Some(plan.paste_written.clone()),
+        enter_attempted: Some(plan.enter_attempted.clone()),
+    };
+    let redeliver_result = Box::pin(RAW_REDELIVERY_SCOPE.scope(
+        scope,
+        write_headed_raw_prompt_with_recovery(
+            input,
+            terminal,
+            turn_state,
+            profile,
+            &plan.raw_text,
+            native_queue,
+            config,
+            None,
+            None,
+            timing,
+        ),
+    ))
+    .await;
+    match redeliver_result {
+        Ok(()) => {
+            plan.finish_accepted();
+            Ok(())
+        }
+        Err(err) => {
+            plan.abort(&err);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 async fn write_headed_raw_prompt_with_recovery_inner(
     input: &dyn HarnessInput,
@@ -855,6 +1133,21 @@ async fn write_headed_raw_prompt_with_recovery_inner(
     bus: Option<&nexus_pty::bus_paste::BusTurnContext>,
     timing: BusRecoveryTiming,
 ) -> Result<(), String> {
+    if raw_active_redelivery_obligation().is_none() {
+        while let Some(plan) = turn_state.claim_next_priority_bus_recovery() {
+            execute_raw_redeliver_bus_plan(
+                input,
+                terminal,
+                turn_state,
+                profile,
+                plan,
+                native_queue,
+                config,
+                timing,
+            )
+            .await?;
+        }
+    }
     let bus_owner = if let Some(context) = bus {
         let owner = turn_state
             .recovery_owner()
@@ -903,6 +1196,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                 ));
             }
             let before_read = terminal.human_input_snapshot();
+            let key_seq = terminal.key_seq();
             if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
                 saw_typing_or_draft = true;
                 terminal.set_waiting_delivery_notice(Some(
@@ -1017,7 +1311,15 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                         break (before_read, None, None);
                     }
                     nexus_pty::ComposerDraftState::Readable(draft) => {
-                        let interrupted = turn_state.match_interrupted_readable(&draft);
+                        let interrupted = if terminal.key_seq() == key_seq {
+                            turn_state.match_interrupted_readable(
+                                &draft,
+                                key_seq,
+                                raw_active_redelivery_obligation(),
+                            )
+                        } else {
+                            None
+                        };
                         if interrupted.is_none() {
                             saw_typing_or_draft = true;
                         }
@@ -1028,6 +1330,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                         // between reading the draft and clearing/pasting!
                         let current = terminal.human_input_snapshot();
                         if current.seq != before_read.seq
+                            || terminal.key_seq() != key_seq
                             || !is_human_input_quiet(
                                 current,
                                 Instant::now(),
@@ -1046,12 +1349,15 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                         if profile
                             .strategy
                             .is_sole_paste_placeholder(&full_screen, &non_dim)
+                            && terminal.key_seq() == key_seq
                         {
-                            if let Some(matched) =
-                                turn_state.match_interrupted_placeholder(terminal.key_seq())
-                            {
+                            if let Some(matched) = turn_state.match_interrupted_placeholder(
+                                key_seq,
+                                raw_active_redelivery_obligation(),
+                            ) {
                                 let current = terminal.human_input_snapshot();
                                 if current.seq == before_read.seq
+                                    && terminal.key_seq() == key_seq
                                     && is_human_input_quiet(
                                         current,
                                         Instant::now(),
@@ -1117,48 +1423,91 @@ async fn write_headed_raw_prompt_with_recovery_inner(
         }
         interrupted_cleanup_passes += 1;
         let clear_hint = saved_draft.as_deref().unwrap_or("[Pasted text]");
-        clear_headed_raw_composer(
-            terminal,
-            turn_state,
-            profile,
-            clear_hint,
-            before_read_input.seq,
-            before_read_input.mux_viewer_seq,
-            config.poll_interval,
-        )
-        .await?;
-        match matched.origin {
-            crate::daemon::claude_native_forwarder::DeliveredPromptOrigin::Operator => {
-                turn_state
-                    .finish_interrupted_operator(
-                        matched.tracked_id,
-                        "prompt interrupted before reply",
-                    )
-                    .await;
+        if let (InterruptedMatchTarget::BusRecovery(id), Some(active_id)) =
+            (matched.target, raw_active_redelivery_obligation())
+        {
+            if id == active_id {
+                let on_destructive = || turn_state.mark_redeliver_clear_attempted(id);
+                clear_headed_raw_composer_tracked(
+                    terminal,
+                    turn_state,
+                    profile,
+                    clear_hint,
+                    before_read_input.seq,
+                    before_read_input.mux_viewer_seq,
+                    config.poll_interval,
+                    Some(&on_destructive),
+                )
+                .await
+                .map_err(nexus_pty::headed_pre_entry_deferred_error)?;
+                turn_state.mark_redeliver_composer_cleared(id);
+                continue;
             }
-            crate::daemon::claude_native_forwarder::DeliveredPromptOrigin::Bus => {
-                if let Some(plan) = turn_state.begin_redeliver_interrupted_bus(matched.tracked_id) {
-                    let redeliver_result = Box::pin(write_headed_raw_prompt_with_recovery(
-                        input,
-                        terminal,
-                        turn_state,
-                        profile,
-                        &plan.raw_text,
-                        native_queue,
-                        config,
-                        None,
-                        None,
-                        timing,
-                    ))
-                    .await;
-                    match redeliver_result {
-                        Ok(()) => plan.finish_accepted(),
-                        Err(err) => {
-                            plan.abort(&err);
-                            return Err(err);
-                        }
-                    }
+        }
+        match matched.origin {
+            DeliveredPromptOrigin::Operator => {
+                let InterruptedMatchTarget::Tracked(tracked_id) = matched.target else {
+                    continue;
+                };
+                let Some(op_plan) = OperatorInterruptPlan::claim(
+                    turn_state,
+                    tracked_id,
+                    "prompt interrupted before reply",
+                ) else {
+                    continue;
+                };
+                let on_destructive = || op_plan.mark_write_attempted();
+                clear_headed_raw_composer_tracked(
+                    terminal,
+                    turn_state,
+                    profile,
+                    clear_hint,
+                    before_read_input.seq,
+                    before_read_input.mux_viewer_seq,
+                    config.poll_interval,
+                    Some(&on_destructive),
+                )
+                .await?;
+                op_plan.finish().await;
+            }
+            DeliveredPromptOrigin::Bus => {
+                let Some(mut plan) = turn_state.begin_redeliver_interrupted_bus(matched.target)
+                else {
+                    continue;
+                };
+                let on_destructive = || plan.mark_clear_attempted();
+                if let Err(err) = clear_headed_raw_composer_tracked(
+                    terminal,
+                    turn_state,
+                    profile,
+                    clear_hint,
+                    before_read_input.seq,
+                    before_read_input.mux_viewer_seq,
+                    config.poll_interval,
+                    Some(&on_destructive),
+                )
+                .await
+                {
+                    let err = if nexus_pty::parse_headed_pre_entry_deferred(&err).is_some() {
+                        err
+                    } else {
+                        nexus_pty::headed_pre_entry_deferred_error(err)
+                    };
+                    plan.abort(&err);
+                    return Err(err);
                 }
+                plan.mark_composer_cleared();
+                execute_raw_redeliver_bus_plan(
+                    input,
+                    terminal,
+                    turn_state,
+                    profile,
+                    plan,
+                    native_queue,
+                    config,
+                    timing,
+                )
+                .await?;
             }
         }
     };
@@ -1215,8 +1564,12 @@ async fn write_headed_raw_prompt_with_recovery_inner(
     }
 
     let saved_draft = saved_draft.or(recovered_draft);
+    let redeliver_probe = raw_redelivery_receipt_probe();
     let observed_submission = turn_state.submission_snapshot();
     let input_received = || {
+        if let Some(probe) = &redeliver_probe {
+            return probe();
+        }
         bus.map_or_else(
             || turn_state.submission_snapshot() > observed_submission,
             |context| context.was_accepted(),
@@ -1257,18 +1610,32 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                     ));
                 }
             }
+            if redeliver_probe.is_some() {
+                let human_seq = terminal.human_seq_probe();
+                let expected_seq = before_read_input.seq;
+                turn_state.paste_awaits_enter(
+                    &written_text,
+                    Arc::new(move || human_seq() != expected_seq),
+                );
+            }
             Ok(terminal.begin_automated_delivery_write(&paste, before_read_input.mux_viewer_seq))
         },
     );
     let write_result = match staged_paste {
         Some(Ok(pending)) => match pending.wait().await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                mark_raw_redelivery_paste_written();
+                Ok(())
+            }
             Err(
                 err @ (PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_)),
             ) => Err(nexus_pty::headed_pre_entry_deferred_error(format!(
                 "composer ownership changed before bus paste ({err})"
             ))),
-            Err(err) => Err(err.to_string()),
+            Err(err) => {
+                mark_raw_redelivery_paste_written();
+                Err(err.to_string())
+            }
         },
         Some(Err(err)) => Err(err),
         None => {
@@ -1347,13 +1714,20 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             terminal.save_draft_for_operator(draft);
         }
     };
+    let first_enter_recorded = AtomicBool::new(false);
     let send_enter = || async {
         let pending = with_raw_composer_owner_fenced(
             terminal,
             turn_state,
             before_read_input.seq,
             before_read_input.mux_viewer_seq,
-            || terminal.begin_automated_delivery_write(b"\r", before_read_input.mux_viewer_seq),
+            || {
+                if redeliver_probe.is_some() && !first_enter_recorded.swap(true, Ordering::SeqCst) {
+                    turn_state.enter_pressed(&written_text);
+                    mark_raw_redelivery_enter_attempted();
+                }
+                terminal.begin_automated_delivery_write(b"\r", before_read_input.mux_viewer_seq)
+            },
         )
         .ok_or_else(|| "composer ownership changed after bus paste".to_string())?;
         pending.wait().await.map_err(|e| e.to_string())
@@ -1951,18 +2325,49 @@ async fn clear_headed_raw_composer(
     expected_mux_viewer_seq: u64,
     poll_interval: Duration,
 ) -> Result<(), String> {
+    clear_headed_raw_composer_tracked(
+        terminal,
+        turn_state,
+        profile,
+        draft,
+        expected_human_seq,
+        expected_mux_viewer_seq,
+        poll_interval,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn clear_headed_raw_composer_tracked(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    draft: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    poll_interval: Duration,
+    on_destructive_write: Option<&(dyn Fn() + Sync)>,
+) -> Result<(), String> {
     let max_steps = (draft.lines().count().max(1) * 3).max(6);
     let clear_deadline = Instant::now() + Duration::from_secs(2);
     let lost_owner = || {
         nexus_pty::headed_pre_entry_deferred_error("composer ownership changed before bus paste")
     };
-    let write_key = |key: &'static [u8]| async {
+    let write_key = |key: &'static [u8]| async move {
         let pending = with_raw_composer_owner_fenced(
             terminal,
             turn_state,
             expected_human_seq,
             expected_mux_viewer_seq,
-            || terminal.begin_automated_delivery_write(key, expected_mux_viewer_seq),
+            || {
+                if key != [0x01] {
+                    if let Some(cb) = on_destructive_write {
+                        cb();
+                    }
+                }
+                terminal.begin_automated_delivery_write(key, expected_mux_viewer_seq)
+            },
         )
         .ok_or_else(lost_owner)?;
         pending.wait().await.map_err(|err| match err {
@@ -3252,6 +3657,7 @@ async fn run_held_delivery<T: Send + 'static>(
         headed_delivery::DeliveryScope {
             prewrite_deadline: prewrite,
             held: Some(Arc::new(held_tx)),
+            ..Default::default()
         },
         delivery,
     );

@@ -899,6 +899,12 @@ impl ScreenModelBackend {
         Arc::new(move || tracker.key_input_snapshot().1)
     }
 
+    /// A probe of this terminal's monotonic human-input sequence number.
+    pub fn human_seq_probe(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let tracker = self.human_input.clone();
+        Arc::new(move || tracker.snapshot().seq)
+    }
+
     /// Monotonic count of real (key-bearing) attached keystrokes on this terminal.
     pub fn key_seq(&self) -> u64 {
         self.human_input.key_seq()

@@ -1087,8 +1087,14 @@ pub trait EventSink: Send + Sync {
     async fn input_delivery_unknown(&self, _reason: &str) {}
 
     /// Record an interrupted operator prompt after its un-replied text was cleared before reply.
-    async fn input_interrupted(&self, event: WsEvent, _reason: &str) {
+    async fn input_interrupted(
+        &self,
+        event: WsEvent,
+        _reason: &str,
+        _delivered: bool,
+    ) -> Result<(), String> {
         self.emit(event).await;
+        Ok(())
     }
 
     /// Publish one canonical product fact that has already committed in the daemon store.

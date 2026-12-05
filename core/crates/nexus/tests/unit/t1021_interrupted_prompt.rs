@@ -10,12 +10,11 @@ use std::sync::{OnceLock, Weak};
 use super::super::headed_delivery::{
     deliver_headed_prompt, DeliveryEvidence, DeliveryTarget, DeliveryTiming,
 };
-use crate::daemon::claude_native_forwarder::{
-    matches_interrupted_claude_composer_text, DeliveredPromptOrigin,
-};
+use crate::daemon::interrupted_prompt::DeliveredPromptOrigin;
 use nexus_common::input_receipt::InputReceiptKind;
 use nexus_contracts::{AgentId, AgentUpdateKind, CommandQueueState, SessionId, WsEvent};
 use nexus_harness_claude::native::forwarder::{ClaudeForwarderStats, ClaudeHookObservationSink};
+use nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text;
 use nexus_harness_claude::native::transcript::{
     ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow,
 };
@@ -46,6 +45,7 @@ struct T1021FakeState {
     pastes: usize,
     escape_moves_queue_to_composer: bool,
     collapse_on_escape: Option<String>,
+    clear_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct T1021FakeClaude {
@@ -220,6 +220,9 @@ impl TerminalWriter for T1021FakeClaude {
                 if bytes != b"\x01" {
                     let mut state = self.state.lock().unwrap();
                     state.composer.clear();
+                    if let Some(notify) = state.clear_notify.clone() {
+                        notify.notify_waiters();
+                    }
                 }
                 self.paint();
             }
@@ -340,7 +343,7 @@ fn fast_timing() -> DeliveryTiming {
 #[derive(Default)]
 struct RecordingAcceptance {
     accepted_count: AtomicUsize,
-    interrupted_reasons: Mutex<Vec<String>>,
+    interrupted_reasons: Mutex<Vec<(String, bool)>>,
     unknown_reasons: Mutex<Vec<String>>,
 }
 
@@ -357,11 +360,12 @@ impl nexus_pty::TurnAcceptanceObserver for RecordingAcceptance {
             .push(reason.to_string());
     }
 
-    async fn input_interrupted(&self, reason: &str) {
+    async fn input_interrupted(&self, reason: &str, delivered: bool) -> Result<(), String> {
         self.interrupted_reasons
             .lock()
             .unwrap()
-            .push(reason.to_string());
+            .push((reason.to_string(), delivered));
+        Ok(())
     }
 }
 
@@ -409,27 +413,27 @@ async fn submit_claude_transcript(
 
 #[test]
 fn t1021_matches_single_line_nbsp_space_and_trailing_newline() {
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         "hello world",
         "\u{a0}hello world"
     ));
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         "hello world\n",
         "\u{a0}hello world\n"
     ));
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         "hello world",
         " hello world"
     ));
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         "hello world",
         "hello world"
     ));
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         " leading space",
         "\u{a0} leading space"
     ));
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         " leading space",
         " leading space"
     ));
@@ -440,11 +444,11 @@ fn t1021_matches_multiline_two_space_continuation_and_blank_lines() {
     let raw =
         "<nexus from=\"trisha\" id=\"m_1\">\nline one\n\n  indented line\nline four\n</nexus>";
     let box_nbsp = "\u{a0}<nexus from=\"trisha\" id=\"m_1\">\n  line one\n\n    indented line\n  line four\n  </nexus>";
-    assert!(matches_interrupted_claude_composer_text(raw, box_nbsp));
+    assert!(matches_interrupted_composer_text(raw, box_nbsp));
 
     // Trailing spaces trimmed by terminal screen on empty rows also match.
     let box_space = "<nexus from=\"trisha\" id=\"m_1\">\n  line one\n\n    indented line\n  line four\n  </nexus>";
-    assert!(matches_interrupted_claude_composer_text(raw, box_space));
+    assert!(matches_interrupted_composer_text(raw, box_space));
 }
 
 #[test]
@@ -452,55 +456,55 @@ fn t1021_matches_soft_wrapped_long_lines_and_preserves_indents() {
     let raw = "first line\n  alpha beta gamma delta epsilon zeta";
     // Claude wraps line 1 at word boundary with `"  "` continuation indent on every visual line.
     let box_wrapped = "\u{a0}first line\n    alpha beta gamma\n  delta epsilon zeta";
-    assert!(matches_interrupted_claude_composer_text(raw, box_wrapped));
+    assert!(matches_interrupted_composer_text(raw, box_wrapped));
 
     // Mid-word wrap also matches.
     let raw_word = "abcdefghijklmnopqrstuvwxyz0123456789";
     let box_mid = "\u{a0}abcdefghijkl\n  mnopqrstuvwx\n  yz0123456789";
-    assert!(matches_interrupted_claude_composer_text(raw_word, box_mid));
+    assert!(matches_interrupted_composer_text(raw_word, box_mid));
 }
 
 #[test]
 fn t1021_rejects_human_edits_and_broken_indents() {
     let raw = "check the build\n  and report back";
     // Appended character/word
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the build\n  and report back!"
     ));
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the build\n  and report back please"
     ));
     // Deleted character
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the buil\n  and report back"
     ));
     // Modified line
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the tests\n  and report back"
     ));
     // Missing Claude 2-space continuation indent on line 1
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the build\nand report back"
     ));
     // Missing original 2-space indent inside line 1 (`  ` instead of `    `)
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the build\n  and report back"
             .replace("    ", "  ")
             .as_str()
     ));
     // Note: above line 1 had original 2 spaces so Claude renders 4 spaces (`    and report back`):
-    assert!(matches_interrupted_claude_composer_text(
+    assert!(matches_interrupted_composer_text(
         raw,
         "\u{a0}check the build\n    and report back"
     ));
     // Inserted extra blank line
-    assert!(!matches_interrupted_claude_composer_text(
+    assert!(!matches_interrupted_composer_text(
         raw,
         "\u{a0}check the build\n\n    and report back"
     ));
@@ -559,8 +563,11 @@ async fn t1021_completed_reply_clears_interrupted_eligibility_for_identical_draf
     rig.completion.observe_hooks(&[stop], Some(20), true);
 
     assert_eq!(
-        rig.completion
-            .match_interrupted_readable("\u{a0}identical draft text"),
+        rig.completion.match_interrupted_readable(
+            "\u{a0}identical draft text",
+            rig.screen.key_seq(),
+            None
+        ),
         None,
         "completed reply must permanently clear interrupted eligibility"
     );
@@ -579,7 +586,7 @@ async fn t1021_collapsed_placeholder_matches_only_with_unchanged_key_seq() {
 
     let matched = rig
         .completion
-        .match_interrupted_placeholder(rig.screen.key_seq())
+        .match_interrupted_placeholder(rig.screen.key_seq(), None)
         .expect("sole paste placeholder matches immediately after Stop");
     assert_eq!(matched.origin, DeliveredPromptOrigin::Bus);
 
@@ -587,7 +594,7 @@ async fn t1021_collapsed_placeholder_matches_only_with_unchanged_key_seq() {
     TerminalBackend::record_key_input(rig.screen.as_ref());
     assert_eq!(
         rig.completion
-            .match_interrupted_placeholder(rig.screen.key_seq()),
+            .match_interrupted_placeholder(rig.screen.key_seq(), None),
         None,
         "key_seq advance after Stop must fail closed"
     );
@@ -980,6 +987,8 @@ async fn setup_operator_prompt_store(
         pending,
         arm_pending: true,
         delivered: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
+        settlement_lock: tokio::sync::Mutex::new(()),
         timing: None,
     });
     (store, ws, rx, events)
@@ -1080,7 +1089,8 @@ async fn t1021_interrupted_operator_prompt_post_submit_drops_and_marks_interrupt
         serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
     assert_eq!(result_json["interrupted"], true);
     assert_eq!(result_json["status"], "interrupted");
-    assert_eq!(result_json["delivered"], false);
+    assert_eq!(result_json["delivered"], true);
+    assert_eq!(result_json["answered"], false);
     assert_eq!(result_json["clientMessageId"], "cm_op_1");
     let err_json: serde_json::Value =
         serde_json::from_str(row.error_json.as_deref().unwrap()).unwrap();
@@ -1210,6 +1220,11 @@ async fn t1021_interrupted_operator_prompt_native_queued_drops_without_delivery_
         .unwrap()
         .unwrap();
     assert_eq!(row.status, "cancelled");
+    let result_json: serde_json::Value =
+        serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result_json["interrupted"], true);
+    assert_eq!(result_json["delivered"], false);
+    assert_eq!(result_json["answered"], false);
     let queue_snap = CommandQueue::new(&store)
         .snapshot_for_requester(
             Some("claude-1"),
@@ -1387,4 +1402,595 @@ async fn t1021_human_edited_interrupted_prompt_is_preserved_as_human_draft() {
         "human-edited draft must be restored around B"
     );
     assert!(rig.screen.saved_drafts().is_empty());
+}
+
+// =========================================================================
+// 5. R1, R2, and R3 deterministic closure controls
+// =========================================================================
+
+#[tokio::test]
+async fn t1021_r1_cancel_after_clear_and_pre_entry_refusal_preserve_bus_a_before_b_c() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let msg_a = "<nexus from=\"trisha\" id=\"m_r1_a\">priority A</nexus>";
+    let msg_b = "<nexus from=\"trisha\" id=\"m_r1_b\">next B</nexus>";
+    let msg_c = "<nexus from=\"trisha\" id=\"m_r1_c\">next C</nexus>";
+
+    let obs_a = Arc::new(RecordingAcceptance::default());
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.harness.submit_bus_prompt_observed(msg_a, obs_a.clone()),
+    )
+    .await
+    .expect("A timeout")
+    .expect("A submitted");
+
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .expect("stop timeout")
+        .expect("stop ok");
+    rig.fake.show(|s| s.composer = msg_a.to_string());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 1. Start B, wait until clear_composer_attempt clears A, then IMMEDIATELY cancel B!
+    let cleared = Arc::new(tokio::sync::Notify::new());
+    rig.fake.show(|s| s.clear_notify = Some(cleared.clone()));
+    let harness_b = rig.harness.clone();
+    let task_b = tokio::spawn(async move {
+        let _ = harness_b
+            .submit_bus_prompt_observed(msg_b, Arc::new(RecordingAcceptance::default()))
+            .await;
+    });
+    cleared.notified().await;
+    task_b.abort();
+    let _ = task_b.await;
+    rig.fake.show(|s| s.clear_notify = None);
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![msg_a],
+        "A must not have been submitted yet after immediate cancel"
+    );
+
+    // 2. Next attempt of B encounters a pre-entry refusal before A's paste (question open)!
+    rig.completion.set_question_probe(Arc::new(|| true));
+    let obs_b_refused = Arc::new(RecordingAcceptance::default());
+    let err_b = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.harness.submit_bus_prompt_observed(msg_b, obs_b_refused),
+    )
+    .await
+    .expect("B refused timeout")
+    .unwrap_err();
+    assert!(
+        nexus_pty::parse_headed_pre_entry_deferred(&err_b).is_some(),
+        "pre-entry refusal must defer cleanly: {err_b}"
+    );
+    rig.completion.set_question_probe(Arc::new(|| false));
+
+    // 3. Resume with B then C: A MUST precede B and C, delivered exactly once!
+    let obs_b = Arc::new(RecordingAcceptance::default());
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness.submit_bus_prompt_observed(msg_b, obs_b.clone()),
+    )
+    .await
+    .expect("B timeout")
+    .expect("B ok");
+    let obs_c = Arc::new(RecordingAcceptance::default());
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness.submit_bus_prompt_observed(msg_c, obs_c.clone()),
+    )
+    .await
+    .expect("C timeout")
+    .expect("C ok");
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![msg_a, msg_a, msg_b, msg_c],
+        "A must remain first across cancel-after-clear and pre-entry refusal"
+    );
+    assert_eq!(obs_a.accepted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(obs_b.accepted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(obs_c.accepted_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t1021_r1_native_queued_cancel_before_enter_retains_bus_a_and_settles_once() {
+    let rig = make_t1021_rig(T1021OnEnter::Queue, true).await;
+    let msg_a = "<nexus from=\"trisha\" id=\"m_r1_nq_a\">queued A</nexus>";
+    let msg_b = "<nexus from=\"trisha\" id=\"m_r1_nq_b\">follow B</nexus>";
+
+    let obs_a = Arc::new(RecordingAcceptance::default());
+    let adm_a = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.harness.submit_bus_prompt_observed(msg_a, obs_a.clone()),
+    )
+    .await
+    .expect("A queue timeout")
+    .expect("A queued");
+    let settlement_a = match adm_a {
+        nexus_contracts::BusPromptAdmission::NativeQueued(s) => s,
+        other => panic!("expected NativeQueued, got {other:?}"),
+    };
+
+    rig.fake.show(|s| s.escape_moves_queue_to_composer = true);
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .expect("stop timeout")
+        .expect("stop ok");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    *rig.fake.on_enter.lock().unwrap() = T1021OnEnter::Accept;
+
+    // Cancel B inside a spawned task right after clear before A's Enter.
+    let cleared = Arc::new(tokio::sync::Notify::new());
+    rig.fake.show(|s| s.clear_notify = Some(cleared.clone()));
+    let harness_clone = rig.harness.clone();
+    let task_b = tokio::spawn(async move {
+        let _ = harness_clone
+            .submit_bus_prompt_observed(msg_b, Arc::new(RecordingAcceptance::default()))
+            .await;
+    });
+    cleared.notified().await;
+    task_b.abort();
+    let _ = task_b.await;
+    rig.fake.show(|s| s.clear_notify = None);
+    assert!(rig.fake.snapshot(|s| s.submitted_log.is_empty()));
+
+    // Now B resumes -> A is redelivered first, settles once, then B!
+    let obs_b = Arc::new(RecordingAcceptance::default());
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness.submit_bus_prompt_observed(msg_b, obs_b.clone()),
+    )
+    .await
+    .expect("B timeout")
+    .expect("B ok");
+    tokio::time::timeout(Duration::from_secs(3), settlement_a)
+        .await
+        .expect("settlement_a timeout")
+        .expect("settlement_a ok");
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![msg_a, msg_b]
+    );
+    assert_eq!(obs_a.accepted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(obs_b.accepted_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t1021_r1_held_original_acceptance_callback_cannot_satisfy_retry() {
+    struct HeldOriginalObserver {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        accepted_count: AtomicUsize,
+    }
+    #[async_trait]
+    impl nexus_pty::TurnAcceptanceObserver for HeldOriginalObserver {
+        async fn accepted(&self) {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            self.accepted_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    let msg_a = "<nexus from=\"trisha\" id=\"m_r1_held_a\">original A</nexus>";
+    let msg_b = "<nexus from=\"trisha\" id=\"m_r1_held_b\">next B</nexus>";
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let obs_a = Arc::new(HeldOriginalObserver {
+        entered: entered.clone(),
+        release: release.clone(),
+        accepted_count: AtomicUsize::new(0),
+    });
+    let reg_a = rig
+        .completion
+        .register_bus_accepted_input(msg_a, obs_a.clone());
+    reg_a.mark_delivered_to_tui(false);
+
+    // Bind a transcript receipt to original A whose observer.accepted() blocks on `release`.
+    let completion_bg = rig.completion.clone();
+    let orig_accept_task = tokio::spawn(async move {
+        submit_claude_transcript(&completion_bg, "native_t1021", "p_orig", msg_a, 10).await;
+    });
+    entered.notified().await;
+
+    // Stop interrupts A before reply and puts A back in the composer.
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .expect("stop timeout")
+        .expect("stop ok");
+    rig.fake.show(|s| s.composer = msg_a.to_string());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Start redelivery via B while auto_accept is OFF.
+    let harness_b = rig.harness.clone();
+    let obs_b = Arc::new(RecordingAcceptance::default());
+    let obs_b_task = obs_b.clone();
+    let b_task = tokio::spawn(async move {
+        harness_b
+            .submit_bus_prompt_observed(msg_b, obs_b_task)
+            .await
+    });
+
+    // Wait until retry A has been pasted and submitted (`enters == 1`), before any new transcript row.
+    for _ in 0..200 {
+        if rig.fake.snapshot(|s| s.submitted_log.len()) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.fake.snapshot(|s| s.submitted_log.clone()), vec![msg_a]);
+
+    // Release the HELD original acceptance callback: it MUST NOT satisfy the retry!
+    release.notify_waiters();
+    orig_accept_task.await.unwrap();
+    assert_eq!(obs_a.accepted_count.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !b_task.is_finished(),
+        "delayed original acceptance callback must NOT satisfy the retry probe"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![msg_a],
+        "B must still be waiting on fresh native evidence for retry A"
+    );
+
+    // Now deliver fresh native evidence for retry A, and enable auto_accept for B.
+    rig.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    submit_claude_transcript(&rig.completion, "native_t1021", "p_retry_a", msg_a, 200).await;
+
+    let res_b = tokio::time::timeout(Duration::from_secs(4), b_task)
+        .await
+        .expect("B join timeout")
+        .expect("B task ok")
+        .expect("B submitted");
+    assert!(matches!(
+        res_b,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![msg_a, msg_b]
+    );
+    assert_eq!(obs_b.accepted_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn t1021_r2_trailing_whitespace_and_history_equivalent_human_edits_after_stop_preserve_draft()
+{
+    for (label, edited_composer) in [
+        ("trailing_spaces", "hello world  "),
+        ("trailing_newline", "hello world\n"),
+        ("history_undo_equivalent", "hello world"),
+    ] {
+        let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+        let msg_a = "hello world";
+        let obs_a = Arc::new(RecordingAcceptance::default());
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            rig.harness
+                .submit_prompt_observed(msg_a, obs_a.clone(), false),
+        )
+        .await
+        .expect("A timeout")
+        .expect("A ok");
+
+        tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+            .await
+            .expect("stop timeout")
+            .expect("stop ok");
+
+        // Real key-tracker input after Stop (e.g. typing trailing spaces, newline, or edit+undo/Up-history).
+        TerminalBackend::record_key_input(rig.screen.as_ref());
+        rig.fake.show(|s| s.composer = edited_composer.to_string());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let msg_b = "<nexus from=\"trisha\" id=\"m_r2_b\">bus B</nexus>";
+        let obs_b = Arc::new(RecordingAcceptance::default());
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            rig.harness.submit_bus_prompt_observed(msg_b, obs_b.clone()),
+        )
+        .await
+        .expect("B timeout")
+        .expect("B ok");
+
+        assert_eq!(
+            rig.fake.snapshot(|s| s.submitted_log.clone()),
+            vec![msg_a, msg_b],
+            "{label}: human-edited draft must NOT be treated as unmodified interrupted prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| s.composer.trim_start_matches('\u{a0}').to_string()),
+            edited_composer.trim_end(),
+            "{label}: human draft must survive around B"
+        );
+        assert!(rig.screen.saved_drafts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn t1021_r3_cancel_during_settlement_still_commits_durable_mark_and_blocks_late_accept() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_op_r3");
+    transport.bind(session.clone(), rig.harness.clone());
+
+    let op_text = "operator prompt cancelled mid-clear";
+    let (store, _ws, mut rx, prompt_events) =
+        setup_operator_prompt_store("cmd_op_r3", "cm_op_r3", "s_op_r3", op_text).await;
+
+    let accepted_event = WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({
+            "text": op_text,
+            "clientMessageId": "cm_op_r3",
+        }),
+    };
+    let adm = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.admit_operator_prompt(
+            &session,
+            op_text.to_string(),
+            prompt_events.clone(),
+            accepted_event,
+        ),
+    )
+    .await
+    .expect("admit timeout")
+    .expect("admit ok");
+    assert_eq!(adm, nexus_contracts::OperatorPromptAdmission::Submitted);
+
+    // Stop interrupts op_text before reply; op_text returns to composer.
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .expect("stop timeout")
+        .expect("stop ok");
+    rig.fake.show(|s| s.composer = op_text.to_string());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Cancel incoming delivery B right after clear_composer writes Ctrl-K!
+    let cleared = Arc::new(tokio::sync::Notify::new());
+    rig.fake.show(|s| s.clear_notify = Some(cleared.clone()));
+    let harness_b = rig.harness.clone();
+    let task_b = tokio::spawn(async move {
+        let _ = harness_b
+            .submit_bus_prompt_observed(
+                "<nexus from=\"trisha\" id=\"m_r3_b\">B</nexus>",
+                Arc::new(RecordingAcceptance::default()),
+            )
+            .await;
+    });
+    cleared.notified().await;
+    task_b.abort();
+    let _ = task_b.await;
+    rig.fake.show(|s| s.clear_notify = None);
+
+    // Poll briefly for the detached non-cancellable settlement task to commit.
+    let mut settled_row = None;
+    for _ in 0..100 {
+        let row = CommandIntents::new(&store)
+            .get("cmd_op_r3")
+            .await
+            .unwrap()
+            .unwrap();
+        if row.status == "cancelled" {
+            settled_row = Some(row);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let row =
+        settled_row.expect("detached settlement must commit status='cancelled' despite B cancel");
+    let result_json: serde_json::Value =
+        serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result_json["delivered"], true);
+    assert_eq!(result_json["interrupted"], true);
+    assert_eq!(result_json["answered"], false);
+    let err_json: serde_json::Value =
+        serde_json::from_str(row.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_json["reason"], "interrupted");
+
+    // Late EventSink::emit / input_delivery_unknown on PromptDeliveryEvents must be blocked!
+    nexus_contracts::EventSink::emit(
+        prompt_events.as_ref(),
+        WsEvent::AgentUpdate {
+            session_id: session.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({"text": "late"}),
+        },
+    )
+    .await;
+    nexus_contracts::EventSink::input_delivery_unknown(prompt_events.as_ref(), "late unknown")
+        .await;
+
+    let mut turn_ends = 0usize;
+    let mut late_user_inputs = 0usize;
+    while let Ok(notif) = rx.try_recv() {
+        if let Some(Ok(WsEvent::AgentUpdate { kind, data, .. })) =
+            notif.params.map(serde_json::from_value::<WsEvent>)
+        {
+            match kind {
+                AgentUpdateKind::TurnEnd
+                    if data.get("status") == Some(&serde_json::json!("interrupted")) =>
+                {
+                    assert_eq!(data["clientMessageId"], "cm_op_r3");
+                    turn_ends += 1;
+                }
+                AgentUpdateKind::UserInput
+                    if data.get("text") == Some(&serde_json::json!("late")) =>
+                {
+                    late_user_inputs += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(turn_ends, 1, "must emit exactly one correlated TurnEnd");
+    assert_eq!(
+        late_user_inputs, 0,
+        "late emit after interrupt must be blocked"
+    );
+}
+
+#[tokio::test]
+async fn t1021_r3_db_failure_retains_settlement_without_false_turn_end_and_stale_attempt_skips() {
+    // 1. Stale attempt returns Ok(false) and emits NO TurnEnd.
+    let (store, _ws, mut rx, prompt_events) =
+        setup_operator_prompt_store("cmd_stale", "cm_stale", "s_stale", "stale").await;
+    let stale_events = crate::daemon::routing::PromptDeliveryEvents {
+        store: store.clone(),
+        events: prompt_events.events.clone(),
+        pending: PendingPromptReceipt {
+            command_id: "cmd_stale".into(),
+            attempt: 999,
+            message_id: "cm_stale".into(),
+            session: "s_stale".into(),
+            harness: "claude".into(),
+        },
+        arm_pending: true,
+        delivered: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
+        settlement_lock: tokio::sync::Mutex::new(()),
+        timing: None,
+    };
+    let res = nexus_contracts::EventSink::input_interrupted(
+        &stale_events,
+        WsEvent::AgentUpdate {
+            session_id: SessionId::from("s_stale"),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({"status": "interrupted", "clientMessageId": "cm_stale"}),
+        },
+        "stale",
+        true,
+    )
+    .await;
+    assert!(res.is_ok());
+    assert!(
+        rx.try_recv().is_err(),
+        "stale attempt must NOT emit TurnEnd"
+    );
+    let row = CommandIntents::new(&store)
+        .get("cmd_stale")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "claimed");
+
+    // 2. DB failure returns Err without emitting TurnEnd, retains obligation in ClaudeTurnCompletion,
+    //    and succeeds cleanly on reconciliation once DB recovers.
+    let rig = make_t1021_rig(T1021OnEnter::Accept, true).await;
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_db_fail");
+    transport.bind(session.clone(), rig.harness.clone());
+    let (store2, _ws2, mut rx2, events2) =
+        setup_operator_prompt_store("cmd_dbf", "cm_dbf", "s_db_fail", "dbf prompt").await;
+
+    let adm = transport
+        .admit_operator_prompt(
+            &session,
+            "dbf prompt".to_string(),
+            events2.clone(),
+            WsEvent::AgentUpdate {
+                session_id: session.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: serde_json::json!({"text": "dbf prompt", "clientMessageId": "cm_dbf"}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(adm, nexus_contracts::OperatorPromptAdmission::Submitted);
+
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .unwrap()
+        .unwrap();
+    rig.fake.show(|s| s.composer = "dbf prompt".to_string());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Force DB failure by renaming `command_intents` temporarily.
+    store2
+        .identity_conn()
+        .execute(
+            "ALTER TABLE command_intents RENAME TO command_intents_hidden",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let next_b = "<nexus from=\"trisha\" id=\"m_dbf_b\">B</nexus>";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness
+            .submit_bus_prompt_observed(next_b, Arc::new(RecordingAcceptance::default())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Settlement must have failed durable commit, emitted NO TurnEnd, and remained retained!
+    for _ in 0..50 {
+        if rig.completion.retained_operator_settlements_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.completion.retained_operator_settlements_count(), 1);
+    while let Ok(notif) = rx2.try_recv() {
+        if let Some(Ok(WsEvent::AgentUpdate {
+            kind: AgentUpdateKind::TurnEnd,
+            data,
+            ..
+        })) = notif.params.map(serde_json::from_value::<WsEvent>)
+        {
+            assert_ne!(
+                data.get("status"),
+                Some(&serde_json::json!("interrupted")),
+                "DB failure must NOT emit false TurnEnd"
+            );
+        }
+    }
+
+    // Restore DB table and reconcile: obligation commits, count drops to 0, TurnEnd emits!
+    store2
+        .identity_conn()
+        .execute(
+            "ALTER TABLE command_intents_hidden RENAME TO command_intents",
+            (),
+        )
+        .await
+        .unwrap();
+    rig.completion
+        .reconcile_interrupted_operator_settlements()
+        .await;
+    assert_eq!(rig.completion.retained_operator_settlements_count(), 0);
+    let row2 = CommandIntents::new(&store2)
+        .get("cmd_dbf")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row2.status, "cancelled");
+    let mut saw_turn_end = false;
+    while let Ok(notif) = rx2.try_recv() {
+        if let Some(Ok(WsEvent::AgentUpdate {
+            kind: AgentUpdateKind::TurnEnd,
+            data,
+            ..
+        })) = notif.params.map(serde_json::from_value::<WsEvent>)
+        {
+            if data.get("status") == Some(&serde_json::json!("interrupted")) {
+                assert_eq!(data["clientMessageId"], "cm_dbf");
+                saw_turn_end = true;
+            }
+        }
+    }
+    assert!(saw_turn_end, "reconciled settlement must emit TurnEnd");
 }

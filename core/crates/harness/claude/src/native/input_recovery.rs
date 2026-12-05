@@ -562,12 +562,15 @@ pub fn matches_interrupted_composer_text(raw_text: &str, box_text: &str) -> bool
         count += 1;
     }
 
-    line0_candidates[..count].iter().flatten().any(|first_line| {
-        let mut stripped = Vec::with_capacity(box_lines_raw.len());
-        stripped.push(*first_line);
-        stripped.extend_from_slice(&tail_stripped);
-        stripped_lines_match(&raw_lines, &stripped, &raw_ink, &ink)
-    })
+    line0_candidates[..count]
+        .iter()
+        .flatten()
+        .any(|first_line| {
+            let mut stripped = Vec::with_capacity(box_lines_raw.len());
+            stripped.push(*first_line);
+            stripped.extend_from_slice(&tail_stripped);
+            stripped_lines_match(&raw_lines, &stripped, &raw_ink, &ink)
+        })
 }
 
 fn stripped_lines_match(

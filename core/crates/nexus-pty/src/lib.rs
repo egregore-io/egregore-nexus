@@ -348,7 +348,9 @@ pub trait TurnAcceptanceObserver: Send + Sync {
 
     /// Record an interrupted prompt whose un-replied text was cleared from the composer before
     /// reply.
-    async fn input_interrupted(&self, _reason: &str) {}
+    async fn input_interrupted(&self, _reason: &str, _delivered: bool) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Accepted on a weaker receipt: the native echo matched the submitted text only after the
     /// harness extracted attachment paths from it and normalized what remained. The attachments

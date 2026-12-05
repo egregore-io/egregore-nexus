@@ -13101,6 +13101,7 @@ async fn submit_via_raw_input(
         headed_delivery::DeliveryScope {
             prewrite_deadline: Some(Instant::now() + prewrite_budget),
             held: None,
+            ..Default::default()
         },
         async move {
             match lane {

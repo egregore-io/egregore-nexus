@@ -899,6 +899,8 @@ async fn route_prompt(
                 },
                 arm_pending: tracked_command.is_some(),
                 delivered: std::sync::atomic::AtomicBool::new(false),
+                interrupted: std::sync::atomic::AtomicBool::new(false),
+                settlement_lock: tokio::sync::Mutex::new(()),
                 timing: timing.clone(),
             })
         },
@@ -2029,12 +2031,18 @@ pub(crate) struct PromptDeliveryEvents {
     pub(crate) pending: nexus_store::repos::daemon_state::PendingPromptReceipt,
     pub(crate) arm_pending: bool,
     pub(crate) delivered: std::sync::atomic::AtomicBool,
+    pub(crate) interrupted: std::sync::atomic::AtomicBool,
+    pub(crate) settlement_lock: tokio::sync::Mutex<()>,
     pub(crate) timing: Option<std::sync::Arc<crate::daemon::prompt_timing::PromptTiming>>,
 }
 
 #[async_trait::async_trait]
 impl nexus_contracts::EventSink for PromptDeliveryEvents {
     async fn emit(&self, event: WsEvent) {
+        let _guard = self.settlement_lock.lock().await;
+        if self.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Some(timing) = &self.timing {
             timing.finish_and_log("confirmed");
         }
@@ -2048,6 +2056,10 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
     }
 
     async fn input_delivery_unknown(&self, reason: &str) {
+        let _guard = self.settlement_lock.lock().await;
+        if self.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Some(timing) = &self.timing {
             timing.finish_and_log("delivery_uncertain");
         }
@@ -2070,15 +2082,26 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
         }
     }
 
-    async fn input_interrupted(&self, event: WsEvent, reason: &str) {
-        if let Some(timing) = &self.timing {
-            timing.finish_and_log("interrupted");
+    async fn input_interrupted(
+        &self,
+        event: WsEvent,
+        reason: &str,
+        delivered: bool,
+    ) -> Result<(), String> {
+        let _guard = self.settlement_lock.lock().await;
+        self.interrupted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let updated = self.mark_interrupted(reason, delivered).await?;
+        if updated {
+            if let Some(timing) = &self.timing {
+                timing.finish_and_log("interrupted");
+            }
+            nexus_contracts::EventSink::emit(&self.events, event).await;
+            if self.arm_pending {
+                self.clear_pending().await;
+            }
         }
-        nexus_contracts::EventSink::emit(&self.events, event).await;
-        if self.arm_pending {
-            self.clear_pending().await;
-        }
-        self.mark_interrupted(reason).await;
+        Ok(())
     }
 }
 
@@ -2106,15 +2129,19 @@ impl PromptDeliveryEvents {
         }
     }
 
-    pub(super) async fn mark_interrupted(&self, reason: &str) {
-        let result_json = self.interrupted_receipt().to_string();
+    pub(super) async fn mark_interrupted(
+        &self,
+        reason: &str,
+        native_recorded: bool,
+    ) -> Result<bool, String> {
+        let result_json = self.interrupted_receipt(native_recorded).to_string();
         let error_json = json!({
             "code": -32004,
             "reason": "interrupted",
             "message": reason,
         })
         .to_string();
-        if let Err(error) = nexus_store::repos::CommandIntents::new(&self.store)
+        nexus_store::repos::CommandIntents::new(&self.store)
             .mark_prompt_interrupted(
                 &self.pending.command_id,
                 self.pending.attempt,
@@ -2123,21 +2150,25 @@ impl PromptDeliveryEvents {
                 nexus_common::now(),
             )
             .await
-        {
-            tracing::warn!(
-                %error,
-                command_id = %self.pending.command_id,
-                session = %self.pending.session,
-                "could not mark interrupted operator prompt"
-            );
-        }
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    command_id = %self.pending.command_id,
+                    session = %self.pending.session,
+                    "could not mark interrupted operator prompt"
+                );
+                error.to_string()
+            })
     }
 
-    pub(super) fn interrupted_receipt(&self) -> Value {
+    pub(super) fn interrupted_receipt(&self, native_recorded: bool) -> Value {
+        let delivered =
+            self.delivered.load(std::sync::atomic::Ordering::SeqCst) || native_recorded;
         let mut receipt = json!({
             "accepted": true,
-            "delivered": false,
+            "delivered": delivered,
             "interrupted": true,
+            "answered": false,
             "status": "interrupted",
             "sessionId": self.pending.session,
         });

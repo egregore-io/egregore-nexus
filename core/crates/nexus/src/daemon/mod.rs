@@ -32,6 +32,7 @@ pub mod mcp_hub_client;
 pub mod memory;
 mod model_reporting;
 pub mod native_forwarder;
+mod native_model_state;
 pub mod opencode_native_forwarder;
 pub mod opencode_plugin_bridge;
 pub mod proc_workers;

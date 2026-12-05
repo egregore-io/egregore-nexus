@@ -5,10 +5,22 @@
 //! manages harness-neutral origin tracking, post-Stop keystroke proof, owned bus recovery
 //! obligations, and durable operator settlement reconciliation.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+use nexus_common::input_receipt::InputReceiptKind;
+use nexus_harness_claude::native::{
+    forwarder::ClaudeForwarderStats,
+    model_reporting::ClaudeResponseModel,
+    turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
+};
 use nexus_pty::TurnAcceptanceObserver;
+
+use super::claude_native_forwarder::{
+    prune_transcript_accepted, ClaudeActivity, ClaudeTurnCompletion, PendingAcceptedInput,
+};
 
 const MAX_TRACKED_DELIVERED_PROMPTS: usize = 64;
 
@@ -75,6 +87,7 @@ pub(crate) struct BusRecoveryObligation {
     pub(crate) raw_text: String,
     pub(crate) native_session: Option<String>,
     pub(crate) interrupt_key_mark: Option<u64>,
+    pub(crate) clear_attempted: bool,
     pub(crate) composer_cleared: bool,
     pub(crate) in_flight: bool,
     pub(crate) linked_original: Option<LinkedOriginalBusReceipt>,
@@ -184,11 +197,7 @@ impl InterruptedPromptTracker {
         }
     }
 
-    pub(crate) fn mark_back_in_composer(
-        &mut self,
-        pending_ids: &[u64],
-        key_mark: Option<u64>,
-    ) {
+    pub(crate) fn mark_back_in_composer(&mut self, pending_ids: &[u64], key_mark: Option<u64>) {
         if pending_ids.is_empty() {
             return;
         }
@@ -258,7 +267,8 @@ impl InterruptedPromptTracker {
                     && (ob.native_session.is_none()
                         || native_session.is_none()
                         || ob.native_session.as_deref() == native_session)
-                    && matcher(&ob.raw_text, box_text)
+                    && ((active_obligation_id == Some(ob.id) && ob.clear_attempted)
+                        || matcher(&ob.raw_text, box_text))
             })
             .map(|ob| InterruptedPromptMatch {
                 target: InterruptedMatchTarget::BusRecovery(ob.id),
@@ -323,10 +333,9 @@ impl InterruptedPromptTracker {
         tracked_id: u64,
         linked_original: Option<LinkedOriginalBusReceipt>,
     ) -> Option<(u64, String, bool)> {
-        let pos = self
-            .prompts
-            .iter()
-            .position(|tracked| tracked.id == tracked_id && tracked.origin == DeliveredPromptOrigin::Bus)?;
+        let pos = self.prompts.iter().position(|tracked| {
+            tracked.id == tracked_id && tracked.origin == DeliveredPromptOrigin::Bus
+        })?;
         let tracked = self.prompts.remove(pos)?;
         let id = self.next_recovery_id;
         self.next_recovery_id += 1;
@@ -337,6 +346,7 @@ impl InterruptedPromptTracker {
             raw_text: tracked.raw_text,
             native_session: tracked.native_session,
             interrupt_key_mark: tracked.interrupt_key_mark,
+            clear_attempted: false,
             composer_cleared: false,
             in_flight: true,
             linked_original,
@@ -354,6 +364,16 @@ impl InterruptedPromptTracker {
             .find(|ob| ob.id == obligation_id && !ob.in_flight)?;
         ob.in_flight = true;
         Some((ob.id, ob.raw_text.clone(), ob.composer_cleared))
+    }
+
+    pub(crate) fn mark_bus_recovery_clear_attempted(&mut self, obligation_id: u64) {
+        if let Some(ob) = self
+            .bus_recoveries
+            .iter_mut()
+            .find(|ob| ob.id == obligation_id)
+        {
+            ob.clear_attempted = true;
+        }
     }
 
     pub(crate) fn mark_bus_recovery_composer_cleared(&mut self, obligation_id: u64) {
@@ -622,5 +642,526 @@ pub(crate) fn update_prompts_on_stop(
         tracked.delivered_to_tui && !tracked.was_native_queued && matches_session(tracked)
     }) {
         handle(tracked);
+    }
+}
+
+impl ClaudeTurnCompletion {
+    pub(crate) fn mark_prompt_delivered_to_tui(&self, pending_id: u64, was_native_queued: bool) {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .mark_delivered_to_tui(pending_id, was_native_queued);
+    }
+
+    /// Record an explicit interrupt (`interrupt_active_turn()`) on all un-replied delivered
+    /// prompts for this session and capture `key_seq` for post-Stop verification.
+    pub(crate) fn mark_interrupted_on_stop(&self, key_seq: Option<u64>) {
+        let key_mark = key_seq.or_else(|| self.current_key_seq());
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let session = state.native_session.clone();
+        state
+            .interrupted
+            .mark_interrupted_on_stop(session.as_deref(), key_mark);
+    }
+
+    /// Mark active non-queued turn(s) replied when assistant reply text or tool activity arrives.
+    pub(crate) fn observe_forwarder_stats(&self, stats: &ClaudeForwarderStats) {
+        if stats.text_events == 0 && stats.tool_call_events == 0 {
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let open_prompt_id = state.open.as_ref().and_then(|open| open.prompt_id.clone());
+        let session = state.native_session.clone();
+        state
+            .interrupted
+            .mark_active_prompts_replied(session.as_deref(), open_prompt_id.as_deref());
+    }
+
+    /// Check if `box_text` (extracted from `ComposerDraftState::Readable`) strictly matches an
+    /// un-replied interrupted prompt delivered by Nexus with zero post-Stop human keystrokes.
+    pub(crate) fn match_interrupted_readable(
+        &self,
+        box_text: &str,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let session = state.native_session.as_deref();
+        state.interrupted.match_readable(
+            session,
+            box_text,
+            key_seq,
+            active_obligation_id,
+            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text,
+        )
+    }
+
+    /// Check if a sole collapsed `[Pasted text #N +M lines]` placeholder matches an un-replied
+    /// interrupted prompt delivered by Nexus with zero intervening human keystrokes since Stop.
+    pub(crate) fn match_interrupted_placeholder(
+        &self,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let session = state.native_session.as_deref();
+        state
+            .interrupted
+            .match_placeholder(session, key_seq, active_obligation_id)
+    }
+
+    pub(crate) fn claim_operator_interrupt(&self, tracked_id: u64) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .claim_operator_interrupt(tracked_id)
+            .is_some()
+    }
+
+    pub(crate) fn release_operator_interrupt(&self, tracked_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        state.interrupted.release_operator_interrupt(tracked_id);
+    }
+
+    /// Retire an interrupted operator prompt after clearing it from the composer and settle its
+    /// durable state + observer inside a non-cancellable spawned completion task.
+    pub(crate) async fn finish_interrupted_operator(
+        &self,
+        tracked_id: u64,
+        reason: &str,
+    ) {
+        if let Some(handle) = self.spawn_interrupted_operator_settlement(tracked_id, reason) {
+            let _ = handle.await;
+        }
+    }
+
+    /// Launch a detached, non-cancellable settlement task for an interrupted operator prompt.
+    pub(crate) fn spawn_interrupted_operator_settlement(
+        &self,
+        tracked_id: u64,
+        reason: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (observer, delivered) = {
+            let mut state = self.activity.lock().unwrap();
+            let mut inputs = self.accepted_inputs.lock().unwrap();
+            let tracked = state.interrupted.take_operator_interrupt(tracked_id)?;
+            let mut native_recorded = tracked.prompt_id.is_some();
+            if let Some(input_pos) = inputs
+                .iter()
+                .position(|pending| pending.id == tracked.pending_id)
+            {
+                let pending = inputs.remove(input_pos).unwrap();
+                if pending.accepted.load(Ordering::SeqCst)
+                    || pending.receipt_bound.load(Ordering::SeqCst)
+                    || pending.transcript_credited
+                    || pending.receipt.is_some()
+                {
+                    native_recorded = true;
+                }
+                *pending.settlement_override.lock().unwrap() = Some(Ok(()));
+            }
+            (tracked.observer, native_recorded)
+        };
+        self.notify.notify_waiters();
+        let observer = observer?;
+        let activity = Arc::clone(&self.activity);
+        let reason = reason.to_string();
+        let settlement_id = {
+            let mut state = self.activity.lock().unwrap();
+            state
+                .interrupted
+                .stage_operator_settlement(observer.clone(), reason.clone(), delivered)
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            Some(handle.spawn(async move {
+                match observer.input_interrupted(&reason, delivered).await {
+                    Ok(()) => {
+                        let mut state = activity.lock().unwrap();
+                        state.interrupted.complete_operator_settlement(settlement_id);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "nexus::interrupted_prompt",
+                            settlement_id,
+                            %err,
+                            "interrupted operator settlement failed durable commit; retaining obligation for reconciliation"
+                        );
+                        let mut state = activity.lock().unwrap();
+                        state
+                            .interrupted
+                            .release_failed_operator_settlement(settlement_id);
+                    }
+                }
+            }))
+        } else {
+            let mut state = self.activity.lock().unwrap();
+            state
+                .interrupted
+                .release_failed_operator_settlement(settlement_id);
+            None
+        }
+    }
+
+    /// Retry any retained operator interruption settlements whose durable store write failed.
+    pub(crate) async fn reconcile_interrupted_operator_settlements(&self) {
+        let items = {
+            let mut state = self.activity.lock().unwrap();
+            state.interrupted.claim_operator_settlements_for_reconcile()
+        };
+        for (settlement_id, observer, reason, delivered) in items {
+            match observer.input_interrupted(&reason, delivered).await {
+                Ok(()) => {
+                    let mut state = self.activity.lock().unwrap();
+                    state
+                        .interrupted
+                        .complete_operator_settlement(settlement_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::interrupted_prompt",
+                        settlement_id,
+                        %err,
+                        "retained operator interruption settlement retry failed"
+                    );
+                    let mut state = self.activity.lock().unwrap();
+                    state
+                        .interrupted
+                        .release_failed_operator_settlement(settlement_id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retained_operator_settlements_count(&self) -> usize {
+        self.activity
+            .lock()
+            .unwrap()
+            .interrupted
+            .retained_operator_settlements
+            .len()
+    }
+
+    /// Claim any pending priority bus recovery obligation left behind by an earlier cancel or
+    /// pre-entry deferral.
+    pub(crate) fn claim_next_priority_bus_recovery(&self) -> Option<(u64, String, bool)> {
+        let mut state = self.activity.lock().unwrap();
+        state.interrupted.claim_next_bus_recovery()
+    }
+
+    /// Stage an owned priority bus recovery obligation BEFORE any destructive composer clear.
+    pub(crate) fn begin_redeliver_interrupted_bus(
+        &self,
+        target: InterruptedMatchTarget,
+    ) -> Option<(u64, String, bool)> {
+        let mut state = self.activity.lock().unwrap();
+        match target {
+            InterruptedMatchTarget::Tracked(tracked_id) => {
+                let pending_id = state
+                    .interrupted
+                    .prompts
+                    .iter()
+                    .find(|t| t.id == tracked_id && t.origin == DeliveredPromptOrigin::Bus)
+                    .map(|t| t.pending_id)?;
+                let mut inputs = self.accepted_inputs.lock().unwrap();
+                let linked = inputs
+                    .iter_mut()
+                    .find(|p| {
+                        p.id == pending_id
+                            && p.owner == self.owner
+                            && !p.accepted.load(Ordering::SeqCst)
+                            && !p.receipt_bound.load(Ordering::SeqCst)
+                            && !p.accepting
+                            && p.receipt.is_none()
+                    })
+                    .map(|p| {
+                        p.superseded_by_redelivery = true;
+                        p.retained_after_queue_admission = false;
+                        p.orphan_since = None;
+                        LinkedOriginalBusReceipt {
+                            pending_id: p.id,
+                            observer: p.observer.clone(),
+                            settlement_override: p.settlement_override.clone(),
+                        }
+                    });
+                state
+                    .interrupted
+                    .stage_bus_recovery_from_tracked(tracked_id, linked)
+            }
+            InterruptedMatchTarget::BusRecovery(obligation_id) => {
+                state.interrupted.claim_existing_bus_recovery(obligation_id)
+            }
+        }
+    }
+
+    pub(crate) fn mark_redeliver_clear_attempted(&self, obligation_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .mark_bus_recovery_clear_attempted(obligation_id);
+    }
+
+    pub(crate) fn mark_redeliver_composer_cleared(&self, obligation_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        state
+            .interrupted
+            .mark_bus_recovery_composer_cleared(obligation_id);
+    }
+
+    /// Allocate a brand-new `PendingAcceptedInput` and fresh receipt probe for one redelivery
+    /// attempt of `obligation_id`, strictly isolated from any original callback/receipt.
+    pub(crate) fn arm_redeliver_bus_attempt(
+        &self,
+        obligation_id: u64,
+    ) -> Option<(u64, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        let (transcript_after_offset, transcript_file_id) =
+            self.snapshot_transcript_tail_for_registration();
+        let mut state = self.activity.lock().unwrap();
+        let after_offset = self.current_hook_offset(&state);
+        let (raw_text, linked_orig_pair, observer) = {
+            let ob = state
+                .interrupted
+                .bus_recoveries
+                .iter()
+                .find(|ob| ob.id == obligation_id)?;
+            let (observer, linked_orig) = match &ob.linked_original {
+                Some(link) => (
+                    link.observer.clone(),
+                    Some((link.pending_id, link.settlement_override.clone())),
+                ),
+                None => {
+                    struct NoopRedeliverObserver;
+                    #[async_trait]
+                    impl TurnAcceptanceObserver for NoopRedeliverObserver {
+                        async fn accepted(&self) {}
+                    }
+                    (
+                        Arc::new(NoopRedeliverObserver) as Arc<dyn TurnAcceptanceObserver>,
+                        None,
+                    )
+                }
+            };
+            (ob.raw_text.clone(), linked_orig, observer)
+        };
+        let now_ns = nexus_common::time::now_ns();
+        let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let receipt_bound = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(AtomicBool::new(false));
+        let settlement_override = Arc::new(Mutex::new(None));
+        let receipt_kind = InputReceiptKind::bus_from_envelope(&raw_text);
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        prune_transcript_accepted(&mut inputs);
+        inputs.push_back(PendingAcceptedInput {
+            id,
+            text: raw_text.clone(),
+            receipt_kind,
+            observer: observer.clone(),
+            accepted: accepted.clone(),
+            receipt_bound: receipt_bound.clone(),
+            owner: self.owner,
+            native_session: state.native_session.clone(),
+            after_offset,
+            transcript_after_offset,
+            transcript_file_id,
+            receipt: None,
+            accepting: false,
+            retained_after_queue_admission: false,
+            terminal,
+            registered_at_ns: now_ns,
+            transcript_credited: false,
+            hook_absorbed: false,
+            accepted_at: None,
+            orphan_since: None,
+            awaiting_enter: None,
+            bus_queue: false,
+            redelivering: true,
+            superseded_by_redelivery: false,
+            settlement_override,
+            linked_orig: linked_orig_pair,
+        });
+        let native_session = state.native_session.clone();
+        state.interrupted.push_tracked(
+            id,
+            DeliveredPromptOrigin::Bus,
+            raw_text,
+            native_session,
+            false,
+            Some(observer),
+        );
+        drop(inputs);
+        drop(state);
+        self.receipt_poll_wake.notify_waiters();
+        let probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            accepted.load(Ordering::SeqCst) || receipt_bound.load(Ordering::SeqCst)
+        });
+        Some((id, probe))
+    }
+
+    pub(crate) fn finish_redeliver_bus_accepted(
+        &self,
+        obligation_id: u64,
+        pending_id: Option<u64>,
+    ) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let ob = state.interrupted.retire_bus_recovery(obligation_id);
+        let mut resolved_orig = None;
+        if let Some(pid) = pending_id {
+            if let Some(pending) = inputs.iter_mut().find(|p| p.id == pid) {
+                pending.redelivering = false;
+                if !pending.accepted.load(Ordering::SeqCst) {
+                    pending.retained_after_queue_admission = true;
+                    pending.bus_queue = true;
+                    pending.orphan_since = None;
+                } else if let Some(link) = pending.linked_orig.take() {
+                    resolved_orig = Some(link);
+                }
+            }
+            state.interrupted.mark_delivered_to_tui(pid, false);
+        } else if let Some(link) = ob.and_then(|ob| ob.linked_original) {
+            resolved_orig = Some((link.pending_id, link.settlement_override));
+        }
+        if let Some((orig_id, orig_override)) = resolved_orig {
+            *orig_override.lock().unwrap() = Some(Ok(()));
+            inputs.retain(|p| p.id != orig_id);
+        }
+        drop(inputs);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn finish_redeliver_bus_queued(&self, obligation_id: u64, pending_id: Option<u64>) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let _ = state.interrupted.retire_bus_recovery(obligation_id);
+        if let Some(pid) = pending_id {
+            if let Some(pending) = inputs.iter_mut().find(|p| p.id == pid) {
+                pending.redelivering = false;
+                if !pending.accepted.load(Ordering::SeqCst) {
+                    pending.retained_after_queue_admission = true;
+                    pending.bus_queue = true;
+                    pending.orphan_since = None;
+                }
+            }
+            state.interrupted.mark_delivered_to_tui(pid, true);
+        }
+    }
+
+    pub(crate) fn abort_redeliver_bus(
+        &self,
+        obligation_id: u64,
+        pending_id: Option<u64>,
+        enter_attempted: bool,
+        paste_written: bool,
+        cancelled: bool,
+        err: &str,
+    ) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        let retain_obligation = !enter_attempted
+            && (cancelled
+                || nexus_pty::parse_headed_pre_entry_deferred(err).is_some()
+                || nexus_pty::parse_headed_operator_action_deferred(err).is_some());
+        if retain_obligation {
+            if let Some(pid) = pending_id {
+                inputs.retain(|p| p.id != pid);
+                state.interrupted.remove_undelivered_for_pending(pid);
+            }
+            let composer_still_cleared = !paste_written;
+            state
+                .interrupted
+                .release_bus_recovery_for_retry(obligation_id, composer_still_cleared);
+            return;
+        }
+        // Enter was attempted or outcome is uncertain: retire obligation without blind replay.
+        let ob = state.interrupted.retire_bus_recovery(obligation_id);
+        let mut linked_orig = None;
+        if let Some(pid) = pending_id {
+            if let Some(pos) = inputs.iter().position(|p| p.id == pid) {
+                let mut pending = inputs.remove(pos).unwrap();
+                if let Some(link) = pending.linked_orig.take() {
+                    linked_orig = Some(link);
+                }
+            }
+            state.interrupted.remove_undelivered_for_pending(pid);
+        }
+        if linked_orig.is_none() {
+            if let Some(link) = ob.and_then(|ob| ob.linked_original) {
+                linked_orig = Some((link.pending_id, link.settlement_override));
+            }
+        }
+        if let Some((orig_id, orig_override)) = linked_orig {
+            let settle_err =
+                if cancelled && nexus_pty::parse_headed_delivery_uncertain(err).is_none() {
+                    nexus_pty::headed_delivery_uncertain_error(err)
+                } else {
+                    err.to_owned()
+                };
+            *orig_override.lock().unwrap() = Some(Err(settle_err));
+            inputs.retain(|p| p.id != orig_id);
+        }
+        drop(inputs);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+pub(super) fn observe_delivered_prompt_turn_records(
+    state: &mut ClaudeActivity,
+    records: &[(ClaudeResponseModel, u64)],
+    turn_records: &[(ClaudeNativeTurnRecord, u64)],
+    root: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let mut interrupted_ids: HashSet<String> = HashSet::new();
+    let mut saw_assistant = false;
+    for (record, _) in turn_records {
+        if root.is_some_and(|r| r != record.native_session_id) {
+            continue;
+        }
+        match &record.kind {
+            ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
+                interrupted_ids.insert(prompt_id.clone());
+                state.interrupted.mark_prompts_interrupted(
+                    root,
+                    Some(prompt_id.as_str()),
+                    key_mark,
+                );
+            }
+            ClaudeNativeTurnRecordKind::Assistant { .. } => {
+                saw_assistant = true;
+            }
+            ClaudeNativeTurnRecordKind::Input { .. } | ClaudeNativeTurnRecordKind::Link => {}
+        }
+    }
+    if !saw_assistant {
+        saw_assistant = records
+            .iter()
+            .any(|(record, _)| root.is_none_or(|r| r == record.native_session_id));
+    }
+    if saw_assistant {
+        if let Some(open) = state.open.as_ref() {
+            let pid = open.prompt_id.clone();
+            if pid
+                .as_deref()
+                .is_none_or(|id| !interrupted_ids.contains(id))
+            {
+                state
+                    .interrupted
+                    .mark_active_prompts_replied(root, pid.as_deref());
+            }
+        }
     }
 }

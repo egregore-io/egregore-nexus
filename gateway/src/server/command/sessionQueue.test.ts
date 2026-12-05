@@ -1450,4 +1450,183 @@ describe("durable session command queue", () => {
     expect(eventById("cmd_legacy_unowned").nativeQueued).toBeUndefined();
     expect(eventById("cmd_current_owner").nativeQueued).toBe(true);
   });
+
+  it("exposes errorReason on both queue snapshot and command.transition for authenticated interrupted commands", async () => {
+    const db = await dbFor("claude", "pty");
+    await db.execute(
+      "INSERT INTO sessions (session_id, name, project, client_key, kind, tier) VALUES ('human-1', 'Alex', 'default', 'client-1', 'local.human', 'admin')",
+    );
+    const identityDb = createClient({ url: ":memory:" });
+    await identityDb.executeMultiple(`
+      CREATE TABLE human_user (
+        name_key TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        client_key TEXT NOT NULL UNIQUE,
+        project TEXT NOT NULL,
+        daemon_session_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        human_user_id TEXT NOT NULL UNIQUE
+      );
+      CREATE TABLE human_session (
+        cookie_token TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        client_key TEXT NOT NULL,
+        project TEXT NOT NULL,
+        daemon_session_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        human_user_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL
+      );
+      INSERT INTO human_user VALUES
+        ('alex', 'Alex', 'unused', 'client-1', 'default', 'human-1', 1, 1,
+         'hu_aaaaaaaaaaaaaaaaaaaaaaaa');
+      INSERT INTO human_session VALUES
+        ('cookie-int', 'Alex', 'client-1', 'default', 'human-1', 1,
+         'hu_aaaaaaaaaaaaaaaaaaaaaaaa', 'h_aaaaaaaaaaaaaaaaaaaaaaaa');
+    `);
+    try {
+      await insertCommand(db, "cmd_int", "claimed", 10, 11);
+      await db.execute({
+        sql:
+          "UPDATE command_intents SET caller_client_key = 'client-1', " +
+          "caller_principal_id = 'h_aaaaaaaaaaaaaaaaaaaaaaaa', " +
+          "caller_kind = 'local.human', caller_tier = 'admin' " +
+          "WHERE command_id = 'cmd_int'",
+      });
+
+      const authDeps = {
+        env: { NEXUS_WEB_AUTH_MODE: "remote-human" },
+        getWriteDb: async () => db,
+        getIdentityDb: async () => identityDb,
+      };
+      const { CommandQueueHub } = await import("@server/agui/ws.mjs");
+      const hub = new CommandQueueHub({
+        commandQueueEventPollMs: 1,
+        commandQueueObservationPollMs: 60_000,
+        fetchHandler: (req: Request) => handleConversationQueueGet(req, authDeps),
+      });
+      const transitions: Record<string, unknown>[] = [];
+      const snapshots: Record<string, unknown>[] = [];
+      const unsubscribe = hub.subscribe(
+        new Request("http://localhost/api/agui/ws?name=otto", {
+          headers: { cookie: "nexus_human=cookie-int" },
+        }),
+        { name: "otto" },
+        {
+          onSnapshot: (s: Record<string, unknown>) => snapshots.push(s),
+          onTransition: (t: Record<string, unknown>) => transitions.push(t),
+          onError: () => {},
+        },
+      );
+      try {
+        await vi.waitFor(() => {
+          expect(snapshots.length).toBeGreaterThanOrEqual(1);
+        });
+        await db.execute({
+          sql:
+            "UPDATE command_intents SET status = 'cancelled', revision = 2, completed_at = 20, " +
+            "error_json = ? WHERE command_id = 'cmd_int'",
+          args: [
+            JSON.stringify({
+              code: -32004,
+              reason: " interrupted ",
+              message: "prompt interrupted before reply",
+            }),
+          ],
+        });
+        await vi.waitFor(() => {
+          expect(transitions.length).toBeGreaterThanOrEqual(1);
+        });
+        const wsCancelled = transitions.find(
+          (t) => t.commandId === "cmd_int" && t.state === "cancelled",
+        );
+        expect(wsCancelled).toMatchObject({
+          commandId: "cmd_int",
+          state: "cancelled",
+          errorReason: "interrupted",
+          correlationOwned: true,
+        });
+      } finally {
+        unsubscribe();
+      }
+
+      const snapRes = await handleConversationQueueGet(
+        new Request("http://localhost/api/conversation/prompt?name=otto", {
+          headers: { cookie: "nexus_human=cookie-int" },
+        }),
+        authDeps,
+      );
+      expect(snapRes.status).toBe(200);
+      const snap = await snapRes.json();
+      expect(snap.commands).toMatchObject([
+        {
+          commandId: "cmd_int",
+          state: "cancelled",
+          errorCode: -32004,
+          errorReason: "interrupted",
+          correlationOwned: true,
+        },
+      ]);
+
+      const evtRes = await handleConversationQueueGet(
+        new Request("http://localhost/api/conversation/prompt?eventsAfter=0", {
+          headers: { cookie: "nexus_human=cookie-int" },
+        }),
+        authDeps,
+      );
+      expect(evtRes.status).toBe(200);
+      const evtBody = await evtRes.json();
+      const transition = evtBody.events.find(
+        (e: { commandId: string; state: string }) =>
+          e.commandId === "cmd_int" && e.state === "cancelled",
+      );
+      expect(transition).toMatchObject({
+        commandId: "cmd_int",
+        state: "cancelled",
+        errorReason: "interrupted",
+        correlationOwned: true,
+      });
+    } finally {
+      identityDb.close();
+    }
+  });
+
+  it.each([
+    undefined,
+    "",
+    "   ",
+    123,
+    true,
+    { nested: "interrupted" },
+    "x".repeat(65),
+  ])(
+    "omits invalid or overlong errorReason (%j) on queue snapshot and command.transition",
+    async (reason) => {
+      const db = await dbFor("claude", "pty");
+      await insertCommand(db, "cmd_bad_reason", "cancelled", 10, 11);
+      const errObj: Record<string, unknown> = { code: -32004, message: "stopped" };
+      if (reason !== undefined) errObj.reason = reason;
+      await db.execute({
+        sql: "UPDATE command_intents SET revision = 2, error_json = ? WHERE command_id = 'cmd_bad_reason'",
+        args: [JSON.stringify(errObj)],
+      });
+      const snapRes = await handleConversationQueueGet(
+        new Request("http://localhost/api/conversation/prompt?name=otto"),
+        deps(db),
+      );
+      const snap = await snapRes.json();
+      expect(snap.commands[0]).not.toHaveProperty("errorReason");
+
+      const evtRes = await handleConversationQueueGet(
+        new Request("http://localhost/api/conversation/prompt?eventsAfter=0"),
+        deps(db),
+      );
+      const evtBody = await evtRes.json();
+      for (const evt of evtBody.events) {
+        expect(evt).not.toHaveProperty("errorReason");
+      }
+    },
+  );
 });
