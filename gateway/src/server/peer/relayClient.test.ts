@@ -682,7 +682,7 @@ describe("Peer relay client + E2E integration", () => {
     internal.dialOutbound(link);
     try {
       await new Promise(resolve => setTimeout(resolve, 250));
-      expect(internal.active.get(a.name)).toBe(owned);
+      expect(internal.active.get(a.name) === owned).toBe(true);
       expect(relay.relay.getStats().activeSessions).toBe(1);
     } finally { release(); }
     expect(await pending).toEqual({ value: { ok: true }, error: undefined });
