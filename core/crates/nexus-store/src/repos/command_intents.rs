@@ -13,7 +13,7 @@ use crate::error::{store_err, store_msg};
 use crate::peer_caller::{parse_peer_identity, parse_qualified_peer_name};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::{AgentRef, Agents, Sessions};
-use crate::state::Store;
+use crate::state::{Store, WriteTxn};
 use crate::types::SessionRow;
 
 /// One queued daemon command row.
@@ -1394,38 +1394,229 @@ impl<'a> CommandIntents<'a> {
         Ok(updated > 0)
     }
 
-    /// Cancel all still-pending harness prompt/steer intents targeting `agent_id` or `session_id`
-    /// without racing already-claimed rows (used when a proxy route binding is quarantined).
+    /// Cancel all still-pending harness prompt/steer intents targeting `(agent_id, session_id)`
+    /// using the real prompt/steer DTO target resolution (`expectedSessionId`, `agentId`, and
+    /// `name`) without cancelling sender-originated intents, sibling sessions, replacement
+    /// sessions, or already-claimed rows.
+    ///
+    /// Executes inside an explicit `begin_identity_write_txn` transaction so it never joins an
+    /// unrelated open transaction and commits independently.
     pub async fn cancel_pending_harness_intents_for_target(
         &self,
         agent_id: &str,
         session_id: &str,
         now: i64,
     ) -> Result<u64, NexusError> {
-        let updated = self
+        let txn = self
             .store
-            .identity_conn()
-            .execute(
-                "UPDATE command_intents SET status = 'cancelled', revision = revision + 1, \
-                 completed_at = ?3, lease_until = NULL \
-                 WHERE status = 'pending' AND kind IN (?4, ?5) \
-                   AND (json_extract(request_json, '$.agentId') = ?1 \
-                     OR json_extract(request_json, '$.sessionId') = ?2 \
-                     OR caller_session_id = ?2)",
+            .begin_identity_write_txn("cancel_pending_harness_intents_for_target")
+            .await?;
+        let res = self
+            .cancel_pending_harness_intents_for_target_in_txn(&txn, agent_id, session_id, now)
+            .await;
+        match res {
+            Ok(updated) => {
+                txn.commit().await?;
+                if updated > 0 {
+                    self.store.events().command_intent_completed().signal();
+                }
+                Ok(updated)
+            }
+            Err(err) => {
+                let _ = txn.rollback(&err).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Transaction-scoped variant of [`Self::cancel_pending_harness_intents_for_target`] for
+    /// callers already holding an identity [`WriteTxn`] (avoids nested write-lock deadlocks).
+    /// Callers MUST emit `store.events().command_intent_completed().signal()` only after commit
+    /// when the returned count is `> 0`.
+    pub(crate) async fn cancel_pending_harness_intents_for_target_in_txn(
+        &self,
+        txn: &WriteTxn,
+        agent_id: &str,
+        session_id: &str,
+        now: i64,
+    ) -> Result<u64, NexusError> {
+        let mut rows = txn
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM command_intents \
+                     WHERE status = 'pending' AND kind IN (?1, ?2) \
+                     ORDER BY created_at ASC"
+                ),
                 params![
-                    agent_id,
-                    session_id,
-                    now,
                     crate::command_kinds::harness::PROMPT,
                     crate::command_kinds::harness::STEER,
                 ],
             )
-            .await
-            .map_err(store_err)?;
-        if updated > 0 {
-            self.store.events().command_intent_completed().signal();
+            .await?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            pending.push(row_to_command_intent(&row)?);
+        }
+        drop(rows);
+
+        let mut matching_ids = Vec::new();
+        for intent in &pending {
+            if self
+                .intent_targets_exact_binding_in_txn(
+                    txn,
+                    &intent.request_json,
+                    agent_id,
+                    session_id,
+                )
+                .await?
+            {
+                matching_ids.push(intent.command_id.clone());
+            }
+        }
+
+        let mut updated = 0u64;
+        for command_id in matching_ids {
+            updated += txn
+                .execute(
+                    "UPDATE command_intents SET status = 'cancelled', revision = revision + 1, \
+                     completed_at = ?2, lease_until = NULL \
+                     WHERE command_id = ?1 AND status = 'pending' AND kind IN (?3, ?4)",
+                    params![
+                        command_id,
+                        now,
+                        crate::command_kinds::harness::PROMPT,
+                        crate::command_kinds::harness::STEER,
+                    ],
+                )
+                .await?;
         }
         Ok(updated)
+    }
+
+    async fn intent_targets_exact_binding_in_txn(
+        &self,
+        txn: &WriteTxn,
+        request_json: &str,
+        target_agent_id: &str,
+        target_session_id: &str,
+    ) -> Result<bool, NexusError> {
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(request_json) else {
+            return Ok(false);
+        };
+        let expected_field = request.get("expectedSessionId");
+        if expected_field.is_some_and(|v| !v.is_null()) {
+            let Some(expected_session_id) = expected_field
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(false);
+            };
+            if expected_session_id != target_session_id {
+                return Ok(false);
+            }
+            if let Some(agent_field) = request.get("agentId").filter(|v| !v.is_null()) {
+                let Some(req_agent_id) = agent_field
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(false);
+                };
+                return Ok(req_agent_id == target_agent_id);
+            }
+            if let Some(name) = request
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(resolved_agent) = resolve_agent_id_for_ref_in_txn(txn, name).await? {
+                    return Ok(resolved_agent == target_agent_id);
+                }
+                match Sessions::new(self.store)
+                    .find_unique_by_name_any_project(name)
+                    .await
+                {
+                    Ok(Some(session)) => {
+                        return Ok(session.session_id.0 == target_session_id
+                            && session
+                                .agent_id
+                                .as_deref()
+                                .is_none_or(|aid| aid == target_agent_id));
+                    }
+                    Ok(None) => return Ok(true),
+                    Err(NexusError::Ambiguous(_)) => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(true);
+        }
+
+        if let Some(req_agent_id) = request
+            .get("agentId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if req_agent_id != target_agent_id {
+                return Ok(false);
+            }
+            let target =
+                match active_runtime_session_for_agent_in_txn(self.store, txn, req_agent_id).await?
+                {
+                    Some(session) => Some(session),
+                    None => {
+                        Sessions::new(self.store)
+                            .find_by_agent_id(req_agent_id)
+                            .await?
+                    }
+                };
+            return Ok(target.is_some_and(|row| row.session_id.0 == target_session_id));
+        }
+
+        let Some(name) = request
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+        let resolved_session = match resolve_agent_id_for_ref_in_txn(txn, name).await {
+            Ok(Some(resolved_agent_id)) => {
+                if resolved_agent_id != target_agent_id {
+                    return Ok(false);
+                }
+                match active_runtime_session_for_agent_in_txn(self.store, txn, &resolved_agent_id)
+                    .await?
+                {
+                    Some(session) => Some(session),
+                    None => {
+                        Sessions::new(self.store)
+                            .find_by_agent_id(&resolved_agent_id)
+                            .await?
+                    }
+                }
+            }
+            Ok(None) => match Sessions::new(self.store)
+                .find_unique_by_name_any_project(name)
+                .await
+            {
+                Ok(session) => session,
+                Err(NexusError::Ambiguous(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            },
+            Err(NexusError::Ambiguous(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(resolved_session.is_some_and(|row| {
+            row.session_id.0 == target_session_id
+                && row
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|aid| aid == target_agent_id)
+        }))
     }
 
     /// Mark a command done only if the same claim is still current.
@@ -2050,4 +2241,91 @@ fn matching_idempotent_kind(existing: &str, requested: &str) -> bool {
             || kind == crate::command_kinds::harness::STEER
     };
     is_session_input(existing) && is_session_input(requested)
+}
+
+async fn resolve_agent_id_for_ref_in_txn(
+    txn: &WriteTxn,
+    raw_ref: &str,
+) -> Result<Option<String>, NexusError> {
+    let parsed = AgentRef::parse(raw_ref);
+    match &parsed {
+        AgentRef::Id(id) => {
+            let mut rows = txn
+                .query(
+                    "SELECT agent_id FROM agents WHERE agent_id = ?1 LIMIT 1",
+                    params![id.as_str()],
+                )
+                .await?;
+            let found = match rows.next().await.map_err(store_err)? {
+                Some(row) => Some(get_text(&row, 0)?),
+                None => None,
+            };
+            drop(rows);
+            if found.is_some() {
+                return Ok(found);
+            }
+            resolve_agent_id_by_name_in_txn(txn, raw_ref).await
+        }
+        AgentRef::Name(name) => resolve_agent_id_by_name_in_txn(txn, name).await,
+    }
+}
+
+async fn resolve_agent_id_by_name_in_txn(
+    txn: &WriteTxn,
+    name: &str,
+) -> Result<Option<String>, NexusError> {
+    let mut rows = txn
+        .query(
+            "SELECT agent_id FROM agents WHERE name = ?1 ORDER BY created_at LIMIT 2",
+            params![name],
+        )
+        .await?;
+    let mut matches = Vec::new();
+    while let Some(row) = rows.next().await.map_err(store_err)? {
+        matches.push(get_text(&row, 0)?);
+    }
+    drop(rows);
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        n => Err(NexusError::Ambiguous(format!(
+            "agent name {name:?} matches {n} identities across projects"
+        ))),
+    }
+}
+
+async fn active_runtime_session_for_agent_in_txn(
+    store: &Store,
+    txn: &WriteTxn,
+    agent_id: &str,
+) -> Result<Option<SessionRow>, NexusError> {
+    let mut rows = txn
+        .query(
+            "SELECT runtime_id FROM agent_runtimes \
+             WHERE agent_id = ?1 AND active = 1 AND stopped_at IS NULL \
+             ORDER BY started_at DESC LIMIT 1",
+            params![agent_id],
+        )
+        .await?;
+    let runtime_id = match rows.next().await.map_err(store_err)? {
+        Some(row) => Some(get_text(&row, 0)?),
+        None => None,
+    };
+    drop(rows);
+    let Some(runtime_id) = runtime_id else {
+        return Ok(None);
+    };
+    let Some(session) = Sessions::new(store)
+        .find_by_session_id(&nexus_contracts::SessionId(runtime_id.clone()))
+        .await?
+    else {
+        return Ok(None);
+    };
+    if session.agent_id.as_deref() != Some(agent_id) {
+        return Err(NexusError::Invalid(format!(
+            "active runtime {runtime_id} belongs to agent {agent_id}, but its session row belongs to {}",
+            session.agent_id.as_deref().unwrap_or("<unbound>")
+        )));
+    }
+    Ok(Some(session))
 }

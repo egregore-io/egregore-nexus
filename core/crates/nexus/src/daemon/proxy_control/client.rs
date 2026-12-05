@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +19,9 @@ use nexus_contracts::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 use super::hmac_v1::{
     decode_control_header, extract_control_header_from_map, is_valid_digest, is_valid_opaque_id,
@@ -714,6 +717,7 @@ impl ControlClient {
                 let io = TokioIo::new(stream);
                 send_over_io(io, &host_hdr, path, proof_header, body).await
             }
+            #[cfg(unix)]
             ControlEndpoint::Unix { path: sock_path } => {
                 verify_owner_private_unix_socket(Path::new(sock_path))?;
                 let stream = UnixStream::connect(sock_path).await.map_err(|err| {
@@ -726,8 +730,18 @@ impl ControlClient {
                 let io = TokioIo::new(stream);
                 send_over_io(io, "localhost", path, proof_header, body).await
             }
+            #[cfg(not(unix))]
+            ControlEndpoint::Unix { .. } => Err(unix_endpoint_unsupported_error()),
         }
     }
+}
+
+#[cfg(not(unix))]
+fn unix_endpoint_unsupported_error() -> ControlClientError {
+    ControlClientError::new(
+        ControlClientErrorKind::TransportUnavailable,
+        "unix domain socket control endpoints are unsupported on this platform",
+    )
 }
 
 async fn send_over_io<IO>(
@@ -806,7 +820,10 @@ async fn collect_bounded_body(
     Ok(out)
 }
 
+#[cfg(unix)]
 fn verify_owner_private_unix_socket(path: &Path) -> Result<(), ControlClientError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
     let meta = std::fs::symlink_metadata(path).map_err(|err| {
         ControlClientError::new(
             ControlClientErrorKind::TransportUnavailable,
@@ -819,92 +836,82 @@ fn verify_owner_private_unix_socket(path: &Path) -> Result<(), ControlClientErro
             "unix control socket path must not be a symlink",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-        if !meta.file_type().is_socket() {
-            return Err(ControlClientError::new(
-                ControlClientErrorKind::TransportSecurity,
-                "unix control path is not a socket",
-            ));
-        }
-        // SAFETY: `geteuid` has no preconditions and always succeeds.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            return Err(ControlClientError::new(
-                ControlClientErrorKind::TransportSecurity,
-                format!(
-                    "unix control socket owner uid {} does not match process euid {}",
-                    meta.uid(),
-                    euid
-                ),
-            ));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(ControlClientError::new(
-                ControlClientErrorKind::TransportSecurity,
-                format!(
-                    "unix control socket permissions {mode:03o} are not owner-private (expected no group/other bits)"
-                ),
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            let parent_meta = std::fs::symlink_metadata(parent).map_err(|err| {
-                ControlClientError::new(
-                    ControlClientErrorKind::TransportUnavailable,
-                    format!("stat unix socket parent {}: {err}", parent.display()),
-                )
-            })?;
-            let parent_mode = parent_meta.permissions().mode() & 0o1777;
-            let sticky_root_dir = (parent_mode & 0o1000) != 0 && parent_meta.uid() == 0;
-            if !sticky_root_dir {
-                if parent_meta.uid() != euid {
-                    return Err(ControlClientError::new(
-                        ControlClientErrorKind::TransportSecurity,
-                        "unix control socket parent directory owner uid mismatch",
-                    ));
-                }
-                if (parent_mode & 0o022) != 0 {
-                    return Err(ControlClientError::new(
-                        ControlClientErrorKind::TransportSecurity,
-                        format!(
-                            "unix control socket parent directory mode {:03o} permits group/other write",
-                            parent_mode & 0o777
-                        ),
-                    ));
-                }
+    if !meta.file_type().is_socket() {
+        return Err(ControlClientError::new(
+            ControlClientErrorKind::TransportSecurity,
+            "unix control path is not a socket",
+        ));
+    }
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(ControlClientError::new(
+            ControlClientErrorKind::TransportSecurity,
+            format!(
+                "unix control socket owner uid {} does not match process euid {}",
+                meta.uid(),
+                euid
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(ControlClientError::new(
+            ControlClientErrorKind::TransportSecurity,
+            format!(
+                "unix control socket permissions {mode:03o} are not owner-private (expected no group/other bits)"
+            ),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        let parent_meta = std::fs::symlink_metadata(parent).map_err(|err| {
+            ControlClientError::new(
+                ControlClientErrorKind::TransportUnavailable,
+                format!("stat unix socket parent {}: {err}", parent.display()),
+            )
+        })?;
+        let parent_mode = parent_meta.permissions().mode() & 0o1777;
+        let sticky_root_dir = (parent_mode & 0o1000) != 0 && parent_meta.uid() == 0;
+        if !sticky_root_dir {
+            if parent_meta.uid() != euid {
+                return Err(ControlClientError::new(
+                    ControlClientErrorKind::TransportSecurity,
+                    "unix control socket parent directory owner uid mismatch",
+                ));
+            }
+            if (parent_mode & 0o022) != 0 {
+                return Err(ControlClientError::new(
+                    ControlClientErrorKind::TransportSecurity,
+                    format!(
+                        "unix control socket parent directory mode {:03o} permits group/other write",
+                        parent_mode & 0o777
+                    ),
+                ));
             }
         }
     }
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_unix_peer_uid(stream: &UnixStream) -> Result<(), ControlClientError> {
-    #[cfg(unix)]
-    {
-        let cred = stream.peer_cred().map_err(|err| {
-            ControlClientError::new(
-                ControlClientErrorKind::TransportSecurity,
-                format!("read unix socket peer credentials: {err}"),
-            )
-        })?;
-        // SAFETY: `geteuid` has no preconditions and always succeeds.
-        let euid = unsafe { libc::geteuid() };
-        if cred.uid() != euid {
-            return Err(ControlClientError::new(
-                ControlClientErrorKind::TransportSecurity,
-                format!(
-                    "unix control socket peer uid {} does not match process euid {}",
-                    cred.uid(),
-                    euid
-                ),
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = stream;
+    let cred = stream.peer_cred().map_err(|err| {
+        ControlClientError::new(
+            ControlClientErrorKind::TransportSecurity,
+            format!("read unix socket peer credentials: {err}"),
+        )
+    })?;
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if cred.uid() != euid {
+        return Err(ControlClientError::new(
+            ControlClientErrorKind::TransportSecurity,
+            format!(
+                "unix control socket peer uid {} does not match process euid {}",
+                cred.uid(),
+                euid
+            ),
+        ));
     }
     Ok(())
 }

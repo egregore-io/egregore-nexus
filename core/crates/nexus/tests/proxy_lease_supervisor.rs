@@ -3,7 +3,9 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +19,9 @@ use hyper_util::rt::TokioIo;
 use nexus::daemon::proxy_control::{
     native_birth_witness_digest, sign_control, verify_control, ControlClient, ControlClientConfig,
     ControlDirection, ControlEndpoint, ControlKey, ControlProof, ControlReplayFence,
-    ControlRetireReason, ControlWitness, ExpectedControlContext, LaunchProxyRouteParams,
-    ProxySupervisor, ProxySupervisorConfig, RebindProxyRouteParams, UnsignedControlProof,
-    CONTROL_PROOF_HEADER,
+    ControlRetireReason, ControlWitness, ExpectedControlContext, IssuedProxyRouteGuard,
+    LaunchProxyRouteParams, ProxySupervisor, ProxySupervisorConfig, RebindProxyRouteParams,
+    UnsignedControlProof, CONTROL_PROOF_HEADER, DEFAULT_LEASE_TTL_MS,
 };
 use nexus_common::{new_proxy_opaque_id, new_proxy_route_token, sha256_hex};
 use nexus_contracts::{
@@ -33,11 +35,38 @@ use nexus_store::repos::proxy_state::{
 use nexus_store::repos::{CommandIntents, DaemonState};
 use nexus_store::Store;
 use serde_json::{json, Value};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(4);
 const TEST_KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+struct HoldGate {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+    error_code: Option<ProxyControlRefusalCode>,
+}
+
+impl HoldGate {
+    fn new(
+        error_code: Option<ProxyControlRefusalCode>,
+    ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        (
+            Self {
+                entered: entered_tx,
+                release: release_rx,
+                error_code,
+            },
+            entered_rx,
+            release_tx,
+        )
+    }
+}
 
 #[derive(Clone)]
 struct MockPluginBehavior {
@@ -55,6 +84,9 @@ struct MockPluginBehavior {
     next_witness: Arc<Mutex<Option<ControlWitness>>>,
     witness_delay_ms: Arc<AtomicU64>,
     witness_clock_step_ms: Arc<AtomicU64>,
+    ack_gate: Arc<Mutex<Option<HoldGate>>>,
+    retire_gate: Arc<Mutex<Option<HoldGate>>>,
+    witness_next_refusal: Arc<Mutex<Option<ProxyControlRefusalCode>>>,
     recorded_ops: Arc<Mutex<Vec<(ProxyControlOperation, Value)>>>,
 }
 
@@ -83,6 +115,9 @@ impl MockPluginBehavior {
             next_witness: Arc::new(Mutex::new(None)),
             witness_delay_ms: Arc::new(AtomicU64::new(0)),
             witness_clock_step_ms: Arc::new(AtomicU64::new(0)),
+            ack_gate: Arc::new(Mutex::new(None)),
+            retire_gate: Arc::new(Mutex::new(None)),
+            witness_next_refusal: Arc::new(Mutex::new(None)),
             recorded_ops: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -201,45 +236,89 @@ impl MockPluginBehavior {
                     "firstRequestWitnessId": verified.payload["firstRequestWitnessId"],
                 }),
             ),
-            ProxyControlOperation::Retire => (
-                200,
-                json!({
-                    "bindingId": verified.payload["bindingId"],
-                    "retired": true,
-                }),
-            ),
-            ProxyControlOperation::WitnessNext => {
-                let delay = self.witness_delay_ms.load(Ordering::SeqCst);
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+            ProxyControlOperation::Retire => {
+                let gate = self.retire_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.await;
+                    if let Some(code) = gate.error_code {
+                        (409, json!({ "error": { "code": code.as_str() } }))
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "bindingId": verified.payload["bindingId"],
+                                "retired": true,
+                            }),
+                        )
+                    }
+                } else {
+                    (
+                        200,
+                        json!({
+                            "bindingId": verified.payload["bindingId"],
+                            "retired": true,
+                        }),
+                    )
                 }
-                let step = self.witness_clock_step_ms.load(Ordering::SeqCst);
-                if step > 0 {
-                    self.clock.fetch_add(step, Ordering::SeqCst);
-                }
-                let witness_val = self
-                    .next_witness
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .map(|w| serde_json::to_value(w).unwrap())
-                    .unwrap_or(Value::Null);
-                (
-                    200,
-                    json!({
-                        "bindingId": verified.payload["bindingId"],
-                        "witness": witness_val,
-                    }),
-                )
             }
-            ProxyControlOperation::WitnessAck => (
-                200,
-                json!({
-                    "bindingId": verified.payload["bindingId"],
-                    "witnessId": verified.payload["witnessId"],
-                    "acknowledged": true,
-                }),
-            ),
+            ProxyControlOperation::WitnessNext => {
+                let refusal_code = *self.witness_next_refusal.lock().unwrap();
+                if let Some(code) = refusal_code {
+                    (409, json!({ "error": { "code": code.as_str() } }))
+                } else {
+                    let delay = self.witness_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    let step = self.witness_clock_step_ms.load(Ordering::SeqCst);
+                    if step > 0 {
+                        self.clock.fetch_add(step, Ordering::SeqCst);
+                    }
+                    let witness_val = self
+                        .next_witness
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(|w| serde_json::to_value(w).unwrap())
+                        .unwrap_or(Value::Null);
+                    (
+                        200,
+                        json!({
+                            "bindingId": verified.payload["bindingId"],
+                            "witness": witness_val,
+                        }),
+                    )
+                }
+            }
+            ProxyControlOperation::WitnessAck => {
+                let gate = self.ack_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.await;
+                    if let Some(code) = gate.error_code {
+                        (409, json!({ "error": { "code": code.as_str() } }))
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "bindingId": verified.payload["bindingId"],
+                                "witnessId": verified.payload["witnessId"],
+                                "acknowledged": true,
+                            }),
+                        )
+                    }
+                } else {
+                    (
+                        200,
+                        json!({
+                            "bindingId": verified.payload["bindingId"],
+                            "witnessId": verified.payload["witnessId"],
+                            "acknowledged": true,
+                        }),
+                    )
+                }
+            }
             ProxyControlOperation::TurnBoundary => (
                 200,
                 json!({
@@ -377,6 +456,7 @@ async fn spawn_http_mock_server(
     )
 }
 
+#[cfg(unix)]
 async fn spawn_unix_mock_server(
     behavior: Arc<MockPluginBehavior>,
     sock_path: PathBuf,
@@ -595,6 +675,25 @@ async fn launch_ack_descriptor_mismatch_refuses_and_raii_guard_retires_reservati
     .unwrap();
 }
 
+#[cfg(not(unix))]
+#[tokio::test]
+async fn unix_endpoint_refuses_cleanly_on_non_unix_platform() {
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let client = make_client(
+        &new_proxy_opaque_id(),
+        &sha256_hex(b"manifest-win"),
+        ControlEndpoint::Unix {
+            path: "/tmp/nexus-proxy.sock".to_string(),
+        },
+        1,
+        &clock,
+    );
+    let err = client.health_discover().await.unwrap_err();
+    assert_eq!(err.to_proxy_error_code(), ProxyErrorCode::ProxyUnavailable);
+    assert!(err.detail.contains("unsupported"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_transport_security_and_duplicate_header_rejection() {
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1097,16 +1196,21 @@ async fn witness_long_poll_ack_and_quarantine_cancels_intents_without_kill() {
                 kind: nexus_store::command_kinds::harness::PROMPT.to_string(),
                 project: "default".to_string(),
                 caller_name: "operator".to_string(),
-                caller_session_id: Some("s_bad".to_string()),
-                caller_agent_id: Some("a_bad".to_string()),
-                caller_runtime_id: Some("rt_bad".to_string()),
+                caller_session_id: Some("s_operator".to_string()),
+                caller_agent_id: None,
+                caller_runtime_id: Some("s_operator".to_string()),
                 caller_client_key: None,
                 caller_principal_id: None,
                 caller_kind: Some("local.human".to_string()),
                 caller_tier: None,
                 idempotency_key: None,
-                request_json: json!({"agentId": "a_bad", "sessionId": "s_bad", "text": "hi"})
-                    .to_string(),
+                request_json: json!({
+                    "name": "bad_agent",
+                    "agentId": "a_bad",
+                    "expectedSessionId": "s_bad",
+                    "text": "hi"
+                })
+                .to_string(),
                 created_at: clock.load(Ordering::SeqCst) as i64,
             })
             .await
@@ -1345,6 +1449,866 @@ async fn turn_boundary_emission_interrupt_preservation_and_two_agent_isolation()
         assert_eq!(post_q_err.code, ProxyErrorCode::ProxyRouteUnenforceable);
 
         shutdown.cancel();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn verified_witness_fast_path_enforces_current_admission_and_claim_cas() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let grant_id = new_proxy_opaque_id();
+        let manifest_digest = sha256_hex(b"manifest-r2");
+        let inst1 = new_proxy_opaque_id();
+        let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let (store, epoch1) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+
+        let mock1 = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst1.clone(),
+            clock.clone(),
+        ));
+        let (endpoint1, shutdown1) = spawn_http_mock_server(mock1.clone()).await;
+        let client1 = make_client(
+            &grant_id,
+            &manifest_digest,
+            endpoint1.clone(),
+            epoch1,
+            &clock,
+        );
+        let supervisor = make_supervisor(store.clone(), &clock);
+
+        // 1. Launch, materialize, and verify a route.
+        let tok1 = new_proxy_route_token();
+        let w1 = sample_birth_witness(9100, "thr_r2_1");
+        let mut p1 = supervisor
+            .prepare_and_launch(
+                &client1,
+                LaunchProxyRouteParams {
+                    agent_id: "a_r2".into(),
+                    session_id: "s_r2".into(),
+                    runtime_id: "rt_r2".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: Some(tok1.clone()),
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let b1 = p1.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p1.guard, w1.clone())
+            .await
+            .unwrap();
+        *mock1.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: new_proxy_opaque_id(),
+            binding_id: b1.clone(),
+            native_instance_digest: native_birth_witness_digest(&w1).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"r2-ok"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        let started_at = clock.load(Ordering::SeqCst) as i64;
+        supervisor
+            .await_and_verify_first_request_witness(&client1, &b1, started_at)
+            .await
+            .unwrap();
+
+        // Matching current fast-path passes.
+        assert!(supervisor
+            .await_and_verify_first_request_witness(&client1, &b1, started_at)
+            .await
+            .is_ok());
+
+        // Verified + expired lease MUST fail fast-path with ProxyRouteExpired.
+        let exp_clock = clock.load(Ordering::SeqCst) + (DEFAULT_LEASE_TTL_MS as u64) + 1;
+        clock.store(exp_clock, Ordering::SeqCst);
+        let expired_err = supervisor
+            .await_and_verify_first_request_witness(&client1, &b1, started_at)
+            .await
+            .unwrap_err();
+        assert_eq!(expired_err.code, ProxyErrorCode::ProxyRouteExpired);
+
+        // Rebind to epoch2 + inst2 -> old client1 (old epoch/instance) MUST fail Verified fast-path!
+        clock.store(1_700_000_005_000, Ordering::SeqCst);
+        let epoch2 = DaemonState::new(&store)
+            .advance_core_epoch(clock.load(Ordering::SeqCst) as i64)
+            .await
+            .unwrap();
+        let inst2 = new_proxy_opaque_id();
+        let mock2 = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst2.clone(),
+            clock.clone(),
+        ));
+        mock2.core_epoch.store(epoch2, Ordering::SeqCst);
+        let (endpoint2, shutdown2) = spawn_http_mock_server(mock2.clone()).await;
+        let client2 = make_client(
+            &grant_id,
+            &manifest_digest,
+            endpoint2.clone(),
+            epoch2,
+            &clock,
+        );
+        supervisor
+            .rebind_route(
+                &client2,
+                RebindProxyRouteParams {
+                    binding_id: b1.clone(),
+                    observed_witness: w1.clone(),
+                    route_token: tok1.clone(),
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+        supervisor
+            .recover_lease_after_rebind(&client2, &b1)
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .await_and_verify_first_request_witness(&client1, &b1, started_at)
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyUnavailable
+        );
+        // Current client2 passes Verified fast-path.
+        assert!(supervisor
+            .await_and_verify_first_request_witness(&client2, &b1, started_at)
+            .await
+            .is_ok());
+
+        // Verified + retired binding MUST fail fast-path.
+        supervisor
+            .retire_route(&client2, &b1, ControlRetireReason::Exit)
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .await_and_verify_first_request_witness(&client2, &b1, started_at)
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyRouteUnenforceable
+        );
+
+        // Verified + revoked grant MUST fail fast-path.
+        let tok_rev = new_proxy_route_token();
+        let w_rev = sample_birth_witness(9101, "thr_r2_rev");
+        let mut p_rev = supervisor
+            .prepare_and_launch(
+                &client2,
+                LaunchProxyRouteParams {
+                    agent_id: "a_r2_rev".into(),
+                    session_id: "s_r2_rev".into(),
+                    runtime_id: "rt_r2_rev".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: Some(tok_rev),
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let b_rev = p_rev.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p_rev.guard, w_rev.clone())
+            .await
+            .unwrap();
+        *mock2.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: new_proxy_opaque_id(),
+            binding_id: b_rev.clone(),
+            native_instance_digest: native_birth_witness_digest(&w_rev).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"rev-ok"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        supervisor
+            .await_and_verify_first_request_witness(&client2, &b_rev, started_at)
+            .await
+            .unwrap();
+        ProxyState::new(&store)
+            .revoke_grant(
+                &grant_id,
+                "admin revoke",
+                clock.load(Ordering::SeqCst) as i64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .await_and_verify_first_request_witness(&client2, &b_rev, started_at)
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyRouteUnenforceable
+        );
+
+        shutdown1.cancel();
+        shutdown2.cancel();
+
+        // 2. Concurrent race controls (R2):
+        //    (a) Hold A's witness.ack (both old-success AND old-error), complete B's rebind +
+        //        current ACK (same-epoch/new-instance AND new-epoch variants), release A, prove B
+        //        remains Verified and unquarantined.
+        //    (b) Hold A's retire_route, complete B's rebind + current ACK, release A, prove B is
+        //        NOT terminally retired!
+        for (old_ack_err, same_epoch_new_instance) in [
+            (None, true),
+            (
+                Some(ProxyControlRefusalCode::ProxyRouteUnenforceable),
+                false,
+            ),
+        ] {
+            let gid = new_proxy_opaque_id();
+            let digest = sha256_hex(b"manifest-race");
+            let inst_a = new_proxy_opaque_id();
+            let clk = Arc::new(AtomicU64::new(1_700_000_100_000));
+            let (st, ep_a) = setup_store_with_grant(&gid, &digest).await;
+            let m_a = Arc::new(MockPluginBehavior::new(
+                gid.clone(),
+                digest.clone(),
+                inst_a.clone(),
+                clk.clone(),
+            ));
+            let (ep_url_a, stop_a) = spawn_http_mock_server(m_a.clone()).await;
+            let cl_a = make_client(&gid, &digest, ep_url_a, ep_a, &clk);
+            let sup = make_supervisor(st.clone(), &clk);
+
+            let tok = new_proxy_route_token();
+            let w_race = sample_birth_witness(9200, "thr_race");
+            let mut prep = sup
+                .prepare_and_launch(
+                    &cl_a,
+                    LaunchProxyRouteParams {
+                        agent_id: "a_race".into(),
+                        session_id: "s_race".into(),
+                        runtime_id: "rt_race".into(),
+                        incarnation: 1,
+                        launch_generation: 1,
+                        harness: ProxyHarness::Codex,
+                        ownership_revision: None,
+                        binding_id: None,
+                        route_token: Some(tok.clone()),
+                        route_token_path: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let bid = prep.binding.binding_id.clone();
+            sup.commit_materialized_binding(&mut prep.guard, w_race.clone())
+                .await
+                .unwrap();
+
+            // Hold A inside witness.ack.
+            let (gate_ack, ack_entered, ack_release) = HoldGate::new(old_ack_err);
+            *m_a.ack_gate.lock().unwrap() = Some(gate_ack);
+            *m_a.next_witness.lock().unwrap() = Some(ControlWitness {
+                witness_id: new_proxy_opaque_id(),
+                binding_id: bid.clone(),
+                native_instance_digest: native_birth_witness_digest(&w_race).unwrap(),
+                request_id: new_proxy_opaque_id(),
+                payload_digest: sha256_hex(b"race-a"),
+                observed_at_ms: clk.load(Ordering::SeqCst),
+            });
+            let sup_a = sup.clone();
+            let cl_a_bg = cl_a.clone();
+            let bid_a = bid.clone();
+            let t0 = clk.load(Ordering::SeqCst) as i64;
+            let task_a = tokio::spawn(async move {
+                sup_a
+                    .await_and_verify_first_request_witness(&cl_a_bg, &bid_a, t0)
+                    .await
+            });
+            ack_entered.await.unwrap();
+
+            // While A is parked on witness.ack, B wins rebind + current witness.ack.
+            let ep_b = if same_epoch_new_instance {
+                ep_a
+            } else {
+                DaemonState::new(&st)
+                    .advance_core_epoch(clk.load(Ordering::SeqCst) as i64)
+                    .await
+                    .unwrap()
+            };
+            let inst_b = new_proxy_opaque_id();
+            let m_b = Arc::new(MockPluginBehavior::new(
+                gid.clone(),
+                digest.clone(),
+                inst_b.clone(),
+                clk.clone(),
+            ));
+            m_b.core_epoch.store(ep_b, Ordering::SeqCst);
+            let (ep_url_b, stop_b) = spawn_http_mock_server(m_b.clone()).await;
+            let cl_b = make_client(&gid, &digest, ep_url_b, ep_b, &clk);
+            sup.rebind_route(
+                &cl_b,
+                RebindProxyRouteParams {
+                    binding_id: bid.clone(),
+                    observed_witness: w_race.clone(),
+                    route_token: tok.clone(),
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+            let b_wit_id = new_proxy_opaque_id();
+            *m_b.next_witness.lock().unwrap() = Some(ControlWitness {
+                witness_id: b_wit_id.clone(),
+                binding_id: bid.clone(),
+                native_instance_digest: native_birth_witness_digest(&w_race).unwrap(),
+                request_id: new_proxy_opaque_id(),
+                payload_digest: sha256_hex(b"race-b"),
+                observed_at_ms: clk.load(Ordering::SeqCst),
+            });
+            let b_verified = sup
+                .await_and_verify_first_request_witness(&cl_b, &bid, t0 + 10)
+                .await
+                .unwrap();
+            assert_eq!(b_verified.control_claim.plugin_instance_id, inst_b);
+            assert_eq!(b_verified.control_claim.ownership_revision, 2);
+
+            // Release A's old ACK (success or failure); A must fail and B must remain Verified!
+            let _ = ack_release.send(());
+            assert!(task_a.await.unwrap().is_err());
+
+            let after_ack = ProxyState::new(&st)
+                .get_binding(&bid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_ack.control_claim.plugin_instance_id, inst_b);
+            assert_eq!(after_ack.control_claim.ownership_revision, 2);
+            assert!(matches!(
+                after_ack.witness,
+                FirstRequestWitnessState::Verified {
+                    ref operation_id, ..
+                } if operation_id == &b_wit_id
+            ));
+
+            // Hold old retire_route (owned by cl_b, rev 2) while C rebinds to rev 3!
+            let (gate_retire, ret_entered, ret_release) = HoldGate::new(None);
+            *m_b.retire_gate.lock().unwrap() = Some(gate_retire);
+            let sup_ret = sup.clone();
+            let cl_b_bg = cl_b.clone();
+            let bid_ret = bid.clone();
+            let ret_task = tokio::spawn(async move {
+                sup_ret
+                    .retire_route(&cl_b_bg, &bid_ret, ControlRetireReason::Crash)
+                    .await
+            });
+            ret_entered.await.unwrap();
+
+            let ep_c = DaemonState::new(&st)
+                .advance_core_epoch((clk.load(Ordering::SeqCst) + 50) as i64)
+                .await
+                .unwrap();
+            let inst_c = new_proxy_opaque_id();
+            let m_c = Arc::new(MockPluginBehavior::new(
+                gid.clone(),
+                digest.clone(),
+                inst_c.clone(),
+                clk.clone(),
+            ));
+            m_c.core_epoch.store(ep_c, Ordering::SeqCst);
+            let (ep_url_c, stop_c) = spawn_http_mock_server(m_c.clone()).await;
+            let cl_c = make_client(&gid, &digest, ep_url_c, ep_c, &clk);
+            sup.rebind_route(
+                &cl_c,
+                RebindProxyRouteParams {
+                    binding_id: bid.clone(),
+                    observed_witness: w_race,
+                    route_token: tok,
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+
+            // Release stale retire_route; it MUST fail CAS and leave C non-retired!
+            let _ = ret_release.send(());
+            assert!(ret_task.await.unwrap().is_err());
+            let after_retire = ProxyState::new(&st)
+                .get_binding(&bid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                after_retire.reservation,
+                ReservationState::Materialized(_)
+            ));
+            assert_eq!(after_retire.control_claim.ownership_revision, 3);
+            assert_eq!(after_retire.control_claim.plugin_instance_id, inst_c);
+
+            // Stale armed guard capturing rev 1 cannot retire winning rev 3!
+            let stale_clk = clk.clone();
+            let mut stale_guard = IssuedProxyRouteGuard::arm(
+                st.clone(),
+                cl_a.clone(),
+                bid.clone(),
+                nexus_store::repos::proxy_state::ExpectedControlClaim {
+                    grant_id: gid.clone(),
+                    manifest_digest: digest.clone(),
+                    core_epoch: ep_a,
+                    plugin_instance_id: inst_a.clone(),
+                    ownership_revision: 1,
+                },
+                Arc::new(move || stale_clk.load(Ordering::SeqCst)),
+            );
+            stale_guard.retire_now(ControlRetireReason::Crash).await;
+            let after_stale_guard = ProxyState::new(&st)
+                .get_binding(&bid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                after_stale_guard.reservation,
+                ReservationState::Materialized(_)
+            ));
+            assert_eq!(after_stale_guard.control_claim.ownership_revision, 3);
+
+            stop_a.cancel();
+            stop_b.cancel();
+            stop_c.cancel();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn witness_ack_held_across_deadline_refuses_and_quarantines_without_backdating() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Part A: ACK held across deadline must refuse, never backdate to deadline_ms, and
+        // quarantine with recoverable_attempt_timeout = true.
+        let grant_id = new_proxy_opaque_id();
+        let manifest_digest = sha256_hex(b"manifest-r3");
+        let inst_id = new_proxy_opaque_id();
+        let clock = Arc::new(AtomicU64::new(1_700_000_200_000));
+        let (store, epoch) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+        let mock = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst_id.clone(),
+            clock.clone(),
+        ));
+        let (endpoint, shutdown) = spawn_http_mock_server(mock.clone()).await;
+        let client = make_client(&grant_id, &manifest_digest, endpoint, epoch, &clock);
+        let supervisor = make_supervisor(store.clone(), &clock);
+
+        let w = sample_birth_witness(9300, "thr_r3");
+        let mut p = supervisor
+            .prepare_and_launch(
+                &client,
+                LaunchProxyRouteParams {
+                    agent_id: "a_r3".into(),
+                    session_id: "s_r3".into(),
+                    runtime_id: "rt_r3".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: None,
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bid = p.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p.guard, w.clone())
+            .await
+            .unwrap();
+
+        let (gate_ack, ack_entered, ack_release) = HoldGate::new(None);
+        *mock.ack_gate.lock().unwrap() = Some(gate_ack);
+        *mock.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: new_proxy_opaque_id(),
+            binding_id: bid.clone(),
+            native_instance_digest: native_birth_witness_digest(&w).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"r3-late"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+
+        let started_at = clock.load(Ordering::SeqCst) as i64;
+        let sup_bg = supervisor.clone();
+        let cl_bg = client.clone();
+        let bid_bg = bid.clone();
+        let waiter = tokio::spawn(async move {
+            sup_bg
+                .await_and_verify_first_request_witness(&cl_bg, &bid_bg, started_at)
+                .await
+        });
+        ack_entered.await.unwrap();
+
+        // Advance clock past the 15s witness deadline while witness.ack is in flight!
+        clock.fetch_add(16_000, Ordering::SeqCst);
+        let _ = ack_release.send(());
+
+        let err = waiter.await.unwrap().unwrap_err();
+        assert_eq!(err.code, ProxyErrorCode::ProxyRouteUnenforceable);
+        let row = ProxyState::new(&store)
+            .get_binding(&bid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            row.witness,
+            FirstRequestWitnessState::QuarantinedUnenforceable {
+                recoverable_attempt_timeout: true,
+                ..
+            }
+        ));
+        // Subsequent gate call MUST fail, never see a backdated Verified.
+        assert_eq!(
+            supervisor
+                .await_and_verify_first_request_witness(&client, &bid, started_at)
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyRouteUnenforceable
+        );
+
+        // Part B: If a new owner B wins during A's held-across-deadline ACK, releasing A's late
+        // ACK must fail for A and MUST NOT quarantine B!
+        let epoch2 = DaemonState::new(&store)
+            .advance_core_epoch(clock.load(Ordering::SeqCst) as i64)
+            .await
+            .unwrap();
+        let inst2 = new_proxy_opaque_id();
+        let mock2 = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst2.clone(),
+            clock.clone(),
+        ));
+        mock2.core_epoch.store(epoch2, Ordering::SeqCst);
+        let (ep2, shutdown2) = spawn_http_mock_server(mock2.clone()).await;
+        let client2 = make_client(&grant_id, &manifest_digest, ep2, epoch2, &clock);
+
+        let tok_b = new_proxy_route_token();
+        let w_b = sample_birth_witness(9301, "thr_r3_b");
+        let mut p_b = supervisor
+            .prepare_and_launch(
+                &client2,
+                LaunchProxyRouteParams {
+                    agent_id: "a_r3b".into(),
+                    session_id: "s_r3b".into(),
+                    runtime_id: "rt_r3b".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: Some(tok_b.clone()),
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bid_b = p_b.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p_b.guard, w_b.clone())
+            .await
+            .unwrap();
+
+        let (gate_a2, a2_entered, a2_release) = HoldGate::new(None);
+        *mock2.ack_gate.lock().unwrap() = Some(gate_a2);
+        *mock2.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: new_proxy_opaque_id(),
+            binding_id: bid_b.clone(),
+            native_instance_digest: native_birth_witness_digest(&w_b).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"r3-race"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        let started_b1 = clock.load(Ordering::SeqCst) as i64;
+        let sup_b1 = supervisor.clone();
+        let cl_b1 = client2.clone();
+        let bid_b1 = bid_b.clone();
+        let task_b1 = tokio::spawn(async move {
+            sup_b1
+                .await_and_verify_first_request_witness(&cl_b1, &bid_b1, started_b1)
+                .await
+        });
+        a2_entered.await.unwrap();
+
+        // Advance clock past A2's deadline, then have new owner B3 rebind and verify in-deadline!
+        clock.fetch_add(16_000, Ordering::SeqCst);
+        let epoch3 = DaemonState::new(&store)
+            .advance_core_epoch(clock.load(Ordering::SeqCst) as i64)
+            .await
+            .unwrap();
+        let inst3 = new_proxy_opaque_id();
+        let mock3 = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst3.clone(),
+            clock.clone(),
+        ));
+        mock3.core_epoch.store(epoch3, Ordering::SeqCst);
+        let (ep3, shutdown3) = spawn_http_mock_server(mock3.clone()).await;
+        let client3 = make_client(&grant_id, &manifest_digest, ep3, epoch3, &clock);
+        supervisor
+            .rebind_route(
+                &client3,
+                RebindProxyRouteParams {
+                    binding_id: bid_b.clone(),
+                    observed_witness: w_b.clone(),
+                    route_token: tok_b,
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+        let b3_wit = new_proxy_opaque_id();
+        *mock3.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: b3_wit.clone(),
+            binding_id: bid_b.clone(),
+            native_instance_digest: native_birth_witness_digest(&w_b).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"r3-winner"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        let started_b3 = clock.load(Ordering::SeqCst) as i64;
+        supervisor
+            .await_and_verify_first_request_witness(&client3, &bid_b, started_b3)
+            .await
+            .unwrap();
+
+        let _ = a2_release.send(());
+        assert!(task_b1.await.unwrap().is_err());
+
+        let winner_row = ProxyState::new(&store)
+            .get_binding(&bid_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner_row.control_claim.plugin_instance_id, inst3);
+        assert!(matches!(
+            winner_row.witness,
+            FirstRequestWitnessState::Verified {
+                ref operation_id, ..
+            } if operation_id == &b3_wit
+        ));
+
+        shutdown.cancel();
+        shutdown2.cancel();
+        shutdown3.cancel();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recoverable_witness_timeout_rebinds_and_recovers_with_fresh_witness() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let grant_id = new_proxy_opaque_id();
+        let manifest_digest = sha256_hex(b"manifest-r5");
+        let inst1 = new_proxy_opaque_id();
+        let clock = Arc::new(AtomicU64::new(1_700_000_300_000));
+        let (store, epoch1) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+        let mock1 = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst1.clone(),
+            clock.clone(),
+        ));
+        let (ep1, shutdown1) = spawn_http_mock_server(mock1.clone()).await;
+        let client1 = make_client(&grant_id, &manifest_digest, ep1, epoch1, &clock);
+        let supervisor = make_supervisor(store.clone(), &clock);
+
+        let tok = new_proxy_route_token();
+        let w = sample_birth_witness(9500, "thr_r5");
+        let mut p = supervisor
+            .prepare_and_launch(
+                &client1,
+                LaunchProxyRouteParams {
+                    agent_id: "a_r5".into(),
+                    session_id: "s_r5".into(),
+                    runtime_id: "rt_r5".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: Some(tok.clone()),
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bid = p.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p.guard, w.clone())
+            .await
+            .unwrap();
+
+        // Simulate Core/control outage across the 15s witness deadline -> recoverable quarantine.
+        let started_1 = clock.load(Ordering::SeqCst) as i64;
+        mock1.witness_clock_step_ms.store(5_500, Ordering::SeqCst);
+        let miss_err = supervisor
+            .await_and_verify_first_request_witness(&client1, &bid, started_1)
+            .await
+            .unwrap_err();
+        assert_eq!(miss_err.code, ProxyErrorCode::ProxyRouteUnenforceable);
+        mock1.witness_clock_step_ms.store(0, Ordering::SeqCst);
+
+        // New Core epoch + new plugin instance recovers exact same-native/same-token binding.
+        let epoch2 = DaemonState::new(&store)
+            .advance_core_epoch(clock.load(Ordering::SeqCst) as i64)
+            .await
+            .unwrap();
+        let inst2 = new_proxy_opaque_id();
+        let mock2 = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst2.clone(),
+            clock.clone(),
+        ));
+        mock2.core_epoch.store(epoch2, Ordering::SeqCst);
+        let (ep2, shutdown2) = spawn_http_mock_server(mock2.clone()).await;
+        let client2 = make_client(&grant_id, &manifest_digest, ep2, epoch2, &clock);
+
+        // Changed native witness MUST still be refused.
+        let mut bad_w = w.clone();
+        bad_w.start_time_ticks += 1;
+        assert_eq!(
+            supervisor
+                .rebind_route(
+                    &client2,
+                    RebindProxyRouteParams {
+                        binding_id: bid.clone(),
+                        observed_witness: bad_w,
+                        route_token: tok.clone(),
+                        incarnation: 1,
+                        harness: ProxyHarness::Codex,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyRouteUnenforceable
+        );
+
+        let rebound = supervisor
+            .rebind_route(
+                &client2,
+                RebindProxyRouteParams {
+                    binding_id: bid.clone(),
+                    observed_witness: w.clone(),
+                    route_token: tok.clone(),
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rebound.witness,
+            FirstRequestWitnessState::Pending {
+                activity_started_at_ms: None,
+                deadline_ms: None,
+            }
+        );
+        supervisor
+            .recover_lease_after_rebind(&client2, &bid)
+            .await
+            .unwrap();
+
+        // Fresh witness on recovered claim succeeds cleanly.
+        let fresh_wit = new_proxy_opaque_id();
+        *mock2.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: fresh_wit.clone(),
+            binding_id: bid.clone(),
+            native_instance_digest: native_birth_witness_digest(&w).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"r5-recovered"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        let verified = supervisor
+            .await_and_verify_first_request_witness(
+                &client2,
+                &bid,
+                clock.load(Ordering::SeqCst) as i64,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            verified.witness,
+            FirstRequestWitnessState::Verified {
+                ref operation_id, ..
+            } if operation_id == &fresh_wit
+        ));
+
+        // Permanent mismatch quarantine and terminal retirement stay unrecoverable.
+        supervisor
+            .quarantine_binding(
+                &bid,
+                "permanent configuration fault",
+                clock.load(Ordering::SeqCst) as i64,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .rebind_route(
+                    &client2,
+                    RebindProxyRouteParams {
+                        binding_id: bid.clone(),
+                        observed_witness: w.clone(),
+                        route_token: tok.clone(),
+                        incarnation: 1,
+                        harness: ProxyHarness::Codex,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyRouteUnenforceable
+        );
+
+        supervisor
+            .retire_route(&client2, &bid, ControlRetireReason::Exit)
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .rebind_route(
+                    &client2,
+                    RebindProxyRouteParams {
+                        binding_id: bid,
+                        observed_witness: w,
+                        route_token: tok,
+                        incarnation: 1,
+                        harness: ProxyHarness::Codex,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ProxyErrorCode::ProxyRouteUnenforceable
+        );
+
+        shutdown1.cancel();
+        shutdown2.cancel();
     })
     .await
     .unwrap();

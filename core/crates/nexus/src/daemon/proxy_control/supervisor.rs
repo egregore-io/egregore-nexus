@@ -20,11 +20,11 @@ use nexus_contracts::{
     ProxyTurnBoundaryEvent, SessionId,
 };
 use nexus_store::repos::proxy_state::{
-    FirstRequestWitnessState, LeaseStatus, ProxyGrantStatus, ProxyRouteBinding, ProxyState,
-    RebindProxyBinding, ReservationState, ReserveProxyBinding,
+    ExpectedControlClaim, FirstRequestWitnessState, LeaseStatus, ProxyGrantStatus,
+    ProxyRouteBinding, ProxyState, RebindProxyBinding, ReservationState, ReserveProxyBinding,
     DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS, DEFAULT_PROXY_LEASE_TTL_MS,
 };
-use nexus_store::repos::{CommandIntents, DaemonState};
+use nexus_store::repos::DaemonState;
 use nexus_store::Store;
 use tokio_util::sync::CancellationToken;
 
@@ -230,7 +230,7 @@ pub struct IssuedProxyRouteGuard {
     store: Arc<Store>,
     client: Arc<ControlClient>,
     binding_id: Option<String>,
-    ownership_revision: u64,
+    expected_claim: ExpectedControlClaim,
     clock: ControlClock,
 }
 
@@ -239,7 +239,10 @@ impl fmt::Debug for IssuedProxyRouteGuard {
         f.debug_struct("IssuedProxyRouteGuard")
             .field("armed", &self.binding_id.is_some())
             .field("binding_id", &self.binding_id)
-            .field("ownership_revision", &self.ownership_revision)
+            .field(
+                "ownership_revision",
+                &self.expected_claim.ownership_revision,
+            )
             .finish()
     }
 }
@@ -249,14 +252,14 @@ impl IssuedProxyRouteGuard {
         store: Arc<Store>,
         client: Arc<ControlClient>,
         binding_id: String,
-        ownership_revision: u64,
+        expected_claim: ExpectedControlClaim,
         clock: ControlClock,
     ) -> Self {
         Self {
             store,
             client,
             binding_id: Some(binding_id),
-            ownership_revision,
+            expected_claim,
             clock,
         }
     }
@@ -284,12 +287,12 @@ impl IssuedProxyRouteGuard {
             .client
             .retire(&RetireRequest {
                 binding_id: binding_id.clone(),
-                ownership_revision: self.ownership_revision,
+                ownership_revision: self.expected_claim.ownership_revision,
                 reason,
             })
             .await;
         let _ = ProxyState::new(&self.store)
-            .retire_binding(&binding_id, reason.as_str(), now_ms)
+            .retire_binding(&binding_id, &self.expected_claim, reason.as_str(), now_ms)
             .await;
     }
 }
@@ -301,7 +304,7 @@ impl Drop for IssuedProxyRouteGuard {
         };
         let store = self.store.clone();
         let client = self.client.clone();
-        let ownership_revision = self.ownership_revision;
+        let expected_claim = self.expected_claim.clone();
         let clock = self.clock.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -309,12 +312,17 @@ impl Drop for IssuedProxyRouteGuard {
                 let _ = client
                     .retire(&RetireRequest {
                         binding_id: binding_id.clone(),
-                        ownership_revision,
+                        ownership_revision: expected_claim.ownership_revision,
                         reason: ControlRetireReason::Crash,
                     })
                     .await;
                 let _ = ProxyState::new(&store)
-                    .retire_binding(&binding_id, ControlRetireReason::Crash.as_str(), now_ms)
+                    .retire_binding(
+                        &binding_id,
+                        &expected_claim,
+                        ControlRetireReason::Crash.as_str(),
+                        now_ms,
+                    )
                     .await;
             });
         } else {
@@ -512,7 +520,7 @@ impl ProxySupervisor {
             self.store.clone(),
             client.clone(),
             binding_id.clone(),
-            ownership_revision,
+            reserved.control_claim_fence(),
             self.clock.clone(),
         );
 
@@ -650,10 +658,13 @@ impl ProxySupervisor {
             ));
         }
 
+        let captured_claim = binding.control_claim_fence();
         if client.expected_instance_id().as_deref()
             != Some(binding.control_claim.plugin_instance_id.as_str())
         {
-            let _ = proxy_state.suspend_expired_lease(binding_id, now_ms).await;
+            let _ = proxy_state
+                .suspend_expired_lease(binding_id, &captured_claim, now_ms)
+                .await;
             return Err(ProxySupervisorError::expired(
                 "plugin instanceId mismatch; admissions suspended pending rebind",
             ));
@@ -662,7 +673,9 @@ impl ProxySupervisor {
         if binding.lease.status == LeaseStatus::SuspendedExpired
             || now_ms >= binding.lease.expires_at_ms
         {
-            let _ = proxy_state.suspend_expired_lease(binding_id, now_ms).await;
+            let _ = proxy_state
+                .suspend_expired_lease(binding_id, &captured_claim, now_ms)
+                .await;
             return Err(ProxySupervisorError::expired(
                 "proxy route lease expired; suspended pending renewal/rebind",
             ));
@@ -757,8 +770,9 @@ impl ProxySupervisor {
                     )
                 );
                 if should_suspend {
+                    let captured_claim = binding.control_claim_fence();
                     let _ = proxy_state
-                        .suspend_expired_lease(&binding.binding_id, now_ms)
+                        .suspend_expired_lease(&binding.binding_id, &captured_claim, now_ms)
                         .await;
                     return Err(ProxySupervisorError::expired(err.detail));
                 }
@@ -842,10 +856,13 @@ impl ProxySupervisor {
         }
         if matches!(
             binding.witness,
-            FirstRequestWitnessState::QuarantinedUnenforceable { .. }
+            FirstRequestWitnessState::QuarantinedUnenforceable {
+                recoverable_attempt_timeout: false,
+                ..
+            }
         ) {
             return Err(ProxySupervisorError::unenforceable(
-                "quarantined binding cannot be rebound",
+                "permanently quarantined binding cannot be rebound",
             ));
         }
         if params.harness.protocol() != binding.protocol
@@ -926,18 +943,19 @@ impl ProxySupervisor {
         Ok(acked)
     }
 
-    /// Terminally retire a binding on both the plugin and durable [`ProxyState`].
+    /// Terminally retire a binding on both the plugin and durable [`ProxyState`], fenced by the
+    /// captured ownership claim so a stale retire cannot retire a newer rebound owner.
     pub async fn retire_route(
         &self,
         client: &ControlClient,
         binding_id: &str,
         reason: ControlRetireReason,
     ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
-        let now_ms = self.now_i64();
         let proxy_state = ProxyState::new(&self.store);
         let binding = proxy_state.get_binding(binding_id).await?.ok_or_else(|| {
             ProxySupervisorError::unavailable(format!("binding {binding_id} not found"))
         })?;
+        let captured_claim = binding.control_claim_fence();
         if !matches!(
             binding.reservation,
             ReservationState::TerminallyRetired { .. }
@@ -945,13 +963,13 @@ impl ProxySupervisor {
             let _ = client
                 .retire(&RetireRequest {
                     binding_id: binding_id.to_string(),
-                    ownership_revision: binding.control_claim.ownership_revision,
+                    ownership_revision: captured_claim.ownership_revision,
                     reason,
                 })
                 .await;
         }
         let retired = proxy_state
-            .retire_binding(binding_id, reason.as_str(), now_ms)
+            .retire_binding(binding_id, &captured_claim, reason.as_str(), self.now_i64())
             .await?;
         self.staged_edit_intents
             .lock()
@@ -978,18 +996,6 @@ impl ProxySupervisor {
             ProxySupervisorError::unavailable(format!("binding {binding_id} not found"))
         })?;
 
-        if matches!(binding.witness, FirstRequestWitnessState::Verified { .. }) {
-            return Ok(binding);
-        }
-        if matches!(
-            binding.witness,
-            FirstRequestWitnessState::QuarantinedUnenforceable { .. }
-        ) {
-            return Err(ProxySupervisorError::unenforceable(
-                "binding already quarantined as unenforceable",
-            ));
-        }
-
         let grant = proxy_state
             .get_grant(&binding.grant_id)
             .await?
@@ -1000,19 +1006,6 @@ impl ProxySupervisor {
         {
             return Err(ProxySupervisorError::unenforceable(
                 "proxy grant inactive or manifest mismatch",
-            ));
-        }
-
-        let core_epoch = DaemonState::new(&self.store).current_core_epoch().await?;
-        if core_epoch == 0
-            || core_epoch != client.core_epoch()
-            || binding.control_claim.core_epoch != core_epoch
-            || !binding.control_claim.acked
-            || client.expected_instance_id().as_deref()
-                != Some(binding.control_claim.plugin_instance_id.as_str())
-        {
-            return Err(ProxySupervisorError::unavailable(
-                "binding lacks active current-instance control claim",
             ));
         }
 
@@ -1029,11 +1022,54 @@ impl ProxySupervisor {
                 ));
             }
         };
+
+        let core_epoch = DaemonState::new(&self.store).current_core_epoch().await?;
+        if core_epoch == 0
+            || core_epoch != client.core_epoch()
+            || binding.control_claim.core_epoch != core_epoch
+            || !binding.control_claim.acked
+            || client.expected_instance_id().as_deref()
+                != Some(binding.control_claim.plugin_instance_id.as_str())
+        {
+            return Err(ProxySupervisorError::unavailable(
+                "binding lacks active current-instance control claim",
+            ));
+        }
+
+        let pre_now = self.now_i64();
+        if !binding.lease.is_valid_at(pre_now) {
+            return Err(ProxySupervisorError::expired(
+                "proxy route lease expired; cannot admit witness verification",
+            ));
+        }
+
+        match &binding.witness {
+            FirstRequestWitnessState::Verified { .. } => {
+                binding
+                    .check_admission(&grant, core_epoch, pre_now)
+                    .map_err(|code| {
+                        ProxySupervisorError::new(
+                            code,
+                            "retained verified witness lacks current route admission",
+                        )
+                    })?;
+                return Ok(binding);
+            }
+            FirstRequestWitnessState::QuarantinedUnenforceable { .. } => {
+                return Err(ProxySupervisorError::unenforceable(
+                    "binding already quarantined as unenforceable",
+                ));
+            }
+            FirstRequestWitnessState::Pending { .. } => {}
+        }
+
         let expected_native_digest = native_birth_witness_digest(native_witness)?;
+        let captured_claim = binding.control_claim_fence();
 
         let armed = proxy_state
             .mark_first_request_activity_started(
                 binding_id,
+                &captured_claim,
                 activity_started_at_ms,
                 self.config.witness_deadline_ms,
             )
@@ -1043,17 +1079,44 @@ impl ProxySupervisor {
                 deadline_ms: Some(dl),
                 ..
             } => dl,
-            FirstRequestWitnessState::Verified { .. } => return Ok(armed),
+            FirstRequestWitnessState::Verified { .. } => {
+                let verify_now = self.now_i64();
+                let current_epoch = DaemonState::new(&self.store).current_core_epoch().await?;
+                let current_grant = proxy_state
+                    .get_grant(&armed.grant_id)
+                    .await?
+                    .ok_or_else(|| ProxySupervisorError::unenforceable("proxy grant missing"))?;
+                if current_epoch != client.core_epoch()
+                    || current_grant.manifest_digest != client.manifest_digest()
+                    || client.expected_instance_id().as_deref()
+                        != Some(armed.control_claim.plugin_instance_id.as_str())
+                {
+                    return Err(ProxySupervisorError::unavailable(
+                        "binding ownership changed before witness verification",
+                    ));
+                }
+                armed
+                    .check_admission(&current_grant, current_epoch, verify_now)
+                    .map_err(|code| {
+                        ProxySupervisorError::new(
+                            code,
+                            "verified witness lacks current route admission",
+                        )
+                    })?;
+                return Ok(armed);
+            }
             _ => activity_started_at_ms.saturating_add(self.config.witness_deadline_ms),
         };
 
         loop {
             let now_ms = self.now_i64();
             if now_ms > deadline_ms {
-                self.quarantine_binding(
+                self.quarantine_binding_for_claim(
                     binding_id,
+                    &captured_claim,
                     "first-request route witness absent before deadline",
                     now_ms,
+                    true,
                 )
                 .await?;
                 return Err(ProxySupervisorError::unenforceable(
@@ -1076,7 +1139,7 @@ impl ProxySupervisor {
                 Ok(resp) => resp,
                 Err(err) => {
                     let err_now = self.now_i64();
-                    let hard_mismatch = matches!(
+                    let permanent_mismatch = matches!(
                         err.kind,
                         ControlClientErrorKind::DescriptorMismatch
                             | ControlClientErrorKind::Refusal {
@@ -1085,11 +1148,13 @@ impl ProxySupervisor {
                                 ..
                             }
                     );
-                    if hard_mismatch || err_now > deadline_ms {
-                        self.quarantine_binding(
+                    if permanent_mismatch || err_now > deadline_ms {
+                        self.quarantine_binding_for_claim(
                             binding_id,
+                            &captured_claim,
                             &format!("first-request witness poll failed: {}", err.detail),
                             err_now,
+                            !permanent_mismatch,
                         )
                         .await?;
                         return Err(ProxySupervisorError::unenforceable(err.detail));
@@ -1102,10 +1167,12 @@ impl ProxySupervisor {
             let Some(witness) = next_resp.witness else {
                 let post_poll_now = self.now_i64();
                 if post_poll_now > deadline_ms {
-                    self.quarantine_binding(
+                    self.quarantine_binding_for_claim(
                         binding_id,
+                        &captured_claim,
                         "first-request route witness absent before deadline",
                         post_poll_now,
+                        true,
                     )
                     .await?;
                     return Err(ProxySupervisorError::unenforceable(
@@ -1125,10 +1192,12 @@ impl ProxySupervisor {
                 || !is_valid_opaque_id(&witness.request_id)
             {
                 let err_now = self.now_i64();
-                self.quarantine_binding(
+                self.quarantine_binding_for_claim(
                     binding_id,
+                    &captured_claim,
                     "first-request witness binding or nativeInstanceDigest mismatch",
                     err_now,
+                    false,
                 )
                 .await?;
                 return Err(ProxySupervisorError::unenforceable(
@@ -1136,39 +1205,101 @@ impl ProxySupervisor {
                 ));
             }
 
+            let pre_ack_now = self.now_i64();
+            if pre_ack_now > deadline_ms {
+                self.quarantine_binding_for_claim(
+                    binding_id,
+                    &captured_claim,
+                    "first-request route witness deadline expired before witness.ack",
+                    pre_ack_now,
+                    true,
+                )
+                .await?;
+                return Err(ProxySupervisorError::unenforceable(
+                    "first-request route witness deadline expired before witness.ack",
+                ));
+            }
+
             if let Err(err) = client
                 .witness_ack(&WitnessAckRequest {
                     binding_id: binding.binding_id.clone(),
                     witness_id: witness.witness_id.clone(),
-                    ownership_revision: binding.control_claim.ownership_revision,
+                    ownership_revision: captured_claim.ownership_revision,
                 })
                 .await
             {
                 let err_now = self.now_i64();
-                self.quarantine_binding(
+                let permanent_refusal = matches!(
+                    err.kind,
+                    ControlClientErrorKind::DescriptorMismatch
+                        | ControlClientErrorKind::Codec(_)
+                        | ControlClientErrorKind::Refusal {
+                            code: ProxyControlRefusalCode::ProxyRouteUnenforceable
+                                | ProxyControlRefusalCode::ProxyRouteRetired,
+                            ..
+                        }
+                );
+                self.quarantine_binding_for_claim(
                     binding_id,
+                    &captured_claim,
                     &format!("explicit witness.ack failed: {}", err.detail),
                     err_now,
+                    !permanent_refusal,
                 )
                 .await?;
                 return Err(ProxySupervisorError::unenforceable(err.detail));
             }
 
-            let record_ts = self.now_i64().min(deadline_ms);
-            let verified = proxy_state
+            let ack_now = self.now_i64();
+            if ack_now > deadline_ms {
+                self.quarantine_binding_for_claim(
+                    binding_id,
+                    &captured_claim,
+                    "first-request witness.ack completed after witness deadline",
+                    ack_now,
+                    true,
+                )
+                .await?;
+                return Err(ProxySupervisorError::unenforceable(
+                    "first-request witness.ack completed after witness deadline",
+                ));
+            }
+
+            let verified = match proxy_state
                 .record_first_request_witness(
                     binding_id,
-                    record_ts,
+                    &captured_claim,
+                    ack_now,
                     binding.protocol,
                     &witness.witness_id,
                 )
-                .await?;
+                .await
+            {
+                Ok(verified) => verified,
+                Err(err) => {
+                    let _ = self
+                        .quarantine_binding_for_claim(
+                            binding_id,
+                            &captured_claim,
+                            &format!("record first-request witness failed: {err}"),
+                            self.now_i64(),
+                            true,
+                        )
+                        .await;
+                    return Err(err.into());
+                }
+            };
+            if !verified.lease.is_valid_at(ack_now) {
+                return Err(ProxySupervisorError::expired(
+                    "proxy route lease expired while recording first-request witness",
+                ));
+            }
             return Ok(verified);
         }
     }
 
-    /// Quarantine `binding_id` as `ProxyRouteUnenforceable` and cancel all unapplied edit intents
-    /// without asserting any new OS process-kill authority.
+    /// Quarantine `binding_id` as `ProxyRouteUnenforceable` (permanent) and cancel all unapplied
+    /// edit intents for its current ownership claim without asserting OS process-kill authority.
     pub async fn quarantine_binding(
         &self,
         binding_id: &str,
@@ -1176,22 +1307,39 @@ impl ProxySupervisor {
         now_ms: i64,
     ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
         let proxy_state = ProxyState::new(&self.store);
-        let quarantined = proxy_state
-            .quarantine_unenforceable(binding_id, reason, now_ms)
+        let binding = proxy_state.get_binding(binding_id).await?.ok_or_else(|| {
+            ProxySupervisorError::unavailable(format!("binding {binding_id} not found"))
+        })?;
+        let captured_claim = binding.control_claim_fence();
+        self.quarantine_binding_for_claim(binding_id, &captured_claim, reason, now_ms, false)
+            .await
+    }
+
+    /// Atomically quarantine `binding_id` for `expected_claim` and cancel pending harness intents
+    /// targeting that binding inside one identity write transaction.
+    pub async fn quarantine_binding_for_claim(
+        &self,
+        binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
+        reason: &str,
+        now_ms: i64,
+        recoverable_attempt_timeout: bool,
+    ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
+        let proxy_state = ProxyState::new(&self.store);
+        let (quarantined, _cancelled) = proxy_state
+            .quarantine_unenforceable_and_cancel_intents(
+                binding_id,
+                expected_claim,
+                reason,
+                now_ms,
+                recoverable_attempt_timeout,
+            )
             .await?;
 
         self.staged_edit_intents
             .lock()
             .expect("staged_edit_intents mutex")
             .remove(binding_id);
-
-        let _ = CommandIntents::new(&self.store)
-            .cancel_pending_harness_intents_for_target(
-                &quarantined.agent_id.0,
-                &quarantined.session_id.0,
-                now_ms,
-            )
-            .await?;
 
         Ok(quarantined)
     }

@@ -2527,3 +2527,336 @@ async fn delegated_peer_thread_and_prompt_crash_recovery_survive_link_rename_wit
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn cancel_pending_harness_intents_for_target_resolves_exact_target_and_commits_independently()
+{
+    use nexus_common::NexusError;
+    use nexus_contracts::SessionId;
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "nexus-cancel-intents-r4-{}-{nonce}.db",
+        std::process::id()
+    ));
+
+    let store = Arc::new(Store::open(db_path.to_str().unwrap()).await.unwrap());
+    store.migrate().await.unwrap();
+
+    // Seed target agent "ada" (`a_ada`) and healthy peer "bob" (`a_bob`).
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "a_ada".into(),
+            project: "default".into(),
+            name: Some("ada".into()),
+            default_harness: Some("codex".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "a_bob".into(),
+            project: "default".into(),
+            name: Some("bob".into()),
+            default_harness: Some("codex".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed s_ada_1 (quarantined target), s_ada_sibling (explicit sibling), s_ada_repl (replacement
+    // active runtime for a_ada), and s_bob_1 (healthy target T).
+    for (sess, name, agent_id, created_at) in [
+        ("s_ada_1", "ada", "a_ada", 10),
+        ("s_ada_sibling", "ada-sibling", "a_ada", 15),
+        ("s_ada_repl", "ada-repl", "a_ada", 20),
+        ("s_bob_1", "bob", "a_bob", 25),
+    ] {
+        let sid = SessionId(sess.into());
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: sid.clone(),
+                name: Some(name.into()),
+                agent: Some("codex".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: None,
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&sid, agent_id)
+            .await
+            .unwrap();
+        // Keep created_at ordering deterministic for replacement fallback.
+        let _ = created_at;
+    }
+
+    // Active runtime on a_ada has already moved to replacement `s_ada_repl`, while `s_ada_1`
+    // is the quarantined session.
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: "s_ada_repl".into(),
+            agent_id: "a_ada".into(),
+            harness: "codex".into(),
+            cwd: None,
+            transport: None,
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: "s_bob_1".into(),
+            agent_id: "a_bob".into(),
+            harness: "codex".into(),
+            cwd: None,
+            transport: None,
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+    let repo = CommandIntents::new(&store);
+    let make_row = |cmd_id: &str,
+                    kind: &str,
+                    caller_sess: &str,
+                    caller_agent: Option<&str>,
+                    req: serde_json::Value,
+                    created_at: i64| NewCommandIntent {
+        command_id: cmd_id.into(),
+        kind: kind.into(),
+        project: "default".into(),
+        caller_name: "caller".into(),
+        caller_session_id: Some(caller_sess.into()),
+        caller_agent_id: caller_agent.map(str::to_string),
+        caller_runtime_id: Some(caller_sess.into()),
+        caller_client_key: None,
+        caller_principal_id: None,
+        caller_kind: Some("agent".into()),
+        caller_tier: None,
+        idempotency_key: None,
+        request_json: req.to_string(),
+        created_at,
+    };
+
+    // Negative 1: already-claimed prompt targeting s_ada_1 must NOT be cancelled.
+    repo.insert_pending(make_row(
+        "cmd_neg_claimed",
+        command_kinds::harness::PROMPT,
+        "s_operator",
+        None,
+        serde_json::json!({
+            "name": "ada",
+            "agentId": "a_ada",
+            "expectedSessionId": "s_ada_1",
+            "text": "already claimed"
+        }),
+        90,
+    ))
+    .await
+    .unwrap();
+    let claimed = repo
+        .claim_next_kind(95, 60_000, command_kinds::harness::PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.command_id, "cmd_neg_claimed");
+    assert_eq!(claimed.status, "claimed");
+
+    // Positive 1: name-only + expectedSessionId: s_ada_1 with different caller (operator).
+    repo.insert_pending(make_row(
+        "cmd_pos_name_expected",
+        command_kinds::harness::PROMPT,
+        "s_operator",
+        None,
+        serde_json::json!({
+            "name": "ada",
+            "expectedSessionId": "s_ada_1",
+            "text": "for s_ada_1 via name+expectedSessionId"
+        }),
+        100,
+    ))
+    .await
+    .unwrap();
+
+    // Positive 2: agentId + expectedSessionId: s_ada_1 (steer) with different caller.
+    repo.insert_pending(make_row(
+        "cmd_pos_steer_expected",
+        command_kinds::harness::STEER,
+        "s_operator",
+        None,
+        serde_json::json!({
+            "name": "ada",
+            "agentId": "a_ada",
+            "expectedSessionId": "s_ada_1",
+            "text": "steer s_ada_1"
+        }),
+        101,
+    ))
+    .await
+    .unwrap();
+
+    // Negative 2: S -> unrelated healthy T (caller is s_ada_1 / a_ada, target is bob / s_bob_1).
+    repo.insert_pending(make_row(
+        "cmd_neg_s_to_t",
+        command_kinds::harness::PROMPT,
+        "s_ada_1",
+        Some("a_ada"),
+        serde_json::json!({
+            "name": "bob",
+            "agentId": "a_bob",
+            "expectedSessionId": "s_bob_1",
+            "text": "from S to healthy T"
+        }),
+        104,
+    ))
+    .await
+    .unwrap();
+
+    // Negative 3: same agent a_ada, different explicit sibling session s_ada_sibling.
+    repo.insert_pending(make_row(
+        "cmd_neg_sibling",
+        command_kinds::harness::PROMPT,
+        "s_operator",
+        None,
+        serde_json::json!({
+            "name": "ada",
+            "agentId": "a_ada",
+            "expectedSessionId": "s_ada_sibling",
+            "text": "for sibling session"
+        }),
+        105,
+    ))
+    .await
+    .unwrap();
+
+    // Negative 4: replacement session (both explicit expectedSessionId and legacy agentId/name
+    // without expectedSessionId resolving to active runtime s_ada_repl).
+    repo.insert_pending(make_row(
+        "cmd_neg_repl_explicit",
+        command_kinds::harness::PROMPT,
+        "s_operator",
+        None,
+        serde_json::json!({
+            "name": "ada",
+            "agentId": "a_ada",
+            "expectedSessionId": "s_ada_repl",
+            "text": "explicit replacement"
+        }),
+        106,
+    ))
+    .await
+    .unwrap();
+    repo.insert_pending(make_row(
+        "cmd_neg_repl_legacy",
+        command_kinds::harness::PROMPT,
+        "s_operator",
+        None,
+        serde_json::json!({
+            "name": "ada",
+            "agentId": "a_ada",
+            "text": "legacy route goes to replacement active runtime"
+        }),
+        107,
+    ))
+    .await
+    .unwrap();
+
+    // Hold an unrelated explicit WriteTxn, launch cancellation concurrently, verify it waits
+    // (does not join the unrelated txn or signal completion before rollback), then roll back the
+    // unrelated txn and verify cancellation commits independently and survives DB reopen.
+    let completed_epoch = store.events().command_intent_completed().epoch();
+    let unrelated_txn = store
+        .begin_identity_write_txn("unrelated_owner_that_rolls_back")
+        .await
+        .unwrap();
+    let store_bg = store.clone();
+    let cancel_task = tokio::spawn(async move {
+        CommandIntents::new(&store_bg)
+            .cancel_pending_harness_intents_for_target("a_ada", "s_ada_1", 500)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !cancel_task.is_finished(),
+        "cancellation must wait on identity write gate instead of joining unrelated WriteTxn"
+    );
+    assert_eq!(
+        store.events().command_intent_completed().epoch(),
+        completed_epoch,
+        "cancellation must not signal completion before independent commit"
+    );
+
+    unrelated_txn
+        .rollback(&NexusError::Conflict("simulated unrelated rollback".into()))
+        .await
+        .unwrap();
+
+    let cancelled_count = cancel_task.await.unwrap().unwrap();
+    assert_eq!(cancelled_count, 2);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            store
+                .events()
+                .command_intent_completed()
+                .wait_after(completed_epoch),
+        )
+        .await
+        .is_ok(),
+        "cancellation must signal command_intent_completed after independent commit"
+    );
+
+    drop(store);
+
+    // Reopen the SQLite file to verify durability after the unrelated owner rolled back.
+    let reopened = Store::open(db_path.to_str().unwrap()).await.unwrap();
+    let reopened_repo = CommandIntents::new(&reopened);
+    for id in ["cmd_pos_name_expected", "cmd_pos_steer_expected"] {
+        let row = reopened_repo.get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, "cancelled", "{id} should persist cancelled");
+    }
+    assert_eq!(
+        reopened_repo
+            .get("cmd_neg_claimed")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "claimed"
+    );
+    for id in [
+        "cmd_neg_s_to_t",
+        "cmd_neg_sibling",
+        "cmd_neg_repl_explicit",
+        "cmd_neg_repl_legacy",
+    ] {
+        let row = reopened_repo.get(id).await.unwrap().unwrap();
+        assert_eq!(row.status, "pending", "{id} must remain pending");
+    }
+
+    drop(reopened);
+    let _ = std::fs::remove_file(&db_path);
+}

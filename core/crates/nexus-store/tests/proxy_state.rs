@@ -6,8 +6,8 @@ use nexus_contracts::{
 use nexus_store::daemon_store::DaemonStore;
 use nexus_store::repos::daemon_state::CORE_EPOCH_KEY;
 use nexus_store::repos::proxy_state::{
-    FirstRequestWitnessState, LeaseStatus, NewProxyGrant, ProxyGrantStatus, ProxyLedgerLimits,
-    ProxyState, RebindProxyBinding, ReservationState, ReserveProxyBinding,
+    ExpectedControlClaim, FirstRequestWitnessState, LeaseStatus, NewProxyGrant, ProxyGrantStatus,
+    ProxyLedgerLimits, ProxyState, RebindProxyBinding, ReservationState, ReserveProxyBinding,
     DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS, DEFAULT_PROXY_LEASE_TTL_MS,
 };
 use nexus_store::repos::DaemonState;
@@ -321,16 +321,29 @@ async fn orthogonal_axes_rebind_witness_preservation_expiry_and_terminal_retirem
         .is_ok());
 
     // Record first-request witness -> Verified.
+    let claim1 = proxy
+        .get_binding("live1")
+        .await
+        .unwrap()
+        .unwrap()
+        .control_claim_fence();
     proxy
         .mark_first_request_activity_started(
             "live1",
+            &claim1,
             205,
             DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
         )
         .await
         .unwrap();
     proxy
-        .record_first_request_witness("live1", 210, ProxyProtocol::OpenaiResponses, "op_1")
+        .record_first_request_witness(
+            "live1",
+            &claim1,
+            210,
+            ProxyProtocol::OpenaiResponses,
+            "op_1",
+        )
         .await
         .unwrap();
     let status = proxy
@@ -448,8 +461,14 @@ async fn orthogonal_axes_rebind_witness_preservation_expiry_and_terminal_retirem
     assert!(resumed.witness_verified);
 
     // Terminal retirement is irreversible.
+    let claim2 = proxy
+        .get_binding("live1")
+        .await
+        .unwrap()
+        .unwrap()
+        .control_claim_fence();
     proxy
-        .retire_binding("live1", "runtime exited", 70_100)
+        .retire_binding("live1", &claim2, "runtime exited", 70_100)
         .await
         .unwrap();
     assert!(proxy
@@ -532,8 +551,19 @@ async fn witness_deadline_quarantine_and_bounded_ledger_capacity() {
         .materialize_binding("b1", witness.clone(), 1_012)
         .await
         .unwrap();
+    let b1_claim = proxy
+        .get_binding("b1")
+        .await
+        .unwrap()
+        .unwrap()
+        .control_claim_fence();
     proxy
-        .mark_first_request_activity_started("b1", 1_020, DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS)
+        .mark_first_request_activity_started(
+            "b1",
+            &b1_claim,
+            1_020,
+            DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
+        )
         .await
         .unwrap();
 
@@ -562,7 +592,10 @@ async fn witness_deadline_quarantine_and_bounded_ledger_capacity() {
         .is_err());
 
     // Retire b1 and prune only retired entries older than cutoff; b2 remains intact.
-    proxy.retire_binding("b1", "stopped", 2_000).await.unwrap();
+    proxy
+        .retire_binding("b1", &b1_claim, "stopped", 2_000)
+        .await
+        .unwrap();
     assert_eq!(
         proxy
             .prune_terminally_retired_before(1_999, 2_100)
@@ -583,4 +616,428 @@ async fn witness_deadline_quarantine_and_bounded_ledger_capacity() {
         .await
         .unwrap();
     assert!(proxy.get_binding("b2").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn stale_captured_claim_fences_witness_quarantine_retire_and_suspend() {
+    let store = migrated().await;
+    let daemon = DaemonState::new(&store);
+    let epoch1 = daemon.advance_core_epoch(1_000).await.unwrap();
+    let proxy = ProxyState::new(&store);
+    proxy
+        .register_grant(
+            sample_grant("g1", "sha256:m1", "http://127.0.0.1:4100"),
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    let tok = new_proxy_route_token();
+    let witness = sample_witness(Some("thr_cas"));
+    proxy
+        .reserve_binding(
+            sample_reserve("b_cas", "g1", "sha256:m1", epoch1, &tok),
+            1_010,
+        )
+        .await
+        .unwrap();
+    let b1 = proxy
+        .acknowledge_control_claim("b_cas", epoch1, "inst_1", 1, 1_011)
+        .await
+        .unwrap();
+    proxy
+        .materialize_binding("b_cas", witness.clone(), 1_012)
+        .await
+        .unwrap();
+    let stale_claim_epoch1 = b1.control_claim_fence();
+
+    // Variant A: same-epoch, new plugin instance + new ownership_revision.
+    proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_cas".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: witness.clone(),
+                new_core_epoch: epoch1,
+                new_plugin_instance_id: "inst_2".to_string(),
+                new_ownership_revision: 2,
+            },
+            1_020,
+        )
+        .await
+        .unwrap();
+    let claim_rev2 = proxy
+        .acknowledge_control_claim("b_cas", epoch1, "inst_2", 2, 1_021)
+        .await
+        .unwrap()
+        .control_claim_fence();
+
+    // Stale claim (epoch1/inst_1/rev1) MUST be rejected on every async-fenced mutation.
+    assert!(proxy
+        .mark_first_request_activity_started(
+            "b_cas",
+            &stale_claim_epoch1,
+            1_022,
+            DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .record_first_request_witness(
+            "b_cas",
+            &stale_claim_epoch1,
+            1_023,
+            ProxyProtocol::OpenaiResponses,
+            "op_stale",
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .quarantine_unenforceable("b_cas", &stale_claim_epoch1, "stale err", 1_024, true)
+        .await
+        .is_err());
+    assert!(proxy
+        .suspend_expired_lease("b_cas", &stale_claim_epoch1, 1_025)
+        .await
+        .is_err());
+    assert!(proxy
+        .retire_binding("b_cas", &stale_claim_epoch1, "stale retire", 1_026)
+        .await
+        .is_err());
+
+    // Variant B: advance epoch (epoch1 -> epoch2) and rebind to rev3; stale rev2 is rejected.
+    let epoch2 = daemon.advance_core_epoch(1_030).await.unwrap();
+    proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_cas".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: witness,
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_3".to_string(),
+                new_ownership_revision: 3,
+            },
+            1_031,
+        )
+        .await
+        .unwrap();
+    let claim_rev3 = proxy
+        .acknowledge_control_claim("b_cas", epoch2, "inst_3", 3, 1_032)
+        .await
+        .unwrap()
+        .control_claim_fence();
+
+    assert!(proxy
+        .record_first_request_witness(
+            "b_cas",
+            &claim_rev2,
+            1_033,
+            ProxyProtocol::OpenaiResponses,
+            "op_stale_rev2",
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .retire_binding("b_cas", &claim_rev2, "stale rev2 retire", 1_034)
+        .await
+        .is_err());
+
+    // Matching current claim succeeds cleanly.
+    proxy
+        .mark_first_request_activity_started(
+            "b_cas",
+            &claim_rev3,
+            1_035,
+            DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
+        )
+        .await
+        .unwrap();
+    let verified = proxy
+        .record_first_request_witness(
+            "b_cas",
+            &claim_rev3,
+            1_036,
+            ProxyProtocol::OpenaiResponses,
+            "op_curr_rev3",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        verified.witness,
+        FirstRequestWitnessState::Verified {
+            observed_at_ms: 1_036,
+            ..
+        }
+    ));
+    let wrong_manifest_claim = ExpectedControlClaim {
+        manifest_digest: "sha256:other".to_string(),
+        ..claim_rev3.clone()
+    };
+    assert!(proxy
+        .retire_binding("b_cas", &wrong_manifest_claim, "wrong manifest", 1_037)
+        .await
+        .is_err());
+    let retired = proxy
+        .retire_binding("b_cas", &claim_rev3, "current retire", 1_038)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retired.reservation,
+        ReservationState::TerminallyRetired { .. }
+    ));
+}
+
+#[tokio::test]
+async fn recoverable_witness_timeout_rebinds_before_and_after_sweep_while_permanent_remains_refused(
+) {
+    let store = migrated().await;
+    let daemon = DaemonState::new(&store);
+    let epoch1 = daemon.advance_core_epoch(1_000).await.unwrap();
+    let proxy = ProxyState::new(&store);
+    proxy
+        .register_grant(
+            sample_grant("g1", "sha256:m1", "http://127.0.0.1:4100"),
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    // 1. Pre-sweep expired Pending deadline resets on exact same-native rebind so it can rearm.
+    let tok1 = new_proxy_route_token();
+    let w1 = sample_witness(Some("thr_pre_sweep"));
+    proxy
+        .reserve_binding(
+            sample_reserve("b_pre", "g1", "sha256:m1", epoch1, &tok1),
+            1_010,
+        )
+        .await
+        .unwrap();
+    let c1 = proxy
+        .acknowledge_control_claim("b_pre", epoch1, "inst_1", 1, 1_011)
+        .await
+        .unwrap()
+        .control_claim_fence();
+    proxy
+        .materialize_binding("b_pre", w1.clone(), 1_012)
+        .await
+        .unwrap();
+    proxy
+        .mark_first_request_activity_started("b_pre", &c1, 1_020, 5_000)
+        .await
+        .unwrap();
+
+    // Outage crosses 5s deadline (6_020) before sweep; old claim cannot record late witness.
+    assert!(proxy
+        .record_first_request_witness(
+            "b_pre",
+            &c1,
+            6_021,
+            ProxyProtocol::OpenaiResponses,
+            "op_late",
+        )
+        .await
+        .is_err());
+
+    let epoch2 = daemon.advance_core_epoch(7_000).await.unwrap();
+    let rebound_pre = proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_pre".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: w1.clone(),
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_2".to_string(),
+                new_ownership_revision: 2,
+            },
+            7_001,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rebound_pre.witness,
+        FirstRequestWitnessState::Pending {
+            activity_started_at_ms: None,
+            deadline_ms: None,
+        }
+    );
+    let c1_new = proxy
+        .acknowledge_control_claim("b_pre", epoch2, "inst_2", 2, 7_002)
+        .await
+        .unwrap()
+        .control_claim_fence();
+    proxy
+        .mark_first_request_activity_started("b_pre", &c1_new, 7_003, 5_000)
+        .await
+        .unwrap();
+    let v1 = proxy
+        .record_first_request_witness(
+            "b_pre",
+            &c1_new,
+            7_100,
+            ProxyProtocol::OpenaiResponses,
+            "op_fresh_1",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        v1.witness,
+        FirstRequestWitnessState::Verified { .. }
+    ));
+
+    // 2. Post-sweep recoverable quarantine allows exact same-native rebind + fresh witness, while
+    //    changed-native witness and permanent/retired bindings stay refused.
+    let tok2 = new_proxy_route_token();
+    let w2 = sample_witness(Some("thr_post_sweep"));
+    proxy
+        .reserve_binding(
+            sample_reserve("b_post", "g1", "sha256:m1", epoch2, &tok2),
+            8_000,
+        )
+        .await
+        .unwrap();
+    let c2 = proxy
+        .acknowledge_control_claim("b_post", epoch2, "inst_1", 1, 8_001)
+        .await
+        .unwrap()
+        .control_claim_fence();
+    proxy
+        .materialize_binding("b_post", w2.clone(), 8_002)
+        .await
+        .unwrap();
+    proxy
+        .mark_first_request_activity_started("b_post", &c2, 8_010, 5_000)
+        .await
+        .unwrap();
+    let swept = proxy.sweep_expired_witness_deadlines(13_011).await.unwrap();
+    assert_eq!(swept, vec!["b_post".to_string()]);
+    assert_eq!(
+        proxy
+            .check_binding_admission("b_post", 13_012)
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyRouteUnenforceable)
+    );
+
+    let epoch3 = daemon.advance_core_epoch(14_000).await.unwrap();
+    let mut wrong_w2 = w2.clone();
+    wrong_w2.pid += 1;
+    assert!(proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_post".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: wrong_w2,
+                new_core_epoch: epoch3,
+                new_plugin_instance_id: "inst_3".to_string(),
+                new_ownership_revision: 2,
+            },
+            14_001,
+        )
+        .await
+        .is_err());
+
+    let rebound_post = proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_post".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: w2.clone(),
+                new_core_epoch: epoch3,
+                new_plugin_instance_id: "inst_3".to_string(),
+                new_ownership_revision: 2,
+            },
+            14_002,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rebound_post.witness,
+        FirstRequestWitnessState::Pending {
+            activity_started_at_ms: None,
+            deadline_ms: None,
+        }
+    );
+    let c2_new = proxy
+        .acknowledge_control_claim("b_post", epoch3, "inst_3", 2, 14_003)
+        .await
+        .unwrap()
+        .control_claim_fence();
+    proxy
+        .mark_first_request_activity_started("b_post", &c2_new, 14_004, 5_000)
+        .await
+        .unwrap();
+    proxy
+        .record_first_request_witness(
+            "b_post",
+            &c2_new,
+            14_200,
+            ProxyProtocol::OpenaiResponses,
+            "op_fresh_2",
+        )
+        .await
+        .unwrap();
+
+    // 3. Permanent unenforceability (recoverable=false) and terminal retirement refuse rebind.
+    let tok3 = new_proxy_route_token();
+    let w3 = sample_witness(Some("thr_perm"));
+    proxy
+        .reserve_binding(
+            sample_reserve("b_perm", "g1", "sha256:m1", epoch3, &tok3),
+            15_000,
+        )
+        .await
+        .unwrap();
+    let c3 = proxy
+        .acknowledge_control_claim("b_perm", epoch3, "inst_1", 1, 15_001)
+        .await
+        .unwrap()
+        .control_claim_fence();
+    proxy
+        .materialize_binding("b_perm", w3.clone(), 15_002)
+        .await
+        .unwrap();
+    proxy
+        .quarantine_unenforceable("b_perm", &c3, "native instance mismatch", 15_003, false)
+        .await
+        .unwrap();
+    assert!(proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_perm".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: w3,
+                new_core_epoch: epoch3,
+                new_plugin_instance_id: "inst_4".to_string(),
+                new_ownership_revision: 2,
+            },
+            15_004,
+        )
+        .await
+        .is_err());
+
+    proxy
+        .retire_binding("b_post", &c2_new, "stopped", 15_010)
+        .await
+        .unwrap();
+    assert!(proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_post".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: w2,
+                new_core_epoch: epoch3,
+                new_plugin_instance_id: "inst_4".to_string(),
+                new_ownership_revision: 3,
+            },
+            15_011,
+        )
+        .await
+        .is_err());
 }

@@ -1090,7 +1090,8 @@ impl CodexBridge {
                 continue;
             }
             if let Some(mut server) = entry.take_server() {
-                let _ = tokio::time::timeout(Duration::from_secs(7), server.terminate_owner()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(7), server.terminate_owner()).await;
                 terminated += 1;
             }
         }
@@ -1146,6 +1147,19 @@ impl CodexBridge {
             }
         }
         count
+    }
+
+    /// Current bound proxy OpenAI base URL cached on the live handle, if any.
+    #[cfg(feature = "test-support")]
+    pub fn handle_proxy_openai_base_url(
+        &self,
+        session: &SessionId,
+    ) -> Option<nexus_common::RedactedProxyUrl> {
+        self.handles
+            .lock()
+            .unwrap()
+            .get(session)
+            .and_then(|h| h.proxy_openai_base_url.clone())
     }
 
     /// Start the app-server data plane for `session` and spawn a background discovery task.
@@ -1485,9 +1499,8 @@ impl CodexBridge {
             launch_args,
             memory_limits,
         } = options;
-        let approvals: Arc<dyn ApprovalHandler> = Arc::new(
-            BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()),
-        );
+        let approvals: Arc<dyn ApprovalHandler> =
+            Arc::new(BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()));
         let child_observer = self.child_observer.lock().unwrap().clone();
         super::proxy_qualify::qualify_codex_supervisor_opts(&opts)?;
         let requested_proxy_url = opts.proxy_openai_base_url.clone();
@@ -1615,6 +1628,7 @@ impl CodexBridge {
                         approvals,
                         policy,
                         thread_config.clone(),
+                        requested_proxy_url.clone(),
                         questions.clone(),
                         child_observer.clone(),
                         hook_records.clone(),
@@ -1638,6 +1652,7 @@ impl CodexBridge {
                             approvals,
                             policy,
                             thread_config.clone(),
+                            requested_proxy_url.clone(),
                             questions.clone(),
                             child_observer.clone(),
                             hook_records.clone(),
@@ -1661,6 +1676,7 @@ impl CodexBridge {
                             approvals,
                             policy,
                             thread_config.clone(),
+                            requested_proxy_url.clone(),
                             questions.clone(),
                             child_observer.clone(),
                             hook_records.clone(),
@@ -1775,7 +1791,7 @@ impl CodexBridge {
                         server,
                         forwarder: None,
                         thread_id: None,
-                        proxy_openai_base_url: requested_proxy_url,
+                        proxy_openai_base_url: requested_proxy_url.clone(),
                         socket: sock_path.clone(),
                     },
                 );
@@ -1815,6 +1831,7 @@ impl CodexBridge {
                 approvals,
                 policy,
                 thread_config.clone(),
+                requested_proxy_url,
                 questions.clone(),
                 child_observer.clone(),
                 hook_records,
@@ -1841,6 +1858,7 @@ impl CodexBridge {
                 approvals,
                 policy,
                 thread_config.clone(),
+                requested_proxy_url,
                 questions.clone(),
                 child_observer.clone(),
                 hook_records,
@@ -1868,6 +1886,7 @@ impl CodexBridge {
                 approvals,
                 policy,
                 thread_config,
+                requested_proxy_url,
                 questions.clone(),
                 child_observer,
                 hook_records,
@@ -1910,6 +1929,7 @@ async fn create_and_bind_thread(
     approvals: Arc<dyn ApprovalHandler>,
     policy: CodexPolicy,
     thread_config: ThreadLaunchConfig,
+    requested_proxy_url: Option<nexus_common::RedactedProxyUrl>,
     questions: Option<QuestionPort>,
     child_observer: Option<Arc<dyn CodexChildObserver>>,
     hook_records: Option<Arc<dyn HookRecordPort>>,
@@ -1983,6 +2003,7 @@ async fn create_and_bind_thread(
         previous.abort();
     }
     handle.thread_id = Some(thread_id.clone());
+    handle.proxy_openai_base_url = requested_proxy_url;
     drop(map);
     if let Some(callback) = on_thread_discovered {
         defer_thread_persistence(attempt, callback, thread_id.clone());
@@ -2008,6 +2029,7 @@ fn spawn_binding_task(
     approvals: Arc<dyn ApprovalHandler>,
     policy: CodexPolicy,
     thread_config: ThreadLaunchConfig,
+    requested_proxy_url: Option<nexus_common::RedactedProxyUrl>,
     questions: Option<QuestionPort>,
     child_observer: Option<Arc<dyn CodexChildObserver>>,
     hook_records: Option<Arc<dyn HookRecordPort>>,
@@ -2030,6 +2052,7 @@ fn spawn_binding_task(
             approvals,
             policy,
             thread_config,
+            requested_proxy_url,
             questions.clone(),
             child_observer,
             hook_records,
@@ -2062,6 +2085,7 @@ async fn bind_thread(
     approvals: Arc<dyn ApprovalHandler>,
     policy: CodexPolicy,
     thread_config: ThreadLaunchConfig,
+    requested_proxy_url: Option<nexus_common::RedactedProxyUrl>,
     questions: Option<QuestionPort>,
     child_observer: Option<Arc<dyn CodexChildObserver>>,
     hook_records: Option<Arc<dyn HookRecordPort>>,
@@ -2114,10 +2138,8 @@ async fn bind_thread(
         cwd = resume_cwd.as_deref().unwrap_or(""),
         "codex bridge: resuming thread for transport bind"
     );
-    let resume_timeout = adaptive_resume_timeout_for_rollout(
-        ADAPTIVE_RESUME_BASE_TIMEOUT,
-        rollout_path.as_deref(),
-    );
+    let resume_timeout =
+        adaptive_resume_timeout_for_rollout(ADAPTIVE_RESUME_BASE_TIMEOUT, rollout_path.as_deref());
     let before_resume = attempt.0.owner.native_revision();
     let resume = attempt
         .setup(client.thread_resume_with_config_timeout(
@@ -2189,6 +2211,7 @@ async fn bind_thread(
         }
         handle.forwarder = Some(forwarder);
         handle.thread_id = Some(thread_id.clone());
+        handle.proxy_openai_base_url = requested_proxy_url;
         // Binding is the final readiness publication. Once routing can observe this session,
         // the resume snapshot has seeded any in-progress turn and the sole forwarder is owned
         // by the live handle, so a recovered prompt cannot race the old native boundary.
@@ -2292,12 +2315,8 @@ fn recommended_revive_timeout_in(
     thread_id: &str,
     resume_codex_homes: &[PathBuf],
 ) -> Duration {
-    let rollout_path = locate_resume_rollout_readonly(
-        session_dir,
-        canonical_home,
-        resume_codex_homes,
-        thread_id,
-    );
+    let rollout_path =
+        locate_resume_rollout_readonly(session_dir, canonical_home, resume_codex_homes, thread_id);
     let rollout_bytes = rollout_path
         .as_deref()
         .and_then(|path| std::fs::metadata(path).ok())

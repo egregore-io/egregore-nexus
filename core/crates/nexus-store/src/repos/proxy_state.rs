@@ -25,6 +25,7 @@ use crate::repos::daemon_state::{
     current_core_epoch_in_txn, decode_json, get_raw_in_txn, write_json_in_txn,
 };
 use crate::repos::sessions::get_text;
+use crate::repos::CommandIntents;
 use crate::state::{Store, WriteTxn};
 
 /// `daemon_state` key holding the durable proxy grant registry.
@@ -124,6 +125,16 @@ pub struct ControlClaim {
     pub acked: bool,
 }
 
+/// Exact captured control-plane ownership claim required to fence async binding mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedControlClaim {
+    pub grant_id: String,
+    pub manifest_digest: String,
+    pub core_epoch: u64,
+    pub plugin_instance_id: String,
+    pub ownership_revision: u64,
+}
+
 /// Orthogonal renewable route lease status (expiry is recoverable, never terminal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +180,8 @@ pub enum FirstRequestWitnessState {
     QuarantinedUnenforceable {
         reason: String,
         quarantined_at_ms: i64,
+        #[serde(default)]
+        recoverable_attempt_timeout: bool,
     },
 }
 
@@ -204,6 +217,17 @@ pub struct ProxyAdmissionStatus {
 }
 
 impl ProxyRouteBinding {
+    /// Capture the exact current ownership claim tuple for fencing post-await mutations.
+    pub fn control_claim_fence(&self) -> ExpectedControlClaim {
+        ExpectedControlClaim {
+            grant_id: self.grant_id.clone(),
+            manifest_digest: self.manifest_digest.clone(),
+            core_epoch: self.control_claim.core_epoch,
+            plugin_instance_id: self.control_claim.plugin_instance_id.clone(),
+            ownership_revision: self.control_claim.ownership_revision,
+        }
+    }
+
     /// Evaluate whether this binding currently admits proxy-required traffic at `now_ms`.
     pub fn check_admission(
         &self,
@@ -724,7 +748,23 @@ impl<'a> ProxyState<'a> {
                         )));
                     }
                 };
-                ensure_not_quarantined(binding)?;
+                match &binding.witness {
+                    FirstRequestWitnessState::QuarantinedUnenforceable {
+                        recoverable_attempt_timeout: false,
+                        ..
+                    } => {
+                        return Err(NexusError::Conflict(format!(
+                            "proxy binding {} is permanently quarantined as unenforceable",
+                            req.binding_id
+                        )));
+                    }
+                    FirstRequestWitnessState::Pending { .. }
+                    | FirstRequestWitnessState::QuarantinedUnenforceable {
+                        recoverable_attempt_timeout: true,
+                        ..
+                    }
+                    | FirstRequestWitnessState::Verified { .. } => {}
+                }
                 if !existing_witness.matches_exact(&req.expected_witness) {
                     return Err(NexusError::Conflict(format!(
                         "physical NativeBirthWitness mismatch on rebind for binding {}",
@@ -749,6 +789,14 @@ impl<'a> ProxyState<'a> {
                         req.new_ownership_revision, binding.control_claim.ownership_revision
                     )));
                 }
+                // Reset unverified/recoverable-timeout witness state so the new owner gets a fresh
+                // witness attempt; preserve an already-Verified witness.
+                if !matches!(binding.witness, FirstRequestWitnessState::Verified { .. }) {
+                    binding.witness = FirstRequestWitnessState::Pending {
+                        activity_started_at_ms: None,
+                        deadline_ms: None,
+                    };
+                }
                 binding.control_claim = ControlClaim {
                     core_epoch: req.new_core_epoch,
                     plugin_instance_id: req.new_plugin_instance_id,
@@ -762,15 +810,18 @@ impl<'a> ProxyState<'a> {
         .await
     }
 
-    /// Suspend a binding's lease as expired (non-terminal; recoverable via rebind + renew).
+    /// Suspend a binding's lease as expired (non-terminal; recoverable via rebind + renew),
+    /// fenced by the captured [`ExpectedControlClaim`].
     pub async fn suspend_expired_lease(
         &self,
         binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
         now_ms: i64,
     ) -> Result<ProxyRouteBinding, NexusError> {
         self.mutate_state_tx("suspend_expired_proxy_lease", now_ms, |_, ledger| {
             let binding = find_binding_mut(ledger, binding_id)?;
             ensure_not_retired(binding)?;
+            ensure_exact_claim(binding, expected_claim)?;
             binding.lease.status = LeaseStatus::SuspendedExpired;
             binding.updated_at_ms = now_ms;
             Ok(binding.clone())
@@ -851,10 +902,12 @@ impl<'a> ProxyState<'a> {
         .await
     }
 
-    /// Arm the bounded first-request witness deadline once model activity starts.
+    /// Arm the bounded first-request witness deadline once model activity starts, fenced by the
+    /// captured current [`ExpectedControlClaim`].
     pub async fn mark_first_request_activity_started(
         &self,
         binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
         now_ms: i64,
         timeout_ms: i64,
     ) -> Result<ProxyRouteBinding, NexusError> {
@@ -864,44 +917,54 @@ impl<'a> ProxyState<'a> {
         let deadline = now_ms
             .checked_add(timeout_ms)
             .ok_or_else(|| NexusError::Invalid("witness deadline overflow".to_string()))?;
-        self.mutate_state_tx("mark_proxy_activity_started", now_ms, |grants, ledger| {
-            let binding = find_binding_mut(ledger, binding_id)?;
-            ensure_grant_active(grants, binding)?;
-            ensure_materialized(binding)?;
-            ensure_not_quarantined(binding)?;
-            if let FirstRequestWitnessState::Pending {
-                activity_started_at_ms,
-                deadline_ms,
-            } = &mut binding.witness
-            {
-                if activity_started_at_ms.is_none() {
-                    *activity_started_at_ms = Some(now_ms);
-                    *deadline_ms = Some(deadline);
-                    binding.updated_at_ms = now_ms;
+        self.mutate_state_with_epoch_tx(
+            "mark_proxy_activity_started",
+            now_ms,
+            |durable_epoch, grants, ledger| {
+                let binding = find_binding_mut(ledger, binding_id)?;
+                ensure_grant_active(grants, binding)?;
+                ensure_materialized(binding)?;
+                ensure_not_quarantined(binding)?;
+                ensure_exact_claim(binding, expected_claim)?;
+                ensure_current_acked_epoch(binding, durable_epoch)?;
+                if let FirstRequestWitnessState::Pending {
+                    activity_started_at_ms,
+                    deadline_ms,
+                } = &mut binding.witness
+                {
+                    if activity_started_at_ms.is_none() {
+                        *activity_started_at_ms = Some(now_ms);
+                        *deadline_ms = Some(deadline);
+                        binding.updated_at_ms = now_ms;
+                    }
                 }
-            }
-            Ok(binding.clone())
-        })
+                Ok(binding.clone())
+            },
+        )
         .await
     }
 
-    /// Record a positive first-request witness observed and acknowledged through plugin control.
+    /// Record a positive first-request witness observed and acknowledged through plugin control,
+    /// fenced inside the SQLite write transaction by the captured [`ExpectedControlClaim`].
     pub async fn record_first_request_witness(
         &self,
         binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
         observed_at_ms: i64,
         protocol: ProxyProtocol,
         operation_id: &str,
     ) -> Result<ProxyRouteBinding, NexusError> {
         validate_non_empty_field(operation_id, "operation_id")?;
-        self.mutate_state_tx(
+        self.mutate_state_with_epoch_tx(
             "record_proxy_first_request_witness",
             observed_at_ms,
-            |grants, ledger| {
+            |durable_epoch, grants, ledger| {
                 let binding = find_binding_mut(ledger, binding_id)?;
                 ensure_grant_active(grants, binding)?;
                 ensure_materialized(binding)?;
                 ensure_not_quarantined(binding)?;
+                ensure_exact_claim(binding, expected_claim)?;
+                ensure_current_acked_epoch(binding, durable_epoch)?;
                 if binding.protocol != protocol {
                     return Err(NexusError::Conflict(format!(
                         "first-request witness protocol {} does not match binding protocol {}",
@@ -944,26 +1007,89 @@ impl<'a> ProxyState<'a> {
         .await
     }
 
-    /// Quarantine a binding whose first-request proof failed or whose configuration became
-    /// unenforceable.
+    /// Quarantine a binding whose first-request proof failed or timed out, fenced inside the
+    /// SQLite write transaction by the captured [`ExpectedControlClaim`].
     pub async fn quarantine_unenforceable(
         &self,
         binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
         reason: &str,
         now_ms: i64,
+        recoverable_attempt_timeout: bool,
     ) -> Result<ProxyRouteBinding, NexusError> {
         validate_non_empty_field(reason, "quarantine reason")?;
         self.mutate_state_tx("quarantine_proxy_binding", now_ms, |_, ledger| {
             let binding = find_binding_mut(ledger, binding_id)?;
             ensure_not_retired(binding)?;
+            ensure_exact_claim(binding, expected_claim)?;
             binding.witness = FirstRequestWitnessState::QuarantinedUnenforceable {
                 reason: reason.to_string(),
                 quarantined_at_ms: now_ms,
+                recoverable_attempt_timeout,
             };
             binding.updated_at_ms = now_ms;
             Ok(binding.clone())
         })
         .await
+    }
+
+    /// Atomically quarantine `binding_id` (fenced by `expected_claim`) and cancel all pending
+    /// harness prompt/steer intents targeting that binding's `(agent_id, session_id)` inside the
+    /// same identity write transaction.
+    pub async fn quarantine_unenforceable_and_cancel_intents(
+        &self,
+        binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
+        reason: &str,
+        now_ms: i64,
+        recoverable_attempt_timeout: bool,
+    ) -> Result<(ProxyRouteBinding, u64), NexusError> {
+        validate_non_empty_field(reason, "quarantine reason")?;
+        let txn = self
+            .store
+            .begin_identity_write_txn("quarantine_proxy_binding_and_cancel_intents")
+            .await?;
+        let res: Result<(ProxyRouteBinding, u64), NexusError> = async {
+            let mut ledger: ProxyBindingLedger = load_json_in_txn(&txn, PROXY_BINDINGS_STATE_KEY)
+                .await?
+                .unwrap_or_default();
+            let updated_binding = {
+                let binding = find_binding_mut(&mut ledger, binding_id)?;
+                ensure_not_retired(binding)?;
+                ensure_exact_claim(binding, expected_claim)?;
+                binding.witness = FirstRequestWitnessState::QuarantinedUnenforceable {
+                    reason: reason.to_string(),
+                    quarantined_at_ms: now_ms,
+                    recoverable_attempt_timeout,
+                };
+                binding.updated_at_ms = now_ms;
+                binding.clone()
+            };
+            write_json_in_txn(&txn, PROXY_BINDINGS_STATE_KEY, &ledger, now_ms).await?;
+            let cancelled = CommandIntents::new(self.store)
+                .cancel_pending_harness_intents_for_target_in_txn(
+                    &txn,
+                    &updated_binding.agent_id.0,
+                    &updated_binding.session_id.0,
+                    now_ms,
+                )
+                .await?;
+            Ok((updated_binding, cancelled))
+        }
+        .await;
+        match res {
+            Ok((binding, cancelled)) => {
+                txn.commit().await?;
+                if cancelled > 0 {
+                    self.store.events().command_intent_completed().signal();
+                }
+                Ok((binding, cancelled))
+            }
+            Err(err) => {
+                let _ = txn.rollback(&err).await;
+                Err(err)
+            }
+        }
     }
 
     /// Quarantine any active pending-witness bindings whose 15-second witness deadline elapsed.
@@ -989,6 +1115,7 @@ impl<'a> ProxyState<'a> {
                         binding.witness = FirstRequestWitnessState::QuarantinedUnenforceable {
                             reason: "first-request route witness deadline expired".to_string(),
                             quarantined_at_ms: now_ms,
+                            recoverable_attempt_timeout: true,
                         };
                         binding.updated_at_ms = now_ms;
                         quarantined.push(binding.binding_id.clone());
@@ -1000,17 +1127,20 @@ impl<'a> ProxyState<'a> {
         .await
     }
 
-    /// Terminally retire a binding (runtime exit, stop, replacement, or grant revocation).
+    /// Terminally retire a binding (runtime exit, stop, or replacement), fenced inside the SQLite
+    /// write transaction by the captured [`ExpectedControlClaim`].
     /// Once retired, a binding can NEVER be materialized, rebound, or renewed.
     pub async fn retire_binding(
         &self,
         binding_id: &str,
+        expected_claim: &ExpectedControlClaim,
         reason: &str,
         now_ms: i64,
     ) -> Result<ProxyRouteBinding, NexusError> {
         validate_non_empty_field(reason, "retire reason")?;
         self.mutate_state_tx("retire_proxy_binding", now_ms, |_, ledger| {
             let binding = find_binding_mut(ledger, binding_id)?;
+            ensure_exact_claim(binding, expected_claim)?;
             if !matches!(
                 binding.reservation,
                 ReservationState::TerminallyRetired { .. }
@@ -1241,6 +1371,51 @@ fn ensure_not_quarantined(binding: &ProxyRouteBinding) -> Result<(), NexusError>
         return Err(NexusError::Conflict(format!(
             "proxy binding {} is quarantined as unenforceable",
             binding.binding_id
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_exact_claim(
+    binding: &ProxyRouteBinding,
+    expected: &ExpectedControlClaim,
+) -> Result<(), NexusError> {
+    if binding.grant_id != expected.grant_id
+        || binding.manifest_digest != expected.manifest_digest
+        || binding.control_claim.core_epoch != expected.core_epoch
+        || binding.control_claim.plugin_instance_id != expected.plugin_instance_id
+        || binding.control_claim.ownership_revision != expected.ownership_revision
+    {
+        return Err(NexusError::Conflict(format!(
+            "stale proxy control claim for binding {} (expected grant={}, epoch={}, instance={}, rev={}; current grant={}, epoch={}, instance={}, rev={})",
+            binding.binding_id,
+            expected.grant_id,
+            expected.core_epoch,
+            expected.plugin_instance_id,
+            expected.ownership_revision,
+            binding.grant_id,
+            binding.control_claim.core_epoch,
+            binding.control_claim.plugin_instance_id,
+            binding.control_claim.ownership_revision,
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_current_acked_epoch(
+    binding: &ProxyRouteBinding,
+    durable_epoch: u64,
+) -> Result<(), NexusError> {
+    if durable_epoch == 0
+        || binding.control_claim.core_epoch != durable_epoch
+        || !binding.control_claim.acked
+    {
+        return Err(NexusError::Conflict(format!(
+            "proxy binding {} lacks acknowledged current-epoch control claim (durable_epoch={}, claim_epoch={}, acked={})",
+            binding.binding_id,
+            durable_epoch,
+            binding.control_claim.core_epoch,
+            binding.control_claim.acked,
         )));
     }
     Ok(())
