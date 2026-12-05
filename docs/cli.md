@@ -341,6 +341,15 @@ sessions cannot update the operator installation. `--check` exits `0` when curre
 update is available, and nonzero on an error. Machine-readable output includes the install method,
 facets, service transitions, rollback result, and stable error code; it never includes credentials.
 
+When an update fails, the report keeps the first failed step as `error.cause`: a `stage`
+(`install`, `verify_installation`, `rewrite_services`, `restore_service`, or `verify_service`),
+the affected `service` when there is one, and a fixed `diagnostic`. The rollback outcome is reported
+separately; a failed rollback step appears as `rollback.failure` with the same shape and never
+replaces `error.cause`. The same fields appear in text output (on stderr), `--json`, and
+`update-receipt.json`. Diagnostics come from a fixed vocabulary; package-manager output, command
+error text, and environment values are never included. Exit codes, error codes, and the recovery
+command are unchanged.
+
 ## Agents and administration
 
 The `agents` group manages durable agent records, access grants, credentials, and runtime views:
