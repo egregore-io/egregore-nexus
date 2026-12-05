@@ -99,6 +99,9 @@ if (process.argv[2] === "missing-worker") {
   await gateway.closeGatewayStore().catch(() => undefined);
   console.log("BOUNDARY_RESULT " + JSON.stringify({ missingWorkerRefused: true }));
 } else {
+  // Establish the real Gateway schema before adding our SQL fixture table. A
+  // foreign non-empty database must still be refused by production migration.
+  const server = await gateway.createHeadlessGatewayServer();
   let db = await database();
   try {
     await db.call("execute", ["CREATE TABLE boundary_fixture (id INTEGER PRIMARY KEY, value TEXT UNIQUE)"]);
@@ -113,7 +116,6 @@ if (process.argv[2] === "missing-worker") {
     assert.deepEqual((await db.call("execute", ["SELECT value FROM boundary_fixture ORDER BY id"])).rows, [["seed"], ["retained"]]);
     await db.close(); db = undefined;
   } finally { if (db) await db.abort(); }
-  const server = await gateway.createHeadlessGatewayServer();
   try {
     await new Promise((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
     const origin = "http://127.0.0.1:" + server.address().port;
