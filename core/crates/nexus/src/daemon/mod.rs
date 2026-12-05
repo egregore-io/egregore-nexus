@@ -37,6 +37,7 @@ pub mod proc_workers;
 pub mod process_guard;
 pub mod process_ledger;
 pub mod prompt_timing;
+pub mod proxy_control;
 pub mod pty_reply_reader;
 pub mod pty_supervisor;
 pub mod pty_transport;

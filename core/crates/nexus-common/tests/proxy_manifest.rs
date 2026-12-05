@@ -71,40 +71,44 @@ fn model_listener_accepts_strict_loopback_and_rejects_remote_or_ambiguous_hosts(
 
 #[test]
 fn address_free_route_composer_validates_token_entropy_and_blocks_traversal() {
-    let hex_128 = "0123456789abcdef0123456789abcdef";
+    let hex_256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let claude =
-        compose_proxy_route_url("http://127.0.0.1:4100", hex_128, ProxyRouteSuffix::Claude)
+        compose_proxy_route_url("http://127.0.0.1:4100", hex_256, ProxyRouteSuffix::Claude)
             .unwrap();
     assert_eq!(
         claude.expose_url(),
-        format!("http://127.0.0.1:4100/a/{hex_128}/claude")
+        format!("http://127.0.0.1:4100/a/{hex_256}/claude")
     );
 
-    let b64_22 = "AbCdEfGhIjKlMnOpQrStUv";
-    let codex =
-        compose_proxy_route_url("http://[::1]:4200", b64_22, ProxyRouteSuffix::CodexV1).unwrap();
+    let generated = new_proxy_route_token();
+    assert_eq!(generated.len(), 64);
+    assert!(generated
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let codex = compose_proxy_route_url("http://[::1]:4200", &generated, ProxyRouteSuffix::CodexV1)
+        .unwrap();
     assert_eq!(
         codex.expose_url(),
-        format!("http://[::1]:4200/a/{b64_22}/codex/v1")
+        format!("http://[::1]:4200/a/{generated}/codex/v1")
     );
 
     assert_eq!(RedactedProxyUrl::parse(codex.expose_url()).unwrap(), codex);
-    assert!(
-        RedactedProxyUrl::parse("http://localhost:4200/a/AbCdEfGhIjKlMnOpQrStUv/claude").is_err()
-    );
+    assert!(RedactedProxyUrl::parse(&format!("http://localhost:4200/a/{hex_256}/claude")).is_err());
 
     for bad_token in [
         "",
         "short",
-        "0123456789abcdef0123456789abcde", // 31 hex chars (<128 bits)
-        "AbCdEfGhIjKlMnOpQrStU",           // 21 base64url chars (<128 bits)
-        "01234567890123456789012345678901234567", // 38 digits (<128 bits)
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // low diversity
-        "../0123456789abcdef0123456789abcdef",
-        "0123456789abcdef/0123456789abcdef",
-        "0123456789abcdef.0123456789abcdef",
-        "0123456789abcdef%2e0123456789abcdef",
-        "0123456789abcdef?x=123456789012345678",
+        "0123456789abcdef0123456789abcdef", // 32 hex chars (not 64)
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde", // 63 hex chars
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0", // 65 hex chars
+        "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", // uppercase hex
+        "pxt_0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab", // legacy prefix
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz01", // non-hex
+        "../0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab",
+        "0123456789abcdef/0123456789abcdef0123456789abcdef0123456789abcde",
+        "0123456789abcdef.0123456789abcdef0123456789abcdef0123456789abcde",
+        "0123456789abcdef%2e0123456789abcdef0123456789abcdef0123456789abc",
+        "0123456789abcdef?x=1234567890123456780123456789abcdef0123456789a",
     ] {
         assert!(
             validate_proxy_route_token(bad_token).is_err(),

@@ -155,6 +155,234 @@ impl FromStr for ProxyRouteSuffix {
     }
 }
 
+/// Closed v1 harnesses supported by the Nexus proxy contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyHarness {
+    Claude,
+    Codex,
+}
+
+impl ProxyHarness {
+    /// Canonical lowercase harness identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// Upstream protocol paired with this harness in v1.
+    pub const fn protocol(self) -> ProxyProtocol {
+        match self {
+            Self::Claude => ProxyProtocol::AnthropicMessages,
+            Self::Codex => ProxyProtocol::OpenaiResponses,
+        }
+    }
+
+    /// Address-free route suffix paired with this harness in v1.
+    pub const fn route_suffix(self) -> ProxyRouteSuffix {
+        match self {
+            Self::Claude => ProxyRouteSuffix::Claude,
+            Self::Codex => ProxyRouteSuffix::CodexV1,
+        }
+    }
+}
+
+impl fmt::Display for ProxyHarness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProxyHarness {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            other => Err(format!("unsupported proxy harness: {other:?}")),
+        }
+    }
+}
+
+/// Closed v1 control operations in `schemas/v1/protocol.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ProxyControlOperation {
+    #[serde(rename = "health")]
+    Health,
+    #[serde(rename = "launch")]
+    Launch,
+    #[serde(rename = "renew")]
+    Renew,
+    #[serde(rename = "rebind")]
+    Rebind,
+    #[serde(rename = "retire")]
+    Retire,
+    #[serde(rename = "witness.next")]
+    WitnessNext,
+    #[serde(rename = "witness.ack")]
+    WitnessAck,
+    #[serde(rename = "turn.boundary")]
+    TurnBoundary,
+}
+
+impl ProxyControlOperation {
+    /// Canonical operation name used in `POST /nexus/v1/<operation>` and MAC preimages.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::Launch => "launch",
+            Self::Renew => "renew",
+            Self::Rebind => "rebind",
+            Self::Retire => "retire",
+            Self::WitnessNext => "witness.next",
+            Self::WitnessAck => "witness.ack",
+            Self::TurnBoundary => "turn.boundary",
+        }
+    }
+
+    /// Canonical HTTP request path `/nexus/v1/<operation>`.
+    pub const fn http_path(self) -> &'static str {
+        match self {
+            Self::Health => "/nexus/v1/health",
+            Self::Launch => "/nexus/v1/launch",
+            Self::Renew => "/nexus/v1/renew",
+            Self::Rebind => "/nexus/v1/rebind",
+            Self::Retire => "/nexus/v1/retire",
+            Self::WitnessNext => "/nexus/v1/witness.next",
+            Self::WitnessAck => "/nexus/v1/witness.ack",
+            Self::TurnBoundary => "/nexus/v1/turn.boundary",
+        }
+    }
+}
+
+impl fmt::Display for ProxyControlOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProxyControlOperation {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "health" => Ok(Self::Health),
+            "launch" => Ok(Self::Launch),
+            "renew" => Ok(Self::Renew),
+            "rebind" => Ok(Self::Rebind),
+            "retire" => Ok(Self::Retire),
+            "witness.next" => Ok(Self::WitnessNext),
+            "witness.ack" => Ok(Self::WitnessAck),
+            "turn.boundary" => Ok(Self::TurnBoundary),
+            other => Err(format!("unsupported proxy control operation: {other:?}")),
+        }
+    }
+}
+
+/// Closed v1 wire refusal codes defined by `schemas/v1/protocol.json` (`$defs.refusalCode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyControlRefusalCode {
+    ProxyProtocolInvalid,
+    ProxyAuthFailed,
+    ProxyControlExpired,
+    ProxyReplay,
+    ProxyCapacity,
+    ProxyGrantUnknown,
+    ProxyManifestChanged,
+    ProxyInstanceChanged,
+    ProxyEpochStale,
+    ProxyBindingConflict,
+    ProxyRouteUnknown,
+    ProxyRouteRetired,
+    ProxyRouteExpired,
+    ProxyRouteUnenforceable,
+    ProxyWitnessPending,
+    ProxyUnavailable,
+}
+
+impl ProxyControlRefusalCode {
+    /// Canonical snake_case refusal code string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProxyProtocolInvalid => "proxy_protocol_invalid",
+            Self::ProxyAuthFailed => "proxy_auth_failed",
+            Self::ProxyControlExpired => "proxy_control_expired",
+            Self::ProxyReplay => "proxy_replay",
+            Self::ProxyCapacity => "proxy_capacity",
+            Self::ProxyGrantUnknown => "proxy_grant_unknown",
+            Self::ProxyManifestChanged => "proxy_manifest_changed",
+            Self::ProxyInstanceChanged => "proxy_instance_changed",
+            Self::ProxyEpochStale => "proxy_epoch_stale",
+            Self::ProxyBindingConflict => "proxy_binding_conflict",
+            Self::ProxyRouteUnknown => "proxy_route_unknown",
+            Self::ProxyRouteRetired => "proxy_route_retired",
+            Self::ProxyRouteExpired => "proxy_route_expired",
+            Self::ProxyRouteUnenforceable => "proxy_route_unenforceable",
+            Self::ProxyWitnessPending => "proxy_witness_pending",
+            Self::ProxyUnavailable => "proxy_unavailable",
+        }
+    }
+
+    /// Map a wire refusal code onto the canonical core admission error code.
+    pub const fn to_proxy_error_code(self) -> ProxyErrorCode {
+        match self {
+            Self::ProxyRouteExpired | Self::ProxyControlExpired => {
+                ProxyErrorCode::ProxyRouteExpired
+            }
+            Self::ProxyRouteUnenforceable
+            | Self::ProxyGrantUnknown
+            | Self::ProxyManifestChanged
+            | Self::ProxyRouteRetired => ProxyErrorCode::ProxyRouteUnenforceable,
+            Self::ProxyProtocolInvalid
+            | Self::ProxyAuthFailed
+            | Self::ProxyReplay
+            | Self::ProxyCapacity
+            | Self::ProxyInstanceChanged
+            | Self::ProxyEpochStale
+            | Self::ProxyBindingConflict
+            | Self::ProxyRouteUnknown
+            | Self::ProxyWitnessPending
+            | Self::ProxyUnavailable => ProxyErrorCode::ProxyUnavailable,
+        }
+    }
+}
+
+impl fmt::Display for ProxyControlRefusalCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProxyControlRefusalCode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "proxy_protocol_invalid" => Ok(Self::ProxyProtocolInvalid),
+            "proxy_auth_failed" => Ok(Self::ProxyAuthFailed),
+            "proxy_control_expired" => Ok(Self::ProxyControlExpired),
+            "proxy_replay" => Ok(Self::ProxyReplay),
+            "proxy_capacity" => Ok(Self::ProxyCapacity),
+            "proxy_grant_unknown" => Ok(Self::ProxyGrantUnknown),
+            "proxy_manifest_changed" => Ok(Self::ProxyManifestChanged),
+            "proxy_instance_changed" => Ok(Self::ProxyInstanceChanged),
+            "proxy_epoch_stale" => Ok(Self::ProxyEpochStale),
+            "proxy_binding_conflict" => Ok(Self::ProxyBindingConflict),
+            "proxy_route_unknown" => Ok(Self::ProxyRouteUnknown),
+            "proxy_route_retired" => Ok(Self::ProxyRouteRetired),
+            "proxy_route_expired" => Ok(Self::ProxyRouteExpired),
+            "proxy_route_unenforceable" => Ok(Self::ProxyRouteUnenforceable),
+            "proxy_witness_pending" => Ok(Self::ProxyWitnessPending),
+            "proxy_unavailable" => Ok(Self::ProxyUnavailable),
+            other => Err(format!("unsupported proxy refusal code: {other:?}")),
+        }
+    }
+}
+
 /// Canonical proxy error codes surfaced by core and harness qualification seams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,15 +422,13 @@ impl FromStr for ProxyErrorCode {
     }
 }
 
-/// Authoritative native turn-lifecycle phase emitted by core.
+/// Authoritative native turn-lifecycle phase emitted by core (`schemas/v1/protocol.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyTurnPhase {
     Started,
     Completed,
     Interrupted,
-    Failed,
-    Idle,
 }
 
 impl ProxyTurnPhase {
@@ -212,8 +438,6 @@ impl ProxyTurnPhase {
             Self::Started => "started",
             Self::Completed => "completed",
             Self::Interrupted => "interrupted",
-            Self::Failed => "failed",
-            Self::Idle => "idle",
         }
     }
 }
@@ -232,8 +456,6 @@ impl FromStr for ProxyTurnPhase {
             "started" => Ok(Self::Started),
             "completed" => Ok(Self::Completed),
             "interrupted" => Ok(Self::Interrupted),
-            "failed" => Ok(Self::Failed),
-            "idle" => Ok(Self::Idle),
             other => Err(format!("unsupported proxy turn phase: {other:?}")),
         }
     }

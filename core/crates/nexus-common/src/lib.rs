@@ -67,11 +67,11 @@ pub use provenance::{
     render_injected_turn_for, render_nexus, OutboundMsg, OutboundTarget,
 };
 pub use proxy::{
-    compose_proxy_route_url, is_valid_proxy_model_listener, new_proxy_route_token,
-    proxy_control_secret_path, read_proxy_control_secret, sha256_hex, validate_proxy_id_segment,
-    validate_proxy_model_listener, validate_proxy_route_token, validate_proxy_v1_capabilities,
-    validate_proxy_v1_descriptor, validate_proxy_v1_protocols, write_proxy_control_secret,
-    ProxyCapability, RedactedProxyUrl, RedactedSecret, PROXY_CONTROL_SECRET_FILE,
-    PROXY_PLUGINS_SUBDIR, PROXY_V1_CAPABILITIES, PROXY_V1_PROTOCOLS,
+    compose_proxy_route_url, is_valid_proxy_model_listener, new_proxy_opaque_id,
+    new_proxy_route_token, proxy_control_secret_path, read_proxy_control_secret, sha256_hex,
+    validate_proxy_id_segment, validate_proxy_model_listener, validate_proxy_route_token,
+    validate_proxy_v1_capabilities, validate_proxy_v1_descriptor, validate_proxy_v1_protocols,
+    write_proxy_control_secret, ProxyCapability, RedactedProxyUrl, RedactedSecret,
+    PROXY_CONTROL_SECRET_FILE, PROXY_PLUGINS_SUBDIR, PROXY_V1_CAPABILITIES, PROXY_V1_PROTOCOLS,
 };
 pub use time::now;

@@ -230,6 +230,7 @@ pub use agents::{
     MAX_RUNTIME_SUPERVISION_REVISION,
 };
 pub use proxy::{
-    NativeBirthWitness, PluginInterfaceVersion, ProxyErrorCode, ProxyProtocol, ProxyRouteSuffix,
-    ProxyTurnBoundaryEvent, ProxyTurnPhase,
+    NativeBirthWitness, PluginInterfaceVersion, ProxyControlOperation, ProxyControlRefusalCode,
+    ProxyErrorCode, ProxyHarness, ProxyProtocol, ProxyRouteSuffix, ProxyTurnBoundaryEvent,
+    ProxyTurnPhase,
 };

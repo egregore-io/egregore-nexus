@@ -793,6 +793,7 @@ dependencies = [
  "egregore-nexus-notify",
  "figment",
  "futures",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -1394,6 +1394,40 @@ impl<'a> CommandIntents<'a> {
         Ok(updated > 0)
     }
 
+    /// Cancel all still-pending harness prompt/steer intents targeting `agent_id` or `session_id`
+    /// without racing already-claimed rows (used when a proxy route binding is quarantined).
+    pub async fn cancel_pending_harness_intents_for_target(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        now: i64,
+    ) -> Result<u64, NexusError> {
+        let updated = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE command_intents SET status = 'cancelled', revision = revision + 1, \
+                 completed_at = ?3, lease_until = NULL \
+                 WHERE status = 'pending' AND kind IN (?4, ?5) \
+                   AND (json_extract(request_json, '$.agentId') = ?1 \
+                     OR json_extract(request_json, '$.sessionId') = ?2 \
+                     OR caller_session_id = ?2)",
+                params![
+                    agent_id,
+                    session_id,
+                    now,
+                    crate::command_kinds::harness::PROMPT,
+                    crate::command_kinds::harness::STEER,
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        if updated > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(updated)
+    }
+
     /// Mark a command done only if the same claim is still current.
     ///
     /// Command leases make daemon restarts safe by allowing another worker to reclaim expired rows.

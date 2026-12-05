@@ -217,67 +217,30 @@ pub fn is_valid_proxy_model_listener(listener: &str) -> bool {
     validate_proxy_model_listener(listener).is_ok()
 }
 
-/// Generate a fresh high-entropy proxy route token (`pxt_` + 64 hex chars, 244 random bits).
+/// Generate a fresh 128-bit opaque control identifier (32 lowercase hex chars per `schemas/v1/protocol.json`).
+pub fn new_proxy_opaque_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Generate a fresh 256-bit proxy route token (64 lowercase hex chars per `schemas/v1/protocol.json`).
 pub fn new_proxy_route_token() -> String {
     format!(
-        "pxt_{}{}",
+        "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
 }
 
-/// Validate a proxy route token for safe URL path-segment encoding and >=128-bit entropy floor.
+/// Validate a proxy route token: exact 64 lowercase hex chars (`^[0-9a-f]{64}$` per
+/// `schemas/v1/protocol.json` `$defs.digest`).
 pub fn validate_proxy_route_token(token: &str) -> Result<(), NexusError> {
-    if token.is_empty() || token.len() > 256 {
-        return Err(NexusError::Invalid(
-            "proxy route_token must be between 1 and 256 bytes".to_string(),
-        ));
-    }
-    if !token
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
         return Err(NexusError::Invalid(
-            "proxy route_token must contain only [A-Za-z0-9_-] to prevent path traversal or URL smuggling"
-                .to_string(),
-        ));
-    }
-    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
-    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
-    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
-    let has_punct = token.bytes().any(|b| b == b'-' || b == b'_');
-    let all_hex = token.bytes().all(|b| b.is_ascii_hexdigit());
-
-    let min_len = if !has_upper && !has_lower && !has_punct && has_digit {
-        // Digits only (~3.32 bits/char -> >= 39 chars for 128 bits).
-        39
-    } else if all_hex {
-        // Hex (4 bits/char -> >= 32 chars for 128 bits).
-        32
-    } else if !has_punct && !(has_upper && has_lower) {
-        // Single-case alphanumeric (<= 36 symbols, ~5.17 bits/char -> >= 25 chars).
-        25
-    } else {
-        // Mixed-case / URL-safe base64 (~6 bits/char -> >= 22 chars for 128 bits).
-        22
-    };
-    if token.len() < min_len {
-        return Err(NexusError::Invalid(format!(
-            "proxy route_token does not meet >=128-bit entropy length floor (got {} chars, need >= {min_len})",
-            token.len()
-        )));
-    }
-    let mut distinct = [false; 256];
-    let mut distinct_count = 0usize;
-    for &b in token.as_bytes() {
-        if !distinct[b as usize] {
-            distinct[b as usize] = true;
-            distinct_count += 1;
-        }
-    }
-    if distinct_count < 4 {
-        return Err(NexusError::Invalid(
-            "proxy route_token has insufficient character diversity".to_string(),
+            "proxy route_token must be exactly 64 lowercase hex chars (^[0-9a-f]{64}$)".to_string(),
         ));
     }
     Ok(())
