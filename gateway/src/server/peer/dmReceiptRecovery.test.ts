@@ -1,9 +1,11 @@
 // @vitest-environment node
-import { describe, expect, it, vi } from "vitest";
+import { performance } from "node:perf_hooks";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PeerLinkError, type PeerLinkManager } from "./manager";
 import { sendDmWithReceiptRecovery } from "./dmReceiptRecovery";
 
 describe("durable DM receipt recovery", () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
   function fixture() {
     const call = vi.fn<PeerLinkManager["callRpcForGeneration"]>();
     const ready = vi.fn<PeerLinkManager["waitForPeerReady"]>().mockResolvedValue(true);
@@ -27,7 +29,7 @@ describe("durable DM receipt recovery", () => {
     expect(f.call).toHaveBeenCalledTimes(2);
     expect(f.call.mock.calls[0]!.slice(0, 4)).toEqual(f.call.mock.calls[1]!.slice(0, 4));
     expect(f.call.mock.calls[1]![3]).toEqual({ deliveryId: "original", toAgentId: "agent-exact", body: "original body" });
-    expect(f.current).toHaveBeenCalledTimes(3);
+    expect(f.current).toHaveBeenCalledTimes(2);
   });
 
   it("does not retry an initial definitive application refusal", async () => {
@@ -72,5 +74,49 @@ describe("durable DM receipt recovery", () => {
       .mockRejectedValueOnce(new PeerLinkError("dm_target_not_found", "recipient replaced", 404));
     await expect(other.send()).rejects.toMatchObject({ code: "peer_delivery_uncertain" });
     expect(other.call).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["held", "never"])("bounds a %s final authority lookup without a late send", async mode => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const f = fixture();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    f.current.mockResolvedValueOnce(undefined).mockImplementationOnce(() => held);
+    f.call.mockRejectedValueOnce(new PeerLinkError("peer_unreachable", "replaced", 503));
+    const outcome = f.send().then(value => ({ value, error: undefined }), error => ({ value: undefined, error }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.current).toHaveBeenCalledTimes(2);
+    now = 5001;
+    await vi.advanceTimersByTimeAsync(5001);
+    expect((await outcome).error).toMatchObject({ code: "peer_delivery_uncertain" });
+    if (mode === "held") { release(); await vi.advanceTimersByTimeAsync(0); }
+    expect(f.call).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks the deadline synchronously after the final authority lookup, before RPC transmission", async () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const f = fixture();
+    f.current.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => { now = 5001; });
+    f.call.mockRejectedValueOnce(new PeerLinkError("peer_timeout", "timeout", 504));
+    await expect(f.send()).rejects.toMatchObject({ code: "peer_delivery_uncertain" });
+    expect(f.call).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds a never-returning readiness wait under the same recovery deadline", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const f = fixture();
+    f.call.mockRejectedValueOnce(new PeerLinkError("peer_timeout", "timeout", 504));
+    f.ready.mockImplementationOnce(() => new Promise<boolean>(() => {}));
+    const outcome = f.send().catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    now = 5001;
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await outcome).toMatchObject({ code: "peer_delivery_uncertain" });
+    expect(f.call).toHaveBeenCalledTimes(1);
   });
 });
