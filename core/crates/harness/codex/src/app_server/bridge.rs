@@ -1480,9 +1480,46 @@ impl CodexBridge {
     pub async fn launch_with_options(
         &self,
         session: SessionId,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+    ) -> Result<PathBuf, CodexRpcError> {
+        self.launch_with_options_inner(
+            session,
+            opts,
+            events,
+            options,
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn launch_with_options_paused_prequalification_for_test(
+        &self,
+        session: SessionId,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<PathBuf, CodexRpcError> {
+        self.launch_with_options_inner(session, opts, events, options, Some((entered, release)))
+            .await
+    }
+
+    async fn launch_with_options_inner(
+        &self,
+        session: SessionId,
         mut opts: SupervisorOpts,
         events: Arc<dyn EventSink>,
         options: BridgeLaunchOptions,
+        #[cfg(feature = "test-support")] pre_qualification_pause: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
     ) -> Result<PathBuf, CodexRpcError> {
         let BridgeLaunchOptions {
             model_reporting,
@@ -1542,25 +1579,16 @@ impl CodexBridge {
                 handles.get(&session).map(|h| {
                     (
                         h.socket.clone(),
-                        h.thread_id.clone(),
                         h.server.process_ledger().map(|ids| ids.os_pid),
                         h.identity.clone(),
                         h.server.codex_home(),
                         h.server.is_shared(),
-                        h.proxy_openai_base_url.clone(),
                     )
                 })
             }
         };
-        if let Some((
-            sock_path,
-            thread_id,
-            known_pid,
-            identity,
-            existing_home,
-            existing_shared,
-            existing_proxy_url,
-        )) = existing_handle
+        if let Some((sock_path, known_pid, identity, existing_home, existing_shared)) =
+            existing_handle
         {
             if (shared_mode || existing_shared) && !codex_homes_match(&existing_home, &home) {
                 return Err(CodexRpcError::Connect(format!(
@@ -1569,39 +1597,36 @@ impl CodexBridge {
                     existing_home.display()
                 )));
             }
-            {
+            #[cfg(feature = "test-support")]
+            if let Some((entered, release)) = pre_qualification_pause {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            let (desired_thread_id, attempt) = {
                 let handles = self.handles.lock().unwrap();
-                if !handles
+                let Some(handle) = handles
                     .get(&session)
-                    .is_some_and(|handle| Arc::ptr_eq(&handle.identity, &identity))
-                {
+                    .filter(|handle| Arc::ptr_eq(&handle.identity, &identity))
+                else {
                     return Err(stale_binding());
-                }
+                };
                 match known_pid {
                     Some(pid) => self.transport.mark_live_with_pid(session.clone(), pid),
                     None => self.transport.mark_live(session.clone()),
                 }
-            }
-            let desired_thread_id = known_thread_id.clone().or(thread_id);
-            let bound_thread_id = self.transport.bound_thread_id(&session);
-            super::proxy_qualify::ensure_codex_loaded_thread_proxy_route_unchanged(
-                bound_thread_id.as_deref(),
-                existing_proxy_url.as_ref(),
-                requested_proxy_url.as_ref(),
-            )?;
-            let needs_bind = match desired_thread_id.as_deref() {
-                Some(thread_id) => bound_thread_id.as_deref() != Some(thread_id),
-                None => bound_thread_id.is_none(),
-            };
-            if needs_bind {
-                let attempt = {
-                    let handles = self.handles.lock().unwrap();
-                    if !handles
-                        .get(&session)
-                        .is_some_and(|handle| Arc::ptr_eq(&handle.identity, &identity))
-                    {
-                        return Err(stale_binding());
-                    }
+                let bound_thread_id = self.transport.bound_thread_id(&session);
+                super::proxy_qualify::ensure_codex_loaded_thread_proxy_route_unchanged(
+                    bound_thread_id.as_deref(),
+                    handle.proxy_openai_base_url.as_ref(),
+                    requested_proxy_url.as_ref(),
+                )?;
+                let desired_thread_id =
+                    known_thread_id.clone().or_else(|| handle.thread_id.clone());
+                let needs_bind = match desired_thread_id.as_deref() {
+                    Some(thread_id) => bound_thread_id.as_deref() != Some(thread_id),
+                    None => bound_thread_id.is_none(),
+                };
+                let attempt = needs_bind.then(|| {
                     BindingAttempt::new(
                         self.transport(),
                         session.clone(),
@@ -1610,7 +1635,10 @@ impl CodexBridge {
                         self.lifecycle(&session),
                         model_reporting.clone(),
                     )
-                };
+                });
+                (desired_thread_id, attempt)
+            };
+            if let Some(attempt) = attempt {
                 let lifecycle_guard = attempt.enter().await?;
                 if create_thread_if_missing && desired_thread_id.is_none() {
                     create_and_bind_thread(
@@ -1683,15 +1711,36 @@ impl CodexBridge {
                         );
                     }
                 }
-            }
-            if !self
-                .handles
-                .lock()
-                .unwrap()
-                .get(&session)
-                .is_some_and(|handle| Arc::ptr_eq(&handle.identity, &identity))
-            {
-                return Err(stale_binding());
+                if !self
+                    .handles
+                    .lock()
+                    .unwrap()
+                    .get(&session)
+                    .is_some_and(|handle| Arc::ptr_eq(&handle.identity, &identity))
+                {
+                    return Err(stale_binding());
+                }
+            } else {
+                let handles = self.handles.lock().unwrap();
+                let Some(handle) = handles
+                    .get(&session)
+                    .filter(|handle| Arc::ptr_eq(&handle.identity, &identity))
+                else {
+                    return Err(stale_binding());
+                };
+                let current_bound_thread_id = self.transport.bound_thread_id(&session);
+                let still_no_bind = match desired_thread_id.as_deref() {
+                    Some(tid) => current_bound_thread_id.as_deref() == Some(tid),
+                    None => current_bound_thread_id.is_some(),
+                };
+                if !still_no_bind || handle.thread_id != current_bound_thread_id {
+                    return Err(stale_binding());
+                }
+                super::proxy_qualify::ensure_codex_loaded_thread_proxy_route_unchanged(
+                    current_bound_thread_id.as_deref(),
+                    handle.proxy_openai_base_url.as_ref(),
+                    requested_proxy_url.as_ref(),
+                )?;
             }
             return Ok(sock_path);
         }

@@ -991,6 +991,68 @@ impl ProxySupervisor {
         binding_id: &str,
         activity_started_at_ms: i64,
     ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
+        self.await_and_verify_first_request_witness_inner(
+            client,
+            binding_id,
+            activity_started_at_ms,
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn await_and_verify_first_request_witness_paused_on_retained_verified_for_test(
+        &self,
+        client: &ControlClient,
+        binding_id: &str,
+        activity_started_at_ms: i64,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
+        self.await_and_verify_first_request_witness_inner(
+            client,
+            binding_id,
+            activity_started_at_ms,
+            Some(WitnessFastPathPause::RetainedVerified { entered, release }),
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn await_and_verify_first_request_witness_paused_on_armed_verified_for_test(
+        &self,
+        client: &ControlClient,
+        binding_id: &str,
+        activity_started_at_ms: i64,
+        before_arm_entered: tokio::sync::oneshot::Sender<()>,
+        before_arm_release: tokio::sync::oneshot::Receiver<()>,
+        armed_entered: tokio::sync::oneshot::Sender<()>,
+        armed_release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
+        self.await_and_verify_first_request_witness_inner(
+            client,
+            binding_id,
+            activity_started_at_ms,
+            Some(WitnessFastPathPause::ArmedVerified {
+                before_arm_entered,
+                before_arm_release,
+                armed_entered,
+                armed_release,
+            }),
+        )
+        .await
+    }
+
+    async fn await_and_verify_first_request_witness_inner(
+        &self,
+        client: &ControlClient,
+        binding_id: &str,
+        activity_started_at_ms: i64,
+        #[cfg(feature = "test-support")] mut pause: Option<WitnessFastPathPause>,
+    ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
         let proxy_state = ProxyState::new(&self.store);
         let binding = proxy_state.get_binding(binding_id).await?.ok_or_else(|| {
             ProxySupervisorError::unavailable(format!("binding {binding_id} not found"))
@@ -1043,17 +1105,30 @@ impl ProxySupervisor {
             ));
         }
 
+        let captured_claim = binding.control_claim_fence();
         match &binding.witness {
             FirstRequestWitnessState::Verified { .. } => {
-                binding
-                    .check_admission(&grant, core_epoch, pre_now)
+                #[cfg(feature = "test-support")]
+                if let Some(WitnessFastPathPause::RetainedVerified { entered, release }) =
+                    pause.take()
+                {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                let verified = proxy_state
+                    .verify_coherent_retained_witness_admission(
+                        binding_id,
+                        &captured_claim,
+                        self.now_i64(),
+                    )
+                    .await?
                     .map_err(|code| {
                         ProxySupervisorError::new(
                             code,
                             "retained verified witness lacks current route admission",
                         )
                     })?;
-                return Ok(binding);
+                return Ok(verified);
             }
             FirstRequestWitnessState::QuarantinedUnenforceable { .. } => {
                 return Err(ProxySupervisorError::unenforceable(
@@ -1064,7 +1139,21 @@ impl ProxySupervisor {
         }
 
         let expected_native_digest = native_birth_witness_digest(native_witness)?;
-        let captured_claim = binding.control_claim_fence();
+
+        #[cfg(feature = "test-support")]
+        let armed_pause = match pause.take() {
+            Some(WitnessFastPathPause::ArmedVerified {
+                before_arm_entered,
+                before_arm_release,
+                armed_entered,
+                armed_release,
+            }) => {
+                let _ = before_arm_entered.send(());
+                let _ = before_arm_release.await;
+                Some((armed_entered, armed_release))
+            }
+            _ => None,
+        };
 
         let armed = proxy_state
             .mark_first_request_activity_started(
@@ -1080,30 +1169,25 @@ impl ProxySupervisor {
                 ..
             } => dl,
             FirstRequestWitnessState::Verified { .. } => {
-                let verify_now = self.now_i64();
-                let current_epoch = DaemonState::new(&self.store).current_core_epoch().await?;
-                let current_grant = proxy_state
-                    .get_grant(&armed.grant_id)
-                    .await?
-                    .ok_or_else(|| ProxySupervisorError::unenforceable("proxy grant missing"))?;
-                if current_epoch != client.core_epoch()
-                    || current_grant.manifest_digest != client.manifest_digest()
-                    || client.expected_instance_id().as_deref()
-                        != Some(armed.control_claim.plugin_instance_id.as_str())
-                {
-                    return Err(ProxySupervisorError::unavailable(
-                        "binding ownership changed before witness verification",
-                    ));
+                #[cfg(feature = "test-support")]
+                if let Some((entered, release)) = armed_pause {
+                    let _ = entered.send(());
+                    let _ = release.await;
                 }
-                armed
-                    .check_admission(&current_grant, current_epoch, verify_now)
+                let verified = proxy_state
+                    .verify_coherent_retained_witness_admission(
+                        binding_id,
+                        &captured_claim,
+                        self.now_i64(),
+                    )
+                    .await?
                     .map_err(|code| {
                         ProxySupervisorError::new(
                             code,
                             "verified witness lacks current route admission",
                         )
                     })?;
-                return Ok(armed);
+                return Ok(verified);
             }
             _ => activity_started_at_ms.saturating_add(self.config.witness_deadline_ms),
         };
@@ -1443,4 +1527,18 @@ impl ProxySupervisor {
             }
         })
     }
+}
+
+#[cfg(feature = "test-support")]
+enum WitnessFastPathPause {
+    RetainedVerified {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
+    ArmedVerified {
+        before_arm_entered: tokio::sync::oneshot::Sender<()>,
+        before_arm_release: tokio::sync::oneshot::Receiver<()>,
+        armed_entered: tokio::sync::oneshot::Sender<()>,
+        armed_release: tokio::sync::oneshot::Receiver<()>,
+    },
 }

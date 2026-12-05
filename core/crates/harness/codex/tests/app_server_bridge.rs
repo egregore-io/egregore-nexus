@@ -2458,3 +2458,149 @@ async fn codex_bridge_cold_bind_publishes_proxy_url_atomically_with_thread_id() 
     bridge.kill(&session);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn codex_prequalification_snapshot_race_refuses_stale_url_and_allows_current_url() {
+    use nexus_common::{compose_proxy_route_url, new_proxy_route_token};
+    use nexus_contracts::ProxyRouteSuffix;
+
+    let dir = tempdir("proxy-r6-h1");
+    let t1 = "thr_h1_1".to_string();
+    let t2 = "thr_h1_2".to_string();
+    for tid in [&t1, &t2] {
+        let rollout_dir = dir.join("codex-home/sessions/2026/06");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let line = serde_json::json!({ "type": "session_meta", "payload": { "id": tid } });
+        std::fs::write(
+            rollout_dir.join(format!("rollout-{tid}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+    }
+
+    let responses = serde_json::json!({
+        t1.clone(): { "thread": { "id": t1, "path": "/tmp/h1_1.jsonl", "ephemeral": false, "turns": [] } },
+        t2.clone(): { "thread": { "id": t2, "path": "/tmp/h1_2.jsonl", "ephemeral": false, "turns": [] } },
+    });
+    let route_a = compose_proxy_route_url(
+        "http://127.0.0.1:4100",
+        &new_proxy_route_token(),
+        ProxyRouteSuffix::CodexV1,
+    )
+    .unwrap();
+    let route_b = compose_proxy_route_url(
+        "http://127.0.0.1:4100",
+        &new_proxy_route_token(),
+        ProxyRouteSuffix::CodexV1,
+    )
+    .unwrap();
+
+    let make_opts = |proxy_url| SupervisorOpts {
+        codex_exe: FAKE_BIN.into(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("codex-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
+        env: vec![("FAKE_CODEX_RESUME_RESPONSES".into(), responses.to_string())],
+        proxy_openai_base_url: proxy_url,
+    };
+
+    let bridge = CodexBridge::new();
+    let session = SessionId("r6-h1-prequal".into());
+
+    // Live owned handle caches route_a, then its transport is unbound.
+    bridge
+        .launch_with_options(
+            session.clone(),
+            make_opts(Some(route_a.clone())),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(t1.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.handle_proxy_openai_base_url(&session).as_ref(),
+        Some(&route_a)
+    );
+    bridge.transport().unbind(&session);
+    assert_eq!(bridge.transport().bound_thread_id(&session), None);
+
+    // Pause X right after its prequalification snapshot while requesting known T2 / stale route_a.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let x_bridge = bridge.clone();
+    let x_session = session.clone();
+    let x_opts = make_opts(Some(route_a.clone()));
+    let x_t2 = t2.clone();
+    let x_task = tokio::spawn(async move {
+        x_bridge
+            .launch_with_options_paused_prequalification_for_test(
+                x_session,
+                x_opts,
+                Arc::new(RecSink::default()),
+                BridgeLaunchOptions {
+                    known_thread_id: Some(x_t2),
+                    ..Default::default()
+                },
+                entered_tx,
+                release_rx,
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // B cold-binds T2 with route_b on the same live handle while X is paused.
+    bridge
+        .launch_with_options(
+            session.clone(),
+            make_opts(Some(route_b.clone())),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(t2.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bridge.transport().bound_thread_id(&session).as_deref(),
+        Some(t2.as_str())
+    );
+    assert_eq!(
+        bridge.handle_proxy_openai_base_url(&session).as_ref(),
+        Some(&route_b)
+    );
+
+    // Resume X: must refuse stale route_a rather than succeeding with mismatched URL A != B.
+    let _ = release_tx.send(());
+    let x_err = x_task.await.unwrap().unwrap_err();
+    assert!(
+        x_err.to_string().contains("proxy_route_unenforceable"),
+        "expected proxy_route_unenforceable, got: {x_err}"
+    );
+
+    // Repeating current route_b on loaded T2 succeeds cleanly.
+    bridge
+        .launch_with_options(
+            session.clone(),
+            make_opts(Some(route_b.clone())),
+            Arc::new(RecSink::default()),
+            BridgeLaunchOptions {
+                known_thread_id: Some(t2.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    bridge.kill(&session);
+    let _ = std::fs::remove_dir_all(&dir);
+}

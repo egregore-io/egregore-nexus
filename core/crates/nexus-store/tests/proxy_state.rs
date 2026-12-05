@@ -4,13 +4,14 @@ use nexus_contracts::{
     NativeBirthWitness, PluginInterfaceVersion, ProxyErrorCode, ProxyProtocol, ProxyRouteSuffix,
 };
 use nexus_store::daemon_store::DaemonStore;
+use nexus_store::repos::command_intents::NewCommandIntent;
 use nexus_store::repos::daemon_state::CORE_EPOCH_KEY;
 use nexus_store::repos::proxy_state::{
     ExpectedControlClaim, FirstRequestWitnessState, LeaseStatus, NewProxyGrant, ProxyGrantStatus,
     ProxyLedgerLimits, ProxyState, RebindProxyBinding, ReservationState, ReserveProxyBinding,
     DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS, DEFAULT_PROXY_LEASE_TTL_MS,
 };
-use nexus_store::repos::DaemonState;
+use nexus_store::repos::{CommandIntents, DaemonState};
 use nexus_store::Store;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1040,4 +1041,236 @@ async fn recoverable_witness_timeout_rebinds_before_and_after_sweep_while_perman
         )
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn epoch_advance_before_rebind_rejects_obsolete_destructive_mutations_and_preserves_recovery()
+{
+    let store = migrated().await;
+    let daemon = DaemonState::new(&store);
+    let epoch1 = daemon.advance_core_epoch(1_000).await.unwrap();
+    let proxy = ProxyState::new(&store);
+    proxy
+        .register_grant(
+            sample_grant("g1", "sha256:m1", "http://127.0.0.1:4100"),
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    let tok = new_proxy_route_token();
+    let witness = sample_witness(Some("thr_epoch_adv"));
+    proxy
+        .reserve_binding(
+            sample_reserve("b_epoch", "g1", "sha256:m1", epoch1, &tok),
+            1_010,
+        )
+        .await
+        .unwrap();
+    let b1 = proxy
+        .acknowledge_control_claim("b_epoch", epoch1, "inst_1", 1, 1_011)
+        .await
+        .unwrap();
+    proxy
+        .materialize_binding("b_epoch", witness.clone(), 1_012)
+        .await
+        .unwrap();
+    let claim_epoch1 = b1.control_claim_fence();
+
+    let intents = CommandIntents::new(&store);
+    intents
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_pending_b_epoch".to_string(),
+            kind: nexus_store::command_kinds::harness::PROMPT.to_string(),
+            project: "default".to_string(),
+            caller_name: "operator".to_string(),
+            caller_session_id: Some("s_operator".to_string()),
+            caller_agent_id: None,
+            caller_runtime_id: Some("s_operator".to_string()),
+            caller_client_key: None,
+            caller_principal_id: None,
+            caller_kind: Some("local.human".to_string()),
+            caller_tier: None,
+            idempotency_key: None,
+            request_json: serde_json::json!({
+                "agentId": "a_1",
+                "expectedSessionId": "s_b_epoch",
+                "text": "keep alive"
+            })
+            .to_string(),
+            created_at: 1_015,
+        })
+        .await
+        .unwrap();
+
+    // Advance durable core_epoch (1 -> 2) BEFORE B rebinds the still-epoch-1 binding.
+    let epoch2 = daemon.advance_core_epoch(1_020).await.unwrap();
+    assert_eq!(epoch2, epoch1 + 1);
+
+    // Every destructive/claim-fenced mutation with obsolete epoch-1 claim MUST fail cleanly
+    // without mutating reservation, lease, witness, or cancelling pending intents.
+    assert!(proxy
+        .suspend_expired_lease("b_epoch", &claim_epoch1, 1_021)
+        .await
+        .is_err());
+    assert!(proxy
+        .mark_first_request_activity_started(
+            "b_epoch",
+            &claim_epoch1,
+            1_022,
+            DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .record_first_request_witness(
+            "b_epoch",
+            &claim_epoch1,
+            1_023,
+            ProxyProtocol::OpenaiResponses,
+            "op_stale_epoch1",
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .quarantine_unenforceable("b_epoch", &claim_epoch1, "stale quarantine", 1_024, false)
+        .await
+        .is_err());
+    assert!(proxy
+        .quarantine_unenforceable_and_cancel_intents(
+            "b_epoch",
+            &claim_epoch1,
+            "stale atomic quarantine",
+            1_025,
+            false,
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .retire_binding("b_epoch", &claim_epoch1, "stale retire", 1_026)
+        .await
+        .is_err());
+
+    let row_after_stale = proxy.get_binding("b_epoch").await.unwrap().unwrap();
+    assert!(matches!(
+        row_after_stale.reservation,
+        ReservationState::Materialized(_)
+    ));
+    assert_eq!(row_after_stale.lease.status, LeaseStatus::Active);
+    assert!(matches!(
+        row_after_stale.witness,
+        FirstRequestWitnessState::Pending {
+            activity_started_at_ms: None,
+            deadline_ms: None,
+        }
+    ));
+    assert_eq!(row_after_stale.control_claim.core_epoch, epoch1);
+    assert_eq!(
+        intents
+            .get("cmd_pending_b_epoch")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    // Same-native B rebinds cleanly to epoch 2, acknowledges, and completes witness/retirement.
+    let rebound = proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "b_epoch".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: witness.clone(),
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_2".to_string(),
+                new_ownership_revision: 2,
+            },
+            1_030,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebound.control_claim.core_epoch, epoch2);
+    let claim_epoch2 = proxy
+        .acknowledge_control_claim("b_epoch", epoch2, "inst_2", 2, 1_031)
+        .await
+        .unwrap()
+        .control_claim_fence();
+    proxy
+        .mark_first_request_activity_started(
+            "b_epoch",
+            &claim_epoch2,
+            1_032,
+            DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
+        )
+        .await
+        .unwrap();
+    let verified = proxy
+        .record_first_request_witness(
+            "b_epoch",
+            &claim_epoch2,
+            1_033,
+            ProxyProtocol::OpenaiResponses,
+            "op_curr_epoch2",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        verified.witness,
+        FirstRequestWitnessState::Verified { .. }
+    ));
+
+    // Coherent retained-witness admission passes for current claim and rejects stale/mismatched
+    // claims, advanced epochs, expired leases, and revoked grants.
+    assert!(proxy
+        .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, 1_034)
+        .await
+        .unwrap()
+        .is_ok());
+    assert_eq!(
+        proxy
+            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch1, 1_034)
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyUnavailable)
+    );
+    assert_eq!(
+        proxy
+            .verify_coherent_retained_witness_admission(
+                "b_epoch",
+                &claim_epoch2,
+                1_010 + DEFAULT_PROXY_LEASE_TTL_MS,
+            )
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyRouteExpired)
+    );
+
+    // Administrative revoke_grant remains independent of claim-epoch fencing even across epochs.
+    let epoch3 = daemon.advance_core_epoch(1_040).await.unwrap();
+    assert_eq!(epoch3, epoch2 + 1);
+    assert_eq!(
+        proxy
+            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, 1_041)
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyUnavailable)
+    );
+    assert_eq!(
+        proxy
+            .revoke_grant("g1", "admin cleanup across epoch", 1_042)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        proxy
+            .get_binding("b_epoch")
+            .await
+            .unwrap()
+            .unwrap()
+            .reservation,
+        ReservationState::TerminallyRetired { .. }
+    ));
 }

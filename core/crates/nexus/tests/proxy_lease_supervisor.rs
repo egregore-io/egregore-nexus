@@ -2313,3 +2313,435 @@ async fn recoverable_witness_timeout_rebinds_and_recovers_with_fresh_witness() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn epoch_advance_before_rebind_rejects_held_cleanup_and_drop_before_b_rebinds() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for held_retire_err in [None, Some(ProxyControlRefusalCode::ProxyRouteUnknown)] {
+            let grant_id = new_proxy_opaque_id();
+            let manifest_digest = sha256_hex(b"manifest-r3-s1");
+            let inst1 = new_proxy_opaque_id();
+            let clock = Arc::new(AtomicU64::new(1_700_000_400_000));
+            let (store, epoch1) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+            let mock1 = Arc::new(MockPluginBehavior::new(
+                grant_id.clone(),
+                manifest_digest.clone(),
+                inst1.clone(),
+                clock.clone(),
+            ));
+            let (ep1, shutdown1) = spawn_http_mock_server(mock1.clone()).await;
+            let client1 = make_client(&grant_id, &manifest_digest, ep1, epoch1, &clock);
+            let supervisor = make_supervisor(store.clone(), &clock);
+
+            // Valid current-epoch failed-launch cleanup (before ACK) MUST still succeed cleanly.
+            let tok_fail = new_proxy_route_token();
+            let mut fail_launch = supervisor
+                .prepare_and_launch(
+                    &client1,
+                    LaunchProxyRouteParams {
+                        agent_id: "a_fail".into(),
+                        session_id: "s_fail".into(),
+                        runtime_id: "rt_fail".into(),
+                        incarnation: 1,
+                        launch_generation: 1,
+                        harness: ProxyHarness::Codex,
+                        ownership_revision: None,
+                        binding_id: None,
+                        route_token: Some(tok_fail),
+                        route_token_path: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let fail_bid = fail_launch.binding.binding_id.clone();
+            fail_launch
+                .guard
+                .retire_now(ControlRetireReason::Crash)
+                .await;
+            assert!(matches!(
+                ProxyState::new(&store)
+                    .get_binding(&fail_bid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reservation,
+                ReservationState::TerminallyRetired { .. }
+            ));
+
+            // Launch + materialize live binding on epoch 1, plus arm a Drop guard holding epoch-1 claim
+            // and insert a pending harness intent targeting (a_s1, s_s1).
+            let tok = new_proxy_route_token();
+            let w = sample_birth_witness(9600, "thr_s1");
+            let mut p = supervisor
+                .prepare_and_launch(
+                    &client1,
+                    LaunchProxyRouteParams {
+                        agent_id: "a_s1".into(),
+                        session_id: "s_s1".into(),
+                        runtime_id: "rt_s1".into(),
+                        incarnation: 1,
+                        launch_generation: 1,
+                        harness: ProxyHarness::Codex,
+                        ownership_revision: None,
+                        binding_id: None,
+                        route_token: Some(tok.clone()),
+                        route_token_path: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let bid = p.binding.binding_id.clone();
+            let old_claim = p.binding.control_claim_fence();
+            supervisor
+                .commit_materialized_binding(&mut p.guard, w.clone())
+                .await
+                .unwrap();
+
+            let intents = CommandIntents::new(&store);
+            intents
+                .insert_pending(NewCommandIntent {
+                    command_id: "cmd_s1_keep".to_string(),
+                    kind: nexus_store::command_kinds::harness::PROMPT.to_string(),
+                    project: "default".to_string(),
+                    caller_name: "operator".to_string(),
+                    caller_session_id: Some("s_operator".to_string()),
+                    caller_agent_id: None,
+                    caller_runtime_id: Some("s_operator".to_string()),
+                    caller_client_key: None,
+                    caller_principal_id: None,
+                    caller_kind: Some("local.human".to_string()),
+                    caller_tier: None,
+                    idempotency_key: None,
+                    request_json: json!({
+                        "agentId": "a_s1",
+                        "expectedSessionId": "s_s1",
+                        "text": "survive obsolete cleanup"
+                    })
+                    .to_string(),
+                    created_at: clock.load(Ordering::SeqCst) as i64,
+                })
+                .await
+                .unwrap();
+
+            // Hold old A retire_route before epoch advances and BEFORE B rebinds.
+            let (gate_retire, ret_entered, ret_release) = HoldGate::new(held_retire_err);
+            *mock1.retire_gate.lock().unwrap() = Some(gate_retire);
+            let sup_ret = supervisor.clone();
+            let cl_ret = client1.clone();
+            let bid_ret = bid.clone();
+            let ret_task = tokio::spawn(async move {
+                sup_ret
+                    .retire_route(&cl_ret, &bid_ret, ControlRetireReason::Crash)
+                    .await
+            });
+            ret_entered.await.unwrap();
+
+            // Advance Core epoch 1 -> 2 BEFORE B rebinds the still-epoch-1 row!
+            let epoch2 = DaemonState::new(&store)
+                .advance_core_epoch((clock.load(Ordering::SeqCst) + 10) as i64)
+                .await
+                .unwrap();
+
+            // Drop an old epoch-1 guard while row is still epoch 1 (before B rebinds).
+            let clk_drop = clock.clone();
+            let old_drop_guard = IssuedProxyRouteGuard::arm(
+                store.clone(),
+                client1.clone(),
+                bid.clone(),
+                old_claim.clone(),
+                Arc::new(move || clk_drop.load(Ordering::SeqCst)),
+            );
+            drop(old_drop_guard);
+            tokio::task::yield_now().await;
+
+            // Release held retire_route and attempt obsolete quarantine_binding_for_claim.
+            let _ = ret_release.send(());
+            assert!(ret_task.await.unwrap().is_err());
+            assert!(supervisor
+                .quarantine_binding_for_claim(
+                    &bid,
+                    &old_claim,
+                    "obsolete epoch-1 quarantine",
+                    clock.load(Ordering::SeqCst) as i64,
+                    false,
+                )
+                .await
+                .is_err());
+
+            // Row MUST still be Materialized (unretired, unquarantined) and pending intent uncancelled.
+            let row_mid = ProxyState::new(&store)
+                .get_binding(&bid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                row_mid.reservation,
+                ReservationState::Materialized(_)
+            ));
+            assert!(matches!(
+                row_mid.witness,
+                FirstRequestWitnessState::Pending { .. }
+            ));
+            assert_eq!(
+                intents.get("cmd_s1_keep").await.unwrap().unwrap().status,
+                "pending"
+            );
+
+            // Same-native B on epoch 2 rebinds cleanly!
+            let inst2 = new_proxy_opaque_id();
+            let mock2 = Arc::new(MockPluginBehavior::new(
+                grant_id.clone(),
+                manifest_digest.clone(),
+                inst2.clone(),
+                clock.clone(),
+            ));
+            mock2.core_epoch.store(epoch2, Ordering::SeqCst);
+            let (ep2, shutdown2) = spawn_http_mock_server(mock2.clone()).await;
+            let client2 = make_client(&grant_id, &manifest_digest, ep2, epoch2, &clock);
+            let rebound = supervisor
+                .rebind_route(
+                    &client2,
+                    RebindProxyRouteParams {
+                        binding_id: bid.clone(),
+                        observed_witness: w.clone(),
+                        route_token: tok,
+                        incarnation: 1,
+                        harness: ProxyHarness::Codex,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(rebound.control_claim.core_epoch, epoch2);
+            assert_eq!(rebound.control_claim.plugin_instance_id, inst2);
+
+            shutdown1.cancel();
+            shutdown2.cancel();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retained_verified_fast_paths_reject_concurrent_same_epoch_rebind() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let grant_id = new_proxy_opaque_id();
+        let manifest_digest = sha256_hex(b"manifest-r3-verified");
+        let inst_a = new_proxy_opaque_id();
+        let clock = Arc::new(AtomicU64::new(1_700_000_500_000));
+        let (store, epoch1) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+        let mock_a = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst_a.clone(),
+            clock.clone(),
+        ));
+        let (ep_a, shutdown_a) = spawn_http_mock_server(mock_a.clone()).await;
+        let client_a = make_client(&grant_id, &manifest_digest, ep_a, epoch1, &clock);
+        let supervisor = make_supervisor(store.clone(), &clock);
+
+        // 1. Retained-Verified fast-path (:1047): A reads Verified binding, pauses before returning;
+        //    B rebinds the SAME durable epoch to inst_b/rev2. Resumed A MUST refuse!
+        let tok1 = new_proxy_route_token();
+        let w1 = sample_birth_witness(9700, "thr_v1");
+        let mut p1 = supervisor
+            .prepare_and_launch(
+                &client_a,
+                LaunchProxyRouteParams {
+                    agent_id: "a_v1".into(),
+                    session_id: "s_v1".into(),
+                    runtime_id: "rt_v1".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: Some(tok1.clone()),
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bid1 = p1.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p1.guard, w1.clone())
+            .await
+            .unwrap();
+
+        *mock_a.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: new_proxy_opaque_id(),
+            binding_id: bid1.clone(),
+            native_instance_digest: native_birth_witness_digest(&w1).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"v1-init"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        let t0 = clock.load(Ordering::SeqCst) as i64;
+        supervisor
+            .await_and_verify_first_request_witness(&client_a, &bid1, t0)
+            .await
+            .unwrap();
+
+        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (release1_tx, release1_rx) = oneshot::channel();
+        let sup1 = supervisor.clone();
+        let cl1 = client_a.clone();
+        let bid1_bg = bid1.clone();
+        let task_a1 = tokio::spawn(async move {
+            sup1.await_and_verify_first_request_witness_paused_on_retained_verified_for_test(
+                &cl1,
+                &bid1_bg,
+                t0,
+                entered1_tx,
+                release1_rx,
+            )
+            .await
+        });
+        entered1_rx.await.unwrap();
+
+        let inst_b = new_proxy_opaque_id();
+        let mock_b = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst_b.clone(),
+            clock.clone(),
+        ));
+        mock_b.core_epoch.store(epoch1, Ordering::SeqCst);
+        let (ep_b, shutdown_b) = spawn_http_mock_server(mock_b.clone()).await;
+        let client_b = make_client(&grant_id, &manifest_digest, ep_b, epoch1, &clock);
+        supervisor
+            .rebind_route(
+                &client_b,
+                RebindProxyRouteParams {
+                    binding_id: bid1.clone(),
+                    observed_witness: w1.clone(),
+                    route_token: tok1.clone(),
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+        supervisor
+            .recover_lease_after_rebind(&client_b, &bid1)
+            .await
+            .unwrap();
+
+        let _ = release1_tx.send(());
+        assert_eq!(
+            task_a1.await.unwrap().unwrap_err().code,
+            ProxyErrorCode::ProxyUnavailable
+        );
+        // Current owner B passes cleanly.
+        let b_ok = supervisor
+            .await_and_verify_first_request_witness(&client_b, &bid1, t0)
+            .await
+            .unwrap();
+        assert_eq!(b_ok.control_claim.plugin_instance_id, inst_b);
+        assert_eq!(b_ok.control_claim.ownership_revision, 2);
+
+        // 2. Armed-Verified fast-path (:1082): binding transitions Pending -> Verified under inst_a
+        //    so mark_first_request_activity_started returns Verified; A pauses before returning;
+        //    B rebinds the SAME durable epoch to inst_b/rev2. Resumed A MUST refuse!
+        let tok2 = new_proxy_route_token();
+        let w2 = sample_birth_witness(9701, "thr_v2");
+        let mut p2 = supervisor
+            .prepare_and_launch(
+                &client_a,
+                LaunchProxyRouteParams {
+                    agent_id: "a_v2".into(),
+                    session_id: "s_v2".into(),
+                    runtime_id: "rt_v2".into(),
+                    incarnation: 1,
+                    launch_generation: 1,
+                    harness: ProxyHarness::Codex,
+                    ownership_revision: None,
+                    binding_id: None,
+                    route_token: Some(tok2.clone()),
+                    route_token_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bid2 = p2.binding.binding_id.clone();
+        supervisor
+            .commit_materialized_binding(&mut p2.guard, w2.clone())
+            .await
+            .unwrap();
+
+        let (before_arm_entered_tx, before_arm_entered_rx) = oneshot::channel();
+        let (before_arm_release_tx, before_arm_release_rx) = oneshot::channel();
+        let (armed_entered_tx, armed_entered_rx) = oneshot::channel();
+        let (armed_release_tx, armed_release_rx) = oneshot::channel();
+        let sup2 = supervisor.clone();
+        let cl2 = client_a.clone();
+        let bid2_bg = bid2.clone();
+        let task_a2 = tokio::spawn(async move {
+            sup2.await_and_verify_first_request_witness_paused_on_armed_verified_for_test(
+                &cl2,
+                &bid2_bg,
+                t0,
+                before_arm_entered_tx,
+                before_arm_release_rx,
+                armed_entered_tx,
+                armed_release_rx,
+            )
+            .await
+        });
+        before_arm_entered_rx.await.unwrap();
+
+        // While task_a2 saw Pending and is paused before mark_first_request_activity_started,
+        // same owner client_a verifies bid2 so mark_first_request_activity_started returns Verified.
+        *mock_a.next_witness.lock().unwrap() = Some(ControlWitness {
+            witness_id: new_proxy_opaque_id(),
+            binding_id: bid2.clone(),
+            native_instance_digest: native_birth_witness_digest(&w2).unwrap(),
+            request_id: new_proxy_opaque_id(),
+            payload_digest: sha256_hex(b"v2-init"),
+            observed_at_ms: clock.load(Ordering::SeqCst),
+        });
+        supervisor
+            .await_and_verify_first_request_witness(&client_a, &bid2, t0)
+            .await
+            .unwrap();
+
+        let _ = before_arm_release_tx.send(());
+        armed_entered_rx.await.unwrap();
+
+        // Now task_a2 is paused at the armed-Verified return (:1082). B rebinds same durable epoch!
+        supervisor
+            .rebind_route(
+                &client_b,
+                RebindProxyRouteParams {
+                    binding_id: bid2.clone(),
+                    observed_witness: w2.clone(),
+                    route_token: tok2.clone(),
+                    incarnation: 1,
+                    harness: ProxyHarness::Codex,
+                },
+            )
+            .await
+            .unwrap();
+        supervisor
+            .recover_lease_after_rebind(&client_b, &bid2)
+            .await
+            .unwrap();
+
+        let _ = armed_release_tx.send(());
+        assert_eq!(
+            task_a2.await.unwrap().unwrap_err().code,
+            ProxyErrorCode::ProxyUnavailable
+        );
+        let b2_ok = supervisor
+            .await_and_verify_first_request_witness(&client_b, &bid2, t0)
+            .await
+            .unwrap();
+        assert_eq!(b2_ok.control_claim.plugin_instance_id, inst_b);
+        assert_eq!(b2_ok.control_claim.ownership_revision, 2);
+
+        shutdown_a.cancel();
+        shutdown_b.cancel();
+    })
+    .await
+    .unwrap();
+}
