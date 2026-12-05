@@ -593,8 +593,8 @@ describe("T1028 hermetic real-daemon receipt path", () => {
       try {
         const done = await realDb.execute("SELECT status, json_extract(result_json, '$.messageId') AS message_id FROM command_intents WHERE kind='message.post.send'");
         expect(done.rows).toHaveLength(1);
-        expect(done.rows[0].status).toBe("done");
-        expect(done.rows[0].message_id).toBe(originalReceipt.messageId);
+        expect(done.rows[0]!.status).toBe("done");
+        expect(done.rows[0]!.message_id).toBe(originalReceipt.messageId);
         diagnostic.push({ phase: "committed-before-fault", fault, messageId: originalReceipt.messageId });
         if (fault === "replacement") {
           // Another authenticated socket for EXACTLY the same peer UUID/link generation.
@@ -619,10 +619,10 @@ describe("T1028 hermetic real-daemon receipt path", () => {
         expect(outcome.error).toBeUndefined();
         expect(outcome.ack?.messageId).toMatch(/^m_/);
         expect(rpc).toHaveBeenCalledTimes(2);
-        expect(rpc.mock.calls[1].slice(0, 4)).toEqual(rpc.mock.calls[0].slice(0, 4));
+        expect(rpc.mock.calls[1]!.slice(0, 4)).toEqual(rpc.mock.calls[0]!.slice(0, 4));
         const origin = await a.db.execute("SELECT remote_message_id FROM peer_dm_deliveries");
         expect(origin.rows).toHaveLength(1);
-        expect(origin.rows[0].remote_message_id).toBe(originalReceipt.messageId);
+        expect(origin.rows[0]!.remote_message_id).toBe(originalReceipt.messageId);
         expect(await send(a, b, daemonB.agentId, "original")).toEqual(outcome.ack);
         expect((await realDb.execute("SELECT command_id FROM command_intents WHERE kind='message.post.send'")).rows).toHaveLength(1);
       } finally { realDb.close(); releaseReceipt(); }

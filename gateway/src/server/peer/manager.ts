@@ -3471,6 +3471,11 @@ export class PeerLinkManager {
   private cancelReconnect(node: string): void {
     this.clearReconnectTimer(node);
     this.reconnectAttempts.delete(node);
+    const pending = this.dialOwners.get(node);
+    if (pending) {
+      this.dialOwners.delete(node);
+      void closeWebSocketQuietly(pending.ws, 1000, "dial cancelled");
+    }
   }
 
   private cleanupConnectionState(

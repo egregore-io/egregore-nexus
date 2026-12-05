@@ -28,7 +28,9 @@ export async function sendDmWithReceiptRecovery<T>(options: {
   // its ingress dedupe returns the original receipt even if the first request committed.
   // Bound recovery independently of wall-clock changes and never retry application refusals.
   const deadline = performance.now() + 5_000;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const exactTarget = (typeof params.toAgentId === "string" && params.toAgentId.trim().length > 0) ||
+    params.targetKind === "operator";
+  for (let attempt = 0; exactTarget && attempt < 2; attempt += 1) {
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) break;
     try {

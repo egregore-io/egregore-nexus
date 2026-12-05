@@ -9,7 +9,10 @@ describe("durable DM receipt recovery", () => {
     const ready = vi.fn<PeerLinkManager["waitForPeerReady"]>().mockResolvedValue(true);
     const current = vi.fn(async () => {});
     const params = { deliveryId: "original", toAgentId: "agent-exact", body: "original body" };
-    const send = () => sendDmWithReceiptRecovery({ manager: { callRpcForGeneration: call, waitForPeerReady: ready },
+    const send = () => sendDmWithReceiptRecovery({ manager: {
+      async callRpcForGeneration<T>(...args: Parameters<PeerLinkManager["callRpcForGeneration"]>): Promise<T> {
+        return await call(...args) as T;
+      }, waitForPeerReady: ready },
       node: "peer", generation: 7, deliveryId: "original", params, assertCurrentLink: current });
     return { call, ready, current, params, send };
   }
@@ -22,8 +25,8 @@ describe("durable DM receipt recovery", () => {
     }).mockResolvedValueOnce({ messageId: "durable-original" });
     await expect(f.send()).resolves.toEqual({ messageId: "durable-original" });
     expect(f.call).toHaveBeenCalledTimes(2);
-    expect(f.call.mock.calls[0].slice(0, 4)).toEqual(f.call.mock.calls[1].slice(0, 4));
-    expect(f.call.mock.calls[1][3]).toEqual({ deliveryId: "original", toAgentId: "agent-exact", body: "original body" });
+    expect(f.call.mock.calls[0]!.slice(0, 4)).toEqual(f.call.mock.calls[1]!.slice(0, 4));
+    expect(f.call.mock.calls[1]![3]).toEqual({ deliveryId: "original", toAgentId: "agent-exact", body: "original body" });
     expect(f.current).toHaveBeenCalledTimes(3);
   });
 
@@ -33,6 +36,14 @@ describe("durable DM receipt recovery", () => {
     await expect(f.send()).rejects.toMatchObject({ code: "dm_target_not_found", status: 404 });
     expect(f.call).toHaveBeenCalledTimes(1);
     expect(f.ready).not.toHaveBeenCalled();
+  });
+
+  it("does not replay a legacy name-only DM without an immutable recipient", async () => {
+    const f = fixture();
+    f.params.toAgentId = "";
+    f.call.mockRejectedValueOnce(new PeerLinkError("peer_timeout", "timeout", 504));
+    await expect(f.send()).rejects.toMatchObject({ code: "peer_delivery_uncertain" });
+    expect(f.call).toHaveBeenCalledTimes(1);
   });
 
   it("does not resend after the original link authority changes", async () => {
