@@ -520,6 +520,7 @@ pub(super) struct OperatorInterruptPlan<'a> {
     owner: &'a dyn HeadedTurnState,
     tracked_id: u64,
     reason: &'a str,
+    already_settled: bool,
     pub(super) write_attempted: Arc<AtomicBool>,
     settled: bool,
 }
@@ -530,13 +531,16 @@ impl<'a> OperatorInterruptPlan<'a> {
         tracked_id: u64,
         reason: &'a str,
     ) -> Option<Self> {
-        owner.claim_operator_interrupt(tracked_id).then_some(Self {
-            owner,
-            tracked_id,
-            reason,
-            write_attempted: Arc::new(AtomicBool::new(false)),
-            settled: false,
-        })
+        owner
+            .claim_operator_interrupt(tracked_id)
+            .map(|already_settled| Self {
+                owner,
+                tracked_id,
+                reason,
+                already_settled,
+                write_attempted: Arc::new(AtomicBool::new(false)),
+                settled: false,
+            })
     }
 
     pub(super) fn mark_write_attempted(&self) {
@@ -557,7 +561,7 @@ impl<'a> OperatorInterruptPlan<'a> {
 impl Drop for OperatorInterruptPlan<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            if self.write_attempted.load(Ordering::SeqCst) {
+            if !self.already_settled && self.write_attempted.load(Ordering::SeqCst) {
                 let _ = self
                     .owner
                     .spawn_interrupted_operator_settlement(self.tracked_id, self.reason);
@@ -707,10 +711,14 @@ pub(super) trait HeadedTurnState: Send + Sync {
     ) -> Option<InterruptedPromptMatch> {
         None
     }
-    fn claim_operator_interrupt(&self, _tracked_id: u64) -> bool {
-        false
+    fn claim_operator_interrupt(&self, _tracked_id: u64) -> Option<bool> {
+        None
     }
     fn release_operator_interrupt(&self, _tracked_id: u64) {}
+    fn retire_settled_operator_prompts_on_key_advance(&self, _key_seq: u64) {}
+    fn is_prompt_interrupted_on_stop(&self, _written: &str) -> bool {
+        false
+    }
     fn spawn_interrupted_operator_settlement(
         &self,
         _tracked_id: u64,
@@ -773,11 +781,17 @@ impl HeadedTurnState for ClaudeTurnCompletion {
     ) -> Option<InterruptedPromptMatch> {
         ClaudeTurnCompletion::match_interrupted_placeholder(self, key_seq, active_obligation_id)
     }
-    fn claim_operator_interrupt(&self, tracked_id: u64) -> bool {
+    fn claim_operator_interrupt(&self, tracked_id: u64) -> Option<bool> {
         ClaudeTurnCompletion::claim_operator_interrupt(self, tracked_id)
     }
     fn release_operator_interrupt(&self, tracked_id: u64) {
         ClaudeTurnCompletion::release_operator_interrupt(self, tracked_id);
+    }
+    fn retire_settled_operator_prompts_on_key_advance(&self, key_seq: u64) {
+        ClaudeTurnCompletion::retire_settled_operator_prompts_on_key_advance(self, key_seq);
+    }
+    fn is_prompt_interrupted_on_stop(&self, written: &str) -> bool {
+        ClaudeTurnCompletion::is_prompt_interrupted_on_stop(self, written)
     }
     fn spawn_interrupted_operator_settlement(
         &self,
@@ -1201,6 +1215,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             }
             let before_read = terminal.human_input_snapshot();
             let key_seq = terminal.key_seq();
+            turn_state.retire_settled_operator_prompts_on_key_advance(key_seq);
             if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
                 saw_typing_or_draft = true;
                 terminal.set_waiting_delivery_notice(Some(
@@ -2824,7 +2839,9 @@ async fn fenced_background_task_key(
 }
 
 /// No daemon key follows the interrupt key sooner than this.
-const INTERRUPT_KEY_GAP: Duration = Duration::from_millis(120);
+pub(crate) const INTERRUPT_KEY_GAP: Duration = Duration::from_millis(120);
+/// Post-Stop grace while awaiting native `.jsonl` acceptance for an in-flight operator prompt.
+const STOP_INTERRUPT_ACCEPTANCE_GRACE: Duration = Duration::from_millis(450);
 
 /// Wait out the gap after an interrupt key before a daemon key ([`INTERRUPT_KEY_GAP`]).
 async fn wait_daemon_keys_quiet(terminal: &ScreenModelBackend) {
@@ -3323,6 +3340,7 @@ impl ClaudeNativeHarness {
                             .map(|attempt| attempt.requeue);
                         tokio::spawn(finish_held_claude_operator_prompt(
                             delivery,
+                            self.completion.clone(),
                             accepted,
                             observer.clone(),
                             requeue,
@@ -3350,7 +3368,29 @@ impl ClaudeNativeHarness {
                     tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    drop(lane);
+                    if operator && self.completion.is_pending_interrupted(accepted.id) {
+                        let wait = report_by
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(30));
+                        match accepted
+                            .wait_operator_accepted(wait, STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                            .await
+                        {
+                            Ok(crate::daemon::interrupted_prompt::OperatorAcceptance::Accepted) => {
+                                return Ok(ObservedAdmission::Submitted);
+                            }
+                            Ok(
+                                crate::daemon::interrupted_prompt::OperatorAcceptance::Interrupted,
+                            ) => {
+                                return self.settle_interrupted_operator_submission(accepted).await;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    return Err(error);
+                }
             };
             write.written();
             accepted.mark_delivered_to_tui(
@@ -3358,13 +3398,18 @@ impl ClaudeNativeHarness {
             );
             // The lane is held through the receipt (hook, transcript or native queue row).
             drop(lane);
+            use crate::daemon::interrupted_prompt::{
+                try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
+            };
             use nexus_contracts::OperatorPromptAdmission as Admission;
             return match (admission, kind) {
                 (Admission::NativeQueued, ObservedInput::Operator) => {
-                    match retain_claude_operator(accepted, observer.clone())? {
-                        Admission::NativeQueued => Ok(ObservedAdmission::Retained),
-                        Admission::Submitted => Ok(ObservedAdmission::Submitted),
-                        Admission::Written => Ok(ObservedAdmission::Written),
+                    match try_retain_operator_queued(accepted, observer.clone())? {
+                        OperatorQueueRetain::Retained => Ok(ObservedAdmission::Retained),
+                        OperatorQueueRetain::Accepted => Ok(ObservedAdmission::Submitted),
+                        OperatorQueueRetain::Interrupted(accepted) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
                     }
                 }
                 (Admission::NativeQueued, _) => {
@@ -3374,18 +3419,29 @@ impl ClaudeNativeHarness {
                 }
                 (Admission::Submitted, ObservedInput::Operator) => {
                     // The receipt is bound; let its acceptance callback finish, but never past
-                    // the report deadline: then the prompt is reported natively queued and its
-                    // bound receipt still delivers it (never settled uncertain meanwhile).
+                    // the report deadline (or past Stop + grace): then either settle immediately
+                    // as interrupted or report natively queued if the wait itself timed out.
                     let wait = report_by
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_secs(30));
-                    if accepted.wait_accepted(wait).await.is_ok() {
-                        return Ok(ObservedAdmission::Submitted);
+                    match accepted
+                        .wait_operator_accepted(wait, STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                        .await
+                    {
+                        Ok(OperatorAcceptance::Accepted) => {
+                            return Ok(ObservedAdmission::Submitted);
+                        }
+                        Ok(OperatorAcceptance::Interrupted) => {
+                            return self.settle_interrupted_operator_submission(accepted).await;
+                        }
+                        Err(_) => {}
                     }
-                    match retain_claude_operator(accepted, observer.clone()) {
-                        Ok(Admission::NativeQueued) => Ok(ObservedAdmission::Retained),
-                        Ok(Admission::Written) => Ok(ObservedAdmission::Written),
-                        Ok(Admission::Submitted) => Ok(ObservedAdmission::Submitted),
+                    match try_retain_operator_queued(accepted, observer.clone()) {
+                        Ok(OperatorQueueRetain::Retained) => Ok(ObservedAdmission::Retained),
+                        Ok(OperatorQueueRetain::Accepted) => Ok(ObservedAdmission::Submitted),
+                        Ok(OperatorQueueRetain::Interrupted(accepted)) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
                         Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
                     }
                 }
@@ -3463,6 +3519,49 @@ impl ClaudeNativeHarness {
         }
     }
 
+    async fn settle_interrupted_operator_submission(
+        &self,
+        accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
+    ) -> Result<ObservedAdmission, String> {
+        let composer_cleared = if let Some(terminal) = self.input.operator_prompt_screen() {
+            if let Ok(_lane) = tokio::time::timeout(
+                Duration::from_millis(250),
+                self.completion.lock_operator_input(),
+            )
+            .await
+            {
+                headed_delivery::clear_interrupted_operator_if_visible(
+                    &headed_delivery::DeliveryTarget {
+                        input: self.input.as_ref(),
+                        terminal,
+                        owner: self.completion.as_ref(),
+                        strategy: ClaudeRawPtyInput::COMPOSER_PROFILE.strategy,
+                        append_trailing_newline: ClaudeRawPtyInput::COMPOSER_PROFILE
+                            .append_trailing_newline,
+                        label: ClaudeRawPtyInput::COMPOSER_PROFILE.label,
+                        yields_to_operator: false,
+                    },
+                    accepted.id,
+                    headed_delivery::DeliveryTiming {
+                        paste_settle: ClaudeRawPtyInput::COMPOSER_PROFILE.paste_settle,
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Some(handle) =
+            accepted.settle_in_flight_interrupted("prompt interrupted before reply", composer_cleared)
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        Err("prompt interrupted before reply".into())
+    }
+
     #[inline(never)]
     async fn interrupt_active_turn_inner(&self) -> Result<(), String> {
         // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
@@ -3501,30 +3600,6 @@ impl ClaudeNativeHarness {
     }
 }
 
-/// Settle a retained operator receipt privately if its binding or queue entry disappears.
-fn watch_operator_receipt(
-    settlement: nexus_contracts::NativeQueueSettlement,
-    observer: Arc<dyn TurnAcceptanceObserver>,
-) {
-    tokio::spawn(async move {
-        if let Err(reason) = settlement.await {
-            observer.delivery_unknown(&reason).await;
-        }
-    });
-}
-
-fn retain_claude_operator(
-    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
-    observer: Arc<dyn TurnAcceptanceObserver>,
-) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
-    let settlement = accepted.queued_settlement();
-    let admission = accepted.retain_after_queue_admission()?;
-    if admission == nexus_contracts::OperatorPromptAdmission::NativeQueued {
-        watch_operator_receipt(settlement, observer);
-    }
-    Ok(admission)
-}
-
 fn retain_agy_operator(
     accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
     observer: Arc<dyn TurnAcceptanceObserver>,
@@ -3532,7 +3607,7 @@ fn retain_agy_operator(
     let settlement = accepted.queued_settlement();
     let retained = accepted.retain_after_queue_admission();
     if retained {
-        watch_operator_receipt(settlement, observer);
+        crate::daemon::interrupted_prompt::watch_operator_receipt(settlement, observer);
     }
     retained
 }
@@ -3542,23 +3617,50 @@ fn retain_agy_operator(
 /// pending when it ended with nothing submitted, and keep it bound when the outcome is unknown.
 async fn finish_held_claude_operator_prompt(
     delivery: BackgroundDelivery<nexus_contracts::OperatorPromptAdmission>,
+    completion: Arc<ClaudeTurnCompletion>,
     accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
     observer: Arc<dyn TurnAcceptanceObserver>,
     requeue: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
     marked: Instant,
 ) {
+    use crate::daemon::interrupted_prompt::{
+        try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
+    };
     use nexus_contracts::OperatorPromptAdmission as Admission;
     match delivery.finish().await {
         Ok(Admission::NativeQueued) => {
             accepted.mark_delivered_to_tui(true);
-            if let Err(error) = retain_claude_operator(accepted, observer.clone()) {
-                observer.delivery_unknown(&error).await;
+            match try_retain_operator_queued(accepted, observer.clone()) {
+                Ok(OperatorQueueRetain::Retained | OperatorQueueRetain::Accepted) => {}
+                Ok(OperatorQueueRetain::Interrupted(accepted)) => {
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                }
+                Err(error) => {
+                    observer.delivery_unknown(&error).await;
+                }
             }
         }
         Ok(Admission::Submitted) => {
             accepted.mark_delivered_to_tui(false);
-            if let Err(error) = accepted.wait_accepted(Duration::from_secs(30)).await {
-                observer.delivery_unknown(&error).await;
+            match accepted
+                .wait_operator_accepted(Duration::from_secs(30), STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                .await
+            {
+                Ok(OperatorAcceptance::Accepted) => {}
+                Ok(OperatorAcceptance::Interrupted) => {
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                }
+                Err(error) => {
+                    observer.delivery_unknown(&error).await;
+                }
             }
         }
         Ok(Admission::Written) => {
@@ -3575,6 +3677,23 @@ async fn finish_held_claude_operator_prompt(
             drop(accepted);
         }
         Err(error) => {
+            if completion.is_pending_interrupted(accepted.id) {
+                match accepted
+                    .wait_operator_accepted(Duration::from_secs(30), STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                    .await
+                {
+                    Ok(OperatorAcceptance::Accepted) => return,
+                    Ok(OperatorAcceptance::Interrupted) => {
+                        if let Some(handle) = accepted
+                            .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                        {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                        }
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
             observer.delivery_unknown(&error).await;
         }
     }

@@ -197,6 +197,7 @@ impl PromptAttempt {
 enum PromptAttemptOutcome {
     Completed(Value),
     AcceptedByTransport(Value),
+    Interrupted,
     BusyDeferred { setup_hold: bool },
     Rejected(ContractError),
     DeferredForShutdown,
@@ -988,6 +989,9 @@ async fn complete_claimed_row(
                 )
                 .await?
             }
+            PromptAttemptOutcome::Interrupted => {
+                return Ok(ClaimedRowDisposition::Continue);
+            }
             PromptAttemptOutcome::BusyDeferred { setup_hold } => {
                 disposition = ClaimedRowDisposition::ExitActor;
                 // Apply bounded backoff BEFORE returning the row to `pending` so the prompt
@@ -1547,7 +1551,9 @@ async fn execute_prompt_attempt(
     let budget = if is_steer {
         HARNESS_STEER_EXECUTION_TIMEOUT
     } else {
-        HARNESS_PROMPT_EXECUTION_TIMEOUT
+        state
+            .prompt_execution_timeout
+            .unwrap_or(HARNESS_PROMPT_EXECUTION_TIMEOUT)
     };
     let allows_acceptance =
         row.kind == command_kinds::harness::PROMPT && !state.captured_native_input_enabled();
@@ -1586,6 +1592,15 @@ async fn execute_prompt_attempt(
             if attempt.0.shutdown_rejected.load(Ordering::Acquire) {
                 timing.finish_and_log("shutdown_deferred");
                 return (PromptAttemptOutcome::DeferredForShutdown, None);
+            }
+            if attempt
+                .tracked_delivery()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                return (
+                    PromptAttemptOutcome::Interrupted,
+                    attempt.tracked_delivery(),
+                );
             }
             if attempt.0.busy_deferred.load(Ordering::Acquire) && attempt.close_before_entry() {
                 timing.finish_and_log("busy_deferred");
@@ -1642,6 +1657,15 @@ async fn execute_prompt_attempt(
         }
         Ok(Err(error)) => {
             attempt.close_before_entry();
+            if attempt
+                .tracked_delivery()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                return (
+                    PromptAttemptOutcome::Interrupted,
+                    attempt.tracked_delivery(),
+                );
+            }
             timing.finish_and_log("error");
             tracing::warn!(%command_id, %error, "prompt execution task failed; delivery outcome remains unknown");
             attempt
@@ -1650,6 +1674,15 @@ async fn execute_prompt_attempt(
         }
         Err(_) => {
             attempt.close_before_entry();
+            if attempt
+                .tracked_delivery()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                return (
+                    PromptAttemptOutcome::Interrupted,
+                    attempt.tracked_delivery(),
+                );
+            }
             timing.finish_and_log("timeout");
             tracing::warn!(%command_id, "prompt report deadline elapsed; detached preflight is fenced and delivery outcome remains unknown");
             attempt.unresolved("prompt receipt deadline elapsed").await
