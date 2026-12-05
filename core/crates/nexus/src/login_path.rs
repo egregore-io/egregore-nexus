@@ -435,15 +435,30 @@ pub fn service_path_findings(
         .collect()
 }
 
-/// A regular file the service could execute (following symlinks, as `execvp` does).
+/// A regular file the service could execute (following symlinks, as `execvp` does). The daemon
+/// is a per-user service (systemd `--user` unit or LaunchAgent), so it runs as this user: ask
+/// the kernel whether the effective user may execute the file, without running it. A mode
+/// check alone would accept, say, an owned 0641 file whose only execute bit is for others.
 fn is_executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+        let allowed = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        } == 0;
+        meta.is_file() && allowed
     }
     #[cfg(not(unix))]
     {

@@ -171,6 +171,14 @@ fn service_findings_require_executable_nexus_and_node() {
     let findings = service_path_findings(&unit, Some(&path), false);
     assert_eq!(findings.len(), 1);
     assert!(findings[0].contains("does not resolve `nexus`"));
+    // An execute bit for others only does not let the owner (the service user) run it.
+    // Root may execute any file with an execute bit, so this case only holds for other users.
+    fs::set_permissions(&nexus, fs::Permissions::from_mode(0o641)).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        let findings = service_path_findings(&unit, Some(&path), false);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("does not resolve `nexus`"));
+    }
     // A directory named like the command is not one either.
     fs::create_dir_all(bin.join("node")).unwrap();
     fs::set_permissions(&nexus, fs::Permissions::from_mode(0o755)).unwrap();
