@@ -1022,6 +1022,11 @@ pub trait TerminalBackend: Send + Sync {
     fn delivery_stuck_reason(&self) -> Option<String> {
         None
     }
+
+    /// Check whether the underlying terminal process or transport is still alive.
+    fn check_input_health(&self) -> InputHealth {
+        InputHealth::Healthy
+    }
 }
 
 /// Raw-PTY delivery: write `text` as a single bracketed-paste block followed by a carriage return.
@@ -1080,6 +1085,10 @@ impl TerminalBackend for PtySession {
 
     fn current_size(&self) -> Option<(u16, u16)> {
         self.winsize().map(|size| (size.cols, size.rows))
+    }
+
+    fn check_input_health(&self) -> InputHealth {
+        PtySession::check_input_health(self)
     }
 }
 

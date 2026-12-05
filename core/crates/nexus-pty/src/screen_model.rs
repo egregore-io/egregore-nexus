@@ -152,7 +152,8 @@ pub struct ScreenModelBackend {
     inner: Arc<dyn TerminalBackend>,
     parsers: Mutex<Option<ScreenParsers>>,
     /// Canonical committed output, published under the same lock as parser application/seed.
-    viewer_output: broadcast::Sender<Vec<u8>>,
+    /// Cleared (`None`) when `read_screen` exits so attached viewers observe `RecvError::Closed`.
+    viewer_output: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
     output_coherent: AtomicBool,
     consumer_epoch: Mutex<Option<Arc<LosslessConsumerEpoch>>>,
     parser_faulted: AtomicBool,
@@ -415,7 +416,7 @@ impl ScreenModelBackend {
         let model = Arc::new(Self {
             inner,
             parsers: Mutex::new(initial_parsers),
-            viewer_output,
+            viewer_output: Mutex::new(Some(viewer_output)),
             output_coherent: AtomicBool::new(initial_coherent),
             consumer_epoch: Mutex::new(initial_epoch),
             parser_faulted: AtomicBool::new(initial_parser_faulted),
@@ -457,6 +458,30 @@ impl ScreenModelBackend {
             })
             .expect("spawn terminal screen model reader");
         model
+    }
+
+    fn close_viewer_output(&self) {
+        if let Ok(mut tx) = self.viewer_output.lock() {
+            drop(tx.take());
+        }
+    }
+
+    fn subscribe_viewer_output(&self) -> Option<broadcast::Receiver<Vec<u8>>> {
+        self.viewer_output
+            .lock()
+            .ok()
+            .and_then(|tx| tx.as_ref().map(broadcast::Sender::subscribe))
+    }
+
+    fn send_viewer_output(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(tx) = self.viewer_output.lock() {
+            if let Some(sender) = tx.as_ref() {
+                let _ = sender.send(bytes);
+            }
+        }
     }
 
     // An unwind can leave the grid partially updated. Discard it under the lock
@@ -1146,6 +1171,43 @@ fn handle_reader_error(
     retry_at: &mut Option<tokio::time::Instant>,
     pending_chunk: &mut Option<ScreenChunk>,
 ) -> bool {
+    if matches!(error, broadcast::error::RecvError::Closed) {
+        if let ScreenReader::Epoch(_) = reader {
+            if let Some(next) = model.inner.attach_lossless_epoch() {
+                let retired = next.epoch.is_retired();
+                *pending_chunk = None;
+                *settle_at = None;
+                *model.consumer_epoch.lock().unwrap() = Some(next.epoch);
+                *reader = ScreenReader::Epoch(next.rx);
+                *closed = retired;
+                *retry_at = None;
+                if !retired {
+                    *model.parsers.lock().unwrap() = None;
+                    model.output_coherent.store(false, Ordering::Release);
+                    *phase = RecoveryPhase::Pending;
+                }
+                return retired;
+            }
+        } else {
+            let dead = model.inner.check_input_health() == crate::InputHealth::Dead
+                || match reader {
+                    ScreenReader::Lossless(_) => model
+                        .inner
+                        .attach_lossless()
+                        .is_some_and(|next_rx| next_rx.is_closed()),
+                    ScreenReader::Broadcast(_) => model.inner.attach().reader.is_closed(),
+                    ScreenReader::Epoch(_) => false,
+                };
+            if dead {
+                *pending_chunk = None;
+                *settle_at = None;
+                *closed = true;
+                *retry_at = None;
+                return true;
+            }
+        }
+    }
+
     *pending_chunk = None;
     *model.parsers.lock().unwrap() = None;
     model.output_coherent.store(false, Ordering::Release);
@@ -1199,6 +1261,16 @@ async fn recv_remote_size(
     }
 }
 
+struct CloseViewerOutputOnExit(Weak<ScreenModelBackend>);
+
+impl Drop for CloseViewerOutputOnExit {
+    fn drop(&mut self) {
+        if let Some(model) = self.0.upgrade() {
+            model.close_viewer_output();
+        }
+    }
+}
+
 async fn read_screen(
     backend: Weak<ScreenModelBackend>,
     mut reader: ScreenReader,
@@ -1209,6 +1281,8 @@ async fn read_screen(
 ) {
     use broadcast::error::RecvError;
     use tokio::time::{sleep_until, Instant};
+
+    let _close_viewer_output = CloseViewerOutputOnExit(backend.clone());
 
     enum Event {
         Invalidated,
@@ -1265,9 +1339,7 @@ async fn read_screen(
                         .finish_expired_synchronized_update(std::time::Instant::now())
                     {
                         // Query replies belong to the native backend owner, never a second mirror.
-                        if !commit.bytes.is_empty() {
-                            let _ = model.viewer_output.send(commit.bytes);
-                        }
+                        model.send_viewer_output(commit.bytes);
                     }
                 });
             }
@@ -1296,7 +1368,7 @@ async fn read_screen(
                                 .screen
                                 .serialize_snapshot(DEFAULT_SNAPSHOT_SCROLLBACK_LINES);
                             *slot = Some(next);
-                            let _ = model.viewer_output.send(repaint);
+                            model.send_viewer_output(repaint);
                             *size = (cols, rows);
                             model.output_coherent.store(true, Ordering::Release);
                             if let Some(ep) = model.consumer_epoch.lock().unwrap().as_ref() {
@@ -1349,9 +1421,7 @@ async fn read_screen(
                 model.with_parsers(|parsers| {
                     tracker.feed(&bytes);
                     let committed = parsers.process(&bytes);
-                    if !committed.is_empty() {
-                        let _ = model.viewer_output.send(committed);
-                    }
+                    model.send_viewer_output(committed);
                 });
                 if let Some(error) = trailing_error {
                     if handle_reader_error(
@@ -1392,9 +1462,7 @@ async fn read_screen(
                     .with_parsers(|parsers| {
                         tracker.feed(&bytes);
                         let committed = parsers.process(&bytes);
-                        if !committed.is_empty() {
-                            let _ = model.viewer_output.send(committed);
-                        }
+                        model.send_viewer_output(committed);
                     })
                     .is_some();
                 if let Some(error) = trailing_error {
@@ -1565,10 +1633,16 @@ async fn read_screen(
             Event::Retry => {
                 settle_at = None;
                 if closed {
+                    if model.inner.check_input_health() == crate::InputHealth::Dead {
+                        break;
+                    }
                     let (next_reader, next_epoch) = ScreenReader::open(model.inner.as_ref());
                     reader = next_reader;
                     *model.consumer_epoch.lock().unwrap() = next_epoch;
                     closed = reader.is_closed();
+                    if closed {
+                        break;
+                    }
                 }
                 if !closed {
                     tracker = FrameProofTracker::default();
@@ -1874,10 +1948,11 @@ impl TerminalBackend for ScreenModelBackend {
         let writer = self.inner.attach().writer;
         // The receiver is cut under the publication lock, not at the lagging raw source.
         let _parsers = self.parsers.lock().unwrap();
-        TerminalAttachment {
-            reader: self.viewer_output.subscribe(),
-            writer,
-        }
+        let reader = self.subscribe_viewer_output().unwrap_or_else(|| {
+            let (_tx, rx) = broadcast::channel(1);
+            rx
+        });
+        TerminalAttachment { reader, writer }
     }
 
     fn attach_with_snapshot(
@@ -1906,10 +1981,10 @@ impl TerminalBackend for ScreenModelBackend {
                 .screen
                 .serialize_snapshot(DEFAULT_SNAPSHOT_SCROLLBACK_LINES),
         };
-        let attachment = TerminalAttachment {
-            reader: self.viewer_output.subscribe(),
-            writer,
-        };
+        let reader = self
+            .subscribe_viewer_output()
+            .ok_or_else(|| "terminal screen model is closed".to_string())?;
+        let attachment = TerminalAttachment { reader, writer };
         Ok((attachment, Some(snapshot)))
     }
 
@@ -2049,5 +2124,9 @@ impl TerminalBackend for ScreenModelBackend {
         }
         self.inner
             .begin_automated_delivery_write(bytes, expected_mux_viewer_seq)
+    }
+
+    fn check_input_health(&self) -> crate::InputHealth {
+        self.inner.check_input_health()
     }
 }

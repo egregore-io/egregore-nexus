@@ -2857,3 +2857,73 @@ async fn option_a_v2_host_rejects_fenced_delivery_without_legacy_fallback_and_ne
         "killed mux harness must return Closed, got {err:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_model_closes_viewer_output_when_mux_host_exits() {
+    let tmp = TempMuxDir::new("screen-model-exit-closes-viewer");
+    let sid = format!("s_exit_viewer_{}", std::process::id());
+    let sock = mux_socket_path(&tmp.path, &sid);
+    let mut cfg = nexus_mux::MuxHostConfig::new(
+        &sid,
+        tmp.path.as_path(),
+        &sock,
+        "tok-exit-viewer",
+        "/bin/sh",
+    );
+    cfg.args = vec!["-c".into(), "IFS= read -r _; printf bye; exit 0".into()];
+    cfg.cols = 80;
+    cfg.rows = 24;
+    cfg.cwd = Some(tmp.path.clone());
+
+    let harness = MuxHarness::spawn_in_process(cfg)
+        .await
+        .expect("spawn mux host");
+    let model = ScreenModelBackend::wrap(Arc::new(harness.clone()));
+    assert!(
+        wait_until_async(Duration::from_secs(3), || model.input_screen_available()).await,
+        "screen model must become initially coherent"
+    );
+
+    let (mut attached, _snapshot) = model
+        .attach_with_snapshot()
+        .expect("attach_with_snapshot before exit");
+    attached
+        .writer
+        .write_bytes(b"\n")
+        .expect("trigger child exit");
+
+    let mut seen = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match attached.reader.recv().await {
+                Ok(bytes) => seen.extend_from_slice(&bytes),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        closed,
+        "ScreenModelBackend viewer_output must close within 2s after mux-host exits"
+    );
+    assert!(
+        String::from_utf8_lossy(&seen).contains("bye"),
+        "expected 'bye' before Closed, got {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        model.attach_with_snapshot().is_err(),
+        "subsequent attach_with_snapshot() after exit must return Err"
+    );
+    assert!(
+        matches!(
+            model.attach().reader.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ),
+        "subsequent attach() after exit must return an already-closed receiver"
+    );
+}

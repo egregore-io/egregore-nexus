@@ -233,17 +233,21 @@ impl TerminalBackend for T944AtomicBackend {
     }
 }
 
-async fn t944_client(
-    backend: Arc<dyn TerminalBackend>,
-) -> (UnixStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+struct T944Handle {
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    _binding_tx: watch::Sender<bool>,
+}
+
+async fn t944_client(backend: Arc<dyn TerminalBackend>) -> (UnixStream, T944Handle) {
     let (mut client, server) = UnixStream::pair().unwrap();
+    let (binding_tx, binding_active) = watch::channel(true);
     let task = tokio::spawn(handle_terminal_client(
         server,
         SessionId("s_t944".into()),
         "fixture-token".into(),
         backend,
         Arc::new(HoldCtrlCGuard),
-        Arc::new(AtomicBool::new(true)),
+        binding_active,
     ));
     write_terminal_frame(&mut client, TerminalFrame::Auth("fixture-token".into()))
         .await
@@ -254,7 +258,13 @@ async fn t944_client(
             session_id: "s_t944".into()
         }
     );
-    (client, task)
+    (
+        client,
+        T944Handle {
+            task,
+            _binding_tx: binding_tx,
+        },
+    )
 }
 
 async fn t944_frame(client: &mut UnixStream) -> TerminalFrame {
@@ -264,9 +274,9 @@ async fn t944_frame(client: &mut UnixStream) -> TerminalFrame {
         .unwrap()
 }
 
-async fn t944_close(client: UnixStream, task: tokio::task::JoinHandle<std::io::Result<()>>) {
+async fn t944_close(client: UnixStream, handle: T944Handle) {
     drop(client);
-    tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(2), handle.task)
         .await
         .expect("disconnected terminal task must exit")
         .unwrap()
@@ -279,7 +289,7 @@ async fn t944_atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
         raw: T944RawBackend::new(),
         state: Mutex::new(b"seed\r\n".to_vec()),
     });
-    let (mut client, task) = t944_client(backend.clone()).await;
+    let (mut client, handle) = t944_client(backend.clone()).await;
     assert_eq!(
         t944_frame(&mut client).await,
         TerminalFrame::Resize { cols: 80, rows: 24 }
@@ -296,7 +306,7 @@ async fn t944_atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
         panic!("later output must retain the same live reader");
     };
     observed.extend(bytes);
-    t944_close(client, task).await;
+    t944_close(client, handle).await;
     assert_eq!(
         observed, b"seed\r\nraced-once\r\nafter-boundary\r\n",
         "one seed plus its exact live suffix must contain every byte exactly once"
@@ -306,7 +316,7 @@ async fn t944_atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
 #[tokio::test]
 async fn t944_raw_backend_without_snapshot_keeps_its_live_stream() {
     let backend = T944RawBackend::new();
-    let (mut client, task) = t944_client(backend.clone()).await;
+    let (mut client, handle) = t944_client(backend.clone()).await;
     // Hello precedes the backend attachment. Raw-only backends have no seed frame to fence
     // that cut, so wait on the actual subscription rather than racing the task scheduler.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -321,7 +331,7 @@ async fn t944_raw_backend_without_snapshot_keeps_its_live_stream() {
         t944_frame(&mut client).await,
         TerminalFrame::Output(b"raw-live-only".to_vec())
     );
-    t944_close(client, task).await;
+    t944_close(client, handle).await;
 }
 
 struct T944UnsupportedSnapshotBackend(Arc<T944RawBackend>);
@@ -464,4 +474,127 @@ async fn t944_lagged_viewer_errors_and_closes_without_forwarding_a_raw_continuat
         "no raw continuation may follow the terminal error"
     );
     t944_close(client, task).await;
+}
+
+#[tokio::test]
+async fn handle_terminal_client_closes_socket_when_screen_model_exits() {
+    let pty = PtySession::spawn(
+        {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "printf ready; IFS= read -r _; printf bye; exit 0"]);
+            cmd
+        },
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let backend = ScreenModelBackend::wrap(Arc::new(pty.clone()));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !backend.contents().contains("ready") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("screen model never saw ready output");
+
+    let (mut client, handle) = t944_client(backend.clone()).await;
+    assert_eq!(
+        t944_frame(&mut client).await,
+        TerminalFrame::Resize { cols: 80, rows: 24 }
+    );
+    let TerminalFrame::Output(seed) = t944_frame(&mut client).await else {
+        panic!("expected initial snapshot output");
+    };
+    assert!(String::from_utf8_lossy(&seed).contains("ready"));
+
+    write_terminal_frame(&mut client, TerminalFrame::Input(b"go\n".to_vec()))
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    let eof = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match read_terminal_frame(&mut client).await {
+                Ok(TerminalFrame::Output(bytes)) => seen.extend_from_slice(&bytes),
+                Ok(_) => {}
+                Err(err) => return err,
+            }
+        }
+    })
+    .await
+    .expect("terminal socket did not close after screen model exit");
+    assert!(
+        matches!(
+            eof.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "expected clean socket EOF, got {eof:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&seen).contains("bye"),
+        "final output before exit must flush to client: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    tokio::time::timeout(Duration::from_secs(2), handle.task)
+        .await
+        .expect("handle_terminal_client task must exit")
+        .unwrap()
+        .unwrap();
+    let _ = pty.kill();
+}
+
+#[tokio::test]
+async fn unbind_terminates_connected_terminal_client() {
+    let dir = std::env::temp_dir().join(format!("nexus-t1007-unbind-test-{}", std::process::id()));
+    let dir_str = dir.to_string_lossy().to_string();
+    let _env = crate::cli::ambient::TestEnvGuard::new(&[(
+        "NEXUS_TERMINAL_MANIFEST_DIR",
+        Some(dir_str.as_str()),
+    )]);
+
+    let pty = PtySession::spawn(
+        {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "sleep 30"]);
+            cmd
+        },
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let backend = ScreenModelBackend::wrap(Arc::new(pty.clone()));
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId("s_t1007_unbind".to_string());
+    let endpoint = registry.bind(session.clone(), backend.clone()).unwrap();
+
+    let mut client = connect_and_drain_initial(&endpoint, &session).await;
+
+    // Unbind while client is connected and idle (no 0x03 sent): socket must close immediately.
+    registry.unbind(&session);
+
+    let eof = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_terminal_frame(&mut client).await {
+                Ok(_) => {}
+                Err(err) => return err,
+            }
+        }
+    })
+    .await
+    .expect("unbind must terminate connected terminal client within 2s");
+    assert!(matches!(
+        eof.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    ));
+
+    let _ = pty.kill();
+    let _ = std::fs::remove_dir_all(&dir);
 }
