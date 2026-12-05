@@ -351,6 +351,7 @@ async function createBusNode(
       await new Promise<void>((resolve) => harness.server.close(() => resolve()));
     },
     async close() {
+      bridge.stop();
       await manager.stop();
       await harness.stopServer();
       db.close();
@@ -441,6 +442,64 @@ async function connectPair(
 }
 
 describe("PeerBusBridge (two-node shared channels, membership sync, and name@node DMs)", () => {
+  it("T1032: a committed two-node DM keeps its receipt while a later terminal error returns a separate exact-sender notification", async () => {
+    const desk = await createBusNode("desk", "earl", { allowTalkMode: true });
+    const box2 = await createBusNode("box2", "operator", { allowTalkMode: true });
+    await seedLocalAgent(desk.db, { agentId: "a_sender", name: "sender" });
+    await seedLocalAgent(box2.db, { agentId: "a_receiver", name: "receiver" });
+    await connectPair(desk, box2, "talk");
+    await waitFor(async () => (await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_receiver'")).rows.length === 1);
+    const notifications: Array<{ request: unknown; caller?: GatewayCallerIdentity }> = [];
+    const submit = desk.commands.submit;
+    desk.commands.submit = async <T>(kind: string, req: unknown, caller?: GatewayCallerIdentity, opts?: { idempotencyKey?: string }): Promise<T> => {
+      if (kind !== COMMAND_KINDS.notificationSend) return submit<T>(kind, req, caller, opts);
+      notifications.push({ request: req, caller });
+      return { messageId: "m_failure_notice" } as T;
+    };
+    const ack = await desk.bridge.trySendRemoteDm({
+      to: { verb: "dm", name: "receiver@box2", agentId: "a_receiver" }, body: "committed payload",
+    }, { name: "sender", project: "default", kind: Kind.Agent, agentId: "a_sender", tier: Tier.Agent }, "t1032-original");
+    expect(ack?.messageId).toBeTruthy();
+    expect(notifications).toHaveLength(0);
+    const original = await desk.db.execute({ sql: "SELECT * FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] });
+    const remoteId = String(original.rows[0].remote_message_id);
+    await applyCanonicalProjection(box2.db, {
+      version: 1, daemonEpoch: "t1032-terminal-error", seq: 1, eventId: "t1032-error", occurredAt: Date.now(), kind: "delivery.settled",
+      payload: { messageId: remoteId, recipientAgentId: "a_receiver", recipientSessionId: "s_a_receiver", attempt: 1,
+        state: "error", errorCode: "inject_failed", errorReason: "PRIVATE_PROVIDER_ERROR" },
+    });
+    await waitFor(() => notifications.length === 1);
+    const notice = notifications[0].request as { target: unknown; body: string };
+    expect(notice.target).toEqual({ kind: "agent", agentId: "a_sender" });
+    expect(JSON.parse(notice.body)).toMatchObject({ localMessageId: ack!.messageId, remoteMessageId: remoteId, errorCode: "receiver_delivery_failed" });
+    expect(notice.body).not.toContain("PRIVATE_PROVIDER_ERROR");
+    expect(notifications[0].caller?.kind).toBe(Kind.Notification);
+    expect(box2.receivedDms).toHaveLength(1);
+    expect((await desk.db.execute({ sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] })).rows[0].remote_message_id).toBe(remoteId);
+  });
+
+  it("T1032: deterministic precommit refusals are typed and sanitized; unknown acceptance failures remain uncertain", async () => {
+    const desk = await createBusNode("desk", "earl");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_receiver", name: "receiver" });
+    await connectPair(desk, box2);
+    const submit = box2.commands.submit;
+    let error = new GatewayError(400, "PRIVATE_DETAIL");
+    box2.commands.submit = async <T>(kind: string, req: unknown, caller?: GatewayCallerIdentity, opts?: { idempotencyKey?: string }): Promise<T> => {
+      if (kind === COMMAND_KINDS.messagePostSend) throw error;
+      return submit<T>(kind, req, caller, opts);
+    };
+    for (const [code, expected, status] of [[400, "dm_invalid_request", 400], [-32602, "dm_invalid_request", 400],
+      [403, "dm_forbidden", 403], [-32007, "dm_hook_rejected", 409], [-32603, "peer_delivery_uncertain", 504]] as const) {
+      error = new GatewayError(code, "PRIVATE_DETAIL");
+      await expect(desk.manager.callRpcForGeneration("box2", 1, "bus.dm.send", {
+        deliveryId: `refusal_${code}`, originNode: "desk", via: ["desk"], from: "earl", fromKind: "human",
+        toAgentId: "a_receiver", body: "refused before commit",
+      })).rejects.toMatchObject({ code: expected, status, message: expect.not.stringContaining("PRIVATE_DETAIL") });
+    }
+    expect(box2.receivedDms).toHaveLength(0);
+  });
+
   it("auto-shares a thread when adding a remote agent, mirrors posts bidirectionally without loops, and syncs member removal", async () => {
     const desk = await createBusNode("desk", "earl");
     const box2 = await createBusNode("box2", "operator");

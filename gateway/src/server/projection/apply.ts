@@ -1,4 +1,5 @@
 import type { Client, Transaction } from "@libsql/client";
+import { enqueuePeerDeliveryFailure, wakePeerDeliveryFailures } from "../peer/deliveryFailure";
 import { parseRuntimeModelReport, readStoredModelReport } from "./modelReport";
 import { parseRuntimeSupervisionChange, parseRuntimeSupervisionReport, readStoredSupervisionReport } from "./supervisionReport";
 
@@ -87,6 +88,7 @@ export async function applyCanonicalProjection(
       },
     );
   if (result === "applied" && event.kind === "message.accepted") notifyTransportOutbox();
+  if (result === "applied" && event.kind === "delivery.settled") wakePeerDeliveryFailures();
   return result;
 }
 
@@ -448,6 +450,7 @@ async function materialize(
           event.eventId,
         ],
       });
+      await enqueuePeerDeliveryFailure(tx, payload, event.occurredAt);
       return;
     }
     case "notification.emitted": {

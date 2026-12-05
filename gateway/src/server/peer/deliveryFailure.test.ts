@@ -1,0 +1,181 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Client } from "@libsql/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
+import { applyCanonicalProjection } from "@server/projection/apply";
+import { createGatewayStore } from "@server/store/client";
+import { insertCanonicalMessage } from "@server/store/repos/messages";
+import { Kind, Locality, Tier } from "@shared/types";
+import { PeerLinkError, PeerLinkManager } from "./manager";
+import { insertPeerLink } from "./store";
+import { DM_FAILURE_RPC, PeerDeliveryFailureReporter, failureReportId } from "./deliveryFailure";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+
+async function fixture(name: string) {
+  const folder = await mkdtemp(join(tmpdir(), "peer-failure-"));
+  const url = pathToFileURL(join(folder, "gateway.sqlite")).href;
+  let db = await createGatewayStore({ url });
+  const manager = new PeerLinkManager({
+    db: () => db, localNodeName: name, nexusHome: folder, machineIdReader: () => `machine-${folder}`,
+  });
+  const link = await insertPeerLink(db, {
+    node: "remote", direction: "outbound", approvalState: "approved", mode: "talk",
+    token: "test-only-link-token", remoteNodeId: "12345678-1234-5234-9234-123456789abc",
+  });
+  const effects = new Map<string, { messageId: string }>();
+  const submissions: Array<{ request: Record<string, unknown>; caller?: GatewayCallerIdentity }> = [];
+  const commands: CommandIntentSender = {
+    async submit<T>(_kind: string, raw: unknown, caller?: GatewayCallerIdentity, options?: { idempotencyKey?: string }): Promise<T> {
+      const key = options?.idempotencyKey ?? "missing";
+      submissions.push({ request: raw as Record<string, unknown>, caller });
+      if (!effects.has(key)) effects.set(key, { messageId: `notification-${effects.size}` });
+      return effects.get(key) as T;
+    },
+  };
+  const reporter = new PeerDeliveryFailureReporter({ db: () => db, manager, commands, localOperatorName: () => "operator" });
+  cleanups.push(async () => { reporter.stop(); await manager.stop(); db.close(); await rm(folder, { recursive: true, force: true }); });
+  return {
+    get db() { return db; }, manager, link, reporter, effects, submissions,
+    async reopen() { db.close(); db = await createGatewayStore({ url }); },
+    ctx: { peerNode: "remote", linkMode: "talk" as const, linkGeneration: link.generation },
+  };
+}
+
+function report(generation = 1, attempt = 1) {
+  const fields = {
+    deliveryId: "dm-original", remoteMessageId: "m-committed-at-receiver", failedRecipientAgentId: "a-receiver",
+    originGeneration: generation, attempt, errorCode: "receiver_delivery_failed" as const,
+  };
+  return { ...fields, reportId: failureReportId(fields) };
+}
+
+async function origin(f: Awaited<ReturnType<typeof fixture>>, human = false) {
+  await insertCanonicalMessage(f.db, {
+    messageId: "m-original", kind: "dm", fromName: human ? "operator" : "sender",
+    ...(human ? {} : { fromAgentId: "a-original-sender" }), toName: "receiver@remote", toAgentId: "a-receiver",
+    body: "original payload", createdAt: 1,
+    provenance: { kind: human ? Kind.Human : Kind.Agent, locality: Locality.Local,
+      peer: { peerLinkId: f.link.linkId, peerNodeId: f.link.remoteNodeId, peerLinkGeneration: f.link.generation,
+        deliveryId: "dm-original", remoteMessageId: "m-committed-at-receiver" } },
+  });
+  await f.db.execute({
+    sql: `INSERT INTO peer_dm_deliveries (origin_node,delivery_id,caller_key,peer_node,target_name,target_agent_id,remote_message_id,local_message_id,created_at)
+      VALUES ('local','dm-original','a-original-sender','remote','receiver','a-receiver','m-committed-at-receiver','m-original',1)`, args: [],
+  });
+}
+
+async function settlement(f: Awaited<ReturnType<typeof fixture>>, state = "error", seq = 1) {
+  return applyCanonicalProjection(f.db, {
+    version: 1, daemonEpoch: "receiver-epoch", seq, eventId: `settled-${seq}`, occurredAt: seq,
+    kind: "delivery.settled", payload: { messageId: "m-committed-at-receiver", recipientAgentId: "a-receiver",
+      recipientSessionId: "s-receiver", attempt: 1, state, errorCode: "provider_error",
+      errorReason: "PRIVATE_PROVIDER_DETAIL_DO_NOT_FORWARD", failedAt: seq },
+  });
+}
+
+async function inbound(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.db.execute({
+    sql: `INSERT INTO bus_messages (message_id,kind,to_agent_id,body,provenance_json,metadata_json,created_at)
+      VALUES ('m-committed-at-receiver','dm','a-receiver','original payload','{}',?,1)`,
+    args: [JSON.stringify({ peer: { originLinkId: f.link.linkId, originNodeId: f.link.remoteNodeId,
+      originLinkGeneration: f.link.generation, originGeneration: 1, deliveryId: "dm-original" } })],
+  });
+}
+
+describe("committed peer DM receiver failure", () => {
+  it("commits a durable, sanitized report with the error projection; restart and replay retain one report", async () => {
+    const f = await fixture("receiver"); await inbound(f);
+    await settlement(f);
+    await f.reopen();
+    await settlement(f); // projection replay, not a second failure effect
+    const rows = await f.db.execute("SELECT * FROM peer_delivery_failures");
+    expect(rows.rows).toHaveLength(1);
+    expect(JSON.parse(String(rows.rows[0].report_json))).toEqual(report());
+    expect(String(rows.rows[0].report_json)).not.toContain("PRIVATE_PROVIDER");
+    expect((await f.db.execute("SELECT body FROM bus_messages")).rows[0].body).toBe("original payload");
+  });
+
+  it("rolls back the settlement and projection cursor if durable report admission fails", async () => {
+    const f = await fixture("receiver"); await inbound(f);
+    await f.db.execute("CREATE TRIGGER refuse_report BEFORE INSERT ON peer_delivery_failures BEGIN SELECT RAISE(ABORT, 'held admission'); END");
+    await expect(settlement(f)).rejects.toThrow();
+    expect((await f.db.execute("SELECT * FROM delivery_outcomes")).rows).toHaveLength(0);
+    await f.db.execute("DROP TRIGGER refuse_report");
+    await settlement(f);
+    expect((await f.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(1);
+  });
+
+  it("does not report success, local messages, notification failures or recipient mismatches", async () => {
+    const f = await fixture("receiver"); await inbound(f);
+    await settlement(f, "delivered");
+    await f.db.execute("UPDATE bus_messages SET kind = 'notification'");
+    await settlement(f, "error", 2);
+    await f.db.execute("UPDATE bus_messages SET kind = 'dm', to_agent_id = 'replacement'");
+    await settlement(f, "error", 3);
+    expect((await f.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(0);
+  });
+
+  it("waits for original receipt instead of inventing acceptance, then notifies the exact agent once by stable key", async () => {
+    const f = await fixture("origin");
+    await expect(f.reporter.receive(report(), f.ctx)).rejects.toMatchObject({ code: "receipt_pending" });
+    expect(f.effects.size).toBe(0);
+    await origin(f);
+    const first = await f.reporter.receive(report(), f.ctx);
+    await f.reopen();
+    expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
+    expect(f.effects.size).toBe(1);
+    const { caller, request } = f.submissions[0];
+    expect(request.target).toEqual({ kind: "agent", agentId: "a-original-sender" });
+    expect(caller).toMatchObject({ kind: Kind.Notification, locality: Locality.Trusted, tier: Tier.Agent, access: "peer-delivery" });
+    expect(caller?.agentId).toBeUndefined();
+    expect(JSON.parse(String(request.body))).toMatchObject({ localMessageId: "m-original", remoteMessageId: report().remoteMessageId });
+    expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries")).rows[0].remote_message_id).toBe(report().remoteMessageId);
+  });
+
+  it("rejects wrong message, failed recipient, generation and replacement link proofs", async () => {
+    const f = await fixture("origin"); await origin(f);
+    for (const change of [{ remoteMessageId: "other" }, { failedRecipientAgentId: "same-name-replacement" }, { originGeneration: 2 }]) {
+      const r = { ...report(), ...change }; r.reportId = failureReportId(r);
+      await expect(f.reporter.receive(r, f.ctx)).rejects.toBeInstanceOf(PeerLinkError);
+    }
+    await f.db.execute("UPDATE peer_links SET link_id = 'replacement-link'");
+    await expect(f.reporter.receive(report(), f.ctx)).rejects.toMatchObject({ code: "receipt_pending" });
+    expect(f.effects.size).toBe(0);
+  });
+
+  it("keeps operator mail out of agent name resolution and gives duplicate reports one canonical notice", async () => {
+    const f = await fixture("origin"); await origin(f, true);
+    const first = await f.reporter.receive(report(), f.ctx);
+    expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
+    expect(f.submissions).toHaveLength(0);
+    const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
+    expect(notices.rows).toHaveLength(1);
+    expect(notices.rows[0].to_agent_id).toBeNull();
+    expect(JSON.parse(String(notices.rows[0].provenance_json)).kind).toBe(Kind.Notification);
+  });
+
+  it("retains a lost report ACK and resends only the same report, never the original DM", async () => {
+    const receiver = await fixture("receiver"); await inbound(receiver); await settlement(receiver);
+    const sender = await fixture("origin"); await origin(sender);
+    let dropped = false;
+    const rpc = vi.spyOn(receiver.manager, "callRpcForGeneration").mockImplementation(async <T>(_node: string, _gen: number, method: string, raw: unknown) => {
+      expect(method).toBe(DM_FAILURE_RPC);
+      const ack = await sender.reporter.receive(raw, sender.ctx);
+      if (!dropped) { dropped = true; throw new PeerLinkError("peer_timeout", "test lost report ACK", 504); }
+      return ack as T;
+    });
+    receiver.reporter.start();
+    await vi.waitFor(() => expect(sender.effects.size).toBe(1));
+    await vi.waitFor(async () => { await receiver.reporter.flush(); expect(rpc.mock.calls.length).toBeGreaterThanOrEqual(2); });
+    await vi.waitFor(async () => expect((await receiver.db.execute("SELECT state FROM peer_delivery_failures")).rows[0].state).toBe("done"));
+    receiver.reporter.stop();
+    expect(sender.effects.size).toBe(1);
+    expect(rpc.mock.calls.every((call) => JSON.stringify(call[3]) === JSON.stringify(rpc.mock.calls[0][3]))).toBe(true);
+    expect((await receiver.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0].n).toBe(1);
+  });
+});

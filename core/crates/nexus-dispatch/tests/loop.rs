@@ -3615,6 +3615,15 @@ async fn fault1_operator_action_hold_sets_provider_limited_coalesces_sender_noti
 
 #[tokio::test]
 async fn fault1_dead_runtime_terminal_failure_does_not_retry_and_notifies_sender() {
+    assert_dead_runtime_failure(false).await;
+}
+
+#[tokio::test]
+async fn t1032_remote_sender_terminal_failure_retains_authoritative_projection_without_local_sender() {
+    assert_dead_runtime_failure(true).await;
+}
+
+async fn assert_dead_runtime_failure(remote_sender: bool) {
     struct DeadPtyExec {
         attempts: AtomicUsize,
     }
@@ -3668,24 +3677,31 @@ async fn fault1_dead_runtime_terminal_failure_does_not_retry_and_notifies_sender
         })
         .await
         .unwrap();
-    sessions
-        .create(nexus_store::repos::NewSession {
-            session_id: sender.clone(),
-            name: Some("kane".into()),
-            agent: Some("agy".into()),
-            kind: "agent".into(),
-            role: None,
-            tier: "agent".into(),
-            harness_session_id: None,
-            client_key: Some("ck_kane".into()),
-            cwd: Some("/tmp".into()),
-            project: PROJECT.into(),
-            transport: Some("acp".into()),
-        })
-        .await
-        .unwrap();
+    if !remote_sender {
+        sessions
+            .create(nexus_store::repos::NewSession {
+                session_id: sender.clone(),
+                name: Some("kane".into()),
+                agent: Some("agy".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_kane".into()),
+                cwd: Some("/tmp".into()),
+                project: PROJECT.into(),
+                transport: Some("acp".into()),
+            })
+            .await
+            .unwrap();
+    }
 
-    insert(&store, &dm("m_dead_pty", "kane", "hello dead runtime")).await;
+    let sender_name = if remote_sender {
+        "sender@remote"
+    } else {
+        "kane"
+    };
+    insert(&store, &dm("m_dead_pty", sender_name, "hello dead runtime")).await;
     Inbox::new(&store)
         .enqueue(&MessageId("m_dead_pty".into()), &recipient)
         .await
@@ -3731,6 +3747,31 @@ async fn fault1_dead_runtime_terminal_failure_does_not_retry_and_notifies_sender
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get::<String>(0).unwrap(), "target_unreachable");
+
+    if remote_sender {
+        let effect = Inbox::new(&store)
+            .gateway_delivery_effect(&MessageId("m_dead_pty".into()), &recipient)
+            .await
+            .unwrap()
+            .expect("terminal failure has an authoritative projection");
+        assert_eq!(effect.payload["messageId"], "m_dead_pty");
+        assert_eq!(effect.payload["recipientSessionId"], recipient.0);
+        assert_eq!(effect.payload["state"], "error");
+        assert_eq!(effect.payload["attempt"], 1);
+        assert_eq!(effect.payload["errorCode"], "target_unreachable");
+        let mut notices = store
+            .conn
+            .query("SELECT COUNT(*) FROM messages WHERE kind = 'notification'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            notices.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            0,
+            "a remote sender has no local inbox; its failure must return through the peer outbox"
+        );
+        task.abort();
+        return;
+    }
 
     // Sender must receive a delivery-failure notification (never silently dropped).
     let mut notice_rows = store

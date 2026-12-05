@@ -383,6 +383,7 @@ export async function createHeadlessGatewayServer(
   } catch (error) {
     unpublishPeerRelay?.();
     await lifecycle.stopPeerRelay?.(peerRelay).catch(() => undefined);
+    peerBusBridge?.stop();
     unpublishPeerBusBridge?.();
     unpublishPeerLinkManager?.();
     await lifecycle.stopPeerLinks?.(peerLinkManager).catch(() => undefined);
@@ -413,6 +414,7 @@ export async function createHeadlessGatewayServer(
   } catch (error) {
     await sockets?.shutdown().catch(() => undefined);
     unpublishPeerRelay?.();
+    peerBusBridge?.stop();
     unpublishPeerBusBridge?.();
     unpublishPeerLinkManager?.();
     unpublishTransportHost?.();
@@ -437,7 +439,7 @@ export async function createHeadlessGatewayServer(
       for (const stop of [
         () => { unpublishPeerRelay?.(); unpublishPeerRelay = undefined; },
         () => lifecycle.stopPeerRelay?.(peerRelay),
-        () => { unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
+        () => { peerBusBridge?.stop(); unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
         () => { unpublishPeerLinkManager?.(); unpublishPeerLinkManager = undefined; },
         () => lifecycle.stopPeerLinks?.(peerLinkManager),
         () => { unpublishTransportHost?.(); unpublishTransportHost = undefined; },

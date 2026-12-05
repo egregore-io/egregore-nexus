@@ -10,6 +10,9 @@
 
 ### Changed
 
+- Preserve committed peer DM receipts when receiver injection later fails. Return a separate,
+  sanitized, exact-sender notification with durable report retries; never replay the original DM.
+
 - Recover linked-node DM receipts after socket replacement or an RPC timeout using the original
   durable delivery ID. Unresolved receipts report delivery uncertainty rather than non-delivery;
   redundant outbound dials no longer replace a healthy peer connection.

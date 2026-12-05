@@ -1919,6 +1919,21 @@ async fn resolve_command_caller_with_kind(
     state: &AppState,
     row: &CommandIntentRow,
 ) -> Result<(Caller, Option<Kind>), ContractError> {
+    if is_gateway_peer_delivery_notification(row) {
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(row.caller_session_id.clone().expect("validated peer notification")),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Trusted,
+                access: Some("peer-delivery".into()),
+                principal_id: row.caller_principal_id.clone(),
+            },
+            Some(Kind::Notification),
+        ));
+    }
     if is_local_operator(row) {
         return Ok((
             Caller {
@@ -2197,6 +2212,36 @@ fn is_verified_source_push(row: &CommandIntentRow) -> bool {
             == Some(entity_kind::dotted(Locality::Local, Kind::Notification).as_str())
         && row.caller_tier.as_deref() == Some("agent")
         && row.caller_client_key.is_none()
+}
+
+fn is_gateway_peer_delivery_notification(row: &CommandIntentRow) -> bool {
+    if row.caller_kind.as_deref()
+        != Some(entity_kind::dotted(Locality::Trusted, Kind::Notification).as_str())
+        || row.caller_tier.as_deref() != Some("agent")
+    {
+        return false;
+    }
+    let caller = nexus_contracts::DaemonIpcCaller {
+        name: Some(row.caller_name.clone()),
+        project: row.project.clone(),
+        session_id: row.caller_session_id.clone(),
+        runtime_id: row.caller_runtime_id.clone(),
+        agent_id: row.caller_agent_id.clone(),
+        client_key: row.caller_client_key.clone(),
+        principal_id: row.caller_principal_id.clone(),
+        kind: Kind::Notification,
+        locality: Locality::Trusted,
+        access: Some("peer-delivery".into()),
+        tier: Tier::Agent,
+    };
+    serde_json::from_str(&row.request_json).is_ok_and(|params| {
+        super::peer_delivery_failure::valid_request(
+            &row.kind,
+            &caller,
+            &params,
+            row.idempotency_key.as_deref(),
+        )
+    })
 }
 
 fn is_gateway_transport_external_principal(row: &CommandIntentRow) -> bool {

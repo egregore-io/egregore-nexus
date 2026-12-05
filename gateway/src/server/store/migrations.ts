@@ -132,6 +132,16 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     created_at INTEGER NOT NULL,
     PRIMARY KEY (origin_node, delivery_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS peer_delivery_failures (
+    report_id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    report_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS peer_grants (
     node_name TEXT NOT NULL,
     subject_kind TEXT NOT NULL,

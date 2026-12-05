@@ -41,6 +41,30 @@ The trace reports the numeric WebSocket close code and, when observed by the Gat
 fixed local cause such as replacement or heartbeat timeout. An unknown cause does not
 identify the initiator. The trace does not include raw close reasons, credentials, URLs,
 or message payloads. Remove the environment variable after collecting the diagnostic window.
+## Receiver failures after a committed DM
+
+A peer DM's `messageId` acknowledges durable acceptance, not completion of a model turn. If the
+receiver later records a terminal injection failure, the original receipt remains valid. Nodes
+supporting failure reports send a separate `peer.delivery.failure` notification to the original
+sender's immutable agent ID, or to the explicit local operator mail sink. A same-name replacement
+does not receive an old agent's notice.
+
+The notification body is bounded JSON with `localMessageId`, `remoteMessageId`,
+`failedRecipientAgentId`, `reportId`, `attempt`, and the fixed code `receiver_delivery_failed`.
+It describes that attempt, not the current outcome of a later retry. Provider error text and
+credentials are never included. A failure notice does not automatically resend the DM.
+
+Reports are committed with the receiver's delivery projection and retried by their original
+report ID after disconnection, a lost report ACK or Gateway restart. They require the exact
+approved link generation and the sender's original durable receipt; absent or legacy identity
+proofs are not reconstructed from names. Admission refuses revoked/replaced link generations.
+Both Gateways need this feature; unsupported peers cannot return these notices. This path covers
+peer DMs only, not shared-thread or IM delivery failures.
+
+The outbox admits at most 4096 pending reports and retains at most 4096 completed/superseded
+records. Admission failure backpressures projection acknowledgements instead of dropping a
+failure. Each background pass sends at most 16 reports, with a three-second RPC timeout per report.
+None of this changes the original DM acceptance response.
 
 ## Per-peer agent visibility
 

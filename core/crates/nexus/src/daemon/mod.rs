@@ -31,6 +31,7 @@ pub mod interrupted_prompt;
 pub mod lifecycle;
 pub mod mcp_hub_client;
 pub mod memory;
+pub mod peer_delivery_failure;
 mod model_reporting;
 pub mod native_forwarder;
 mod native_model_state;

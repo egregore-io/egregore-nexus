@@ -12,6 +12,7 @@ import { Kind, Locality, type Ack, type SendRequest } from "@shared/types";
 import { PeerLinkError, type PeerLinkManager, type PeerLinkRequestContext } from "./manager";
 import { buildDelegatedPeerCaller } from "./sessionProxy";
 import { sendDmWithReceiptRecovery } from "./dmReceiptRecovery";
+import { PeerDeliveryFailureReporter } from "./deliveryFailure";
 import {
   formatQualifiedRemoteName,
   isValidNodeName,
@@ -147,6 +148,7 @@ export class PeerBusBridge {
   private readonly changeBus: GatewayChangeBus;
   private readonly localOperatorName: () => string;
   private readonly now: () => number;
+  private readonly deliveryFailures: PeerDeliveryFailureReporter;
   private readonly seenInbound = new SeenDeliveryCache();
   private readonly inFlightInbound = new Map<string, Promise<{ ok: true; messageId: string }>>();
   private readonly seenOutboundDm = new SeenDeliveryCache();
@@ -166,6 +168,10 @@ export class PeerBusBridge {
     this.changeBus = deps.changeBus ?? gatewayChangeBus;
     this.localOperatorName = deps.localOperatorName ?? resolveLocalOperatorName;
     this.now = deps.now ?? Date.now;
+    this.deliveryFailures = new PeerDeliveryFailureReporter({
+      db: this.getDb, manager: this.manager, commands: this.commands, localOperatorName: this.localOperatorName,
+      changeBus: this.changeBus,
+    });
   }
 
   get localNodeName(): string {
@@ -174,6 +180,7 @@ export class PeerBusBridge {
 
   /** Register allowlisted border RPC and `bus.deliver` hooks on the peer link manager. */
   register(): void {
+    this.deliveryFailures.start();
     this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadShare, async (params, ctx) =>
       this.handleInboundThreadShareRpc(params, ctx),
     );
@@ -196,6 +203,8 @@ export class PeerBusBridge {
       void this.syncSharedThreadsForPeer(node);
     });
   }
+
+  stop(): void { this.deliveryFailures.stop(); }
 
   /** Reconcile persisted immutable thread mappings and offline unshares on reconnect. */
   async syncSharedThreadsForPeer(node: string): Promise<void> {
@@ -834,6 +843,7 @@ export class PeerBusBridge {
       },
       params: {
         deliveryId,
+        originGeneration: peerLink.generation,
         originNode: this.manager.localNodeName,
         via: [this.manager.localNodeName],
         to: target.remoteName,
@@ -872,6 +882,7 @@ export class PeerBusBridge {
       peerNode: target.node,
       peerLinkId: peerLink.linkId,
       peerNodeId: peerLink.remoteNodeId,
+      peerLinkGeneration: peerLink.generation,
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       caller,
@@ -1040,6 +1051,7 @@ export class PeerBusBridge {
     peerNode: string;
     peerLinkId?: string;
     peerNodeId?: string;
+    peerLinkGeneration?: number;
     targetName: string;
     targetAgentId?: string;
     caller: GatewayCallerIdentity;
@@ -1068,6 +1080,7 @@ export class PeerBusBridge {
           remoteMessageId: input.remoteMessageId,
           ...(input.peerLinkId ? { peerLinkId: input.peerLinkId } : {}),
           ...(input.peerNodeId ? { peerNodeId: input.peerNodeId } : {}),
+          ...(input.peerLinkGeneration ? { peerLinkGeneration: input.peerLinkGeneration } : {}),
         },
       },
       createdAt: input.createdAt,
@@ -1084,6 +1097,7 @@ export class PeerBusBridge {
       peerNode: string;
       peerLinkId?: string;
       peerNodeId?: string;
+      peerLinkGeneration?: number;
       targetName: string;
       targetAgentId?: string;
       caller: GatewayCallerIdentity;
@@ -1667,6 +1681,7 @@ export class PeerBusBridge {
     return this.deliverInboundDm(
       {
         deliveryId,
+        originGeneration: optionalNumber(params.originGeneration),
         originNode,
         via,
         to: optionalString(params.to),
@@ -1973,6 +1988,7 @@ export class PeerBusBridge {
   private async deliverInboundDm(
     input: {
       deliveryId: string;
+      originGeneration?: number;
       originNode: string;
       via: string[];
       to?: string;
@@ -2096,6 +2112,8 @@ export class PeerBusBridge {
                 peer: {
                   originNode,
                   originLinkId: link.linkId,
+                  originLinkGeneration: link.generation,
+                  ...(input.originGeneration ? { originGeneration: input.originGeneration } : {}),
                   ...(link.remoteNodeId ? { originNodeId: link.remoteNodeId } : {}),
                   via,
                   deliveryId: input.deliveryId,
@@ -2116,10 +2134,19 @@ export class PeerBusBridge {
           return { ok: true, messageId: ack.messageId };
         } catch (error) {
           // Exact agent target NEVER falls back to operator/human DM on not-found!
-          if (isNotFoundError(error)) {
+          if ((error instanceof GatewayError && [404, -32003].includes(error.code)) ||
+              (error instanceof PeerLinkError && error.status === 404)) {
             throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
           }
-          throw error;
+          // These durable command refusals precede message acceptance. Do not expose raw
+          // provider details; internal/timeout errors remain ambiguous, never "not delivered".
+          if (error instanceof GatewayError) {
+            if (error.code === 400 || error.code === -32602) throw new PeerLinkError("dm_invalid_request", "DM request refused", 400);
+            if ([401, 403, -32001, -32015].includes(error.code)) throw new PeerLinkError("dm_forbidden", "DM request forbidden", 403);
+            if (error.code === -32007) throw new PeerLinkError("dm_hook_rejected", "DM rejected before acceptance", 409);
+          }
+          if (error instanceof PeerLinkError) throw error;
+          throw new PeerLinkError("peer_delivery_uncertain", "DM acceptance receipt unavailable; retry only with the original idempotency key", 504, { deliveryId: input.deliveryId });
         }
       }
 
