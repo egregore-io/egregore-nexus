@@ -233,6 +233,17 @@ pub enum HeadedRuntimeKind {
     AntigravityNative,
 }
 
+impl HeadedRuntimeKind {
+    /// A verified mux host is sufficient to restore this runtime's native input/observers.
+    /// Other profiles also require an independently verified upstream structured bridge.
+    pub const fn allows_mux_only_adoption(self) -> bool {
+        matches!(
+            self,
+            Self::Screen | Self::ClaudeNative | Self::AntigravityNative
+        )
+    }
+}
+
 /// How a harness consumes a stored native resume key during attach revive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeStyle {

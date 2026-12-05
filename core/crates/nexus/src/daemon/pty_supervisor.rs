@@ -5521,6 +5521,11 @@ pub(crate) struct UnpublishedAdoptedMux {
     claude_launch_cwd: Option<PathBuf>,
 }
 impl UnpublishedAdoptedMux {
+    /// Fence an adoption-only probe to the same authenticated host incarnation that was opened.
+    pub(crate) fn matches_owner(&self, expected: &nexus_mux::MuxManifest) -> bool {
+        self.harness.manifest() == expected
+    }
+
     pub(crate) fn dispose_loser(self) {
         self.harness.detach();
     }

@@ -7,6 +7,9 @@
 - Avoid a daemon shutdown panic when the command worker has finished but active-turn or
   projection draining times out. Join the worker only once, keep the existing shared shutdown
   deadline, and continue the remaining cleanup after the timeout.
+- Reattach a verified surviving headed mux host before applying the native-launch retry cap
+  or cooldown after a daemon restart. Preserve the original process, session and launch-failure
+  budget; operator-stopped, disabled, mismatched and unauthenticated hosts remain unadopted.
 
 ### Changed
 

@@ -174,7 +174,8 @@ async fn warm_codex_does_not_adopt_surviving_mux_as_plain_pty() {
     let _ = harness.kill();
 
     assert!(
-        err.message.contains("cannot revive headed codex session"),
+        err.message.contains("live mux-host viewer holds session")
+            && err.message.contains("upstream ownership is unknown"),
         "Codex warm must route to structured app-server revive; got {err:?}"
     );
     assert!(

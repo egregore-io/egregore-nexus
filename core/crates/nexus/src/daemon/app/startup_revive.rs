@@ -16,7 +16,10 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::revive_headed::{BindFailure, BindLoss, EnsureOutcome, PublicationFence, RevivePlan};
+use super::revive_headed::{
+    BindFailure, BindLoss, EnsureAuthority, EnsureOutcome, PlanMeta, PublicationFence, RevivePlan,
+    UnpublishedRuntime,
+};
 use super::startup_revive_notices::merge_candidates;
 use super::*;
 use crate::daemon::runtime_revive_gate::{LifecycleKey, LifecycleLease};
@@ -845,6 +848,10 @@ impl AppState {
         let sd = self.startup_revive.shutdown.clone();
         let mut last_hold_reason: Option<&'static str> = None;
         while !sd.is_cancelled() {
+            // A surviving exact host needs an attachment, not another launch attempt. Probe it
+            // before a persisted cooldown/cap can strand it after graceful runtime-row retirement.
+            self.adopt_surviving_host_before_retry(&epoch, &rid, &aid)
+                .await;
             if !self.await_supervision_attempt(&epoch, &rid, &aid).await {
                 return;
             }
@@ -894,6 +901,142 @@ impl AppState {
                     }
                 }
             }
+        }
+    }
+
+    /// Adoption-only admission. Never call the cold revive planner here: even planning may
+    /// prepare launch metadata. Keep the launch budget unchanged and use the ordinary exact-owner
+    /// publication fences. Unknown/dead owners fall back to the existing paced/capped path.
+    async fn adopt_surviving_host_before_retry(&self, epoch: &str, rid: &str, aid: &str) {
+        if self.is_startup_revive_degraded()
+            || self.startup_revive.shutdown.is_cancelled()
+            || self.presence.is_background_offline_fenced()
+        {
+            return;
+        }
+        let key =
+            LifecycleKey::for_runtime((!aid.is_empty()).then_some(aid), &SessionId(rid.into()));
+        let Some(_spawn) = self
+            .runtime_revive_gate
+            .acquire_spawn(&key, &self.startup_revive.shutdown)
+            .await
+        else {
+            return;
+        };
+        let _permit = tokio::select! {
+            biased;
+            _ = self.startup_revive.shutdown.cancelled() => return,
+            permit = self.startup_revive.concurrency.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+        };
+        let Some(lease) = self.lock_cand(aid, rid).await else {
+            return;
+        };
+        let Some(candidate) = self.load_cand(epoch, rid).await.filter(|c| {
+            c.agent_id == aid
+                && c.state != CState::Skipped
+                && c.supervision
+                    .as_ref()
+                    .is_none_or(|s| s.desired == HarnessDesiredState::Running)
+        }) else {
+            return;
+        };
+        if self.is_stopped_checked(rid, aid).await.unwrap_or(true)
+            || !self.is_agent_revive_eligible(aid).await.unwrap_or(false)
+            || self.is_runtime_replaced(aid, rid).await.unwrap_or(true)
+        {
+            return;
+        }
+        let sid = SessionId(rid.into());
+        let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(&sid).await else {
+            return;
+        };
+        if row.agent_id.as_deref() != Some(aid)
+            || !row.is_agent()
+            || revive_route(row.transport.as_deref()) != ReviveRoute::Pty
+        {
+            return;
+        }
+        let kind = harness_from_token(row.agent.as_deref());
+        if !harness_registry_by_id(&kind)
+            .headed_runtime_kind()
+            .allows_mux_only_adoption()
+        {
+            return;
+        }
+        let Some(supervisor) = &self.pty else {
+            return;
+        };
+        // Already-bound (including unhealthy) backends retain their existing health/recovery
+        // owner. This path only attaches a previously detached surviving host.
+        if supervisor.bound_harness_alive(&sid).is_some() {
+            return;
+        }
+        let nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } =
+            supervisor.probe_mux_owner(&sid).await
+        else {
+            return;
+        };
+        let revocation_epoch = lease.revocation_epoch();
+        let cwd = row
+            .cwd
+            .clone()
+            .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), &row.display_name()));
+        let plan = RevivePlan::AdoptMux(PlanMeta::new(row, kind, cwd, None));
+        let timeout = self.revive_attempt_timeout_for_plan(&plan);
+        let unpublished =
+            match tokio::time::timeout(timeout, self.spawn_unpublished_runtime(plan)).await {
+                Ok(Ok(Some(unpublished))) => unpublished,
+                // A failed attachment is not a failed native launch and must not spend/reset budget.
+                _ => return,
+            };
+        if !matches!(&unpublished, UnpublishedRuntime::AdoptedMux(_, owned)
+            if owned.matches_owner(&manifest))
+        {
+            unpublished.dispose_loser().await;
+            return;
+        }
+        match self
+            .bind_published_runtime_locked(
+                &lease,
+                unpublished,
+                PublicationFence::OrdinaryEnsure {
+                    revocation_epoch,
+                    authority: EnsureAuthority::AutomaticWake,
+                },
+            )
+            .await
+        {
+            Ok(EnsureOutcome::Adopted) => {
+                // The lifecycle lease spans probe/open/publication. Still compare the durable
+                // candidate image before clearing a cap/deadline; attempts are never reset.
+                self.update_cand(
+                    epoch,
+                    rid,
+                    "startup_revive_surviving_host_adopted",
+                    |c| {
+                        c.agent_id == aid
+                            && c.state == candidate.state
+                            && c.attempts == candidate.attempts
+                            && c.supervision.as_ref().map(|s| s.generation)
+                                == candidate.supervision.as_ref().map(|s| s.generation)
+                    },
+                    CState::Adopted,
+                    None,
+                )
+                .await;
+            }
+            Err(BindFailure::Loser(loser, _)) => loser.dispose_loser().await,
+            Err(BindFailure::Error(loser, error)) => {
+                if let Some(loser) = loser {
+                    loser.dispose_loser().await;
+                }
+                tracing::warn!(target: "nexus::revive", runtime_id=rid, %error,
+                    "surviving-host attachment failed; retaining native launch budget");
+            }
+            _ => {}
         }
     }
 
