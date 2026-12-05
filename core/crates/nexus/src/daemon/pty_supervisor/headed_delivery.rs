@@ -934,6 +934,7 @@ async fn writable_composer(
             if target.strategy.prompt_rendered(&full) {
                 match composer_state(target) {
                     ComposerDraftState::Empty => {
+                        target.owner.retire_settled_operator_prompts();
                         return Ok((key_mark, expected_mux_viewer_seq, ComposerContent::Empty));
                     }
                     ComposerDraftState::Readable(draft) => {
@@ -1231,6 +1232,27 @@ async fn submit_paste(
             }
         }
         let accepted = (evidence.accepted)();
+        if enters > 0 && !accepted {
+            if ink == ComposerInk::Empty && queue_grew(target, evidence, written, queued_before) {
+                return (
+                    Ok(Delivered::Queued),
+                    key_mark,
+                    expected_mux_viewer_seq,
+                    false,
+                );
+            }
+            if target.owner.is_prompt_interrupted_on_stop(written) {
+                drop(pre_enter_gate);
+                return (
+                    Err(headed_delivery_uncertain_error(
+                        "prompt interrupted after Enter before native receipt; delivery outcome unknown",
+                    )),
+                    key_mark,
+                    expected_mux_viewer_seq,
+                    false,
+                );
+            }
+        }
         match ink {
             ComposerInk::Ink => {
                 crate::daemon::prompt_timing::record_composer_verified();
@@ -2124,4 +2146,67 @@ async fn restore_draft(
         tokio::time::sleep(timing.poll).await;
     }
     target.terminal.save_draft_for_operator(draft);
+}
+
+/// Clear an interrupted operator prompt from the composer if it is already visibly painted
+/// without post-Stop human keystrokes. Strictly honors the pre-write `key_seq` proof.
+pub(super) async fn clear_interrupted_operator_if_visible(
+    target: &DeliveryTarget<'_>,
+    pending_id: u64,
+    timing: DeliveryTiming,
+) -> bool {
+    if !target.owner.is_current()
+        || !target.input.is_alive()
+        || !target.terminal.input_screen_available()
+        || target.owner.question_open()
+    {
+        return false;
+    }
+    let key_mark = last_key(target.terminal);
+    if key_mark.is_some_and(|at| at.elapsed() < timing.typing_quiet) {
+        return false;
+    }
+    let key_seq = target.terminal.key_seq();
+    let expected_mux_viewer_seq = target.terminal.human_input_snapshot().mux_viewer_seq;
+    let (full, non_dim) = target.terminal.draft_panes_for(target.strategy);
+    if target.strategy.detect_operator_action(&full).is_some()
+        || target.strategy.blocking_dialog(&full).is_some()
+        || target.strategy.inspect_terminal_view(&full, &non_dim)
+            != nexus_pty::TerminalViewState::MainConversation
+        || !target.strategy.prompt_rendered(&full)
+    {
+        return false;
+    }
+    let (matched, lines) = match composer_state(target) {
+        ComposerDraftState::Readable(draft) => (
+            target.owner.match_interrupted_readable(&draft, key_seq, None),
+            draft.lines().count().max(1),
+        ),
+        ComposerDraftState::Uncertain(_)
+            if target.strategy.is_sole_paste_placeholder(&full, &non_dim) =>
+        {
+            (target.owner.match_interrupted_placeholder(key_seq, None), 1)
+        }
+        _ => return false,
+    };
+    let Some(matched) = matched else {
+        return false;
+    };
+    if matched.pending_id != pending_id || matched.origin != DeliveredPromptOrigin::Operator {
+        return false;
+    }
+    if target.terminal.key_seq() != key_seq || last_key(target.terminal) != key_mark {
+        return false;
+    }
+    super::wait_daemon_keys_quiet(target.terminal).await;
+    clear_composer_attempt(
+        target,
+        key_mark,
+        expected_mux_viewer_seq,
+        timing,
+        lines,
+        None,
+    )
+    .await
+        == ClearComposerOutcome::Cleared
 }

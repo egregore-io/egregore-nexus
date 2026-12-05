@@ -330,6 +330,8 @@ pub struct AppState {
     setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Sessions currently surfaced as `not_responding` due to `'delivery stuck'`.
     delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
+    /// Optional per-state override for prompt execution budget (used by integration tests).
+    pub(crate) prompt_execution_timeout: Option<std::time::Duration>,
     /// The concrete agent service (present only on the [`AppState::wire`] path). The daemon's launch
     /// orchestration calls [`nexus_agent::Agent::open_session_for`] on it to bind the adapter under a
     /// daemon-chosen session id. `None` on the mock-port [`AppState::new`] seam → launch falls back
@@ -467,6 +469,7 @@ impl AppState {
             setup_monitor_kick: Arc::new(tokio::sync::Notify::new()),
             setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
             delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
+            prompt_execution_timeout: None,
             agent_concrete: None,
             pty: None,
             hook_decisions: None,
@@ -474,6 +477,12 @@ impl AppState {
             headed_acp_requests: None,
             agent_memory: Arc::new(std::sync::RwLock::new(Config::default().agent_memory)),
         }
+    }
+
+    /// Override the per-attempt prompt execution timeout for test harnesses.
+    pub fn with_prompt_execution_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.prompt_execution_timeout = Some(timeout);
+        self
     }
 
     /// Attach the daemon-owned durable hook decision broker (`T-118` / `T-341`).

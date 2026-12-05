@@ -982,6 +982,9 @@ async fn route_prompt(
             }
             None
         }
+        Err(error) if tracked.as_ref().is_some_and(|tracked| tracked.was_interrupted()) => {
+            return Err(contract_to_rpc(&error));
+        }
         Err(error)
             if tracked_command.is_some()
                 && attempt.is_some_and(|attempt| attempt.entered())
@@ -2112,6 +2115,10 @@ impl PromptDeliveryEvents {
 
     pub(super) fn was_delivered(&self) -> bool {
         self.delivered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn was_interrupted(&self) -> bool {
+        self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) async fn confirm_delivered(&self) {

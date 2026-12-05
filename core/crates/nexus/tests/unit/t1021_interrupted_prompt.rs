@@ -64,6 +64,10 @@ struct T1021FakeClaude {
     /// If true, on Enter in `Accept` mode, automatically synthesize a transcript user row
     /// (simulating Claude accepting the prompt into its transcript/hook log).
     auto_accept_in_completion: AtomicBool,
+    /// If true, on Enter in `Accept` mode when `auto_accept_in_completion` is false, emit ONLY
+    /// `UserPromptSubmit` hook (without `.jsonl` transcript row) so the input enters
+    /// `wait_operator_accepted`.
+    hook_only_on_enter: AtomicBool,
     next_offset: AtomicUsize,
     held_escape_ack: Mutex<Option<HeldEscapeAckGate>>,
 }
@@ -182,7 +186,9 @@ impl TerminalWriter for T1021FakeClaude {
                 }
                 self.paint();
                 if let (Some(text), Some(completion)) = (submitted_entry, self.completion.get()) {
-                    if self.auto_accept_in_completion.load(Ordering::SeqCst) {
+                    let auto_accept = self.auto_accept_in_completion.load(Ordering::SeqCst);
+                    let hook_only = !auto_accept && self.hook_only_on_enter.load(Ordering::SeqCst);
+                    if auto_accept || hook_only {
                         let completion = completion.clone();
                         let sid = self.native_session.lock().unwrap().clone();
                         let offset = self.next_offset.fetch_add(100, Ordering::SeqCst) as u64 + 100;
@@ -205,18 +211,20 @@ impl TerminalWriter for T1021FakeClaude {
                                 model_switch: None,
                             };
                             completion.observe_hooks(&[hook], Some(offset), true);
-                            let row = TranscriptUserInputRow {
-                                input: TranscriptUserInput {
-                                    end_offset: offset,
-                                    session_id: Some(sid),
-                                    text,
-                                    at_ms: Some(now_ms),
-                                },
-                                uuid: Some(format!("uuid_{offset}")),
-                                raw_timestamp: None,
-                                timestamp: None,
-                            };
-                            completion.accept_transcript_input_rows(&[row]).await;
+                            if auto_accept {
+                                let row = TranscriptUserInputRow {
+                                    input: TranscriptUserInput {
+                                        end_offset: offset,
+                                        session_id: Some(sid),
+                                        text,
+                                        at_ms: Some(now_ms),
+                                    },
+                                    uuid: Some(format!("uuid_{offset}")),
+                                    raw_timestamp: None,
+                                    timestamp: None,
+                                };
+                                completion.accept_transcript_input_rows(&[row]).await;
+                            }
                         });
                     }
                 }
@@ -307,6 +315,7 @@ async fn make_t1021_rig(on_enter: T1021OnEnter, auto_accept: bool) -> T1021Rig {
         native_session: Mutex::new("native_t1021".into()),
         screen: OnceLock::new(),
         auto_accept_in_completion: AtomicBool::new(auto_accept),
+        hook_only_on_enter: AtomicBool::new(false),
         next_offset: AtomicUsize::new(0),
         held_escape_ack: Mutex::new(None),
     });
@@ -2830,4 +2839,530 @@ async fn t1021_r3_reconcile_multiple_obligations_cancel_does_not_strand_later_en
     for id in ["cm_multi_1", "cm_multi_2", "cm_multi_3"] {
         assert_eq!(counts[id], 1, "expected exactly 1 TurnEnd for {id}");
     }
+}
+
+// =========================================================================
+// T-1029: Stop fast-settles in-flight operator prompt & unblocks B
+// =========================================================================
+
+async fn setup_t1029_worker_state(
+    rig: &T1021Rig,
+    session_id: &str,
+) -> (
+    crate::daemon::app::AppState,
+    nexus_contracts::RegisterResponse,
+    tokio::task::JoinHandle<()>,
+) {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let transport = Arc::new(PtyTransport::default());
+    transport.bind(SessionId(session_id.into()), rig.harness.clone());
+    let state = crate::daemon::AppState::wire_with_turn_exec(
+        store.clone(),
+        &nexus_common::Config::default(),
+        transport,
+    )
+    .with_prompt_execution_timeout(Duration::from_secs(5));
+
+    let operator = state
+        .identity
+        .register(nexus_contracts::RegisterRequest {
+            agent_id: None,
+            name: Some("operator".into()),
+            harness: nexus_contracts::HarnessId::new("other").unwrap(),
+            harness_session_id: "hs_t1029".into(),
+            project: "default".into(),
+            client_key: "ck_t1029".into(),
+            runtime_credential: None,
+            tier: nexus_contracts::Tier::Admin,
+            kind: Some(nexus_contracts::Kind::Human),
+            locality: Default::default(),
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "a_t1029".into(),
+            project: "default".into(),
+            name: Some("claude-t1029".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    nexus_store::repos::Sessions::new(&store)
+        .create(nexus_store::repos::NewSession {
+            session_id: SessionId(session_id.into()),
+            name: Some("claude-t1029".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: None,
+            cwd: Some("/tmp".into()),
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    nexus_store::repos::Sessions::new(&store)
+        .set_agent_id(&SessionId(session_id.into()), "a_t1029")
+        .await
+        .unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: session_id.into(),
+            agent_id: "a_t1029".into(),
+            harness: "claude".into(),
+            transport: Some("pty".into()),
+            cwd: Some("/tmp".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+    let worker = crate::daemon::command_worker::spawn(state.clone());
+    (state, operator, worker)
+}
+
+fn t1029_prompt_intent(
+    command_id: &str,
+    client_message_id: &str,
+    operator: &nexus_contracts::RegisterResponse,
+    session_id: &str,
+    text: &str,
+) -> nexus_store::repos::NewCommandIntent {
+    nexus_store::repos::NewCommandIntent {
+        command_id: command_id.to_string(),
+        kind: nexus_store::command_kinds::harness::PROMPT.to_string(),
+        project: "default".to_string(),
+        caller_name: "operator".to_string(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_principal_id: None,
+        caller_client_key: Some("ck_t1029".to_string()),
+        caller_kind: Some("human".to_string()),
+        caller_tier: Some("admin".to_string()),
+        idempotency_key: None,
+        request_json: serde_json::json!({
+            "name": "claude-t1029",
+            "agentId": "a_t1029",
+            "expectedSessionId": session_id,
+            "sessionId": session_id,
+            "text": text,
+            "clientMessageId": client_message_id,
+        })
+        .to_string(),
+        created_at: nexus_common::now(),
+    }
+}
+
+#[tokio::test]
+async fn t1029_stop_settles_interrupted_operator_prompt_without_completed_flap_and_delivers_b_promptly(
+) {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
+
+    let session_id = "s_t1029_fast";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let mut rx = state.ws.subscribe();
+    let repo = CommandIntents::new(&state.store);
+
+    let prompt_a = "prompt A interrupted by stop";
+    let prompt_b = "prompt B must deliver promptly";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1029_a",
+        "cm_t1029_a",
+        &operator,
+        session_id,
+        prompt_a,
+    ))
+    .await
+    .unwrap();
+
+    // Wait for UserPromptSubmit hook on A (so A enters wait_operator_accepted).
+    let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rig.completion.submission_snapshot() == 0 {
+        assert!(
+            tokio::time::Instant::now() < hook_deadline,
+            "timed out waiting for UserPromptSubmit hook on A"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Fire Stop and paint A back in the composer, then enqueue B.
+    let stop_at = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .expect("stop timeout")
+        .expect("stop ok");
+    rig.fake.show(|s| s.composer = prompt_a.to_string());
+
+    rig.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1029_b",
+        "cm_t1029_b",
+        &operator,
+        session_id,
+        prompt_b,
+    ))
+    .await
+    .unwrap();
+
+    // Wait for A = cancelled and B = done, strictly bounded.
+    let mut a_cancelled_at = None;
+    let mut b_done_at = None;
+    let wait_deadline = stop_at + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < wait_deadline {
+        if a_cancelled_at.is_none() {
+            if let Some(row) = repo.get("cmd_t1029_a").await.unwrap() {
+                if row.status == "cancelled" {
+                    a_cancelled_at = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        if b_done_at.is_none() {
+            if let Some(row) = repo.get("cmd_t1029_b").await.unwrap() {
+                if row.status == "done" {
+                    b_done_at = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        if a_cancelled_at.is_some() && b_done_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let a_elapsed = a_cancelled_at
+        .expect("A must settle cancelled within 1.5s of Stop")
+        .duration_since(stop_at);
+    let b_elapsed = b_done_at
+        .expect("B must deliver & settle done within 1.5s of Stop")
+        .duration_since(stop_at);
+    assert!(
+        a_elapsed < Duration::from_millis(1500),
+        "A took {:?} to settle cancelled",
+        a_elapsed
+    );
+    assert!(
+        b_elapsed < Duration::from_millis(1500),
+        "B took {:?} to settle done",
+        b_elapsed
+    );
+
+    let row_a = repo.get("cmd_t1029_a").await.unwrap().unwrap();
+    assert_eq!(row_a.status, "cancelled");
+    let err_a: serde_json::Value =
+        serde_json::from_str(row_a.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_a["reason"], "interrupted");
+    let res_a: serde_json::Value =
+        serde_json::from_str(row_a.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res_a["interrupted"], true);
+    assert_eq!(res_a["delivered"], false);
+
+    // Strictly queued -> claimed -> started -> cancelled (ZERO done/completed/nativeQueued flap!).
+    let mut evt_rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT state FROM command_intent_events WHERE command_id = 'cmd_t1029_a' ORDER BY seq ASC",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut states = Vec::new();
+    while let Some(r) = evt_rows.next().await.unwrap() {
+        states.push(r.get::<String>(0).unwrap());
+    }
+    assert_eq!(
+        states,
+        vec!["queued", "claimed", "started", "cancelled"],
+        "A must transition directly without done/completed flap: {states:?}"
+    );
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![prompt_a, prompt_b],
+        "A must not be re-submitted after B"
+    );
+    assert!(rig.screen.saved_drafts().is_empty());
+    assert_eq!(pending_prompt_receipts_count(&state.store).await, 0);
+
+    let mut turn_ends_a = 0usize;
+    while let Ok(notif) = rx.try_recv() {
+        if let Some(Ok(WsEvent::AgentUpdate {
+            kind: AgentUpdateKind::TurnEnd,
+            data,
+            ..
+        })) = notif.params.map(serde_json::from_value::<WsEvent>)
+        {
+            if data.get("clientMessageId") == Some(&serde_json::json!("cm_t1029_a"))
+                && data.get("status") == Some(&serde_json::json!("interrupted"))
+            {
+                turn_ends_a += 1;
+            }
+        }
+    }
+    assert_eq!(turn_ends_a, 1, "expected exactly one TurnEnd for A");
+    worker.abort();
+}
+
+#[tokio::test]
+async fn t1029_late_composer_paint_after_fast_cancel_still_clears_without_double_turn_end() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
+
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_t1029_late_paint");
+    transport.bind(session.clone(), rig.harness.clone());
+
+    let op_a = "late paint interrupted prompt";
+    let (store, _ws, mut rx, prompt_events) =
+        setup_operator_prompt_store("cmd_t1029_late", "cm_t1029_late", &session.0, op_a).await;
+
+    let transport_a = transport.clone();
+    let session_a = session.clone();
+    let events_a = prompt_events.clone();
+    let task_a = tokio::spawn(async move {
+        transport_a
+            .admit_operator_prompt(
+                &session_a,
+                op_a.to_string(),
+                events_a,
+                WsEvent::AgentUpdate {
+                    session_id: session_a.clone(),
+                    kind: AgentUpdateKind::UserInput,
+                    data: serde_json::json!({"text": op_a, "clientMessageId": "cm_t1029_late"}),
+                },
+            )
+            .await
+    });
+
+    // Wait for UserPromptSubmit hook, then send Stop while composer stays empty.
+    let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rig.completion.submission_snapshot() == 0 {
+        assert!(tokio::time::Instant::now() < hook_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A settles cancelled at grace expiry (~450ms) even while composer is empty.
+    let res_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("A must settle promptly after grace")
+        .unwrap();
+    assert!(res_a.is_err(), "interrupted A must return Err");
+
+    let row_before = CommandIntents::new(&store)
+        .get("cmd_t1029_late")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_before.status, "cancelled");
+    assert_eq!(pending_prompt_receipts_count(&store).await, 0);
+
+    // Claude paints A into composer AFTER A already fast-cancelled.
+    rig.fake.show(|s| s.composer = op_a.to_string());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Now B arrives with auto_accept enabled: B must recognize & clear A without saving as
+    // HumanDraft and without re-emitting TurnEnd or touching command_intents.
+    rig.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    let msg_b = "<nexus from=\"trisha\" id=\"m_t1029_late_b\">proceed B</nexus>";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness
+            .submit_bus_prompt_observed(msg_b, Arc::new(RecordingAcceptance::default())),
+    )
+    .await
+    .expect("B timeout")
+    .expect("B ok");
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![op_a, msg_b]
+    );
+    assert!(rig.fake.snapshot(|s| s.composer.trim().is_empty()));
+    assert!(rig.screen.saved_drafts().is_empty());
+
+    let row_after = CommandIntents::new(&store)
+        .get("cmd_t1029_late")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_after.revision, row_before.revision);
+    assert_late_accept_blocked_and_single_turn_end(
+        &prompt_events,
+        &session,
+        &mut rx,
+        &["cm_t1029_late"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn t1029_human_edit_after_fast_cancel_preserves_draft() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
+
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_t1029_human");
+    transport.bind(session.clone(), rig.harness.clone());
+
+    let op_a = "fast cancel then human edits";
+    let (store, _ws, _rx, prompt_events) =
+        setup_operator_prompt_store("cmd_t1029_human", "cm_t1029_human", &session.0, op_a).await;
+
+    let transport_a = transport.clone();
+    let session_a = session.clone();
+    let events_a = prompt_events.clone();
+    let task_a = tokio::spawn(async move {
+        transport_a
+            .admit_operator_prompt(
+                &session_a,
+                op_a.to_string(),
+                events_a,
+                WsEvent::AgentUpdate {
+                    session_id: session_a.clone(),
+                    kind: AgentUpdateKind::UserInput,
+                    data: serde_json::json!({"text": op_a, "clientMessageId": "cm_t1029_human"}),
+                },
+            )
+            .await
+    });
+
+    let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rig.completion.submission_snapshot() == 0 {
+        assert!(tokio::time::Instant::now() < hook_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let res_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(res_a.is_err());
+    assert_eq!(
+        CommandIntents::new(&store)
+            .get("cmd_t1029_human")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+
+    // Human edits the composer (bumping key_seq) after A fast-cancelled.
+    rig.screen.record_key_input();
+    let human_draft = "human edited draft";
+    rig.fake.show(|s| s.composer = human_draft.to_string());
+    tokio::time::sleep(nexus_pty::HUMAN_TYPING_QUIET_WINDOW + Duration::from_millis(50)).await;
+
+    rig.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    let msg_b = "<nexus from=\"trisha\" id=\"m_t1029_human_b\">B after human edit</nexus>";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness
+            .submit_bus_prompt_observed(msg_b, Arc::new(RecordingAcceptance::default())),
+    )
+    .await
+    .expect("B timeout")
+    .expect("B ok");
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![op_a, msg_b]
+    );
+    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
+}
+
+#[tokio::test]
+async fn t1029_late_jsonl_within_grace_settles_submitted() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
+
+    let session_id = "s_t1029_jsonl";
+    let (state, operator, worker) = setup_t1029_worker_state(&rig, session_id).await;
+    let repo = CommandIntents::new(&state.store);
+
+    let op_a = "late jsonl within stop grace";
+    repo.insert_pending(t1029_prompt_intent(
+        "cmd_t1029_jsonl",
+        "cm_t1029_jsonl",
+        &operator,
+        session_id,
+        op_a,
+    ))
+    .await
+    .unwrap();
+
+    let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rig.completion.submission_snapshot() == 0 {
+        assert!(tokio::time::Instant::now() < hook_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // `.jsonl` arrives within the 450ms grace window after Stop.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+    let row = TranscriptUserInputRow {
+        input: TranscriptUserInput {
+            end_offset: 500,
+            session_id: Some("native_t1021".into()),
+            text: op_a.to_string(),
+            at_ms: Some(now_ms),
+        },
+        uuid: Some("uuid_t1029_jsonl".into()),
+        raw_timestamp: None,
+        timestamp: None,
+    };
+    rig.completion.accept_transcript_input_rows(&[row]).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let row = repo.get("cmd_t1029_jsonl").await.unwrap().unwrap();
+        if row.status == "done" {
+            let res: serde_json::Value =
+                serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+            assert_eq!(res["delivered"], true);
+            break;
+        }
+        assert_ne!(
+            row.status, "cancelled",
+            "late .jsonl within grace must settle done, not cancelled"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for cmd_t1029_jsonl to settle done (last status={})",
+            row.status
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    worker.abort();
 }
