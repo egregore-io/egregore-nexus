@@ -167,8 +167,16 @@ impl TuiSubmitStrategy {
             return ComposerDraftState::Uncertain(reason.to_string());
         }
 
-        if is_composer_region_empty(&full.region) || is_composer_region_empty(&non_dim_region) {
+        if is_composer_region_empty(&full.region) {
             return ComposerDraftState::Empty;
+        }
+        if is_composer_region_empty(&non_dim_region) {
+            if is_empty_dim_or_queue_hint(self, full_pane, &full) {
+                return ComposerDraftState::Empty;
+            }
+            return ComposerDraftState::Uncertain(
+                "composer shows dim-only text that is not a known placeholder".into(),
+            );
         }
 
         let has_extra_lines = non_dim_region.contains('\n');
@@ -224,6 +232,50 @@ impl TuiSubmitStrategy {
             sole_paste_placeholder(trimmed.trim())
         };
         normalize_placeholder(&full.region) && normalize_placeholder(&non_dim_region)
+    }
+
+    /// Whether the live composer contains a collapsed paste placeholder (even if accompanied by
+    /// whitespace, multiple placeholders, or truncation markers).
+    pub fn has_collapsed_paste_marker(self, full_pane: &str, non_dim_pane: &str) -> bool {
+        let Some(full) = self.locate_composer_region(full_pane) else {
+            return false;
+        };
+        if !panes_correspond_for_composer(full_pane, non_dim_pane, &full) {
+            return false;
+        }
+        let (non_dim_region, _) = self.composer_region_from(
+            non_dim_pane,
+            full.prompt_idx,
+            full.prompt_prefix_chars,
+            full.end_idx,
+        );
+        let has_marker = |region: &str| {
+            region.contains(PASTED_PLACEHOLDER_PREFIX)
+                || region.contains("[Pasted ")
+                || region.contains("[Pasted#")
+        };
+        has_marker(&full.region) || has_marker(&non_dim_region)
+    }
+
+    /// Measure current composer content `(lines, chars)` for clear-progress tracking.
+    pub fn composer_content_metrics(self, full_pane: &str) -> Option<(usize, usize)> {
+        let located = self.locate_composer_region(full_pane)?;
+        let overflow_lines = if located.overflowed {
+            full_pane
+                .lines()
+                .nth(located.prompt_idx.saturating_sub(1))
+                .and_then(parse_overflow_more_count)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let trimmed_chars = located.region.trim().chars().count();
+        let lines = if trimmed_chars == 0 && overflow_lines == 0 {
+            0
+        } else {
+            overflow_lines + located.region.lines().count().max(1)
+        };
+        Some((lines, trimmed_chars))
     }
 
     /// A native dialog that owns the keyboard (a permission or question with numbered options,
@@ -407,15 +459,11 @@ impl TuiSubmitStrategy {
         if uncertain_composer_marker(&non_dim_region).is_some() {
             return ComposerInk::Ink;
         }
-        if is_composer_region_empty(&non_dim_region)
-            || (self == Self::Claude
-                && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
-                    full_pane,
-                    full.prompt_idx,
-                    full.end_idx,
-                ))
-        {
-            return ComposerInk::Empty;
+        if is_composer_region_empty(&non_dim_region) {
+            if is_empty_dim_or_queue_hint(self, full_pane, &full) {
+                return ComposerInk::Empty;
+            }
+            return ComposerInk::Unclear;
         }
         ComposerInk::Ink
     }
@@ -737,52 +785,84 @@ impl TuiSubmitStrategy {
 
     fn locate_composer_region(self, pane: &str) -> Option<LocatedComposerRegion> {
         let lines: Vec<&str> = pane.lines().collect();
-        let (prompt_idx, prompt_prefix_chars, first_tail, overflowed) = match self {
-            Self::Claude => {
-                // The live composer's prompt row: the last row that starts with the glyph directly
-                // under a rule, or an overflowed top border hiding the prompt row. Continuation
-                // rows may quote `❯` (a paste of a terminal screen); they are composer text, not
-                // another prompt row.
-                let normal = (1..lines.len()).rev().find(|&idx| {
-                    lines[idx].starts_with(CLAUDE_PROMPT_GLYPH)
-                        && is_horizontal_rule_line(lines[idx - 1])
+        let enclosing_outer = |candidates: &[usize]| -> Option<(usize, usize)> {
+            let last = *candidates.last()?;
+            let outer = candidates
+                .iter()
+                .copied()
+                .take_while(|&cand| cand < last)
+                .find(|&cand| {
+                    cand + 1 >= last.saturating_sub(1)
+                        || !lines[cand + 1..last - 1]
+                            .iter()
+                            .any(|l| self.closing_rule(l))
                 });
+            match outer {
+                Some(o) => Some((o, last + 1)),
+                None => Some((last, last + 1)),
+            }
+        };
+        let (prompt_idx, prompt_prefix_chars, first_tail, overflowed, min_close_idx) = match self {
+            Self::Claude => {
+                // The live composer's prompt row: the outermost unclosed row that starts with the
+                // glyph directly under a rule, or an overflowed top border hiding the prompt row.
+                // Continuation rows may quote `────────\n❯` (a paste of a terminal screen); they
+                // belong to the enclosing composer box above them.
+                let candidates: Vec<usize> = (1..lines.len())
+                    .filter(|&idx| {
+                        lines[idx].starts_with(CLAUDE_PROMPT_GLYPH)
+                            && is_horizontal_rule_line(lines[idx - 1])
+                    })
+                    .collect();
+                let normal = enclosing_outer(&candidates);
                 let overflow = locate_overflow_composer(&lines);
                 match (normal, overflow) {
-                    (Some(n_idx), Some((o_top, _))) if o_top > n_idx => {
-                        (o_top + 1, 0, lines[o_top + 1], true)
+                    (Some((n_idx, _)), Some((o_top, _)))
+                        if o_top > n_idx
+                            || (o_top < n_idx
+                                && (o_top + 1 >= n_idx.saturating_sub(1)
+                                    || !lines[o_top + 1..n_idx - 1]
+                                        .iter()
+                                        .any(|l| self.closing_rule(l)))) =>
+                    {
+                        let min_close = if n_idx > o_top { n_idx + 1 } else { o_top + 2 };
+                        (o_top + 1, 0, lines[o_top + 1], true, min_close)
                     }
-                    (None, Some((o_top, _))) => (o_top + 1, 0, lines[o_top + 1], true),
-                    (Some(idx), _) => {
+                    (None, Some((o_top, _))) => (o_top + 1, 0, lines[o_top + 1], true, o_top + 2),
+                    (Some((idx, min_close)), _) => {
                         let tail = &lines[idx][CLAUDE_PROMPT_GLYPH.len()..];
-                        (idx, 1, tail, false)
+                        (idx, 1, tail, false, min_close)
                     }
                     (None, None) => {
                         let idx = lines
                             .iter()
                             .rposition(|l| l.contains(CLAUDE_PROMPT_GLYPH))?;
                         let (before, tail) = lines[idx].rsplit_once(CLAUDE_PROMPT_GLYPH)?;
-                        (idx, before.chars().count() + 1, tail, false)
+                        (idx, before.chars().count() + 1, tail, false, idx + 1)
                     }
                 }
             }
             Self::Antigravity => {
-                let idx = (1..lines.len()).rev().find(|&idx| {
-                    is_caret_prompt_line(lines[idx]) && agy_opening_rule(lines[idx - 1])
-                })?;
+                let candidates: Vec<usize> = (1..lines.len())
+                    .filter(|&idx| {
+                        is_caret_prompt_line(lines[idx]) && agy_opening_rule(lines[idx - 1])
+                    })
+                    .collect();
+                let (idx, min_close) = enclosing_outer(&candidates)?;
                 let trimmed = lines[idx].trim_start();
                 let leading_ws_chars = lines[idx].chars().count() - trimmed.chars().count();
                 let tail = trimmed.strip_prefix('>').unwrap_or("");
-                (idx, leading_ws_chars + 1, tail, false)
+                (idx, leading_ws_chars + 1, tail, false, min_close)
             }
         };
         let mut region = String::from(first_tail);
         let mut found_closing_border = false;
         let mut end_idx = lines.len();
         for (offset, line) in lines[prompt_idx + 1..].iter().enumerate() {
-            if self.closing_rule(line) {
+            let row_idx = prompt_idx + 1 + offset;
+            if row_idx >= min_close_idx && self.closing_rule(line) {
                 found_closing_border = true;
-                end_idx = prompt_idx + 1 + offset;
+                end_idx = row_idx;
                 break;
             }
             region.push('\n');
@@ -840,19 +920,18 @@ impl TuiSubmitStrategy {
         let mut found_closing_border = false;
         if prompt_idx + 1 < lines.len() {
             let scan_end = max_end_idx.min(lines.len());
+            let max_is_closing = lines
+                .get(max_end_idx)
+                .is_some_and(|line| self.closing_rule(line));
             for line in &lines[prompt_idx + 1..scan_end] {
-                if self.closing_rule(line) {
+                if !max_is_closing && self.closing_rule(line) {
                     found_closing_border = true;
                     break;
                 }
                 region.push('\n');
                 region.push_str(line);
             }
-            if !found_closing_border
-                && lines
-                    .get(max_end_idx)
-                    .is_some_and(|line| self.closing_rule(line))
-            {
+            if !found_closing_border && max_is_closing {
                 found_closing_border = true;
             }
         }
@@ -1025,24 +1104,30 @@ fn footer_shows_not_logged_in(lines: &[&str]) -> bool {
     })
 }
 
-fn is_overflow_top_border(line: &str) -> bool {
+fn parse_overflow_more_count(line: &str) -> Option<usize> {
     let trimmed = line.trim();
     if !trimmed.starts_with("───")
         || !trimmed.ends_with("───")
         || trimmed.chars().filter(|&ch| ch == '─').count() < 6
     {
-        return false;
+        return None;
     }
     let inner = trimmed.trim_matches('─').trim();
-    let Some(after_arrow) = inner.strip_prefix('↑') else {
-        return false;
-    };
+    let after_arrow = inner.strip_prefix('↑')?;
     if !after_arrow.starts_with(char::is_whitespace) {
-        return false;
+        return None;
     }
     let after_ws = after_arrow.trim_start();
     let digits = after_ws.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && &after_ws[digits..] == " more"
+    if digits > 0 && &after_ws[digits..] == " more" {
+        after_ws[..digits].parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_overflow_top_border(line: &str) -> bool {
+    parse_overflow_more_count(line).is_some()
 }
 
 fn locate_overflow_composer(lines: &[&str]) -> Option<(usize, usize)> {
@@ -1367,6 +1452,36 @@ fn is_never_draft_footer_line(raw_line: &str) -> bool {
 /// Only matches exact/column-separated chrome lines and never collapses arbitrary multiline
 /// user prose across newlines (so e.g. `esc to cancel\nplease preserve this actual draft` or
 /// `? for shortcuts: document the handler` remain real human drafts).
+fn is_empty_dim_or_queue_hint(
+    strategy: TuiSubmitStrategy,
+    full_pane: &str,
+    full: &LocatedComposerRegion,
+) -> bool {
+    let full_draft = normalize_extracted_composer_draft(&full.region);
+    is_known_dim_placeholder(strategy, &full_draft)
+        || (strategy == TuiSubmitStrategy::Claude
+            && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
+                full_pane,
+                full.prompt_idx,
+                full.end_idx,
+            ))
+}
+
+fn is_known_dim_placeholder(strategy: TuiSubmitStrategy, full_draft: &str) -> bool {
+    if is_never_draft_hint_or_footer(strategy, full_draft) {
+        return true;
+    }
+    let collapsed = collapse_hint_whitespace(full_draft);
+    (collapsed.starts_with("Try \"")
+        && (collapsed.ends_with('"') || collapsed.ends_with('…') || collapsed.ends_with("...")))
+        || (collapsed.starts_with("Message @")
+            && (collapsed.ends_with('…') || collapsed.ends_with("...")))
+        || matches!(
+            collapsed.as_str(),
+            "Ask anything..." | "Ask anything…" | "dim placeholder"
+        )
+}
+
 fn is_never_draft_hint_or_footer(strategy: TuiSubmitStrategy, text: &str) -> bool {
     let collapsed = collapse_hint_whitespace(text);
     if collapsed.is_empty() {

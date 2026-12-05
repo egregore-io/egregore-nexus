@@ -35,4 +35,69 @@ fn prompt_rendered_tolerates_post_compaction_footer_noise() {
     );
 }
 
+#[test]
+fn t1030_quoted_prompt_in_paste_does_not_report_empty() {
+    let rule = "────────────────────────────────────────";
+    for (strategy, glyph) in [
+        (TuiSubmitStrategy::Claude, CLAUDE_PROMPT_GLYPH),
+        (TuiSubmitStrategy::Antigravity, ">"),
+    ] {
+        // 1. Pasted body containing `────────\n❯ ` / `────────\n> ` must anchor on outer box.
+        let pane_with_header = format!(
+            "history\n{rule}\n{glyph} pasted screenshot:\n{rule}\n{glyph} \n{rule}\nfooter"
+        );
+        let state = strategy.inspect_composer_draft(&pane_with_header, &pane_with_header);
+        assert_ne!(
+            state,
+            ComposerDraftState::Empty,
+            "quoted prompt inside paste must not report Empty for {strategy:?}"
+        );
+
+        // 2. Paste starting with a newline before `────────\n❯ ` / `────────\n> ` must not report Empty.
+        let pane_empty_first =
+            format!("history\n{rule}\n{glyph} \n{rule}\n{glyph} \n{rule}\nfooter");
+        let state_empty_first =
+            strategy.inspect_composer_draft(&pane_empty_first, &pane_empty_first);
+        assert_ne!(
+            state_empty_first,
+            ComposerDraftState::Empty,
+            "empty first line before quoted prompt in paste must not report Empty for {strategy:?}"
+        );
+
+        // 3. Control: closed prior turn in scrollback above an empty live composer stays Empty.
+        let scrollback_closed = format!(
+            "{rule}\n{glyph} old prompt\n{rule}\nassistant reply\n{rule}\n{glyph} \n{rule}\n"
+        );
+        assert_eq!(
+            strategy.inspect_composer_draft(&scrollback_closed, &scrollback_closed),
+            ComposerDraftState::Empty,
+            "closed scrollback turn above empty live composer must stay Empty for {strategy:?}"
+        );
+    }
+
+    // Indented quoted `────────\n> ` in Antigravity paste must also not report Empty.
+    let agy_indented =
+        format!("history\n{rule}\n> pasted:\n  {rule}\n  > \n{rule}\n? for shortcuts");
+    assert_ne!(
+        TuiSubmitStrategy::Antigravity.inspect_composer_draft(&agy_indented, &agy_indented),
+        ComposerDraftState::Empty
+    );
+
+    // Dim-only non-placeholder text in composer must return Uncertain (never Empty), while
+    // Claude's dim ghost suggestion `Try "..."` stays Empty.
+    let claude_ghost_full = format!("{rule}\n❯ Try \"fix typecheck errors\"\n{rule}\n");
+    let claude_ghost_non_dim = format!("{rule}\n❯ \n{rule}\n");
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&claude_ghost_full, &claude_ghost_non_dim),
+        ComposerDraftState::Empty
+    );
+
+    let dim_non_placeholder_full = format!("{rule}\n❯ leftover dim text\n{rule}\n");
+    assert!(matches!(
+        TuiSubmitStrategy::Claude
+            .inspect_composer_draft(&dim_non_placeholder_full, &claude_ghost_non_dim),
+        ComposerDraftState::Uncertain(_)
+    ));
+}
+
 include!("owned_bus_paste.rs");
