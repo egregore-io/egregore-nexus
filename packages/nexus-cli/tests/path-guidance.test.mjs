@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { platformTarget } from "../lib/platform-target.mjs";
 
 import { findOtherNexusBinaries, pathGuidance } from "../lib/path-guidance.mjs";
 
@@ -206,10 +209,31 @@ test("postinstall emits missing-PATH guidance and shadowed-binary warnings only 
 });
 
 function runPostinstall(overrides) {
-  return spawnSync(process.execPath, [postinstall], {
-    encoding: "utf8",
-    env: { ...process.env, ...overrides },
-  });
+  // PATH behavior is independent of native distribution, but postinstall now correctly requires
+  // its exact selected optional package. Supply that dependency in a disposable facade fixture.
+  const root = mkdtempSync(join(tmpdir(), "nx-postinstall-path-fixture-"));
+  try {
+    const source = dirname(dirname(postinstall));
+    for (const path of ["lib", "scripts"]) cpSync(join(source, path), join(root, path), { recursive: true });
+    const target = platformTarget({ platform: process.platform, arch: process.arch,
+      glibcVersionRuntime: process.platform === "linux" ? process.report.getReport().header.glibcVersionRuntime : undefined });
+    const version = JSON.parse(readFileSync(join(source, "package.json"))).version;
+    const name = `@egregore/nexus-cli-${target}`;
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@egregore/nexus-cli", version,
+      optionalDependencies: { [name]: version } }));
+    const optional = join(root, "node_modules", name);
+    const binary = join(optional, "bin", process.platform === "win32" ? "nexus.exe" : "nexus");
+    mkdirSync(dirname(binary), { recursive: true });
+    const bytes = Buffer.from("path-guidance-native-fixture");
+    writeFileSync(binary, bytes); chmodSync(binary, 0o755);
+    writeFileSync(join(optional, "package.json"), JSON.stringify({ name, version,
+      os: [process.platform], cpu: [process.arch], ...(process.platform === "linux" ? { libc: ["glibc"] } : {}) }));
+    writeFileSync(join(optional, "integrity.json"), JSON.stringify({ version, target,
+      sha256: createHash("sha256").update(bytes).digest("hex") }));
+    return spawnSync(process.execPath, [join(root, "scripts/postinstall.mjs")], {
+      encoding: "utf8", env: { ...process.env, ...overrides },
+    });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 test("global npm install makes Nexus available in fresh Bash shells without duplicating its PATH line", {

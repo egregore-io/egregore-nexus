@@ -6,7 +6,7 @@ import { isTransientStorageError } from "../store/storageErrors";
 import { isLocalOperatorWebAuthMode, localOperatorCaller, webAuthModeFromEnv } from "../auth/webAuthMode";
 import { currentBearer, issueBearerToken, revokeBearerToken } from "../identity/bearer";
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
-import { canObserveAgentSession } from "../../routes/api/agui.observe";
+import { canObserveAgentSession } from "../httpApi/agui.observe";
 import { acquireRecordingRoot, readPrivateToken, recordingConfig, RecordingError, type RecordingConfig } from "./config";
 import { RecorderProcess } from "./worker";
 import type { RecordingRootOwner } from "./ownership";

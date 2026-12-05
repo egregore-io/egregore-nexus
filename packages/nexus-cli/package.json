@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus-cli",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": false,
   "os": [
     "linux",
@@ -9,7 +9,7 @@
   ],
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Egregore Nexus CLI and local transport daemon with automatic native installation.",
+  "description": "Egregore Nexus CLI and local daemon with a platform-selected native package.",
   "bin": {
     "nexus": "bin/nexus.mjs"
   },
@@ -26,7 +26,7 @@
     "lib/platform-target.mjs",
     "scripts/postinstall.mjs",
     "scripts/check-version.mjs",
-    "native"
+    "lib/native-package.mjs"
   ],
   "engines": {
     "node": ">=20"
@@ -42,5 +42,12 @@
   "homepage": "https://github.com/egregore-io/egregore-nexus#readme",
   "bugs": {
     "url": "https://github.com/egregore-io/egregore-nexus/issues"
+  },
+  "optionalDependencies": {
+    "@egregore/nexus-cli-linux-x64-gnu": "0.2.4",
+    "@egregore/nexus-cli-linux-arm64-gnu": "0.2.4",
+    "@egregore/nexus-cli-darwin-x64": "0.2.4",
+    "@egregore/nexus-cli-darwin-arm64": "0.2.4",
+    "@egregore/nexus-cli-win32-x64-msvc": "0.2.4"
   }
 }

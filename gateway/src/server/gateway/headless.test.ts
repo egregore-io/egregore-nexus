@@ -11,7 +11,7 @@ import { removeTempPath } from "../../test/removeTempPath";
 import { CURRENT_GATEWAY_SCHEMA_VERSION } from "../store/migrations";
 import { gatewayTransportStates } from "../transport/registry";
 
-vi.mock("../../routes/api/agui.observe", () => ({
+vi.mock("../httpApi/agui.observe", () => ({
   observeScoped: vi.fn(async () => json({ ok: true, route: "agent-session" })),
 }));
 

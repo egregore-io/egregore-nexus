@@ -581,3 +581,57 @@ fn overflowed_composer_masks_quoted_dialogs_and_preserves_native_queue() {
     let real_dialog_below_overflow = format!("{screen}\nEnter to select");
     assert!(blocking_dialog(&real_dialog_below_overflow).is_some());
 }
+
+/// T-1008 / T-984: Claude Code's request snapshots in the transcript are not conversation. A blob
+/// written after a compaction repeats the last reply with no id; it must not parse as a reply,
+/// tool call or prompt, while the real records around it still do.
+#[test]
+fn api_request_snapshot_records_are_not_conversation() {
+    let reply = "The scan is running in the background.";
+    let jsonl = [
+        json!({"type": "assistant", "sessionId": "owned", "isSidechain": false,
+            "message": {"type": "message", "role": "assistant", "id": "msg_real",
+                "content": [{"type": "text", "text": reply}]}}),
+        json!({"type": "api-request-shape", "timestamp": "2026-12-04T16:15:32.258Z"}),
+        json!({"type": "api-request-blob", "sessionId": "owned", "hash": "h1",
+            "message": {"role": "user", "content": "This session is being continued from a previous conversation."}}),
+        json!({"type": "api-request-blob", "sessionId": "owned", "hash": "h2",
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": reply},
+                {"type": "tool_use", "id": "toolu_old", "name": "Bash", "input": {"command": "du"}}]}}),
+        json!({"type": "api-request-blob", "sessionId": "owned", "hash": "h3",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_old", "content": "ok"}]}}),
+        json!({"type": "api-request", "sessionId": "owned", "timestamp": "2026-12-04T16:15:32.258Z"}),
+        json!({"type": "assistant", "sessionId": "owned", "isSidechain": false,
+            "message": {"type": "message", "role": "assistant", "id": "msg_next",
+                "content": [{"type": "text", "text": "New reply."}]}}),
+    ]
+    .iter()
+    .map(|value| value.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let records = parse_transcript_jsonl(&jsonl);
+    let texts: Vec<(Option<String>, String)> = records
+        .iter()
+        .flat_map(|record| record.assistant_text.iter())
+        .map(|text| (text.message_id.clone(), text.text.clone()))
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            (Some("msg_real".to_owned()), reply.to_owned()),
+            (Some("msg_next".to_owned()), "New reply.".to_owned()),
+        ]
+    );
+    assert!(records.iter().all(|record| record.tool_updates.is_empty()));
+    assert!(records.iter().all(|record| record.user_prompt.is_none()));
+    for line in jsonl.lines().filter(|line| line.contains("\"api-request")) {
+        assert!(parse_transcript_line(line).is_none(), "{line}");
+    }
+    // The same snapshot wrapped as a payload is refused too.
+    let wrapped = json!({"payload": {"type": "api-request-blob",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}});
+    assert!(parse_transcript_line(&wrapped.to_string()).is_none());
+}

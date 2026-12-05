@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus-gateway",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": false,
   "bin": {
     "nexus": "scripts/nexus.mjs",
@@ -12,8 +12,9 @@
     "#gateway-sqlite-worker": "./scripts/sqlite-worker.mjs"
   },
   "files": [
-    "scripts/sqlite-worker.mjs",
     "dist-gateway/headless.mjs",
+    "dist-gateway/sqlite-worker.mjs",
+    "dist-gateway/THIRD_PARTY_NOTICES.txt",
     "scripts/gateway-serve-impl.mjs",
     "scripts/gateway-serve.mjs",
     "scripts/nexus-gateway.mjs",
@@ -50,7 +51,7 @@
     "gateway:start:api": "pnpm --dir gateway start:api",
     "gateway:test": "pnpm --dir gateway test",
     "gateway:typecheck": "pnpm --dir gateway typecheck",
-    "build:gateway-package": "node ../scripts/nexus-version check && esbuild src/server/gateway/headless.ts --bundle --platform=node --format=esm --target=node20 --packages=external --outfile=dist-gateway/headless.mjs",
+    "build:gateway-package": "node ../scripts/nexus-version check && node scripts/build-gateway-package.mjs",
     "prepack": "npm run build:gateway-package && npm run webconsole:build",
     "postpack": "node -e \"const fs=require('node:fs'); for (const path of ['dist-gateway','webconsole/dist']) fs.rmSync(path,{recursive:true,force:true})\"",
     "webconsole:dev": "pnpm --dir webconsole dev",
@@ -66,25 +67,20 @@
     "db:pull": "drizzle-kit pull"
   },
   "dependencies": {
-    "@ag-ui/client": "^0.0.57",
-    "@ag-ui/encoder": "^0.0.57",
-    "@egregore/nexus-cli": "0.2.3",
-    "@libsql/client": "^0.17.4",
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "@tanstack/react-router": "^1.170.16",
-    "drizzle-orm": "^0.45.2",
-    "react": "^19.2.0",
-    "smol-toml": "^1.7.0",
-    "ws": "^8.21.0",
-    "zod": "^4.4.3"
+    "@egregore/nexus-cli": "0.2.4"
   },
   "devDependencies": {
+    "@ag-ui/client": "^0.0.57",
+    "@ag-ui/encoder": "^0.0.57",
+    "@libsql/client": "^0.17.4",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@radix-ui/react-dialog": "^1.1.17",
     "@radix-ui/react-dropdown-menu": "^2.1.18",
     "@radix-ui/react-tabs": "^1.1.15",
     "@radix-ui/react-tooltip": "^1.2.10",
     "@tailwindcss/vite": "^4.3.1",
     "@tanstack/react-query": "^5.101.0",
+    "@tanstack/react-router": "^1.170.16",
     "@tanstack/react-start": "^1.168.26",
     "@tanstack/react-virtual": "^3.14.3",
     "@testing-library/jest-dom": "^6.9.1",
@@ -97,17 +93,30 @@
     "@vitejs/plugin-react": "^5.2.0",
     "clsx": "^2.1.1",
     "drizzle-kit": "^0.31.10",
+    "drizzle-orm": "^0.45.2",
     "esbuild": "^0.27.7",
     "jsdom": "^29.1.1",
+    "libsql": "0.5.29",
     "lucide-react": "^1.21.0",
+    "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-hook-form": "^7.80.0",
+    "smol-toml": "^1.7.0",
     "streamdown": "^2.5.0",
     "tailwindcss": "^4.3.1",
     "tsx": "^4.22.4",
     "typescript": "^5.9.3",
     "vite": "^7.3.5",
     "vitest": "^4.1.9",
+    "ws": "^8.21.0",
+    "zod": "^4.4.3",
     "zustand": "^5.0.14"
+  },
+  "optionalDependencies": {
+    "@libsql/linux-x64-gnu": "0.5.29",
+    "@libsql/linux-arm64-gnu": "0.5.29",
+    "@libsql/darwin-x64": "0.5.29",
+    "@libsql/darwin-arm64": "0.5.29",
+    "@libsql/win32-x64-msvc": "0.5.29"
   }
 }

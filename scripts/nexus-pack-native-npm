@@ -4,10 +4,15 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: scripts/nexus-pack-native-npm --binary PATH --output DIR [--target TARGET]
+       [--platform-package]
        [--version-output TEXT --expected-sha256 HEX]
 
 Stage an already-built Nexus binary in an @egregore/nexus-cli package assembly.
 This command never compiles source.
+
+--platform-package stages one binary-only @egregore/nexus-cli-TARGET package at
+DIR, including bin/nexus[.exe] and integrity.json for its final stripped/signed
+bytes. Without this flag, the existing DIR/native/TARGET layout is unchanged.
 
 Cross-host packaging may supply the exact --version output and SHA-256 recorded
 by the native validation host. Both evidence arguments are required together.
@@ -19,6 +24,7 @@ BINARY=
 OUTPUT=
 VERSION_OUTPUT=
 EXPECTED_SHA256=
+PLATFORM_PACKAGE=0
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 "$ROOT/scripts/nexus-version" check >/dev/null
 VERSION=$(tr -d '\r\n' < "$ROOT/VERSION")
@@ -28,6 +34,7 @@ while [ "$#" -gt 0 ]; do
     --target) TARGET=${2:?missing value for --target}; shift 2 ;;
     --binary) BINARY=${2:?missing value for --binary}; shift 2 ;;
     --output) OUTPUT=${2:?missing value for --output}; shift 2 ;;
+    --platform-package) PLATFORM_PACKAGE=1; shift ;;
     --version-output) VERSION_OUTPUT=${2:?missing value for --version-output}; shift 2 ;;
     --expected-sha256) EXPECTED_SHA256=${2:?missing value for --expected-sha256}; shift 2 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -211,6 +218,49 @@ if [ -z "$EXPECTED_SHA256" ]; then
     echo "stripped native npm binary no longer reports the expected version" >&2
     exit 1
   fi
+fi
+
+if [ "$PLATFORM_PACKAGE" -eq 1 ]; then
+  node --input-type=module - "$ROOT/packages/nexus-cli-$TARGET" "$TMP/$EXECUTABLE" \
+    "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" <<'JS'
+import { createHash } from "node:crypto";
+import { copyFileSync, chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const [template, binary, output, executable, target, version] = process.argv.slice(2);
+try {
+  const manifest = JSON.parse(readFileSync(join(template, "package.json"), "utf8"));
+  const [os, cpu] = target.split("-");
+  if (manifest.name !== `@egregore/nexus-cli-${target}` || manifest.version !== version
+      || manifest.private !== false || manifest.license !== "Apache-2.0"
+      || JSON.stringify(manifest.os) !== JSON.stringify([os])
+      || JSON.stringify(manifest.cpu) !== JSON.stringify([cpu])
+      || (os === "linux" ? JSON.stringify(manifest.libc) !== '["glibc"]' : manifest.libc !== undefined)
+      || JSON.stringify(manifest.files) !== JSON.stringify([`bin/${executable}`, "integrity.json"])
+      || ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"].some(key => Object.hasOwn(manifest, key))) {
+    throw new Error("platform package template does not match the exact target/version/binary-only contract");
+  }
+  // Read all template inputs before creating an assembly. No npm install or lifecycle hook runs.
+  const files = new Map(["package.json", "README.md", "LICENSE"].map(name => [name, readFileSync(join(template, name))]));
+  if (existsSync(output) && readdirSync(output).length !== 0) {
+    throw new Error("platform package output must be absent or empty");
+  }
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(binary)) hash.update(chunk);
+  const integrity = { version, target, sha256: hash.digest("hex") };
+  mkdirSync(join(output, "bin"), { recursive: true });
+  for (const [name, contents] of files) writeFileSync(join(output, name), contents, { flag: "wx" });
+  const destination = join(output, "bin", executable);
+  copyFileSync(binary, destination);
+  chmodSync(destination, 0o755);
+  writeFileSync(join(output, "integrity.json"), JSON.stringify(integrity, null, 2) + "\n", { flag: "wx" });
+  process.stdout.write(resolve(destination) + "\n");
+} catch (error) {
+  console.error(`native platform package staging failed: ${error.message}`);
+  process.exitCode = 1;
+}
+JS
+  exit $?
 fi
 
 DESTINATION="$OUTPUT/native/$TARGET"

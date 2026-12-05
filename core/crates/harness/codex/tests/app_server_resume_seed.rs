@@ -28,6 +28,25 @@ async fn observation_distinguishes_validated_idle_legacy_resume_and_fresh_creati
             ),
             TurnState::Unknown,
         ),
+        (
+            "idle-with-crash-history",
+            Some(serde_json::json!({"thread": {
+                "id": THREAD_ID, "status": {"type": "idle"},
+                "turns": [
+                    {"id": "old-crashed", "status": "inProgress"},
+                    {"id": "later-completed", "status": "completed"},
+                    {"id": "last-crashed", "status": "inProgress"}
+                ]
+            }})),
+            TurnState::VerifiedIdle,
+        ),
+        (
+            "active-without-turn-proof",
+            Some(serde_json::json!({"thread": {
+                "id": THREAD_ID, "status": {"type": "active"}, "turns": []
+            }})),
+            TurnState::Unknown,
+        ),
         ("fresh", None, TurnState::VerifiedIdle),
     ] {
         let root = tempdir(tag);
@@ -387,6 +406,15 @@ async fn known_thread_resume_uses_existing_codex_home_without_copying_rollout() 
 
 #[tokio::test]
 async fn resumed_in_progress_turn_blocks_new_prompt_until_native_boundary() {
+    assert_resumed_current_turn_blocks_new_prompt(0).await;
+}
+
+#[tokio::test]
+async fn historical_crash_turns_do_not_prevent_resuming_the_current_turn() {
+    assert_resumed_current_turn_blocks_new_prompt(16).await;
+}
+
+async fn assert_resumed_current_turn_blocks_new_prompt(historical_turns: usize) {
     let state_root = tempdir("active-turn");
     let external_codex_home = state_root.join("external-codex-home");
     write_rollout(&external_codex_home);
@@ -395,15 +423,24 @@ async fn resumed_in_progress_turn_blocks_new_prompt_until_native_boundary() {
 
     let bridge = CodexBridge::new();
     let session = SessionId("s_active".into());
+    // Von's crash history: sixteen old starts without terminal records, followed by the
+    // actual current turn. Historical completions must not release that current boundary.
+    let mut turns: Vec<_> = (0..historical_turns)
+        .map(|i| {
+            serde_json::json!({"id": format!("old-crashed-{i}"), "status": "inProgress", "items": []})
+        })
+        .collect();
+    if historical_turns > 0 {
+        turns.push(serde_json::json!({"id": "later-completed", "status": "completed", "items": []}));
+    }
+    turns.push(
+        serde_json::json!({"id": "turn-before-daemon-restart", "status": "inProgress", "items": []}),
+    );
     let resume_response = serde_json::json!({
         "thread": {
             "id": THREAD_ID,
             "status": {"type": "active", "activeFlags": []},
-            "turns": [{
-                "id": "turn-before-daemon-restart",
-                "status": "inProgress",
-                "items": []
-            }]
+            "turns": turns
         }
     });
     bridge
@@ -454,6 +491,11 @@ async fn resumed_in_progress_turn_blocks_new_prompt_until_native_boundary() {
             .prompt(&prompt_session, "must wait for prior native turn".into())
             .await
     });
+    if historical_turns > 0 {
+        transport
+            .turn_tracker()
+            .complete(THREAD_ID, "old-crashed-15");
+    }
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(
         !prompt.is_finished(),
@@ -495,6 +537,23 @@ async fn resume_refuses_mismatched_or_ambiguous_native_turn_authority() {
                     ]
                 }
             }),
+        ),
+        (
+            "active-without-current-tail",
+            serde_json::json!({"thread": {
+                "id": THREAD_ID, "status": {"type": "active"},
+                "turns": [
+                    {"id": "old-crashed", "status": "inProgress"},
+                    {"id": "later-completed", "status": "completed"}
+                ]
+            }}),
+        ),
+        (
+            "idle-with-malformed-active-id",
+            serde_json::json!({"thread": {
+                "id": THREAD_ID, "status": {"type": "idle"},
+                "turns": [{"status": "inProgress"}]
+            }}),
         ),
     ];
 

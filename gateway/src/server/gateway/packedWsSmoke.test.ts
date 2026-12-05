@@ -75,7 +75,6 @@ async function installPackedGateway(temporaryRoot: string): Promise<PackedInstal
   await mkdir(foreignCwd, { recursive: true });
   await cp(join(root, "package.json"), join(stage, "package.json"));
   for (const script of [
-    "sqlite-worker.mjs",
     "gateway-serve-impl.mjs",
     "gateway-serve.mjs",
     "nexus-gateway.mjs",
@@ -93,10 +92,10 @@ async function installPackedGateway(temporaryRoot: string): Promise<PackedInstal
   await execFileAsync(
     process.execPath,
     [
-      "--eval", 'require("esbuild").buildSync(JSON.parse(process.argv[1]))',
-      JSON.stringify({ entryPoints: ["src/server/gateway/headless.ts"], bundle: true,
-        platform: "node", format: "esm", target: "node20", packages: "external",
-        outfile: join(stage, "dist-gateway", "headless.mjs") }),
+      "--input-type=module", "--eval",
+      'const { buildGatewayPackage } = await import(process.argv[1]); await buildGatewayPackage(process.argv[2], process.argv[3]);',
+      pathToFileURL(join(root, "scripts", "build-gateway-package.mjs")).href,
+      root, join(stage, "dist-gateway"),
     ],
     { cwd: root, timeout: 60_000 },
   );
@@ -130,6 +129,9 @@ async function installPackedGateway(temporaryRoot: string): Promise<PackedInstal
   const packageRoot = join(installRoot, "node_modules", "@egregore", "nexus-gateway");
   expect(resolve(packageRoot)).not.toBe(resolve(root));
   await readFile(join(packageRoot, "dist-gateway", "headless.mjs"));
+  await readFile(join(packageRoot, "dist-gateway", "sqlite-worker.mjs"));
+  expect(await readFile(join(packageRoot, "dist-gateway", "THIRD_PARTY_NOTICES.txt"), "utf8")).toContain("libsql@0.5.29");
+  await expect(readFile(join(packageRoot, "scripts", "sqlite-worker.mjs"))).rejects.toMatchObject({ code: "ENOENT" });
   await readFile(join(packageRoot, "webconsole", "dist", "index.html"));
   return {
     foreignCwd,

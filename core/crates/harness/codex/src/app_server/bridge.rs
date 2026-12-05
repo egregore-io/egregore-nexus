@@ -2197,7 +2197,11 @@ fn seed_resumed_owner(
     before_resume: u64,
 ) -> Result<Option<String>, CodexRpcError> {
     let active = resumed_active_turn_id(resume, thread_id)?;
+    let thread_status = resume
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str);
     if active.is_none()
+        && thread_status.is_none_or(|status| status == "idle")
         && resume
             .get("thread")
             .and_then(|t| t.get("turns"))
@@ -2207,10 +2211,11 @@ fn seed_resumed_owner(
                     t.get("id")
                         .and_then(Value::as_str)
                         .is_some_and(|id| !id.is_empty())
-                        && matches!(
+                        && (matches!(
                             t.get("status").and_then(Value::as_str),
                             Some("completed" | "interrupted" | "failed")
-                        )
+                        ) || (thread_status == Some("idle")
+                            && t.get("status").and_then(Value::as_str) == Some("inProgress")))
                 })
             })
     {
@@ -2249,9 +2254,32 @@ fn resumed_active_turn_id(
         if turn.get("status").and_then(Value::as_str) != Some("inProgress") {
             continue;
         }
-        active.push(turn.get("id").and_then(Value::as_str).ok_or_else(|| {
-            CodexRpcError::Decode("thread/resume in-progress turn missing id".into())
-        })?);
+        active.push(
+            turn.get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    CodexRpcError::Decode("thread/resume in-progress turn missing id".into())
+                })?,
+        );
+    }
+    // Rollout history can retain task_started records without task_complete/turn_aborted
+    // across crashes. These are not simultaneous native turns. Modern app-server snapshots
+    // report current thread status and append the live turn snapshot after historical turns.
+    // Use that native witness; never interrupt a turn, edit the rollout, or fabricate idle
+    // merely because a historical turn lacks its terminal record.
+    match thread.pointer("/status/type").and_then(Value::as_str) {
+        Some("idle") => return Ok(None),
+        Some("active") if !active.is_empty() => {
+            let tail = turns.last().expect("active turn came from this array");
+            if tail.get("status").and_then(Value::as_str) == Some("inProgress") {
+                return Ok(Some(active.last().expect("nonempty above").to_string()));
+            }
+            return Err(CodexRpcError::Decode(format!(
+                "thread/resume active thread {expected_thread_id} has no current tail turn"
+            )));
+        }
+        _ => {}
     }
     match active.as_slice() {
         [] => Ok(None),

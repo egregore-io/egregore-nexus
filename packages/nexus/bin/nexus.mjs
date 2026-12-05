@@ -8,7 +8,7 @@ import { setNpmLauncherContext } from "@egregore/nexus-cli/lib/install-context.m
 const launcherPath = fileURLToPath(import.meta.url);
 const packageRoot = dirname(dirname(launcherPath));
 
-// Keep the user's PATH order and include the Node and user executable directories.
+// Keep the user's own harness choices first. Harness installation and sign-in are external.
 const path = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
 if (!path.includes(dirname(process.execPath))) path.push(dirname(process.execPath));
 if (process.platform !== "win32") {

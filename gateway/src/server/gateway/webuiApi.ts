@@ -1,12 +1,12 @@
-import { handleConversationLogsRequest } from "../../routes/api/conversation.logs";
-import { handleConversationCompactPost } from "../../routes/api/conversation.compact";
+import { handleConversationLogsRequest } from "../httpApi/conversation.logs";
+import { handleConversationCompactPost } from "../httpApi/conversation.compact";
 import { handleConversationSendNowPost } from "../command/sendNow";
-import { handleConversationInterruptPost } from "../../routes/api/conversation.interrupt";
-import { handleConversationPromptRequest } from "../../routes/api/conversation.prompt";
-import { handleConversationSteerPost } from "../../routes/api/conversation.steer";
-import { handleLoginRequest } from "../../routes/api/login";
-import { handleProjectsAssignRequest } from "../../routes/api/projects.assign";
-import { handleProjectsRequest } from "../../routes/api/projects";
+import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
+import { handleConversationPromptRequest } from "../httpApi/conversation.prompt";
+import { handleConversationSteerPost } from "../httpApi/conversation.steer";
+import { handleLoginRequest } from "../httpApi/login";
+import { handleProjectsAssignRequest } from "../httpApi/projects.assign";
+import { handleProjectsRequest } from "../httpApi/projects";
 
 const WEBUI_API_PATHS = new Set([
   "/api/login",

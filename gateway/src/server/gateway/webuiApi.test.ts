@@ -6,15 +6,15 @@ const handlers = vi.hoisted(() => ({
   steer: vi.fn(async () => json({ route: "steer" })),
 }));
 
-vi.mock("../../routes/api/conversation.compact", () => ({
+vi.mock("../httpApi/conversation.compact", () => ({
   handleConversationCompactPost: handlers.compact,
 }));
 
-vi.mock("../../routes/api/conversation.interrupt", () => ({
+vi.mock("../httpApi/conversation.interrupt", () => ({
   handleConversationInterruptPost: handlers.interrupt,
 }));
 
-vi.mock("../../routes/api/conversation.steer", () => ({
+vi.mock("../httpApi/conversation.steer", () => ({
   handleConversationSteerPost: handlers.steer,
 }));
 

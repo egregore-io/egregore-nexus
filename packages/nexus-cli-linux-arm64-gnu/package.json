@@ -1,0 +1,32 @@
+{
+  "name": "@egregore/nexus-cli-linux-arm64-gnu",
+  "version": "0.2.4",
+  "private": false,
+  "license": "Apache-2.0",
+  "description": "Egregore Nexus native CLI and daemon binary for linux-arm64-gnu.",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/nexus",
+    "integrity.json"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egregore-io/egregore-nexus.git",
+    "directory": "packages/nexus-cli-linux-arm64-gnu"
+  },
+  "homepage": "https://github.com/egregore-io/egregore-nexus#readme",
+  "bugs": {
+    "url": "https://github.com/egregore-io/egregore-nexus/issues"
+  }
+}

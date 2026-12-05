@@ -292,6 +292,9 @@ pub fn parse_transcript_jsonl(jsonl: &str) -> Vec<TranscriptRecord> {
 /// This is useful for tests that already have a `serde_json::Value` fixture.
 pub fn parse_transcript_value(value: &Value) -> Option<TranscriptRecord> {
     let payload = wrapped_payload(value);
+    if is_api_request_snapshot(value) || is_api_request_snapshot(payload) {
+        return None;
+    }
     let event = event_name(value, payload);
     let session_id = string_field(payload, &["session_id", "sessionId"])
         .or_else(|| string_field(value, &["session_id", "sessionId"]))
@@ -343,6 +346,18 @@ pub fn parse_transcript_value(value: &Value) -> Option<TranscriptRecord> {
         compaction,
         sidechain,
     })
+}
+
+/// Claude Code writes `api-request`, `api-request-shape` and `api-request-blob` records into the
+/// transcript: its own copy of each API request it sends. After a compaction a blob repeats the
+/// summary and the replies kept from before it, with `message.role` set but no message id, uuid or
+/// timestamp. They are bookkeeping, not conversation: read as records, an earlier reply came back
+/// as a new one below the newest message (T-1008, T-984).
+fn is_api_request_snapshot(value: &Value) -> bool {
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "api-request" || kind.starts_with("api-request-"))
 }
 
 fn wrapped_payload(value: &Value) -> &Value {
