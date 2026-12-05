@@ -1,6 +1,7 @@
 import { execFile, spawn, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { createRequire } from "node:module";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import {
   createServer as createNetServer,
@@ -111,16 +112,27 @@ async function installPackedGateway(temporaryRoot: string): Promise<PackedInstal
     { cwd: resolve(root, "../packages/nexus-cli"), timeout: 60_000 },
   );
   const [{ filename: cliFilename }] = JSON.parse(cliPacked.stdout) as [{ filename: string }];
+  // Supply the installed host addon locally. The bundle contains its JS wrapper;
+  // the other four exact optional pins remain unchanged and are never downloaded.
+  const nativeTarget = `${process.platform}-${process.arch}${process.platform === "linux" ? "-gnu" : process.platform === "win32" ? "-msvc" : ""}`;
+  const nativeName = `@libsql/${nativeTarget}`;
+  const nativeRoot = dirname(createRequire(import.meta.url).resolve(`${nativeName}/package.json`));
+  const nativePacked = await execFileAsync(npmProgram,
+    [...npmArgs, "pack", "--offline", "--ignore-scripts", "--json", "--pack-destination", packs],
+    { cwd: nativeRoot, timeout: 30_000 });
+  const [{ filename: nativeFilename }] = JSON.parse(nativePacked.stdout) as [{ filename: string }];
   await execFileAsync(npmProgram, [...npmArgs, "init", "-y"], { cwd: installRoot, timeout: 30_000 });
   await execFileAsync(
     npmProgram,
     [
       ...npmArgs,
       "install",
+      "--offline",
       "--ignore-scripts",
       "--no-audit",
       "--no-fund",
       "--no-package-lock",
+      join(packs, nativeFilename),
       join(packs, cliFilename),
       join(packs, filename),
     ],

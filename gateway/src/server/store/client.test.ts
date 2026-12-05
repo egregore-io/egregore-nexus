@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readlink, symlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -278,15 +278,22 @@ describe("Gateway canonical store client", () => {
 
     // Default operatorHome guard also blocks live ~/.nexus via createGatewayStore and getGatewayStore
     // without touching disk (all I/O intercepted by spies).
-    const realHome = homedir();
+    let realHome = homedir();
+    try { realHome = userInfo().homedir || realHome; } catch { /* Same fallback as the guard. */ }
     const realDeps = { ensureDir: ensureDirSpy, open: openSpy };
     await expect(
       createGatewayStore({ url: `file:${realHome}/%2enexus/gateway.db` }, openSpy, realDeps),
     ).rejects.toThrow(GatewayStoreConfigError);
-    expect(() => getGatewayStore({}, realDeps)).toThrow(GatewayStoreConfigError);
-    expect(() =>
-      getGatewayStore({ NEXUS_GATEWAY_DB: "file:~/%2enexus/gateway.db" }, realDeps),
-    ).toThrow(GatewayStoreConfigError);
+    // Isolated test runners may override HOME; the production live-home fence
+    // deliberately follows the OS account, independently of that override.
+    const previousHome = process.env.HOME;
+    vi.stubEnv("HOME", realHome);
+    try {
+      expect(() => getGatewayStore({}, realDeps)).toThrow(GatewayStoreConfigError);
+      expect(() =>
+        getGatewayStore({ NEXUS_GATEWAY_DB: "file:~/%2enexus/gateway.db" }, realDeps),
+      ).toThrow(GatewayStoreConfigError);
+    } finally { vi.stubEnv("HOME", previousHome); }
 
     expect(ensureDirSpy).not.toHaveBeenCalled();
     expect(openSpy).not.toHaveBeenCalled();
