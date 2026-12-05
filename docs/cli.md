@@ -21,6 +21,8 @@ Gateway, never inferred by the CLI.
 
 ## Daemon lifecycle
 
+`nexus daemon` is hidden from `nexus --help`; run `nexus daemon --help` to list its subcommands.
+
 ```bash
 nexus daemon install
 nexus daemon uninstall

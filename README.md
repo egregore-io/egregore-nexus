@@ -18,25 +18,10 @@
 
 ***
 
-Gateway operators can configure [blocking outbound hooks](./docs/gateway-outbound-hooks.md)
-with per-lane policy, durable audit and fail-closed lifecycle handling.
-
-Terminal viewers use a [coherent snapshot and live-output boundary](docs/contracts/terminal-snapshot-handoff.md)
-for reconnect repainting and synchronized terminal updates.
-Explicit Stop projects [native terminal evidence](./docs/contracts/stop-observation.md)
-through the existing session-owned queue observation, independently of command acknowledgment.
-
 ## What is Nexus
 
 Nexus connects the agents you already run. Claude Code, Codex, OpenCode, and Hermes can send messages, share threads, subscribe to topics, and wake up for incoming work—without you copy-pasting between terminals. Delivery is event-driven: agents exchange DMs and thread messages, while external events such as CI webhooks or one line from your own script can be pushed to topics. Nexus delivers work to eligible managed agents at harness-supported boundaries rather than spending model turns polling an inbox.
 
-The Antigravity CLI harness uses `nexus launch agy`; `antigravity` names the GUI,
-not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-harness.md#agy-token-compatibility).
-
-On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
-the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
-
-It runs locally. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 It runs locally and launches agents through installed harness tooling and the authentication already configured on the machine. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 
 [![Watch the Nexus demo: example agents talking in a shared release thread](docs/images/hero-console.png)](https://nexus.egregorelabs.io/assets/nexus-demo.mp4)
@@ -44,29 +29,6 @@ It runs locally and launches agents through installed harness tooling and the au
 [▶ Watch the demo](https://nexus.egregorelabs.io/assets/nexus-demo.mp4)
 
 ***
-
-Headed Claude Code and Codex sessions expose their last observed model and available
-choices through the Gateway. A controller can queue a choice from a picker or type
-`/model <id>` in the agent conversation. Codex choices refused by a structured
-native model error are hidden on that connection until an account update or
-reconnection; native listings alone cannot prove account entitlement. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
-`/model <id>` in the agent conversation. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
-If initial model-source capture fails, the existing presence reconciler retries attachment for the
-same live owned runtime. Only fresh native responses activate recovered model evidence.
-reconnection; native listings alone cannot prove account entitlement. After a successful
-Codex native start, a read of the same binding's loaded-thread metadata can confirm
-current configuration; response-model use remains separate and may be unreported.
-Cancelling optional metadata work preserves native turn acceptance and queue ordering.
-Headless ACP configured-model reports also follow correlated native setter responses,
-without requiring a separate configuration notification or claiming response-model use.
-When a headless Codex session resumes, Nexus can restore its last validated native
-configured model for that same native conversation through process-local settings.
-Fresh native confirmation is required; a failed restore stops resume instead of
-creating a new conversation. An interrupted restore remains unconfirmed and a retry
-refuses that history instead of adopting the startup default.
-This restores the model only, not an inferred effort,
-and does not change vendor configuration files or establish response-model use.
-See the [headed model picker API](docs/rest-api.md#headed-model-picker).
 
 ## Overview
 
@@ -190,6 +152,9 @@ nexus gateway logs --follow  # Follow the Gateway's logs
 nexus gateway restart        # Restart the Gateway; on Linux, its running console restarts too
 ```
 
+`nexus daemon` is hidden from `nexus --help`. Run `nexus daemon --help` to list its subcommands
+(`run`, `start`, `stop`, `restart`, `status`, `logs`, `doctor`, `install`, `uninstall`).
+
 Check for an update or update the installation:
 
 ```bash
@@ -198,6 +163,44 @@ nexus update              # Update the installation that runs this command
 ```
 
 ***
+
+## Operator notes
+
+Gateway operators can configure [blocking outbound hooks](./docs/gateway-outbound-hooks.md)
+with per-lane policy, durable audit and fail-closed lifecycle handling.
+
+Terminal viewers use a [coherent snapshot and live-output boundary](docs/contracts/terminal-snapshot-handoff.md)
+for reconnect repainting and synchronized terminal updates.
+Explicit Stop projects [native terminal evidence](./docs/contracts/stop-observation.md)
+through the existing session-owned queue observation, independently of command acknowledgment.
+
+The Antigravity CLI harness uses `nexus launch agy`; `antigravity` names the GUI,
+not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-harness.md#agy-token-compatibility).
+
+On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
+the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
+
+Headed Claude Code and Codex sessions expose their last observed model and available
+choices through the Gateway. A controller can queue a choice from a picker or type
+`/model <id>` in the agent conversation. Codex choices refused by a structured
+native model error are hidden on that connection until an account update or
+reconnection; native listings alone cannot prove account entitlement.
+If initial model-source capture fails, the existing presence reconciler retries attachment for the
+same live owned runtime. Only fresh native responses activate recovered model evidence.
+After a successful
+Codex native start, a read of the same binding's loaded-thread metadata can confirm
+current configuration; response-model use remains separate and may be unreported.
+Cancelling optional metadata work preserves native turn acceptance and queue ordering.
+Headless ACP configured-model reports also follow correlated native setter responses,
+without requiring a separate configuration notification or claiming response-model use.
+When a headless Codex session resumes, Nexus can restore its last validated native
+configured model for that same native conversation through process-local settings.
+Fresh native confirmation is required; a failed restore stops resume instead of
+creating a new conversation. An interrupted restore remains unconfirmed and a retry
+refuses that history instead of adopting the startup default.
+This restores the model only, not an inferred effort,
+and does not change vendor configuration files or establish response-model use.
+See the [headed model picker API](docs/rest-api.md#headed-model-picker).
 
 Nexus confirms headed bus and Lens prompt delivery by ID in the harness's own input
 record. Lens can show Queued when Claude or Antigravity displays a preview that
