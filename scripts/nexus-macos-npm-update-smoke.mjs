@@ -117,8 +117,14 @@ try {
   registry = startFixtureRegistry(join(root, "registry.port"), archives, env);
   const candidateEnv = { ...env, npm_config_registry: registry.url };
   if (split) {
-    const update = JSON.parse(invoke(nexus, ["--json", "update"], candidateEnv));
-    if (update.status !== "updated" || update.currentVersion !== fromVersion || update.targetVersion !== version) {
+    // Published 0.2.3 writes service progress to stdout. Validate its
+    // machine-readable transaction receipt instead of parsing that stream.
+    const updateReceipt = join(env.NEXUS_HOME, "update-receipt.json");
+    if (existsSync(updateReceipt)) throw new Error("Unexpected pre-existing update receipt");
+    invoke(nexus, ["update"], candidateEnv);
+    const update = JSON.parse(readFileSync(updateReceipt, "utf8"));
+    if (update.version !== 1 || update.status !== "updated" || update.installMethod !== "npm"
+        || update.currentVersion !== fromVersion || update.targetVersion !== version || update.rollback?.attempted !== false) {
       throw new Error("The published updater did not complete the platform-package upgrade");
     }
     if (invoke(capturedDaemon, ["--version"], env) !== "nexus " + version) {

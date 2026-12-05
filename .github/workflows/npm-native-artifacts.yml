@@ -95,6 +95,11 @@ jobs:
             -p egregore-nexus --test daemon_ipc wsl_ambient_whoami_resolves_renamed_agent_by_stable_identity
           cargo test --locked --manifest-path core/Cargo.toml \
             -p egregore-nexus --test daemon_service_install wsl_install_transfers_a_running_self_daemon_to_systemd
+      - name: Verify Codex resume across stale historical turns
+        if: matrix.target == 'linux-x64-gnu'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml -p nexus-harness-codex --test app_server_resume_seed
       - name: Verify peer identity and real daemon ingress
         if: matrix.target == 'linux-x64-gnu'
         shell: bash
