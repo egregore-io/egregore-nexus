@@ -110,7 +110,7 @@ use tests::{
 };
 
 use crate::daemon::interrupted_prompt::{
-    observe_delivered_prompt_turn_records, DeliveredPromptOrigin, InterruptedPromptTracker,
+    DeliveredPromptOrigin, InterruptedPromptTracker, OperatorAcceptance,
 };
 use super::native_model_state::{
     observe_native_turn_records, ClaudeModelReporter, ClaudeTurnAncestry, ModelCatalogCache,
@@ -137,7 +137,7 @@ pub struct ClaudeTurnCompletion {
     generation: AtomicU64,
     pub(super) notify: tokio::sync::Notify,
     submission_generation: AtomicU64,
-    submission_notify: tokio::sync::Notify,
+    pub(super) submission_notify: tokio::sync::Notify,
     pub(super) receipt_poll_wake: tokio::sync::Notify,
     model_source_notify: tokio::sync::Notify,
     pub(super) next_accepted_input_id: AtomicU64,
@@ -290,13 +290,13 @@ impl PendingAcceptedInput {
 /// Dropping a cancelled/failed send removes only that registration, so a later manual prompt is
 /// never mistaken for the abandoned caller-bound input.
 pub struct ClaudeAcceptedInputRegistration {
-    completion: Arc<ClaudeTurnCompletion>,
-    id: u64,
-    accepted: Arc<AtomicBool>,
+    pub(super) completion: Arc<ClaudeTurnCompletion>,
+    pub(crate) id: u64,
+    pub(super) accepted: Arc<AtomicBool>,
     receipt_bound: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
     settlement_override: Arc<Mutex<Option<Result<(), String>>>>,
-    remove_on_drop: bool,
+    pub(super) remove_on_drop: bool,
 }
 
 impl ClaudeAcceptedInputRegistration {
@@ -445,6 +445,26 @@ impl ClaudeAcceptedInputRegistration {
         })
         .await
         .map_err(|_| "native input receipt timed out; submission outcome is unknown".to_string())?
+    }
+
+    pub(crate) async fn wait_operator_accepted(
+        &self,
+        timeout: Duration,
+        interrupt_grace: Duration,
+    ) -> Result<OperatorAcceptance, String> {
+        self.completion
+            .wait_pending_operator_accepted(self.id, &self.accepted, timeout, interrupt_grace)
+            .await
+    }
+
+    pub(crate) fn settle_in_flight_interrupted(
+        mut self,
+        reason: &str,
+        composer_cleared: bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.remove_on_drop = false;
+        self.completion
+            .settle_in_flight_interrupted_operator(self.id, reason, composer_cleared)
     }
 
     /// Completion remains bound to this input, including when Stop and another Submit were
@@ -773,7 +793,7 @@ impl ClaudeTurnCompletion {
     }
 
     /// Claude's composer shows `text` (or a paste placeholder that may stand for it).
-    fn composer_shows(&self, text: &str) -> bool {
+    pub(super) fn composer_shows(&self, text: &str) -> bool {
         let probe = self.composer_probe.lock().unwrap().clone();
         probe.is_some_and(|probe| probe(text))
     }
@@ -1387,6 +1407,7 @@ impl ClaudeTurnCompletion {
         // Revoke under the same activity exclusion as native model dispatch. No late current
         // owner lookup, async wait, or change to the native input/terminal policy.
         state.model_reporting.take();
+        state.interrupted.retire_settled_operator_prompts();
         self.accepted_inputs
             .lock()
             .unwrap()
@@ -1919,7 +1940,7 @@ impl ClaudeTurnCompletion {
                         if local {
                             pending.hook_absorbed = true;
                         }
-                        state.interrupted.mark_delivered_to_tui(pending.id, false);
+                        state.interrupted.mark_transcript_credited(pending.id);
                         claims.push((
                             pending.id,
                             pending.observer.clone(),
@@ -2038,7 +2059,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             None
         };
         if let Some((turn_records, _)) = fallback_turn_records.as_ref() {
-            observe_delivered_prompt_turn_records(
+            self.observe_turn_records_and_notify(
                 &mut state,
                 records,
                 turn_records,
@@ -2207,7 +2228,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         }
         if native_turn_authority {
             let state = &mut *state;
-            observe_delivered_prompt_turn_records(
+            self.observe_turn_records_and_notify(
                 state,
                 records,
                 &turn_records,
@@ -2282,6 +2303,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             return;
         }
         let mut resumed = false;
+        let mut saw_stop_interrupt = false;
         let mut subagent_actions: Vec<SubagentHookAction> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for record in records {
@@ -2409,6 +2431,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             state.interrupted.prompts.iter_mut().rev().find(|t| {
                                 t.delivered_to_tui
                                     && !t.was_native_queued
+                                    && !t.settled
                                     && t.prompt_id.is_none()
                             })
                         {
@@ -2449,15 +2472,15 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.unknown = true;
                         state.ambiguous |= state.open.is_some();
                     }
+                    saw_stop_interrupt = true;
+                    let session = state.native_session.clone();
                     if is_failure {
-                        let session = state.native_session.clone();
                         state.interrupted.mark_prompts_interrupted(
                             session.as_deref(),
                             stop_prompt_id.as_deref(),
                             hook_key_mark,
                         );
                     } else {
-                        let session = state.native_session.clone();
                         state.interrupted.update_prompts_on_stop(
                             session.as_deref(),
                             stop_prompt_id.as_deref(),
@@ -2543,6 +2566,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             }
         }
         self.notify.notify_waiters();
+        if saw_stop_interrupt {
+            self.submission_notify.notify_waiters();
+        }
     }
     async fn accept_input(&self, record: &ClaudeHookRecord) -> bool {
         self.accept_native_user_input(record).await
