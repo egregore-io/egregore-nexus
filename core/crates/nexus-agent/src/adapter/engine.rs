@@ -1283,6 +1283,10 @@ fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
 }
 
 fn matches_exact_missing_session_operand(text: &str, expected_session_id: &str) -> bool {
+    if expected_session_id.trim() != expected_session_id {
+        return false;
+    }
+
     let trimmed = text.trim();
 
     // Form A (`codex-acp` / generic `"Session <ID> not found"`):
@@ -1322,10 +1326,7 @@ fn is_acp_session_missing_error(
     err: &agent_client_protocol::Error,
     expected_session_id: Option<&str>,
 ) -> bool {
-    let Some(expected_session_id) = expected_session_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
+    let Some(expected_session_id) = expected_session_id.filter(|id| !id.trim().is_empty()) else {
         return false;
     };
 

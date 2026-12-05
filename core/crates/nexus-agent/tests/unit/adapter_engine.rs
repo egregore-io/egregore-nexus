@@ -307,6 +307,29 @@ fn is_acp_session_missing_error_rejects_unattributed_or_non_session_errors() {
         &valid_session_missing,
         Some("   ")
     ));
+
+    // Leading/trailing whitespace in expected_session_id must be preserved byte-for-byte
+    // for structured checks and rejected by trimmed text parsing.
+    let padded_expected = Some(" Sess-K1 ");
+    let unpadded_structured = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "sessionId": "Sess-K1" }));
+    assert!(!is_acp_session_missing_error(
+        &unpadded_structured,
+        padded_expected
+    ));
+
+    let unpadded_text = agent_client_protocol::Error::new(-32002, "Session not found: Sess-K1");
+    assert!(!is_acp_session_missing_error(
+        &unpadded_text,
+        padded_expected
+    ));
+
+    let unpadded_details = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!({ "details": "Session Sess-K1 not found" }));
+    assert!(!is_acp_session_missing_error(
+        &unpadded_details,
+        padded_expected
+    ));
 }
 
 #[test]
@@ -378,5 +401,13 @@ fn is_acp_session_missing_error_matches_exact_session_attributed_variants() {
     assert!(is_acp_session_missing_error(
         &structured_resource_err,
         expected
+    ));
+
+    // Byte-exact structured match preserves leading/trailing whitespace in expected_session_id.
+    let padded_structured_err = agent_client_protocol::Error::new(-32002, "Resource not found")
+        .data(serde_json::json!({ "sessionId": " Sess-K1 " }));
+    assert!(is_acp_session_missing_error(
+        &padded_structured_err,
+        Some(" Sess-K1 ")
     ));
 }
