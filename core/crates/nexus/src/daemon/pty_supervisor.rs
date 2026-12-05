@@ -465,6 +465,45 @@ struct HeadedComposerProfile {
     label: &'static str,
 }
 
+pub(super) struct RedeliverBusPlan<'a> {
+    owner: &'a dyn HeadedTurnState,
+    pub(super) pending_id: u64,
+    pub(super) raw_text: String,
+    rearmed: bool,
+    pub(super) receipt_probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    settled: bool,
+}
+
+impl RedeliverBusPlan<'_> {
+    pub(super) fn finish_accepted(mut self) {
+        self.settled = true;
+        self.owner.finish_redeliver_bus_accepted(self.pending_id);
+    }
+
+    pub(super) fn finish_queued(mut self) {
+        self.settled = true;
+        self.owner.finish_redeliver_bus_queued(self.pending_id);
+    }
+
+    pub(super) fn abort(mut self, err: &str) {
+        self.settled = true;
+        self.owner
+            .abort_redeliver_bus(self.pending_id, self.rearmed, err);
+    }
+}
+
+impl Drop for RedeliverBusPlan<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.owner.abort_redeliver_bus(
+                self.pending_id,
+                self.rearmed,
+                "headed_delivery_uncertain: redelivery cancelled",
+            );
+        }
+    }
+}
+
 trait HeadedTurnState: Send + Sync {
     fn raw_write_lane(&self) -> &Mutex<()>;
     fn is_current(&self) -> bool;
@@ -487,6 +526,10 @@ trait HeadedTurnState: Send + Sync {
     fn operator_waiting(&self) -> bool {
         false
     }
+    /// Whether this owner supports native queue evidence for re-delivered bus prompts.
+    fn supports_native_queue_evidence(&self) -> bool {
+        false
+    }
     /// Whether exactly one unaccepted registration can account for an ID-less queue preview.
     fn has_unique_queue_prefix(&self, _written: &str, _prefix: &str) -> bool {
         false
@@ -500,9 +543,79 @@ trait HeadedTurnState: Send + Sync {
     /// Our first Enter for the paste of `written` is about to be written: from here on a receipt
     /// recorded after this moment may bind to its registration.
     fn enter_pressed(&self, _written: &str) {}
+    fn match_interrupted_readable(
+        &self,
+        _box_text: &str,
+    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
+        None
+    }
+    fn match_interrupted_placeholder(
+        &self,
+        _key_seq: u64,
+    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
+        None
+    }
+    fn finish_interrupted_operator<'a>(
+        &'a self,
+        _tracked_id: u64,
+        _reason: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    fn begin_redeliver_interrupted_bus(&self, _tracked_id: u64) -> Option<RedeliverBusPlan<'_>> {
+        None
+    }
+    fn finish_redeliver_bus_accepted(&self, _pending_id: u64) {}
+    fn finish_redeliver_bus_queued(&self, _pending_id: u64) {}
+    fn abort_redeliver_bus(&self, _pending_id: u64, _rearmed: bool, _err: &str) {}
 }
 
 impl HeadedTurnState for ClaudeTurnCompletion {
+    fn supports_native_queue_evidence(&self) -> bool {
+        true
+    }
+    fn match_interrupted_readable(
+        &self,
+        box_text: &str,
+    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
+        ClaudeTurnCompletion::match_interrupted_readable(self, box_text)
+    }
+    fn match_interrupted_placeholder(
+        &self,
+        key_seq: u64,
+    ) -> Option<crate::daemon::claude_native_forwarder::InterruptedPromptMatch> {
+        ClaudeTurnCompletion::match_interrupted_placeholder(self, key_seq)
+    }
+    fn finish_interrupted_operator<'a>(
+        &'a self,
+        tracked_id: u64,
+        reason: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(ClaudeTurnCompletion::finish_interrupted_operator(
+            self, tracked_id, reason,
+        ))
+    }
+    fn begin_redeliver_interrupted_bus(&self, tracked_id: u64) -> Option<RedeliverBusPlan<'_>> {
+        let (pending_id, raw_text, rearmed, receipt_probe) =
+            ClaudeTurnCompletion::begin_redeliver_interrupted_bus(self, tracked_id)?;
+        Some(RedeliverBusPlan {
+            owner: self,
+            pending_id,
+            raw_text,
+            rearmed,
+            receipt_probe,
+            settled: false,
+        })
+    }
+    fn finish_redeliver_bus_accepted(&self, pending_id: u64) {
+        ClaudeTurnCompletion::finish_redeliver_bus_accepted(self, pending_id);
+    }
+    fn finish_redeliver_bus_queued(&self, pending_id: u64) {
+        ClaudeTurnCompletion::finish_redeliver_bus_queued(self, pending_id);
+    }
+    fn abort_redeliver_bus(&self, pending_id: u64, rearmed: bool, err: &str) {
+        ClaudeTurnCompletion::abort_redeliver_bus(self, pending_id, rearmed, err);
+    }
     fn recovery_owner(&self) -> Option<String> {
         Some(self.owner_id().to_string())
     }
@@ -701,7 +814,36 @@ impl Default for BusRecoveryTiming {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_headed_raw_prompt_with_recovery(
+#[inline(never)]
+fn write_headed_raw_prompt_with_recovery<'a>(
+    input: &'a dyn HarnessInput,
+    terminal: &'a ScreenModelBackend,
+    turn_state: &'a dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    text: &'a str,
+    native_queue: bool,
+    config: HeadedDeliveryConfig,
+    pre_clear_hook: Option<&'a (dyn Fn() + Send + Sync)>,
+    bus: Option<&'a nexus_pty::bus_paste::BusTurnContext>,
+    timing: BusRecoveryTiming,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(write_headed_raw_prompt_with_recovery_inner(
+        input,
+        terminal,
+        turn_state,
+        profile,
+        text,
+        native_queue,
+        config,
+        pre_clear_hook,
+        bus,
+        timing,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+async fn write_headed_raw_prompt_with_recovery_inner(
     input: &dyn HarnessInput,
     terminal: &ScreenModelBackend,
     turn_state: &dyn HeadedTurnState,
@@ -729,217 +871,296 @@ async fn write_headed_raw_prompt_with_recovery(
     let mut saw_prompt = false;
     let mut saw_typing_or_draft = false;
     let mut last_uncertain_reason: Option<String> = None;
-    let mut logged_waiting = false;
-
+    let mut interrupted_cleanup_passes = 0usize;
     let (before_read_input, saved_draft) = loop {
-        if !turn_state.is_current() {
-            return Err(nexus_pty::headed_pre_entry_deferred_error(
-                "native binding was replaced before bus paste",
-            ));
-        }
-        if !input.is_alive() {
-            return Err(format!(
-                "{} exited before its input prompt rendered",
-                profile.label
-            ));
-        }
-
-        if bus.is_some() && !turn_state.recovery_idle() {
-            if Instant::now() >= ready_deadline {
+        let mut logged_waiting = false;
+        let (before_read_input, saved_draft, interrupted_match) = loop {
+            if !turn_state.is_current() {
                 return Err(nexus_pty::headed_pre_entry_deferred_error(
-                    "native turn has not reached verified idle",
+                    "native binding was replaced before bus paste",
                 ));
             }
-            tokio::time::sleep(config.poll_interval).await;
-            continue;
-        }
+            if !input.is_alive() {
+                return Err(format!(
+                    "{} exited before its input prompt rendered",
+                    profile.label
+                ));
+            }
 
-        if !terminal.input_screen_available() {
-            return Err(nexus_pty::headed_pre_entry_deferred_error(
-                "terminal screen evidence is unavailable",
-            ));
-        }
-        let before_read = terminal.human_input_snapshot();
-        if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
-            saw_typing_or_draft = true;
-            terminal.set_waiting_delivery_notice(Some(
-                "bus message waiting: pausing while you type".into(),
-            ));
-            if Instant::now() >= ready_deadline {
-                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                    "{} held while human typing remained active for {}s",
-                    profile.label,
-                    config.prompt_ready_timeout.as_secs()
-                )));
-            }
-            tokio::time::sleep(config.poll_interval).await;
-            continue;
-        }
-
-        let (full_screen, non_dim) = terminal.draft_panes_for(profile.strategy);
-        if let Some(action) = profile.strategy.detect_operator_action(&full_screen) {
-            let notice = format!("operator action required: {action}");
-            terminal.set_waiting_delivery_notice(Some(notice));
-            tracing::warn!(
-                target: "nexus::daemon::headed_delivery",
-                label = profile.label,
-                action = action,
-                "operator action required: holding bus delivery until harness setup completes"
-            );
-            return Err(nexus_pty::headed_operator_action_deferred_error(action));
-        }
-        if let Some(dialog) = profile.strategy.blocking_dialog(&full_screen) {
-            terminal.set_waiting_delivery_notice(Some(format!(
-                "bus message waiting: {}",
-                nexus_pty::WAITING_ON_A_QUESTION
-            )));
-            return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                "{}: {dialog}",
-                nexus_pty::WAITING_ON_A_QUESTION
-            )));
-        }
-        if !native_queue && turn_state.has_open_turn() {
-            if !saw_typing_or_draft {
-                return Err("native turn is already open".into());
-            }
-            if Instant::now() >= ready_deadline {
-                return Err("native turn is already open".into());
-            }
-            tokio::time::sleep(config.poll_interval).await;
-            continue;
-        }
-        let view_ctx = headed_delivery::PrePasteViewContext {
-            terminal,
-            owner: turn_state,
-            strategy: profile.strategy,
-            label: profile.label,
-            input_fence: headed_delivery::PrePasteInputFence::HumanSnapshot {
-                before: before_read,
-                typing_quiet: config.typing_quiet_window,
-            },
-        };
-        match headed_delivery::ensure_main_conversation_view(&view_ctx, &full_screen, &non_dim)
-            .await?
-        {
-            headed_delivery::PrePasteViewOutcome::MainConversation => {}
-            headed_delivery::PrePasteViewOutcome::Retry { human_input_seen } => {
-                if human_input_seen {
-                    saw_typing_or_draft = true;
+            if bus.is_some() && !turn_state.recovery_idle() {
+                if Instant::now() >= ready_deadline {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        "native turn has not reached verified idle",
+                    ));
                 }
+                tokio::time::sleep(config.poll_interval).await;
+                continue;
+            }
+
+            if !terminal.input_screen_available() {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "terminal screen evidence is unavailable",
+                ));
+            }
+            let before_read = terminal.human_input_snapshot();
+            if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
+                saw_typing_or_draft = true;
+                terminal.set_waiting_delivery_notice(Some(
+                    "bus message waiting: pausing while you type".into(),
+                ));
                 if Instant::now() >= ready_deadline {
                     return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                        "{} held while terminal view or human input settled",
-                        profile.label
+                        "{} held while human typing remained active for {}s",
+                        profile.label,
+                        config.prompt_ready_timeout.as_secs()
                     )));
                 }
                 tokio::time::sleep(config.poll_interval).await;
                 continue;
             }
-        }
-        if profile.strategy.prompt_rendered(&full_screen) {
-            saw_prompt = true;
 
-            let draft_state = profile
-                .strategy
-                .inspect_composer_draft(&full_screen, &non_dim);
-            if terminal.human_input_snapshot().seq != before_read.seq {
-                saw_typing_or_draft = true;
-                terminal.set_waiting_delivery_notice(Some(
-                    "bus message waiting: pausing while you type".into(),
-                ));
+            let (full_screen, non_dim) = terminal.draft_panes_for(profile.strategy);
+            if let Some(action) = profile.strategy.detect_operator_action(&full_screen) {
+                let notice = format!("operator action required: {action}");
+                terminal.set_waiting_delivery_notice(Some(notice));
+                tracing::warn!(
+                    target: "nexus::daemon::headed_delivery",
+                    label = profile.label,
+                    action = action,
+                    "operator action required: holding bus delivery until harness setup completes"
+                );
+                return Err(nexus_pty::headed_operator_action_deferred_error(action));
+            }
+            if let Some(dialog) = profile.strategy.blocking_dialog(&full_screen) {
+                terminal.set_waiting_delivery_notice(Some(format!(
+                    "bus message waiting: {}",
+                    nexus_pty::WAITING_ON_A_QUESTION
+                )));
+                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "{}: {dialog}",
+                    nexus_pty::WAITING_ON_A_QUESTION
+                )));
+            }
+            if !native_queue && turn_state.has_open_turn() {
+                if !saw_typing_or_draft {
+                    return Err("native turn is already open".into());
+                }
+                if Instant::now() >= ready_deadline {
+                    return Err("native turn is already open".into());
+                }
                 tokio::time::sleep(config.poll_interval).await;
                 continue;
             }
-
-            match draft_state {
-                nexus_pty::ComposerDraftState::Empty => {
-                    if let Some(hook) = pre_clear_hook {
-                        hook();
-                    }
-                    let current = terminal.human_input_snapshot();
-                    if current.seq != before_read.seq
-                        || !is_human_input_quiet(
-                            current,
-                            Instant::now(),
-                            config.typing_quiet_window,
-                        )
-                    {
+            let view_ctx = headed_delivery::PrePasteViewContext {
+                terminal,
+                owner: turn_state,
+                strategy: profile.strategy,
+                label: profile.label,
+                input_fence: headed_delivery::PrePasteInputFence::HumanSnapshot {
+                    before: before_read,
+                    typing_quiet: config.typing_quiet_window,
+                },
+            };
+            match headed_delivery::ensure_main_conversation_view(&view_ctx, &full_screen, &non_dim)
+                .await?
+            {
+                headed_delivery::PrePasteViewOutcome::MainConversation => {}
+                headed_delivery::PrePasteViewOutcome::Retry { human_input_seen } => {
+                    if human_input_seen {
                         saw_typing_or_draft = true;
-                        terminal.set_waiting_delivery_notice(Some(
-                            "bus message waiting: pausing while you type".into(),
-                        ));
-                        tokio::time::sleep(config.poll_interval).await;
-                        continue;
                     }
-                    break (before_read, None);
-                }
-                nexus_pty::ComposerDraftState::Readable(draft) => {
-                    saw_typing_or_draft = true;
-                    if let Some(hook) = pre_clear_hook {
-                        hook();
+                    if Instant::now() >= ready_deadline {
+                        return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                            "{} held while terminal view or human input settled",
+                            profile.label
+                        )));
                     }
-                    // Pre-paste race guard: abort immediately if ANY human keystroke arrived
-                    // between reading the draft and clearing/pasting!
-                    let current = terminal.human_input_snapshot();
-                    if current.seq != before_read.seq
-                        || !is_human_input_quiet(
-                            current,
-                            Instant::now(),
-                            config.typing_quiet_window,
-                        )
-                    {
-                        terminal.set_waiting_delivery_notice(Some(
-                            "bus message waiting: pausing while you type".into(),
-                        ));
-                        tokio::time::sleep(config.poll_interval).await;
-                        continue;
-                    }
-                    break (before_read, Some(draft));
-                }
-                nexus_pty::ComposerDraftState::Uncertain(reason) => {
-                    saw_typing_or_draft = true;
-                    let notice = format!("bus message waiting: {reason}");
-                    terminal.set_waiting_delivery_notice(Some(notice));
-                    if !logged_waiting {
-                        tracing::warn!(
-                            target: "nexus::daemon::headed_delivery",
-                            reason = %reason,
-                            "holding bus message delivery: composer draft cannot be read with certainty; bus message is waiting"
-                        );
-                        logged_waiting = true;
-                    }
-                    last_uncertain_reason = Some(reason);
+                    tokio::time::sleep(config.poll_interval).await;
+                    continue;
                 }
             }
-        }
+            if profile.strategy.prompt_rendered(&full_screen) {
+                saw_prompt = true;
 
-        if Instant::now() >= ready_deadline {
-            if let Some(reason) = last_uncertain_reason {
-                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                    "{} composer draft cannot be read with certainty ({reason}); \
-                     holding delivery without clearing or submitting",
-                    profile.label
-                )));
-            }
-            if !saw_prompt {
-                if !input.is_alive() {
-                    return Err(format!(
-                        "{} exited before its input prompt rendered",
-                        profile.label
+                let draft_state = profile
+                    .strategy
+                    .inspect_composer_draft(&full_screen, &non_dim);
+                if terminal.human_input_snapshot().seq != before_read.seq {
+                    saw_typing_or_draft = true;
+                    terminal.set_waiting_delivery_notice(Some(
+                        "bus message waiting: pausing while you type".into(),
                     ));
+                    tokio::time::sleep(config.poll_interval).await;
+                    continue;
                 }
-                terminal.set_waiting_delivery_notice(Some(
-                    "bus message waiting: harness input prompt not ready yet".into(),
-                ));
-                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                    "{} input prompt never rendered within {}s",
-                    profile.label,
-                    config.prompt_ready_timeout.as_secs()
-                )));
+
+                match draft_state {
+                    nexus_pty::ComposerDraftState::Empty => {
+                        if let Some(hook) = pre_clear_hook {
+                            hook();
+                        }
+                        let current = terminal.human_input_snapshot();
+                        if current.seq != before_read.seq
+                            || !is_human_input_quiet(
+                                current,
+                                Instant::now(),
+                                config.typing_quiet_window,
+                            )
+                        {
+                            saw_typing_or_draft = true;
+                            terminal.set_waiting_delivery_notice(Some(
+                                "bus message waiting: pausing while you type".into(),
+                            ));
+                            tokio::time::sleep(config.poll_interval).await;
+                            continue;
+                        }
+                        break (before_read, None, None);
+                    }
+                    nexus_pty::ComposerDraftState::Readable(draft) => {
+                        let interrupted = turn_state.match_interrupted_readable(&draft);
+                        if interrupted.is_none() {
+                            saw_typing_or_draft = true;
+                        }
+                        if let Some(hook) = pre_clear_hook {
+                            hook();
+                        }
+                        // Pre-paste race guard: abort immediately if ANY human keystroke arrived
+                        // between reading the draft and clearing/pasting!
+                        let current = terminal.human_input_snapshot();
+                        if current.seq != before_read.seq
+                            || !is_human_input_quiet(
+                                current,
+                                Instant::now(),
+                                config.typing_quiet_window,
+                            )
+                        {
+                            terminal.set_waiting_delivery_notice(Some(
+                                "bus message waiting: pausing while you type".into(),
+                            ));
+                            tokio::time::sleep(config.poll_interval).await;
+                            continue;
+                        }
+                        break (before_read, Some(draft), interrupted);
+                    }
+                    nexus_pty::ComposerDraftState::Uncertain(reason) => {
+                        if profile
+                            .strategy
+                            .is_sole_paste_placeholder(&full_screen, &non_dim)
+                        {
+                            if let Some(matched) =
+                                turn_state.match_interrupted_placeholder(terminal.key_seq())
+                            {
+                                let current = terminal.human_input_snapshot();
+                                if current.seq == before_read.seq
+                                    && is_human_input_quiet(
+                                        current,
+                                        Instant::now(),
+                                        config.typing_quiet_window,
+                                    )
+                                {
+                                    break (before_read, None, Some(matched));
+                                }
+                            }
+                        }
+                        saw_typing_or_draft = true;
+                        let notice = format!("bus message waiting: {reason}");
+                        terminal.set_waiting_delivery_notice(Some(notice));
+                        if !logged_waiting {
+                            tracing::warn!(
+                                target: "nexus::daemon::headed_delivery",
+                                reason = %reason,
+                                "holding bus message delivery: composer draft cannot be read with certainty; bus message is waiting"
+                            );
+                            logged_waiting = true;
+                        }
+                        last_uncertain_reason = Some(reason);
+                    }
+                }
             }
-            return Err("native turn is already open".into());
+
+            if Instant::now() >= ready_deadline {
+                if let Some(reason) = last_uncertain_reason {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                        "{} composer draft cannot be read with certainty ({reason}); \
+                         holding delivery without clearing or submitting",
+                        profile.label
+                    )));
+                }
+                if !saw_prompt {
+                    if !input.is_alive() {
+                        return Err(format!(
+                            "{} exited before its input prompt rendered",
+                            profile.label
+                        ));
+                    }
+                    terminal.set_waiting_delivery_notice(Some(
+                        "bus message waiting: harness input prompt not ready yet".into(),
+                    ));
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                        "{} input prompt never rendered within {}s",
+                        profile.label,
+                        config.prompt_ready_timeout.as_secs()
+                    )));
+                }
+                return Err("native turn is already open".into());
+            }
+            tokio::time::sleep(config.poll_interval).await;
+        };
+
+        let Some(matched) = interrupted_match else {
+            break (before_read_input, saved_draft);
+        };
+        if interrupted_cleanup_passes >= 8 {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "interrupted prompt cleanup exceeded bounded passes; holding delivery",
+            ));
         }
-        tokio::time::sleep(config.poll_interval).await;
+        interrupted_cleanup_passes += 1;
+        let clear_hint = saved_draft.as_deref().unwrap_or("[Pasted text]");
+        clear_headed_raw_composer(
+            terminal,
+            turn_state,
+            profile,
+            clear_hint,
+            before_read_input.seq,
+            before_read_input.mux_viewer_seq,
+            config.poll_interval,
+        )
+        .await?;
+        match matched.origin {
+            crate::daemon::claude_native_forwarder::DeliveredPromptOrigin::Operator => {
+                turn_state
+                    .finish_interrupted_operator(
+                        matched.tracked_id,
+                        "prompt interrupted before reply",
+                    )
+                    .await;
+            }
+            crate::daemon::claude_native_forwarder::DeliveredPromptOrigin::Bus => {
+                if let Some(plan) = turn_state.begin_redeliver_interrupted_bus(matched.tracked_id) {
+                    let redeliver_result = Box::pin(write_headed_raw_prompt_with_recovery(
+                        input,
+                        terminal,
+                        turn_state,
+                        profile,
+                        &plan.raw_text,
+                        native_queue,
+                        config,
+                        None,
+                        None,
+                        timing,
+                    ))
+                    .await;
+                    match redeliver_result {
+                        Ok(()) => plan.finish_accepted(),
+                        Err(err) => {
+                            plan.abort(&err);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
     };
 
     if !turn_state.is_current() {
@@ -2038,7 +2259,10 @@ impl HarnessInput for ClaudeRawPtyInput {
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         // Send Escape (0x1b) rather than raw Ctrl+C (0x03) so interrupting an active Claude turn
         // never arms or triggers Claude Code's "Press Ctrl-C again to exit" path (T-219).
-        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await
+        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await?;
+        self.completion
+            .mark_interrupted_on_stop(Some(self.terminal.key_seq()));
+        Ok(())
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -2717,6 +2941,9 @@ impl ClaudeNativeHarness {
                 Err(error) => return Err(error),
             };
             write.written();
+            accepted.mark_delivered_to_tui(
+                admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
+            );
             // The lane is held through the receipt (hook, transcript or native queue row).
             drop(lane);
             use nexus_contracts::OperatorPromptAdmission as Admission;
@@ -2796,6 +3023,9 @@ impl ClaudeNativeHarness {
             HeldDelivery::Finished(admission) => {
                 let admission = admission?;
                 write.written();
+                accepted.mark_delivered_to_tui(
+                    admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
+                );
                 settle_claude_bus_admission(admission, accepted).await.map(
                     |settled| match settled {
                         None => ObservedAdmission::Submitted,
@@ -2808,6 +3038,9 @@ impl ClaudeNativeHarness {
                 Ok(ObservedAdmission::Queued(parked.keep_until_dropped(
                     Box::pin(async move {
                         let admission = delivery.finish().await?;
+                        accepted.mark_delivered_to_tui(
+                            admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
+                        );
                         match settle_claude_bus_admission(admission, accepted).await? {
                             None => Ok(()),
                             Some(settlement) => settlement.await,
@@ -2816,6 +3049,40 @@ impl ClaudeNativeHarness {
                 )))
             }
         }
+    }
+
+    #[inline(never)]
+    async fn interrupt_active_turn_inner(&self) -> Result<(), String> {
+        // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
+        // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
+        // safe: Escape is one key, written under the raw write lane and key fence, so it never
+        // lands between a delivery's check and its own key. A held delivery is waiting (behind a
+        // question, the operator's typing, an unreadable composer), not writing; it re-reads the
+        // composer before every key, and the operator asked for exactly this interrupt (Escape
+        // into a permission dialog cancels it, as their own Escape would). Only a model switch in
+        // progress needs the lane (its /model keys and confirmation); then Stop is refused, its
+        // repeat cooldown given back, so it can be pressed again at once. After Escape no daemon
+        // key follows within `INTERRUPT_KEY_GAP` (see `fenced_interrupt_key`).
+        let lane = self.completion.try_lock_operator_input();
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        let queued_model_first = self.completion.can_interrupt_before_queued_model();
+        // Stop never starts or awaits a queued model command before its interrupt. Refuse a
+        // staged/confirming switch at once, retaining the existing exact native-key fences.
+        if !queued_model_first && !self.completion.model_switch_quiet() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                INTERRUPT_LANE_BUSY,
+            ));
+        }
+        // Stop writes its Escape and nothing else: it never presses Enter. Queued input of ours
+        // that Escape may move back into the composer stays there for the operator (their Stop
+        // was deliberate); the orphan sweep never settles an input whose text shows there.
+        self.input.interrupt_active_turn().await?;
+        self.completion.mark_interrupted_on_stop(None);
+        tokio::time::sleep(INTERRUPT_KEY_GAP).await;
+        drop(lane);
+        Ok(())
     }
 }
 
@@ -2868,16 +3135,20 @@ async fn finish_held_claude_operator_prompt(
     use nexus_contracts::OperatorPromptAdmission as Admission;
     match delivery.finish().await {
         Ok(Admission::NativeQueued) => {
+            accepted.mark_delivered_to_tui(true);
             if let Err(error) = retain_claude_operator(accepted, observer.clone()) {
                 observer.delivery_unknown(&error).await;
             }
         }
         Ok(Admission::Submitted) => {
+            accepted.mark_delivered_to_tui(false);
             if let Err(error) = accepted.wait_accepted(Duration::from_secs(30)).await {
                 observer.delivery_unknown(&error).await;
             }
         }
-        Ok(Admission::Written) => {}
+        Ok(Admission::Written) => {
+            accepted.mark_delivered_to_tui(false);
+        }
         Err(error) if operator_prompt_not_written(&error) => {
             // Nothing staged: its write mark must not keep `/model` waiting.
             accepted.abandon_prompt_write(marked);
@@ -3076,6 +3347,7 @@ impl HarnessInput for ClaudeNativeHarness {
         let write = self.completion.mark_prompt_write();
         self.input.send_bus_turn(text, &context).await?;
         write.written();
+        accepted.mark_delivered_to_tui(false);
         drop(lane);
         // Delivered on Claude's own receipt for this input (its UserPromptSubmit hook or
         // transcript record), never on turn completion: a long turn is not a failed delivery.
@@ -3319,6 +3591,7 @@ impl HarnessInput for ClaudeNativeHarness {
         let write = self.completion.mark_prompt_write();
         self.input.send_turn(text).await?;
         write.written();
+        accepted.mark_delivered_to_tui(false);
         drop(lane);
         accepted.wait(Duration::from_secs(600)).await
     }
@@ -3363,35 +3636,7 @@ impl HarnessInput for ClaudeNativeHarness {
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
-        // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
-        // safe: Escape is one key, written under the raw write lane and key fence, so it never
-        // lands between a delivery's check and its own key. A held delivery is waiting (behind a
-        // question, the operator's typing, an unreadable composer), not writing; it re-reads the
-        // composer before every key, and the operator asked for exactly this interrupt (Escape
-        // into a permission dialog cancels it, as their own Escape would). Only a model switch in
-        // progress needs the lane (its /model keys and confirmation); then Stop is refused, its
-        // repeat cooldown given back, so it can be pressed again at once. After Escape no daemon
-        // key follows within `INTERRUPT_KEY_GAP` (see `fenced_interrupt_key`).
-        let lane = self.completion.try_lock_operator_input();
-        if !self.completion.is_current() {
-            return Err("native binding was replaced".into());
-        }
-        let queued_model_first = self.completion.can_interrupt_before_queued_model();
-        // Stop never starts or awaits a queued model command before its interrupt. Refuse a
-        // staged/confirming switch at once, retaining the existing exact native-key fences.
-        if !queued_model_first && !self.completion.model_switch_quiet() {
-            return Err(nexus_pty::headed_pre_entry_deferred_error(
-                INTERRUPT_LANE_BUSY,
-            ));
-        }
-        // Stop writes its Escape and nothing else: it never presses Enter. Queued input of ours
-        // that Escape may move back into the composer stays there for the operator (their Stop
-        // was deliberate); the orphan sweep never settles an input whose text shows there.
-        self.input.interrupt_active_turn().await?;
-        tokio::time::sleep(INTERRUPT_KEY_GAP).await;
-        drop(lane);
-        Ok(())
+        Box::pin(self.interrupt_active_turn_inner()).await
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -6203,6 +6448,15 @@ impl PtySupervisor {
                 return false;
             };
             composer_shows_queued_text(&terminal, text)
+        }));
+        let screens = self.terminal_screens.clone();
+        let key_session = session.clone();
+        owner.set_key_seq_probe(Arc::new(move || {
+            screens
+                .lock()
+                .unwrap()
+                .get(&key_session)
+                .map_or(0, |terminal| terminal.key_seq())
         }));
         if let Some(store) = self.runtime_store.clone() {
             let persist_session = session.clone();

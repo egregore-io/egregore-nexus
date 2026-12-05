@@ -435,6 +435,7 @@ async fn send_turn_observed_with_prompt_retries(
 
 struct EmitAcceptedEvent {
     pending: Mutex<Option<(Arc<dyn EventSink>, WsEvent)>>,
+    interrupt_target: Mutex<Option<(Arc<dyn EventSink>, SessionId, Option<String>)>>,
 }
 
 struct IgnoreAcceptedEvent;
@@ -446,8 +447,23 @@ impl TurnAcceptanceObserver for IgnoreAcceptedEvent {
 
 impl EmitAcceptedEvent {
     fn new(events: Arc<dyn EventSink>, event: WsEvent) -> Self {
+        let interrupt_target = if let WsEvent::AgentUpdate {
+            session_id, data, ..
+        } = &event
+        {
+            let client_message_id = data
+                .get("clientMessageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            Some((events.clone(), session_id.clone(), client_message_id))
+        } else {
+            None
+        };
         Self {
             pending: Mutex::new(Some((events, event))),
+            interrupt_target: Mutex::new(interrupt_target),
         }
     }
 }
@@ -462,9 +478,34 @@ impl TurnAcceptanceObserver for EmitAcceptedEvent {
     }
 
     async fn delivery_unknown(&self, reason: &str) {
+        let _ = self.interrupt_target.lock().unwrap().take();
         let pending = self.pending.lock().unwrap().take();
         if let Some((events, _)) = pending {
             events.input_delivery_unknown(reason).await;
+        }
+    }
+
+    async fn input_interrupted(&self, reason: &str) {
+        let _ = self.pending.lock().unwrap().take();
+        let target = self.interrupt_target.lock().unwrap().take();
+        if let Some((events, session_id, client_message_id)) = target {
+            let mut data = serde_json::json!({
+                "status": "interrupted",
+                "reason": "interrupted",
+            });
+            if let Some(id) = client_message_id.as_deref() {
+                data["clientMessageId"] = Value::String(id.to_string());
+            }
+            events
+                .input_interrupted(
+                    WsEvent::AgentUpdate {
+                        session_id,
+                        kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                        data,
+                    },
+                    reason,
+                )
+                .await;
         }
     }
 

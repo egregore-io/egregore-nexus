@@ -899,6 +899,11 @@ impl ScreenModelBackend {
         Arc::new(move || tracker.key_input_snapshot().1)
     }
 
+    /// Monotonic count of real (key-bearing) attached keystrokes on this terminal.
+    pub fn key_seq(&self) -> u64 {
+        self.human_input.key_seq()
+    }
+
     pub fn human_input_snapshot(&self) -> HumanInputSnapshot {
         self.human_input.snapshot()
     }

@@ -110,6 +110,167 @@ use tests::{
     RETAINED_QUEUE_UNKNOWN_TURN_GRACE,
 };
 
+/// Origin of a prompt delivered to a headed Claude session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveredPromptOrigin {
+    /// ALL `<nexus ...>` bus deliveries (DM, channel, thread, topic, notification).
+    Bus,
+    /// Raw Lens chat `prompt` (or direct operator prompt) via `command_intents` / `admit_operator_prompt`.
+    Operator,
+}
+
+/// Match result when a headed Claude composer holds an interrupted Nexus-delivered prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InterruptedPromptMatch {
+    pub(crate) tracked_id: u64,
+    pub(crate) pending_id: u64,
+    pub(crate) origin: DeliveredPromptOrigin,
+    pub(crate) raw_text: String,
+    pub(crate) was_native_queued: bool,
+}
+
+#[derive(Clone)]
+struct TrackedDeliveredPrompt {
+    id: u64,
+    pending_id: u64,
+    origin: DeliveredPromptOrigin,
+    raw_text: String,
+    native_session: Option<String>,
+    prompt_id: Option<String>,
+    delivered_to_tui: bool,
+    replied: bool,
+    interrupted: bool,
+    interrupt_key_mark: Option<u64>,
+    was_native_queued: bool,
+    observer: Option<Arc<dyn TurnAcceptanceObserver>>,
+}
+
+const MAX_TRACKED_DELIVERED_PROMPTS: usize = 64;
+
+/// Strictly match composer box text against an interrupted delivered prompt's `raw_text`.
+///
+/// Handles Claude's rendering: optional leading `'\u{a0}'` (NBSP) or `' '` on line 0,
+/// `"  "` two-space continuation indents on lines `1..N`, terminal-width soft-wrapping, and
+/// trailing newline trimming. Enforces exact non-whitespace ("ink") equality and line-indent
+/// consistency so any human edit, deletion, or appended character fails to match.
+pub(crate) fn matches_interrupted_claude_composer_text(raw_text: &str, box_text: &str) -> bool {
+    let raw_norm = normalize_line_endings(raw_text);
+    let raw_trimmed = raw_norm.trim_end_matches('\n');
+    let box_norm = normalize_line_endings(box_text);
+    let box_trimmed = box_norm.trim_end_matches('\n');
+
+    let ink = |text: &str| {
+        text.chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+    };
+    let raw_ink = ink(raw_trimmed);
+    if raw_trimmed.is_empty() || raw_ink.is_empty() {
+        return false;
+    }
+
+    let raw_lines: Vec<&str> = raw_trimmed.split('\n').collect();
+    let box_lines_raw: Vec<&str> = box_trimmed.split('\n').collect();
+    if box_lines_raw.len() < raw_lines.len() {
+        return false;
+    }
+
+    let mut tail_stripped = Vec::with_capacity(box_lines_raw.len().saturating_sub(1));
+    for line in &box_lines_raw[1..] {
+        if line.is_empty() {
+            tail_stripped.push("");
+        } else if let Some(rest) = line.strip_prefix("  ") {
+            tail_stripped.push(rest);
+        } else {
+            return false;
+        }
+    }
+
+    let box_0 = box_lines_raw[0];
+    let mut line0_candidates = [None, None, None];
+    let mut count = 0;
+    line0_candidates[count] = Some(box_0);
+    count += 1;
+    if let Some(rest) = box_0.strip_prefix('\u{a0}') {
+        line0_candidates[count] = Some(rest);
+        count += 1;
+    } else if let Some(rest) = box_0.strip_prefix(' ') {
+        line0_candidates[count] = Some(rest);
+        count += 1;
+    }
+
+    line0_candidates[..count].iter().flatten().any(|first_line| {
+        let mut stripped = Vec::with_capacity(box_lines_raw.len());
+        stripped.push(*first_line);
+        stripped.extend_from_slice(&tail_stripped);
+        claude_stripped_lines_match(&raw_lines, &stripped, &raw_ink, &ink)
+    })
+}
+
+fn claude_stripped_lines_match(
+    raw_lines: &[&str],
+    stripped: &[&str],
+    raw_ink: &str,
+    ink: &dyn Fn(&str) -> String,
+) -> bool {
+    if stripped.len() < raw_lines.len() {
+        return false;
+    }
+    let joined = stripped.join("\n");
+    if ink(&joined) != raw_ink {
+        return false;
+    }
+    if stripped.len() == raw_lines.len() {
+        return raw_lines
+            .iter()
+            .zip(stripped.iter())
+            .all(|(raw, box_line)| raw.trim_end() == box_line.trim_end());
+    }
+    partition_wrapped_lines(raw_lines, stripped)
+}
+
+fn partition_wrapped_lines(raw_lines: &[&str], stripped: &[&str]) -> bool {
+    let mut j = 0usize;
+    for raw_line in raw_lines {
+        if j >= stripped.len() {
+            return false;
+        }
+        if raw_line.trim().is_empty() {
+            if !stripped[j].is_empty() {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        let first_chunk = stripped[j].trim_end();
+        if first_chunk.is_empty() {
+            return false;
+        }
+        let Some(mut rem) = raw_line.trim_end().strip_prefix(first_chunk) else {
+            return false;
+        };
+        j += 1;
+        while !rem.trim_end().is_empty() {
+            if j >= stripped.len() {
+                return false;
+            }
+            let chunk = stripped[j].trim_end();
+            if chunk.is_empty() {
+                return false;
+            }
+            if let Some(rest) = rem.strip_prefix(chunk) {
+                rem = rest;
+            } else if let Some(rest) = rem.trim_start().strip_prefix(chunk) {
+                rem = rest;
+            } else {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    j == stripped.len()
+}
+
 /// Binding-owned native activity and receipt facts, ingested before presentation awaits.
 /// Compatibility waiters retain terminal counters; observed inputs instead await their own
 /// record-provenance receipt, callback completion, and matching terminal fact.
@@ -145,6 +306,11 @@ pub struct ClaudeTurnCompletion {
     /// Whether Claude's composer shows a given text (or a collapsed paste placeholder that may
     /// stand for it): a retained queue receipt whose text is back in the composer is not gone.
     composer_probe: Mutex<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
+    /// Current `HumanInputTracker::key_seq()` on the bound terminal (for collapsed-placeholder
+    /// interrupted prompt verification).
+    key_seq_probe: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
+    /// Monotonic id generator for [`TrackedDeliveredPrompt`] records.
+    next_delivered_prompt_id: AtomicU64,
     /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
     /// (its earlier attempt ended with nothing submitted and its command is backing off).
     operator_retry_until: Mutex<Option<std::time::Instant>>,
@@ -242,6 +408,7 @@ struct ClaudeActivity {
     model_source_state: ModelSourceState,
     statusline_active: Option<StatuslineActiveModel>,
     last_persisted_switch_id: Option<u64>,
+    delivered_prompts: VecDeque<TrackedDeliveredPrompt>,
 }
 
 /// Only one hook-open prompt's post-admission root ancestry. Capacity exhaustion fails closed;
@@ -464,6 +631,7 @@ struct PendingAcceptedInput {
     receipt_kind: InputReceiptKind,
     observer: Arc<dyn TurnAcceptanceObserver>,
     accepted: Arc<AtomicBool>,
+    receipt_bound: Arc<AtomicBool>,
     owner: uuid::Uuid,
     native_session: Option<String>,
     after_offset: u64,
@@ -490,6 +658,12 @@ struct PendingAcceptedInput {
     /// Retained as a bus input's queue receipt: bus backlog has its own capacity and never
     /// takes an operator prompt's.
     bus_queue: bool,
+    /// True while an interrupted queued bus entry is actively being re-delivered ahead of an
+    /// incoming delivery.
+    redelivering: bool,
+    /// Optional explicit settlement outcome when a retained entry is cleanly dropped (interrupted
+    /// operator prompt) or deferred back to `'notified'` (aborted bus redelivery).
+    settlement_override: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
 impl PendingAcceptedInput {
@@ -506,7 +680,9 @@ pub struct ClaudeAcceptedInputRegistration {
     completion: Arc<ClaudeTurnCompletion>,
     id: u64,
     accepted: Arc<AtomicBool>,
+    receipt_bound: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
+    settlement_override: Arc<Mutex<Option<Result<(), String>>>>,
     remove_on_drop: bool,
 }
 
@@ -514,25 +690,22 @@ impl ClaudeAcceptedInputRegistration {
     /// Exact caller-bound native receipt, visible before its asynchronous acceptance callback.
     /// A different input's submission generation cannot satisfy this probe.
     pub(crate) fn receipt_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
-        let completion = self.completion.clone();
         let accepted = self.accepted.clone();
-        let id = self.id;
-        let owner = completion.owner_id();
+        let receipt_bound = self.receipt_bound.clone();
         Arc::new(move || {
-            accepted.load(Ordering::SeqCst)
-                || completion
-                    .accepted_inputs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|pending| {
-                        pending.id == id && pending.owner == owner && pending.receipt.is_some()
-                    })
+            accepted.load(Ordering::SeqCst) || receipt_bound.load(Ordering::SeqCst)
         })
     }
 
     pub fn was_accepted(&self) -> bool {
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Mark the prompt tracked by this registration as having been written/submitted to Claude's
+    /// TUI so a subsequent Stop before reply recognizes it even after the registration drops.
+    pub(crate) fn mark_delivered_to_tui(&self, was_native_queued: bool) {
+        self.completion
+            .mark_prompt_delivered_to_tui(self.id, was_native_queued);
     }
 
     /// See [`ClaudeTurnCompletion::abandon_prompt_write`].
@@ -552,12 +725,16 @@ impl ClaudeAcceptedInputRegistration {
     pub(crate) fn queued_settlement(&self) -> nexus_contracts::NativeQueueSettlement {
         let completion = self.completion.clone();
         let accepted = self.accepted.clone();
+        let settlement_override = self.settlement_override.clone();
         let id = self.id;
         Box::pin(async move {
             loop {
                 let changed = completion.notify.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
+                if let Some(outcome) = settlement_override.lock().unwrap().take() {
+                    return outcome;
+                }
                 if accepted.load(Ordering::SeqCst) {
                     return Ok(());
                 }
@@ -574,6 +751,9 @@ impl ClaudeAcceptedInputRegistration {
                     .iter()
                     .any(|pending| pending.id == id);
                 if !present {
+                    if let Some(outcome) = settlement_override.lock().unwrap().take() {
+                        return outcome;
+                    }
                     return if accepted.load(Ordering::SeqCst) {
                         Ok(())
                     } else {
@@ -611,7 +791,7 @@ impl ClaudeAcceptedInputRegistration {
         bus: bool,
     ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
         use nexus_contracts::OperatorPromptAdmission;
-        let state = self.completion.activity.lock().unwrap();
+        let mut state = self.completion.activity.lock().unwrap();
         let mut inputs = self.completion.accepted_inputs.lock().unwrap();
         let pending = inputs.iter_mut().find(|pending| {
             pending.id == self.id && pending.native_session == state.native_session
@@ -620,10 +800,28 @@ impl ClaudeAcceptedInputRegistration {
             return Err("native binding was replaced".into());
         };
         if self.was_accepted() {
+            if let Some(tracked) = state
+                .delivered_prompts
+                .iter_mut()
+                .rev()
+                .find(|p| p.pending_id == self.id)
+            {
+                tracked.delivered_to_tui = true;
+            }
             return Ok(OperatorPromptAdmission::Submitted);
         }
         pending.retained_after_queue_admission = true;
         pending.bus_queue = bus;
+        pending.redelivering = false;
+        if let Some(tracked) = state
+            .delivered_prompts
+            .iter_mut()
+            .rev()
+            .find(|p| p.pending_id == self.id)
+        {
+            tracked.delivered_to_tui = true;
+            tracked.was_native_queued = true;
+        }
         self.remove_on_drop = false;
         Ok(OperatorPromptAdmission::NativeQueued)
     }
@@ -738,6 +936,7 @@ impl ClaudeTurnCompletion {
                 model_source_state: ModelSourceState::Legacy,
                 statusline_active: None,
                 last_persisted_switch_id: None,
+                delivered_prompts: VecDeque::new(),
             }),
             generation: AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
@@ -752,6 +951,8 @@ impl ClaudeTurnCompletion {
             question_probe: Mutex::new(None),
             queue_probe: Mutex::new(None),
             composer_probe: Mutex::new(None),
+            key_seq_probe: Mutex::new(None),
+            next_delivered_prompt_id: AtomicU64::new(0),
             operator_retry_until: Mutex::new(None),
             bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
             setup_kick: Mutex::new(None),
@@ -941,6 +1142,15 @@ impl ClaudeTurnCompletion {
         *self.composer_probe.lock().unwrap() = Some(probe);
     }
 
+    pub(crate) fn set_key_seq_probe(&self, probe: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self.key_seq_probe.lock().unwrap() = Some(probe);
+    }
+
+    fn current_key_seq(&self) -> Option<u64> {
+        let probe = self.key_seq_probe.lock().unwrap().clone();
+        probe.map(|probe| probe())
+    }
+
     /// Claude's composer shows `text` (or a paste placeholder that may stand for it).
     fn composer_shows(&self, text: &str) -> bool {
         let probe = self.composer_probe.lock().unwrap().clone();
@@ -1001,6 +1211,19 @@ impl ClaudeTurnCompletion {
         } else {
             Vec::new()
         };
+        if !back_in_composer.is_empty() {
+            let key_mark = self.current_key_seq();
+            let mut state = self.activity.lock().unwrap();
+            for tracked in state.delivered_prompts.iter_mut() {
+                if !tracked.replied && back_in_composer.contains(&tracked.pending_id) {
+                    tracked.interrupted = true;
+                    tracked.was_native_queued = true;
+                    if tracked.interrupt_key_mark.is_none() {
+                        tracked.interrupt_key_mark = key_mark;
+                    }
+                }
+            }
+        }
         let grace = if self.bus_idle() {
             RETAINED_QUEUE_ORPHAN_GRACE
         } else {
@@ -1735,7 +1958,12 @@ impl ClaudeTurnCompletion {
         text: impl Into<String>,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> ClaudeAcceptedInputRegistration {
-        self.register_accepted_input_with_kind(text, observer, InputReceiptKind::exact_prompt())
+        self.register_accepted_input_with_origin(
+            text,
+            observer,
+            InputReceiptKind::exact_prompt(),
+            DeliveredPromptOrigin::Operator,
+        )
     }
 
     pub fn register_bus_accepted_input(
@@ -1745,7 +1973,12 @@ impl ClaudeTurnCompletion {
     ) -> ClaudeAcceptedInputRegistration {
         let text = text.into();
         let kind = InputReceiptKind::bus_from_envelope(&text);
-        self.register_accepted_input_with_kind(text, observer, kind)
+        self.register_accepted_input_with_origin(
+            text,
+            observer,
+            kind,
+            DeliveredPromptOrigin::Bus,
+        )
     }
 
     pub fn register_accepted_input_with_kind(
@@ -1754,9 +1987,30 @@ impl ClaudeTurnCompletion {
         observer: Arc<dyn TurnAcceptanceObserver>,
         receipt_kind: InputReceiptKind,
     ) -> ClaudeAcceptedInputRegistration {
+        let origin = match &receipt_kind {
+            InputReceiptKind::BusEnvelope { .. } => DeliveredPromptOrigin::Bus,
+            InputReceiptKind::ExactPrompt => DeliveredPromptOrigin::Operator,
+        };
+        self.register_accepted_input_with_origin(text, observer, receipt_kind, origin)
+    }
+
+    pub(crate) fn register_accepted_input_with_origin(
+        self: &Arc<Self>,
+        text: impl Into<String>,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        receipt_kind: InputReceiptKind,
+        origin: DeliveredPromptOrigin,
+    ) -> ClaudeAcceptedInputRegistration {
         let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
+        let tracked_id = self
+            .next_delivered_prompt_id
+            .fetch_add(1, Ordering::SeqCst);
+        let text = text.into();
+        let raw_text = text.trim_end_matches(['\r', '\n']).to_owned();
         let accepted = Arc::new(AtomicBool::new(false));
+        let receipt_bound = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(AtomicBool::new(false));
+        let settlement_override = Arc::new(Mutex::new(None));
         let registered_at_ns = nexus_common::time::now_ns();
         let (transcript_after_offset, transcript_file_id) = {
             let source = self.transcript_source.lock().unwrap().clone();
@@ -1772,7 +2026,7 @@ impl ClaudeTurnCompletion {
                 None => (0, None),
             }
         };
-        let state = self.activity.lock().unwrap();
+        let mut state = self.activity.lock().unwrap();
         let after_offset = self
             .hook_log
             .lock()
@@ -1784,10 +2038,11 @@ impl ClaudeTurnCompletion {
         prune_transcript_accepted(&mut inputs);
         inputs.push_back(PendingAcceptedInput {
             id,
-            text: text.into(),
+            text,
             receipt_kind,
-            observer,
+            observer: observer.clone(),
             accepted: accepted.clone(),
+            receipt_bound: receipt_bound.clone(),
             owner: self.owner,
             native_session: state.native_session.clone(),
             after_offset,
@@ -1804,7 +2059,27 @@ impl ClaudeTurnCompletion {
             orphan_since: None,
             awaiting_enter: None,
             bus_queue: false,
+            redelivering: false,
+            settlement_override: settlement_override.clone(),
         });
+        let native_session = state.native_session.clone();
+        state.delivered_prompts.push_back(TrackedDeliveredPrompt {
+            id: tracked_id,
+            pending_id: id,
+            origin,
+            raw_text,
+            native_session,
+            prompt_id: None,
+            delivered_to_tui: false,
+            replied: false,
+            interrupted: false,
+            interrupt_key_mark: None,
+            was_native_queued: false,
+            observer: Some(observer),
+        });
+        while state.delivered_prompts.len() > MAX_TRACKED_DELIVERED_PROMPTS {
+            state.delivered_prompts.pop_front();
+        }
         drop(inputs);
         drop(state);
         self.receipt_poll_wake.notify_waiters();
@@ -1812,7 +2087,9 @@ impl ClaudeTurnCompletion {
             completion: self.clone(),
             id,
             accepted,
+            receipt_bound,
             terminal,
+            settlement_override,
             remove_on_drop: true,
         }
     }
@@ -1841,20 +2118,25 @@ impl ClaudeTurnCompletion {
             .map_or(state.offset, |m| m.len().max(state.offset));
         let now_ns = nexus_common::time::now_ns();
         drop(state);
+        let mut driven_id = None;
         self.with_driven_input(written, |pending| {
+            driven_id = Some(pending.id);
             if pending.awaiting_enter.take().is_some() {
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
             }
         });
+        if let Some(id) = driven_id {
+            self.mark_prompt_delivered_to_tui(id, false);
+        }
         self.receipt_poll_wake.notify_waiters();
     }
 
     /// The newest pending registration the composer driver is delivering as `written` (not yet
-    /// receipted, not a retained queue receipt).
+    /// receipted, not a retained queue receipt). Prefers an actively re-delivering bus entry.
     fn with_driven_input(&self, written: &str, change: impl FnOnce(&mut PendingAcceptedInput)) {
         let mut inputs = self.accepted_inputs.lock().unwrap();
-        if let Some(pending) = inputs.iter_mut().rev().find(|pending| {
+        let matches_candidate = |pending: &PendingAcceptedInput| {
             pending.owner == self.owner
                 && pending.receipt.is_none()
                 && !pending.accepting
@@ -1862,16 +2144,25 @@ impl ClaudeTurnCompletion {
                 && !pending.retained_after_queue_admission
                 && !pending.accepted.load(Ordering::SeqCst)
                 && matches_submitted_prompt(&pending.text, written)
-        }) {
-            change(pending);
+        };
+        let idx = inputs
+            .iter()
+            .rposition(|p| p.redelivering && matches_candidate(p))
+            .or_else(|| inputs.iter().rposition(matches_candidate));
+        if let Some(idx) = idx {
+            change(&mut inputs[idx]);
         }
     }
 
     fn remove_accepted_input(&self, id: u64) {
+        let mut state = self.activity.lock().unwrap();
         self.accepted_inputs
             .lock()
             .unwrap()
             .retain(|pending| pending.id != id);
+        state
+            .delivered_prompts
+            .retain(|tracked| !(tracked.pending_id == id && !tracked.delivered_to_tui));
     }
 
     pub async fn accept_native_user_input(&self, record: &ClaudeHookRecord) -> bool {
@@ -1938,7 +2229,7 @@ impl ClaudeTurnCompletion {
             let ids = record_ids(&row.input.text);
             let row_identity = claude_row_identity(row, current_file_id.as_deref());
             let claims = {
-                let state = self.activity.lock().unwrap();
+                let mut state = self.activity.lock().unwrap();
                 if !state.valid_owner {
                     return;
                 }
@@ -2020,6 +2311,14 @@ impl ClaudeTurnCompletion {
                         if local {
                             pending.hook_absorbed = true;
                         }
+                        if let Some(tracked) = state
+                            .delivered_prompts
+                            .iter_mut()
+                            .rev()
+                            .find(|tracked| tracked.pending_id == pending.id)
+                        {
+                            tracked.delivered_to_tui = true;
+                        }
                         claims.push((
                             pending.id,
                             pending.observer.clone(),
@@ -2052,6 +2351,549 @@ impl ClaudeTurnCompletion {
                 }
                 self.signal_submission();
                 self.notify.notify_waiters();
+            }
+        }
+    }
+
+    pub(crate) fn mark_prompt_delivered_to_tui(&self, pending_id: u64, was_native_queued: bool) {
+        let mut state = self.activity.lock().unwrap();
+        if let Some(tracked) = state
+            .delivered_prompts
+            .iter_mut()
+            .rev()
+            .find(|tracked| tracked.pending_id == pending_id)
+        {
+            tracked.delivered_to_tui = true;
+            if was_native_queued {
+                tracked.was_native_queued = true;
+            }
+        }
+    }
+
+    /// Record an explicit interrupt (`interrupt_active_turn()`) on all un-replied delivered
+    /// prompts for this session and capture `key_seq` for collapsed placeholder validation.
+    pub(crate) fn mark_interrupted_on_stop(&self, key_seq: Option<u64>) {
+        let key_mark = key_seq.or_else(|| self.current_key_seq());
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let session = state.native_session.clone();
+        for tracked in state.delivered_prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.replied
+                && (tracked.native_session.is_none()
+                    || session.is_none()
+                    || tracked.native_session == session)
+            {
+                tracked.interrupted = true;
+                if tracked.interrupt_key_mark.is_none() {
+                    tracked.interrupt_key_mark = key_mark;
+                }
+            }
+        }
+    }
+
+    /// Mark active non-queued turn(s) replied when assistant reply text or tool activity arrives.
+    pub(crate) fn observe_forwarder_stats(&self, stats: &ClaudeForwarderStats) {
+        if stats.text_events == 0 && stats.tool_call_events == 0 {
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let open_prompt_id = state.open.as_ref().and_then(|open| open.prompt_id.clone());
+        let session = state.native_session.clone();
+        mark_active_prompts_replied(
+            &mut state.delivered_prompts,
+            session.as_deref(),
+            open_prompt_id.as_deref(),
+        );
+    }
+
+    /// Check if `box_text` (extracted from `ComposerDraftState::Readable`) strictly matches an
+    /// un-replied interrupted prompt delivered by Nexus.
+    pub(crate) fn match_interrupted_readable(
+        &self,
+        box_text: &str,
+    ) -> Option<InterruptedPromptMatch> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let session = state.native_session.as_deref();
+        state
+            .delivered_prompts
+            .iter()
+            .rev()
+            .find(|tracked| {
+                tracked.delivered_to_tui
+                    && !tracked.replied
+                    && tracked.interrupted
+                    && (tracked.native_session.is_none()
+                        || session.is_none()
+                        || tracked.native_session.as_deref() == session)
+                    && matches_interrupted_claude_composer_text(&tracked.raw_text, box_text)
+            })
+            .map(|tracked| InterruptedPromptMatch {
+                tracked_id: tracked.id,
+                pending_id: tracked.pending_id,
+                origin: tracked.origin,
+                raw_text: tracked.raw_text.clone(),
+                was_native_queued: tracked.was_native_queued,
+            })
+    }
+
+    /// Check if a sole collapsed `[Pasted text #N +M lines]` placeholder matches an un-replied
+    /// interrupted prompt delivered by Nexus with zero intervening human keystrokes since Stop.
+    pub(crate) fn match_interrupted_placeholder(
+        &self,
+        key_seq: u64,
+    ) -> Option<InterruptedPromptMatch> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return None;
+        }
+        let session = state.native_session.as_deref();
+        state
+            .delivered_prompts
+            .iter()
+            .rev()
+            .find(|tracked| {
+                tracked.delivered_to_tui
+                    && !tracked.replied
+                    && tracked.interrupted
+                    && (tracked.native_session.is_none()
+                        || session.is_none()
+                        || tracked.native_session.as_deref() == session)
+                    && tracked.interrupt_key_mark == Some(key_seq)
+            })
+            .map(|tracked| InterruptedPromptMatch {
+                tracked_id: tracked.id,
+                pending_id: tracked.pending_id,
+                origin: tracked.origin,
+                raw_text: tracked.raw_text.clone(),
+                was_native_queued: tracked.was_native_queued,
+            })
+    }
+
+    /// Retire an interrupted operator prompt after clearing it from the composer: drop it without
+    /// re-sending, settle any retained queue watcher cleanly, and notify its observer so
+    /// `command_intents` becomes `'cancelled'` (`interrupted`) and `TurnEnd` is emitted.
+    pub(crate) async fn finish_interrupted_operator(&self, tracked_id: u64, reason: &str) {
+        let removed = {
+            let mut state = self.activity.lock().unwrap();
+            let mut inputs = self.accepted_inputs.lock().unwrap();
+            let Some(pos) = state
+                .delivered_prompts
+                .iter()
+                .position(|tracked| tracked.id == tracked_id)
+            else {
+                return;
+            };
+            let tracked = state.delivered_prompts.remove(pos).unwrap();
+            if let Some(input_pos) = inputs
+                .iter()
+                .position(|pending| pending.id == tracked.pending_id)
+            {
+                let pending = inputs.remove(input_pos).unwrap();
+                *pending.settlement_override.lock().unwrap() = Some(Ok(()));
+            }
+            tracked
+        };
+        self.notify.notify_waiters();
+        if let Some(observer) = removed.observer {
+            observer.input_interrupted(reason).await;
+        }
+    }
+
+    /// Retire an interrupted bus prompt and prepare to re-deliver its exact `raw_text` ahead of
+    /// the incoming delivery. Re-arms any still-unaccepted `NativeQueued` receipt (`rearmed = true`)
+    /// or registers a fresh `NoopBusAcceptance` receipt if already accepted (`rearmed = false`).
+    pub(crate) fn begin_redeliver_interrupted_bus(
+        &self,
+        tracked_id: u64,
+    ) -> Option<(u64, String, bool, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        let (transcript_after_offset, transcript_file_id) = {
+            let source = self.transcript_source.lock().unwrap().clone();
+            match source {
+                Some((path, cached_id, cached_len)) => match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        (meta.len(), Some(file_identity(&meta)))
+                    }
+                    Ok(_) => (cached_len, cached_id),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+                    Err(_) => (cached_len, cached_id),
+                },
+                None => (0, None),
+            }
+        };
+        let mut state = self.activity.lock().unwrap();
+        let after_offset = self
+            .hook_log
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(state.offset, |m| m.len().max(state.offset));
+        let pos = state
+            .delivered_prompts
+            .iter()
+            .position(|tracked| tracked.id == tracked_id)?;
+        let tracked = state.delivered_prompts.remove(pos)?;
+        let raw_text = tracked.raw_text;
+        let now_ns = nexus_common::time::now_ns();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if let Some(pending) = inputs.iter_mut().find(|pending| {
+            pending.id == tracked.pending_id
+                && pending.owner == self.owner
+                && !pending.accepted.load(Ordering::SeqCst)
+        }) {
+            pending.retained_after_queue_admission = false;
+            pending.redelivering = true;
+            pending.orphan_since = None;
+            pending.awaiting_enter = None;
+            pending.after_offset = pending.after_offset.max(after_offset);
+            pending.transcript_after_offset =
+                pending.transcript_after_offset.max(transcript_after_offset);
+            pending.transcript_file_id = transcript_file_id;
+            pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
+            let accepted = pending.accepted.clone();
+            let receipt_bound = pending.receipt_bound.clone();
+            let pending_id = pending.id;
+            let new_tracked_id = self
+                .next_delivered_prompt_id
+                .fetch_add(1, Ordering::SeqCst);
+            state.delivered_prompts.push_back(TrackedDeliveredPrompt {
+                id: new_tracked_id,
+                pending_id,
+                origin: DeliveredPromptOrigin::Bus,
+                raw_text: raw_text.clone(),
+                native_session: pending.native_session.clone(),
+                prompt_id: None,
+                delivered_to_tui: false,
+                replied: false,
+                interrupted: false,
+                interrupt_key_mark: None,
+                was_native_queued: false,
+                observer: Some(pending.observer.clone()),
+            });
+            while state.delivered_prompts.len() > MAX_TRACKED_DELIVERED_PROMPTS {
+                state.delivered_prompts.pop_front();
+            }
+            let probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                accepted.load(Ordering::SeqCst) || receipt_bound.load(Ordering::SeqCst)
+            });
+            return Some((pending_id, raw_text, true, probe));
+        }
+
+        // Case (b): original prompt already reached UserPromptSubmit/accepted; register a fresh
+        // receipt-bound entry with a no-op observer so duplicate UserInput echoes stay suppressed.
+        struct NoopRedeliverObserver;
+        #[async_trait]
+        impl TurnAcceptanceObserver for NoopRedeliverObserver {
+            async fn accepted(&self) {}
+        }
+        let id = self.next_accepted_input_id.fetch_add(1, Ordering::SeqCst);
+        let new_tracked_id = self
+            .next_delivered_prompt_id
+            .fetch_add(1, Ordering::SeqCst);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let receipt_bound = Arc::new(AtomicBool::new(false));
+        let terminal = Arc::new(AtomicBool::new(false));
+        let settlement_override = Arc::new(Mutex::new(None));
+        let observer: Arc<dyn TurnAcceptanceObserver> = Arc::new(NoopRedeliverObserver);
+        let receipt_kind = InputReceiptKind::bus_from_envelope(&raw_text);
+        prune_transcript_accepted(&mut inputs);
+        inputs.push_back(PendingAcceptedInput {
+            id,
+            text: raw_text.clone(),
+            receipt_kind,
+            observer: observer.clone(),
+            accepted: accepted.clone(),
+            receipt_bound: receipt_bound.clone(),
+            owner: self.owner,
+            native_session: state.native_session.clone(),
+            after_offset,
+            transcript_after_offset,
+            transcript_file_id,
+            receipt: None,
+            accepting: false,
+            retained_after_queue_admission: false,
+            terminal,
+            registered_at_ns: now_ns,
+            transcript_credited: false,
+            hook_absorbed: false,
+            accepted_at: None,
+            orphan_since: None,
+            awaiting_enter: None,
+            bus_queue: false,
+            redelivering: true,
+            settlement_override,
+        });
+        let native_session = state.native_session.clone();
+        state.delivered_prompts.push_back(TrackedDeliveredPrompt {
+            id: new_tracked_id,
+            pending_id: id,
+            origin: DeliveredPromptOrigin::Bus,
+            raw_text: raw_text.clone(),
+            native_session,
+            prompt_id: None,
+            delivered_to_tui: false,
+            replied: false,
+            interrupted: false,
+            interrupt_key_mark: None,
+            was_native_queued: false,
+            observer: Some(observer),
+        });
+        while state.delivered_prompts.len() > MAX_TRACKED_DELIVERED_PROMPTS {
+            state.delivered_prompts.pop_front();
+        }
+        drop(inputs);
+        drop(state);
+        self.receipt_poll_wake.notify_waiters();
+        let probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            accepted.load(Ordering::SeqCst) || receipt_bound.load(Ordering::SeqCst)
+        });
+        Some((id, raw_text, false, probe))
+    }
+
+    pub(crate) fn finish_redeliver_bus_accepted(&self, pending_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if let Some(pending) = inputs.iter_mut().find(|p| p.id == pending_id) {
+            pending.redelivering = false;
+            if !pending.accepted.load(Ordering::SeqCst) {
+                pending.retained_after_queue_admission = true;
+                pending.bus_queue = true;
+                pending.orphan_since = None;
+            }
+        }
+        if let Some(tracked) = state
+            .delivered_prompts
+            .iter_mut()
+            .rev()
+            .find(|t| t.pending_id == pending_id)
+        {
+            tracked.delivered_to_tui = true;
+            tracked.was_native_queued = false;
+        }
+    }
+
+    pub(crate) fn finish_redeliver_bus_queued(&self, pending_id: u64) {
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if let Some(pending) = inputs.iter_mut().find(|p| p.id == pending_id) {
+            pending.redelivering = false;
+            if !pending.accepted.load(Ordering::SeqCst) {
+                pending.retained_after_queue_admission = true;
+                pending.bus_queue = true;
+                pending.orphan_since = None;
+            }
+        }
+        if let Some(tracked) = state
+            .delivered_prompts
+            .iter_mut()
+            .rev()
+            .find(|t| t.pending_id == pending_id)
+        {
+            tracked.delivered_to_tui = true;
+            tracked.was_native_queued = true;
+        }
+    }
+
+    pub(crate) fn abort_redeliver_bus(&self, pending_id: u64, rearmed: bool, err: &str) {
+        if !rearmed {
+            self.remove_accepted_input(pending_id);
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if nexus_pty::parse_headed_pre_entry_deferred(err).is_some() {
+            if let Some(pos) = inputs.iter().position(|p| p.id == pending_id) {
+                let pending = inputs.remove(pos).unwrap();
+                *pending.settlement_override.lock().unwrap() = Some(Err(err.to_owned()));
+            }
+            state
+                .delivered_prompts
+                .retain(|t| !(t.pending_id == pending_id && !t.delivered_to_tui));
+            drop(inputs);
+            drop(state);
+            self.notify.notify_waiters();
+        } else if let Some(pending) = inputs.iter_mut().find(|p| p.id == pending_id) {
+            pending.redelivering = false;
+            pending.retained_after_queue_admission = true;
+            pending.bus_queue = true;
+            pending.orphan_since = None;
+        }
+    }
+}
+
+fn mark_active_prompts_replied(
+    prompts: &mut VecDeque<TrackedDeliveredPrompt>,
+    native_session: Option<&str>,
+    prompt_id: Option<&str>,
+) {
+    let matches_session = |tracked: &TrackedDeliveredPrompt| {
+        tracked.native_session.is_none()
+            || native_session.is_none()
+            || tracked.native_session.as_deref() == native_session
+    };
+    if let Some(pid) = prompt_id {
+        let mut any = false;
+        for tracked in prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.was_native_queued
+                && matches_session(tracked)
+                && tracked.prompt_id.as_deref() == Some(pid)
+            {
+                tracked.replied = true;
+                tracked.interrupted = false;
+                any = true;
+            }
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
+        tracked.delivered_to_tui
+            && !tracked.was_native_queued
+            && matches_session(tracked)
+            && (prompt_id.is_none() || tracked.prompt_id.is_none())
+    }) {
+        tracked.replied = true;
+        tracked.interrupted = false;
+    }
+}
+
+fn mark_prompts_interrupted(
+    prompts: &mut VecDeque<TrackedDeliveredPrompt>,
+    native_session: Option<&str>,
+    prompt_id: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let matches_session = |tracked: &TrackedDeliveredPrompt| {
+        tracked.native_session.is_none()
+            || native_session.is_none()
+            || tracked.native_session.as_deref() == native_session
+    };
+    if let Some(pid) = prompt_id {
+        let mut any = false;
+        for tracked in prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.replied
+                && matches_session(tracked)
+                && tracked.prompt_id.as_deref() == Some(pid)
+            {
+                tracked.interrupted = true;
+                if tracked.interrupt_key_mark.is_none() {
+                    tracked.interrupt_key_mark = key_mark;
+                }
+                any = true;
+            }
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
+        tracked.delivered_to_tui
+            && !tracked.replied
+            && !tracked.was_native_queued
+            && matches_session(tracked)
+    }) {
+        tracked.interrupted = true;
+        if tracked.interrupt_key_mark.is_none() {
+            tracked.interrupt_key_mark = key_mark;
+        }
+    }
+}
+
+fn update_prompts_on_stop(
+    prompts: &mut VecDeque<TrackedDeliveredPrompt>,
+    native_session: Option<&str>,
+    prompt_id: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let matches_session = |tracked: &TrackedDeliveredPrompt| {
+        tracked.native_session.is_none()
+            || native_session.is_none()
+            || tracked.native_session.as_deref() == native_session
+    };
+    let handle = |tracked: &mut TrackedDeliveredPrompt| {
+        if tracked.replied {
+            tracked.interrupted = false;
+        } else {
+            tracked.interrupted = true;
+            if tracked.interrupt_key_mark.is_none() {
+                tracked.interrupt_key_mark = key_mark;
+            }
+        }
+    };
+    if let Some(pid) = prompt_id {
+        let mut any = false;
+        for tracked in prompts.iter_mut() {
+            if tracked.delivered_to_tui
+                && !tracked.was_native_queued
+                && matches_session(tracked)
+                && tracked.prompt_id.as_deref() == Some(pid)
+            {
+                handle(tracked);
+                any = true;
+            }
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
+        tracked.delivered_to_tui && !tracked.was_native_queued && matches_session(tracked)
+    }) {
+        handle(tracked);
+    }
+}
+
+fn observe_delivered_prompt_turn_records(
+    state: &mut ClaudeActivity,
+    records: &[(ClaudeResponseModel, u64)],
+    turn_records: &[(ClaudeNativeTurnRecord, u64)],
+    root: Option<&str>,
+    key_mark: Option<u64>,
+) {
+    let mut interrupted_ids: HashSet<String> = HashSet::new();
+    let mut saw_assistant = false;
+    for (record, _) in turn_records {
+        if root.is_some_and(|r| r != record.native_session_id) {
+            continue;
+        }
+        match &record.kind {
+            ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
+                interrupted_ids.insert(prompt_id.clone());
+                mark_prompts_interrupted(
+                    &mut state.delivered_prompts,
+                    root,
+                    Some(prompt_id.as_str()),
+                    key_mark,
+                );
+            }
+            ClaudeNativeTurnRecordKind::Assistant { .. } => {
+                saw_assistant = true;
+            }
+            ClaudeNativeTurnRecordKind::Input { .. } | ClaudeNativeTurnRecordKind::Link => {}
+        }
+    }
+    if !saw_assistant {
+        saw_assistant = records
+            .iter()
+            .any(|(record, _)| root.is_none_or(|r| r == record.native_session_id));
+    }
+    if saw_assistant {
+        if let Some(open) = state.open.as_ref() {
+            let pid = open.prompt_id.clone();
+            if pid.as_deref().is_none_or(|id| !interrupted_ids.contains(id)) {
+                mark_active_prompts_replied(&mut state.delivered_prompts, root, pid.as_deref());
             }
         }
     }
@@ -2114,11 +2956,30 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         complete: bool,
     ) {
         use nexus_contracts::model_report::ModelEvidenceValue;
+        let key_mark = self.current_key_seq();
         let mut state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return;
         }
         let root = state.native_session.clone();
+        let model_offset = state
+            .model_reporting
+            .as_ref()
+            .map_or(0, |reporter| reporter.offset);
+        let fallback_turn_records = if state.model_reporting.is_none() {
+            source.map(|src| src.native_turn_records_after(model_offset))
+        } else {
+            None
+        };
+        if let Some((turn_records, _)) = fallback_turn_records.as_ref() {
+            observe_delivered_prompt_turn_records(
+                &mut state,
+                records,
+                turn_records,
+                root.as_deref(),
+                key_mark,
+            );
+        }
         let Some(reporter) = state.model_reporting.as_mut() else {
             return;
         };
@@ -2279,6 +3140,13 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             }
         }
         if native_turn_authority {
+            observe_delivered_prompt_turn_records(
+                &mut state,
+                records,
+                &turn_records,
+                root.as_deref(),
+                key_mark,
+            );
             let ended = observe_native_turn_records(
                 &mut state,
                 &turn_records,
@@ -2321,6 +3189,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
     }
 
     fn observe_hooks(&self, records: &[ClaudeHookRecord], file_len: Option<u64>, complete: bool) {
+        let hook_key_mark = self.current_key_seq();
         let mut state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return;
@@ -2366,6 +3235,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 state.last_persisted_switch_id = None;
                 state.open = None;
                 state.ambiguous = false;
+                state.delivered_prompts.retain(|tracked| {
+                    tracked.native_session == record.session_id
+                });
                 subagent_actions.push(SubagentHookAction::ClearAll);
                 inputs.retain(|pending| {
                     !pending.retained_after_queue_admission
@@ -2427,14 +3299,39 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             };
                             if matched {
                                 pending.receipt = Some(record.clone());
+                                pending.receipt_bound.store(true, Ordering::SeqCst);
+                                if let Some(tracked) = state
+                                    .delivered_prompts
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|tracked| tracked.pending_id == pending.id)
+                                {
+                                    tracked.prompt_id = record.prompt_id.clone();
+                                    tracked.delivered_to_tui = true;
+                                    tracked.was_native_queued = false;
+                                    if tracked.native_session.is_none() {
+                                        tracked.native_session = record.session_id.clone();
+                                    }
+                                }
                                 if !entry_is_bus {
                                     break;
                                 }
                             }
                         }
+                    } else if let Some(pid) = record.prompt_id.as_ref() {
+                        if let Some(tracked) = state.delivered_prompts.iter_mut().rev().find(|t| {
+                            t.delivered_to_tui && !t.was_native_queued && t.prompt_id.is_none()
+                        }) {
+                            tracked.prompt_id = Some(pid.clone());
+                        }
                     }
                 }
                 Some("Stop" | "StopFailure") => {
+                    let is_failure = record.kind.as_deref() == Some("StopFailure");
+                    let stop_prompt_id = record
+                        .prompt_id
+                        .clone()
+                        .or_else(|| state.open.as_ref().and_then(|open| open.prompt_id.clone()));
                     let singleton = (!state.ambiguous)
                         .then(|| state.open.as_ref().map(|open| open.end_offset))
                         .flatten();
@@ -2462,18 +3359,49 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.unknown = true;
                         state.ambiguous |= state.open.is_some();
                     }
+                    if is_failure {
+                        let session = state.native_session.clone();
+                        mark_prompts_interrupted(
+                            &mut state.delivered_prompts,
+                            session.as_deref(),
+                            stop_prompt_id.as_deref(),
+                            hook_key_mark,
+                        );
+                    } else {
+                        let session = state.native_session.clone();
+                        update_prompts_on_stop(
+                            &mut state.delivered_prompts,
+                            session.as_deref(),
+                            stop_prompt_id.as_deref(),
+                            hook_key_mark,
+                        );
+                    }
                 }
-                Some("SessionStart") if state.open.is_some() => {
-                    state.unknown = true;
-                    state.ambiguous = true;
-                    self.kick_setup_monitor();
-                }
-                Some("SessionStart") => {
-                    resumed = self.resume_root.as_ref() == state.native_session.as_ref()
-                        && self.resume_root.is_some();
-                    self.kick_setup_monitor();
+                Some(
+                    "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest",
+                ) => {
+                    let pid = record
+                        .prompt_id
+                        .clone()
+                        .or_else(|| state.open.as_ref().and_then(|open| open.prompt_id.clone()));
+                    let session = state.native_session.clone();
+                    mark_active_prompts_replied(
+                        &mut state.delivered_prompts,
+                        session.as_deref(),
+                        pid.as_deref(),
+                    );
                 }
                 Some("SubagentStart") => {
+                    let pid = record
+                        .prompt_id
+                        .clone()
+                        .or_else(|| state.open.as_ref().and_then(|open| open.prompt_id.clone()));
+                    let session = state.native_session.clone();
+                    mark_active_prompts_replied(
+                        &mut state.delivered_prompts,
+                        session.as_deref(),
+                        pid.as_deref(),
+                    );
                     if let Some(agent_id) = record.agent_id.as_deref().filter(|s| !s.is_empty()) {
                         let id = format!("claude-subagent-{agent_id}");
                         let who = record
@@ -2805,6 +3733,9 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
             .await
             {
                 Ok(stats) => {
+                    if let Some(owner) = &completion {
+                        owner.observe_forwarder_stats(&stats);
+                    }
                     spawn_archive_for_lifecycle_stats(store.clone(), session.clone(), stats);
                     if should_ring_delivery_for_stats(stats) {
                         bell.ring(&session);

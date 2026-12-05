@@ -330,8 +330,25 @@ async fn owned_fenced_write<T>(
     }
 }
 
+fn outer_held_watch() -> Option<Arc<tokio::sync::watch::Sender<bool>>> {
+    DELIVERY_SCOPE
+        .try_with(|scope| scope.held.clone())
+        .ok()
+        .flatten()
+}
+
 /// Deliver `text` through the composer. See the module documentation for the contract.
-pub(super) async fn deliver_headed_prompt(
+pub(super) fn deliver_headed_prompt<'a>(
+    target: &'a DeliveryTarget<'a>,
+    text: &'a str,
+    evidence: &'a DeliveryEvidence<'a>,
+    timing: DeliveryTiming,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Delivered, String>> + Send + 'a>> {
+    Box::pin(deliver_headed_prompt_inner(target, text, evidence, timing))
+}
+
+#[inline(never)]
+async fn deliver_headed_prompt_inner(
     target: &DeliveryTarget<'_>,
     text: &str,
     evidence: &DeliveryEvidence<'_>,
@@ -345,32 +362,114 @@ pub(super) async fn deliver_headed_prompt(
     let written = nexus_pty::bracketed_paste_text(&payload).into_owned();
     let paste = bracketed_paste(&payload);
 
-    let (key_mark, expected_mux_viewer_seq, draft) = writable_composer(target, timing).await?;
-    if let Some(draft) = draft.as_deref() {
-        super::wait_daemon_keys_quiet(target.terminal).await;
-        let clear = clear_composer_attempt(
-            target,
-            key_mark,
-            expected_mux_viewer_seq,
-            timing,
-            draft.lines().count(),
-            Some(draft),
-        )
-        .await;
-        if clear != ClearComposerOutcome::Cleared {
-            // A readable mirror can predate a clear that already reached the editor.
-            // Only skip recovery when no key was admitted to the write path.
-            if clear != ClearComposerOutcome::NotAttempted
-                || composer_state(target) != ComposerDraftState::Readable(draft.to_owned())
-            {
-                restore_draft(target, draft, key_mark, expected_mux_viewer_seq, timing).await;
+    let mut interrupted_cleanup_passes = 0usize;
+    let (key_mark, expected_mux_viewer_seq, draft) = loop {
+        let (key_mark, expected_mux_viewer_seq, content) =
+            writable_composer(target, timing).await?;
+        match content {
+            ComposerContent::Empty => break (key_mark, expected_mux_viewer_seq, None),
+            ComposerContent::HumanDraft(draft) => {
+                super::wait_daemon_keys_quiet(target.terminal).await;
+                let clear = clear_composer_attempt(
+                    target,
+                    key_mark,
+                    expected_mux_viewer_seq,
+                    timing,
+                    draft.lines().count(),
+                    Some(&draft),
+                )
+                .await;
+                if clear != ClearComposerOutcome::Cleared {
+                    // A readable mirror can predate a clear that already reached the editor.
+                    // Only skip recovery when no key was admitted to the write path.
+                    if clear != ClearComposerOutcome::NotAttempted
+                        || composer_state(target) != ComposerDraftState::Readable(draft.clone())
+                    {
+                        restore_draft(target, &draft, key_mark, expected_mux_viewer_seq, timing)
+                            .await;
+                    }
+                    return Err(headed_pre_entry_deferred_error(format!(
+                        "{} could not clear the composer draft; holding delivery without pasting",
+                        target.label
+                    )));
+                }
+                break (key_mark, expected_mux_viewer_seq, Some(draft));
             }
-            return Err(headed_pre_entry_deferred_error(format!(
-                "{} could not clear the composer draft; holding delivery without pasting",
-                target.label
-            )));
+            ComposerContent::Interrupted { matched, lines } => {
+                if interrupted_cleanup_passes >= 8 {
+                    return Err(headed_pre_entry_deferred_error(format!(
+                        "{} interrupted prompt cleanup exceeded bounded passes; holding delivery",
+                        target.label
+                    )));
+                }
+                interrupted_cleanup_passes += 1;
+                super::wait_daemon_keys_quiet(target.terminal).await;
+                let clear = clear_composer_attempt(
+                    target,
+                    key_mark,
+                    expected_mux_viewer_seq,
+                    timing,
+                    lines,
+                    None,
+                )
+                .await;
+                if clear != ClearComposerOutcome::Cleared {
+                    return Err(headed_pre_entry_deferred_error(format!(
+                        "{} could not clear the interrupted prompt; holding delivery without pasting",
+                        target.label
+                    )));
+                }
+                match matched.origin {
+                    crate::daemon::claude_native_forwarder::DeliveredPromptOrigin::Operator => {
+                        target
+                            .owner
+                            .finish_interrupted_operator(
+                                matched.tracked_id,
+                                "prompt interrupted before reply",
+                            )
+                            .await;
+                    }
+                    crate::daemon::claude_native_forwarder::DeliveredPromptOrigin::Bus => {
+                        if let Some(plan) = target
+                            .owner
+                            .begin_redeliver_interrupted_bus(matched.tracked_id)
+                        {
+                            let redeliver_evidence = DeliveryEvidence {
+                                accepted: &*plan.receipt_probe,
+                                native_queue: target.owner.supports_native_queue_evidence(),
+                                receipt_kind:
+                                    nexus_common::input_receipt::InputReceiptKind::bus_from_envelope(
+                                        &plan.raw_text,
+                                    ),
+                            };
+                            let redeliver_scope = DeliveryScope {
+                                prewrite_deadline: None,
+                                held: outer_held_watch(),
+                            };
+                            let redeliver_result = Box::pin(with_delivery_scope(
+                                redeliver_scope,
+                                deliver_headed_prompt(
+                                    target,
+                                    &plan.raw_text,
+                                    &redeliver_evidence,
+                                    timing,
+                                ),
+                            ))
+                            .await;
+                            match redeliver_result {
+                                Ok(Delivered::Accepted) => plan.finish_accepted(),
+                                Ok(Delivered::Queued) => plan.finish_queued(),
+                                Err(err) => {
+                                    plan.abort(&err);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-    }
+    };
 
     let queued_before = queued_entries(target, evidence);
     // Never directly after an interrupt key (see `owned_fenced_write`).
@@ -625,10 +724,19 @@ pub(super) async fn ensure_main_conversation_view(
     }
 }
 
+enum ComposerContent {
+    Empty,
+    HumanDraft(String),
+    Interrupted {
+        matched: crate::daemon::claude_native_forwarder::InterruptedPromptMatch,
+        lines: usize,
+    },
+}
+
 async fn writable_composer(
     target: &DeliveryTarget<'_>,
     timing: DeliveryTiming,
-) -> Result<(Option<Instant>, u64, Option<String>), String> {
+) -> Result<(Option<Instant>, u64, ComposerContent), String> {
     let deadline = prewrite_deadline().map_or(Instant::now() + timing.prompt_ready, |limit| {
         limit.min(Instant::now() + timing.prompt_ready)
     });
@@ -712,12 +820,36 @@ async fn writable_composer(
             if target.strategy.prompt_rendered(&full) {
                 match composer_state(target) {
                     ComposerDraftState::Empty => {
-                        return Ok((key_mark, expected_mux_viewer_seq, None));
+                        return Ok((key_mark, expected_mux_viewer_seq, ComposerContent::Empty));
                     }
                     ComposerDraftState::Readable(draft) => {
-                        return Ok((key_mark, expected_mux_viewer_seq, Some(draft)));
+                        if let Some(matched) = target.owner.match_interrupted_readable(&draft) {
+                            let lines = draft.lines().count().max(1);
+                            return Ok((
+                                key_mark,
+                                expected_mux_viewer_seq,
+                                ComposerContent::Interrupted { matched, lines },
+                            ));
+                        }
+                        return Ok((
+                            key_mark,
+                            expected_mux_viewer_seq,
+                            ComposerContent::HumanDraft(draft),
+                        ));
                     }
                     ComposerDraftState::Uncertain(reason) => {
+                        if target.strategy.is_sole_paste_placeholder(&full, &non_dim) {
+                            if let Some(matched) = target
+                                .owner
+                                .match_interrupted_placeholder(target.terminal.key_seq())
+                            {
+                                return Ok((
+                                    key_mark,
+                                    expected_mux_viewer_seq,
+                                    ComposerContent::Interrupted { matched, lines: 1 },
+                                ));
+                            }
+                        }
                         target.terminal.set_waiting_delivery_notice(Some(format!(
                             "bus message waiting: {reason}"
                         )));
