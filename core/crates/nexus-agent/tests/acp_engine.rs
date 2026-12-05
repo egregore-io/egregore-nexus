@@ -3609,7 +3609,7 @@ async fn acp_engine_preserves_liveness_and_same_pid_on_distinct_or_contextual_se
     let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
     std::fs::create_dir_all(&dir).unwrap();
 
-    let cases: [(&str, &str, &str, &str, Option<String>); 3] = [
+    let cases: [(&str, &str, &str, &str, Option<String>); 4] = [
         (
             "case_distinct",
             "Sess-K1",
@@ -3630,6 +3630,13 @@ async fn acp_engine_preserves_liveness_and_same_pid_on_distinct_or_contextual_se
             "-32002",
             "Session not found: K-2 (context K-1)",
             None,
+        ),
+        (
+            "trimmed_distinct",
+            " Sess-K1 ",
+            "-32002",
+            "Resource not found",
+            Some(json!({"sessionId": "Sess-K1"}).to_string()),
         ),
     ];
 
