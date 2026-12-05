@@ -1229,12 +1229,13 @@ impl<'a> ProxyState<'a> {
 
     /// Coherently verify inside ONE SQLite transaction that `binding_id` still belongs to
     /// `expected_claim`, has an active matching grant, matches durable `coreEpoch`, has a valid
-    /// lease at `now_ms`, and currently holds a `Verified` first-request witness.
+    /// lease at `now_ms()` sampled inside the transaction after coherent reads, and currently holds
+    /// a `Verified` first-request witness.
     pub async fn verify_coherent_retained_witness_admission(
         &self,
         binding_id: &str,
         expected_claim: &ExpectedControlClaim,
-        now_ms: i64,
+        now_ms: impl Fn() -> i64 + Send + Sync,
     ) -> Result<Result<ProxyRouteBinding, ProxyErrorCode>, NexusError> {
         let txn = self
             .store
@@ -1261,7 +1262,8 @@ impl<'a> ProxyState<'a> {
             else {
                 return Ok(Err(ProxyErrorCode::ProxyRouteUnenforceable));
             };
-            match binding.check_admission(grant, core_epoch, now_ms) {
+            let checked_now_ms = now_ms();
+            match binding.check_admission(grant, core_epoch, checked_now_ms) {
                 Ok(status) if status.witness_verified => Ok(Ok(binding.clone())),
                 Ok(_) => Ok(Err(ProxyErrorCode::ProxyUnavailable)),
                 Err(code) => Ok(Err(code)),

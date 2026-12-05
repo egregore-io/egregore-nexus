@@ -2745,3 +2745,398 @@ async fn retained_verified_fast_paths_reject_concurrent_same_epoch_rebind() {
     .await
     .unwrap();
 }
+
+async fn launch_and_materialize_clock_test_binding(
+    supervisor: &ProxySupervisor,
+    client: &ControlClient,
+    tag: &str,
+    pid: u32,
+) -> (String, NativeBirthWitness) {
+    let witness = sample_birth_witness(pid, &format!("thr_{tag}"));
+    let mut prep = supervisor
+        .prepare_and_launch(
+            client,
+            LaunchProxyRouteParams {
+                agent_id: format!("a_{tag}"),
+                session_id: format!("s_{tag}"),
+                runtime_id: format!("rt_{tag}"),
+                incarnation: 1,
+                launch_generation: 1,
+                harness: ProxyHarness::Codex,
+                ownership_revision: None,
+                binding_id: None,
+                route_token: Some(new_proxy_route_token()),
+                route_token_path: None,
+            },
+        )
+        .await
+        .unwrap();
+    let binding_id = prep.binding.binding_id.clone();
+    supervisor
+        .commit_materialized_binding(&mut prep.guard, witness.clone())
+        .await
+        .unwrap();
+    (binding_id, witness)
+}
+
+async fn verify_witness_via_mock(
+    supervisor: &ProxySupervisor,
+    client: &ControlClient,
+    mock: &MockPluginBehavior,
+    clock: &AtomicU64,
+    binding_id: &str,
+    witness: &NativeBirthWitness,
+    payload_tag: &[u8],
+    activity_started_at_ms: i64,
+) -> nexus_store::repos::proxy_state::ProxyRouteBinding {
+    *mock.next_witness.lock().unwrap() = Some(ControlWitness {
+        witness_id: new_proxy_opaque_id(),
+        binding_id: binding_id.to_string(),
+        native_instance_digest: native_birth_witness_digest(witness).unwrap(),
+        request_id: new_proxy_opaque_id(),
+        payload_digest: sha256_hex(payload_tag),
+        observed_at_ms: clock.load(Ordering::SeqCst),
+    });
+    supervisor
+        .await_and_verify_first_request_witness(client, binding_id, activity_started_at_ms)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn retained_verified_fast_path_evaluates_lease_under_held_writer_and_before_return() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let grant_id = new_proxy_opaque_id();
+        let manifest_digest = sha256_hex(b"manifest-r4-retained-clock");
+        let inst_a = new_proxy_opaque_id();
+        let clock = Arc::new(AtomicU64::new(1_700_000_600_000));
+        let (store, epoch1) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+        let mock_a = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst_a.clone(),
+            clock.clone(),
+        ));
+        let (ep_a, shutdown_a) = spawn_http_mock_server(mock_a.clone()).await;
+        let client_a = make_client(&grant_id, &manifest_digest, ep_a, epoch1, &clock);
+        let supervisor = make_supervisor(store.clone(), &clock);
+
+        // 1. Held identity writer expires lease while verify_coherent_retained_witness_admission
+        //    waits on begin_identity_write_txn (no rebind): MUST return ProxyRouteExpired.
+        let t0 = clock.load(Ordering::SeqCst) as i64;
+        let (bid1, w1) =
+            launch_and_materialize_clock_test_binding(&supervisor, &client_a, "rc1", 9800).await;
+        let verified1 = verify_witness_via_mock(
+            &supervisor,
+            &client_a,
+            &mock_a,
+            &clock,
+            &bid1,
+            &w1,
+            b"rc1-init",
+            t0,
+        )
+        .await;
+        let expires_at1 = verified1.lease.expires_at_ms;
+
+        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (release1_tx, release1_rx) = oneshot::channel();
+        let sup1 = supervisor.clone();
+        let cl1 = client_a.clone();
+        let bid1_bg = bid1.clone();
+        let task_neg = tokio::spawn(async move {
+            sup1.await_and_verify_first_request_witness_paused_on_retained_verified_for_test(
+                &cl1,
+                &bid1_bg,
+                t0,
+                entered1_tx,
+                release1_rx,
+            )
+            .await
+        });
+        entered1_rx.await.unwrap();
+
+        let held_txn_neg = store
+            .begin_identity_write_txn("test_hold_retained_neg")
+            .await
+            .unwrap();
+        let _ = release1_tx.send(());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task_neg.is_finished());
+        clock.store(expires_at1 as u64, Ordering::SeqCst);
+        held_txn_neg.commit().await.unwrap();
+        assert_eq!(
+            task_neg.await.unwrap().unwrap_err().code,
+            ProxyErrorCode::ProxyRouteExpired
+        );
+
+        // 2. Held identity writer where clock stays strictly before expires_at_ms (no rebind):
+        //    current-owner positive control returns Ok(Verified).
+        clock.store((expires_at1 + 10_000) as u64, Ordering::SeqCst);
+        let t1 = clock.load(Ordering::SeqCst) as i64;
+        let (bid2, w2) =
+            launch_and_materialize_clock_test_binding(&supervisor, &client_a, "rc2", 9801).await;
+        let verified2 = verify_witness_via_mock(
+            &supervisor,
+            &client_a,
+            &mock_a,
+            &clock,
+            &bid2,
+            &w2,
+            b"rc2-init",
+            t1,
+        )
+        .await;
+        let expires_at2 = verified2.lease.expires_at_ms;
+
+        let (entered2_tx, entered2_rx) = oneshot::channel();
+        let (release2_tx, release2_rx) = oneshot::channel();
+        let sup2 = supervisor.clone();
+        let cl2 = client_a.clone();
+        let bid2_bg = bid2.clone();
+        let task_pos = tokio::spawn(async move {
+            sup2.await_and_verify_first_request_witness_paused_on_retained_verified_for_test(
+                &cl2,
+                &bid2_bg,
+                t1,
+                entered2_tx,
+                release2_rx,
+            )
+            .await
+        });
+        entered2_rx.await.unwrap();
+
+        let held_txn_pos = store
+            .begin_identity_write_txn("test_hold_retained_pos")
+            .await
+            .unwrap();
+        let _ = release2_tx.send(());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task_pos.is_finished());
+        clock.store((t1 + 2_000) as u64, Ordering::SeqCst);
+        held_txn_pos.commit().await.unwrap();
+        let ok = task_pos.await.unwrap().unwrap();
+        assert_eq!(ok.binding_id, bid2);
+        assert_eq!(ok.control_claim.plugin_instance_id, inst_a);
+
+        // 3. Post-commit held return: transaction committed while lease was valid, then clock
+        //    expires right before return_now check (no rebind): MUST return ProxyRouteExpired.
+        let (post_entered_tx, post_entered_rx) = oneshot::channel();
+        let (post_release_tx, post_release_rx) = oneshot::channel();
+        let sup3 = supervisor.clone();
+        let cl3 = client_a.clone();
+        let bid3_bg = bid2.clone();
+        let task_post = tokio::spawn(async move {
+            sup3.await_and_verify_first_request_witness_paused_after_retained_verified_commit_for_test(
+                &cl3,
+                &bid3_bg,
+                t1,
+                post_entered_tx,
+                post_release_rx,
+            )
+            .await
+        });
+        post_entered_rx.await.unwrap();
+        clock.store(expires_at2 as u64, Ordering::SeqCst);
+        let _ = post_release_tx.send(());
+        assert_eq!(
+            task_post.await.unwrap().unwrap_err().code,
+            ProxyErrorCode::ProxyRouteExpired
+        );
+
+        shutdown_a.cancel();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn armed_verified_fast_path_evaluates_lease_under_held_writer_and_before_return() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let grant_id = new_proxy_opaque_id();
+        let manifest_digest = sha256_hex(b"manifest-r4-armed-clock");
+        let inst_a = new_proxy_opaque_id();
+        let clock = Arc::new(AtomicU64::new(1_700_000_700_000));
+        let (store, epoch1) = setup_store_with_grant(&grant_id, &manifest_digest).await;
+        let mock_a = Arc::new(MockPluginBehavior::new(
+            grant_id.clone(),
+            manifest_digest.clone(),
+            inst_a.clone(),
+            clock.clone(),
+        ));
+        let (ep_a, shutdown_a) = spawn_http_mock_server(mock_a.clone()).await;
+        let client_a = make_client(&grant_id, &manifest_digest, ep_a, epoch1, &clock);
+        let supervisor = make_supervisor(store.clone(), &clock);
+
+        // 1. Held identity writer expires lease while armed-Verified fast-path waits on
+        //    begin_identity_write_txn (no rebind): MUST return ProxyRouteExpired.
+        let t0 = clock.load(Ordering::SeqCst) as i64;
+        let (bid1, w1) =
+            launch_and_materialize_clock_test_binding(&supervisor, &client_a, "ac1", 9810).await;
+        let (before_arm_entered1_tx, before_arm_entered1_rx) = oneshot::channel();
+        let (before_arm_release1_tx, before_arm_release1_rx) = oneshot::channel();
+        let (armed_entered1_tx, armed_entered1_rx) = oneshot::channel();
+        let (armed_release1_tx, armed_release1_rx) = oneshot::channel();
+        let sup1 = supervisor.clone();
+        let cl1 = client_a.clone();
+        let bid1_bg = bid1.clone();
+        let task_neg = tokio::spawn(async move {
+            sup1.await_and_verify_first_request_witness_paused_on_armed_verified_for_test(
+                &cl1,
+                &bid1_bg,
+                t0,
+                before_arm_entered1_tx,
+                before_arm_release1_rx,
+                armed_entered1_tx,
+                armed_release1_rx,
+            )
+            .await
+        });
+        before_arm_entered1_rx.await.unwrap();
+
+        let verified1 = verify_witness_via_mock(
+            &supervisor,
+            &client_a,
+            &mock_a,
+            &clock,
+            &bid1,
+            &w1,
+            b"ac1-init",
+            t0,
+        )
+        .await;
+        let expires_at1 = verified1.lease.expires_at_ms;
+        let _ = before_arm_release1_tx.send(());
+        armed_entered1_rx.await.unwrap();
+
+        let held_txn_neg = store
+            .begin_identity_write_txn("test_hold_armed_neg")
+            .await
+            .unwrap();
+        let _ = armed_release1_tx.send(());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task_neg.is_finished());
+        clock.store(expires_at1 as u64, Ordering::SeqCst);
+        held_txn_neg.commit().await.unwrap();
+        assert_eq!(
+            task_neg.await.unwrap().unwrap_err().code,
+            ProxyErrorCode::ProxyRouteExpired
+        );
+
+        // 2. Held identity writer where clock stays strictly before expires_at_ms (no rebind):
+        //    current-owner positive control returns Ok(Verified).
+        clock.store((expires_at1 + 10_000) as u64, Ordering::SeqCst);
+        let t1 = clock.load(Ordering::SeqCst) as i64;
+        let (bid2, w2) =
+            launch_and_materialize_clock_test_binding(&supervisor, &client_a, "ac2", 9811).await;
+        let (before_arm_entered2_tx, before_arm_entered2_rx) = oneshot::channel();
+        let (before_arm_release2_tx, before_arm_release2_rx) = oneshot::channel();
+        let (armed_entered2_tx, armed_entered2_rx) = oneshot::channel();
+        let (armed_release2_tx, armed_release2_rx) = oneshot::channel();
+        let sup2 = supervisor.clone();
+        let cl2 = client_a.clone();
+        let bid2_bg = bid2.clone();
+        let task_pos = tokio::spawn(async move {
+            sup2.await_and_verify_first_request_witness_paused_on_armed_verified_for_test(
+                &cl2,
+                &bid2_bg,
+                t1,
+                before_arm_entered2_tx,
+                before_arm_release2_rx,
+                armed_entered2_tx,
+                armed_release2_rx,
+            )
+            .await
+        });
+        before_arm_entered2_rx.await.unwrap();
+
+        let verified2 = verify_witness_via_mock(
+            &supervisor,
+            &client_a,
+            &mock_a,
+            &clock,
+            &bid2,
+            &w2,
+            b"ac2-init",
+            t1,
+        )
+        .await;
+        let expires_at2 = verified2.lease.expires_at_ms;
+        let _ = before_arm_release2_tx.send(());
+        armed_entered2_rx.await.unwrap();
+
+        let held_txn_pos = store
+            .begin_identity_write_txn("test_hold_armed_pos")
+            .await
+            .unwrap();
+        let _ = armed_release2_tx.send(());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task_pos.is_finished());
+        clock.store((t1 + 2_000) as u64, Ordering::SeqCst);
+        held_txn_pos.commit().await.unwrap();
+        let ok = task_pos.await.unwrap().unwrap();
+        assert_eq!(ok.binding_id, bid2);
+        assert_eq!(ok.control_claim.plugin_instance_id, inst_a);
+
+        // 3. Post-commit held return on armed-Verified fast-path (no rebind):
+        //    MUST return ProxyRouteExpired.
+        clock.store((expires_at2 + 10_000) as u64, Ordering::SeqCst);
+        let t2 = clock.load(Ordering::SeqCst) as i64;
+        let (bid3, w3) =
+            launch_and_materialize_clock_test_binding(&supervisor, &client_a, "ac3", 9812).await;
+        let (before_arm_entered3_tx, before_arm_entered3_rx) = oneshot::channel();
+        let (before_arm_release3_tx, before_arm_release3_rx) = oneshot::channel();
+        let (post_entered3_tx, post_entered3_rx) = oneshot::channel();
+        let (post_release3_tx, post_release3_rx) = oneshot::channel();
+        let sup3 = supervisor.clone();
+        let cl3 = client_a.clone();
+        let bid3_bg = bid3.clone();
+        let task_post = tokio::spawn(async move {
+            sup3.await_and_verify_first_request_witness_paused_after_armed_verified_commit_for_test(
+                &cl3,
+                &bid3_bg,
+                t2,
+                before_arm_entered3_tx,
+                before_arm_release3_rx,
+                post_entered3_tx,
+                post_release3_rx,
+            )
+            .await
+        });
+        before_arm_entered3_rx.await.unwrap();
+
+        let verified3 = verify_witness_via_mock(
+            &supervisor,
+            &client_a,
+            &mock_a,
+            &clock,
+            &bid3,
+            &w3,
+            b"ac3-init",
+            t2,
+        )
+        .await;
+        let expires_at3 = verified3.lease.expires_at_ms;
+        let _ = before_arm_release3_tx.send(());
+        post_entered3_rx.await.unwrap();
+
+        clock.store(expires_at3 as u64, Ordering::SeqCst);
+        let _ = post_release3_tx.send(());
+        assert_eq!(
+            task_post.await.unwrap().unwrap_err().code,
+            ProxyErrorCode::ProxyRouteExpired
+        );
+
+        shutdown_a.cancel();
+    })
+    .await
+    .unwrap();
+}

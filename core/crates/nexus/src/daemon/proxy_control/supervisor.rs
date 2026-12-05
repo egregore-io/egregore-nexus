@@ -1022,6 +1022,25 @@ impl ProxySupervisor {
 
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
+    pub async fn await_and_verify_first_request_witness_paused_after_retained_verified_commit_for_test(
+        &self,
+        client: &ControlClient,
+        binding_id: &str,
+        activity_started_at_ms: i64,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
+        self.await_and_verify_first_request_witness_inner(
+            client,
+            binding_id,
+            activity_started_at_ms,
+            Some(WitnessFastPathPause::RetainedVerifiedPostCommit { entered, release }),
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
     pub async fn await_and_verify_first_request_witness_paused_on_armed_verified_for_test(
         &self,
         client: &ControlClient,
@@ -1041,6 +1060,32 @@ impl ProxySupervisor {
                 before_arm_release,
                 armed_entered,
                 armed_release,
+            }),
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn await_and_verify_first_request_witness_paused_after_armed_verified_commit_for_test(
+        &self,
+        client: &ControlClient,
+        binding_id: &str,
+        activity_started_at_ms: i64,
+        before_arm_entered: tokio::sync::oneshot::Sender<()>,
+        before_arm_release: tokio::sync::oneshot::Receiver<()>,
+        post_commit_entered: tokio::sync::oneshot::Sender<()>,
+        post_commit_release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<ProxyRouteBinding, ProxySupervisorError> {
+        self.await_and_verify_first_request_witness_inner(
+            client,
+            binding_id,
+            activity_started_at_ms,
+            Some(WitnessFastPathPause::ArmedVerifiedPostCommit {
+                before_arm_entered,
+                before_arm_release,
+                post_commit_entered,
+                post_commit_release,
             }),
         )
         .await
@@ -1109,18 +1154,21 @@ impl ProxySupervisor {
         match &binding.witness {
             FirstRequestWitnessState::Verified { .. } => {
                 #[cfg(feature = "test-support")]
-                if let Some(WitnessFastPathPause::RetainedVerified { entered, release }) =
-                    pause.take()
-                {
-                    let _ = entered.send(());
-                    let _ = release.await;
-                }
+                let retained_post_commit_pause = match pause.take() {
+                    Some(WitnessFastPathPause::RetainedVerified { entered, release }) => {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                        None
+                    }
+                    Some(WitnessFastPathPause::RetainedVerifiedPostCommit { entered, release }) => {
+                        Some((entered, release))
+                    }
+                    _ => None,
+                };
                 let verified = proxy_state
-                    .verify_coherent_retained_witness_admission(
-                        binding_id,
-                        &captured_claim,
-                        self.now_i64(),
-                    )
+                    .verify_coherent_retained_witness_admission(binding_id, &captured_claim, || {
+                        self.now_i64()
+                    })
                     .await?
                     .map_err(|code| {
                         ProxySupervisorError::new(
@@ -1128,6 +1176,17 @@ impl ProxySupervisor {
                             "retained verified witness lacks current route admission",
                         )
                     })?;
+                #[cfg(feature = "test-support")]
+                if let Some((entered, release)) = retained_post_commit_pause {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                let return_now = self.now_i64();
+                if !verified.lease.is_valid_at(return_now) {
+                    return Err(ProxySupervisorError::expired(
+                        "proxy route lease expired before retained witness admission returned",
+                    ));
+                }
                 return Ok(verified);
             }
             FirstRequestWitnessState::QuarantinedUnenforceable { .. } => {
@@ -1150,7 +1209,23 @@ impl ProxySupervisor {
             }) => {
                 let _ = before_arm_entered.send(());
                 let _ = before_arm_release.await;
-                Some((armed_entered, armed_release))
+                Some((
+                    Some((armed_entered, armed_release)),
+                    None::<(
+                        tokio::sync::oneshot::Sender<()>,
+                        tokio::sync::oneshot::Receiver<()>,
+                    )>,
+                ))
+            }
+            Some(WitnessFastPathPause::ArmedVerifiedPostCommit {
+                before_arm_entered,
+                before_arm_release,
+                post_commit_entered,
+                post_commit_release,
+            }) => {
+                let _ = before_arm_entered.send(());
+                let _ = before_arm_release.await;
+                Some((None, Some((post_commit_entered, post_commit_release))))
             }
             _ => None,
         };
@@ -1170,16 +1245,19 @@ impl ProxySupervisor {
             } => dl,
             FirstRequestWitnessState::Verified { .. } => {
                 #[cfg(feature = "test-support")]
-                if let Some((entered, release)) = armed_pause {
-                    let _ = entered.send(());
-                    let _ = release.await;
-                }
+                let armed_post_commit_pause = if let Some((pre, post)) = armed_pause {
+                    if let Some((entered, release)) = pre {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                    }
+                    post
+                } else {
+                    None
+                };
                 let verified = proxy_state
-                    .verify_coherent_retained_witness_admission(
-                        binding_id,
-                        &captured_claim,
-                        self.now_i64(),
-                    )
+                    .verify_coherent_retained_witness_admission(binding_id, &captured_claim, || {
+                        self.now_i64()
+                    })
                     .await?
                     .map_err(|code| {
                         ProxySupervisorError::new(
@@ -1187,6 +1265,17 @@ impl ProxySupervisor {
                             "verified witness lacks current route admission",
                         )
                     })?;
+                #[cfg(feature = "test-support")]
+                if let Some((entered, release)) = armed_post_commit_pause {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                let return_now = self.now_i64();
+                if !verified.lease.is_valid_at(return_now) {
+                    return Err(ProxySupervisorError::expired(
+                        "proxy route lease expired before retained witness admission returned",
+                    ));
+                }
                 return Ok(verified);
             }
             _ => activity_started_at_ms.saturating_add(self.config.witness_deadline_ms),
@@ -1535,10 +1624,20 @@ enum WitnessFastPathPause {
         entered: tokio::sync::oneshot::Sender<()>,
         release: tokio::sync::oneshot::Receiver<()>,
     },
+    RetainedVerifiedPostCommit {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
     ArmedVerified {
         before_arm_entered: tokio::sync::oneshot::Sender<()>,
         before_arm_release: tokio::sync::oneshot::Receiver<()>,
         armed_entered: tokio::sync::oneshot::Sender<()>,
         armed_release: tokio::sync::oneshot::Receiver<()>,
+    },
+    ArmedVerifiedPostCommit {
+        before_arm_entered: tokio::sync::oneshot::Sender<()>,
+        before_arm_release: tokio::sync::oneshot::Receiver<()>,
+        post_commit_entered: tokio::sync::oneshot::Sender<()>,
+        post_commit_release: tokio::sync::oneshot::Receiver<()>,
     },
 }

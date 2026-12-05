@@ -1224,24 +1224,21 @@ async fn epoch_advance_before_rebind_rejects_obsolete_destructive_mutations_and_
     // Coherent retained-witness admission passes for current claim and rejects stale/mismatched
     // claims, advanced epochs, expired leases, and revoked grants.
     assert!(proxy
-        .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, 1_034)
+        .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, || 1_034)
         .await
         .unwrap()
         .is_ok());
     assert_eq!(
         proxy
-            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch1, 1_034)
+            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch1, || 1_034)
             .await
             .unwrap(),
         Err(ProxyErrorCode::ProxyUnavailable)
     );
     assert_eq!(
         proxy
-            .verify_coherent_retained_witness_admission(
-                "b_epoch",
-                &claim_epoch2,
-                1_010 + DEFAULT_PROXY_LEASE_TTL_MS,
-            )
+            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, || 1_010
+                + DEFAULT_PROXY_LEASE_TTL_MS,)
             .await
             .unwrap(),
         Err(ProxyErrorCode::ProxyRouteExpired)
@@ -1252,7 +1249,7 @@ async fn epoch_advance_before_rebind_rejects_obsolete_destructive_mutations_and_
     assert_eq!(epoch3, epoch2 + 1);
     assert_eq!(
         proxy
-            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, 1_041)
+            .verify_coherent_retained_witness_admission("b_epoch", &claim_epoch2, || 1_041)
             .await
             .unwrap(),
         Err(ProxyErrorCode::ProxyUnavailable)
