@@ -7,9 +7,10 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { facade, gateway, nativeTargets, releasePackageNames, releaseTarballs, tarballName, umbrella, usesPlatformPackages } from './nexus-npm-release-layout.mjs';
+import { startFixtureRegistry } from './nexus-macos-update-fixture-registry.mjs';
 
 const REGISTRY = 'https://registry.npmjs.org/';
-const NAMES = ['@egregore/nexus', '@egregore/nexus-cli', '@egregore/nexus-gateway'];
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const HELP = `Usage: node scripts/nexus-macos-npm-install-smoke.mjs
   --mode candidate|registry --version SEMVER --arch arm64|x64 --output PATH
@@ -19,9 +20,9 @@ const HELP = `Usage: node scripts/nexus-macos-npm-install-smoke.mjs
 
 Requires native macOS of the requested architecture (no Rosetta/platform override).
 Uses fresh temporary HOME, npm prefix/cache and empty npmrc files; public npm only.
-Candidate installs exactly three versioned tgzs with normal lifecycle scripts.
-Registry installs only @egregore/nexus (exact version or latest), then verifies all
-three package versions and public dist SHA-512s using script-free npm pack fetches.
+Candidate installs the exact assembled packages with normal lifecycle scripts.
+Registry installs only @egregore/nexus (exact version or latest), then verifies
+installed package versions and public dist SHA-512s using script-free npm pack fetches.
 With --runtime required, verifies the signature and starts and stops a disposable
 daemon and loopback Gateway. With --runtime launchd-e2e, GitHub-hosted candidate
 jobs also exercise the daemon LaunchAgent and a model-free DM/reply round trip.
@@ -79,12 +80,13 @@ export function cleanEnvironment(root, nodePath) {
 }
 
 function tarballPaths(options) {
-  return ['nexus-cli', 'nexus-gateway', 'nexus'].map((name) => resolve(options.tarballs, `egregore-${name}-${options.version}.tgz`));
+  return releaseTarballs(options.tarballs, options.version);
 }
 
 export function installArguments(options) {
   return ['install', '--global', '--foreground-scripts', '--no-audit', '--no-fund',
-    ...(options.mode === 'candidate' ? tarballPaths(options) : [options.selector === 'exact' ? `@egregore/nexus@${options.version}` : '@egregore/nexus'])];
+    ...(options.mode === 'candidate' && !usesPlatformPackages(options.version) ? tarballPaths(options)
+      : [options.mode === 'candidate' || options.selector === 'exact' ? `${umbrella}@${options.version}` : umbrella])];
 }
 
 function contained(parent, child, label) {
@@ -97,17 +99,34 @@ function readJSON(io, path) { return JSON.parse(io.readFileSync(path, 'utf8')); 
 function digest(io, path, algorithm, encoding) { return createHash(algorithm).update(io.readFileSync(path)).digest(encoding); }
 function integrity(io, path) { return `sha512-${digest(io, path, 'sha512', 'base64')}`; }
 
-function installedPackages(io, globalRoot, version) {
-  const umbrellaManifest = join(globalRoot, '@egregore/nexus/package.json');
+function installedPackages(io, globalRoot, version, arch) {
+  const umbrellaManifest = join(globalRoot, `${umbrella}/package.json`);
   const requireInstalled = createRequire(umbrellaManifest);
-  return NAMES.map((name) => {
-    const manifest = io.realpathSync(name === NAMES[0] ? umbrellaManifest : requireInstalled.resolve(`${name}/package.json`));
+  const cliManifest = requireInstalled.resolve(`${facade}/package.json`);
+  const requireCli = createRequire(cliManifest);
+  const names = [umbrella, facade, gateway];
+  const platform = `${facade}-darwin-${arch}`;
+  if (usesPlatformPackages(version)) {
+    names.push(platform);
+    for (const target of nativeTargets.filter(target => target !== `darwin-${arch}`)) {
+      const foreign = `${facade}-${target}`;
+      try {
+        requireCli.resolve(`${foreign}/package.json`);
+        throw new Error(`Installed unexpected native package ${foreign}`);
+      } catch (error) {
+        if (error.code !== 'MODULE_NOT_FOUND') throw error;
+      }
+    }
+  }
+  return names.map((name) => {
+    const manifest = io.realpathSync(name === umbrella ? umbrellaManifest
+      : (name === platform ? requireCli : requireInstalled).resolve(`${name}/package.json`));
     contained(globalRoot, manifest, name);
     const pkg = readJSON(io, manifest);
     if (pkg.name !== name || pkg.version !== version) throw new Error(`installed package name/version mismatch: ${name}, expected ${version}, got ${pkg.name}@${pkg.version}`);
-    if (name === NAMES[0] && NAMES.slice(1).some((dep) => pkg.dependencies?.[dep] !== version)) throw new Error('umbrella dependency version is not exact expected version');
+    if (name === umbrella && [facade, gateway].some((dep) => pkg.dependencies?.[dep] !== version)) throw new Error('umbrella dependency version is not exact expected version');
     const directory = dirname(manifest);
-    if (name === NAMES[1]) {
+    if (name === facade) {
       const launcher = io.realpathSync(requireInstalled.resolve(`${name}/bin/nexus.mjs`));
       contained(directory, launcher, 'resolved CLI launcher');
     }
@@ -298,12 +317,13 @@ export function runSmoke(options, dependencies = {}) {
   const receipt = { schemaVersion: 1, status: 'failed', mode: options.mode, version: options.version, arch: options.arch,
     selector: options.selector ?? null, startedAt: new Date().toISOString(), commands: [] };
   let root;
+  let registry;
   let failure;
   try {
     const candidateArtifacts = options.mode === 'candidate' ? tarballPaths(options).map((path) => {
       if (!io.existsSync(path) || !io.lstatSync(path).isFile()) throw new Error(`candidate tarball must be an existing regular file (not symlink): ${path}`);
-      const name = NAMES.find((n) => basename(path) === `${n.replace('@', '').replace('/', '-')}-${options.version}.tgz`);
-      return { name, version: options.version, path, integrity: integrity(io, path) };
+      const name = releasePackageNames(options.version).find(n => basename(path) === tarballName(n, options.version));
+      return { name, version: options.version, path, bytes: io.statSync(path).size, integrity: integrity(io, path) };
     }) : [];
     root = io.mkdtempSync(join(dependencies.tempDirectory ?? tmpdir(), 'nexus-macos-npm-install-'));
     const env = cleanEnvironment(root, dependencies.nodePath ?? process.execPath);
@@ -334,13 +354,18 @@ export function runSmoke(options, dependencies = {}) {
       nodeVersion: process.version, nodeExecutable: dependencies.nodePath ?? process.execPath,
       npmVersion: command('npm', ['--version']).stdout.trim(), registry: command('npm', ['config', 'get', 'registry']).stdout.trim() });
     if (receipt.host.registry !== REGISTRY) throw new Error('npm registry is not credential-free public registry');
-    receipt.install = command('npm', installArguments(options));
+    if (options.mode === 'candidate' && usesPlatformPackages(options.version)) {
+      registry = startFixtureRegistry(join(root, 'registry.port'), tarballPaths(options), env);
+    }
+    const installStarted = Date.now();
+    receipt.install = command('npm', installArguments(options), [0], registry ? { ...env, npm_config_registry: registry.url } : env);
+    receipt.install.elapsedMs = Date.now() - installStarted;
     const reportedRoot = command('npm', ['root', '--global']).stdout.trim();
     if (!isAbsolute(reportedRoot)) throw new Error('npm global root must be an absolute installed path');
     const globalRoot = contained(io.realpathSync(env.npm_config_prefix), io.realpathSync(reportedRoot), 'npm global root');
-    receipt.packages = installedPackages(io, globalRoot, options.version);
-    const cli = receipt.packages.find((p) => p.name === '@egregore/nexus-cli');
-    const umbrella = receipt.packages.find((p) => p.name === '@egregore/nexus');
+    receipt.packages = installedPackages(io, globalRoot, options.version, options.arch);
+    const cli = receipt.packages.find((p) => p.name === facade);
+    const installedUmbrella = receipt.packages.find((p) => p.name === umbrella);
     const nativePath = join(cli.directory, 'native', `darwin-${options.arch}`, 'nexus');
     const nativeRealPath = contained(cli.directory, io.realpathSync(nativePath), 'native binary');
     if (!io.lstatSync(nativePath).isFile() || !io.statSync(nativeRealPath).isFile()) throw new Error('native binary must be a packaged regular file, not a symlink');
@@ -351,9 +376,22 @@ export function runSmoke(options, dependencies = {}) {
     const lipo = command('/usr/bin/lipo', ['-archs', nativeRealPath]).stdout.trim();
     if (!file.includes('Mach-O') || !file.includes(expectedMachine) || lipo !== expectedMachine) throw new Error(`native Mach-O architecture mismatch: file=${file}, lipo=${lipo}`);
     receipt.native = { path: nativePath, realPath: nativeRealPath, magic, file, architectures: lipo.split(/\s+/), sha256: digest(io, nativeRealPath, 'sha256', 'hex') };
+    const selectedNative = receipt.packages.find(pkg => pkg.name === `${facade}-darwin-${options.arch}`);
+    if (selectedNative) {
+      const manifest = readJSON(io, join(selectedNative.directory, 'integrity.json'));
+      if (manifest.version !== options.version || manifest.target !== `darwin-${options.arch}` || manifest.sha256 !== receipt.native.sha256
+        || digest(io, join(selectedNative.directory, 'bin/nexus'), 'sha256', 'hex') !== receipt.native.sha256) {
+        throw new Error('Selected Mac platform binary and compatibility path must match published integrity');
+      }
+      receipt.native.selectedPackage = selectedNative.name;
+      if (candidateArtifacts.length) {
+        const installedNames = new Set(receipt.packages.map(pkg => pkg.name));
+        receipt.install.nexusTarballBytes = candidateArtifacts.filter(pkg => installedNames.has(pkg.name)).reduce((total, pkg) => total + pkg.bytes, 0);
+      }
+    }
     const wrapper = join(env.npm_config_prefix, 'bin/nexus');
     const wrapperReal = io.realpathSync(wrapper);
-    if (wrapperReal !== io.realpathSync(join(umbrella.directory, 'bin/nexus.mjs'))) throw new Error('installed prefix/bin/nexus does not resolve to installed umbrella launcher');
+    if (wrapperReal !== io.realpathSync(join(installedUmbrella.directory, 'bin/nexus.mjs'))) throw new Error('installed prefix/bin/nexus does not resolve to installed umbrella launcher');
     receipt.cliVersion = command(wrapper, ['--version']);
     if (receipt.cliVersion.stdout !== `nexus ${options.version}\n`) throw new Error('installed nexus --version stdout must exactly match expected version plus newline');
     if (receipt.cliVersion.stderr !== '') throw new Error('installed nexus --version stderr must be empty');
@@ -379,6 +417,7 @@ export function runSmoke(options, dependencies = {}) {
     failure = error;
     receipt.error = error.message;
   } finally {
+    registry?.stop();
     if (root) io.rmSync(root, { recursive: true, force: true });
     receipt.finishedAt = new Date().toISOString();
     io.mkdirSync(dirname(output), { recursive: true });

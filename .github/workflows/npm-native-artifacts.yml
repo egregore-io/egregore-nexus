@@ -137,29 +137,33 @@ jobs:
           fi
           cargo build --locked --release --manifest-path core/Cargo.toml \
             -p egregore-nexus --bin nexus --target "${{ matrix.rust_target }}"
-      - name: Stage and execute packaged launcher
+      - name: Stage and execute the exact platform package binary
         shell: bash
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
         run: |
-          scripts/nexus-pack-native-npm \
-            --target "${{ matrix.target }}" \
+          assembly="dist/platform/$NATIVE_TARGET"
+          scripts/nexus-pack-native-npm --platform-package \
+            --target "$NATIVE_TARGET" \
             --binary "core/target/${{ matrix.rust_target }}/release/${{ matrix.executable }}" \
-            --output packages/nexus-cli
-          node packages/nexus-cli/bin/nexus.mjs --version
-          node packages/nexus-cli/bin/nexus.mjs link --help
+            --output "$assembly"
+          "$assembly/bin/${{ matrix.executable }}" --version
+          "$assembly/bin/${{ matrix.executable }}" link --help
           if [ "$RUNNER_OS" != macOS ]; then
-            node packages/nexus-cli/bin/nexus.mjs daemon install --help
-            node scripts/nexus-cli-command-surface-smoke.mjs packages/nexus-cli/bin/nexus.mjs
+            "$assembly/bin/${{ matrix.executable }}" daemon install --help
           fi
+          mkdir -p dist/native-npm
+          npm pack "./$assembly" --ignore-scripts --pack-destination dist/native-npm --silent
       - name: Verify packaged Linux glibc baseline
         if: startsWith(matrix.target, 'linux-')
-        run: node scripts/nexus-linux-abi.mjs packages/nexus-cli/native/${{ matrix.target }}/nexus
+        run: node scripts/nexus-linux-abi.mjs dist/platform/${{ matrix.target }}/bin/nexus
       - name: Verify and archive the signed macOS release executable
         if: startsWith(matrix.target, 'darwin-')
         shell: bash
         env:
           NATIVE_TARGET: ${{ matrix.target }}
         run: |
-          native="$PWD/packages/nexus-cli/native/$NATIVE_TARGET"
+          native="$PWD/dist/platform/$NATIVE_TARGET/bin"
           codesign --verify --strict "$native/nexus"
           test "$(lipo -archs "$native/nexus")" = "$(uname -m)"
           version="$(tr -d '\r\n' < VERSION)"
@@ -182,12 +186,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-native-${{ matrix.target }}
-          path: packages/nexus-cli/native/
+          path: dist/native-npm/*.tgz
           if-no-files-found: error
           retention-days: 1
 
   npm-tarballs:
-    name: Three public npm tarballs
+    name: Eight public npm tarballs
     needs: native
     runs-on: ubuntu-latest
     steps:
@@ -203,21 +207,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: nexus-native-*
-          path: packages/nexus-cli/native
+          path: dist/npm
           merge-multiple: true
-      - name: Verify complete native set
-        shell: bash
-        run: |
-          chmod 755 \
-            packages/nexus-cli/native/linux-x64-gnu/nexus \
-            packages/nexus-cli/native/linux-arm64-gnu/nexus \
-            packages/nexus-cli/native/darwin-arm64/nexus \
-            packages/nexus-cli/native/darwin-x64/nexus
-          test -x packages/nexus-cli/native/linux-x64-gnu/nexus
-          test -x packages/nexus-cli/native/linux-arm64-gnu/nexus
-          test -f packages/nexus-cli/native/win32-x64-msvc/nexus.exe
-          test -x packages/nexus-cli/native/darwin-arm64/nexus
-          test -x packages/nexus-cli/native/darwin-x64/nexus
       - name: Verify installer guidance
         run: node --test packages/nexus-cli/tests/*.test.mjs
       - name: Build Gateway and WebUI
@@ -234,46 +225,53 @@ jobs:
         run: |
           pnpm --dir gateway exec vitest run src/server/projection/lateSubscribeBacklog.test.ts \
             src/server/agui/daemonPushRelay.test.ts
-      - name: Pack exactly three public packages
+      - name: Pack and verify the eight-package inventory
         shell: bash
         run: |
           VERSION=$(tr -d '\n' < VERSION)
-          mkdir -p dist/npm
           npm pack ./packages/nexus-cli --pack-destination dist/npm --silent
           npm pack ./gateway --pack-destination dist/npm --silent
           npm pack ./packages/nexus --pack-destination dist/npm --silent
-          test "$(find dist/npm -maxdepth 1 -name '*.tgz' -printf '.' | wc -c)" -eq 3
-          tar -tf "dist/npm/egregore-nexus-cli-${VERSION}.tgz" >dist/npm-cli-contents.txt
-          grep -q 'native/win32-x64-msvc/nexus.exe' dist/npm-cli-contents.txt
-          grep -q 'native/darwin-arm64/nexus' dist/npm-cli-contents.txt
-          grep -q 'native/darwin-x64/nexus' dist/npm-cli-contents.txt
-      - name: Smoke complete umbrella install
+          node scripts/nexus-npm-packet.mjs dist/npm "$VERSION" > dist/npm/nexus-package-inventory.json
+      - name: Smoke complete umbrella install from the assembled registry
         shell: bash
         run: |
+          set -euo pipefail
           VERSION=$(tr -d '\n' < VERSION)
-          npm install --prefix dist/npm-smoke --ignore-scripts --no-audit --no-fund \
-            "./dist/npm/egregore-nexus-cli-${VERSION}.tgz" \
-            "./dist/npm/egregore-nexus-gateway-${VERSION}.tgz" \
-            "./dist/npm/egregore-nexus-${VERSION}.tgz"
-          dist/npm-smoke/node_modules/.bin/nexus daemon install --help
-          npm install --global --prefix dist/npm-global-smoke --ignore-scripts --no-audit --no-fund \
-            "./dist/npm/egregore-nexus-cli-${VERSION}.tgz" \
-            "./dist/npm/egregore-nexus-gateway-${VERSION}.tgz" \
-            "./dist/npm/egregore-nexus-${VERSION}.tgz"
-          dist/npm-global-smoke/bin/nexus daemon install --help
-          mkdir -p dist/npm-path-home
-          HOME="$PWD/dist/npm-path-home" SHELL=/bin/bash \
-            npm install --global --prefix dist/npm-path-smoke --foreground-scripts --no-audit --no-fund \
-            "./dist/npm/egregore-nexus-cli-${VERSION}.tgz" \
-            "./dist/npm/egregore-nexus-gateway-${VERSION}.tgz" \
-            "./dist/npm/egregore-nexus-${VERSION}.tgz" >dist/npm-path-smoke.log
-          grep -Fq "Nexus added $PWD/dist/npm-path-smoke/bin to PATH for new terminals." dist/npm-path-smoke.log
-          HOME="$PWD/dist/npm-path-home" bash --noprofile --rcfile "$PWD/dist/npm-path-home/.bashrc" \
-            -ic 'test "$(command -v nexus)" = "$PWD/dist/npm-path-smoke/bin/nexus" && nexus daemon install --help'
+          private=$(mktemp -d "$RUNNER_TEMP/nexus-npm.XXXXXXXX")
+          registry_pid=
+          trap 'if [ -n "$registry_pid" ]; then kill "$registry_pid" 2>/dev/null || true; fi; rm -rf "$private"' EXIT
+          node scripts/nexus-macos-update-fixture-registry.mjs "$private/registry.port" dist/npm/*.tgz &
+          registry_pid=$!
+          for attempt in {1..80}; do
+            if [[ -s "$private/registry.port" ]]; then break; fi
+            kill -0 "$registry_pid"
+            sleep 0.25
+          done
+          : > "$private/user.npmrc"
+          : > "$private/global.npmrc"
+          mkdir "$private/home"
+          export npm_config_registry="http://127.0.0.1:$(cat "$private/registry.port")"
+          export npm_config_userconfig="$private/user.npmrc" npm_config_globalconfig="$private/global.npmrc"
+          export npm_config_cache="$private/cache" npm_config_prefix="$private/prefix"
+          HOME="$private/home" SHELL=/bin/bash npm install --global --foreground-scripts --no-audit --no-fund \
+            "@egregore/nexus@$VERSION" > "$private/npm.log"
+          test "$("$private/prefix/bin/nexus" --version)" = "nexus $VERSION"
+          "$private/prefix/bin/nexus" daemon install --help
+          node scripts/nexus-cli-command-surface-smoke.mjs "$private/prefix/bin/nexus"
+          installed=$(npm root --global)
+          test "$(find "$installed" -type d -name 'nexus-cli-linux-x64-gnu' | wc -l)" -eq 1
+          test "$(find "$installed" -type d -name 'nexus-cli-*' | wc -l)" -eq 1
+          test -z "$(find "$installed" -type d -name 'claude-code*' -print -quit)"
+          grep -Fq "Nexus added $private/prefix/bin to PATH for new terminals." "$private/npm.log"
+          HOME="$private/home" bash --noprofile --rcfile "$private/home/.bashrc" \
+            -ic 'test "$(command -v nexus)" = "$npm_config_prefix/bin/nexus" && nexus daemon install --help'
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-npm
-          path: dist/npm/*.tgz
+          path: |
+            dist/npm/*.tgz
+            dist/npm/nexus-package-inventory.json
           if-no-files-found: error
           retention-days: 1
 
@@ -308,7 +306,7 @@ jobs:
           node scripts/nexus-macos-npm-install-smoke.mjs --mode candidate \
             --version "$(tr -d '\r\n' < VERSION)" --arch "${{ matrix.arch }}" \
             --tarballs dist/npm --runtime launchd-e2e --output "dist/macos-candidate-${{ matrix.arch }}.json"
-      - name: Verify npm upgrade from 0.2.2 with an edited LaunchAgent and a custom npm prefix
+      - name: Verify plain Nexus update from 0.2.3 across the native package split
         if: matrix.arch == 'arm64'
         shell: bash
         run: |

@@ -58,12 +58,13 @@ test('clean environment contains no inherited credentials, source fallbacks, or 
   assert.equal(env.PATH, '/fresh/prefix/bin:/tools/node/bin:/usr/bin:/bin:/usr/sbin:/sbin');
 });
 
-test('install plans use exactly three versioned candidate tgzs, or only the public umbrella selector', async () => {
+test('split candidates and registry installs select the umbrella without forcing platform tarballs', async () => {
   const { installArguments } = await load();
   assert.deepEqual(installArguments({ mode: 'candidate', version: '0.1.8', tarballs: '/packs' }), [
     'install', '--global', '--foreground-scripts', '--no-audit', '--no-fund',
     '/packs/egregore-nexus-cli-0.1.8.tgz', '/packs/egregore-nexus-gateway-0.1.8.tgz', '/packs/egregore-nexus-0.1.8.tgz',
   ]);
+  assert.deepEqual(installArguments({ mode: 'candidate', version: '0.2.4', tarballs: '/packs' }).slice(5), ['@egregore/nexus@0.2.4']);
   for (const selector of ['exact', 'latest']) {
     assert.deepEqual(installArguments({ mode: 'registry', selector, version: '0.1.8' }).slice(5), [selector === 'exact' ? '@egregore/nexus@0.1.8' : '@egregore/nexus']);
   }

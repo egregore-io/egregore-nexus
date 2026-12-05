@@ -1,10 +1,11 @@
-// Replace a published 0.2.2 npm install with the unpublished candidate tarballs.
-import { spawn, spawnSync } from "node:child_process";
+// Exercise a published npm installation with unpublished candidate tarballs.
+import { spawnSync } from "node:child_process";
 import {
   chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { releaseTarballs, usesPlatformPackages } from "./nexus-npm-release-layout.mjs";
+import { startFixtureRegistry } from "./nexus-macos-update-fixture-registry.mjs";
 
 if (process.platform !== "darwin" || process.arch !== "arm64"
     || process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
@@ -15,8 +16,9 @@ const [input, version, output] = process.argv.slice(2);
 if (!input || !/^\d+\.\d+\.\d+$/.test(version) || !output) {
   throw new Error("Expected tarball directory, version and receipt path");
 }
-const archives = ["nexus-cli", "nexus-gateway", "nexus"]
-  .map(name => resolve(input, `egregore-${name}-${version}.tgz`));
+const split = usesPlatformPackages(version);
+const fromVersion = split ? "0.2.3" : "0.2.2";
+const archives = releaseTarballs(resolve(input), version);
 if (archives.some(path => !existsSync(path))) throw new Error("Candidate tarball missing");
 
 const domain = `gui/${process.getuid()}`;
@@ -77,9 +79,9 @@ try {
   writeFileSync(env.npm_config_userconfig, "");
   writeFileSync(env.npm_config_globalconfig, "");
   writeFileSync(join(root, "nexus.toml"), `db_path = ${JSON.stringify(join(root, "nexus.db"))}\n`);
-  invoke(process.execPath, [npm, "install", "--global", "--ignore-scripts", "--no-fund", "--no-audit", "@egregore/nexus@0.2.2"], env);
+  invoke(process.execPath, [npm, "install", "--global", "--ignore-scripts", "--no-fund", "--no-audit", `@egregore/nexus@${fromVersion}`], env);
   installed = true;
-  if (invoke(nexus, ["--version"], env) !== "nexus 0.2.2") throw new Error("Wrong starting release");
+  if (invoke(nexus, ["--version"], env) !== "nexus " + fromVersion) throw new Error("Wrong starting release");
 
   // Bootstrap the old Gateway under the runner's Node without modifying launchd's global PATH.
   const bootstrap = join(root, "gateway-bootstrap");
@@ -91,27 +93,41 @@ try {
   invoke(nexus, ["gateway", "stop"], env);
   invoke("/usr/bin/plutil", ["-replace", "ProgramArguments.0", "-string", gateway, plist], env);
   invoke("/usr/bin/plutil", ["-insert", "EnvironmentVariables.PATH", "-string", env.PATH, plist], env);
-  invoke(nexus, ["gateway", "start"], env);
+  // Start the edited service through launchd so the newer CLI cannot repair it
+  // before the update exercise begins.
+  invoke("/bin/launchctl", ["bootstrap", domain, plist], env);
   const original = readFileSync(plist, "utf8");
+  const capturedDaemon = invoke("/usr/bin/plutil", ["-extract", "ProgramArguments.0", "raw", daemonPlist], env);
   const oldDaemon = launchdPid(daemonLabel, env);
-  const oldGateway = launchdPid(gatewayLabel, env);
-  verifyGateway(env, oldGateway);
+  let oldGateway;
+  const startupDeadline = Date.now() + 15_000;
+  for (;;) {
+    try {
+      oldGateway = launchdPid(gatewayLabel, env);
+      verifyGateway(env, oldGateway);
+      break;
+    } catch (error) {
+      if (Date.now() >= startupDeadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
 
   // Keep npm's real dependency graph: install the umbrella by name, with
   // its two Nexus dependencies resolved from exact candidate tarballs.
-  const readyFile = join(root, "registry.port");
-  const registryScript = fileURLToPath(new URL("./nexus-macos-update-fixture-registry.mjs", import.meta.url));
-  registry = spawn(process.execPath, [registryScript, readyFile, ...archives], { env, stdio: "inherit" });
-  const deadline = Date.now() + 10_000;
-  while (!existsSync(readyFile)) {
-    if (Date.now() >= deadline) throw new Error("Fixture registry failed to start");
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  registry = startFixtureRegistry(join(root, "registry.port"), archives, env);
+  const candidateEnv = { ...env, npm_config_registry: registry.url };
+  if (split) {
+    const update = JSON.parse(invoke(nexus, ["--json", "update"], candidateEnv));
+    if (update.status !== "updated" || update.currentVersion !== fromVersion || update.targetVersion !== version) {
+      throw new Error("The published updater did not complete the platform-package upgrade");
+    }
+    if (invoke(capturedDaemon, ["--version"], env) !== "nexus " + version) {
+      throw new Error("The published updater's captured native path no longer runs the upgraded binary");
+    }
+  } else {
+    invoke(process.execPath, [npm, "install", "--global", "--no-fund", "--no-audit", "@egregore/nexus"], candidateEnv);
+    if (readFileSync(plist, "utf8") !== original) throw new Error("npm changed the LaunchAgent before the first command");
   }
-  const port = readFileSync(readyFile, "utf8");
-  invoke(process.execPath, [npm, "install", "--global", "--no-fund", "--no-audit", "@egregore/nexus"], {
-    ...env, npm_config_registry: `http://127.0.0.1:${port}`,
-  });
-  if (readFileSync(plist, "utf8") !== original) throw new Error("npm changed the LaunchAgent before the first command");
   const members = JSON.parse(invoke(nexus, ["--json", "members"], env));
   if (!Array.isArray(members.members) || invoke(nexus, ["--version"], env) !== "nexus " + version) {
     throw new Error("The replacement CLI did not read members from the ready daemon");
@@ -142,11 +158,12 @@ try {
   const help = invoke(gateway, ["--help"], { ...env, PATH: "/usr/bin:/bin" });
   if (!help.startsWith("Usage: nexus-gateway")) throw new Error("The installed Gateway depends on the manager PATH");
   receipt = {
-    fromVersion: "0.2.2", version, arch: process.arch, nodeVersion: process.version,
+    fromVersion, version, arch: process.arch, nodeVersion: process.version,
+    method: split ? "nexus-update" : "npm-install-then-first-command", capturedNativePathVerified: split,
     customPrefix: basename(prefix), editedPlistRepaired: true, daemonIpcReady: true,
     gatewayHealthy: true, pinnedNode: true, idempotent: true, oldDaemon, newDaemon, oldGateway, newGateway,
   };
-  console.log("npm replaced 0.2.2; the first command repaired the hand-edited LaunchAgent and both services stayed healthy on the second command.");
+  console.log(`Nexus ${fromVersion} upgraded to ${version}; the edited LaunchAgent was repaired and both services stayed healthy.`);
 } catch (error) {
   errors.push(error.message);
   for (const log of ["gateway.log", "daemon.log"]) {
@@ -156,7 +173,7 @@ try {
     }
   }
 } finally {
-  registry?.kill();
+  registry?.stop();
   if (installed) {
     for (const service of ["gateway", "daemon"]) {
       try { invoke(nexus, [service, "uninstall"], env); }
