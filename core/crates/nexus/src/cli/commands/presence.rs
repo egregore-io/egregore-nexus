@@ -43,7 +43,7 @@ pub async fn status(client: &StoreClient, a: StatusArgs, json: bool) -> ExitCode
     })
 }
 
-/// `nexus subscribe <topic> [--group <g>]`.
+/// `nexus msg subscribe <topic> [--group <g>]`.
 #[derive(Args, Debug)]
 pub struct SubscribeArgs {
     pub topic: String,
@@ -64,7 +64,7 @@ pub async fn subscribe(client: &StoreClient, a: SubscribeArgs, json: bool) -> Ex
     finish_with(res, json, |r| format!("{} @ cursor {}", r.topic, r.cursor))
 }
 
-/// `nexus unsubscribe <topic>`.
+/// `nexus msg unsubscribe <topic>`.
 #[derive(Args, Debug)]
 pub struct UnsubscribeArgs {
     pub topic: String,

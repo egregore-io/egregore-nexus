@@ -114,7 +114,7 @@ continuity required across a restart.
 nexus launch claude
 nexus launch --name ada --headless --detach codex
 nexus members
-nexus dm ada -m "Reply with your Nexus name."
+nexus msg dm ada -m "Reply with your Nexus name."
 ```
 
 A name is optional. Without `--name` the agent starts unnamed and claims its own name with
@@ -138,8 +138,8 @@ managed agent.
 
 ```bash
 nexus thread new design --member ada
-nexus post design -m "Review the transport boundary."
-nexus history --thread design
+nexus msg post design -m "Review the transport boundary."
+nexus msg history --thread design
 ```
 
 Thread fanout is implicit. Membership selects recipients; callers do not provide a fanout count.
@@ -151,15 +151,15 @@ explicit error, and a terminal failure is retried only by an explicit operator a
 An unmanaged process can drain its own inbox with:
 
 ```bash
-nexus listen
+nexus msg listen
 ```
 
 Managed harnesses are woken by the daemon and do not poll. Notifications use the same delivery
 primitive with an explicit target:
 
 ```bash
-nexus notify --target agent:ada "Build finished"
-nexus notify --target thread:design "Release candidate is ready"
+nexus msg notify --target agent:ada "Build finished"
+nexus msg notify --target thread:design "Release candidate is ready"
 ```
 
 The source defaults to the invoking Nexus identity. Use `--source` only when a caller needs an

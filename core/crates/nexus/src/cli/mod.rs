@@ -71,15 +71,26 @@ pub enum Command {
     TerminalClient(commands::terminal_client::TerminalClientArgs),
     // discover (§3)
     Members(commands::discover::MembersArgs),
+    /// Messaging: send, read, search, listen, and topic subscriptions (`nexus msg <command>`).
+    #[command(subcommand)]
+    Msg(MsgCmd),
+    // Pre-1.0 flat messaging commands. Hidden aliases of `nexus msg <command>` (and
+    // `nexus thread list` for `threads`) so existing skills, hooks, scripts, and Lens keep working.
+    #[command(hide = true)]
     Threads(commands::discover::ThreadsArgs),
+    #[command(hide = true)]
     Topics(commands::discover::TopicsArgs),
-    // send (§4)
+    #[command(hide = true)]
     Dm(commands::send::DmArgs),
+    #[command(hide = true)]
     Post(commands::send::PostArgs),
+    #[command(hide = true)]
     Reply(commands::send::ReplyArgs),
+    #[command(hide = true)]
     Publish(commands::send::PublishArgs),
+    #[command(hide = true)]
     Send(commands::send::SendArgs),
-    /// Deliver one notification to an agent id/name, group, or thread.
+    #[command(hide = true)]
     Notify(commands::notify::NotifyArgs),
     // threads (§5)
     #[command(subcommand)]
@@ -91,12 +102,15 @@ pub enum Command {
     Push(commands::source::PushArgs),
     // presence (§6)
     Status(commands::presence::StatusArgs),
+    #[command(hide = true)]
     Subscribe(commands::presence::SubscribeArgs),
+    #[command(hide = true)]
     Unsubscribe(commands::presence::UnsubscribeArgs),
-    // memory (§7)
+    #[command(hide = true)]
     Search(commands::memory::SearchArgs),
+    #[command(hide = true)]
     History(commands::memory::HistoryArgs),
-    /// Read one full message body by id (`nexus read <message-id>`).
+    #[command(hide = true)]
     Read(commands::memory::ReadArgs),
     // admin (§8)
     #[command(subcommand)]
@@ -115,7 +129,7 @@ pub enum Command {
     Webconsole(commands::webconsole::WebconsoleCmd),
     /// Update the facets owned by this Nexus installation.
     Update(commands::update::UpdateArgs),
-    // reach-the-daemon: the agent's drain loop (§9)
+    #[command(hide = true)]
     Listen(commands::listen::ListenArgs),
     // MCP stdio server: exposes bus tools to agents (§10)
     Mcp(commands::mcp::McpArgs),
@@ -125,6 +139,34 @@ pub enum Command {
     /// Streamable HTTP MCP stdio proxy to the local Nexus MCP Hub.
     #[command(name = "mcp-proxy")]
     McpProxy(commands::mcp_proxy::McpProxyArgs),
+}
+
+/// `nexus msg <command>`: every messaging command. Flags and output match the hidden pre-1.0 flat
+/// forms (`nexus dm`, `nexus read`, ...), which dispatch here.
+#[derive(Subcommand, Debug)]
+pub enum MsgCmd {
+    // send (§4)
+    Dm(commands::send::DmArgs),
+    Post(commands::send::PostArgs),
+    Reply(commands::send::ReplyArgs),
+    Publish(commands::send::PublishArgs),
+    Send(commands::send::SendArgs),
+    /// Deliver one notification to an agent id/name, group, or thread.
+    Notify(commands::notify::NotifyArgs),
+    // memory (§7)
+    /// Read one full message body by id (`nexus msg read <message-id>`).
+    Read(commands::memory::ReadArgs),
+    History(commands::memory::HistoryArgs),
+    Search(commands::memory::SearchArgs),
+    // reach-the-daemon: the agent's drain loop (§9)
+    Listen(commands::listen::ListenArgs),
+    // discover (§3)
+    /// List threads; alias of `nexus thread list`.
+    Threads(commands::discover::ThreadsArgs),
+    Topics(commands::discover::TopicsArgs),
+    // presence (§6)
+    Subscribe(commands::presence::SubscribeArgs),
+    Unsubscribe(commands::presence::UnsubscribeArgs),
 }
 
 /// Parse → build DTO → dispatch through the store/read clients → render. Returns the process exit
@@ -189,42 +231,19 @@ pub async fn run(cli: Cli) -> ExitCode {
             };
             commands::pty_attach::pty_attach(&store, &read, a).await
         }
+        Command::Msg(c) => run_msg(c, json).await,
         Command::Members(a) => match resolve_read_client().await {
             Ok(read) => commands::discover::members(&read, a, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
         },
-        Command::Threads(a) => match resolve_read_client().await {
-            Ok(read) => commands::discover::threads(&read, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
-        Command::Topics(a) => match resolve_read_client().await {
-            Ok(read) => commands::discover::topics(&read, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
-        Command::Dm(a) => match resolve_store_client().await {
-            Ok(store) => commands::send::dm(&store, a, json).await,
-            Err(e) => render::finish::<Ack>(Err(e), json),
-        },
-        Command::Post(a) => match resolve_store_client().await {
-            Ok(store) => commands::send::post(&store, a, json).await,
-            Err(e) => render::finish::<Ack>(Err(e), json),
-        },
-        Command::Reply(a) => match resolve_store_client().await {
-            Ok(store) => commands::send::reply(&store, a, json).await,
-            Err(e) => render::finish::<Ack>(Err(e), json),
-        },
-        Command::Publish(a) => match resolve_store_client().await {
-            Ok(store) => commands::send::publish(&store, a, json).await,
-            Err(e) => render::finish::<Ack>(Err(e), json),
-        },
-        Command::Send(a) => match resolve_store_client().await {
-            Ok(store) => commands::send::send(&store, a, json).await,
-            Err(e) => render::finish::<Ack>(Err(e), json),
-        },
-        Command::Notify(a) => match resolve_store_client().await {
-            Ok(store) => commands::notify::notify(&store, a, json).await,
-            Err(e) => render::finish::<Ack>(Err(e), json),
-        },
+        Command::Threads(a) => run_msg(MsgCmd::Threads(a), json).await,
+        Command::Topics(a) => run_msg(MsgCmd::Topics(a), json).await,
+        Command::Dm(a) => run_msg(MsgCmd::Dm(a), json).await,
+        Command::Post(a) => run_msg(MsgCmd::Post(a), json).await,
+        Command::Reply(a) => run_msg(MsgCmd::Reply(a), json).await,
+        Command::Publish(a) => run_msg(MsgCmd::Publish(a), json).await,
+        Command::Send(a) => run_msg(MsgCmd::Send(a), json).await,
+        Command::Notify(a) => run_msg(MsgCmd::Notify(a), json).await,
         Command::Thread(c) => {
             let store = match resolve_store_client().await {
                 Ok(store) => store,
@@ -255,26 +274,11 @@ pub async fn run(cli: Cli) -> ExitCode {
             Ok(store) => commands::presence::status(&store, a, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
         },
-        Command::Subscribe(a) => match resolve_store_client().await {
-            Ok(store) => commands::presence::subscribe(&store, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
-        Command::Unsubscribe(a) => match resolve_store_client().await {
-            Ok(store) => commands::presence::unsubscribe(&store, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
-        Command::Search(a) => match resolve_read_client().await {
-            Ok(read) => commands::memory::search(&read, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
-        Command::History(a) => match resolve_read_client().await {
-            Ok(read) => commands::memory::history(&read, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
-        Command::Read(a) => match resolve_read_client().await {
-            Ok(read) => commands::memory::read(&read, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
+        Command::Subscribe(a) => run_msg(MsgCmd::Subscribe(a), json).await,
+        Command::Unsubscribe(a) => run_msg(MsgCmd::Unsubscribe(a), json).await,
+        Command::Search(a) => run_msg(MsgCmd::Search(a), json).await,
+        Command::History(a) => run_msg(MsgCmd::History(a), json).await,
+        Command::Read(a) => run_msg(MsgCmd::Read(a), json).await,
         Command::Admin(c) => match resolve_store_client().await {
             Ok(store) => commands::admin::run(&store, c, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
@@ -294,13 +298,72 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Link(c) => commands::link::run(c, json).await,
         Command::Webconsole(c) => commands::webconsole::run(c, json).await,
         Command::Update(a) => commands::update::run(a, json).await,
-        Command::Listen(a) => match resolve_store_client().await {
-            Ok(store) => commands::listen::listen(&store, a, json).await,
-            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
-        },
+        Command::Listen(a) => run_msg(MsgCmd::Listen(a), json).await,
         Command::Mcp(a) => commands::mcp::run_mcp(a).await,
         Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
         Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
+    }
+}
+
+/// Dispatch one messaging command. Both `nexus msg <command>` and the hidden flat aliases land here.
+async fn run_msg(cmd: MsgCmd, json: bool) -> ExitCode {
+    match cmd {
+        MsgCmd::Dm(a) => match resolve_store_client().await {
+            Ok(store) => commands::send::dm(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::Post(a) => match resolve_store_client().await {
+            Ok(store) => commands::send::post(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::Reply(a) => match resolve_store_client().await {
+            Ok(store) => commands::send::reply(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::Publish(a) => match resolve_store_client().await {
+            Ok(store) => commands::send::publish(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::Send(a) => match resolve_store_client().await {
+            Ok(store) => commands::send::send(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::Notify(a) => match resolve_store_client().await {
+            Ok(store) => commands::notify::notify(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::Read(a) => match resolve_read_client().await {
+            Ok(read) => commands::memory::read(&read, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::History(a) => match resolve_read_client().await {
+            Ok(read) => commands::memory::history(&read, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::Search(a) => match resolve_read_client().await {
+            Ok(read) => commands::memory::search(&read, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::Listen(a) => match resolve_store_client().await {
+            Ok(store) => commands::listen::listen(&store, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::Threads(a) => match resolve_read_client().await {
+            Ok(read) => commands::discover::threads(&read, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::Topics(a) => match resolve_read_client().await {
+            Ok(read) => commands::discover::topics(&read, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::Subscribe(a) => match resolve_store_client().await {
+            Ok(store) => commands::presence::subscribe(&store, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        MsgCmd::Unsubscribe(a) => match resolve_store_client().await {
+            Ok(store) => commands::presence::unsubscribe(&store, a, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
     }
 }
 

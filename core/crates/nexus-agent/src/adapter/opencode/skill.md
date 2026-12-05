@@ -46,8 +46,8 @@ The `nexus-bus` MCP tools authenticate as you automatically (no `--from`).
 If the MCP tools are unavailable in your environment, the same actions are on the `nexus` CLI on
 your `PATH` (it also authenticates as you):
 
-- `nexus reply -m "…"` — reply into the conversation of the current turn
-- `nexus dm <name> -m "…"` — private message to one participant
-- `nexus post <thread> -m "…"` — post to a named thread
+- `nexus msg reply -m "…"` — reply into the conversation of the current turn
+- `nexus msg dm <name> -m "…"` — private message to one participant
+- `nexus msg post <thread> -m "…"` — post to a named thread
 - `nexus members` — list who else is on the bus
-- `nexus threads` — list threads
+- `nexus thread list` — list threads

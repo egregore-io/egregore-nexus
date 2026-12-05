@@ -1106,7 +1106,7 @@ impl Bus {
             body.push_str(&format!("[{from}] {excerpt}{ellipsis}\n"));
         }
         body.push_str(&format!(
-            "Prior history is not re-delivered. Pull it on demand: `nexus history --thread {thread_name} --limit N` · `nexus search \"<terms>\" --thread {thread_name}`."
+            "Prior history is not re-delivered. Pull it on demand: `nexus msg history --thread {thread_name} --limit N` · `nexus msg search \"<terms>\" --thread {thread_name}`."
         ));
 
         let message_id = nexus_common::new_message_id();

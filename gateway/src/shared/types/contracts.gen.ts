@@ -720,7 +720,7 @@ export enum Scope {
 
 /**
  * One message in a drop = one `<nexus …>` element. `truncated` marks a preview-capped body
- * (the agent fetches the full body with the MCP `read` tool, or CLI `nexus read <id>`).
+ * (the agent fetches the full body with the MCP `read` tool, or CLI `nexus msg read <id>`).
  */
 export interface BatchMessage {
 	id: MessageId;
@@ -1422,7 +1422,7 @@ export interface HistoryEntry {
 	body: string;
 }
 
-/** `GET /history` / `nexus history` — chronological recall of a conversation. */
+/** `GET /history` / `nexus msg history` — chronological recall of a conversation. */
 export interface HistoryRequest {
 	thread?: string;
 	with?: string;
@@ -2360,7 +2360,7 @@ export enum SearchMode {
 	Hybrid = "hybrid",
 }
 
-/** `GET /search` / `nexus search <query>`. */
+/** `GET /search` / `nexus msg search <query>`. */
 export interface SearchRequest {
 	query: string;
 	mode: SearchMode;
@@ -2584,7 +2584,7 @@ export interface SteerResponse {
 	turnId?: string;
 }
 
-/** `nexus subscribe <topic>` — `group` = competing-consumer group. */
+/** `nexus msg subscribe <topic>` — `group` = competing-consumer group. */
 export interface SubscribeRequest {
 	topic: string;
 	group?: string;
@@ -2618,7 +2618,7 @@ export interface ThreadHeaderResponse {
 	activeSessions: number;
 }
 
-/** One thread in a list (`nexus threads`). Name + members + last activity. */
+/** One thread in a list (`nexus thread list`). Name + members + last activity. */
 export interface ThreadSummary {
 	/** Stable durable thread identity (`threads.thread_id`), omitted only in legacy payloads. */
 	threadId?: string;
@@ -2636,7 +2636,7 @@ export interface ThreadSummary {
 	latestSeq?: number;
 }
 
-/** `GET /threads` / `nexus threads` response. */
+/** `GET /threads` / `nexus thread list` response. */
 export interface ThreadListResponse {
 	threads: ThreadSummary[];
 }
@@ -2687,18 +2687,18 @@ export interface ToolCallData {
 	locations?: any;
 }
 
-/** One topic in a list (`nexus topics`). */
+/** One topic in a list (`nexus msg topics`). */
 export interface TopicSummary {
 	topic: string;
 	subscribers: number;
 }
 
-/** `GET /topics` / `nexus topics` response. */
+/** `GET /topics` / `nexus msg topics` response. */
 export interface TopicListResponse {
 	topics: TopicSummary[];
 }
 
-/** `nexus unsubscribe <topic>`. */
+/** `nexus msg unsubscribe <topic>`. */
 export interface UnsubscribeRequest {
 	topic: string;
 }

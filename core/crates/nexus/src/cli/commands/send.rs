@@ -36,7 +36,7 @@ pub fn read_body_from_reader(
     }
 
     // Preserve the historical fallback: omitting `-m` reads stdin. This keeps scripts that already
-    // pipe bodies into `nexus dm/post/reply` working while `--stdin` gives humans an explicit mode.
+    // pipe bodies into `nexus msg dm/post/reply` working while `--stdin` gives humans an explicit mode.
     let mut body = String::new();
     reader
         .read_to_string(&mut body)
@@ -55,7 +55,7 @@ async fn do_send(client: &StoreClient, req: SendRequest, json: bool) -> ExitCode
     finish_with(res, json, |a| a.message_id.0.clone())
 }
 
-/// `nexus dm <name> (-m <msg> | --stdin)`.
+/// `nexus msg dm <name> (-m <msg> | --stdin)`.
 #[derive(Args, Debug)]
 pub struct DmArgs {
     pub name: String,
@@ -98,7 +98,7 @@ pub async fn dm_with_reader(
     .await
 }
 
-/// `nexus post <thread> (-m <msg> | --stdin)`.
+/// `nexus msg post <thread> (-m <msg> | --stdin)`.
 #[derive(Args, Debug)]
 pub struct PostArgs {
     pub thread: String,
@@ -143,7 +143,7 @@ pub async fn post_with_reader(
     .await
 }
 
-/// `nexus reply (-m <msg> | --stdin)` — context-aware (no target).
+/// `nexus msg reply (-m <msg> | --stdin)` — context-aware (no target).
 #[derive(Args, Debug)]
 pub struct ReplyArgs {
     #[arg(short = 'm', long = "message", conflicts_with = "stdin")]
@@ -196,7 +196,7 @@ pub async fn reply_with_reader(
     .await
 }
 
-/// `nexus publish <topic> (-m <msg> | --stdin)`.
+/// `nexus msg publish <topic> (-m <msg> | --stdin)`.
 #[derive(Args, Debug)]
 pub struct PublishArgs {
     pub topic: String,
@@ -239,7 +239,7 @@ pub async fn publish_with_reader(
     .await
 }
 
-/// `nexus send --to <name-or-thread> (-m <msg> | --stdin)` — the single underlying contract. The
+/// `nexus msg send --to <name-or-thread> (-m <msg> | --stdin)` — the single underlying contract. The
 /// CLI emits a `Dm` target; the daemon's resolver (`Router::resolve`) treats a `to` that matches a
 /// thread name as a thread send regardless of the verb, so DM-vs-thread disambiguation is
 /// server-side.
