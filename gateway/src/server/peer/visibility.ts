@@ -82,11 +82,22 @@ export async function resolveVisibilitySelection(
   if (typeof raw !== "string" || Buffer.byteLength(raw) > MAX_RAW_BYTES) return invalid();
   const value = raw.trim();
   if (value === "all" || value === "none") return { mode: value, agentIds: [] };
+  const { agentIds, unmatched } = matchAgents(selectorTokens(value), agents);
+  await requireGroups(unmatched, resolveGroup);
+  return selection(agentIds, unmatched);
+}
+
+/** Split a delimited selector list; `all` and `none` are left to the caller. */
+function selectorTokens(value: string): string[] {
   if (!value) return invalid();
   if (/^[,;|]|[,;|]$/u.test(value) || /[,;|]\s*[,;|]/u.test(value)) return invalid();
   const tokens = value.split(/[,;\s|]+/u).filter(Boolean);
   if (!tokens.length || tokens.length > MAX_SELECTORS || tokens.some(token => !selector(token))) return invalid();
+  return tokens;
+}
 
+/** Exact agent IDs, then unique agent names; everything else is returned unmatched. */
+function matchAgents(tokens: readonly string[], agents: readonly PeerAgentSnapshot[]): { agentIds: Set<string>; unmatched: Set<string> } {
   const ids = new Set(agents.map(agent => agent.agentId).filter(immutableId));
   const names = new Map<string, Set<string>>();
   for (const agent of agents) {
@@ -95,20 +106,120 @@ export async function resolveVisibilitySelection(
     matches.add(agent.agentId);
     names.set(agent.name, matches);
   }
-  const selected = new Set<string>();
-  const groupNames = new Set<string>();
+  const agentIds = new Set<string>();
+  const unmatched = new Set<string>();
   for (const token of tokens) {
-    if (ids.has(token)) { selected.add(token); continue; }
+    if (ids.has(token)) { agentIds.add(token); continue; }
     const matches = names.get(token);
     if (matches) {
       if (matches.size !== 1) return invalid();
-      selected.add(matches.values().next().value!);
-    } else groupNames.add(token);
+      agentIds.add(matches.values().next().value!);
+    } else unmatched.add(token);
   }
-  if (groupNames.size > MAX_GROUPS) return invalid();
-  const resolved = await groups([...groupNames], resolveGroup);
+  return { agentIds, unmatched };
+}
+
+async function requireGroups(names: ReadonlySet<string>, resolveGroup: PeerVisibilityGroupResolver): Promise<void> {
+  if (names.size > MAX_GROUPS) return invalid();
+  const resolved = await groups([...names], resolveGroup);
   if (resolved.some(result => result.status === "rejected" || !result.value.exists)) return invalid();
-  return selection(selected, groupNames);
+}
+
+/** Refused: the stored model cannot express "all except", and a snapshot would stop sharing new agents. */
+export class VisibilityIsAll extends Error {
+  readonly code = "visibility_is_all";
+  readonly status = 409;
+  constructor(node: string) {
+    super(`Visibility for ${node} is 'all'; set an explicit list first (nexus link visibility ${node} <list>), then remove from it.`);
+    this.name = "VisibilityIsAll";
+  }
+}
+
+export interface VisibilityDelta {
+  add: { agentIds: string[]; groups: string[] };
+  /** Agent IDs resolved now, plus literal selectors matched against stored agent IDs and groups. */
+  remove: { agentIds: string[]; literals: string[] };
+}
+
+export type VisibilityEntry =
+  | { kind: "agent"; agentId: string; name?: string }
+  | { kind: "group"; group: string }
+  /** A removal that matched no current agent, stored agent ID or stored group. */
+  | { kind: "selector"; selector: string };
+
+export interface VisibilityDeltaResult {
+  next: PeerVisibility;
+  added: VisibilityEntry[];
+  removed: VisibilityEntry[];
+  unchanged: VisibilityEntry[];
+}
+
+/**
+ * Resolve --add/--remove selectors. Added groups must exist; removals may name groups or agents
+ * that no longer exist so stale entries can still be cleaned up. A selector in both lists is invalid.
+ */
+export async function resolveVisibilityDelta(
+  rawAdd: string | undefined,
+  rawRemove: string | undefined,
+  agents: readonly PeerAgentSnapshot[],
+  resolveGroup: PeerVisibilityGroupResolver = resolvePeerVisibilityGroup,
+): Promise<VisibilityDelta> {
+  if (rawAdd === undefined && rawRemove === undefined) return invalid();
+  const parse = (raw: string | undefined): string[] => {
+    if (raw === undefined) return [];
+    if (typeof raw !== "string" || Buffer.byteLength(raw) > MAX_RAW_BYTES) return invalid();
+    const tokens = selectorTokens(raw.trim());
+    if (tokens.some(token => token === "all" || token === "none")) return invalid();
+    return tokens;
+  };
+  const addTokens = parse(rawAdd);
+  const removeTokens = parse(rawRemove);
+  if (addTokens.length + removeTokens.length > MAX_SELECTORS) return invalid();
+  if (addTokens.some(token => removeTokens.includes(token))) return invalid();
+  const add = matchAgents(addTokens, agents);
+  await requireGroups(add.unmatched, resolveGroup);
+  const remove = matchAgents(removeTokens, agents);
+  if ([...add.agentIds].some(id => remove.agentIds.has(id))) return invalid();
+  return {
+    add: { agentIds: [...add.agentIds].sort(), groups: [...add.unmatched].sort() },
+    remove: { agentIds: [...remove.agentIds].sort(), literals: [...remove.unmatched].sort() },
+  };
+}
+
+/** Apply a delta to the stored visibility. Pure, so the store can run it inside one write transaction. */
+export function applyVisibilityDelta(current: PeerVisibility, delta: VisibilityDelta, node: string): VisibilityDeltaResult {
+  const added: VisibilityEntry[] = [];
+  const removed: VisibilityEntry[] = [];
+  const unchanged: VisibilityEntry[] = [];
+  const removing = delta.remove.agentIds.length + delta.remove.literals.length > 0;
+  if (current.mode === "all") {
+    if (removing) throw new VisibilityIsAll(node);
+    for (const agentId of delta.add.agentIds) unchanged.push({ kind: "agent", agentId });
+    for (const group of delta.add.groups) unchanged.push({ kind: "group", group });
+    return { next: current, added, removed, unchanged };
+  }
+  const agentIds = new Set(current.mode === "selected" ? current.agentIds : []);
+  const groupNames = new Set(current.mode === "selected" ? current.groups ?? [] : []);
+  for (const agentId of delta.add.agentIds) {
+    (agentIds.has(agentId) ? unchanged : added).push({ kind: "agent", agentId });
+    agentIds.add(agentId);
+  }
+  for (const group of delta.add.groups) {
+    (groupNames.has(group) ? unchanged : added).push({ kind: "group", group });
+    groupNames.add(group);
+  }
+  for (const agentId of delta.remove.agentIds) {
+    (agentIds.delete(agentId) ? removed : unchanged).push({ kind: "agent", agentId });
+  }
+  for (const literal of delta.remove.literals) {
+    if (agentIds.delete(literal)) removed.push({ kind: "agent", agentId: literal });
+    else if (groupNames.delete(literal)) removed.push({ kind: "group", group: literal });
+    else unchanged.push({ kind: "selector", selector: literal });
+  }
+  if (agentIds.size + groupNames.size > MAX_SELECTORS || groupNames.size > MAX_GROUPS) return invalid();
+  if (!added.length && !removed.length) return { next: current, added, removed, unchanged };
+  const next = agentIds.size + groupNames.size === 0 ? { mode: "none" as const, agentIds: [] } : selection(agentIds, groupNames);
+  return { next, added, removed, unchanged };
 }
 
 /** Project the current local roster; failed/missing groups contribute no exported identities. */

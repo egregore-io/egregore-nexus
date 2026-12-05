@@ -849,11 +849,18 @@ export const peerLinkRenameSchema = z
   })
   .strict();
 
+/** Either replace the whole setting (`visibility`) or change an explicit list (`add`/`remove`). */
 export const peerLinkVisibilitySchema = z
   .object({
-    visibility: z.string().max(16_384),
+    visibility: z.string().max(16_384).optional(),
+    add: z.string().max(16_384).optional(),
+    remove: z.string().max(16_384).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (body) => (body.visibility !== undefined) !== (body.add !== undefined || body.remove !== undefined),
+    { message: "send either visibility, or add and/or remove" },
+  );
 
 export const peerSharedThreadSchema = z
   .object({

@@ -33,6 +33,8 @@
   and change it later with `nexus link visibility <peer> <selection>`. Lists accept local
   agent names, IDs and existing Nexus admin groups; the default is all. Hidden agents are
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
+  Change an explicit list with `nexus link visibility <peer> --add <list>` and
+  `--remove <list>` (repeatable); removing while visibility is all is refused.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake

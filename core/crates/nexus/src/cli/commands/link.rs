@@ -49,7 +49,22 @@ pub enum LinkCmd {
         label: String,
     },
     /// Set roster visibility: all, none, or delimited agent names/IDs and existing admin groups.
-    Visibility { node: String, visibility: String },
+    /// Use --add/--remove to change an explicit list instead of replacing it.
+    Visibility {
+        node: String,
+        /// Replace the whole setting: all, none, or a delimited list.
+        #[arg(
+            required_unless_present_any = ["add", "remove"],
+            conflicts_with_all = ["add", "remove"]
+        )]
+        visibility: Option<String>,
+        /// Add delimited agent names/IDs or existing admin groups (repeatable).
+        #[arg(long, value_name = "LIST")]
+        add: Vec<String>,
+        /// Remove delimited agent names/IDs or groups (repeatable). Refused while visibility is all.
+        #[arg(long, value_name = "LIST")]
+        remove: Vec<String>,
+    },
     /// List peer invites created on the local Gateway.
     Invites,
     /// Revoke an unused peer invite by ID.
@@ -339,18 +354,27 @@ async fn run_with(
             );
             Ok((data, human))
         }
-        LinkCmd::Visibility { node, visibility } => {
+        LinkCmd::Visibility {
+            node,
+            visibility,
+            add,
+            remove,
+        } => {
             let node = normalize_node(&node, "visibility")?;
+            let body = visibility_body(visibility, &add, &remove)?;
             let client = discover_gateway(home)?;
             let path = format!("/api/v1/links/{}/visibility", encode_component(&node));
             let data = client
-                .post_link_json(&path, &json!({ "visibility": visibility }))
+                .post_link_json(&path, &body)
                 .await
                 .map_err(LinkError::Http)?;
-            let human = format!(
-                "Updated peer visibility: {}",
-                format_link_summary(data.get("link"))
-            );
+            let human = match data.get("change") {
+                Some(change) => format_visibility_change(&node, change, data.get("link")),
+                None => format!(
+                    "Updated peer visibility: {}",
+                    format_link_summary(data.get("link"))
+                ),
+            };
             Ok((data, human))
         }
         LinkCmd::Invites => {
@@ -807,6 +831,117 @@ fn format_invite_result(res: &Value) -> String {
         );
     }
     lines.join("\n")
+}
+
+/// Build the visibility request: either a full replacement or an add/remove change.
+/// Repeated flags are joined; a selector in both lists is a usage error.
+fn visibility_body(
+    visibility: Option<String>,
+    add: &[String],
+    remove: &[String],
+) -> Result<Value, LinkError> {
+    if let Some(visibility) = visibility {
+        return Ok(json!({ "visibility": visibility }));
+    }
+    let tokens = |lists: &[String]| -> Vec<String> {
+        lists
+            .iter()
+            .flat_map(|list| {
+                list.split(|c: char| matches!(c, ',' | ';' | '|') || c.is_whitespace())
+            })
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (added, removed) = (tokens(add), tokens(remove));
+    if let Some(both) = added.iter().find(|token| removed.contains(token)) {
+        return Err(LinkError::Usage(format!(
+            "visibility: '{both}' is in both --add and --remove"
+        )));
+    }
+    let mut body = serde_json::Map::new();
+    for (key, list) in [("add", &add), ("remove", &remove)] {
+        if !list.is_empty() {
+            body.insert(key.into(), Value::String(list.join(",")));
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+fn format_visibility_entry(entry: &Value) -> String {
+    let field = |key| entry.get(key).and_then(Value::as_str);
+    match field("kind") {
+        Some("agent") => field("name")
+            .or(field("agentId"))
+            .unwrap_or("-")
+            .to_string(),
+        Some("group") => format!("group {}", field("group").unwrap_or("-")),
+        _ => field("selector").unwrap_or("-").to_string(),
+    }
+}
+
+fn format_visibility_setting(link: Option<&Value>) -> String {
+    let Some(visibility) = link.and_then(|link| link.get("visibility")) else {
+        return "-".into();
+    };
+    match visibility.get("mode").and_then(Value::as_str) {
+        Some("selected") => {
+            let list = |key| {
+                visibility
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).count())
+                    .unwrap_or(0)
+            };
+            format!(
+                "selected ({} agents, {} groups)",
+                list("agentIds"),
+                list("groups")
+            )
+        }
+        Some(mode) => mode.to_string(),
+        None => "-".into(),
+    }
+}
+
+/// `Updated peer visibility for earl: added alice, group team; removed bob; now selected (...)`.
+fn format_visibility_change(node: &str, change: &Value, link: Option<&Value>) -> String {
+    let list = |key| -> Vec<String> {
+        change
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(format_visibility_entry).collect())
+            .unwrap_or_default()
+    };
+    let mut parts = Vec::new();
+    for (label, key) in [
+        ("added", "added"),
+        ("removed", "removed"),
+        ("unchanged", "unchanged"),
+    ] {
+        let entries = list(key);
+        if !entries.is_empty() {
+            parts.push(format!("{label} {}", entries.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        parts.push("no change".into());
+    }
+    let mut out = format!(
+        "Updated peer visibility for {node}: {}; now {}",
+        parts.join("; "),
+        format_visibility_setting(link)
+    );
+    for warning in change
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        out.push_str(&format!("\nwarning: {warning}"));
+    }
+    out
 }
 
 fn format_link_summary(link: Option<&Value>) -> String {

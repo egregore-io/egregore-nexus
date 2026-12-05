@@ -40,6 +40,23 @@ are resolved to agent IDs when the selection is saved; group names retain their 
 membership when a roster or DM is checked. Unknown selectors refuse rather than exposing all.
 The bounded first implementation accepts 512 selectors, including at most 32 groups.
 
+To change an explicit list without retyping it, use `--add` and `--remove`. Both take the same
+selectors, can be repeated, and cannot be combined with a full replacement value:
+
+```bash
+nexus link visibility milan --add BEA --add existing-team
+nexus link visibility milan --remove a_existing_agent
+nexus link visibility milan --add BEA --remove old-team
+```
+
+The Gateway applies the change in one transaction, so concurrent changes are not lost. Adding to
+`none` starts a list, and removing the last entry sets `none`. Adding while visibility is `all`
+changes nothing. Removing while it is `all` is refused, because the setting cannot express "all
+except" and a fixed list would stop new agents being shared; set an explicit list first. Added
+groups must exist; removals may name agents or groups that no longer exist, and selectors that
+are not in the list are reported as unchanged. A selector in both `--add` and `--remove` is an
+error. If a removed agent is still in a listed group, the output warns that it stays visible.
+
 Your selection filters only the agents your node exports to that peer; it does not change the
 other node's selection. Hidden agents are omitted from that peer's roster and incoming DMs to
 their name or ID return `recipient not found`. Talk/Owner modes, operator mail, shared-thread

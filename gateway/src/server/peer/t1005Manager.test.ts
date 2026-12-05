@@ -392,3 +392,48 @@ describe("T1005 fail-closed publication ownership and recipient indistinguishabi
     } finally { socket.removeListener("message", listener); }
   });
 });
+
+describe("T1009 visibility add/remove on a real link", () => {
+  it("adds and removes atomically, resyncs the peer roster, and drops to none when emptied", async () => {
+    const host = await node("host"); const guest = await node("guest");
+    await seed(host, "agent-a", "alpha"); await seed(host, "agent-b", "beta"); await seed(host, "agent-c", "gamma");
+    await linked(host, guest, "none");
+    await waitFor(async () => (await getPeerLink(guest.db, "host"))?.rosterSynced === true);
+    const first = await host.manager.changeVisibility("guest", { add: "alpha,agent-b" });
+    expect(first.change.added).toEqual([{ kind: "agent", agentId: "agent-a", name: "alpha" }, { kind: "agent", agentId: "agent-b", name: "beta" }]);
+    await waitFor(async () => JSON.stringify(await roster(guest, "host")) === JSON.stringify(["agent-a", "agent-b"]));
+    const second = await host.manager.changeVisibility("guest", { add: "gamma", remove: "alpha" });
+    expect(second.link.visibility).toEqual({ mode: "selected", agentIds: ["agent-b", "agent-c"], groups: [] });
+    await waitFor(async () => JSON.stringify(await roster(guest, "host")) === JSON.stringify(["agent-b", "agent-c"]));
+    await host.manager.changeVisibility("guest", { remove: "beta gamma" });
+    expect((await getPeerLink(host.db, "guest"))?.visibility).toEqual({ mode: "none", agentIds: [] });
+    await waitFor(async () => (await roster(guest, "host")).length === 0);
+  });
+
+  it("does not lose concurrent additions", async () => {
+    const host = await node("host"); const guest = await node("guest");
+    const names = ["n0", "n1", "n2", "n3", "n4", "n5"];
+    for (const name of names) await seed(host, `agent-${name}`, name);
+    await linked(host, guest, "none");
+    await Promise.all(names.map(name => host.manager.changeVisibility("guest", { add: name })));
+    expect((await getPeerLink(host.db, "guest"))?.visibility).toEqual({
+      mode: "selected", agentIds: names.map(name => `agent-${name}`), groups: [],
+    });
+  });
+
+  it("refuses removal from all without writing, and warns when a group still exposes a removed agent", async () => {
+    const host = await node("host"); const guest = await node("guest");
+    await seed(host, "agent-a", "alpha"); await seed(host, "agent-b", "beta");
+    groups.set("crew", ["agent-a"]);
+    await linked(host, guest);
+    await expect(host.manager.changeVisibility("guest", { remove: "alpha" }))
+      .rejects.toMatchObject({ code: "visibility_is_all", status: 409 });
+    expect((await getPeerLink(host.db, "guest"))?.visibility).toEqual({ mode: "all", agentIds: [] });
+    await host.manager.setVisibility("guest", "alpha,beta,crew");
+    const result = await host.manager.changeVisibility("guest", { remove: "alpha" });
+    expect(result.change.removed).toEqual([{ kind: "agent", agentId: "agent-a", name: "alpha" }]);
+    expect(result.change.warnings).toEqual(["alpha is still visible via group crew"]);
+    await expect(host.manager.changeVisibility("guest", { add: "no-such-group" }))
+      .rejects.toMatchObject({ code: "invalid_visibility", status: 400 });
+  });
+});
