@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,7 +81,7 @@ async fn t549_mixed_ctrl_c_frame_revokes_pre_enter_cleanup_and_preserves_order()
         calls: AtomicUsize::new(0),
     });
     let ctrl_c_guard: Arc<dyn CtrlCInterruptGuard> = guard_impl.clone();
-    let binding_active = Arc::new(AtomicBool::new(true));
+    let (_binding_tx, binding_active) = tokio::sync::watch::channel(true);
     let (notice_tx, mut notice_rx) = mpsc::channel(8);
     let session = SessionId("s-ctrlc".into());
 

@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -160,14 +159,14 @@ impl TerminalSocketRegistry {
             token: Uuid::new_v4().to_string(),
         };
         let token = endpoint.token.clone();
-        let active = Arc::new(AtomicBool::new(true));
+        let (active, active_rx) = watch::channel(true);
         let task = spawn_terminal_socket(
             path.clone(),
             session.clone(),
             token,
             backend.clone(),
             ctrl_c_guard,
-            active.clone(),
+            active_rx,
         )
         .map_err(|e| format!("bind terminal socket {}: {e}", path.display()))?;
         write_terminal_endpoint_manifest(&session, &endpoint);
@@ -329,13 +328,13 @@ pub fn manifest_env_lock() -> &'static std::sync::Mutex<()> {
 struct TerminalSocketHandle {
     endpoint: TerminalSocketEndpoint,
     backend: Arc<dyn TerminalBackend>,
-    active: Arc<AtomicBool>,
+    active: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl Drop for TerminalSocketHandle {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::SeqCst);
+        let _ = self.active.send(false);
         self.task.abort();
         cleanup_terminal_socket_path(&self.endpoint.path);
     }
@@ -348,7 +347,7 @@ fn spawn_terminal_socket(
     token: String,
     backend: Arc<dyn TerminalBackend>,
     ctrl_c_guard: Arc<dyn CtrlCInterruptGuard>,
-    binding_active: Arc<AtomicBool>,
+    binding_active: watch::Receiver<bool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let listener = UnixListener::bind(&path)?;
     Ok(tokio::spawn(serve_terminal_socket(
@@ -368,7 +367,7 @@ async fn serve_terminal_socket(
     token: String,
     backend: Arc<dyn TerminalBackend>,
     ctrl_c_guard: Arc<dyn CtrlCInterruptGuard>,
-    binding_active: Arc<AtomicBool>,
+    binding_active: watch::Receiver<bool>,
 ) {
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
@@ -400,7 +399,7 @@ fn spawn_terminal_socket(
     token: String,
     backend: Arc<dyn TerminalBackend>,
     ctrl_c_guard: Arc<dyn CtrlCInterruptGuard>,
-    binding_active: Arc<AtomicBool>,
+    binding_active: watch::Receiver<bool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let pipe_name = path.to_string_lossy().into_owned();
     let first_server = ServerOptions::new()
@@ -425,7 +424,7 @@ async fn serve_terminal_pipe(
     token: String,
     backend: Arc<dyn TerminalBackend>,
     ctrl_c_guard: Arc<dyn CtrlCInterruptGuard>,
-    binding_active: Arc<AtomicBool>,
+    binding_active: watch::Receiver<bool>,
     mut server: NamedPipeServer,
 ) {
     loop {
@@ -478,13 +477,27 @@ async fn serve_terminal_pipe(
     }
 }
 
+async fn wait_binding_retired(binding_active: &mut watch::Receiver<bool>) {
+    if !*binding_active.borrow() {
+        return;
+    }
+    loop {
+        if binding_active.changed().await.is_err() {
+            return;
+        }
+        if !*binding_active.borrow_and_update() {
+            return;
+        }
+    }
+}
+
 async fn handle_terminal_client<S>(
     mut stream: S,
     session: SessionId,
     token: String,
     backend: Arc<dyn TerminalBackend>,
     ctrl_c_guard: Arc<dyn CtrlCInterruptGuard>,
-    binding_active: Arc<AtomicBool>,
+    mut binding_active: watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -598,9 +611,13 @@ where
                             &mut socket_writer,
                             TerminalFrame::Error("terminal output lost; reconnect for a coherent screen".into()),
                         ).await;
+                        let _ = socket_writer.shutdown().await;
                         break;
                     },
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = socket_writer.shutdown().await;
+                        break;
+                    }
                 },
                 (cols, rows) = recv_size(&mut size_reader) => {
                     if write_terminal_frame(
@@ -636,10 +653,15 @@ where
         }
     });
 
+    let mut output_finished = false;
     loop {
         let received = tokio::select! {
             biased;
-            _ = &mut output_task => break,
+            _ = &mut output_task => {
+                output_finished = true;
+                break;
+            }
+            _ = wait_binding_retired(&mut binding_active) => break,
             frame = read_terminal_frame(&mut socket_reader) => frame,
         };
         let frame = match received {
@@ -673,7 +695,10 @@ where
             }
         }
     }
-    output_task.abort();
+    if !output_finished {
+        output_task.abort();
+        let _ = output_task.await;
+    }
     Ok(())
 }
 
@@ -688,7 +713,7 @@ pub(crate) async fn forward_attached_input(
     backend: &Arc<dyn TerminalBackend>,
     writer: &nexus_pty::ByteWriter,
     ctrl_c_guard: &Arc<dyn CtrlCInterruptGuard>,
-    binding_active: &Arc<AtomicBool>,
+    binding_active: &watch::Receiver<bool>,
     local_notice_tx: &mpsc::Sender<Vec<u8>>,
     max_gate_wait: Duration,
 ) {
@@ -723,7 +748,7 @@ pub(crate) async fn forward_attached_input(
     // PTY (T-219). Non-0x03 bytes in the same frame still pass through in order.
     for (idx, chunk) in bytes.split(|&b| b == 0x03).enumerate() {
         if idx > 0 {
-            if !binding_active.load(Ordering::SeqCst) {
+            if !*binding_active.borrow() {
                 let _ = local_notice_tx.try_send(format_terminal_notice_osc(Some(
                     "Ctrl+C held: terminal binding retired (swallowed)",
                 )));

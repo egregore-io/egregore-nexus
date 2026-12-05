@@ -2181,7 +2181,7 @@ async fn t549_mixed_ctrl_c_frame_revokes_headed_cleanup_and_saves_draft() {
     let writer = backend.attach().writer;
     let ctrl_c_impl = Arc::new(CountingCtrlC(AtomicUsize::new(0)));
     let ctrl_c_guard: Arc<dyn CtrlCInterruptGuard> = ctrl_c_impl.clone();
-    let binding_active = Arc::new(AtomicBool::new(true));
+    let (_binding_tx, binding_active) = tokio::sync::watch::channel(true);
     let (notice_tx, _notice_rx) = tokio::sync::mpsc::channel(8);
     let session = nexus_contracts::SessionId("s-mixed-ctrlc".into());
 
