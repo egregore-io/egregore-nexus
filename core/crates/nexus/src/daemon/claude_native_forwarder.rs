@@ -290,13 +290,13 @@ impl PendingAcceptedInput {
 /// Dropping a cancelled/failed send removes only that registration, so a later manual prompt is
 /// never mistaken for the abandoned caller-bound input.
 pub struct ClaudeAcceptedInputRegistration {
-    completion: Arc<ClaudeTurnCompletion>,
+    pub(super) completion: Arc<ClaudeTurnCompletion>,
     pub(crate) id: u64,
-    accepted: Arc<AtomicBool>,
+    pub(super) accepted: Arc<AtomicBool>,
     receipt_bound: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
     settlement_override: Arc<Mutex<Option<Result<(), String>>>>,
-    remove_on_drop: bool,
+    pub(super) remove_on_drop: bool,
 }
 
 impl ClaudeAcceptedInputRegistration {
@@ -2431,15 +2431,13 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             state.interrupted.prompts.iter_mut().rev().find(|t| {
                                 t.delivered_to_tui
                                     && !t.was_native_queued
+                                    && !t.settled
                                     && t.prompt_id.is_none()
                             })
                         {
                             tracked.prompt_id = Some(pid.clone());
                         }
                     }
-                    state
-                        .interrupted
-                        .retire_settled_operator_prompts_for_new_turn(record.prompt_id.as_deref());
                 }
                 Some("Stop" | "StopFailure") => {
                     let is_failure = record.kind.as_deref() == Some("StopFailure");

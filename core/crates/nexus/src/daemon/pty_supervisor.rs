@@ -3394,13 +3394,18 @@ impl ClaudeNativeHarness {
             );
             // The lane is held through the receipt (hook, transcript or native queue row).
             drop(lane);
+            use crate::daemon::interrupted_prompt::{
+                try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
+            };
             use nexus_contracts::OperatorPromptAdmission as Admission;
             return match (admission, kind) {
                 (Admission::NativeQueued, ObservedInput::Operator) => {
-                    match retain_claude_operator(accepted, observer.clone())? {
-                        Admission::NativeQueued => Ok(ObservedAdmission::Retained),
-                        Admission::Submitted => Ok(ObservedAdmission::Submitted),
-                        Admission::Written => Ok(ObservedAdmission::Written),
+                    match try_retain_operator_queued(accepted, observer.clone())? {
+                        OperatorQueueRetain::Retained => Ok(ObservedAdmission::Retained),
+                        OperatorQueueRetain::Accepted => Ok(ObservedAdmission::Submitted),
+                        OperatorQueueRetain::Interrupted(accepted) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
                     }
                 }
                 (Admission::NativeQueued, _) => {
@@ -3419,25 +3424,20 @@ impl ClaudeNativeHarness {
                         .wait_operator_accepted(wait, STOP_INTERRUPT_ACCEPTANCE_GRACE)
                         .await
                     {
-                        Ok(crate::daemon::interrupted_prompt::OperatorAcceptance::Accepted) => {
+                        Ok(OperatorAcceptance::Accepted) => {
                             return Ok(ObservedAdmission::Submitted);
                         }
-                        Ok(
-                            crate::daemon::interrupted_prompt::OperatorAcceptance::Interrupted,
-                        ) => {
+                        Ok(OperatorAcceptance::Interrupted) => {
                             return self.settle_interrupted_operator_submission(accepted).await;
                         }
                         Err(_) => {}
                     }
-                    if !accepted.was_accepted()
-                        && self.completion.is_pending_interrupted(accepted.id)
-                    {
-                        return self.settle_interrupted_operator_submission(accepted).await;
-                    }
-                    match retain_claude_operator(accepted, observer.clone()) {
-                        Ok(Admission::NativeQueued) => Ok(ObservedAdmission::Retained),
-                        Ok(Admission::Written) => Ok(ObservedAdmission::Written),
-                        Ok(Admission::Submitted) => Ok(ObservedAdmission::Submitted),
+                    match try_retain_operator_queued(accepted, observer.clone()) {
+                        Ok(OperatorQueueRetain::Retained) => Ok(ObservedAdmission::Retained),
+                        Ok(OperatorQueueRetain::Accepted) => Ok(ObservedAdmission::Submitted),
+                        Ok(OperatorQueueRetain::Interrupted(accepted)) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
                         Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
                     }
                 }
@@ -3593,30 +3593,6 @@ impl ClaudeNativeHarness {
     }
 }
 
-/// Settle a retained operator receipt privately if its binding or queue entry disappears.
-fn watch_operator_receipt(
-    settlement: nexus_contracts::NativeQueueSettlement,
-    observer: Arc<dyn TurnAcceptanceObserver>,
-) {
-    tokio::spawn(async move {
-        if let Err(reason) = settlement.await {
-            observer.delivery_unknown(&reason).await;
-        }
-    });
-}
-
-fn retain_claude_operator(
-    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
-    observer: Arc<dyn TurnAcceptanceObserver>,
-) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
-    let settlement = accepted.queued_settlement();
-    let admission = accepted.retain_after_queue_admission()?;
-    if admission == nexus_contracts::OperatorPromptAdmission::NativeQueued {
-        watch_operator_receipt(settlement, observer);
-    }
-    Ok(admission)
-}
-
 fn retain_agy_operator(
     accepted: crate::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration,
     observer: Arc<dyn TurnAcceptanceObserver>,
@@ -3624,7 +3600,7 @@ fn retain_agy_operator(
     let settlement = accepted.queued_settlement();
     let retained = accepted.retain_after_queue_admission();
     if retained {
-        watch_operator_receipt(settlement, observer);
+        crate::daemon::interrupted_prompt::watch_operator_receipt(settlement, observer);
     }
     retained
 }
@@ -3640,13 +3616,25 @@ async fn finish_held_claude_operator_prompt(
     requeue: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
     marked: Instant,
 ) {
-    use crate::daemon::interrupted_prompt::OperatorAcceptance;
+    use crate::daemon::interrupted_prompt::{
+        try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
+    };
     use nexus_contracts::OperatorPromptAdmission as Admission;
     match delivery.finish().await {
         Ok(Admission::NativeQueued) => {
             accepted.mark_delivered_to_tui(true);
-            if let Err(error) = retain_claude_operator(accepted, observer.clone()) {
-                observer.delivery_unknown(&error).await;
+            match try_retain_operator_queued(accepted, observer.clone()) {
+                Ok(OperatorQueueRetain::Retained | OperatorQueueRetain::Accepted) => {}
+                Ok(OperatorQueueRetain::Interrupted(accepted)) => {
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                }
+                Err(error) => {
+                    observer.delivery_unknown(&error).await;
+                }
             }
         }
         Ok(Admission::Submitted) => {

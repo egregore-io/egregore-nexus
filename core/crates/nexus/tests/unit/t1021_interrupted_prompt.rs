@@ -3765,3 +3765,496 @@ async fn t1029_wait_operator_accepted_deadline_prefers_accepted_over_interrupted
         .await;
     assert!(outcome3.is_err());
 }
+
+#[tokio::test]
+async fn t1029_r3_b_hook_jsonl_reply_before_delayed_a_paint_preserves_interrupted_ownership() {
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
+
+    let transport = PtyTransport::default();
+    let session = SessionId::from("s_t1029_r3_r1");
+    transport.bind(session.clone(), rig.harness.clone());
+
+    let op_a = "fast cancelled A before B hook jsonl reply";
+    let (store, _ws, mut rx, prompt_events) =
+        setup_operator_prompt_store("cmd_t1029_r3_r1_a", "cm_t1029_r3_r1_a", &session.0, op_a)
+            .await;
+
+    let transport_a = transport.clone();
+    let session_a = session.clone();
+    let events_a = prompt_events.clone();
+    let task_a = tokio::spawn(async move {
+        transport_a
+            .admit_operator_prompt(
+                &session_a,
+                op_a.to_string(),
+                events_a,
+                WsEvent::AgentUpdate {
+                    session_id: session_a.clone(),
+                    kind: AgentUpdateKind::UserInput,
+                    data: serde_json::json!({"text": op_a, "clientMessageId": "cm_t1029_r3_r1_a"}),
+                },
+            )
+            .await
+    });
+
+    // Wait for A's UserPromptSubmit hook while composer remains Empty, then fire Stop.
+    let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rig.completion.submission_snapshot() == 0 {
+        assert!(tokio::time::Instant::now() < hook_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let res_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("A must fast-cancel")
+        .unwrap();
+    assert!(res_a.is_err(), "interrupted A must return Err");
+    let row_before = CommandIntents::new(&store)
+        .get("cmd_t1029_r3_r1_a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_before.status, "cancelled");
+    assert!(rig.fake.snapshot(|s| s.composer.trim().is_empty()));
+
+    // Before delayed restored A paints into the composer, B arrives and completes its entire
+    // cross-stream lifecycle (UserPromptSubmit hook + .jsonl credit + assistant reply + Stop)
+    // while the composer is still Empty and zero human keystrokes occurred.
+    rig.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    let msg_b = "<nexus from=\"trisha\" id=\"m_t1029_r3_r1_b\">intervening B</nexus>";
+    let obs_b = Arc::new(RecordingAcceptance::default());
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness.submit_bus_prompt_observed(msg_b, obs_b.clone()),
+    )
+    .await
+    .expect("B timeout")
+    .expect("B ok");
+    assert_eq!(obs_b.accepted_count.load(Ordering::SeqCst), 1);
+
+    // Explicitly synthesize B's UserPromptSubmit hook with prompt_id, assistant reply, and Stop
+    // while composer is still Empty.
+    rig.completion.observe_hooks(
+        &[ClaudeHookRecord {
+            end_offset: 900,
+            hook_at_ms: Some(100),
+            session_id: Some("native_t1021".into()),
+            prompt_id: Some("p_t1029_r3_b".into()),
+            kind: Some("UserPromptSubmit".into()),
+            valid: true,
+            prompt: Some(msg_b.to_string()),
+            agent_id: None,
+            agent_type: None,
+            agent_transcript_path: None,
+            model: None,
+            task: None,
+            model_switch: None,
+        }],
+        Some(900),
+        true,
+    );
+    rig.completion
+        .observe_forwarder_stats(&ClaudeForwarderStats {
+            text_events: 1,
+            ..Default::default()
+        });
+    rig.completion.observe_hooks(
+        &[ClaudeHookRecord {
+            end_offset: 910,
+            hook_at_ms: Some(120),
+            session_id: Some("native_t1021".into()),
+            prompt_id: Some("p_t1029_r3_b".into()),
+            kind: Some("Stop".into()),
+            valid: true,
+            prompt: None,
+            agent_id: None,
+            agent_type: None,
+            agent_transcript_path: None,
+            model: None,
+            task: None,
+            model_switch: None,
+        }],
+        Some(910),
+        true,
+    );
+    assert!(rig.fake.snapshot(|s| s.composer.trim().is_empty()));
+
+    // Now delayed restored A finally paints into the composer with zero human keystrokes!
+    rig.fake.show(|s| s.composer = op_a.to_string());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Next delivery C must STILL recognize & clear A as Interrupted (no HumanDraft/ghost draft,
+    // no duplicate TurnEnd, no command_intents rewrite).
+    let msg_c = "<nexus from=\"trisha\" id=\"m_t1029_r3_r1_c\">deliver C after delayed A</nexus>";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.harness
+            .submit_bus_prompt_observed(msg_c, Arc::new(RecordingAcceptance::default())),
+    )
+    .await
+    .expect("C timeout")
+    .expect("C ok");
+
+    assert_eq!(
+        rig.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![op_a, msg_b, msg_c],
+        "settled A tombstone must survive B's hook/.jsonl/reply and be cleared (never re-sent)"
+    );
+    assert!(rig.fake.snapshot(|s| s.composer.trim().is_empty()));
+    assert!(rig.screen.saved_drafts().is_empty());
+
+    let row_after = CommandIntents::new(&store)
+        .get("cmd_t1029_r3_r1_a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_after.status, "cancelled");
+    assert_eq!(row_after.revision, row_before.revision);
+    assert_late_accept_blocked_and_single_turn_end(
+        &prompt_events,
+        &session,
+        &mut rx,
+        &["cm_t1029_r3_r1_a"],
+    )
+    .await;
+
+    // Human-key-advance positive: after B completes, a genuine human keystroke (key_seq bumped)
+    // still prunes settled A and preserves the human draft across C.
+    let rig2 = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    rig2.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
+    let transport2 = PtyTransport::default();
+    let session2 = SessionId::from("s_t1029_r3_r1_human");
+    transport2.bind(session2.clone(), rig2.harness.clone());
+    let op_a2 = "fast cancelled A2 before human key advance";
+    let (store2, _ws2, _rx2, prompt_events2) =
+        setup_operator_prompt_store("cmd_t1029_r3_r1_h", "cm_t1029_r3_r1_h", &session2.0, op_a2)
+            .await;
+
+    let transport2_a = transport2.clone();
+    let session2_a = session2.clone();
+    let events2_a = prompt_events2.clone();
+    let task_a2 = tokio::spawn(async move {
+        transport2_a
+            .admit_operator_prompt(
+                &session2_a,
+                op_a2.to_string(),
+                events2_a,
+                WsEvent::AgentUpdate {
+                    session_id: session2_a.clone(),
+                    kind: AgentUpdateKind::UserInput,
+                    data: serde_json::json!({"text": op_a2, "clientMessageId": "cm_t1029_r3_r1_h"}),
+                },
+            )
+            .await
+    });
+    let hook_deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rig2.completion.submission_snapshot() == 0 {
+        assert!(tokio::time::Instant::now() < hook_deadline2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), rig2.harness.interrupt_active_turn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), task_a2)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        CommandIntents::new(&store2)
+            .get("cmd_t1029_r3_r1_h")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+
+    rig2.fake
+        .auto_accept_in_completion
+        .store(true, Ordering::SeqCst);
+    let msg_b2 = "<nexus from=\"trisha\" id=\"m_t1029_r3_r1_b2\">B2</nexus>";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig2.harness
+            .submit_bus_prompt_observed(msg_b2, Arc::new(RecordingAcceptance::default())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    rig2.completion
+        .observe_forwarder_stats(&ClaudeForwarderStats {
+            text_events: 1,
+            ..Default::default()
+        });
+
+    rig2.screen.record_key_input();
+    let human_draft = "human draft typed after B2 reply";
+    rig2.fake.show(|s| s.composer = human_draft.to_string());
+    tokio::time::sleep(nexus_pty::HUMAN_TYPING_QUIET_WINDOW + Duration::from_millis(50)).await;
+
+    let msg_c2 = "<nexus from=\"trisha\" id=\"m_t1029_r3_r1_c2\">C2 preserves human</nexus>";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        rig2.harness
+            .submit_bus_prompt_observed(msg_c2, Arc::new(RecordingAcceptance::default())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        rig2.fake.snapshot(|s| s.submitted_log.clone()),
+        vec![op_a2, msg_b2, msg_c2]
+    );
+    assert_eq!(
+        rig2.fake
+            .snapshot(|s| s.composer.trim_start_matches('\u{a0}').to_string()),
+        human_draft
+    );
+}
+
+#[tokio::test]
+async fn t1029_r3_atomic_try_retain_operator_queued_closes_post_deadline_stop_race() {
+    use crate::daemon::interrupted_prompt::{try_retain_operator_queued, OperatorQueueRetain};
+    use nexus_contracts::EventSink;
+
+    struct TestOperatorPromptObserver {
+        events: Arc<crate::daemon::routing::PromptDeliveryEvents>,
+        session_id: SessionId,
+        client_message_id: String,
+        accepted_count: AtomicUsize,
+        unknown_count: AtomicUsize,
+        block_accept: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    }
+
+    #[async_trait]
+    impl nexus_pty::TurnAcceptanceObserver for TestOperatorPromptObserver {
+        async fn accepted(&self) {
+            if let Some((entered, release)) = &self.block_accept {
+                entered.notify_waiters();
+                release.notified().await;
+            }
+            self.accepted_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn delivery_unknown(&self, reason: &str) {
+            self.unknown_count.fetch_add(1, Ordering::SeqCst);
+            self.events.input_delivery_unknown(reason).await;
+        }
+
+        async fn input_interrupted(&self, reason: &str, delivered: bool) -> Result<(), String> {
+            self.events
+                .input_interrupted(
+                    WsEvent::AgentUpdate {
+                        session_id: self.session_id.clone(),
+                        kind: AgentUpdateKind::TurnEnd,
+                        data: serde_json::json!({
+                            "status": "interrupted",
+                            "reason": "interrupted",
+                            "clientMessageId": self.client_message_id,
+                        }),
+                    },
+                    reason,
+                    delivered,
+                )
+                .await
+        }
+    }
+
+    // 1. Stop arrives AFTER wait_operator_accepted exits timeout and RIGHT BEFORE
+    // try_retain_operator_queued acquires the lock (no .jsonl, no early composer paint).
+    let rig = make_t1021_rig(T1021OnEnter::Accept, false).await;
+    let session = SessionId::from("s_t1029_r3_r2");
+    let op_text = "post-deadline stop race prompt";
+    let (store, _ws, mut rx, prompt_events) =
+        setup_operator_prompt_store("cmd_t1029_r3_r2", "cm_t1029_r3_r2", &session.0, op_text).await;
+    let obs = Arc::new(TestOperatorPromptObserver {
+        events: prompt_events.clone(),
+        session_id: session.clone(),
+        client_message_id: "cm_t1029_r3_r2".to_string(),
+        accepted_count: AtomicUsize::new(0),
+        unknown_count: AtomicUsize::new(0),
+        block_accept: None,
+    });
+    let reg = rig.completion.register_accepted_input(op_text, obs.clone());
+    reg.mark_delivered_to_tui(false);
+
+    // wait_operator_accepted exits on timeout BEFORE Stop arrives.
+    let wait_res = reg
+        .wait_operator_accepted(Duration::from_millis(20), Duration::from_millis(450))
+        .await;
+    assert!(wait_res.is_err());
+
+    // Stop fires between wait_operator_accepted exit and try_retain_operator_queued lock claim.
+    rig.completion.mark_interrupted_on_stop(Some(0));
+    let reg = match try_retain_operator_queued(reg, obs.clone()).expect("must not error") {
+        OperatorQueueRetain::Interrupted(reg) => reg,
+        OperatorQueueRetain::Accepted => panic!("unexpected Accepted without .jsonl"),
+        OperatorQueueRetain::Retained => panic!("Stop won claim; must NOT mark NativeQueued"),
+    };
+    assert_eq!(obs.accepted_count.load(Ordering::SeqCst), 0);
+    assert_eq!(obs.unknown_count.load(Ordering::SeqCst), 0);
+    assert!(
+        rig.completion
+            .accepted_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == reg.id && !p.retained_after_queue_admission),
+        "registration must remain intact and NOT marked retained_after_queue_admission"
+    );
+
+    // Settle via the exact harness path -> claimed/started -> cancelled, ZERO done/NativeQueued flap.
+    let settle_res = rig
+        .harness
+        .settle_interrupted_operator_submission(reg)
+        .await;
+    assert!(settle_res.is_err());
+
+    let repo = CommandIntents::new(&store);
+    let row = repo.get("cmd_t1029_r3_r2").await.unwrap().unwrap();
+    assert_eq!(row.status, "cancelled");
+    let err_json: serde_json::Value =
+        serde_json::from_str(row.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err_json["reason"], "interrupted");
+    let res_json: serde_json::Value =
+        serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res_json["interrupted"], true);
+    assert_eq!(res_json["delivered"], false);
+
+    let mut evt_rows = store
+        .identity_conn()
+        .query(
+            "SELECT state FROM command_intent_events WHERE command_id = 'cmd_t1029_r3_r2' ORDER BY seq ASC",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut states = Vec::new();
+    while let Some(r) = evt_rows.next().await.unwrap() {
+        states.push(r.get::<String>(0).unwrap());
+    }
+    assert_eq!(states, vec!["queued", "claimed", "started", "cancelled"]);
+    assert_eq!(pending_prompt_receipts_count(&store).await, 0);
+
+    // Late .jsonl arriving after settlement cannot rewrite status or emit extra TurnEnd.
+    let now_ms = u64::try_from(nexus_common::now()).unwrap_or(1);
+    let late_row = TranscriptUserInputRow {
+        input: TranscriptUserInput {
+            end_offset: 800,
+            session_id: Some("native_t1021".into()),
+            text: op_text.to_string(),
+            at_ms: Some(now_ms),
+        },
+        uuid: Some("uuid_t1029_r3_r2_late".into()),
+        raw_timestamp: None,
+        timestamp: None,
+    };
+    rig.completion
+        .accept_transcript_input_rows(&[late_row])
+        .await;
+    let row_after_late = repo.get("cmd_t1029_r3_r2").await.unwrap().unwrap();
+    assert_eq!(row_after_late.status, "cancelled");
+    assert_eq!(row_after_late.revision, row.revision);
+    assert_late_accept_blocked_and_single_turn_end(
+        &prompt_events,
+        &session,
+        &mut rx,
+        &["cm_t1029_r3_r2"],
+    )
+    .await;
+
+    // 2a. Accepted priority over simultaneous Stop inside try_retain_operator_queued.
+    let completion2 = Arc::new(ClaudeTurnCompletion::new(
+        Some("native_t1029_r3_acc".into()),
+        None,
+    ));
+    let obs_acc = Arc::new(RecordingAcceptance::default());
+    let reg_acc = completion2.register_accepted_input("accepted beats stop", obs_acc.clone());
+    reg_acc.mark_delivered_to_tui(false);
+    let acc_row = TranscriptUserInputRow {
+        input: TranscriptUserInput {
+            end_offset: 100,
+            session_id: Some("native_t1029_r3_acc".into()),
+            text: "accepted beats stop".to_string(),
+            at_ms: Some(now_ms),
+        },
+        uuid: Some("uuid_t1029_r3_acc".into()),
+        raw_timestamp: None,
+        timestamp: None,
+    };
+    completion2.accept_transcript_input_rows(&[acc_row]).await;
+    completion2.mark_interrupted_on_stop(Some(0));
+    assert!(matches!(
+        try_retain_operator_queued(reg_acc, obs_acc.clone()).unwrap(),
+        OperatorQueueRetain::Accepted
+    ));
+    assert_eq!(obs_acc.accepted_count.load(Ordering::SeqCst), 1);
+    assert!(obs_acc.unknown_reasons.lock().unwrap().is_empty());
+
+    // 2b. In-flight transcript credit (transcript_credited && accepting while was_accepted() == false)
+    // ALSO beats simultaneous Stop inside try_retain_operator_queued!
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let obs_inf = Arc::new(TestOperatorPromptObserver {
+        events: prompt_events.clone(),
+        session_id: session.clone(),
+        client_message_id: "cm_unused".to_string(),
+        accepted_count: AtomicUsize::new(0),
+        unknown_count: AtomicUsize::new(0),
+        block_accept: Some((entered.clone(), release.clone())),
+    });
+    let reg_inf = completion2.register_accepted_input("inflight beats stop", obs_inf.clone());
+    reg_inf.mark_delivered_to_tui(false);
+    let completion_bg = completion2.clone();
+    let accept_task = tokio::spawn(async move {
+        let row = TranscriptUserInputRow {
+            input: TranscriptUserInput {
+                end_offset: 200,
+                session_id: Some("native_t1029_r3_acc".into()),
+                text: "inflight beats stop".to_string(),
+                at_ms: Some(now_ms),
+            },
+            uuid: Some("uuid_t1029_r3_inf".into()),
+            raw_timestamp: None,
+            timestamp: None,
+        };
+        completion_bg.accept_transcript_input_rows(&[row]).await;
+    });
+    entered.notified().await;
+    assert!(!reg_inf.was_accepted());
+    completion2.mark_interrupted_on_stop(Some(0));
+    assert!(matches!(
+        try_retain_operator_queued(reg_inf, obs_inf.clone()).unwrap(),
+        OperatorQueueRetain::Accepted
+    ));
+    release.notify_waiters();
+    accept_task.await.unwrap();
+    assert_eq!(obs_inf.accepted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(obs_inf.unknown_count.load(Ordering::SeqCst), 0);
+
+    // 3. Neither accepted nor interrupted -> Retained with retained_after_queue_admission = true.
+    let obs_ret = Arc::new(RecordingAcceptance::default());
+    let reg_ret = completion2.register_accepted_input("retained queued", obs_ret.clone());
+    let ret_id = reg_ret.id;
+    reg_ret.mark_delivered_to_tui(true);
+    assert!(matches!(
+        try_retain_operator_queued(reg_ret, obs_ret).unwrap(),
+        OperatorQueueRetain::Retained
+    ));
+    assert!(completion2
+        .accepted_inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.id == ret_id && p.retained_after_queue_admission));
+}

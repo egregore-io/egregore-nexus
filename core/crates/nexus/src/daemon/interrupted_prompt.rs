@@ -21,7 +21,8 @@ use nexus_harness_claude::native::{
 use nexus_pty::TurnAcceptanceObserver;
 
 use super::claude_native_forwarder::{
-    prune_transcript_accepted, ClaudeActivity, ClaudeTurnCompletion, PendingAcceptedInput,
+    prune_transcript_accepted, ClaudeAcceptedInputRegistration, ClaudeActivity,
+    ClaudeTurnCompletion, PendingAcceptedInput,
 };
 
 const MAX_TRACKED_DELIVERED_PROMPTS: usize = 64;
@@ -57,6 +58,13 @@ pub(crate) struct InterruptedPromptMatch {
 pub(crate) enum OperatorAcceptance {
     Accepted,
     Interrupted,
+}
+
+/// Atomic outcome of attempting to retain an operator prompt as natively queued.
+pub(crate) enum OperatorQueueRetain {
+    Accepted,
+    Interrupted(ClaudeAcceptedInputRegistration),
+    Retained,
 }
 
 #[derive(Clone)]
@@ -205,20 +213,11 @@ impl InterruptedPromptTracker {
             tracked.was_native_queued = false;
             tracked.transcript_credited = true;
         }
-        self.retire_settled_operator_prompts_except(pending_id);
     }
 
     pub(crate) fn retire_settled_operator_prompts(&mut self) {
         self.prompts.retain(|tracked| {
             !(tracked.origin == DeliveredPromptOrigin::Operator && tracked.settled)
-        });
-    }
-
-    pub(crate) fn retire_settled_operator_prompts_except(&mut self, pending_id: u64) {
-        self.prompts.retain(|tracked| {
-            !(tracked.origin == DeliveredPromptOrigin::Operator
-                && tracked.settled
-                && tracked.pending_id != pending_id)
         });
     }
 
@@ -229,14 +228,6 @@ impl InterruptedPromptTracker {
                 && tracked
                     .interrupt_key_mark
                     .is_some_and(|mark| key_seq > mark))
-        });
-    }
-
-    pub(crate) fn retire_settled_operator_prompts_for_new_turn(&mut self, prompt_id: Option<&str>) {
-        self.prompts.retain(|tracked| {
-            !(tracked.origin == DeliveredPromptOrigin::Operator
-                && tracked.settled
-                && (prompt_id.is_none() || tracked.prompt_id.as_deref() != prompt_id))
         });
     }
 
@@ -609,8 +600,8 @@ pub(crate) fn mark_active_prompts_replied(
             || native_session.is_none()
             || tracked.native_session.as_deref() == native_session
     };
-    let mut marked_any = false;
     if let Some(pid) = prompt_id {
+        let mut any = false;
         for tracked in prompts.iter_mut() {
             if tracked.delivered_to_tui
                 && !tracked.was_native_queued
@@ -622,13 +613,10 @@ pub(crate) fn mark_active_prompts_replied(
                 tracked.interrupted = false;
                 tracked.interrupted_at = None;
                 tracked.turn_closed_by_interrupt = false;
-                marked_any = true;
+                any = true;
             }
         }
-        if marked_any {
-            prompts.retain(|tracked| {
-                !(tracked.origin == DeliveredPromptOrigin::Operator && tracked.settled)
-            });
+        if any {
             return;
         }
     }
@@ -643,12 +631,6 @@ pub(crate) fn mark_active_prompts_replied(
         tracked.interrupted = false;
         tracked.interrupted_at = None;
         tracked.turn_closed_by_interrupt = false;
-        marked_any = true;
-    }
-    if marked_any {
-        prompts.retain(|tracked| {
-            !(tracked.origin == DeliveredPromptOrigin::Operator && tracked.settled)
-        });
     }
 }
 
@@ -1491,6 +1473,67 @@ pub(super) fn observe_delivered_prompt_turn_records(
         }
     }
     saw_interrupted
+}
+
+/// Settle a retained operator receipt privately if its binding or queue entry disappears.
+pub(crate) fn watch_operator_receipt(
+    settlement: nexus_contracts::NativeQueueSettlement,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+) {
+    tokio::spawn(async move {
+        if let Err(reason) = settlement.await {
+            observer.delivery_unknown(&reason).await;
+        }
+    });
+}
+
+/// Atomically decide under the `activity -> accepted_inputs` lock whether an operator submission
+/// has already been accepted/credited, was interrupted by Stop, or should be retained as
+/// `NativeQueued` with a receipt watcher.
+pub(crate) fn try_retain_operator_queued(
+    mut accepted: ClaudeAcceptedInputRegistration,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+) -> Result<OperatorQueueRetain, String> {
+    let mut state = accepted.completion.activity.lock().unwrap();
+    let mut inputs = accepted.completion.accepted_inputs.lock().unwrap();
+    let pending_idx = inputs.iter().position(|pending| {
+        pending.id == accepted.id
+            && pending.native_session == state.native_session
+            && !pending.superseded_by_redelivery
+    });
+    let Some(pending_idx) = pending_idx.filter(|_| state.valid_owner) else {
+        return Err("native binding was replaced".into());
+    };
+    if accepted.was_accepted()
+        || inputs[pending_idx].transcript_credited
+        || inputs[pending_idx].accepting
+    {
+        state.interrupted.mark_delivered_to_tui(accepted.id, false);
+        drop(inputs);
+        drop(state);
+        return Ok(OperatorQueueRetain::Accepted);
+    }
+    let is_interrupted = state
+        .interrupted
+        .prompts
+        .iter()
+        .rev()
+        .any(|t| t.pending_id == accepted.id && t.interrupted && !t.replied && !t.settled);
+    if is_interrupted {
+        drop(inputs);
+        drop(state);
+        return Ok(OperatorQueueRetain::Interrupted(accepted));
+    }
+    let settlement = accepted.queued_settlement();
+    inputs[pending_idx].retained_after_queue_admission = true;
+    inputs[pending_idx].bus_queue = false;
+    inputs[pending_idx].redelivering = false;
+    state.interrupted.mark_delivered_to_tui(accepted.id, true);
+    accepted.remove_on_drop = false;
+    drop(inputs);
+    drop(state);
+    watch_operator_receipt(settlement, observer);
+    Ok(OperatorQueueRetain::Retained)
 }
 
 fn spawn_operator_settlement_task(
