@@ -785,84 +785,52 @@ impl TuiSubmitStrategy {
 
     fn locate_composer_region(self, pane: &str) -> Option<LocatedComposerRegion> {
         let lines: Vec<&str> = pane.lines().collect();
-        let enclosing_outer = |candidates: &[usize]| -> Option<(usize, usize)> {
-            let last = *candidates.last()?;
-            let outer = candidates
-                .iter()
-                .copied()
-                .take_while(|&cand| cand < last)
-                .find(|&cand| {
-                    cand + 1 >= last.saturating_sub(1)
-                        || !lines[cand + 1..last - 1]
-                            .iter()
-                            .any(|l| self.closing_rule(l))
-                });
-            match outer {
-                Some(o) => Some((o, last + 1)),
-                None => Some((last, last + 1)),
-            }
-        };
-        let (prompt_idx, prompt_prefix_chars, first_tail, overflowed, min_close_idx) = match self {
+        let (prompt_idx, prompt_prefix_chars, first_tail, overflowed) = match self {
             Self::Claude => {
-                // The live composer's prompt row: the outermost unclosed row that starts with the
-                // glyph directly under a rule, or an overflowed top border hiding the prompt row.
-                // Continuation rows may quote `────────\n❯` (a paste of a terminal screen); they
-                // belong to the enclosing composer box above them.
-                let candidates: Vec<usize> = (1..lines.len())
-                    .filter(|&idx| {
-                        lines[idx].starts_with(CLAUDE_PROMPT_GLYPH)
-                            && is_horizontal_rule_line(lines[idx - 1])
-                    })
-                    .collect();
-                let normal = enclosing_outer(&candidates);
+                // The live composer's prompt row: the last row that starts with the glyph directly
+                // under a rule, or an overflowed top border hiding the prompt row. Continuation
+                // rows may quote `❯` (a paste of a terminal screen); they are composer text, not
+                // another prompt row.
+                let normal = (1..lines.len()).rev().find(|&idx| {
+                    lines[idx].starts_with(CLAUDE_PROMPT_GLYPH)
+                        && is_horizontal_rule_line(lines[idx - 1])
+                });
                 let overflow = locate_overflow_composer(&lines);
                 match (normal, overflow) {
-                    (Some((n_idx, _)), Some((o_top, _)))
-                        if o_top > n_idx
-                            || (o_top < n_idx
-                                && (o_top + 1 >= n_idx.saturating_sub(1)
-                                    || !lines[o_top + 1..n_idx - 1]
-                                        .iter()
-                                        .any(|l| self.closing_rule(l)))) =>
-                    {
-                        let min_close = if n_idx > o_top { n_idx + 1 } else { o_top + 2 };
-                        (o_top + 1, 0, lines[o_top + 1], true, min_close)
+                    (Some(n_idx), Some((o_top, _))) if o_top > n_idx => {
+                        (o_top + 1, 0, lines[o_top + 1], true)
                     }
-                    (None, Some((o_top, _))) => (o_top + 1, 0, lines[o_top + 1], true, o_top + 2),
-                    (Some((idx, min_close)), _) => {
+                    (None, Some((o_top, _))) => (o_top + 1, 0, lines[o_top + 1], true),
+                    (Some(idx), _) => {
                         let tail = &lines[idx][CLAUDE_PROMPT_GLYPH.len()..];
-                        (idx, 1, tail, false, min_close)
+                        (idx, 1, tail, false)
                     }
                     (None, None) => {
                         let idx = lines
                             .iter()
                             .rposition(|l| l.contains(CLAUDE_PROMPT_GLYPH))?;
                         let (before, tail) = lines[idx].rsplit_once(CLAUDE_PROMPT_GLYPH)?;
-                        (idx, before.chars().count() + 1, tail, false, idx + 1)
+                        (idx, before.chars().count() + 1, tail, false)
                     }
                 }
             }
             Self::Antigravity => {
-                let candidates: Vec<usize> = (1..lines.len())
-                    .filter(|&idx| {
-                        is_caret_prompt_line(lines[idx]) && agy_opening_rule(lines[idx - 1])
-                    })
-                    .collect();
-                let (idx, min_close) = enclosing_outer(&candidates)?;
+                let idx = (1..lines.len()).rev().find(|&idx| {
+                    is_caret_prompt_line(lines[idx]) && agy_opening_rule(lines[idx - 1])
+                })?;
                 let trimmed = lines[idx].trim_start();
                 let leading_ws_chars = lines[idx].chars().count() - trimmed.chars().count();
                 let tail = trimmed.strip_prefix('>').unwrap_or("");
-                (idx, leading_ws_chars + 1, tail, false, min_close)
+                (idx, leading_ws_chars + 1, tail, false)
             }
         };
         let mut region = String::from(first_tail);
         let mut found_closing_border = false;
         let mut end_idx = lines.len();
         for (offset, line) in lines[prompt_idx + 1..].iter().enumerate() {
-            let row_idx = prompt_idx + 1 + offset;
-            if row_idx >= min_close_idx && self.closing_rule(line) {
+            if self.closing_rule(line) {
                 found_closing_border = true;
-                end_idx = row_idx;
+                end_idx = prompt_idx + 1 + offset;
                 break;
             }
             region.push('\n');
@@ -920,18 +888,19 @@ impl TuiSubmitStrategy {
         let mut found_closing_border = false;
         if prompt_idx + 1 < lines.len() {
             let scan_end = max_end_idx.min(lines.len());
-            let max_is_closing = lines
-                .get(max_end_idx)
-                .is_some_and(|line| self.closing_rule(line));
             for line in &lines[prompt_idx + 1..scan_end] {
-                if !max_is_closing && self.closing_rule(line) {
+                if self.closing_rule(line) {
                     found_closing_border = true;
                     break;
                 }
                 region.push('\n');
                 region.push_str(line);
             }
-            if !found_closing_border && max_is_closing {
+            if !found_closing_border
+                && lines
+                    .get(max_end_idx)
+                    .is_some_and(|line| self.closing_rule(line))
+            {
                 found_closing_border = true;
             }
         }

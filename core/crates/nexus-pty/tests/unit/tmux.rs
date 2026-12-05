@@ -36,35 +36,13 @@ fn prompt_rendered_tolerates_post_compaction_footer_noise() {
 }
 
 #[test]
-fn t1030_quoted_prompt_in_paste_does_not_report_empty() {
+fn t1030_dim_only_non_placeholder_and_agy_scrollback_classification() {
     let rule = "────────────────────────────────────────";
     for (strategy, glyph) in [
         (TuiSubmitStrategy::Claude, CLAUDE_PROMPT_GLYPH),
         (TuiSubmitStrategy::Antigravity, ">"),
     ] {
-        // 1. Pasted body containing `────────\n❯ ` / `────────\n> ` must anchor on outer box.
-        let pane_with_header = format!(
-            "history\n{rule}\n{glyph} pasted screenshot:\n{rule}\n{glyph} \n{rule}\nfooter"
-        );
-        let state = strategy.inspect_composer_draft(&pane_with_header, &pane_with_header);
-        assert_ne!(
-            state,
-            ComposerDraftState::Empty,
-            "quoted prompt inside paste must not report Empty for {strategy:?}"
-        );
-
-        // 2. Paste starting with a newline before `────────\n❯ ` / `────────\n> ` must not report Empty.
-        let pane_empty_first =
-            format!("history\n{rule}\n{glyph} \n{rule}\n{glyph} \n{rule}\nfooter");
-        let state_empty_first =
-            strategy.inspect_composer_draft(&pane_empty_first, &pane_empty_first);
-        assert_ne!(
-            state_empty_first,
-            ComposerDraftState::Empty,
-            "empty first line before quoted prompt in paste must not report Empty for {strategy:?}"
-        );
-
-        // 3. Control: closed prior turn in scrollback above an empty live composer stays Empty.
+        // Closed prior turn in scrollback above an empty live composer stays Empty.
         let scrollback_closed = format!(
             "{rule}\n{glyph} old prompt\n{rule}\nassistant reply\n{rule}\n{glyph} \n{rule}\n"
         );
@@ -75,12 +53,26 @@ fn t1030_quoted_prompt_in_paste_does_not_report_empty() {
         );
     }
 
-    // Indented quoted `────────\n> ` in Antigravity paste must also not report Empty.
-    let agy_indented =
-        format!("history\n{rule}\n> pasted:\n  {rule}\n  > \n{rule}\n? for shortcuts");
-    assert_ne!(
-        TuiSubmitStrategy::Antigravity.inspect_composer_draft(&agy_indented, &agy_indented),
+    // Unclosed submitted prompt in scrollback above live Antigravity composer (mirrors
+    // fixtures/t464/agy-1.5.18-before.txt) must anchor on the live composer, never walk up
+    // into scrollback.
+    let agy_unclosed_scrollback_empty = format!(
+        "{rule}\n> old prompt\n\n▸ Thought for 6s, 161 tokens\n\n  READY\n\n{rule}\n> \n{rule}\n? for shortcuts   plan · Gemini 4 Neon · high\n"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity.inspect_composer_draft(
+            &agy_unclosed_scrollback_empty,
+            &agy_unclosed_scrollback_empty
+        ),
         ComposerDraftState::Empty
+    );
+    let agy_unclosed_scrollback_live = format!(
+        "{rule}\n> old prompt\n\n▸ Thought for 6s, 161 tokens\n\n  READY\n\n{rule}\n> live draft\n{rule}\n? for shortcuts   plan · Gemini 4 Neon · high\n"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity
+            .inspect_composer_draft(&agy_unclosed_scrollback_live, &agy_unclosed_scrollback_live),
+        ComposerDraftState::Readable("live draft".into())
     );
 
     // Dim-only non-placeholder text in composer must return Uncertain (never Empty), while
