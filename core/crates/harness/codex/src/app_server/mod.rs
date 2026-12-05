@@ -12,6 +12,7 @@ mod model_switch;
 pub mod policy;
 pub mod protocol;
 mod provider_limit;
+pub mod proxy_qualify;
 pub mod questions;
 mod raw_budget;
 mod raw_requests;
@@ -55,6 +56,11 @@ pub use protocol::{
     initialize_params, thread_id_of, thread_resume_params, thread_resume_params_with_config,
     thread_start_params, thread_start_params_with_config, turn_interrupt_params, turn_start_params,
     turn_steer_params, ThreadLaunchConfig,
+};
+pub use proxy_qualify::{
+    ensure_codex_loaded_thread_proxy_route_unchanged, qualify_codex_proxy_launch,
+    qualify_codex_supervisor_opts, CodexLoadedThreadProxyGuard, CodexProxyLaunchMode,
+    CodexProxyQualificationError,
 };
 pub use questions::{CodexQuestionConfig, QuestionPort};
 #[doc(hidden)]

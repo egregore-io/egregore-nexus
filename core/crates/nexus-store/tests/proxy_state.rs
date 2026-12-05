@@ -1,0 +1,586 @@
+use libsql::params;
+use nexus_common::new_proxy_route_token;
+use nexus_contracts::{
+    NativeBirthWitness, PluginInterfaceVersion, ProxyErrorCode, ProxyProtocol, ProxyRouteSuffix,
+};
+use nexus_store::daemon_store::DaemonStore;
+use nexus_store::repos::daemon_state::CORE_EPOCH_KEY;
+use nexus_store::repos::proxy_state::{
+    FirstRequestWitnessState, LeaseStatus, NewProxyGrant, ProxyGrantStatus, ProxyLedgerLimits,
+    ProxyState, RebindProxyBinding, ReservationState, ReserveProxyBinding,
+    DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS, DEFAULT_PROXY_LEASE_TTL_MS,
+};
+use nexus_store::repos::DaemonState;
+use nexus_store::Store;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+async fn migrated() -> Store {
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    store
+}
+
+fn unique_db_path(label: &str) -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "nexus-proxy-state-{label}-{}-{nonce}.db",
+        std::process::id()
+    ))
+}
+
+fn sample_grant(grant_id: &str, digest: &str, listener: &str) -> NewProxyGrant {
+    NewProxyGrant {
+        grant_id: grant_id.to_string(),
+        plugin_id: "egregore.nexus-proxy".to_string(),
+        manifest_digest: digest.to_string(),
+        interface_version: PluginInterfaceVersion::V1,
+        control_endpoint: "unix:///tmp/nexus-proxy.sock".to_string(),
+        model_listener: listener.to_string(),
+        capabilities: vec!["model.proxy".to_string(), "health".to_string()],
+        protocols: vec![
+            "anthropic.messages".to_string(),
+            "openai.responses".to_string(),
+        ],
+        control_secret_path: format!("/home/user/.nexus/plugins/{grant_id}/control.secret"),
+    }
+}
+
+fn sample_witness(thread_id: Option<&str>) -> NativeBirthWitness {
+    NativeBirthWitness {
+        host_boot_id: "boot-uuid-abc".to_string(),
+        pid: 12345,
+        pgid: Some(12345),
+        start_time_ticks: 887766,
+        socket_path: Some("/tmp/runtime/codex.sock".to_string()),
+        socket_dev: Some(21),
+        socket_ino: Some(9001),
+        mux_verified: true,
+        exact_native_thread_id: thread_id.map(str::to_string),
+        runtime_binding_epoch: 4,
+    }
+}
+
+fn sample_reserve(
+    binding_id: &str,
+    grant_id: &str,
+    digest: &str,
+    core_epoch: u64,
+    token: &str,
+) -> ReserveProxyBinding {
+    ReserveProxyBinding {
+        binding_id: binding_id.to_string(),
+        grant_id: grant_id.to_string(),
+        manifest_digest: digest.to_string(),
+        agent_id: "a_1".into(),
+        session_id: format!("s_{binding_id}").into(),
+        runtime_id: format!("rt_{binding_id}").into(),
+        incarnation: format!("b_{binding_id}"),
+        launch_generation: 1,
+        protocol: ProxyProtocol::OpenaiResponses,
+        route_suffix: ProxyRouteSuffix::CodexV1,
+        route_token: token.to_string(),
+        route_token_path: Some(format!(
+            "/home/user/.nexus/plugins/{grant_id}/{binding_id}.token"
+        )),
+        core_epoch,
+        plugin_instance_id: "inst_1".to_string(),
+        ownership_revision: 1,
+        ttl_ms: DEFAULT_PROXY_LEASE_TTL_MS,
+    }
+}
+
+#[tokio::test]
+async fn core_epoch_advances_atomically_persists_and_fails_closed_on_corruption() {
+    let path = unique_db_path("core-epoch");
+    {
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .unwrap();
+        let store = daemon.compatibility_store();
+        let state = DaemonState::new(&store);
+        state.set_boot_epoch("boot-str-1", 100).await.unwrap();
+
+        assert_eq!(state.current_core_epoch().await.unwrap(), 0);
+        assert_eq!(state.advance_core_epoch(101).await.unwrap(), 1);
+        assert_eq!(state.advance_core_epoch(102).await.unwrap(), 2);
+        assert_eq!(state.current_core_epoch().await.unwrap(), 2);
+        // Existing string boot_epoch and per-runtime epoch remain untouched.
+        assert_eq!(
+            state.boot_epoch().await.unwrap().as_deref(),
+            Some("boot-str-1")
+        );
+        assert_eq!(state.runtime_binding_epoch("rt_1").await.unwrap(), "0");
+    }
+
+    {
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .unwrap();
+        let store = daemon.compatibility_store();
+        let state = DaemonState::new(&store);
+        assert_eq!(state.current_core_epoch().await.unwrap(), 2);
+        assert_eq!(state.advance_core_epoch(200).await.unwrap(), 3);
+
+        // Corrupt core_epoch -> fail closed on both read and advance.
+        store
+            .identity_conn()
+            .execute(
+                "UPDATE daemon_state SET value = 'not-a-u64' WHERE key = ?1",
+                params![CORE_EPOCH_KEY],
+            )
+            .await
+            .unwrap();
+        assert!(state.current_core_epoch().await.is_err());
+        assert!(state.advance_core_epoch(201).await.is_err());
+
+        // Overflow -> fail closed.
+        store
+            .identity_conn()
+            .execute(
+                "UPDATE daemon_state SET value = ?2 WHERE key = ?1",
+                params![CORE_EPOCH_KEY, u64::MAX.to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(state.advance_core_epoch(202).await.is_err());
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn grant_immutability_and_atomic_revocation_retires_bindings() {
+    let store = migrated().await;
+    let daemon = DaemonState::new(&store);
+    let epoch = daemon.advance_core_epoch(1_000).await.unwrap();
+    let proxy = ProxyState::new(&store);
+
+    let g1 = proxy
+        .register_grant(
+            sample_grant("grant_1", "sha256:manifest_v1", "http://127.0.0.1:4100"),
+            1_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(g1.status, ProxyGrantStatus::Active));
+
+    // Idempotent re-register with identical manifest & listener succeeds.
+    proxy
+        .register_grant(
+            sample_grant("grant_1", "sha256:manifest_v1", "http://127.0.0.1:4100"),
+            1_001,
+        )
+        .await
+        .unwrap();
+
+    // Changed manifest_digest or model_listener refuses on the same grant_id.
+    assert!(proxy
+        .register_grant(
+            sample_grant("grant_1", "sha256:manifest_v2", "http://127.0.0.1:4100"),
+            1_002,
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .register_grant(
+            sample_grant("grant_1", "sha256:manifest_v1", "http://127.0.0.1:4999"),
+            1_003,
+        )
+        .await
+        .is_err());
+
+    let token = new_proxy_route_token();
+    proxy
+        .reserve_binding(
+            sample_reserve("b1", "grant_1", "sha256:manifest_v1", epoch, &token),
+            1_010,
+        )
+        .await
+        .unwrap();
+    proxy
+        .acknowledge_control_claim("b1", epoch, "inst_1", 1, 1_011)
+        .await
+        .unwrap();
+    proxy
+        .materialize_binding("b1", sample_witness(Some("thr_1")), 1_012)
+        .await
+        .unwrap();
+
+    // Verify raw route_token is NEVER stored in readable SQLite daemon_state.
+    let mut rows = store
+        .identity_conn()
+        .query("SELECT value FROM daemon_state", ())
+        .await
+        .unwrap();
+    while let Some(row) = rows.next().await.unwrap() {
+        let val: String = row.get(0).unwrap();
+        assert!(
+            !val.contains(&token),
+            "raw route_token leaked into daemon_state"
+        );
+    }
+
+    // Revoking grant atomically retires its bindings.
+    let retired_count = proxy
+        .revoke_grant("grant_1", "operator revoked", 1_020)
+        .await
+        .unwrap();
+    assert_eq!(retired_count, 1);
+
+    let grant_after = proxy.get_grant("grant_1").await.unwrap().unwrap();
+    assert!(matches!(
+        grant_after.status,
+        ProxyGrantStatus::Revoked { .. }
+    ));
+
+    let b1 = proxy.get_binding("b1").await.unwrap().unwrap();
+    assert!(matches!(
+        b1.reservation,
+        ReservationState::TerminallyRetired { .. }
+    ));
+    assert_eq!(
+        proxy.check_binding_admission("b1", 1_021).await.unwrap(),
+        Err(ProxyErrorCode::ProxyRouteUnenforceable)
+    );
+}
+
+#[tokio::test]
+async fn orthogonal_axes_rebind_witness_preservation_expiry_and_terminal_retirement() {
+    let store = migrated().await;
+    let daemon = DaemonState::new(&store);
+    let proxy = ProxyState::new(&store);
+
+    proxy
+        .register_grant(
+            sample_grant("g1", "sha256:m1", "http://127.0.0.1:4100"),
+            100,
+        )
+        .await
+        .unwrap();
+
+    let tok_orphan = new_proxy_route_token();
+    // Before core_epoch advances (>0), reserve_binding refuses.
+    assert!(proxy
+        .reserve_binding(
+            sample_reserve("orphan", "g1", "sha256:m1", 0, &tok_orphan),
+            101
+        )
+        .await
+        .is_err());
+
+    let epoch1 = daemon.advance_core_epoch(105).await.unwrap();
+    proxy
+        .reserve_binding(
+            sample_reserve("orphan", "g1", "sha256:m1", epoch1, &tok_orphan),
+            106,
+        )
+        .await
+        .unwrap();
+    // Crash recovery rejects activating orphan Pending reservations; retires them terminally.
+    let recovered = proxy
+        .recover_orphan_pending_reservations("core crashed before birth witness", 110)
+        .await
+        .unwrap();
+    assert_eq!(recovered, vec!["orphan".to_string()]);
+    assert!(proxy
+        .materialize_binding("orphan", sample_witness(None), 111)
+        .await
+        .is_err());
+
+    // Normal binding lifecycle.
+    let tok_live = new_proxy_route_token();
+    let witness = sample_witness(Some("thr_live"));
+    proxy
+        .reserve_binding(
+            sample_reserve("live1", "g1", "sha256:m1", epoch1, &tok_live),
+            200,
+        )
+        .await
+        .unwrap();
+    // Pending reservation is not yet admissible.
+    assert_eq!(
+        proxy.check_binding_admission("live1", 201).await.unwrap(),
+        Err(ProxyErrorCode::ProxyUnavailable)
+    );
+
+    proxy
+        .acknowledge_control_claim("live1", epoch1, "inst_1", 1, 202)
+        .await
+        .unwrap();
+    proxy
+        .materialize_binding("live1", witness.clone(), 203)
+        .await
+        .unwrap();
+    assert!(proxy
+        .check_binding_admission("live1", 204)
+        .await
+        .unwrap()
+        .is_ok());
+
+    // Record first-request witness -> Verified.
+    proxy
+        .mark_first_request_activity_started(
+            "live1",
+            205,
+            DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS,
+        )
+        .await
+        .unwrap();
+    proxy
+        .record_first_request_witness("live1", 210, ProxyProtocol::OpenaiResponses, "op_1")
+        .await
+        .unwrap();
+    let status = proxy
+        .check_binding_admission("live1", 211)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.witness_verified);
+
+    // Expire lease -> SuspendedExpired (NOT terminal). Verified witness does NOT imply Active lease!
+    let expired = proxy
+        .expire_leases_as_of(200 + DEFAULT_PROXY_LEASE_TTL_MS)
+        .await
+        .unwrap();
+    assert_eq!(expired, vec!["live1".to_string()]);
+    assert_eq!(
+        proxy
+            .check_binding_admission("live1", 200 + DEFAULT_PROXY_LEASE_TTL_MS)
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyRouteExpired)
+    );
+
+    // Core restarts (epoch advances 1 -> 2) and plugin restarts (inst_1 -> inst_2).
+    let epoch2 = daemon.advance_core_epoch(70_000).await.unwrap();
+
+    // Weak PID-only / partial witness mismatch MUST refuse rebind!
+    let mut wrong_ticks = witness.clone();
+    wrong_ticks.start_time_ticks += 1;
+    assert!(proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "live1".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: wrong_ticks,
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_2".to_string(),
+                new_ownership_revision: 2,
+            },
+            70_001,
+        )
+        .await
+        .is_err());
+
+    let mut wrong_thread = witness.clone();
+    wrong_thread.exact_native_thread_id = Some("thr_other".to_string());
+    assert!(proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "live1".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: wrong_thread,
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_2".to_string(),
+                new_ownership_revision: 2,
+            },
+            70_002,
+        )
+        .await
+        .is_err());
+
+    // Exact full-tuple witness rebind succeeds, preserves Verified witness, and leaves lease SuspendedExpired.
+    let rebound = proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "live1".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: witness.clone(),
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_2".to_string(),
+                new_ownership_revision: 2,
+            },
+            70_003,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rebound.witness,
+        FirstRequestWitnessState::Verified { .. }
+    ));
+    assert_eq!(rebound.lease.status, LeaseStatus::SuspendedExpired);
+    assert!(!rebound.control_claim.acked);
+
+    // Ack + renew restores Active admission, retaining Verified witness.
+    proxy
+        .acknowledge_control_claim("live1", epoch2, "inst_2", 2, 70_004)
+        .await
+        .unwrap();
+    assert_eq!(
+        proxy
+            .check_binding_admission("live1", 70_005)
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyRouteExpired)
+    );
+    proxy
+        .renew_lease(
+            "live1",
+            epoch2,
+            "inst_2",
+            2,
+            DEFAULT_PROXY_LEASE_TTL_MS,
+            70_006,
+        )
+        .await
+        .unwrap();
+    let resumed = proxy
+        .check_binding_admission("live1", 70_007)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resumed.witness_verified);
+
+    // Terminal retirement is irreversible.
+    proxy
+        .retire_binding("live1", "runtime exited", 70_100)
+        .await
+        .unwrap();
+    assert!(proxy
+        .rebind_binding(
+            RebindProxyBinding {
+                binding_id: "live1".to_string(),
+                grant_id: "g1".to_string(),
+                manifest_digest: "sha256:m1".to_string(),
+                expected_witness: witness,
+                new_core_epoch: epoch2,
+                new_plugin_instance_id: "inst_3".to_string(),
+                new_ownership_revision: 3,
+            },
+            70_101,
+        )
+        .await
+        .is_err());
+    assert!(proxy
+        .renew_lease(
+            "live1",
+            epoch2,
+            "inst_2",
+            2,
+            DEFAULT_PROXY_LEASE_TTL_MS,
+            70_102
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn witness_deadline_quarantine_and_bounded_ledger_capacity() {
+    let store = migrated().await;
+    let daemon = DaemonState::new(&store);
+    let epoch = daemon.advance_core_epoch(1_000).await.unwrap();
+    let proxy = ProxyState::with_limits(
+        &store,
+        ProxyLedgerLimits {
+            max_grants: 2,
+            max_bindings: 2,
+        },
+    );
+
+    proxy
+        .register_grant(
+            sample_grant("g1", "sha256:m1", "http://127.0.0.1:4100"),
+            1_000,
+        )
+        .await
+        .unwrap();
+    proxy
+        .register_grant(
+            sample_grant("g2", "sha256:m2", "http://127.0.0.1:4101"),
+            1_001,
+        )
+        .await
+        .unwrap();
+    assert!(proxy
+        .register_grant(
+            sample_grant("g3", "sha256:m3", "http://127.0.0.1:4102"),
+            1_002,
+        )
+        .await
+        .is_err());
+
+    let t1 = new_proxy_route_token();
+    let t2 = new_proxy_route_token();
+    let t3 = new_proxy_route_token();
+    let witness = sample_witness(Some("thr_a"));
+
+    proxy
+        .reserve_binding(sample_reserve("b1", "g1", "sha256:m1", epoch, &t1), 1_010)
+        .await
+        .unwrap();
+    proxy
+        .acknowledge_control_claim("b1", epoch, "inst_1", 1, 1_011)
+        .await
+        .unwrap();
+    proxy
+        .materialize_binding("b1", witness.clone(), 1_012)
+        .await
+        .unwrap();
+    proxy
+        .mark_first_request_activity_started("b1", 1_020, DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS)
+        .await
+        .unwrap();
+
+    // Missing witness past 15s deadline -> QuarantinedUnenforceable.
+    let quarantined = proxy
+        .sweep_expired_witness_deadlines(1_020 + DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS + 1)
+        .await
+        .unwrap();
+    assert_eq!(quarantined, vec!["b1".to_string()]);
+    assert_eq!(
+        proxy
+            .check_binding_admission("b1", 1_020 + DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS + 2)
+            .await
+            .unwrap(),
+        Err(ProxyErrorCode::ProxyRouteUnenforceable)
+    );
+
+    proxy
+        .reserve_binding(sample_reserve("b2", "g1", "sha256:m1", epoch, &t2), 1_030)
+        .await
+        .unwrap();
+    // Bounded ledger capacity refuses 3rd admission rather than evicting live/quarantined fences.
+    assert!(proxy
+        .reserve_binding(sample_reserve("b3", "g1", "sha256:m1", epoch, &t3), 1_031)
+        .await
+        .is_err());
+
+    // Retire b1 and prune only retired entries older than cutoff; b2 remains intact.
+    proxy.retire_binding("b1", "stopped", 2_000).await.unwrap();
+    assert_eq!(
+        proxy
+            .prune_terminally_retired_before(1_999, 2_100)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        proxy
+            .prune_terminally_retired_before(2_000, 2_101)
+            .await
+            .unwrap(),
+        1
+    );
+    // Now b3 fits!
+    proxy
+        .reserve_binding(sample_reserve("b3", "g1", "sha256:m1", epoch, &t3), 2_102)
+        .await
+        .unwrap();
+    assert!(proxy.get_binding("b2").await.unwrap().is_some());
+}

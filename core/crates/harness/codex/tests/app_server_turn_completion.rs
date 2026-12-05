@@ -230,6 +230,7 @@ async fn inject_turn_waits_for_forwarded_native_input_id() {
                 serde_json::json!([bus_native_input_notification()]).to_string(),
             ),
         ],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -301,6 +302,7 @@ async fn inject_turn_progress_or_completion_without_the_input_id_is_unknown() {
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -357,6 +359,7 @@ async fn observed_inject_emits_user_input_before_codex_stream_that_precedes_resp
             {"method": "item/agentMessage/delta", "params": {"threadId": "THREAD_ID", "turnId": "t1", "itemId": "am1", "delta": "reply"}},
             {"method": "turn/completed", "params": {"threadId": "THREAD_ID", "turnId": "t1"}},
         ]).to_string())],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -476,6 +479,7 @@ async fn observed_inject_suppresses_matching_codex_user_message_echo() {
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -586,6 +590,7 @@ async fn observed_inject_final_usage_limit_returns_provider_limit() {
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -669,6 +674,7 @@ async fn accepted_then_final_usage_limit_settles_store_error_without_delivery() 
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -872,6 +878,7 @@ async fn observed_inject_retrying_usage_limit_waits_for_later_terminal_completio
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -984,6 +991,7 @@ async fn observed_prompt_emits_initial_prompt_before_codex_stream_and_suppresses
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -1119,6 +1127,7 @@ async fn observed_prompt_requires_native_user_message_receipt_before_success() {
             ("FAKE_CODEX_REPLY_BEFORE_NOTIFICATIONS".into(), "1".into()),
             ("FAKE_CODEX_NOTIFICATION_DELAY_MS".into(), "400".into()),
         ],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -1244,6 +1253,7 @@ async fn assert_prompt_acceptance_completion_gate(emit_completion: bool) {
             ),
             ("FAKE_CODEX_TRACE_TURN".into(), "1".into()),
         ],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -1421,6 +1431,7 @@ async fn direct_prompt_suppresses_matching_codex_user_message_echo() {
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -1567,6 +1578,7 @@ async fn t549_codex_untagged_lens_prompt_confirms_only_from_post_submission_roll
             ("FAKE_CODEX_SCRIPT".into(), script),
             ("FAKE_CODEX_NO_ROLLOUT".into(), "1".into()),
         ],
+        proxy_openai_base_url: None,
     })
     .await
     .unwrap();

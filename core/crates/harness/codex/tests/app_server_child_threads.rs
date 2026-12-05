@@ -126,6 +126,7 @@ async fn harness(opts: HarnessOpts) -> Harness {
         mcp_hub: None,
         cwd: None,
         env: opts.env,
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -950,6 +951,7 @@ async fn harness_with_child_observer(
         mcp_hub: None,
         cwd: None,
         env: opts.env,
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");

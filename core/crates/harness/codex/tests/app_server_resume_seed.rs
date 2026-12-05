@@ -52,6 +52,7 @@ async fn observation_distinguishes_validated_idle_legacy_resume_and_fresh_creati
                     env: response
                         .map(|value| vec![("FAKE_CODEX_RESUME_RESPONSE".into(), value.to_string())])
                         .unwrap_or_default(),
+                        proxy_openai_base_url: None,
                 },
                 Arc::new(RecSink),
                 BridgeLaunchOptions {
@@ -139,6 +140,7 @@ async fn superseded_resume_cannot_overwrite_newer_same_handle_persisted_thread()
                 release.to_string_lossy().into(),
             ),
         ],
+        proxy_openai_base_url: None,
     };
     let old = tokio::spawn({
         let bridge = bridge.clone();
@@ -246,6 +248,7 @@ async fn assert_native_terminal_before_resume_seed(script_env: &str) {
             (script_env.into(), notes.to_string()),
             ("FAKE_CODEX_RESUME_RESPONSE".into(), serde_json::json!({"thread": {"id": THREAD_ID, "turns": [{"id": "old", "status": "inProgress"}]}}).to_string()),
         ],
+        proxy_openai_base_url: None,
     }, Arc::new(RecSink), BridgeLaunchOptions { known_thread_id: Some(THREAD_ID.into()), ..Default::default() }).await.unwrap();
     let active = bridge.transport().active_turn_sessions();
     assert_eq!(
@@ -282,6 +285,7 @@ async fn fresh_bridge_retains_initialize_ingress_only_for_thread_start_result() 
                 mcp_hub: None,
                 cwd: None,
                 env: vec![("FAKE_CODEX_INITIALIZE_SCRIPT".into(), notes.to_string())],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink),
             BridgeLaunchOptions {
@@ -329,6 +333,7 @@ async fn known_thread_resume_uses_existing_codex_home_without_copying_rollout() 
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -421,6 +426,7 @@ async fn resumed_in_progress_turn_blocks_new_prompt_until_native_boundary() {
                     "FAKE_CODEX_RESUME_RESPONSE".into(),
                     resume_response.to_string(),
                 )],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -522,6 +528,7 @@ async fn resume_refuses_mismatched_or_ambiguous_native_turn_authority() {
                         "FAKE_CODEX_RESUME_RESPONSE".into(),
                         resume_response.to_string(),
                     )],
+                    proxy_openai_base_url: None,
                 },
                 Arc::new(RecSink) as Arc<dyn EventSink>,
                 BridgeLaunchOptions {

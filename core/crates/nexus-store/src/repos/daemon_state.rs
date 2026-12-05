@@ -19,6 +19,7 @@ use crate::state::{Store, WriteTxn};
 pub const STARTUP_REVIVE_STATE_KEY: &str = "startup_revive_state";
 pub const STARTUP_REVIVE_OPERATOR_STOPPED_KEY: &str = "startup_revive_operator_stopped";
 pub const RUNTIME_BINDING_EPOCH_PREFIX: &str = "runtime_binding_epoch:";
+pub const CORE_EPOCH_KEY: &str = "core_epoch";
 
 pub fn runtime_binding_epoch_key(runtime_id: &str) -> String {
     format!("{RUNTIME_BINDING_EPOCH_PREFIX}{runtime_id}")
@@ -340,6 +341,47 @@ impl<'a> DaemonState<'a> {
             .unwrap_or_else(|| "0".to_string()))
     }
 
+    /// Return the durable monotonic `coreEpoch` (0 before the first `advance_core_epoch`),
+    /// failing closed on any parse or SQLite error.
+    pub async fn current_core_epoch(&self) -> Result<u64, NexusError> {
+        parse_core_epoch(self.get_raw(CORE_EPOCH_KEY).await?)
+    }
+
+    /// Atomically increment the durable monotonic `coreEpoch` (`0 -> 1 -> 2 ...`) inside an
+    /// `identity_write_txn`, failing closed on parse, overflow, or SQLite errors.
+    pub async fn advance_core_epoch(&self, now_ms: i64) -> Result<u64, NexusError> {
+        let txn = self
+            .store
+            .begin_identity_write_txn("advance_core_epoch")
+            .await?;
+        let res: Result<u64, NexusError> = async {
+            let current = current_core_epoch_in_txn(&txn).await?;
+            let next = current
+                .checked_add(1)
+                .ok_or_else(|| NexusError::Store("core_epoch overflow".to_string()))?;
+            let encoded = next.to_string();
+            txn.execute(
+                "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                 updated_at = excluded.updated_at",
+                params![CORE_EPOCH_KEY, encoded, now_ms],
+            )
+            .await?;
+            Ok(next)
+        }
+        .await;
+        match res {
+            Ok(next) => {
+                txn.commit().await?;
+                Ok(next)
+            }
+            Err(err) => {
+                let _ = txn.rollback(&err).await;
+                Err(err)
+            }
+        }
+    }
+
     pub async fn startup_revive_state(&self) -> Result<Option<StartupReviveState>, NexusError> {
         self.get_raw(STARTUP_REVIVE_STATE_KEY)
             .await?
@@ -538,11 +580,27 @@ impl<'a> DaemonState<'a> {
     }
 }
 
-fn decode_json<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T, NexusError> {
+pub(crate) fn parse_core_epoch(raw: Option<String>) -> Result<u64, NexusError> {
+    match raw {
+        None => Ok(0),
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|err| NexusError::Store(format!("corrupt {CORE_EPOCH_KEY} {value:?}: {err}"))),
+    }
+}
+
+pub(crate) async fn current_core_epoch_in_txn(txn: &WriteTxn) -> Result<u64, NexusError> {
+    parse_core_epoch(get_raw_in_txn(txn, CORE_EPOCH_KEY).await?)
+}
+
+pub(crate) fn decode_json<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T, NexusError> {
     serde_json::from_str(raw).map_err(|err| NexusError::Store(format!("decode {key}: {err}")))
 }
 
-async fn get_raw_in_txn(txn: &WriteTxn, key: &str) -> Result<Option<String>, NexusError> {
+pub(crate) async fn get_raw_in_txn(
+    txn: &WriteTxn,
+    key: &str,
+) -> Result<Option<String>, NexusError> {
     let mut rows = txn
         .query(
             "SELECT value FROM daemon_state WHERE key = ?1",
@@ -555,7 +613,7 @@ async fn get_raw_in_txn(txn: &WriteTxn, key: &str) -> Result<Option<String>, Nex
     }
 }
 
-async fn write_json_in_txn<T: Serialize>(
+pub(crate) async fn write_json_in_txn<T: Serialize>(
     txn: &WriteTxn,
     key: &str,
     value: &T,

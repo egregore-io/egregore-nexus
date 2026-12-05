@@ -104,6 +104,7 @@ async fn check_native_model_binding(resume: bool) {
                     .into(),
                     payload.to_string(),
                 )],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -188,6 +189,7 @@ async fn native_model_cancelled_setup_closes_before_any_late_response() {
                 release.to_string_lossy().into(),
             ),
         ],
+        proxy_openai_base_url: None,
     };
     let task = tokio::spawn(async move {
         worker
@@ -265,6 +267,7 @@ async fn native_model_old_setup_reply_cannot_borrow_new_same_process_binding() {
                 replied.to_string_lossy().into(),
             ),
         ],
+        proxy_openai_base_url: None,
     };
     let session = SessionId("model-new-wins".into());
     let bridge = CodexBridge::new();
@@ -427,6 +430,7 @@ async fn replacement_waits_for_registered_child_retirement_before_same_path_adop
                 release.to_string_lossy().into(),
             ),
         ],
+        proxy_openai_base_url: None,
     };
     bridge
         .launch_with_options(
@@ -535,6 +539,7 @@ async fn assert_same_directory_retirement(listening: bool) {
                                 release.to_string_lossy().into(),
                             ),
                         ],
+                        proxy_openai_base_url: None,
                     },
                     Arc::new(RecSink::default()),
                     BridgeLaunchOptions {
@@ -567,6 +572,7 @@ async fn assert_same_directory_retirement(listening: bool) {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -634,6 +640,7 @@ async fn kill_before_handle_publication_revokes_old_setup_without_harming_replac
                                 release.to_string_lossy().into(),
                             ),
                         ],
+                        proxy_openai_base_url: None,
                     },
                     Arc::new(RecSink::default()),
                     BridgeLaunchOptions {
@@ -665,6 +672,7 @@ async fn kill_before_handle_publication_revokes_old_setup_without_harming_replac
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -713,6 +721,7 @@ async fn launch_discovers_rollout_binds_transport_and_forwards_notifications() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink.clone() as Arc<dyn EventSink>,
         )
@@ -795,6 +804,7 @@ async fn fresh_launch_can_create_and_bind_an_injectable_thread_immediately() {
                 mcp_hub: None,
                 cwd: Some(session_dir.clone()),
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -836,6 +846,7 @@ async fn launch_reports_discovered_thread_id_for_persistence() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink.clone() as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -890,6 +901,7 @@ async fn launch_with_known_thread_rebinds_existing_bound_session_when_thread_dif
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink.clone() as Arc<dyn EventSink>,
         )
@@ -921,6 +933,7 @@ async fn launch_with_known_thread_rebinds_existing_bound_session_when_thread_dif
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink.clone() as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -968,6 +981,7 @@ async fn launch_with_known_thread_id_binds_from_existing_codex_home() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink.clone() as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -1016,6 +1030,7 @@ async fn launch_with_known_thread_returns_only_after_transport_binding() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![("FAKE_CODEX_RESUME_DELAY_MS".into(), "250".into())],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -1069,6 +1084,7 @@ async fn publish_revive_fences_on_thread_discovered_callback_on_retire_with_unre
                     mcp_hub: None,
                     cwd: None,
                     env: vec![],
+                    proxy_openai_base_url: None,
                 },
                 Arc::new(RecSink::default()),
                 BridgeLaunchOptions {
@@ -1136,6 +1152,7 @@ async fn check_group_cleanup_after_exit(drop_bridge: bool) {
                         descendant_file.to_str().unwrap().into(),
                     ),
                 ],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -1248,6 +1265,7 @@ async fn shared_codex_app_server_isolates_threads_refuses_foreign_auth_and_survi
                 bus_mcp: None,
                 cwd: None,
                 env: vec![("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into())],
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -1314,6 +1332,7 @@ async fn shared_codex_app_server_isolates_threads_refuses_foreign_auth_and_survi
                 }),
                 cwd: Some(cwd_a.clone()),
                 env: shared_test_env("alpha", &s_alpha.0, "key-alpha"),
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -1345,6 +1364,7 @@ async fn shared_codex_app_server_isolates_threads_refuses_foreign_auth_and_survi
                 }),
                 cwd: Some(cwd_b.clone()),
                 env: shared_test_env("beta", &s_beta.0, "key-beta"),
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -1458,6 +1478,7 @@ async fn shared_codex_app_server_isolates_threads_refuses_foreign_auth_and_survi
                 bus_mcp: None,
                 cwd: Some(cwd_a.clone()),
                 env: shared_test_env("foreign", &s_foreign.0, "key-foreign"),
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -1552,6 +1573,7 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
                 bus_mcp: None,
                 cwd: Some(cwd_a.clone()),
                 env: make_env("alpha", &s_alpha.0, "key-alpha"),
+                proxy_openai_base_url: None,
             },
             sink_alpha.clone(),
             BridgeLaunchOptions {
@@ -1574,6 +1596,7 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
                 bus_mcp: None,
                 cwd: Some(cwd_b.clone()),
                 env: make_env("beta", &s_beta.0, "key-beta"),
+                proxy_openai_base_url: None,
             },
             sink_beta.clone(),
             BridgeLaunchOptions {
@@ -1690,6 +1713,7 @@ async fn shared_app_server_kill_and_wait_interrupts_active_turn_and_preserves_si
                 bus_mcp: None,
                 cwd: Some(cwd_err.clone()),
                 env: err_env,
+                proxy_openai_base_url: None,
             },
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -1815,6 +1839,7 @@ impl SharedRetirementFixture {
                         bus_mcp: None,
                         cwd: Some(cwd.clone()),
                         env: env.clone(),
+                        proxy_openai_base_url: None,
                     },
                     Arc::new(RecSink::default()),
                     BridgeLaunchOptions {

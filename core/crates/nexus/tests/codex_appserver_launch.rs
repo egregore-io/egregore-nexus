@@ -1210,6 +1210,7 @@ async fn bridge_emits_text_update_after_rollout_discovery() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             sink.clone() as Arc<dyn EventSink>,
         )

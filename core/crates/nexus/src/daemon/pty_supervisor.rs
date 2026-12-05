@@ -8220,6 +8220,7 @@ impl PtySupervisor {
             mcp_hub,
             cwd: Some(PathBuf::from(t.cwd)),
             env: opts_env,
+            proxy_openai_base_url: None,
         };
         Ok((codex_exe, opts, viewer_env, shared_memory, viewer_memory))
     }

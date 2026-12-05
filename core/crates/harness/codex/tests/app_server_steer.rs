@@ -92,6 +92,7 @@ async fn setup_with_env(
         mcp_hub: None,
         cwd: None,
         env,
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server starts");

@@ -262,6 +262,7 @@ fn codex_headed_app_server_and_pty_args_emit_inline_nexus_bus_and_suppress_dupli
         mcp_hub: Some(hub.clone()),
         cwd: Some(dir.path().to_path_buf()),
         env: vec![(NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone())],
+        proxy_openai_base_url: None,
     };
     let (_prog, app_server_args) = build_app_server_spawn_command(
         &opts,
@@ -890,6 +891,7 @@ fn legacy_fallback_preserved_when_mcp_hub_is_none() {
         mcp_hub: None,
         cwd: Some(cwd.clone()),
         env: Vec::new(),
+        proxy_openai_base_url: None,
     };
     let (_prog, codex_args) = build_app_server_spawn_command(
         &codex_opts,

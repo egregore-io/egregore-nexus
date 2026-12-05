@@ -96,6 +96,7 @@ async fn forwarder_emits_text_then_turn_end() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -213,6 +214,7 @@ async fn forwarder_suppresses_completed_agent_message_after_streamed_delta() {
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -352,6 +354,7 @@ async fn forwarder_preserves_native_text_item_id_across_interleaved_tool_call() 
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -480,6 +483,7 @@ async fn forwarder_publishes_tool_call_observations_once_per_item_phase() {
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");

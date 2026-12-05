@@ -286,6 +286,7 @@ pub struct UnpublishedCodexBridge {
     child_observer: Option<Arc<dyn CodexChildObserver>>,
     on_thread_discovered: Option<ThreadDiscovered>,
     runtime_store: Option<Arc<Store>>,
+    proxy_openai_base_url: Option<nexus_common::RedactedProxyUrl>,
 }
 
 impl UnpublishedCodexBridge {
@@ -373,6 +374,7 @@ struct Handle {
     server: ServerRef,
     forwarder: Option<tokio::task::JoinHandle<()>>,
     thread_id: Option<String>,
+    proxy_openai_base_url: Option<nexus_common::RedactedProxyUrl>,
     #[allow(dead_code)]
     socket: PathBuf,
 }
@@ -1244,6 +1246,8 @@ impl CodexBridge {
         let tid = options.known_thread_id.ok_or_else(|| {
             CodexRpcError::Connect("unpublished codex revive requires known_thread_id".into())
         })?;
+        super::proxy_qualify::qualify_codex_supervisor_opts(&opts)?;
+        let requested_proxy_url = opts.proxy_openai_base_url.clone();
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
         let resume_cwd = opts
             .cwd
@@ -1347,6 +1351,7 @@ impl CodexBridge {
             child_observer: self.child_observer.lock().unwrap().clone(),
             on_thread_discovered: options.on_thread_discovered,
             runtime_store: options.runtime_store,
+            proxy_openai_base_url: requested_proxy_url,
         }))
     }
 
@@ -1415,6 +1420,7 @@ impl CodexBridge {
                     server: u.server,
                     forwarder: Some(forwarder),
                     thread_id: Some(u.thread_id.clone()),
+                    proxy_openai_base_url: u.proxy_openai_base_url,
                     socket: u.socket,
                 },
             )
@@ -1483,6 +1489,8 @@ impl CodexBridge {
             BrokeredApprovals::new(approval_port).with_hook_records(hook_records.clone()),
         );
         let child_observer = self.child_observer.lock().unwrap().clone();
+        super::proxy_qualify::qualify_codex_supervisor_opts(&opts)?;
+        let requested_proxy_url = opts.proxy_openai_base_url.clone();
         let await_binding = known_thread_id.is_some();
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
         if shared_mode
@@ -1526,12 +1534,20 @@ impl CodexBridge {
                         h.identity.clone(),
                         h.server.codex_home(),
                         h.server.is_shared(),
+                        h.proxy_openai_base_url.clone(),
                     )
                 })
             }
         };
-        if let Some((sock_path, thread_id, known_pid, identity, existing_home, existing_shared)) =
-            existing_handle
+        if let Some((
+            sock_path,
+            thread_id,
+            known_pid,
+            identity,
+            existing_home,
+            existing_shared,
+            existing_proxy_url,
+        )) = existing_handle
         {
             if (shared_mode || existing_shared) && !codex_homes_match(&existing_home, &home) {
                 return Err(CodexRpcError::Connect(format!(
@@ -1555,6 +1571,11 @@ impl CodexBridge {
             }
             let desired_thread_id = known_thread_id.clone().or(thread_id);
             let bound_thread_id = self.transport.bound_thread_id(&session);
+            super::proxy_qualify::ensure_codex_loaded_thread_proxy_route_unchanged(
+                bound_thread_id.as_deref(),
+                existing_proxy_url.as_ref(),
+                requested_proxy_url.as_ref(),
+            )?;
             let needs_bind = match desired_thread_id.as_deref() {
                 Some(thread_id) => bound_thread_id.as_deref() != Some(thread_id),
                 None => bound_thread_id.is_none(),
@@ -1754,6 +1775,7 @@ impl CodexBridge {
                         server,
                         forwarder: None,
                         thread_id: None,
+                        proxy_openai_base_url: requested_proxy_url,
                         socket: sock_path.clone(),
                     },
                 );

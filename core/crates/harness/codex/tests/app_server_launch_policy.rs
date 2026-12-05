@@ -82,6 +82,7 @@ async fn launch(
                     "FAKE_CODEX_REQUEST_LOG".into(),
                     log.to_string_lossy().into_owned(),
                 )],
+                proxy_openai_base_url: None,
             },
             Arc::new(NullSink),
             BridgeLaunchOptions {
@@ -224,6 +225,7 @@ async fn unsupported_selected_policy_refuses_the_launch_before_any_thread() {
                     "FAKE_CODEX_REQUEST_LOG".into(),
                     log.to_string_lossy().into_owned(),
                 )],
+                proxy_openai_base_url: None,
             },
             Arc::new(NullSink),
             BridgeLaunchOptions {

@@ -19,7 +19,8 @@ fn sample_opts(session_dir: PathBuf) -> SupervisorOpts {
         mcp_hub: None,
         cwd: None,
         env: vec![("CUSTOM_CODEX_FLAG".into(), "1".into())],
-    }
+    },
+    proxy_openai_base_url: None,
 }
 
 #[test]

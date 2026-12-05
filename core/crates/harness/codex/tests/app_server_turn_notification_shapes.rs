@@ -102,6 +102,7 @@ async fn assert_native_ingress_before_blocked_projection(
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script.to_string())],
+        proxy_openai_base_url: None,
     })
     .await
     .unwrap();
@@ -213,6 +214,7 @@ async fn assert_completion_authority_before_projection(with_text: bool) {
             "FAKE_CODEX_SCRIPT".into(),
             serde_json::to_string(&script).unwrap(),
         )],
+        proxy_openai_base_url: None,
     })
     .await
     .unwrap();
@@ -322,6 +324,7 @@ async fn assert_completion_observed(tag: &str, completed_params: serde_json::Val
         mcp_hub: None,
         cwd: None,
         env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");

@@ -961,6 +961,7 @@ async fn actual_codex_callback_cannot_rewind_replacement_resume_authority() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     };
     bridge
         .launch_with_options(

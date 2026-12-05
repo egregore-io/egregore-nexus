@@ -9,6 +9,7 @@
 pub mod harness;
 pub mod headed;
 pub mod native;
+pub mod proxy_qualify;
 pub mod skill;
 pub mod storage;
 
@@ -23,6 +24,10 @@ pub use harness::{
 pub use headed::{
     headed_cli_args, headed_cli_args_with_identity, headed_cli_args_with_mcp_hub, headed_pty_args,
     headed_pty_args_with_identity, headed_pty_args_with_mcp_hub, mcp_hub_config_json,
+};
+pub use proxy_qualify::{
+    apply_claude_proxy_env, qualify_claude_proxy_launch, ClaudeProxyLaunchContext,
+    ClaudeProxyQualification, ClaudeProxyQualificationError, ANTHROPIC_BASE_URL_ENV,
 };
 
 use std::sync::Arc;

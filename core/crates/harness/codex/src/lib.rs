@@ -42,6 +42,11 @@ pub use app_server::jsonrpc::{CodexRpcError, JsonRpc, Notification};
 pub use app_server::policy::CodexPolicy;
 pub use app_server::questions::{CodexQuestionConfig, QuestionPort};
 pub use app_server::protocol::ThreadLaunchConfig;
+pub use app_server::proxy_qualify::{
+    ensure_codex_loaded_thread_proxy_route_unchanged, qualify_codex_proxy_launch,
+    qualify_codex_supervisor_opts, CodexLoadedThreadProxyGuard, CodexProxyLaunchMode,
+    CodexProxyQualificationError,
+};
 pub use app_server::supervisor::{
     codex_mcp_hub_config_overrides, is_shared_app_server_dir, is_shared_app_server_socket, AppServerDeathWitness,
     AppServerPidFile, BusMcp, CodexAppServer, RecordedProcessStatus, SocketProbeState,

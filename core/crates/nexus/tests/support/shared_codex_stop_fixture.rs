@@ -161,6 +161,7 @@ impl SharedCodexStopFixture {
                         bus_mcp: None,
                         cwd: Some(cwd),
                         env: env.clone(),
+                        proxy_openai_base_url: None,
                     },
                     Arc::new(Sink),
                     BridgeLaunchOptions {

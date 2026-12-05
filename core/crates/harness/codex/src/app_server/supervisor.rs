@@ -1172,6 +1172,9 @@ pub struct SupervisorOpts {
     /// Optional scoped MCP Hub launch config replacing stdio `nexus-bus` with the HTTP hub entry
     /// using `bearer_token_env_var="NEXUS_MCP_TOKEN"` and launch-local duplicate suppression.
     pub mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+    /// Optional Nexus Proxy `openai_base_url` injected strictly via private `ThreadLaunchConfig.config`
+    /// on `thread/start` and cold `thread/resume` (redacted in `Debug`, never in `-c` argv or `CODEX_CONFIG`).
+    pub proxy_openai_base_url: Option<nexus_common::RedactedProxyUrl>,
     /// Working directory for the app-server subprocess. This is the operator's launch cwd, so
     /// Codex-created threads and tool calls see the same project as the attached TUI.
     pub cwd: Option<PathBuf>,
@@ -1392,6 +1395,7 @@ impl CodexAppServer {
                 "a scoped MCP Hub token requires a dedicated Codex app-server".into(),
             ));
         }
+        super::proxy_qualify::qualify_codex_supervisor_opts(&opts)?;
         // 1. Prepare the machine-owned CODEX_HOME directory. An inherited Nexus session home is
         // legacy runtime state, not machine authority, so the resolver falls back to HOME/.codex.
         let codex_home = match opts.codex_home.clone() {
@@ -2584,6 +2588,13 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
             serde_json::Value::Object(trust),
         );
         config.insert("projects".into(), serde_json::Value::Object(projects));
+    }
+
+    if let Some(proxy_url) = opts.proxy_openai_base_url.as_ref() {
+        config.insert(
+            "openai_base_url".into(),
+            serde_json::Value::String(proxy_url.expose_url().to_string()),
+        );
     }
 
     ThreadLaunchConfig {

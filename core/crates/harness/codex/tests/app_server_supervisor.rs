@@ -108,6 +108,7 @@ async fn dropping_supervisor_reaps_owned_app_server_process_group() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");
@@ -166,6 +167,7 @@ async fn start_waits_until_initialize_round_trips() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     };
 
     let srv = CodexAppServer::start(opts)
@@ -235,6 +237,7 @@ async fn start_adopts_existing_app_server_socket_without_owning_process() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     };
 
     let owner = CodexAppServer::start(opts.clone())
@@ -270,6 +273,7 @@ async fn start_runs_app_server_in_requested_cwd() {
             "FAKE_CODEX_CWD_PROBE".to_string(),
             probe.to_string_lossy().into_owned(),
         )],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("start with cwd");
@@ -299,6 +303,7 @@ async fn start_with_existing_codex_home_does_not_rewrite_user_config() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("start with external codex home");
@@ -469,6 +474,7 @@ fn scoped_detach_survives_drop_while_adopted_shutdown_is_nondestructive_and_term
                 ("NEXUS_SESSION_ID".to_string(), "s_scoped_1".to_string()),
                 ("NEXUS_NAME".to_string(), "codex-test".to_string()),
             ],
+            proxy_openai_base_url: None,
         };
 
         let mut srv = CodexAppServer::start(opts.clone())
@@ -552,6 +558,7 @@ async fn non_scoped_app_server_refuses_detach_and_kills_on_drop() {
         bus_mcp: None,
         cwd: None,
         env: vec![("NEXUS_NO_SYSTEMD_SCOPE".to_string(), "true".to_string())],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("start non-scoped app-server");
@@ -734,6 +741,7 @@ async fn adopted_handle_retirement_never_removes_replacement_server_endpoints() 
         bus_mcp: None,
         cwd: None,
         env: vec![("NEXUS_NO_SYSTEMD_SCOPE".to_string(), "1".to_string())],
+        proxy_openai_base_url: None,
     };
 
     // Start server A, adopt it via a separate handle, then kill server A directly.
@@ -850,6 +858,7 @@ fn adopted_handle_ignores_unattested_scope_unit_and_never_invokes_systemctl() {
             bus_mcp: None,
             cwd: None,
             env: vec![("NEXUS_NO_SYSTEMD_SCOPE".to_string(), "1".to_string())],
+            proxy_openai_base_url: None,
         };
         let mut srv = CodexAppServer::start(opts.clone()).await.unwrap();
         let ledger = srv.process_ledger().unwrap();
@@ -1098,6 +1107,7 @@ fn hanging_systemctl_stop_and_drop_are_bounded_and_reap_children() {
             bus_mcp: None,
             cwd: None,
             env: vec![("NEXUS_SESSION_ID".to_string(), "s_drop".to_string())],
+            proxy_openai_base_url: None,
         })
         .await
         .unwrap();
@@ -1166,6 +1176,7 @@ async fn supervision_liveness_reports_zombie_adopted_handle_as_dead() {
         bus_mcp: None,
         cwd: None,
         env: vec![("NEXUS_NO_SYSTEMD_SCOPE".to_string(), "1".to_string())],
+        proxy_openai_base_url: None,
     };
     let adopted = CodexAppServer::adopt_existing_only(&opts)
         .await

@@ -54,6 +54,7 @@ async fn turn_start_streams_a_delta_then_turn_end() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");

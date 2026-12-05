@@ -28,6 +28,7 @@ pub mod metadata;
 pub mod native_thread_bindings;
 pub mod notifications;
 pub mod producer_identities;
+pub mod proxy_state;
 pub mod routing_threads;
 pub mod sessions;
 pub mod sources;
@@ -59,8 +60,8 @@ pub use command_queue::{CommandQueue, CommandQueueEventsPage, CommandQueueMutati
 pub use daemon_state::{
     DaemonState, HarnessDesiredState, HarnessSupervision, OperatorStoppedEntry,
     StartupReviveCandidate, StartupReviveCandidateState, StartupReviveNoticeStatus,
-    StartupReviveOperatorStopped, StartupReviveState, STARTUP_REVIVE_OPERATOR_STOPPED_KEY,
-    STARTUP_REVIVE_STATE_KEY,
+    StartupReviveOperatorStopped, StartupReviveState, CORE_EPOCH_KEY,
+    STARTUP_REVIVE_OPERATOR_STOPPED_KEY, STARTUP_REVIVE_STATE_KEY,
 };
 pub use delivery_obligations::{DeliveryObligationRow, DeliveryObligations, NewDeliveryObligation};
 pub use developer_events::{
@@ -89,6 +90,14 @@ pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
 pub use notifications::Notifications;
 pub use producer_identities::{
     ProducerIdentities, ProducerIdentityRow, DEFAULT_PENDING_PRODUCER_IDENTITIES_PER_RUNTIME,
+};
+pub use proxy_state::{
+    ControlClaim, FirstRequestWitnessState, LeaseState, LeaseStatus, NewProxyGrant,
+    ProxyAdmissionStatus, ProxyGrantRecord, ProxyGrantStatus, ProxyLedgerLimits,
+    ProxyRouteBinding, ProxyState, RebindProxyBinding, ReservationState, ReserveProxyBinding,
+    DEFAULT_FIRST_REQUEST_WITNESS_DEADLINE_MS, DEFAULT_MAX_PROXY_BINDINGS,
+    DEFAULT_MAX_PROXY_GRANTS, DEFAULT_PROXY_LEASE_TTL_MS, PROXY_BINDINGS_STATE_KEY,
+    PROXY_GRANTS_STATE_KEY,
 };
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
 pub use sessions::{NewSession, Sessions};

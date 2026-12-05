@@ -179,6 +179,7 @@ async fn a_child_on_the_parents_turn_id_never_touches_the_bound_ingress_tracker(
                 release.to_string_lossy().into_owned(),
             ),
         ],
+        proxy_openai_base_url: None,
     })
     .await
     .expect("fake app-server should start");

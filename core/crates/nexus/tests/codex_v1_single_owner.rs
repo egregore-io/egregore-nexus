@@ -402,6 +402,7 @@ fn codex_v1_live_viewer_with_live_upstream_adopts_both_without_spawning_second_h
             mcp_hub: None,
             cwd: Some(work.clone()),
             env: Vec::new(),
+            proxy_openai_base_url: None,
         })
         .await
         .expect("start live fake upstream codex app-server");
@@ -868,6 +869,7 @@ fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
             mcp_hub: None,
             cwd: Some(work.clone()),
             env: Vec::new(),
+            proxy_openai_base_url: None,
         })
         .await
         .expect("start live fake upstream codex app-server");
@@ -911,6 +913,7 @@ fn codex_adopt_only_refuses_to_fork_when_upstream_disappears_after_probe() {
             mcp_hub: None,
             cwd: Some(work.clone()),
             env: Vec::new(),
+            proxy_openai_base_url: None,
         };
         assert!(
             CodexAppServer::adopt_existing_only(&opts)
@@ -1041,6 +1044,7 @@ fn boot_codex_adoption_fences_stop_competing_binding_and_shutdown_races() {
             mcp_hub: None,
             cwd: Some(work.clone()),
             env: Vec::new(),
+            proxy_openai_base_url: None,
         })
         .await
         .expect("start live fake upstream codex app-server");

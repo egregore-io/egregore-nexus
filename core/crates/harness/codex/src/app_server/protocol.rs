@@ -48,6 +48,8 @@
 // InitializeParams (ClientRequest.json line 1271):
 //   required: ["clientInfo"] where clientInfo: { name, version }
 
+use std::fmt;
+
 use serde_json::{json, Value};
 
 use super::policy::CodexPolicy;
@@ -119,7 +121,7 @@ pub fn initialize_params(client_name: &str) -> Value {
 /// When multiple Codex sessions share one daemon-managed `codex app-server`, per-agent identity,
 /// model, `nexus-bus` MCP server, shell environment, and project trust MUST live on the thread
 /// request rather than the shared app-server process argv or environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ThreadLaunchConfig {
     /// Optional per-thread model override (`ThreadStartParams.model` / `ThreadResumeParams.model`).
     pub model: Option<String>,
@@ -127,6 +129,26 @@ pub struct ThreadLaunchConfig {
     pub developer_instructions: Option<String>,
     /// Optional per-thread `config` object (`mcp_servers`, `shell_environment_policy`, `projects`).
     pub config: Option<serde_json::Map<String, Value>>,
+}
+
+impl fmt::Debug for ThreadLaunchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_config = self.config.as_ref().map(|map| {
+            let mut copy = map.clone();
+            if copy.contains_key("openai_base_url") {
+                copy.insert(
+                    "openai_base_url".to_string(),
+                    Value::String("[REDACTED]".to_string()),
+                );
+            }
+            copy
+        });
+        f.debug_struct("ThreadLaunchConfig")
+            .field("model", &self.model)
+            .field("developer_instructions", &self.developer_instructions)
+            .field("config", &redacted_config)
+            .finish()
+    }
 }
 
 /// Build params for `thread/start` for an autonomous (no explicit user policy) launch.

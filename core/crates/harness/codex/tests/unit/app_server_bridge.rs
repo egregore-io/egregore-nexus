@@ -211,6 +211,7 @@ async fn codex_app_server_start_fails_fast_when_child_exits() {
         mcp_hub: None,
         cwd: None,
         env: Vec::new(),
+        proxy_openai_base_url: None,
     })
     .await
     .err()

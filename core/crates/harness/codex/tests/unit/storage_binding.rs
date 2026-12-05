@@ -104,6 +104,7 @@ async fn deferred_callback_write_finishes_before_replacement_publication() {
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     };
     bridge
         .launch_with_options(
@@ -211,6 +212,7 @@ async fn sidecar_write_already_inside_helper_finishes_before_replacement_publica
         mcp_hub: None,
         cwd: None,
         env: vec![],
+        proxy_openai_base_url: None,
     };
     let old = tokio::spawn({
         let bridge = bridge.clone();

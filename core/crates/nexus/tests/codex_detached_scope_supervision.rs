@@ -950,6 +950,7 @@ fn stop_verified_stale_v2_mux_owner_aborts_fail_closed_when_upstream_recovers_be
             bus_mcp: None,
             cwd: Some(work),
             env: vec![(NO_SYSTEMD_SCOPE_ENV.to_string(), "1".to_string())],
+            proxy_openai_base_url: None,
         })
         .await
         .expect("start recovered upstream");
@@ -1516,6 +1517,7 @@ fn stop_verified_stale_v2_mux_owner_vetoes_kill_when_upstream_recovers_during_ha
                             bus_mcp: None,
                             cwd: Some(work.clone()),
                             env: vec![(NO_SYSTEMD_SCOPE_ENV.to_string(), "1".to_string())],
+                            proxy_openai_base_url: None,
                         })
                         .await
                         .expect("start recovered upstream during held handshake");

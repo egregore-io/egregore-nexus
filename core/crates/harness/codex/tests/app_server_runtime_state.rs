@@ -74,6 +74,7 @@ async fn bridge_launch_persists_runtime_state_and_rollout_discovery_updates_thre
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(Sink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -138,6 +139,7 @@ async fn bridge_launch_persists_explicit_machine_home_without_session_copy() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(Sink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -183,6 +185,7 @@ async fn bridge_adoption_updates_runtime_state_as_adopted_without_owner_pid() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(Sink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -205,6 +208,7 @@ async fn bridge_adoption_updates_runtime_state_as_adopted_without_owner_pid() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(Sink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -249,6 +253,7 @@ async fn forced_fresh_bridge_launch_does_not_adopt_stale_app_server_socket() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(Sink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
@@ -279,6 +284,7 @@ async fn forced_fresh_bridge_launch_does_not_adopt_stale_app_server_socket() {
                 mcp_hub: None,
                 cwd: None,
                 env: vec![],
+                proxy_openai_base_url: None,
             },
             Arc::new(Sink) as Arc<dyn EventSink>,
             BridgeLaunchOptions {
