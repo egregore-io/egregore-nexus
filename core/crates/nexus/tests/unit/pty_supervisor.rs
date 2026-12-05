@@ -21,6 +21,8 @@ mod t539_delivery;
 mod t539_harnesses;
 #[path = "t1021_interrupted_prompt.rs"]
 mod t1021_interrupted_prompt;
+#[path = "t1030_paste_pileup.rs"]
+mod t1030_paste_pileup;
 
 #[cfg(unix)]
 #[path = "opencode_revival.rs"]

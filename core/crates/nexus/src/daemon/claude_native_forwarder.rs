@@ -113,6 +113,7 @@ use tests::{
 use crate::daemon::interrupted_prompt::{
     DeliveredPromptOrigin, InterruptedPromptTracker, OperatorAcceptance,
 };
+use crate::daemon::unsubmitted_paste::UnsubmittedPasteTracker;
 use super::native_model_state::{
     observe_native_turn_records, ClaudeModelReporter, ClaudeTurnAncestry, ModelCatalogCache,
     ModelSourceState, TurnAncestryView,
@@ -173,6 +174,7 @@ pub struct ClaudeTurnCompletion {
     pub(super) probe_context: Mutex<ClaudeProbeContext>,
     /// Optional persistence callback invoked once when a model/effort switch is confirmed.
     persist_model_effort: Mutex<Option<Arc<dyn Fn(String, Option<String>) + Send + Sync>>>,
+    pub(super) unsubmitted_paste: Mutex<UnsubmittedPasteTracker>,
 }
 
 #[derive(Clone)]
@@ -580,6 +582,7 @@ impl ClaudeTurnCompletion {
             model_catalog: tokio::sync::Mutex::new(ModelCatalogCache::default()),
             probe_context: Mutex::new(ClaudeProbeContext::default()),
             persist_model_effort: Mutex::new(None),
+            unsubmitted_paste: Mutex::new(UnsubmittedPasteTracker::default()),
         }
     }
 

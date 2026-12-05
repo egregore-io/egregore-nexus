@@ -673,7 +673,7 @@ fn t242_r4_sgr_color_save_restore_wide_history_and_literal_block_controls() {
     let alt_restore_dim = concat!(
         "\x1b[2J\x1b[H────────────────────\r\n> ",
         "\x1b[2m\x1b[?1049h\x1b[0malt bright\x1b[?1049l",
-        "dim placeholder\x1b[0m\r\n────────────────────\r\nFRAME_DONE"
+        "Ask anything...\x1b[0m\r\n────────────────────\r\nFRAME_DONE"
     );
     let (full, non_dim) =
         nexus_pty::screen_model::draft_panes_from_ansi(alt_restore_dim.as_bytes(), 80, 24);
@@ -687,7 +687,7 @@ fn t242_r4_sgr_color_save_restore_wide_history_and_literal_block_controls() {
     let decsc_restore_dim = concat!(
         "\x1b[2J\x1b[H────────────────────\r\n> ",
         "\x1b[2m\x1b7\x1b[0m\x1b8",
-        "dim placeholder\x1b[0m\r\n────────────────────\r\nFRAME_DONE"
+        "Ask anything...\x1b[0m\r\n────────────────────\r\nFRAME_DONE"
     );
     let (full, non_dim) =
         nexus_pty::screen_model::draft_panes_from_ansi(decsc_restore_dim.as_bytes(), 80, 24);

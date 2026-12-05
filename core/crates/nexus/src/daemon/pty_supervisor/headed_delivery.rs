@@ -455,6 +455,42 @@ async fn deliver_headed_prompt_inner(
             writable_composer(target, timing).await?;
         match content {
             ComposerContent::Empty => break (key_mark, expected_mux_viewer_seq, None),
+            ComposerContent::OwnedUnsubmittedPaste {
+                written_text,
+                lines,
+                key_seq,
+            } => {
+                if interrupted_cleanup_passes >= 8 {
+                    return Err(headed_pre_entry_deferred_error(format!(
+                        "{} unsubmitted paste cleanup exceeded bounded passes; holding delivery",
+                        target.label
+                    )));
+                }
+                interrupted_cleanup_passes += 1;
+                super::wait_daemon_keys_quiet(target.terminal).await;
+                let clear = clear_composer_attempt_tracked(
+                    target,
+                    key_mark,
+                    expected_mux_viewer_seq,
+                    timing,
+                    lines,
+                    Some(&written_text),
+                    None,
+                )
+                .await;
+                if clear != ClearComposerOutcome::Cleared
+                    || composer_state(target) != ComposerDraftState::Empty
+                {
+                    return Err(headed_pre_entry_deferred_error(format!(
+                        "{} could not clear leftover unsubmitted paste; holding delivery without pasting",
+                        target.label
+                    )));
+                }
+                target
+                    .owner
+                    .retire_unsubmitted_paste_if_painted_and_matches(&written_text, key_seq);
+                continue;
+            }
             ComposerContent::HumanDraft(draft) => {
                 super::wait_daemon_keys_quiet(target.terminal).await;
                 let clear = clear_composer_attempt(
@@ -587,6 +623,7 @@ async fn deliver_headed_prompt_inner(
     super::wait_daemon_keys_quiet(target.terminal).await;
     let mut pre_enter_gate: Option<nexus_pty::PreEnterPasteGuard> = None;
     let mut staged_gate: Option<nexus_pty::PreEnterPasteGuard> = None;
+    let mut staged_key_seq: Option<u64> = None;
     let pasted = owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
         if target.owner.question_open() {
             return Err(headed_pre_entry_deferred_error(WAITING_ON_A_QUESTION));
@@ -608,6 +645,11 @@ async fn deliver_headed_prompt_inner(
         target
             .owner
             .paste_awaits_enter(&written, Arc::new(move || keys() != key_mark));
+        let paste_key_seq = target.terminal.key_seq();
+        target
+            .owner
+            .record_unsubmitted_paste(&written, paste_key_seq, true);
+        staged_key_seq = Some(paste_key_seq);
         staged_gate = gate;
         Ok(FencedWriteAction::Bytes {
             bytes: paste.clone(),
@@ -631,6 +673,11 @@ async fn deliver_headed_prompt_inner(
             | nexus_pty::PtyError::FencedWriteRejected(_)),
         ))) => {
             // Host rejected the paste before writing any bytes to the PTY: strictly pre-entry.
+            if let Some(seq) = staged_key_seq {
+                target
+                    .owner
+                    .retire_unsubmitted_paste_pre_entry_rejected(&written, seq);
+            }
             drop(staged_gate);
             Err(headed_pre_entry_deferred_error(format!(
                 "composer ownership changed before the paste ({err})"
@@ -700,7 +747,15 @@ async fn deliver_headed_prompt_inner(
                 }
                 drop(gate);
             }
-            remove_own_paste(target, key_mark, expected_mux_viewer_seq, timing, &written).await;
+            remove_own_paste_with_paint_wait(
+                target,
+                key_mark,
+                expected_mux_viewer_seq,
+                timing,
+                &written,
+                true,
+            )
+            .await;
         } else {
             drop(pre_enter_gate);
         }
@@ -840,6 +895,11 @@ pub(super) async fn ensure_main_conversation_view(
 enum ComposerContent {
     Empty,
     HumanDraft(String),
+    OwnedUnsubmittedPaste {
+        written_text: String,
+        lines: usize,
+        key_seq: u64,
+    },
     Interrupted {
         matched: InterruptedPromptMatch,
         lines: usize,
@@ -937,7 +997,33 @@ async fn writable_composer(
             if target.strategy.prompt_rendered(&full) {
                 match composer_state(target) {
                     ComposerDraftState::Empty => {
-                        return Ok((key_mark, expected_mux_viewer_seq, ComposerContent::Empty));
+                        if let Some((owned_written, late_paint_possible)) =
+                            target.owner.unsubmitted_paste_at_key_seq(key_seq)
+                        {
+                            if late_paint_possible {
+                                target.terminal.set_waiting_delivery_notice(Some(
+                                    "bus message waiting: checking for late paste paint".into(),
+                                ));
+                                waiting = format!(
+                                    "{} held while checking for late paste paint",
+                                    target.label
+                                );
+                            } else {
+                                target
+                                    .owner
+                                    .retire_unsubmitted_paste_if_painted_and_matches(
+                                        &owned_written,
+                                        key_seq,
+                                    );
+                                return Ok((
+                                    key_mark,
+                                    expected_mux_viewer_seq,
+                                    ComposerContent::Empty,
+                                ));
+                            }
+                        } else {
+                            return Ok((key_mark, expected_mux_viewer_seq, ComposerContent::Empty));
+                        }
                     }
                     ComposerDraftState::Readable(draft) => {
                         let active_obligation = active_redelivery_obligation();
@@ -957,6 +1043,26 @@ async fn writable_composer(
                                 key_mark,
                                 expected_mux_viewer_seq,
                                 ComposerContent::Interrupted { matched, lines },
+                            ));
+                        }
+                        if let Some(written_text) =
+                            target.owner.match_unsubmitted_readable(&draft, key_seq)
+                        {
+                            if target.terminal.key_seq() != key_seq
+                                || last_key(target.terminal) != key_mark
+                            {
+                                tokio::time::sleep(timing.poll).await;
+                                continue;
+                            }
+                            let lines = draft.lines().count().max(1);
+                            return Ok((
+                                key_mark,
+                                expected_mux_viewer_seq,
+                                ComposerContent::OwnedUnsubmittedPaste {
+                                    written_text,
+                                    lines,
+                                    key_seq,
+                                },
                             ));
                         }
                         if target.terminal.key_seq() != key_seq {
@@ -987,6 +1093,41 @@ async fn writable_composer(
                                     expected_mux_viewer_seq,
                                     ComposerContent::Interrupted { matched, lines: 1 },
                                 ));
+                            }
+                        }
+                        if let Some((owned_written, _)) =
+                            target.owner.unsubmitted_paste_at_key_seq(key_seq)
+                        {
+                            let is_placeholder =
+                                target.strategy.is_sole_paste_placeholder(&full, &non_dim)
+                                    || target.strategy.has_collapsed_paste_marker(&full, &non_dim);
+                            let holds_paste =
+                                target.strategy.composer_holds_paste(&full, &owned_written);
+                            if is_placeholder || holds_paste {
+                                if target.terminal.key_seq() != key_seq
+                                    || last_key(target.terminal) != key_mark
+                                {
+                                    tokio::time::sleep(timing.poll).await;
+                                    continue;
+                                }
+                                if let Some(written_text) =
+                                    target.owner.match_unsubmitted_placeholder(key_seq)
+                                {
+                                    let lines = if is_placeholder {
+                                        1
+                                    } else {
+                                        written_text.lines().count().max(1)
+                                    };
+                                    return Ok((
+                                        key_mark,
+                                        expected_mux_viewer_seq,
+                                        ComposerContent::OwnedUnsubmittedPaste {
+                                            written_text,
+                                            lines,
+                                            key_seq,
+                                        },
+                                    ));
+                                }
                             }
                         }
                         target.terminal.set_waiting_delivery_notice(Some(format!(
@@ -1202,6 +1343,9 @@ async fn submit_paste(
                 // Answered from the keyboard; the composer still shows exactly our paste.
                 key_mark = last_key(target.terminal);
                 expected_mux_viewer_seq = target.terminal.human_input_snapshot().mux_viewer_seq;
+                target
+                    .owner
+                    .record_unsubmitted_paste(written, target.terminal.key_seq(), false);
                 if enters == 0 {
                     // The keys answered the dialog, not our paste: from this mark on, again no
                     // receipt binds before our own Enter (an identical submit under way is still
@@ -1236,6 +1380,9 @@ async fn submit_paste(
         let accepted = (evidence.accepted)();
         if enters > 0 && !accepted {
             if ink == ComposerInk::Empty && queue_grew(target, evidence, written, queued_before) {
+                if composer_state(target) == ComposerDraftState::Empty {
+                    target.owner.retire_unsubmitted_paste_on_accepted(written);
+                }
                 return (
                     Ok(Delivered::Queued),
                     key_mark,
@@ -1258,12 +1405,20 @@ async fn submit_paste(
         match ink {
             ComposerInk::Ink => {
                 crate::daemon::prompt_timing::record_composer_verified();
+                if last_key(target.terminal) == key_mark {
+                    target
+                        .owner
+                        .mark_unsubmitted_paste_painted(written, target.terminal.key_seq());
+                }
                 // A receipt binds to this input only after our first Enter (see
                 // `HeadedTurnState::paste_awaits_enter`); one after it is ours even if the screen
                 // still paints the text.
                 if accepted && enters > 0 {
                     drop(pre_enter_gate);
                     wait_briefly_for_post_accept_clear(target, key_mark, written).await;
+                    if composer_state(target) == ComposerDraftState::Empty {
+                        target.owner.retire_unsubmitted_paste_on_accepted(written);
+                    }
                     return (
                         Ok(Delivered::Accepted),
                         key_mark,
@@ -1403,6 +1558,9 @@ async fn submit_paste(
             }
             ComposerInk::Empty => {
                 if queue_grew(target, evidence, written, queued_before) {
+                    if composer_state(target) == ComposerDraftState::Empty {
+                        target.owner.retire_unsubmitted_paste_on_accepted(written);
+                    }
                     return (
                         Ok(Delivered::Queued),
                         key_mark,
@@ -1411,6 +1569,9 @@ async fn submit_paste(
                     );
                 }
                 if accepted {
+                    if composer_state(target) == ComposerDraftState::Empty {
+                        target.owner.retire_unsubmitted_paste_on_accepted(written);
+                    }
                     return (
                         Ok(Delivered::Accepted),
                         key_mark,
@@ -1440,6 +1601,13 @@ async fn submit_paste(
             ComposerInk::Hidden | ComposerInk::Unclear => {
                 if enters > 0 && accepted {
                     // Our Enter was taken (a tool permission may already cover the composer).
+                    if composer_state(target) == ComposerDraftState::Empty {
+                        target.owner.retire_unsubmitted_paste_on_accepted(written);
+                    } else {
+                        target
+                            .owner
+                            .mark_unsubmitted_paste_painted(written, target.terminal.key_seq());
+                    }
                     return (
                         Ok(Delivered::Accepted),
                         key_mark,
@@ -2019,6 +2187,15 @@ async fn clear_composer_attempt(
     .await
 }
 
+fn composer_progress_metrics(target: &DeliveryTarget<'_>) -> Option<(usize, usize)> {
+    let (full, _) = target.terminal.composer_panes_for_input(target.strategy)?;
+    target.strategy.composer_content_metrics(&full)
+}
+
+fn composer_cleared_and_empty(target: &DeliveryTarget<'_>, owned_paste: Option<&str>) -> bool {
+    composer_cleared(target, owned_paste) && composer_state(target) == ComposerDraftState::Empty
+}
+
 async fn clear_composer_attempt_tracked(
     target: &DeliveryTarget<'_>,
     key_mark: Option<Instant>,
@@ -2028,15 +2205,36 @@ async fn clear_composer_attempt_tracked(
     owned_paste: Option<&str>,
     on_destructive_write: Option<&(dyn Fn() + Sync)>,
 ) -> ClearComposerOutcome {
-    let max_steps = (lines.max(1) * 3).max(6);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let max_steps = (lines.max(1) * 4).max(12);
+    let mut stall_deadline = Instant::now() + Duration::from_secs(2);
+    let hard_deadline = Instant::now()
+        + Duration::from_secs(15)
+            .max(Duration::from_millis(
+                (lines.max(1) as u64).saturating_mul(500),
+            ))
+            .min(Duration::from_secs(30));
+    let mut best_metrics = composer_progress_metrics(target);
+    let mut update_progress = |stall_deadline: &mut Instant| {
+        if let Some((cur_lines, cur_chars)) = composer_progress_metrics(target) {
+            let shrunk = best_metrics.is_none_or(|(prev_lines, prev_chars)| {
+                cur_lines < prev_lines || cur_chars < prev_chars
+            });
+            if shrunk {
+                best_metrics = Some((cur_lines, cur_chars));
+                *stall_deadline = Instant::now() + Duration::from_secs(2);
+            }
+        }
+    };
     let mut write_attempted = false;
-    let mut key = async |bytes: &'static [u8]| {
-        matches!(
-            owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
+    let mut key = async |bytes: &'static [u8]| -> bool {
+        let retry_deadline =
+            hard_deadline.min(Instant::now() + timing.paste_settle.max(Duration::from_millis(500)));
+        loop {
+            let mut admitted = false;
+            let outcome = owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
                 // The local fence has admitted this write. A failed enqueue or
                 // acknowledgement cannot prove that the editor stayed intact.
-                write_attempted = true;
+                admitted = true;
                 if bytes != [0x01] {
                     if let Some(cb) = on_destructive_write {
                         cb();
@@ -2047,12 +2245,35 @@ async fn clear_composer_attempt_tracked(
                     value: (),
                 })
             })
-            .await,
-            Some(Ok(()))
-        )
+            .await;
+            write_attempted |= admitted;
+            match outcome {
+                Some(Ok(())) => return true,
+                Some(Err(_)) => return false,
+                None => {
+                    if !target.owner.is_current()
+                        || last_key(target.terminal) != key_mark
+                        || target.terminal.human_input_snapshot().mux_viewer_seq
+                            != expected_mux_viewer_seq
+                        || target.owner.question_open()
+                        || dialog_open(target).is_some()
+                        || operator_action_open(target).is_some()
+                        || Instant::now() >= retry_deadline
+                    {
+                        return false;
+                    }
+                    let wait = target
+                        .terminal
+                        .daemon_keys_quiet_remaining()
+                        .unwrap_or(timing.poll)
+                        .min(Duration::from_millis(100));
+                    tokio::time::sleep(wait.max(Duration::from_millis(1))).await;
+                }
+            }
+        }
     };
     for _ in 0..max_steps {
-        if composer_cleared(target, owned_paste) {
+        if composer_cleared_and_empty(target, owned_paste) {
             return ClearComposerOutcome::Cleared;
         }
         if !key(&[0x01]).await {
@@ -2063,18 +2284,20 @@ async fn clear_composer_attempt_tracked(
             return ClearComposerOutcome::failed(write_attempted);
         }
         tokio::time::sleep(timing.poll).await;
-        if composer_cleared(target, owned_paste) {
+        if composer_cleared_and_empty(target, owned_paste) {
             return ClearComposerOutcome::Cleared;
         }
         if !key(&[0x15]).await || !key(&[0x7f]).await {
             return ClearComposerOutcome::failed(write_attempted);
         }
-        if Instant::now() >= deadline {
+        update_progress(&mut stall_deadline);
+        let now = Instant::now();
+        if now >= stall_deadline || now >= hard_deadline {
             break;
         }
         tokio::time::sleep(timing.poll).await;
     }
-    if composer_cleared(target, owned_paste) {
+    if composer_cleared_and_empty(target, owned_paste) {
         ClearComposerOutcome::Cleared
     } else {
         ClearComposerOutcome::failed(write_attempted)
@@ -2090,10 +2313,63 @@ async fn remove_own_paste(
     timing: DeliveryTiming,
     written: &str,
 ) -> bool {
+    remove_own_paste_with_paint_wait(
+        target,
+        key_mark,
+        expected_mux_viewer_seq,
+        timing,
+        written,
+        false,
+    )
+    .await
+}
+
+async fn remove_own_paste_with_paint_wait(
+    target: &DeliveryTarget<'_>,
+    key_mark: Option<Instant>,
+    expected_mux_viewer_seq: u64,
+    timing: DeliveryTiming,
+    written: &str,
+    wait_for_paint: bool,
+) -> bool {
+    if wait_for_paint && composer_ink_for_paste(target, written) == ComposerInk::Empty {
+        let paint_wait = timing
+            .paste_settle
+            .max(Duration::from_millis(350))
+            .min(Duration::from_millis(500));
+        let paint_deadline = Instant::now() + paint_wait;
+        while Instant::now() < paint_deadline {
+            if !target.owner.is_current()
+                || !target.input.is_alive()
+                || last_key(target.terminal) != key_mark
+                || dialog_open(target).is_some()
+                || target.owner.question_open()
+                || composer_ink_for_paste(target, written) != ComposerInk::Empty
+            {
+                break;
+            }
+            tokio::time::sleep(timing.poll).await;
+        }
+    }
     match composer_ink_for_paste(target, written) {
-        ComposerInk::Empty => true,
+        ComposerInk::Empty => {
+            let key_seq = target.terminal.key_seq();
+            let still_late_paint = target
+                .owner
+                .unsubmitted_paste_at_key_seq(key_seq)
+                .is_some_and(|(_, late)| late);
+            if !still_late_paint && composer_state(target) == ComposerDraftState::Empty {
+                target.owner.retire_unsubmitted_paste_if_painted(key_seq);
+                true
+            } else {
+                wait_for_paint
+            }
+        }
         ComposerInk::Ink if last_key(target.terminal) == key_mark => {
-            clear_composer(
+            target
+                .owner
+                .mark_unsubmitted_paste_painted(written, target.terminal.key_seq());
+            let cleared = clear_composer(
                 target,
                 key_mark,
                 expected_mux_viewer_seq,
@@ -2101,7 +2377,15 @@ async fn remove_own_paste(
                 written.lines().count(),
                 Some(written),
             )
-            .await
+            .await;
+            if cleared && composer_state(target) == ComposerDraftState::Empty {
+                target
+                    .owner
+                    .retire_unsubmitted_paste_if_painted(target.terminal.key_seq());
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     }

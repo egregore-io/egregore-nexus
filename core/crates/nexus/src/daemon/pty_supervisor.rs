@@ -696,6 +696,31 @@ pub(super) trait HeadedTurnState: Send + Sync {
     /// Our first Enter for the paste of `written` is about to be written: from here on a receipt
     /// recorded after this moment may bind to its registration.
     fn enter_pressed(&self, _written: &str) {}
+    /// Record an unsubmitted paste synchronously under the key fence right before writing it.
+    fn record_unsubmitted_paste(&self, _written: &str, _key_seq: u64, _late_paint_possible: bool) {}
+    /// Mark that the active unsubmitted paste has painted on screen.
+    fn mark_unsubmitted_paste_painted(&self, _written: &str, _key_seq: u64) {}
+    /// Retire the record ONLY when a pre-entry host rejection proved zero bytes reached the PTY.
+    fn retire_unsubmitted_paste_pre_entry_rejected(&self, _written: &str, _key_seq: u64) {}
+    /// Retire the record ONLY if it was already observed painted and matches `(written, key_seq)`.
+    fn retire_unsubmitted_paste_if_painted_and_matches(&self, _written: &str, _key_seq: u64) {}
+    /// Retire the record on verified `Empty` ONLY if already painted or `key_seq` advanced.
+    fn retire_unsubmitted_paste_if_painted(&self, _key_seq: u64) {}
+    /// Retire the record ONLY when the exact attempt was accepted or queued.
+    fn retire_unsubmitted_paste_on_accepted(&self, _written: &str) {}
+    /// Return `(written_text, late_paint_possible)` if an unsubmitted paste owns `key_seq`,
+    /// retiring stale ownership if human keystrokes moved `key_seq`.
+    fn unsubmitted_paste_at_key_seq(&self, _key_seq: u64) -> Option<(String, bool)> {
+        None
+    }
+    /// Match readable composer text against an owned unsubmitted paste at unchanged `key_seq`.
+    fn match_unsubmitted_readable(&self, _box_text: &str, _key_seq: u64) -> Option<String> {
+        None
+    }
+    /// Match an owned collapsed paste placeholder or uncertain paste at unchanged `key_seq`.
+    fn match_unsubmitted_placeholder(&self, _key_seq: u64) -> Option<String> {
+        None
+    }
     fn match_interrupted_readable(
         &self,
         _box_text: &str,
@@ -878,6 +903,58 @@ impl HeadedTurnState for ClaudeTurnCompletion {
     fn enter_pressed(&self, written: &str) {
         self.release_receipts_after_enter(written);
     }
+    fn record_unsubmitted_paste(&self, written: &str, key_seq: u64, late_paint_possible: bool) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .record(written, key_seq, late_paint_possible);
+    }
+    fn mark_unsubmitted_paste_painted(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .mark_painted(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_pre_entry_rejected(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_pre_entry_rejected(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted_and_matches(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted_and_matches(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted(&self, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted(key_seq);
+    }
+    fn retire_unsubmitted_paste_on_accepted(&self, written: &str) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_on_accepted(written);
+    }
+    fn unsubmitted_paste_at_key_seq(&self, key_seq: u64) -> Option<(String, bool)> {
+        self.unsubmitted_paste.lock().unwrap().at_key_seq(key_seq)
+    }
+    fn match_unsubmitted_readable(&self, box_text: &str, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste.lock().unwrap().match_readable(
+            box_text,
+            key_seq,
+            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text,
+        )
+    }
+    fn match_unsubmitted_placeholder(&self, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .match_placeholder(key_seq)
+    }
     fn recovery_idle(&self) -> bool {
         self.bus_idle()
     }
@@ -918,6 +995,58 @@ impl HeadedTurnState for AntigravityTurnCompletion {
     }
     fn enter_pressed(&self, written: &str) {
         self.release_receipts_after_enter(written);
+    }
+    fn record_unsubmitted_paste(&self, written: &str, key_seq: u64, late_paint_possible: bool) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .record(written, key_seq, late_paint_possible);
+    }
+    fn mark_unsubmitted_paste_painted(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .mark_painted(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_pre_entry_rejected(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_pre_entry_rejected(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted_and_matches(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted_and_matches(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted(&self, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted(key_seq);
+    }
+    fn retire_unsubmitted_paste_on_accepted(&self, written: &str) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_on_accepted(written);
+    }
+    fn unsubmitted_paste_at_key_seq(&self, key_seq: u64) -> Option<(String, bool)> {
+        self.unsubmitted_paste.lock().unwrap().at_key_seq(key_seq)
+    }
+    fn match_unsubmitted_readable(&self, box_text: &str, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste.lock().unwrap().match_readable(
+            box_text,
+            key_seq,
+            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text,
+        )
+    }
+    fn match_unsubmitted_placeholder(&self, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .match_placeholder(key_seq)
     }
     fn recovery_idle(&self) -> bool {
         self.bus_idle()
@@ -1185,7 +1314,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
     let mut interrupted_cleanup_passes = 0usize;
     let (before_read_input, saved_draft) = loop {
         let mut logged_waiting = false;
-        let (before_read_input, saved_draft, interrupted_match) = loop {
+        let (before_read_input, saved_draft, interrupted_match, unsubmitted_match) = loop {
             if !turn_state.is_current() {
                 return Err(nexus_pty::headed_pre_entry_deferred_error(
                     "native binding was replaced before bus paste",
@@ -1309,6 +1438,29 @@ async fn write_headed_raw_prompt_with_recovery_inner(
 
                 match draft_state {
                     nexus_pty::ComposerDraftState::Empty => {
+                        if let Some((owned_written, late_paint_possible)) =
+                            turn_state.unsubmitted_paste_at_key_seq(key_seq)
+                        {
+                            if late_paint_possible {
+                                terminal.set_waiting_delivery_notice(Some(
+                                    "bus message waiting: checking for late paste paint".into(),
+                                ));
+                                if Instant::now() >= ready_deadline {
+                                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                                        format!(
+                                            "{} held while checking for late paste paint",
+                                            profile.label
+                                        ),
+                                    ));
+                                }
+                                tokio::time::sleep(config.poll_interval).await;
+                                continue;
+                            }
+                            turn_state.retire_unsubmitted_paste_if_painted_and_matches(
+                                &owned_written,
+                                key_seq,
+                            );
+                        }
                         if let Some(hook) = pre_clear_hook {
                             hook();
                         }
@@ -1327,7 +1479,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                             tokio::time::sleep(config.poll_interval).await;
                             continue;
                         }
-                        break (before_read, None, None);
+                        break (before_read, None, None, None);
                     }
                     nexus_pty::ComposerDraftState::Readable(draft) => {
                         let interrupted = if terminal.key_seq() == key_seq {
@@ -1339,7 +1491,13 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                         } else {
                             None
                         };
-                        if interrupted.is_none() {
+                        let unsubmitted = if interrupted.is_none() && terminal.key_seq() == key_seq
+                        {
+                            turn_state.match_unsubmitted_readable(&draft, key_seq)
+                        } else {
+                            None
+                        };
+                        if interrupted.is_none() && unsubmitted.is_none() {
                             saw_typing_or_draft = true;
                         }
                         if let Some(hook) = pre_clear_hook {
@@ -1362,7 +1520,16 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                             tokio::time::sleep(config.poll_interval).await;
                             continue;
                         }
-                        break (before_read, Some(draft), interrupted);
+                        if let Some(owned_written) = unsubmitted {
+                            let lines = draft.lines().count().max(1);
+                            break (
+                                before_read,
+                                None,
+                                None,
+                                Some((owned_written, lines, key_seq)),
+                            );
+                        }
+                        break (before_read, Some(draft), interrupted, None);
                     }
                     nexus_pty::ComposerDraftState::Uncertain(reason) => {
                         if profile
@@ -1383,7 +1550,49 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                                         config.typing_quiet_window,
                                     )
                                 {
-                                    break (before_read, None, Some(matched));
+                                    break (before_read, None, Some(matched), None);
+                                }
+                            }
+                        }
+                        if terminal.key_seq() == key_seq {
+                            if let Some((owned_written, _)) =
+                                turn_state.unsubmitted_paste_at_key_seq(key_seq)
+                            {
+                                let is_placeholder = profile
+                                    .strategy
+                                    .is_sole_paste_placeholder(&full_screen, &non_dim)
+                                    || profile
+                                        .strategy
+                                        .has_collapsed_paste_marker(&full_screen, &non_dim);
+                                let holds_paste = profile
+                                    .strategy
+                                    .composer_holds_paste(&full_screen, &owned_written);
+                                if is_placeholder || holds_paste {
+                                    let current = terminal.human_input_snapshot();
+                                    if current.seq == before_read.seq
+                                        && terminal.key_seq() == key_seq
+                                        && is_human_input_quiet(
+                                            current,
+                                            Instant::now(),
+                                            config.typing_quiet_window,
+                                        )
+                                    {
+                                        if let Some(owned_written) =
+                                            turn_state.match_unsubmitted_placeholder(key_seq)
+                                        {
+                                            let lines = if is_placeholder {
+                                                1
+                                            } else {
+                                                owned_written.lines().count().max(1)
+                                            };
+                                            break (
+                                                before_read,
+                                                None,
+                                                None,
+                                                Some((owned_written, lines, key_seq)),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1432,6 +1641,38 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             tokio::time::sleep(config.poll_interval).await;
         };
 
+        if let Some((owned_written, _lines, paste_key_seq)) = unsubmitted_match {
+            if interrupted_cleanup_passes >= 8 {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "unsubmitted paste cleanup exceeded bounded passes; holding delivery",
+                ));
+            }
+            interrupted_cleanup_passes += 1;
+            clear_headed_raw_composer_tracked(
+                terminal,
+                turn_state,
+                profile,
+                &owned_written,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config.poll_interval,
+                None,
+            )
+            .await
+            .map_err(nexus_pty::headed_pre_entry_deferred_error)?;
+            let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+            if profile.strategy.inspect_composer_draft(&full, &filtered)
+                != nexus_pty::ComposerDraftState::Empty
+            {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "{} could not verify empty composer after clearing unsubmitted paste",
+                    profile.label
+                )));
+            }
+            turn_state
+                .retire_unsubmitted_paste_if_painted_and_matches(&owned_written, paste_key_seq);
+            continue;
+        }
         let Some(matched) = interrupted_match else {
             break (before_read_input, saved_draft);
         };
@@ -1608,6 +1849,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
     };
     let written_text = nexus_pty::bracketed_paste_text(&raw_payload);
     let paste = bracketed_paste(&raw_payload);
+    let mut staged_paste_key_seq: Option<u64> = None;
     let staged_paste = with_raw_composer_owner_fenced(
         terminal,
         turn_state,
@@ -1637,6 +1879,9 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                     Arc::new(move || human_seq() != expected_seq),
                 );
             }
+            let paste_key_seq = terminal.key_seq();
+            turn_state.record_unsubmitted_paste(&written_text, paste_key_seq, true);
+            staged_paste_key_seq = Some(paste_key_seq);
             Ok(terminal.begin_automated_delivery_write(&paste, before_read_input.mux_viewer_seq))
         },
     );
@@ -1648,9 +1893,14 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             }
             Err(
                 err @ (PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_)),
-            ) => Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                "composer ownership changed before bus paste ({err})"
-            ))),
+            ) => {
+                if let Some(seq) = staged_paste_key_seq {
+                    turn_state.retire_unsubmitted_paste_pre_entry_rejected(&written_text, seq);
+                }
+                Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "composer ownership changed before bus paste ({err})"
+                )))
+            }
             Err(err) => {
                 mark_raw_redelivery_paste_written();
                 Err(err.to_string())
@@ -1710,6 +1960,20 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             }
             return Err(error);
         }
+        let settle_deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+            if profile.strategy.inspect_composer_draft(&full, &filtered)
+                == nexus_pty::ComposerDraftState::Empty
+            {
+                turn_state.retire_unsubmitted_paste_on_accepted(&written_text);
+                break;
+            }
+            if Instant::now() >= settle_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if let Some(draft) = saved_draft {
             restore_saved_draft_safely(
                 terminal,
@@ -1767,6 +2031,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             .strategy
             .contains_pasted_draft(&terminal.contents(), &first_needle, &last_needle)
         {
+            turn_state.mark_unsubmitted_paste_painted(&written_text, terminal.key_seq());
             draft_seen = true;
             break;
         }
@@ -1817,6 +2082,19 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                         config,
                     )
                     .await;
+                } else {
+                    clear_unaccepted_raw_submit(
+                        terminal,
+                        turn_state,
+                        profile,
+                        &written_text,
+                        &first_needle,
+                        &last_needle,
+                        before_read_input.seq,
+                        before_read_input.mux_viewer_seq,
+                        config.poll_interval,
+                    )
+                    .await;
                 }
                 return Err(enter_err);
             }
@@ -1847,7 +2125,22 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                 }
                 if last_enter.elapsed() >= config.submit_retry {
                     if let Err(error) = send_enter().await {
-                        remember_displaced_draft();
+                        if let Some(draft) = saved_draft.as_deref() {
+                            terminal.save_draft_for_operator(draft);
+                        } else {
+                            clear_unaccepted_raw_submit(
+                                terminal,
+                                turn_state,
+                                profile,
+                                &written_text,
+                                &first_needle,
+                                &last_needle,
+                                before_read_input.seq,
+                                before_read_input.mux_viewer_seq,
+                                config.poll_interval,
+                            )
+                            .await;
+                        }
                         return Err(error);
                     }
                     last_enter = Instant::now();
@@ -1871,6 +2164,19 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                 config,
             )
             .await;
+        } else {
+            clear_unaccepted_raw_submit(
+                terminal,
+                turn_state,
+                profile,
+                &written_text,
+                &first_needle,
+                &last_needle,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config.poll_interval,
+            )
+            .await;
         }
         return Err(format!(
             "{} did not accept the submitted turn within {}s; draft remains visible",
@@ -1881,6 +2187,20 @@ async fn write_headed_raw_prompt_with_recovery_inner(
 
     // Gap 3 + Gap 4: strictly require verified `Empty` composer before restoring saved draft;
     // never overwrite newly typed human text, and surface an explicit notice if skipped.
+    let settle_deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        if profile.strategy.inspect_composer_draft(&full, &filtered)
+            == nexus_pty::ComposerDraftState::Empty
+        {
+            turn_state.retire_unsubmitted_paste_on_accepted(&written_text);
+            break;
+        }
+        if Instant::now() >= settle_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     if let Some(draft) = saved_draft {
         restore_saved_draft_safely(
             terminal,
@@ -1949,6 +2269,9 @@ async fn submit_owned_bus_paste(
         }
         match frame() {
             Some((current, initial_ready)) => {
+                if observed_paste.is_none() {
+                    turn_state.mark_unsubmitted_paste_painted(written, terminal.key_seq());
+                }
                 if observed_paste
                     .as_ref()
                     .is_some_and(|earlier| *earlier != current)
@@ -2205,6 +2528,53 @@ async fn recover_owned_bus_paste(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn clear_unaccepted_raw_submit(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    written_bus: &str,
+    first_needle: &str,
+    last_needle: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    poll_interval: Duration,
+) {
+    if turn_state.is_current()
+        && terminal.human_input_snapshot().seq == expected_human_seq
+        && terminal.human_input_snapshot().mux_viewer_seq == expected_mux_viewer_seq
+    {
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        let visible_paste = profile
+            .strategy
+            .composer_ink_for_paste(&full, &filtered, written_bus)
+            == nexus_pty::ComposerInk::Ink
+            || profile
+                .strategy
+                .contains_pasted_draft(&full, first_needle, last_needle);
+        if visible_paste {
+            turn_state.mark_unsubmitted_paste_painted(written_bus, terminal.key_seq());
+            let _ = clear_headed_raw_composer(
+                terminal,
+                turn_state,
+                profile,
+                written_bus,
+                expected_human_seq,
+                expected_mux_viewer_seq,
+                poll_interval,
+            )
+            .await;
+        }
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        if profile.strategy.inspect_composer_draft(&full, &filtered)
+            == nexus_pty::ComposerDraftState::Empty
+        {
+            turn_state
+                .retire_unsubmitted_paste_if_painted_and_matches(written_bus, terminal.key_seq());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn recover_draft_after_unaccepted_submit(
     terminal: &ScreenModelBackend,
     turn_state: &dyn HeadedTurnState,
@@ -2217,26 +2587,18 @@ async fn recover_draft_after_unaccepted_submit(
     expected_mux_viewer_seq: u64,
     config: HeadedDeliveryConfig,
 ) {
-    if turn_state.is_current()
-        && terminal.human_input_snapshot().seq == expected_human_seq
-        && terminal.human_input_snapshot().mux_viewer_seq == expected_mux_viewer_seq
-    {
-        if profile
-            .strategy
-            .contains_pasted_draft(&terminal.contents(), first_needle, last_needle)
-        {
-            let _ = clear_headed_raw_composer(
-                terminal,
-                turn_state,
-                profile,
-                written_bus,
-                expected_human_seq,
-                expected_mux_viewer_seq,
-                config.poll_interval,
-            )
-            .await;
-        }
-    }
+    clear_unaccepted_raw_submit(
+        terminal,
+        turn_state,
+        profile,
+        written_bus,
+        first_needle,
+        last_needle,
+        expected_human_seq,
+        expected_mux_viewer_seq,
+        config.poll_interval,
+    )
+    .await;
     restore_saved_draft_safely(
         terminal,
         turn_state,
@@ -2368,8 +2730,18 @@ async fn clear_headed_raw_composer_tracked(
     poll_interval: Duration,
     on_destructive_write: Option<&(dyn Fn() + Sync)>,
 ) -> Result<(), String> {
-    let max_steps = (draft.lines().count().max(1) * 3).max(6);
-    let clear_deadline = Instant::now() + Duration::from_secs(2);
+    let lines = draft.lines().count().max(1);
+    let max_steps = (lines * 4).max(12);
+    let mut stall_deadline = Instant::now() + Duration::from_secs(2);
+    let hard_deadline = Instant::now()
+        + Duration::from_secs(15)
+            .max(Duration::from_millis((lines as u64).saturating_mul(500)))
+            .min(Duration::from_secs(30));
+    let raw_progress_metrics = || {
+        let (full, _) = terminal.draft_panes_for(profile.strategy);
+        profile.strategy.composer_content_metrics(&full)
+    };
+    let mut best_metrics = raw_progress_metrics();
     let lost_owner = || {
         nexus_pty::headed_pre_entry_deferred_error("composer ownership changed before bus paste")
     };
@@ -2416,7 +2788,17 @@ async fn clear_headed_raw_composer_tracked(
         }
         write_key(&[0x15]).await?;
         write_key(&[0x7f]).await?;
-        if Instant::now() >= clear_deadline {
+        if let Some((cur_lines, cur_chars)) = raw_progress_metrics() {
+            let shrunk = best_metrics.is_none_or(|(prev_lines, prev_chars)| {
+                cur_lines < prev_lines || cur_chars < prev_chars
+            });
+            if shrunk {
+                best_metrics = Some((cur_lines, cur_chars));
+                stall_deadline = Instant::now() + Duration::from_secs(2);
+            }
+        }
+        let now = Instant::now();
+        if now >= stall_deadline || now >= hard_deadline {
             break;
         }
         tokio::time::sleep(poll_interval).await;

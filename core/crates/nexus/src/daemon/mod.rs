@@ -54,6 +54,7 @@ pub mod stream_raw_writer;
 pub mod subagents;
 pub mod terminal_socket;
 pub mod transcript_archive;
+mod unsubmitted_paste;
 #[cfg(windows)]
 mod windows_shutdown;
 

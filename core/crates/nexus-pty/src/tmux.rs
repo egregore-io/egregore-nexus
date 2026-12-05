@@ -167,8 +167,16 @@ impl TuiSubmitStrategy {
             return ComposerDraftState::Uncertain(reason.to_string());
         }
 
-        if is_composer_region_empty(&full.region) || is_composer_region_empty(&non_dim_region) {
+        if is_composer_region_empty(&full.region) {
             return ComposerDraftState::Empty;
+        }
+        if is_composer_region_empty(&non_dim_region) {
+            if is_empty_dim_or_queue_hint(self, full_pane, &full) {
+                return ComposerDraftState::Empty;
+            }
+            return ComposerDraftState::Uncertain(
+                "composer shows dim-only text that is not a known placeholder".into(),
+            );
         }
 
         let has_extra_lines = non_dim_region.contains('\n');
@@ -224,6 +232,50 @@ impl TuiSubmitStrategy {
             sole_paste_placeholder(trimmed.trim())
         };
         normalize_placeholder(&full.region) && normalize_placeholder(&non_dim_region)
+    }
+
+    /// Whether the live composer contains a collapsed paste placeholder (even if accompanied by
+    /// whitespace, multiple placeholders, or truncation markers).
+    pub fn has_collapsed_paste_marker(self, full_pane: &str, non_dim_pane: &str) -> bool {
+        let Some(full) = self.locate_composer_region(full_pane) else {
+            return false;
+        };
+        if !panes_correspond_for_composer(full_pane, non_dim_pane, &full) {
+            return false;
+        }
+        let (non_dim_region, _) = self.composer_region_from(
+            non_dim_pane,
+            full.prompt_idx,
+            full.prompt_prefix_chars,
+            full.end_idx,
+        );
+        let has_marker = |region: &str| {
+            region.contains(PASTED_PLACEHOLDER_PREFIX)
+                || region.contains("[Pasted ")
+                || region.contains("[Pasted#")
+        };
+        has_marker(&full.region) || has_marker(&non_dim_region)
+    }
+
+    /// Measure current composer content `(lines, chars)` for clear-progress tracking.
+    pub fn composer_content_metrics(self, full_pane: &str) -> Option<(usize, usize)> {
+        let located = self.locate_composer_region(full_pane)?;
+        let overflow_lines = if located.overflowed {
+            full_pane
+                .lines()
+                .nth(located.prompt_idx.saturating_sub(1))
+                .and_then(parse_overflow_more_count)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let trimmed_chars = located.region.trim().chars().count();
+        let lines = if trimmed_chars == 0 && overflow_lines == 0 {
+            0
+        } else {
+            overflow_lines + located.region.lines().count().max(1)
+        };
+        Some((lines, trimmed_chars))
     }
 
     /// A native dialog that owns the keyboard (a permission or question with numbered options,
@@ -407,15 +459,11 @@ impl TuiSubmitStrategy {
         if uncertain_composer_marker(&non_dim_region).is_some() {
             return ComposerInk::Ink;
         }
-        if is_composer_region_empty(&non_dim_region)
-            || (self == Self::Claude
-                && nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
-                    full_pane,
-                    full.prompt_idx,
-                    full.end_idx,
-                ))
-        {
-            return ComposerInk::Empty;
+        if is_composer_region_empty(&non_dim_region) {
+            if is_empty_dim_or_queue_hint(self, full_pane, &full) {
+                return ComposerInk::Empty;
+            }
+            return ComposerInk::Unclear;
         }
         ComposerInk::Ink
     }
@@ -1025,24 +1073,30 @@ fn footer_shows_not_logged_in(lines: &[&str]) -> bool {
     })
 }
 
-fn is_overflow_top_border(line: &str) -> bool {
+fn parse_overflow_more_count(line: &str) -> Option<usize> {
     let trimmed = line.trim();
     if !trimmed.starts_with("───")
         || !trimmed.ends_with("───")
         || trimmed.chars().filter(|&ch| ch == '─').count() < 6
     {
-        return false;
+        return None;
     }
     let inner = trimmed.trim_matches('─').trim();
-    let Some(after_arrow) = inner.strip_prefix('↑') else {
-        return false;
-    };
+    let after_arrow = inner.strip_prefix('↑')?;
     if !after_arrow.starts_with(char::is_whitespace) {
-        return false;
+        return None;
     }
     let after_ws = after_arrow.trim_start();
     let digits = after_ws.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && &after_ws[digits..] == " more"
+    if digits > 0 && &after_ws[digits..] == " more" {
+        after_ws[..digits].parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_overflow_top_border(line: &str) -> bool {
+    parse_overflow_more_count(line).is_some()
 }
 
 fn locate_overflow_composer(lines: &[&str]) -> Option<(usize, usize)> {
@@ -1158,6 +1212,29 @@ fn agy_prompt_span_above(screen: &MuxScreen, border: u16) -> Option<u16> {
     Some(prompt_row)
 }
 
+fn is_agy_pure_rule_border(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed.starts_with("────────") && trimmed.chars().all(|ch| ch == '─')
+}
+
+fn is_valid_agy_tray<S: AsRef<str>>(tray_lines: &[S]) -> bool {
+    if !(1..PROMPT_SCAN_TAIL_LINES).contains(&tray_lines.len()) {
+        return false;
+    }
+    if tray_lines
+        .iter()
+        .any(|line| is_caret_prompt_line(line.as_ref()))
+    {
+        return false;
+    }
+    let tray = tray_lines
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n");
+    !tray.trim().is_empty() && agy_dialog_marker(&tray).is_none()
+}
+
 fn agy_composer_hint_span(
     screen: &MuxScreen,
     last_border: u16,
@@ -1173,14 +1250,9 @@ fn agy_composer_hint_span(
     }
     let mut tray_lines = Vec::with_capacity(tray_rows);
     for r in (prev_border + 1)..last_border {
-        let line = screen.row_text(r);
-        if is_caret_prompt_line(&line) {
-            return None;
-        }
-        tray_lines.push(line);
+        tray_lines.push(screen.row_text(r));
     }
-    let tray = tray_lines.join("\n");
-    if tray.trim().is_empty() || agy_dialog_marker(&tray).is_some() {
+    if !is_valid_agy_tray(&tray_lines) {
         return None;
     }
     let prompt_row = agy_prompt_span_above(screen, prev_border)?;
@@ -1279,7 +1351,7 @@ fn is_agy_mode_hint_template(collapsed: &str) -> bool {
         && collapsed.ends_with("(shift+tab to cycle)")
 }
 
-fn is_agy_mode_hint_text(collapsed: &str) -> bool {
+fn is_agy_known_mode_hint_prefix(collapsed: &str) -> bool {
     if !collapsed.contains(" mode:") {
         return false;
     }
@@ -1287,15 +1359,15 @@ fn is_agy_mode_hint_text(collapsed: &str) -> bool {
         .trim_end_matches('…')
         .trim_end_matches("...")
         .trim_end();
-    if !prefix_candidate.is_empty()
+    !prefix_candidate.is_empty()
         && prefix_candidate.contains(" mode:")
         && AGY_MODE_HINTS
             .iter()
             .any(|known| known.starts_with(prefix_candidate))
-    {
-        return true;
-    }
-    is_agy_mode_hint_template(collapsed)
+}
+
+fn is_agy_mode_hint_text(collapsed: &str) -> bool {
+    is_agy_known_mode_hint_prefix(collapsed) || is_agy_mode_hint_template(collapsed)
 }
 
 /// Stricter Antigravity mode-hint check for text-only classification (without a footer color
@@ -1361,6 +1433,72 @@ fn is_never_draft_footer_line(raw_line: &str) -> bool {
     collapsed.starts_with("⏵⏵ ") && collapsed_lower.ends_with("(shift+tab to cycle)")
 }
 
+fn is_agy_footer_witnessed_mode_hint(
+    full_pane: &str,
+    full: &LocatedComposerRegion,
+    full_draft: &str,
+) -> bool {
+    if !full.closed {
+        return false;
+    }
+    let collapsed = collapse_hint_whitespace(full_draft);
+    let hint_ok = is_agy_known_mode_hint_prefix(&collapsed)
+        || (!full_draft.contains('\n') && is_agy_mode_hint_template(&collapsed));
+    if !hint_ok {
+        return false;
+    }
+    let lines: Vec<&str> = full_pane.lines().collect();
+    let Some(last_non_empty) = lines.iter().rposition(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let Some(last_border) = lines[..=last_non_empty]
+        .iter()
+        .rposition(|line| is_agy_pure_rule_border(line))
+    else {
+        return false;
+    };
+    let footer_ok =
+        last_border + 1 <= last_non_empty && agy_footer_prefix(lines[last_border + 1].trim_start());
+    if !footer_ok {
+        return false;
+    }
+    last_border == full.end_idx
+        || (last_border > full.end_idx && is_valid_agy_tray(&lines[full.end_idx + 1..last_border]))
+}
+
+fn is_empty_dim_or_queue_hint(
+    strategy: TuiSubmitStrategy,
+    full_pane: &str,
+    full: &LocatedComposerRegion,
+) -> bool {
+    let full_draft = normalize_extracted_composer_draft(&full.region);
+    if is_known_dim_placeholder(strategy, &full_draft) {
+        return true;
+    }
+    match strategy {
+        TuiSubmitStrategy::Claude => {
+            nexus_harness_claude::native::input_recovery::is_queue_edit_hint(
+                full_pane,
+                full.prompt_idx,
+                full.end_idx,
+            )
+        }
+        _ => is_agy_footer_witnessed_mode_hint(full_pane, full, &full_draft),
+    }
+}
+
+fn is_known_dim_placeholder(strategy: TuiSubmitStrategy, full_draft: &str) -> bool {
+    if is_never_draft_hint_or_footer(strategy, full_draft) {
+        return true;
+    }
+    let collapsed = collapse_hint_whitespace(full_draft);
+    (collapsed.starts_with("Try \"")
+        && (collapsed.ends_with('"') || collapsed.ends_with('…') || collapsed.ends_with("...")))
+        || (collapsed.starts_with("Message @")
+            && (collapsed.ends_with('…') || collapsed.ends_with("...")))
+        || matches!(collapsed.as_str(), "Ask anything..." | "Ask anything…")
+}
+
 /// Treat harness mode-hint placeholders and footer/shortcut chrome rows as never-draft so
 /// draft preservation never captures and re-pastes TUI chrome into a live composer (T-665).
 ///
@@ -1399,7 +1537,7 @@ fn is_never_draft_hint_or_footer(strategy: TuiSubmitStrategy, text: &str) -> boo
 fn agy_mode_hint_row(screen: &MuxScreen) -> Option<u16> {
     let (cols, rows) = screen.size();
     let last_non_empty = (0..rows).rfind(|r| !screen.row_text(*r).trim().is_empty())?;
-    let is_border = |text: String| text.starts_with("────────") && text.chars().all(|c| c == '─');
+    let is_border = |text: String| is_agy_pure_rule_border(&text);
     // Status text can wrap onto several physical rows. The composer bottom rule
     // (or the composer closing rule above a running-task/subagent tray) owns the
     // hint, while the footer row below the divider may also supply the foreground witness.
