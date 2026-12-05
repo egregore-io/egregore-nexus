@@ -48,9 +48,15 @@ npm hides installer output, so the CLI checks again. The first time you run an i
 command, `nexus` starts your login shell with a clean environment, as a new SSH session would. If
 that shell cannot find `nexus`, or the `node` the npm launcher needs, Nexus prints the exact line
 and the profiles it belongs in and asks before adding it. It never edits a profile without a yes,
-and it asks once per install directory. `nexus daemon doctor` reports the same check, plus whether
-the installed daemon service's `PATH` resolves `nexus` and `node`. Set `NEXUS_NO_SETUP=1` to skip
-the question. Use the manual commands below when the profile is managed separately or the shell
+and it asks once per install directory. Profiles are always the ones in your home directory, even
+when `NEXUS_HOME` points elsewhere; the answer is stored in `NEXUS_HOME`. `nexus daemon doctor`
+reports the same check, plus whether the installed daemon service's `PATH` has executable `nexus`
+and `node` commands. Set `NEXUS_NO_SETUP=1` to skip the question.
+
+This covers new terminals and interactive SSH logins. A non-interactive `ssh host nexus ...` on
+Debian or Ubuntu still fails with the stock `~/.bashrc`, which returns early for non-interactive
+shells before the added line. Use `ssh host 'bash -lc "nexus ..."'`, or move the line above that
+early return. Use the manual commands below when the profile is managed separately or the shell
 needs manual setup:
 
 ```bash

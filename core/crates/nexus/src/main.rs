@@ -120,7 +120,16 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             match nexus::first_run::maybe_setup(&[]).await {
-                Ok(true) => return ExitCode::SUCCESS,
+                Ok(true) => {
+                    // The bare first run ends here, so offer the PATH line before returning.
+                    if let Err(error) =
+                        nexus::login_path::maybe_offer(&nexus::daemon::lifecycle::nexus_home(), &[])
+                            .await
+                    {
+                        eprintln!("warning: {error}");
+                    }
+                    return ExitCode::SUCCESS;
+                }
                 Ok(false) => {}
                 Err(error) => {
                     eprintln!("error: {error}");

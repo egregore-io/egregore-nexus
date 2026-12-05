@@ -1747,7 +1747,7 @@ fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
 async fn path_findings() -> Vec<String> {
     let mut findings = Vec::new();
     #[cfg(unix)]
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = crate::login_path::user_home() {
         match crate::login_path::check(&home).await {
             Ok(check) => findings.extend(check.finding(&home)),
             Err(reason) => findings.push(format!("login shell PATH check inconclusive: {reason}")),
@@ -2149,7 +2149,7 @@ fn service_path_fallbacks(platform: ServicePathPlatform) -> Vec<PathBuf> {
     let mut entries = Vec::new();
     match platform {
         ServicePathPlatform::Linux | ServicePathPlatform::Macos => {
-            if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            if let Some(home) = crate::login_path::user_home() {
                 entries.push(home.join(".local/bin"));
                 entries.push(home.join("bin"));
             }

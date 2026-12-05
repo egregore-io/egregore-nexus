@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use nexus::login_path::{
     append_line, evaluate, launchd_plist_path, offer_allowed, parse_probe, path_line,
-    probe_login_shell, profile_files, service_path_findings, systemd_unit_path, Probe, ShellKind,
+    probe_login_shell, profile_files, remember, remembered, service_path_findings,
+    systemd_unit_path, Probe, ShellKind,
 };
 
 fn temp_home(tag: &str) -> PathBuf {
@@ -157,19 +158,48 @@ fn service_path_is_read_from_unit_and_plist() {
 }
 
 #[test]
-fn service_findings_check_nexus_and_node() {
+fn service_findings_require_executable_nexus_and_node() {
     let root = temp_home("service");
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    fs::write(bin.join("nexus"), "").unwrap();
+    let nexus = bin.join("nexus");
+    fs::write(&nexus, "#!/bin/sh\n").unwrap();
     let unit = root.join("nexus-daemon.service");
     let path = format!("{}:/nonexistent", bin.display());
+    // A plain file is not a command the service can run.
+    fs::set_permissions(&nexus, fs::Permissions::from_mode(0o644)).unwrap();
+    let findings = service_path_findings(&unit, Some(&path), false);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].contains("does not resolve `nexus`"));
+    // A directory named like the command is not one either.
+    fs::create_dir_all(bin.join("node")).unwrap();
+    fs::set_permissions(&nexus, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(service_path_findings(&unit, Some(&path), false).is_empty());
     let findings = service_path_findings(&unit, Some(&path), true);
     assert_eq!(findings.len(), 1);
     assert!(findings[0].contains("does not resolve `node`"));
     assert!(service_path_findings(&unit, None, false)[0].contains("sets no PATH"));
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn decisions_are_kept_per_command_directory() {
+    let state = temp_home("decisions");
+    let (a, b) = (Path::new("/opt/a/bin"), Path::new("/opt/b/bin"));
+    assert!(!remembered(&state, a));
+    remember(&state, a, "declined").unwrap();
+    remember(&state, b, "added").unwrap();
+    // Checking B must not forget A, so A is not asked again.
+    assert!(remembered(&state, a));
+    assert!(remembered(&state, b));
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("login-path.json")).unwrap()).unwrap();
+    assert_eq!(value["decisions"]["/opt/a/bin"], "declined");
+    assert_eq!(value["decisions"]["/opt/b/bin"], "added");
+    // A corrupt state file asks again rather than suppressing the check.
+    fs::write(state.join("login-path.json"), "{not json").unwrap();
+    assert!(!remembered(&state, a));
+    fs::remove_dir_all(&state).unwrap();
 }
 
 #[test]

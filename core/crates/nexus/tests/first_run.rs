@@ -58,7 +58,8 @@ fn pty(home: &Path, args: &str, input: &[u8], agent: bool) -> Output {
 #[test]
 fn interactive_bare_cli_prompts_once_and_remembers_decline() {
     let home = tempfile::tempdir().unwrap();
-    let output = pty(home.path(), "", b"n\n", false);
+    // Second answer declines the PATH offer that follows a completed bare first run.
+    let output = pty(home.path(), "", b"n\nn\n", false);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{text}");
     assert!(text.contains("background now and at login?"), "{text}");

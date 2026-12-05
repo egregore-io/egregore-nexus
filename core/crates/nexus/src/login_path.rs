@@ -424,7 +424,7 @@ pub fn service_path_findings(
     wanted
         .into_iter()
         .filter(|bin| {
-            !std::env::split_paths(path).any(|dir| dir.join(bin).is_file())
+            !std::env::split_paths(path).any(|dir| is_executable(&dir.join(bin)))
         })
         .map(|bin| {
             format!(
@@ -435,8 +435,48 @@ pub fn service_path_findings(
         .collect()
 }
 
+/// A regular file the service could execute (following symlinks, as `execvp` does).
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// The user's home directory for login shells and profiles: `$HOME`, else the password
+/// database. Never `NEXUS_HOME`, which only holds Nexus state.
+pub fn user_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: getpwuid returns a pointer into static storage or null; we copy immediately.
+        unsafe {
+            let entry = libc::getpwuid(libc::geteuid());
+            if !entry.is_null() && !(*entry).pw_dir.is_null() {
+                use std::os::unix::ffi::OsStrExt;
+                let dir = std::ffi::CStr::from_ptr((*entry).pw_dir);
+                if !dir.to_bytes().is_empty() {
+                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// First-run offer: once per command directory, on an interactive operator terminal only.
-pub async fn maybe_offer(home: &Path, args: &[String]) -> Result<(), String> {
+/// `nexus_home` stores the decision; the probe and any profile edit use the user's home.
+pub async fn maybe_offer(nexus_home: &Path, args: &[String]) -> Result<(), String> {
     let terminal =
         io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
     if !cfg!(unix) || !offer_allowed(args, terminal, crate::first_run::setup_disabled()) {
@@ -445,19 +485,19 @@ pub async fn maybe_offer(home: &Path, args: &[String]) -> Result<(), String> {
     if crate::daemon::lifecycle::ensure_operator_supervision().is_err() {
         return Ok(());
     }
-    let Some(dir) = command_dir() else {
+    let (Some(dir), Some(home)) = (command_dir(), user_home()) else {
         return Ok(());
     };
-    if remembered(home, &dir) {
+    if remembered(nexus_home, &dir) {
         return Ok(());
     }
-    let result = check(home).await;
-    let outcome = match result {
-        Err(_) => "inconclusive",
+    let outcome = match check(&home).await {
+        // Not recorded: an inconclusive probe is retried on the next interactive command.
+        Err(_) => return Ok(()),
         Ok(check) if check.ok() => "ok",
-        Ok(check) => offer(home, &check)?,
+        Ok(check) => offer(&home, &check)?,
     };
-    remember(home, &dir, outcome).map_err(|e| format!("record PATH check: {e}"))
+    remember(nexus_home, &dir, outcome).map_err(|e| format!("record PATH check: {e}"))
 }
 
 /// Pure gate for the first-run offer.
@@ -542,26 +582,45 @@ fn offer(home: &Path, check: &LoginPathCheck) -> Result<&'static str, String> {
     Ok("added")
 }
 
-fn remembered(home: &Path, dir: &Path) -> bool {
-    let Ok(file) = fs::File::open(home.join(STATE_FILE)) else {
-        return false;
+const MAX_STATE_BYTES: u64 = 64 * 1024;
+
+/// Decisions keyed by command directory, so checking B never forgets A.
+fn read_decisions(nexus_home: &Path) -> serde_json::Map<String, serde_json::Value> {
+    let Ok(file) = fs::File::open(nexus_home.join(STATE_FILE)) else {
+        return serde_json::Map::new();
     };
     let mut bytes = Vec::new();
-    if file.take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
-        return false;
+    if file
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_STATE_BYTES
+    {
+        return serde_json::Map::new();
     }
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .is_ok_and(|value| value["version"] == 1 && value["command_dir"].as_str() == dir.to_str())
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(mut value)) if value.get("version") == Some(&2.into()) => {
+            match value.remove("decisions") {
+                Some(serde_json::Value::Object(decisions)) => decisions,
+                _ => serde_json::Map::new(),
+            }
+        }
+        _ => serde_json::Map::new(),
+    }
 }
 
-fn remember(home: &Path, dir: &Path, outcome: &str) -> io::Result<()> {
-    fs::create_dir_all(home)?;
-    let tmp = home.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
-    let body = serde_json::json!({
-        "version": 1,
-        "command_dir": dir.to_string_lossy(),
-        "outcome": outcome,
-    });
+/// Whether a decision for `dir` is stored.
+pub fn remembered(nexus_home: &Path, dir: &Path) -> bool {
+    read_decisions(nexus_home).contains_key(dir.to_string_lossy().as_ref())
+}
+
+/// Store the outcome for `dir`, keeping every other directory's decision.
+pub fn remember(nexus_home: &Path, dir: &Path, outcome: &str) -> io::Result<()> {
+    fs::create_dir_all(nexus_home)?;
+    let mut decisions = read_decisions(nexus_home);
+    decisions.insert(dir.to_string_lossy().into_owned(), outcome.into());
+    let body = serde_json::json!({ "version": 2, "decisions": decisions });
+    let tmp = nexus_home.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
     let result = (|| {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -573,7 +632,7 @@ fn remember(home: &Path, dir: &Path, outcome: &str) -> io::Result<()> {
         let mut file = options.open(&tmp)?;
         writeln!(file, "{body}")?;
         file.sync_all()?;
-        fs::rename(&tmp, home.join(STATE_FILE))
+        fs::rename(&tmp, nexus_home.join(STATE_FILE))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
