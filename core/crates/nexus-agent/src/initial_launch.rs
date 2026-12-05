@@ -415,7 +415,7 @@ impl Agent {
     pub fn can_respawn(&self, session: &SessionId) -> bool {
         matches!(
             self.session_phase(session),
-            None | Some(InitialLaunchPhase::Errored)
+            None | Some(InitialLaunchPhase::Ready | InitialLaunchPhase::Errored)
         )
     }
     #[allow(clippy::too_many_arguments)]

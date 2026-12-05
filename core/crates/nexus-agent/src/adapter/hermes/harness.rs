@@ -406,6 +406,10 @@ impl Adapter for HermesAdapter {
         self.engine.kill().await
     }
 
+    fn is_alive(&self) -> bool {
+        self.engine.is_alive()
+    }
+
     fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {
         Some(self.engine.install_live())
     }

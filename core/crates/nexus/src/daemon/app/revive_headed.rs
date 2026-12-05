@@ -538,13 +538,20 @@ impl AppState {
             lease = self.acquire_revive_gate(&row).await;
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
-            // On explicit operator resume, never let a wedged/unresponsive backend short-circuit
-            // to `RevivePlan::AlreadyLive`: tear it down first so the planner replaces it cleanly.
+            // On explicit operator resume, never let a wedged/unresponsive backend (or a dead/
+            // session-lost ACP binding whose phase allows respawn) short-circuit to
+            // `RevivePlan::AlreadyLive`: tear it down first so the planner replaces it cleanly.
+            let health = self.agent.check_harness_input_health(&sid);
+            let teardown_unresponsive =
+                matches!(health, Some(nexus_contracts::InputHealth::Unresponsive(_)));
+            let teardown_dead_acp = matches!(health, Some(nexus_contracts::InputHealth::Dead))
+                && revive_route(row.transport.as_deref()) == ReviveRoute::Acp
+                && self
+                    .agent_concrete
+                    .as_ref()
+                    .is_some_and(|agent| agent.has_session(&sid) && agent.can_respawn(&sid));
             if authority == EnsureAuthority::ExplicitOperatorResume
-                && matches!(
-                    self.agent.check_harness_input_health(&sid),
-                    Some(nexus_contracts::InputHealth::Unresponsive(_))
-                )
+                && (teardown_unresponsive || teardown_dead_acp)
             {
                 self.teardown_harness_row(&row).await;
                 if let Some(w) = &self.loop_wiring {
@@ -857,7 +864,16 @@ impl AppState {
                     return Ok(RevivePlan::AlreadyLive);
                 };
                 if agent.is_live(sid) {
-                    return Ok(RevivePlan::AlreadyLive);
+                    let mismatched_native = match (
+                        native_root.as_deref(),
+                        agent.acp_session_id(sid).await.as_deref(),
+                    ) {
+                        (Some(expected), Some(actual)) => actual != expected,
+                        _ => false,
+                    };
+                    if !mismatched_native {
+                        return Ok(RevivePlan::AlreadyLive);
+                    }
                 }
                 let fresh_kind = harness_from_token(fresh_row.agent.as_deref());
                 let fresh_name = fresh_row.name.as_deref().unwrap_or(&name);

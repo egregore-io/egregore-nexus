@@ -1480,3 +1480,620 @@ async fn post_reboot_headless_acp_claude_resume_survives_session_start_hook_regi
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
+
+const FAKE_ACP_MODEL_FIXTURE_BIN: &str = env!("CARGO_BIN_EXE_nexus_model_fixture_acp");
+
+async fn explicit_acp_revive_response(
+    state: &AppState,
+    session: &SessionId,
+) -> nexus_contracts::Response {
+    let operator = nexus_contracts::Caller {
+        agent_id: None,
+        session: SessionId::from("local-operator"),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: nexus_contracts::Locality::Local,
+        access: None,
+        principal_id: None,
+    };
+    nexus::daemon::routing::route_request(
+        state,
+        Some(operator),
+        serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "revive",
+            "params": { "sessionId": session.0 }
+        }))
+        .unwrap(),
+    )
+    .await
+}
+
+fn acp_dm_batch(body: &str) -> nexus_contracts::NexusBatch {
+    let id = nexus_common::new_message_id();
+    let msg = nexus_contracts::BatchMessage {
+        id: id.clone(),
+        from: "boss".into(),
+        kind: Kind::Agent,
+        scope: nexus_contracts::Scope::Dm,
+        thread: None,
+        topic: None,
+        body: body.into(),
+        truncated: false,
+    };
+    nexus_contracts::NexusBatch {
+        counts: nexus_contracts::BatchCounts {
+            dms: 1,
+            thread: 0,
+            total: 1,
+        },
+        dms: vec![msg],
+        threads: vec![],
+        dm_message_ids: vec![id.clone()],
+        thread_message_ids: vec![],
+        message_ids: vec![id],
+    }
+}
+
+fn read_acp_method_journal(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn acp_resume_replaces_alive_zombie_adapter_when_session_returns_resource_not_found() {
+    use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
+    use nexus_common::process_ids::runtime_process_ids_for_pid;
+    use nexus_harness_claude::ClaudeAdapter;
+
+    let root = tempfile::tempdir().unwrap();
+    let project_cwd = root.path().join("zombie-claude-acp");
+    std::fs::create_dir_all(&project_cwd).unwrap();
+    let cwd_str = project_cwd.to_string_lossy().into_owned();
+    let journal1 = root.path().join("journal1.log");
+    let journal2 = root.path().join("journal2.log");
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let spawned: Arc<Mutex<Vec<Arc<ClaudeAdapter>>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawned_factory = spawned.clone();
+    let j1 = journal1.clone();
+    let j2 = journal2.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        &hid("claude"),
+        Arc::new(move |ctx| {
+            let mut list = spawned_factory.lock().unwrap();
+            let idx = list.len();
+            let mut env = vec![("FAKE_ACP_BRIDGE_STARTUP_CONFIG".into(), "1".into())];
+            if idx == 0 {
+                env.push((
+                    "FAKE_ACP_METHOD_JOURNAL".into(),
+                    j1.to_string_lossy().into_owned(),
+                ));
+                env.push((
+                    "FAKE_ACP_RAW_NEW".into(),
+                    serde_json::json!({"sessionId": "K1"}).to_string(),
+                ));
+                env.push((
+                    "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+                    "Resource not found".into(),
+                ));
+            } else {
+                env.push((
+                    "FAKE_ACP_METHOD_JOURNAL".into(),
+                    j2.to_string_lossy().into_owned(),
+                ));
+                env.push(("FAKE_ACP_RAW_LOAD".into(), "{}".into()));
+            }
+            let cmd = HarnessCommand {
+                program: FAKE_ACP_MODEL_FIXTURE_BIN.into(),
+                args: vec![],
+                cwd: ctx.cwd.clone(),
+                env,
+            };
+            let launch_ctx = LaunchCtx {
+                cwd: ctx.cwd.clone(),
+                model_reporting: ctx.model_reporting.clone(),
+                hook_context: ctx.hook_context.clone(),
+                native_authentication: ctx.native_authentication,
+                env_remove: ctx.env_remove.clone(),
+                memory_limits: ctx.memory_limits.clone(),
+                ..Default::default()
+            };
+            let adapter = Arc::new(ClaudeAdapter::with_command_and_context(cmd, launch_ctx));
+            list.push(adapter.clone());
+            adapter as Arc<dyn Adapter>
+        }),
+    );
+
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let launched = state
+        .launch_agent(
+            SpawnRequest {
+                kind: hid("claude"),
+                name: Some("zombie-claude".into()),
+                identity_policy: None,
+                cwd: Some(cwd_str),
+                project: Some("default".into()),
+                role: None,
+                initial_prompt: None,
+                resume: None,
+                harness_args: Vec::new(),
+                headless: true,
+                backend: Some("acp".into()),
+            },
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+    let sid = launched.session_id;
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(true));
+    let old_adapter = spawned.lock().unwrap()[0].clone();
+    assert_eq!(old_adapter.acp_session_id().await.as_deref(), Some("K1"));
+
+    let old_pid = old_adapter.runtime_process_ids().unwrap().os_pid;
+    assert!(runtime_process_ids_for_pid(old_pid).is_some());
+
+    // Simulate missing ACP session on an alive adapter process (-32603 Resource not found).
+    state
+        .agent
+        .inject_turn(&sid, &acp_dm_batch("probe"))
+        .await
+        .expect_err("missing session prompt must error");
+    assert!(!old_adapter.is_alive());
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(false));
+    assert!(
+        state.agent.acp_state(&sid).await.is_ok(),
+        "zombie ACP binding must remain retained before explicit resume"
+    );
+    assert!(
+        runtime_process_ids_for_pid(old_pid).is_some(),
+        "zombie adapter child process must still be alive before explicit resume"
+    );
+
+    // Explicit resume must NOT return AlreadyLive: it must kill the zombie, spawn a replacement,
+    // and call session/load(K1) without falling back to session/new.
+    let resp = explicit_acp_revive_response(&state, &sid).await;
+    assert!(
+        resp.error.is_none(),
+        "explicit ACP resume must recover zombie session, got: {:?}",
+        resp.error
+    );
+    let spawned_resp: SpawnResponse = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert_eq!(spawned_resp.session_id, sid);
+
+    let list = spawned.lock().unwrap().clone();
+    assert_eq!(list.len(), 2, "resume must spawn a replacement adapter");
+    assert!(list[1].is_alive());
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(true));
+
+    let new_pid = list[1].runtime_process_ids().unwrap().os_pid;
+    assert_ne!(new_pid, old_pid);
+    assert!(runtime_process_ids_for_pid(new_pid).is_some());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime_process_ids_for_pid(old_pid).is_some() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        runtime_process_ids_for_pid(old_pid).is_none(),
+        "stale zombie adapter pid {old_pid} must be terminated on resume"
+    );
+
+    let methods = read_acp_method_journal(&journal2);
+    assert!(
+        methods.iter().any(|m| m == "session/load"),
+        "replacement must call session/load, got {methods:?}"
+    );
+    assert!(
+        !methods.iter().any(|m| m == "session/new"),
+        "explicit resume must not fall back to session/new, got {methods:?}"
+    );
+    assert_eq!(list[1].acp_session_id().await.as_deref(), Some("K1"));
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .harness_session_id
+            .as_deref(),
+        Some("K1")
+    );
+    assert_eq!(
+        IdentitySessions::new(&store)
+            .find(&sid.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .native_resume_key
+            .as_deref(),
+        Some("K1")
+    );
+    state
+        .agent
+        .inject_turn(&sid, &acp_dm_batch("post-recovery"))
+        .await
+        .expect("replacement ACP session must accept turns");
+
+    state.shutdown_startup_revive_coordinator().await;
+    state.teardown_owned_transports_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_resume_recovers_dead_adapter_with_retained_ready_binding_without_admin_remove() {
+    use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
+    use nexus_common::process_ids::runtime_process_ids_for_pid;
+    use nexus_harness_claude::ClaudeAdapter;
+
+    let root = tempfile::tempdir().unwrap();
+    let project_cwd = root.path().join("dead-ready-acp");
+    std::fs::create_dir_all(&project_cwd).unwrap();
+    let cwd_str = project_cwd.to_string_lossy().into_owned();
+    let journal2 = root.path().join("journal2.log");
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let spawned: Arc<Mutex<Vec<Arc<ClaudeAdapter>>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawned_factory = spawned.clone();
+    let j2 = journal2.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        &hid("claude"),
+        Arc::new(move |ctx| {
+            let mut list = spawned_factory.lock().unwrap();
+            let idx = list.len();
+            let env = if idx == 0 {
+                vec![(
+                    "FAKE_ACP_RAW_NEW".into(),
+                    serde_json::json!({"sessionId": "K2"}).to_string(),
+                )]
+            } else {
+                vec![
+                    ("FAKE_ACP_BRIDGE_STARTUP_CONFIG".into(), "1".into()),
+                    (
+                        "FAKE_ACP_METHOD_JOURNAL".into(),
+                        j2.to_string_lossy().into_owned(),
+                    ),
+                    ("FAKE_ACP_RAW_LOAD".into(), "{}".into()),
+                ]
+            };
+            let cmd = HarnessCommand {
+                program: FAKE_ACP_MODEL_FIXTURE_BIN.into(),
+                args: vec![],
+                cwd: ctx.cwd.clone(),
+                env,
+            };
+            let launch_ctx = LaunchCtx {
+                cwd: ctx.cwd.clone(),
+                model_reporting: ctx.model_reporting.clone(),
+                hook_context: ctx.hook_context.clone(),
+                native_authentication: ctx.native_authentication,
+                env_remove: ctx.env_remove.clone(),
+                memory_limits: ctx.memory_limits.clone(),
+                ..Default::default()
+            };
+            let adapter = Arc::new(ClaudeAdapter::with_command_and_context(cmd, launch_ctx));
+            list.push(adapter.clone());
+            adapter as Arc<dyn Adapter>
+        }),
+    );
+
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let launched = state
+        .launch_agent(
+            SpawnRequest {
+                kind: hid("claude"),
+                name: Some("dead-ready-claude".into()),
+                identity_policy: None,
+                cwd: Some(cwd_str),
+                project: Some("default".into()),
+                role: None,
+                initial_prompt: None,
+                resume: None,
+                harness_args: Vec::new(),
+                headless: true,
+                backend: Some("acp".into()),
+            },
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+    let sid = launched.session_id;
+    let old_pid = spawned.lock().unwrap()[0]
+        .runtime_process_ids()
+        .unwrap()
+        .os_pid;
+
+    // Kill the child directly without manual `admin remove`; binding stays retained in Ready phase.
+    unsafe {
+        libc::kill(old_pid as i32, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.agent.is_harness_alive(&sid) != Some(false) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(false));
+    assert!(
+        state.agent.acp_state(&sid).await.is_ok(),
+        "dead Ready ACP binding must still be retained before explicit resume"
+    );
+
+    let resp = explicit_acp_revive_response(&state, &sid).await;
+    assert!(
+        resp.error.is_none(),
+        "dead Ready ACP binding must recover without manual admin detach, got: {:?}",
+        resp.error
+    );
+    let spawned_resp: SpawnResponse = serde_json::from_value(resp.result.unwrap()).unwrap();
+    assert_eq!(spawned_resp.session_id, sid);
+
+    let list = spawned.lock().unwrap().clone();
+    assert_eq!(list.len(), 2);
+    assert!(list[1].is_alive());
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(true));
+    let new_pid = list[1].runtime_process_ids().unwrap().os_pid;
+    assert_ne!(new_pid, old_pid);
+    assert!(runtime_process_ids_for_pid(new_pid).is_some());
+
+    let methods = read_acp_method_journal(&journal2);
+    assert!(methods.iter().any(|m| m == "session/load"));
+    assert!(!methods.iter().any(|m| m == "session/new"));
+    assert_eq!(list[1].acp_session_id().await.as_deref(), Some("K2"));
+
+    state.shutdown_startup_revive_coordinator().await;
+    state.teardown_owned_transports_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
+
+#[tokio::test]
+async fn acp_resume_preserves_healthy_busy_turn_fences_stale_engine_and_rejects_mismatched_key() {
+    use nexus_agent::adapter::engine::{HarnessCommand, LaunchCtx};
+    use nexus_common::process_ids::runtime_process_ids_for_pid;
+    use nexus_harness_claude::ClaudeAdapter;
+
+    let root = tempfile::tempdir().unwrap();
+    let project_cwd = root.path().join("busy-and-fenced-acp");
+    std::fs::create_dir_all(&project_cwd).unwrap();
+    let cwd_str = project_cwd.to_string_lossy().into_owned();
+    let prompt_gate = root.path().join("prompt-gate");
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+
+    let spawned: Arc<Mutex<Vec<Arc<ClaudeAdapter>>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawned_factory = spawned.clone();
+    let gate_for_factory = prompt_gate.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        &hid("claude"),
+        Arc::new(move |ctx| {
+            let mut list = spawned_factory.lock().unwrap();
+            let idx = list.len();
+            let env = if idx == 0 {
+                vec![
+                    (
+                        "FAKE_ACP_RAW_NEW".into(),
+                        serde_json::json!({"sessionId": "K3-old"}).to_string(),
+                    ),
+                    (
+                        "FAKE_ACP_PROMPT_GATE".into(),
+                        gate_for_factory.to_string_lossy().into_owned(),
+                    ),
+                ]
+            } else {
+                vec![("FAKE_ACP_RAW_LOAD".into(), "{}".into())]
+            };
+            let cmd = HarnessCommand {
+                program: FAKE_ACP_MODEL_FIXTURE_BIN.into(),
+                args: vec![],
+                cwd: ctx.cwd.clone(),
+                env,
+            };
+            let launch_ctx = LaunchCtx {
+                cwd: ctx.cwd.clone(),
+                model_reporting: ctx.model_reporting.clone(),
+                hook_context: ctx.hook_context.clone(),
+                native_authentication: ctx.native_authentication,
+                env_remove: ctx.env_remove.clone(),
+                memory_limits: ctx.memory_limits.clone(),
+                ..Default::default()
+            };
+            let adapter = Arc::new(ClaudeAdapter::with_command_and_context(cmd, launch_ctx));
+            list.push(adapter.clone());
+            adapter as Arc<dyn Adapter>
+        }),
+    );
+
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let launched = state
+        .launch_agent(
+            SpawnRequest {
+                kind: hid("claude"),
+                name: Some("busy-claude".into()),
+                identity_policy: None,
+                cwd: Some(cwd_str.clone()),
+                project: Some("default".into()),
+                role: None,
+                initial_prompt: None,
+                resume: None,
+                harness_args: Vec::new(),
+                headless: true,
+                backend: Some("acp".into()),
+            },
+            "default",
+            None,
+        )
+        .await
+        .unwrap();
+    let sid = launched.session_id;
+    let pid1 = spawned.lock().unwrap()[0]
+        .runtime_process_ids()
+        .unwrap()
+        .os_pid;
+
+    // Start an in-flight turn and park it at FAKE_ACP_PROMPT_GATE.
+    let agent_for_turn = state.agent.clone();
+    let sid_for_turn = sid.clone();
+    let turn_task = tokio::spawn(async move {
+        agent_for_turn
+            .inject_turn(&sid_for_turn, &acp_dm_batch("busy"))
+            .await
+    });
+    let entered = prompt_gate.with_extension("entered");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !entered.exists() {
+        assert!(Instant::now() < deadline, "busy prompt did not reach gate");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Resume while healthy & busy must return AlreadyLive without killing or duplicating the child.
+    let busy_resume = explicit_acp_revive_response(&state, &sid).await;
+    assert!(
+        busy_resume.error.is_none(),
+        "healthy/busy ACP resume must return AlreadyLive, got: {:?}",
+        busy_resume.error
+    );
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+    assert!(runtime_process_ids_for_pid(pid1).is_some());
+
+    // Release the turn gate and confirm the in-flight turn completes cleanly.
+    std::fs::write(prompt_gate.with_extension("release"), b"go").unwrap();
+    turn_task
+        .await
+        .unwrap()
+        .expect("in-flight ACP turn must complete without disruption");
+
+    // Invalid/mismatched requested resume key must still fail closed without replacing live child.
+    let wrong_key_err = state
+        .launch_agent(
+            SpawnRequest {
+                kind: hid("claude"),
+                name: Some("busy-claude".into()),
+                identity_policy: None,
+                cwd: Some(cwd_str),
+                project: Some("default".into()),
+                role: None,
+                initial_prompt: None,
+                resume: Some("wrong-resume-key".into()),
+                harness_args: Vec::new(),
+                headless: true,
+                backend: Some("acp".into()),
+            },
+            "default",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        wrong_key_err.message.contains("does not match"),
+        "expected mismatched resume key refusal, got: {}",
+        wrong_key_err.message
+    );
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(true));
+
+    // Native key drift (durable store says K3-expected while bound adapter has K3-old) must NOT
+    // return AlreadyLive; replacement must spawn K3-expected and kill old adapter.
+    state
+        .identity
+        .set_resume_key(&sid, "K3-expected")
+        .await
+        .unwrap();
+    let replace_resp = explicit_acp_revive_response(&state, &sid).await;
+    assert!(replace_resp.error.is_none(), "{:?}", replace_resp.error);
+    let list = spawned.lock().unwrap().clone();
+    assert_eq!(list.len(), 2);
+    assert!(!list[0].is_alive());
+    assert!(list[1].is_alive());
+    assert_eq!(state.agent.is_harness_alive(&sid), Some(true));
+    assert_eq!(
+        list[1].acp_session_id().await.as_deref(),
+        Some("K3-expected")
+    );
+
+    // An unrelated stale engine returning -32603 Resource not found cannot invalidate the newer
+    // bound adapter for `sid`.
+    let stale_adapter = ClaudeAdapter::with_command(HarnessCommand {
+        program: FAKE_ACP_MODEL_FIXTURE_BIN.into(),
+        args: vec![],
+        cwd: None,
+        env: vec![(
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+            "Resource not found".into(),
+        )],
+    });
+    stale_adapter.open_session().await.unwrap();
+    stale_adapter.inject("stale-turn".into()).await.unwrap_err();
+    assert!(!stale_adapter.is_alive());
+    stale_adapter.kill().await;
+    assert!(
+        state.agent.is_harness_alive(&sid) == Some(true) && list[1].is_alive(),
+        "stale adapter failure must never invalidate newer bound session"
+    );
+
+    // Explicit resume with missing stored native resume key remains fail-closed.
+    let missing_sid = SessionId("s_acp_missing_key".into());
+    state
+        .register_and_wake(
+            &missing_sid,
+            "a_acp_missing_key",
+            Some("missing-key-acp"),
+            "default",
+            hid("claude"),
+            None,
+            "ck_missing_key",
+            Some(root.path().to_string_lossy().into_owned()),
+            "acp",
+            None,
+        )
+        .await
+        .unwrap();
+    let missing_resp = explicit_acp_revive_response(&state, &missing_sid).await;
+    assert!(
+        missing_resp.error.is_some(),
+        "explicit ACP resume without a stored native key must fail closed"
+    );
+
+    state.shutdown_startup_revive_coordinator().await;
+    state.teardown_owned_transports_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}

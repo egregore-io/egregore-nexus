@@ -1267,6 +1267,28 @@ fn is_queue_backed_harness(harness: Option<&HarnessId>) -> bool {
     harness.is_some_and(|h| h.as_str() == "hermes")
 }
 
+fn is_acp_session_missing_error(err: &agent_client_protocol::Error) -> bool {
+    let code: i32 = err.code.into();
+    if code == -32002 {
+        return true;
+    }
+    if code != -32603 {
+        return false;
+    }
+    let matches_missing = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("resource not found")
+            || lower.contains("session not found")
+            || lower.contains("no conversation found")
+    };
+    matches_missing(&err.message)
+        || err
+            .data
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(matches_missing)
+}
+
 /// Bounded evidence independent of caller lifetime, reply buffers and local turn locks.
 /// A newer request over unresolved work permanently loses single-request completion authority
 /// for this binding; no request registry or guessed native start state is maintained.
@@ -1275,6 +1297,7 @@ struct PromptEvidence {
     owner: String,
     revision: u64,
     state: TurnState,
+    session_live: bool,
     current_request: Option<serde_json::Value>,
     older_unresolved: bool,
     queue_ack: bool,
@@ -1287,6 +1310,7 @@ impl PromptEvidence {
             owner: nexus_common::new_binding_id(),
             revision: 0,
             state: TurnState::Unavailable,
+            session_live: false,
             current_request: None,
             older_unresolved: false,
             queue_ack: false,
@@ -1299,9 +1323,22 @@ impl PromptEvidence {
         if self.state != TurnState::Unavailable {
             self.state = TurnState::Unknown;
         }
+        self.session_live = false;
         self.current_request = None;
         self.older_unresolved = false;
         self.queue_ack = false;
+    }
+
+    fn mark_session_live(&mut self, connection: &str) {
+        if self.connection == connection && self.state != TurnState::Unavailable {
+            self.session_live = true;
+        }
+    }
+
+    fn invalidate_session(&mut self, connection: &str) {
+        if self.connection == connection {
+            self.session_live = false;
+        }
     }
 
     fn submitted(&mut self, id: serde_json::Value) {
@@ -1335,9 +1372,12 @@ impl PromptEvidence {
     }
 
     fn disconnected(&mut self, connection: &str) {
-        if self.connection == connection && self.state != TurnState::Unavailable {
-            self.state = TurnState::Unavailable;
-            self.revision += 1;
+        if self.connection == connection {
+            self.session_live = false;
+            if self.state != TurnState::Unavailable {
+                self.state = TurnState::Unavailable;
+                self.revision += 1;
+            }
         }
     }
 
@@ -1383,6 +1423,7 @@ pub struct AcpInitialLaunchAdoption {
     connection: Arc<AsyncMutex<Option<LiveConn>>>,
     protocol: Arc<super::session_protocol::Bridge>,
     metadata: Arc<Mutex<ModelMetadataCollector>>,
+    evidence: Arc<Mutex<PromptEvidence>>,
     owner: String,
     receipt: Arc<AcpInitialLaunchCompletion>,
     finished: bool,
@@ -1427,6 +1468,9 @@ impl AcpInitialLaunchAdoption {
                 .adopt_initial_launch(&self.owner, self.protocol.completion_payload(&self.receipt));
         })?;
         live.session_id = Some(self.receipt.native_root().to_owned().into());
+        if !self.protocol.is_disconnected() {
+            self.evidence.lock().unwrap().mark_session_live(&self.owner);
+        }
         self.finished = true;
         Ok(())
     }
@@ -1641,6 +1685,7 @@ impl AcpEngine {
             connection: self.conn.clone(),
             protocol: current.protocol.clone(),
             metadata: self.model_metadata.clone(),
+            evidence: self.evidence.clone(),
             owner: current.model_connection_owner.clone(),
             receipt,
             finished: false,
@@ -1701,14 +1746,23 @@ impl AcpEngine {
             message: error.message,
             data: error.data,
         };
+        let record_error = |error: &agent_client_protocol::Error| {
+            self.record_acp_error(&protocol, &owner, error);
+        };
         let response = match method {
             "session/set_config_option" => {
                 let request: SetSessionConfigOptionRequest =
                     serde_json::from_value(params.clone()).map_err(invalid)?;
                 let sent = protocol
                     .send_legacy_request(&connection, request)
-                    .map_err(native_error)?;
-                let typed = sent.block_task().await.map_err(native_error)?;
+                    .map_err(|error| {
+                        record_error(&error);
+                        native_error(error)
+                    })?;
+                let typed = sent.block_task().await.map_err(|error| {
+                    record_error(&error);
+                    native_error(error)
+                })?;
                 self.native_state
                     .lock()
                     .unwrap()
@@ -1719,8 +1773,14 @@ impl AcpEngine {
                     serde_json::from_value(params.clone()).map_err(invalid)?;
                 let sent = protocol
                     .send_legacy_request(&connection, request)
-                    .map_err(native_error)?;
-                let typed = sent.block_task().await.map_err(native_error)?;
+                    .map_err(|error| {
+                        record_error(&error);
+                        native_error(error)
+                    })?;
+                let typed = sent.block_task().await.map_err(|error| {
+                    record_error(&error);
+                    native_error(error)
+                })?;
                 self.native_state
                     .lock()
                     .unwrap()
@@ -1732,7 +1792,10 @@ impl AcpEngine {
                 let mut metadata = self.model_metadata.lock().unwrap();
                 protocol
                     .send_legacy_notification(&connection, request.clone())
-                    .map_err(native_error)?;
+                    .map_err(|error| {
+                        record_error(&error);
+                        native_error(error)
+                    })?;
                 metadata.cancel_prompt(&owner, &request.session_id.0);
                 self.cancel_generation
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -2036,7 +2099,10 @@ impl AcpEngine {
         let mut metadata = self.model_metadata.lock().unwrap();
         protocol
             .send_legacy_notification(&connection, CancelNotification::new(session_id.clone()))
-            .map_err(|e| NexusError::Adapter(format!("session/cancel failed: {e}")))?;
+            .map_err(|e| {
+                self.record_acp_error(&protocol, &model_owner, &e);
+                NexusError::Adapter(format!("session/cancel failed: {e}"))
+            })?;
         {
             let facts = self.evidence.lock().unwrap();
             if facts.connection == model_owner {
@@ -2112,6 +2178,28 @@ impl AcpEngine {
     /// True once a live connection has been established.
     pub async fn is_connected(&self) -> bool {
         self.conn.lock().await.is_some()
+    }
+
+    /// True only while the current connection is active and a native ACP session is live.
+    pub fn is_alive(&self) -> bool {
+        let evidence = self.evidence.lock().unwrap();
+        evidence.state != TurnState::Unavailable && evidence.session_live
+    }
+
+    fn record_acp_error(
+        &self,
+        protocol: &super::session_protocol::Bridge,
+        connection_owner: &str,
+        err: &agent_client_protocol::Error,
+    ) {
+        if protocol.is_disconnected() {
+            self.evidence.lock().unwrap().disconnected(connection_owner);
+        } else if is_acp_session_missing_error(err) {
+            self.evidence
+                .lock()
+                .unwrap()
+                .invalidate_session(connection_owner);
+        }
     }
 
     /// Terminate the spawned harness process group. No-op if the process has already exited or was
@@ -2503,7 +2591,13 @@ impl AcpEngine {
                     live.protocol.bind_root(&resp.session_id.to_string());
                     let opened_sid = resp.session_id.0.clone();
                     live.session_id = Some(resp.session_id);
-                    self.evidence.lock().unwrap().reset_binding();
+                    {
+                        let mut evidence = self.evidence.lock().unwrap();
+                        evidence.reset_binding();
+                        if !live.protocol.is_disconnected() {
+                            evidence.mark_session_live(&live.model_connection_owner);
+                        }
+                    }
                     if let Some(recorder) = live.lifecycle_recorder.as_ref() {
                         recorder.record(
                             opened_sid.as_ref(),
@@ -2595,6 +2689,9 @@ impl AcpEngine {
                     } else {
                         evidence.reset_binding();
                     }
+                    if !live.protocol.is_disconnected() {
+                        evidence.mark_session_live(&live.model_connection_owner);
+                    }
                     live.session_id = Some(session_id.clone());
                     if let Some(recorder) = live.lifecycle_recorder.as_ref() {
                         recorder.record(
@@ -2608,6 +2705,7 @@ impl AcpEngine {
                     }
                 }
                 Ok(Err(error)) => {
+                    self.record_acp_error(&live.protocol, &live.model_connection_owner, &error);
                     return Err(NexusError::Adapter(format!("session/load failed: {error}")));
                 }
                 Err(_) => {
@@ -2717,6 +2815,9 @@ impl AcpEngine {
                     } else {
                         evidence.reset_binding();
                     }
+                    if !live.protocol.is_disconnected() {
+                        evidence.mark_session_live(&live.model_connection_owner);
+                    }
                     live.session_id = Some(session_id.clone());
                     if let Some(recorder) = live.lifecycle_recorder.as_ref() {
                         recorder.record(
@@ -2730,6 +2831,7 @@ impl AcpEngine {
                     }
                 }
                 Ok(Err(error)) => {
+                    self.record_acp_error(&live.protocol, &live.model_connection_owner, &error);
                     return Err(NexusError::Adapter(format!(
                         "session/resume failed: {error}"
                     )));
@@ -2894,13 +2996,21 @@ impl AcpEngine {
                         vec![ContentBlock::Text(TextContent::new(prompt))],
                     ),
                 )
-                .map_err(|_| NexusError::Adapter("native ACP prompt admission refused".into()))?;
+                .map_err(|e| {
+                    if protocol.is_disconnected() {
+                        evidence.disconnected(&model_owner);
+                    } else if is_acp_session_missing_error(&e) {
+                        evidence.invalidate_session(&model_owner);
+                    }
+                    NexusError::Adapter("native ACP prompt admission refused".into())
+                })?;
             if evidence.owner == owner && evidence.state != TurnState::Unavailable {
                 evidence.submitted(sent.id());
             }
             let id = serde_json::to_value(sent.id()).expect("SDK request id serializes");
             metadata.register_prompt(&model_owner, id.clone(), &acp_session);
-            let pending = PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, id);
+            let pending =
+                PendingMetadataRequest::new(self.model_metadata.clone(), model_owner.clone(), id);
             (sent, pending)
         };
         if let Some(event) = accepted_event {
@@ -3135,6 +3245,7 @@ impl AcpEngine {
             }
             Ok(TurnEnd::Response(Err(e))) => {
                 warn!(target: "nexus_agent::acp", acp_session = %acp_session, error = %e, "ACP session/prompt failed");
+                self.record_acp_error(&protocol, &model_owner, &e);
                 let classified = self.harness.clone().and_then(|harness| {
                     let source = format!("{harness}.acp.prompt_error");
                     classify_acp_prompt_error(harness, &e, &source)
@@ -3349,12 +3460,18 @@ impl AcpEngine {
             );
 
             // Nonblocking write-capacity & frame-limit reservation before entering leaf locks.
-            let prepared = protocol
-                .prepare_legacy_prompt_write(&request)
-                .map_err(|message| ContractError {
-                    code: codes::INTERNAL_ERROR,
-                    message,
-                })?;
+            let prepared = match protocol.prepare_legacy_prompt_write(&request) {
+                Ok(prepared) => prepared,
+                Err(message) => {
+                    if protocol.is_disconnected() {
+                        self.evidence.lock().unwrap().disconnected(&model_owner);
+                    }
+                    return Err(ContractError {
+                        code: codes::INTERNAL_ERROR,
+                        message,
+                    });
+                }
+            };
 
             // 5. Acquire remaining synchronous locks in strict global order; Bridge.state is true leaf.
             let mut metadata = self.model_metadata.lock().unwrap();
@@ -3383,6 +3500,9 @@ impl AcpEngine {
                     super::session_protocol::PromptCommitError::DisconnectedOrStaleRoot(message)
                     | super::session_protocol::PromptCommitError::Serialization(message),
                 ) => {
+                    if protocol.is_disconnected() {
+                        evidence.disconnected(&model_owner);
+                    }
                     return Err(ContractError {
                         code: codes::INTERNAL_ERROR,
                         message,
@@ -3404,6 +3524,9 @@ impl AcpEngine {
             }
             let req_id = serde_json::to_value(prompt_turn.id()).expect("SDK request id serializes");
             metadata.register_prompt(&model_owner, req_id.clone(), &acp_session);
+            let supervisor_connection_owner = model_owner.clone();
+            let supervisor_evidence = Arc::clone(&self.evidence);
+            let supervisor_protocol = Arc::clone(&protocol);
             let pending_metadata =
                 PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, req_id);
 
@@ -3466,6 +3589,12 @@ impl AcpEngine {
                         let _ = supervisor_proj_cmd_tx.send(super::ProjectionCommand::Start);
                     }
                     Ok(Err(message)) => {
+                        if supervisor_protocol.is_disconnected() {
+                            supervisor_evidence
+                                .lock()
+                                .unwrap()
+                                .disconnected(&supervisor_connection_owner);
+                        }
                         if let Some(recorder) = lifecycle_recorder.as_ref() {
                             recorder.record(
                                 acp_session.as_ref(),
@@ -3496,6 +3625,12 @@ impl AcpEngine {
                         return;
                     }
                     Err(_) => {
+                        if supervisor_protocol.is_disconnected() {
+                            supervisor_evidence
+                                .lock()
+                                .unwrap()
+                                .disconnected(&supervisor_connection_owner);
+                        }
                         if let Some(recorder) = lifecycle_recorder.as_ref() {
                             recorder.record(
                                 acp_session.as_ref(),
@@ -3622,9 +3757,19 @@ impl AcpEngine {
                         }
                     }
                     Ok(TurnEnd::Response(Err(e))) => {
-                        let reason = if protocol.is_disconnected() {
+                        let reason = if supervisor_protocol.is_disconnected() {
+                            supervisor_evidence
+                                .lock()
+                                .unwrap()
+                                .disconnected(&supervisor_connection_owner);
                             super::TurnErrorReason::Disconnected
                         } else {
+                            if is_acp_session_missing_error(&e) {
+                                supervisor_evidence
+                                    .lock()
+                                    .unwrap()
+                                    .invalidate_session(&supervisor_connection_owner);
+                            }
                             super::TurnErrorReason::NativeError
                         };
                         super::TurnTerminalOutcome::Error {

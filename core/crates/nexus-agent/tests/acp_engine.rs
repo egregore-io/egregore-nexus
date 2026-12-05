@@ -2953,3 +2953,279 @@ async fn t142_acp_spawn_does_not_trap_orphaned_grandchildren_as_zombies() {
         "daemon process must not accumulate unreaped zombie children (orphan_pid={orphan_pid:?}, zombies={zombies:?})"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_engine_is_alive_tracks_session_lifecycle_and_disconnect() {
+    let engine = AcpEngine::new();
+    assert!(
+        !engine.is_alive(),
+        "fresh unconnected engine must not report alive"
+    );
+
+    engine
+        .spawn_and_initialize(&fake_command())
+        .await
+        .expect("spawn + initialize");
+    assert!(
+        !engine.is_alive(),
+        "initialize-only engine without an opened ACP session must not report alive"
+    );
+
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+    assert!(
+        engine.is_alive(),
+        "engine must report alive after session/new"
+    );
+
+    engine.kill().await;
+    assert!(
+        !engine.is_alive(),
+        "engine must report not alive after kill()"
+    );
+
+    let load_engine = AcpEngine::new();
+    load_engine
+        .spawn_and_initialize(&fake_command())
+        .await
+        .expect("spawn + initialize for load_session");
+    assert!(
+        !load_engine.is_alive(),
+        "initialize-only engine before load_session must not report alive"
+    );
+    load_engine
+        .load_session("k-load-lifecycle", None, &LaunchCtx::default())
+        .await
+        .expect("session/load");
+    assert!(
+        load_engine.is_alive(),
+        "engine must report alive after session/load"
+    );
+
+    let pid = load_engine.spawned_pid().expect("spawned child pid");
+    // Simulate unexpected child self-exit / EOF without calling engine.kill().
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while load_engine.is_alive() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child exit/EOF must flip is_alive() to false");
+    assert!(!load_engine.is_alive());
+}
+
+#[tokio::test]
+async fn acp_engine_marks_session_dead_on_resource_not_found_without_affecting_transient_errors() {
+    use async_trait::async_trait;
+    use nexus_agent::adapter::spawn_spec::SpawnSpecAdapter;
+    use nexus_agent::registry::AdapterRegistry;
+    use nexus_agent::service::Agent;
+    use nexus_contracts::ports::{
+        PromptAcceptanceFence, PromptAcceptanceOutcome, PromptEntryFenceGuard, PromptFenceDecision,
+        PromptTransportReceipt,
+    };
+    use nexus_contracts::{
+        AgentTurnExecutionPort, AssignProjectResponse, Caller, ContractError, EventSink,
+        HeartbeatResponse, IdentityPort, MemberListRequest, MemberListResponse, RegisterRequest,
+        RegisterResponse, StatusRequest, StatusResponse, Whoami, WsEvent,
+    };
+
+    struct TestStubIdentity;
+    #[async_trait]
+    impl IdentityPort for TestStubIdentity {
+        async fn register(&self, _r: RegisterRequest) -> Result<RegisterResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn whoami(&self, _c: &Caller) -> Result<Whoami, ContractError> {
+            unimplemented!()
+        }
+        async fn resolve(&self, _p: &str, name: &str) -> Result<Caller, ContractError> {
+            Err(ContractError {
+                code: nexus_contracts::codes::NOT_FOUND,
+                message: name.into(),
+            })
+        }
+        async fn members(
+            &self,
+            _c: &Caller,
+            _r: MemberListRequest,
+        ) -> Result<MemberListResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn status(
+            &self,
+            _c: &Caller,
+            _r: StatusRequest,
+        ) -> Result<StatusResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn heartbeat(&self, _c: &Caller) -> Result<HeartbeatResponse, ContractError> {
+            unimplemented!()
+        }
+        async fn assign_project(
+            &self,
+            _n: &str,
+            _t: &str,
+        ) -> Result<AssignProjectResponse, ContractError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Default)]
+    struct TestNoopSink;
+    #[async_trait]
+    impl EventSink for TestNoopSink {
+        async fn emit(&self, _e: WsEvent) {}
+    }
+
+    struct TestFenceGuard;
+    impl PromptEntryFenceGuard for TestFenceGuard {
+        fn try_enter(&self) -> bool {
+            true
+        }
+    }
+
+    struct TestFence;
+    #[async_trait]
+    impl PromptAcceptanceFence for TestFence {
+        async fn acquire_before_shutdown(&self) -> PromptFenceDecision {
+            PromptFenceDecision::Armed(Box::new(TestFenceGuard))
+        }
+        fn notify_turn_released(&self) {}
+    }
+
+    // 1. Transient prompt error in inject_turn must NOT invalidate is_alive().
+    let mut transient_cmd = fake_command();
+    transient_cmd.env.push((
+        "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+        "temporary upstream rate limit".into(),
+    ));
+    let transient_engine = AcpEngine::new();
+    transient_engine
+        .spawn_and_initialize(&transient_cmd)
+        .await
+        .unwrap();
+    transient_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    assert!(transient_engine.is_alive());
+    transient_engine
+        .inject("transient".into())
+        .await
+        .unwrap_err();
+    assert!(
+        transient_engine.is_alive(),
+        "unrelated transient prompt error must keep session alive"
+    );
+    transient_engine.kill().await;
+
+    // 2. -32603 Resource not found in inject_turn must invalidate is_alive() while process stays up.
+    let mut missing_cmd = fake_command();
+    missing_cmd.env.push((
+        "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+        "Resource not found".into(),
+    ));
+    let missing_engine = AcpEngine::new();
+    missing_engine
+        .spawn_and_initialize(&missing_cmd)
+        .await
+        .unwrap();
+    missing_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    assert!(missing_engine.is_alive());
+    missing_engine.inject("missing".into()).await.unwrap_err();
+    assert!(
+        !missing_engine.is_alive(),
+        "-32603 Resource not found in inject_turn must flip is_alive() to false"
+    );
+    assert!(
+        missing_engine.is_connected().await,
+        "child process remained connected even though ACP session is missing"
+    );
+    missing_engine.kill().await;
+
+    // 3. -32603 with string data "Resource not found" in submit_prompt_for_acceptance must flip
+    //    is_alive() and cause subsequent admission to fail closed.
+    let mut accept_cmd = fake_command();
+    accept_cmd.env.push((
+        "FAKE_ACP_PROMPT_ERROR_DATA".into(),
+        "Resource not found".into(),
+    ));
+    let adapter = Arc::new(SpawnSpecAdapter::new(
+        HarnessId::new("claude").unwrap(),
+        accept_cmd,
+        LaunchCtx::default(),
+    ));
+    adapter.open_session().await.unwrap();
+
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(TestStubIdentity),
+        Arc::new(TestNoopSink),
+    );
+    let sid = SessionId("s_accept_missing".into());
+    agent.bind_session(sid.clone(), "worker", "default", adapter.clone(), false);
+    assert!(adapter.is_alive());
+    assert!(agent.is_live(&sid));
+
+    let accepted_event = WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: json!({
+            "text": "hello",
+            "clientMessageId": "cm_missing_1",
+            "name": "operator",
+            "kind": "local.human",
+        }),
+    };
+    let outcome = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "hello".into(),
+            Arc::new(TestNoopSink),
+            accepted_event.clone(),
+            Arc::new(TestFence),
+        )
+        .await;
+    let receipt = match outcome {
+        PromptAcceptanceOutcome::Submitted(receipt) => receipt,
+        other => panic!("expected Submitted, got {other:?}"),
+    };
+    assert!(matches!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    ));
+    agent.wait_for_turn_completion(&sid).await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while adapter.is_alive() || agent.is_live(&sid) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("supervisor Resource not found must invalidate adapter/agent liveness");
+
+    let second = agent
+        .submit_prompt_for_acceptance(
+            &sid,
+            "second".into(),
+            Arc::new(TestNoopSink),
+            accepted_event,
+            Arc::new(TestFence),
+        )
+        .await;
+    assert!(
+        matches!(second, PromptAcceptanceOutcome::RejectedBeforeWrite(_)),
+        "subsequent submit_prompt_for_acceptance on session-lost adapter must fail closed, got {second:?}"
+    );
+    adapter.kill().await;
+}

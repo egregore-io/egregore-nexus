@@ -142,3 +142,61 @@ async fn open_session_for_resume_fail_leaves_live_injectable_binding() {
         .await
         .expect("inject_turn must land on the live fallback session");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_adapter_is_alive_reflects_engine_exit_and_missing_session() {
+    let missing_cmd = HarnessCommand {
+        program: FAKE_HARNESS.to_string(),
+        args: vec![],
+        cwd: None,
+        env: vec![(
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".to_string(),
+            "Resource not found".to_string(),
+        )],
+    };
+    let missing_adapter = ClaudeAdapter::with_command(missing_cmd);
+    assert!(
+        !missing_adapter.is_alive(),
+        "unopened ClaudeAdapter must not report alive"
+    );
+    missing_adapter.open_session().await.unwrap();
+    assert!(
+        missing_adapter.is_alive(),
+        "opened ClaudeAdapter must report alive"
+    );
+    missing_adapter
+        .inject("probe".into())
+        .await
+        .expect_err("missing session prompt must error");
+    assert!(
+        !missing_adapter.is_alive(),
+        "ClaudeAdapter::is_alive must flip false after -32603 Resource not found"
+    );
+    missing_adapter.kill().await;
+
+    let exit_cmd = HarnessCommand {
+        program: FAKE_HARNESS.to_string(),
+        args: vec![],
+        cwd: None,
+        env: vec![],
+    };
+    let exit_adapter = ClaudeAdapter::with_command(exit_cmd);
+    exit_adapter.open_session().await.unwrap();
+    assert!(exit_adapter.is_alive());
+    let pid = exit_adapter
+        .runtime_process_ids()
+        .expect("live ClaudeAdapter process ids")
+        .os_pid;
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while exit_adapter.is_alive() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ClaudeAdapter::is_alive must flip false after engine child exit");
+    assert!(!exit_adapter.is_alive());
+}

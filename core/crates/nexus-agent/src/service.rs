@@ -450,6 +450,7 @@ impl Agent {
             errored,
             reporting,
         )
+        .0
     }
 
     fn insert_session_entry(
@@ -460,12 +461,17 @@ impl Agent {
         adapter: Arc<dyn Adapter>,
         errored: bool,
         reporting: Option<Arc<dyn ModelObservationSink>>,
-    ) -> Arc<SessionBinding> {
+    ) -> (Arc<SessionBinding>, Option<Arc<dyn Adapter>>) {
         // Close the captured OLD sink before publishing its replacement under the same exclusion.
-        let old_deferred = sessions.get(&session).and_then(|old| old.deferred.clone());
-        if let Some(old) = sessions.get(&session) {
-            old.close_observer();
-        }
+        let (old_deferred, old_adapter) = sessions
+            .get(&session)
+            .map(|old| {
+                old.close_observer();
+                let old_adapter =
+                    (!Arc::ptr_eq(&old.adapter, &adapter)).then(|| old.adapter.clone());
+                (old.deferred.clone(), old_adapter)
+            })
+            .unwrap_or((None, None));
         let binding = Arc::new(SessionBinding::default());
         sessions.insert(
             session,
@@ -485,11 +491,10 @@ impl Agent {
                 projection_tail: Arc::new(ProjectionTail::default()),
             },
         );
-        drop(sessions);
         if let Some(old) = old_deferred {
             old.revoke();
         }
-        binding
+        (binding, old_adapter)
     }
 
     /// Open + bind an adapter under a **caller-supplied** session id + project (used by the daemon's
@@ -857,14 +862,21 @@ impl Agent {
         if let Some(acp) = &u.native_root {
             let _ = self.identity.set_resume_key(&u.session, acp).await;
         }
-        let binding = self.bind_session_entry(
-            u.session.clone(),
-            u.name.clone(),
-            u.project.clone(),
-            u.adapter.clone(),
-            false,
-            u.pending.0.clone(),
-        );
+        let (binding, replaced_adapter) = {
+            let mut sessions = self.sessions.lock().unwrap();
+            Self::insert_session_entry(
+                &mut sessions,
+                u.session.clone(),
+                u.name.clone(),
+                u.project.clone(),
+                u.adapter.clone(),
+                false,
+                u.pending.0.clone(),
+            )
+        };
+        if let Some(old_adapter) = replaced_adapter {
+            old_adapter.kill().await;
+        }
         self.finish_session_publication(u, binding).await
     }
 
@@ -893,7 +905,7 @@ impl Agent {
         u: UnpublishedAcpSession,
         expected: &SessionPublicationFence,
     ) -> Result<OpenedSession, UnpublishedAcpSession> {
-        let binding = {
+        let (binding, replaced_adapter) = {
             let mut sessions = self.sessions.lock().unwrap();
             let current = sessions.get(&u.session).map(|entry| &entry.binding);
             let matches = match (current, expected.binding.as_ref()) {
@@ -914,6 +926,9 @@ impl Agent {
                 u.pending.0.clone(),
             )
         };
+        if let Some(old_adapter) = replaced_adapter {
+            old_adapter.kill().await;
+        }
         Ok(self.finish_session_publication(u, binding).await)
     }
 
@@ -1005,6 +1020,12 @@ impl Agent {
         self.adapter_for(session).is_ok_and(|a| a.is_alive())
     }
 
+    /// Native ACP session id reported by the session's current usable adapter, if any.
+    pub async fn acp_session_id(&self, session: &SessionId) -> Option<String> {
+        let adapter = self.adapter_for(session).ok()?;
+        adapter.acp_session_id().await
+    }
+
     /// Remove only the exact successful binding represented by this receipt.
     /// Close/remove under the binding lock, then kill only that removed adapter
     /// outside it. A later replacement is never detached or killed by an old receipt.
@@ -1065,6 +1086,12 @@ impl Agent {
                 session.0
             )));
         }
+        if !entry.adapter.is_alive() {
+            return Err(AgentError::Adapter(format!(
+                "session {} adapter is not alive; message held",
+                session.0
+            )));
+        }
         Ok(entry.adapter.clone())
     }
 
@@ -1079,6 +1106,12 @@ impl Agent {
         if !entry.ready() {
             return Err(AgentError::Adapter(format!(
                 "session {} is errored (adapter not open); message held",
+                session.0
+            )));
+        }
+        if !entry.adapter.is_alive() {
+            return Err(AgentError::Adapter(format!(
+                "session {} adapter is not alive; message held",
                 session.0
             )));
         }
@@ -1813,6 +1846,14 @@ impl AgentTurnExecutionPort for Agent {
                     )),
                 ));
             }
+            if !entry.adapter.is_alive() {
+                return PromptAcceptanceOutcome::RejectedBeforeWrite(to_contract(
+                    AgentError::Adapter(format!(
+                        "session {} adapter is not alive; message held",
+                        recipient.0
+                    )),
+                ));
+            }
             (entry.adapter.clone(), entry.binding.clone())
         };
 
@@ -1948,10 +1989,15 @@ impl AgentTurnExecutionPort for Agent {
                 let Some(entry) = sessions.get(&self.recipient) else {
                     return Err(to_contract(AgentError::NoSession(self.recipient.0.clone())));
                 };
-                if !entry.ready() || !Arc::ptr_eq(&entry.binding, &self.captured_binding) {
+                if !entry.ready()
+                    || !entry.adapter.is_alive()
+                    || !Arc::ptr_eq(&entry.binding, &self.captured_binding)
+                {
                     return Err(ContractError {
                         code: nexus_contracts::codes::INVALID_PARAMS,
-                        message: "adapter binding changed before prompt acceptance".into(),
+                        message:
+                            "adapter binding changed or became unusable before prompt acceptance"
+                                .into(),
                     });
                 }
                 let mut handoff = AgentHandoffCommit {
