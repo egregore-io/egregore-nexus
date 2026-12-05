@@ -508,3 +508,128 @@ pub fn has_setup_screen_lower(lower: &str) -> bool {
                 || lower.contains("authenticate")
                 || lower.contains("account")))
 }
+
+/// Strictly match composer box text against an interrupted delivered prompt's `raw_text`.
+///
+/// Handles Claude's rendering: optional leading `'\u{a0}'` (NBSP) or `' '` on line 0,
+/// `"  "` two-space continuation indents on lines `1..N`, terminal-width soft-wrapping, and
+/// trailing newline/ASCII-space rendering normalization. Enforces exact non-whitespace ("ink")
+/// equality and line-indent consistency; callers must separately prove zero post-Stop human
+/// keystrokes (`key_seq == interrupt_key_mark`) so whitespace-only human edits never match.
+pub fn matches_interrupted_composer_text(raw_text: &str, box_text: &str) -> bool {
+    let raw_norm = nexus_common::input_receipt::normalize_line_endings(raw_text);
+    let raw_trimmed = raw_norm.trim_end_matches('\n');
+    let box_norm = nexus_common::input_receipt::normalize_line_endings(box_text);
+    let box_trimmed = box_norm.trim_end_matches('\n');
+
+    let ink = |text: &str| {
+        text.chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+    };
+    let raw_ink = ink(raw_trimmed);
+    if raw_trimmed.is_empty() || raw_ink.is_empty() {
+        return false;
+    }
+
+    let raw_lines: Vec<&str> = raw_trimmed.split('\n').collect();
+    let box_lines_raw: Vec<&str> = box_trimmed.split('\n').collect();
+    if box_lines_raw.len() < raw_lines.len() {
+        return false;
+    }
+
+    let mut tail_stripped = Vec::with_capacity(box_lines_raw.len().saturating_sub(1));
+    for line in &box_lines_raw[1..] {
+        if line.is_empty() {
+            tail_stripped.push("");
+        } else if let Some(rest) = line.strip_prefix("  ") {
+            tail_stripped.push(rest);
+        } else {
+            return false;
+        }
+    }
+
+    let box_0 = box_lines_raw[0];
+    let mut line0_candidates = [None, None, None];
+    let mut count = 0;
+    line0_candidates[count] = Some(box_0);
+    count += 1;
+    if let Some(rest) = box_0.strip_prefix('\u{a0}') {
+        line0_candidates[count] = Some(rest);
+        count += 1;
+    } else if let Some(rest) = box_0.strip_prefix(' ') {
+        line0_candidates[count] = Some(rest);
+        count += 1;
+    }
+
+    line0_candidates[..count].iter().flatten().any(|first_line| {
+        let mut stripped = Vec::with_capacity(box_lines_raw.len());
+        stripped.push(*first_line);
+        stripped.extend_from_slice(&tail_stripped);
+        stripped_lines_match(&raw_lines, &stripped, &raw_ink, &ink)
+    })
+}
+
+fn stripped_lines_match(
+    raw_lines: &[&str],
+    stripped: &[&str],
+    raw_ink: &str,
+    ink: &dyn Fn(&str) -> String,
+) -> bool {
+    if stripped.len() < raw_lines.len() {
+        return false;
+    }
+    let joined = stripped.join("\n");
+    if ink(&joined) != raw_ink {
+        return false;
+    }
+    if stripped.len() == raw_lines.len() {
+        return raw_lines
+            .iter()
+            .zip(stripped.iter())
+            .all(|(raw, box_line)| raw.trim_end_matches(' ') == box_line.trim_end_matches(' '));
+    }
+    partition_wrapped_lines(raw_lines, stripped)
+}
+
+fn partition_wrapped_lines(raw_lines: &[&str], stripped: &[&str]) -> bool {
+    let mut j = 0usize;
+    for raw_line in raw_lines {
+        if j >= stripped.len() {
+            return false;
+        }
+        if raw_line.trim_matches(' ').is_empty() {
+            if !stripped[j].is_empty() {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        let first_chunk = stripped[j].trim_end_matches(' ');
+        if first_chunk.is_empty() {
+            return false;
+        }
+        let Some(mut rem) = raw_line.trim_end_matches(' ').strip_prefix(first_chunk) else {
+            return false;
+        };
+        j += 1;
+        while !rem.trim_end_matches(' ').is_empty() {
+            if j >= stripped.len() {
+                return false;
+            }
+            let chunk = stripped[j].trim_end_matches(' ');
+            if chunk.is_empty() {
+                return false;
+            }
+            if let Some(rest) = rem.strip_prefix(chunk) {
+                rem = rest;
+            } else if let Some(rest) = rem.trim_start_matches(' ').strip_prefix(chunk) {
+                rem = rest;
+            } else {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    j == stripped.len()
+}
