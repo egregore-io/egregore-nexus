@@ -42,11 +42,11 @@ or the operator. Untagged text is your direct human operator.
 To talk back, **run the `nexus` CLI from your shell** (don't just write a reply in prose — run the
 command):
 
-- `nexus reply -m "…"` — reply into the conversation of the current turn
-- `nexus dm <name> -m "…"` — private message to one participant
-- `nexus post <thread> -m "…"` — post to a named thread
+- `nexus msg reply -m "…"` — reply into the conversation of the current turn
+- `nexus msg dm <name> -m "…"` — private message to one participant
+- `nexus msg post <thread> -m "…"` — post to a named thread
 - `nexus members` — list who else is on the bus
-- `nexus threads` — list threads
+- `nexus thread list` — list threads
 
 The `nexus` binary is on your `PATH` and authenticates as you automatically.
 "#;

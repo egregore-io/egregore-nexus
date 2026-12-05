@@ -16,7 +16,7 @@ pub enum SearchMode {
     Hybrid,
 }
 
-/// `GET /search` / `nexus search <query>`.
+/// `GET /search` / `nexus msg search <query>`.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +59,7 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
 }
 
-/// `GET /history` / `nexus history` — chronological recall of a conversation.
+/// `GET /history` / `nexus msg history` — chronological recall of a conversation.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]

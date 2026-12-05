@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-/// `nexus subscribe <topic>` — `group` = competing-consumer group.
+/// `nexus msg subscribe <topic>` — `group` = competing-consumer group.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -13,7 +13,7 @@ pub struct SubscribeRequest {
     pub group: Option<String>,
 }
 
-/// `nexus unsubscribe <topic>`.
+/// `nexus msg unsubscribe <topic>`.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +31,7 @@ pub struct SubscribeResponse {
     pub cursor: i64,
 }
 
-/// One topic in a list (`nexus topics`).
+/// One topic in a list (`nexus msg topics`).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +40,7 @@ pub struct TopicSummary {
     pub subscribers: u32,
 }
 
-/// `GET /topics` / `nexus topics` response.
+/// `GET /topics` / `nexus msg topics` response.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

@@ -1,6 +1,6 @@
 //! Drain-once batcher (spec §2.3.1). One wake = one bounded store page = one [`NexusBatch`],
 //! partitioned into the message store; the drop carries previews + ids so headed/MCP agents can
-//! call the `read` tool and CLI agents can run `nexus read <id>` for a truncated body. A one-row
+//! call the `read` tool and CLI agents can run `nexus msg read <id>` for a truncated body. A one-row
 //! lookahead reports that more mail is waiting without loading the recipient's full backlog. This
 //! mirrors AionCore's drain-once + split-ack.
 
@@ -29,7 +29,7 @@ impl InboxDrainer {
     ///   identifies the next waiting message without counting or loading the remaining backlog;
     /// - partitions into DMs (`Scope::Dm`) and threads (`Scope::Thread`/`Scope::Topic`);
     /// - caps each body at `preview_chars`, marking it `truncated=true` with a marker that leads
-    ///   with the MCP `read` tool and also names the CLI `nexus read <id>` fallback.
+    ///   with the MCP `read` tool and also names the CLI `nexus msg read <id>` fallback.
     /// - computes [`BatchCounts`] and the split-ack id vectors.
     pub async fn drain_once(
         inbox: &Inbox<'_>,
@@ -222,8 +222,9 @@ fn preview(body: &str, preview_chars: u32, id: &MessageId) -> (String, bool) {
         return (body.to_string(), false);
     }
     let head: String = body.chars().take(cap).collect();
-    let marker =
-        format!("[truncated — fetch full body: MCP `read` tool id={id} or CLI `nexus read {id}`]");
+    let marker = format!(
+        "[truncated — fetch full body: MCP `read` tool id={id} or CLI `nexus msg read {id}`]"
+    );
     (format!("{head} … {marker}"), true)
 }
 
@@ -359,7 +360,7 @@ mod tests {
         let t = &batch.threads[0];
         assert!(t.truncated, "long thread body must be truncated");
         assert!(t.body.contains(
-            "[truncated — fetch full body: MCP `read` tool id=m_03 or CLI `nexus read m_03`]"
+            "[truncated — fetch full body: MCP `read` tool id=m_03 or CLI `nexus msg read m_03`]"
         ));
         assert_eq!(t.thread.as_deref(), Some("backend"));
 

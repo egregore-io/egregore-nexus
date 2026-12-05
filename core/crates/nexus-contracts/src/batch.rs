@@ -19,7 +19,7 @@ pub struct BatchCounts {
 }
 
 /// One message in a drop = one `<nexus …>` element. `truncated` marks a preview-capped body
-/// (the agent fetches the full body with the MCP `read` tool, or CLI `nexus read <id>`).
+/// (the agent fetches the full body with the MCP `read` tool, or CLI `nexus msg read <id>`).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]

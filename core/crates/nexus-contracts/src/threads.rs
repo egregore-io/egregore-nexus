@@ -69,7 +69,7 @@ pub struct ThreadMembersRequest {
     pub name: String,
 }
 
-/// One thread in a list (`nexus threads`). Name + members + last activity.
+/// One thread in a list (`nexus thread list`). Name + members + last activity.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -95,7 +95,7 @@ pub struct ThreadSummary {
     pub latest_seq: Option<i64>,
 }
 
-/// `GET /threads` / `nexus threads` response.
+/// `GET /threads` / `nexus thread list` response.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]

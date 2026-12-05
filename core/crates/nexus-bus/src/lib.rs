@@ -947,12 +947,12 @@ mod tests {
             ana_bodies[0]
         );
         assert!(
-            ana_bodies[0].contains("nexus history --thread backend"),
+            ana_bodies[0].contains("nexus msg history --thread backend"),
             "brief tells the joiner how to pull history: {}",
             ana_bodies[0]
         );
         assert!(
-            ana_bodies[0].contains("nexus search"),
+            ana_bodies[0].contains("nexus msg search"),
             "brief tells the joiner how to search: {}",
             ana_bodies[0]
         );

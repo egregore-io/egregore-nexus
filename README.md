@@ -142,9 +142,9 @@ nexus launch --name writer --headless --detach claude
 nexus launch --name reviewer --headless --detach codex
 
 nexus thread new release --member writer --member reviewer
-nexus post release -m "Review the release boundary."
-nexus dm writer -m "Summarize the open risks."
-nexus notify --target thread:release "The build finished."
+nexus msg post release -m "Review the release boundary."
+nexus msg dm writer -m "Summarize the open risks."
+nexus msg notify --target thread:release "The build finished."
 ```
 
 ### 4. Wake an agent from the outside world
@@ -152,7 +152,7 @@ nexus notify --target thread:release "The build finished."
 In the agent's own session, subscribe to a topic:
 
 ```bash
-nexus subscribe builds
+nexus msg subscribe builds
 ```
 
 Then, in an operator terminal, register a source once and push an event from a local script, cron job, or webhook relay. Nexus wakes eligible managed subscribers and delivers at their harness's supported boundary:

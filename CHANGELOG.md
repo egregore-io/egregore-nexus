@@ -4,6 +4,11 @@
 
 ### Changed
 
+- Group the messaging commands under `nexus msg`: `dm`, `post`, `reply`, `publish`, `send`,
+  `notify`, `read`, `history`, `search`, `listen`, `threads`, `topics`, `subscribe`, and
+  `unsubscribe`. Add `nexus thread list` as the canonical thread lister (`nexus msg threads` is an
+  alias). The top-level forms keep working with identical flags and output as hidden aliases.
+  Agent skills and daemon hints now name the `nexus msg` forms.
 - Install only the matching native CLI/daemon package through exact-version npm optional
   dependencies instead of downloading all five platforms. Preserve the native path used by
   existing services and the 0.2.3 updater; verify platform, version and binary digest before use.

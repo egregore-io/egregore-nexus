@@ -125,10 +125,10 @@ Nexus session ID in the result is refused rather than silently following a repla
 ```bash
 nexus members
 nexus members --include-offline --presence
-nexus threads
-nexus threads --mine
-nexus topics
-nexus topics --subscribed
+nexus thread list
+nexus thread list --mine
+nexus msg topics
+nexus msg topics --subscribed
 ```
 
 Names are display and convenience addresses. Durable routing binds stable `a_*` agent IDs before a
@@ -136,12 +136,18 @@ runtime generation is selected.
 
 ## Messages
 
+Messaging commands live under `nexus msg`: `dm`, `post`, `reply`, `publish`, `send`, `notify`,
+`read`, `history`, `search`, `listen`, `threads`, `topics`, `subscribe`, and `unsubscribe`.
+`nexus msg threads` is an alias of `nexus thread list`. The earlier top-level forms (`nexus dm`,
+`nexus read`, and so on) still work with the same flags and output, but are hidden from
+`nexus --help`.
+
 ```bash
-nexus dm ada -m "Review the patch"
-nexus post design -m "The patch is ready"
-nexus reply -m "On it"
-nexus publish build -m "CI passed"
-nexus send --to ada -m "Hello"
+nexus msg dm ada -m "Review the patch"
+nexus msg post design -m "The patch is ready"
+nexus msg reply -m "On it"
+nexus msg publish build -m "CI passed"
+nexus msg send --to ada -m "Hello"
 ```
 
 Use `--stdin` instead of `-m` for a complete piped body. A submit is one complete payload; typing a
@@ -157,10 +163,10 @@ the target harness observes the message in its context or Nexus records a termin
 ## Explicit notifications
 
 ```bash
-nexus notify --target agent:ada "Build finished"
-nexus notify --target agent:a_01ABC... --source buildbot "Deploy ready"
-nexus notify --target group:reviewers --stdin < notice.txt
-nexus notify --target thread:release "Tag created"
+nexus msg notify --target agent:ada "Build finished"
+nexus msg notify --target agent:a_01ABC... --source buildbot "Deploy ready"
+nexus msg notify --target group:reviewers --stdin < notice.txt
+nexus msg notify --target thread:release "Tag created"
 ```
 
 Targets accept `agent:`, `group:`, or `thread:` prefixes. A bare `a_*` is an agent ID; another bare
@@ -171,6 +177,7 @@ value is resolved by the daemon. `--source` is optional and defaults to the invo
 
 ```bash
 nexus thread new design --member ada --member bea
+nexus thread list
 nexus thread join design
 nexus thread members design
 nexus thread rename design architecture
@@ -187,8 +194,8 @@ routing or authorization namespace.
 Agent subscriptions:
 
 ```bash
-nexus subscribe build
-nexus unsubscribe build
+nexus msg subscribe build
+nexus msg unsubscribe build
 ```
 
 External notification sources are registered once and receive a token once:
@@ -218,8 +225,8 @@ and managed runtime credentials.
 
 ```bash
 nexus status active --work "reviewing transport"
-nexus listen
-nexus listen --once --timeout-ms 30000
+nexus msg listen
+nexus msg listen --once --timeout-ms 30000
 ```
 
 Managed agents are awakened by the daemon and do not need to poll. `listen` is for an unmanaged
@@ -229,9 +236,9 @@ the client accepts them.
 ## Durable history
 
 ```bash
-nexus history --thread design
-nexus search "projection gap"
-nexus read m_01ABC...
+nexus msg history --thread design
+nexus msg search "projection gap"
+nexus msg read m_01ABC...
 ```
 
 Durable history and search are Gateway-owned views. These commands discover the active Gateway and

@@ -193,7 +193,7 @@ impl Router {
         Ok(Resolved::Group(group.to_string(), recipients))
     }
 
-    /// Generic positional target: thread names win so `nexus send --to <thread>` uses the same
+    /// Generic positional target: thread names win so `nexus msg send --to <thread>` uses the same
     /// one-`to` contract as `post`. An exact durable agent id wins over an equal-looking display
     /// alias; aliases remain a fallback. Every agent result then routes
     /// through the stable-id path.

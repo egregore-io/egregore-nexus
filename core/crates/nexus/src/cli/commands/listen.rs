@@ -1,4 +1,4 @@
-//! Held-receive command: `nexus listen` (the agent's drain loop).
+//! Held-receive command: `nexus msg listen` (the agent's drain loop).
 //!
 //! `listen` submits daemon-managed command intents for the drain-once held-receive window, prints
 //! each drop, then **split-acks** what it drained: DMs per-message via `inbox.ack`, threads in one
@@ -22,7 +22,7 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 10;
 const IDLE_POLL_FLOOR: std::time::Duration = std::time::Duration::from_millis(500);
 const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// `nexus listen [--timeout-ms N] [--max N] [--no-ack] [--once]`.
+/// `nexus msg listen [--timeout-ms N] [--max N] [--no-ack] [--once]`.
 #[derive(Args, Debug)]
 pub struct ListenArgs {
     /// Held-receive window per drain, in ms (None = daemon default).

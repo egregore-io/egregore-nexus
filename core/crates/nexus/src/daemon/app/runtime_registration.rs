@@ -6,7 +6,7 @@ impl AppState {
     /// True when a session is an external pull client rather than a daemon-owned harness.
     ///
     /// `kind=agent` remains valid for SDK/CLI agents, but `harness=other` with no bound transport
-    /// has nothing Nexus can spawn or inject. Its inbox must stay pending until `nexus listen` (or
+    /// has nothing Nexus can spawn or inject. Its inbox must stay pending until `nexus msg listen` (or
     /// another pull consumer) claims it; auto-revive would only manufacture terminal failures.
     pub(crate) fn is_externally_drained_session(row: &nexus_store::types::SessionRow) -> bool {
         row.agent.as_deref() == Some("other") && row.transport.is_none()
@@ -444,7 +444,7 @@ impl AppState {
             _ => return,
         };
         // The `other` harness with no daemon transport is an externally drained transport client
-        // (`nexus listen`), not an injectable harness. Starting an EventLoop for it creates a
+        // (`nexus msg listen`), not an injectable harness. Starting an EventLoop for it creates a
         // second consumer that can claim and terminalize its inbox before the subscriber sees it.
         let externally_drained = Self::is_externally_drained_session(&row);
         // Daemon-owned harnesses register their Nexus MCP while ACP/native startup is still in

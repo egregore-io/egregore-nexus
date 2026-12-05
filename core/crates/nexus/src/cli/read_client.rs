@@ -749,7 +749,7 @@ impl ReadClient {
 
     /// Fetch one committed message by id in the caller's project.
     ///
-    /// This backs `nexus read <message-id>` and the MCP `read` tool used to expand drain-truncated
+    /// This backs `nexus msg read <message-id>` and the MCP `read` tool used to expand drain-truncated
     /// messages. It intentionally mirrors the gateway REST `GET /api/v1/messages/:id` read view.
     pub async fn message(&self, id: &str) -> Result<Message, ContractError> {
         if let ReadClientBackend::Daemon(home) = &self.backend {
