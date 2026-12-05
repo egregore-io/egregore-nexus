@@ -1267,60 +1267,55 @@ fn is_queue_backed_harness(harness: Option<&HarnessId>) -> bool {
     harness.is_some_and(|h| h.as_str() == "hermes")
 }
 
-fn contains_session_token(text: &str, expected_session_id: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = text[offset..].find(expected_session_id) {
-        let start = offset + rel;
-        let end = start + expected_session_id.len();
-        let before_ok = start == 0 || {
-            let b = bytes[start - 1];
-            b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b'[' | b'<')
-        };
-        let after_ok = end == bytes.len() || {
-            let b = bytes[end];
-            b.is_ascii_whitespace()
-                || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',' | b';')
-                || (b == b'.' && (end + 1 == bytes.len() || bytes[end + 1].is_ascii_whitespace()))
-        };
-        if before_ok && after_ok {
-            return true;
-        }
-        let step = text[start..].chars().next().map_or(1, char::len_utf8);
-        offset = start + step;
-    }
-    false
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    (s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+    .then(|| &s[prefix.len()..])
 }
 
-fn contains_session_k_not_found(text: &str, expected_session_id: &str) -> bool {
-    let bytes = text.as_bytes();
-    text.match_indices(expected_session_id).any(|(start, _)| {
-        let end = start + expected_session_id.len();
-        if start == 0
-            || !bytes[start - 1].is_ascii_whitespace()
-            || end >= bytes.len()
-            || !bytes[end].is_ascii_whitespace()
-        {
-            return false;
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() < suffix.len() {
+        return None;
+    }
+    let split = s.len() - suffix.len();
+    (s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix)).then(|| &s[..split])
+}
+
+fn matches_exact_missing_session_operand(text: &str, expected_session_id: &str) -> bool {
+    let trimmed = text.trim();
+
+    // Form A (`codex-acp` / generic `"Session <ID> not found"`):
+    if let Some(after_session) = strip_prefix_ascii_ci(trimmed, "session") {
+        if after_session.starts_with(|c: char| c.is_ascii_whitespace()) {
+            if let Some(before_not_found) = strip_suffix_ascii_ci(after_session, "not found") {
+                if before_not_found.ends_with(|c: char| c.is_ascii_whitespace())
+                    && before_not_found.trim() == expected_session_id
+                {
+                    return true;
+                }
+            }
         }
-        let prefix = text[..start].trim_end_matches(|c: char| c.is_ascii_whitespace());
-        let Some(before_session) = prefix.len().checked_sub("session".len()).filter(|&idx| {
-            prefix.is_char_boundary(idx) && prefix[idx..].eq_ignore_ascii_case("session")
-        }) else {
-            return false;
-        };
-        let left_boundary_ok = prefix[..before_session]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if !left_boundary_ok {
-            return false;
+    }
+
+    // Form B (exact missing-session prefix + complete ID operand):
+    const PREFIXES: [&str; 6] = [
+        "session not found:",
+        "no conversation found with session id:",
+        "no conversation found for session:",
+        "no conversation found for ",
+        "no conversation found:",
+        "trajectory not found:",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
+            if rest.trim() == expected_session_id {
+                return true;
+            }
         }
-        let suffix = text[end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-        suffix
-            .get(.."not found".len())
-            .is_some_and(|s| s.eq_ignore_ascii_case("not found"))
-    })
+    }
+
+    false
 }
 
 fn is_acp_session_missing_error(
@@ -1403,24 +1398,14 @@ fn is_acp_session_missing_error(
                 || lower.contains("session not found")
                 || lower.contains("no conversation found")
                 || lower.contains("trajectory not found")
-                || contains_session_k_not_found(text, expected_session_id)
+                || matches_exact_missing_session_operand(text, expected_session_id)
         };
         if text_matches(&has_missing_or_resource_text) {
             return true;
         }
     }
 
-    let is_explicit_session_missing_text = |text: &str| {
-        contains_session_k_not_found(text, expected_session_id)
-            || (contains_session_token(text, expected_session_id) && {
-                let lower = text.to_ascii_lowercase();
-                lower.contains("session not found")
-                    || lower.contains("no conversation found")
-                    || lower.contains("trajectory not found")
-            })
-    };
-
-    text_matches(&is_explicit_session_missing_text)
+    text_matches(&|text| matches_exact_missing_session_operand(text, expected_session_id))
 }
 
 /// Bounded evidence independent of caller lifetime, reply buffers and local turn locks.

@@ -3596,3 +3596,173 @@ async fn acp_engine_non_session_resource_not_found_and_setter_errors_preserve_se
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn acp_engine_preserves_liveness_and_same_pid_on_distinct_or_contextual_session_errors() {
+    use nexus_agent::adapter::spawn_spec::SpawnSpecAdapter;
+    use nexus_agent::adapter::Adapter;
+    use nexus_agent::registry::AdapterRegistry;
+    use nexus_agent::service::Agent;
+    use nexus_contracts::ports::{PromptAcceptanceOutcome, PromptTransportReceipt};
+    use nexus_contracts::AgentTurnExecutionPort;
+
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cases: [(&str, &str, &str, &str, Option<String>); 3] = [
+        (
+            "case_distinct",
+            "Sess-K1",
+            "-32603",
+            "Internal error",
+            Some(json!({"details": "Session sess-k1 not found"}).to_string()),
+        ),
+        (
+            "punct_suffix",
+            "K-1",
+            "-32002",
+            "Session not found: K-1.other",
+            None,
+        ),
+        (
+            "contextual_mention",
+            "K-1",
+            "-32002",
+            "Session not found: K-2 (context K-1)",
+            None,
+        ),
+    ];
+
+    for (case_id, native_session_id, err_code, err_message, err_data) in cases {
+        let once_marker = dir.join(format!("{case_id}_prompt_error_once"));
+        let mut cmd = fake_command();
+        cmd.env.extend([
+            (
+                "FAKE_ACP_RAW_NEW".into(),
+                json!({"sessionId": native_session_id}).to_string(),
+            ),
+            ("FAKE_ACP_PROMPT_ERROR_CODE".into(), err_code.into()),
+            ("FAKE_ACP_PROMPT_ERROR_MESSAGE".into(), err_message.into()),
+            (
+                "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+                once_marker.display().to_string(),
+            ),
+        ]);
+        if let Some(data) = err_data {
+            cmd.env.push(("FAKE_ACP_PROMPT_ERROR_DATA".into(), data));
+        }
+
+        let adapter = Arc::new(SpawnSpecAdapter::new(
+            HarnessId::new("claude").unwrap(),
+            cmd,
+            LaunchCtx::default(),
+        ));
+        adapter.open_session().await.unwrap();
+        let initial_pid = adapter
+            .runtime_process_ids()
+            .expect("spawned adapter pid")
+            .os_pid;
+
+        let agent = Agent::new(
+            AdapterRegistry::default(),
+            Arc::new(MissingSessionTestStubIdentity),
+            Arc::new(MissingSessionTestSink::default()),
+        );
+        let sid = SessionId(format!("s_preserve_{case_id}"));
+        agent.bind_session(sid.clone(), "worker", "default", adapter.clone(), false);
+
+        let first_event = nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": "first",
+                "clientMessageId": format!("cm_{case_id}_1"),
+                "name": "operator",
+                "kind": "local.human",
+            }),
+        };
+        let first_outcome = agent
+            .submit_prompt_for_acceptance(
+                &sid,
+                "first".into(),
+                Arc::new(MissingSessionTestSink::default()),
+                first_event,
+                Arc::new(MissingSessionTestFence),
+            )
+            .await;
+        let first_receipt = match first_outcome {
+            PromptAcceptanceOutcome::Submitted(receipt) => receipt,
+            other => panic!("{case_id}: expected Submitted, got {other:?}"),
+        };
+        assert!(matches!(
+            first_receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        ));
+        agent.wait_for_turn_completion(&sid).await.unwrap();
+
+        assert!(
+            adapter.is_alive(),
+            "{case_id}: distinct/contextual session error must preserve adapter liveness"
+        );
+        assert!(
+            agent.is_live(&sid),
+            "{case_id}: distinct/contextual session error must preserve agent liveness"
+        );
+        assert_eq!(
+            adapter.runtime_process_ids().map(|p| p.os_pid),
+            Some(initial_pid),
+            "{case_id}: child process PID must remain unchanged"
+        );
+
+        let second_sink = Arc::new(MissingSessionTestSink::default());
+        let second_text = format!("second-{case_id}-ok");
+        let second_event = nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({
+                "text": second_text,
+                "clientMessageId": format!("cm_{case_id}_2"),
+                "name": "operator",
+                "kind": "local.human",
+            }),
+        };
+        let second_outcome = agent
+            .submit_prompt_for_acceptance(
+                &sid,
+                second_text.clone(),
+                second_sink.clone(),
+                second_event,
+                Arc::new(MissingSessionTestFence),
+            )
+            .await;
+        let second_receipt = match second_outcome {
+            PromptAcceptanceOutcome::Submitted(receipt) => receipt,
+            other => panic!("{case_id}: expected subsequent Submitted, got {other:?}"),
+        };
+        assert!(matches!(
+            second_receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        ));
+        agent.wait_for_turn_completion(&sid).await.unwrap();
+        assert_eq!(
+            adapter.runtime_process_ids().map(|p| p.os_pid),
+            Some(initial_pid),
+            "{case_id}: subsequent prompt must run on the exact same PID"
+        );
+        let emitted = second_sink.events.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|ev| matches!(
+                ev,
+                nexus_contracts::WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::Text,
+                    data,
+                    ..
+                } if data.get("text").and_then(serde_json::Value::as_str).is_some_and(|t| t.contains(&second_text))
+            )),
+            "{case_id}: subsequent turn must complete on the same adapter, got {emitted:?}"
+        );
+        adapter.kill().await;
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}

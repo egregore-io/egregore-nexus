@@ -213,18 +213,33 @@ fn is_acp_session_missing_error_rejects_unattributed_or_non_session_errors() {
         Some("K-1")
     ));
 
-    for compound_text in [
+    for compound_or_punct_text in [
         "Session not found: K-1.other",
         "Session not found: K-1:other",
         "Session not found: K-1/other",
         "Session not found: ns:K-1",
         "Session not found: dir/K-1",
         "Session K-1.other not found",
+        "Session not found: K-1.",
+        "Session not found: 'K-1'",
     ] {
-        let compound_err = agent_client_protocol::Error::new(-32002, compound_text);
+        let compound_err = agent_client_protocol::Error::new(-32002, compound_or_punct_text);
         assert!(
             !is_acp_session_missing_error(&compound_err, Some("K-1")),
-            "expected compound id text to be rejected: {compound_text}"
+            "expected compound/punctuation id text to be rejected: {compound_or_punct_text}"
+        );
+    }
+
+    // Contextual mentions of K-1 when another session is the missing operand must be rejected.
+    for contextual_text in [
+        "while running K-1: Session K-2 not found",
+        "Session not found: K-2 (triggered from K-1)",
+        "Session K-2 not found while checking K-1",
+    ] {
+        let contextual_err = agent_client_protocol::Error::new(-32002, contextual_text);
+        assert!(
+            !is_acp_session_missing_error(&contextual_err, Some("K-1")),
+            "expected contextual mention to be rejected: {contextual_text}"
         );
     }
 
@@ -337,18 +352,25 @@ fn is_acp_session_missing_error_matches_exact_session_attributed_variants() {
         .data(serde_json::json!("Session Sess-K1 not found"));
     assert!(is_acp_session_missing_error(&data_string_err, expected));
 
-    // Trailing sentence period and single-quoted boundaries match exact opaque IDs.
-    let trailing_period_err = agent_client_protocol::Error::new(-32002, "Session not found: K-1.");
-    assert!(is_acp_session_missing_error(
-        &trailing_period_err,
-        Some("K-1")
-    ));
+    // Exact mixed-case and punctuation-containing IDs match when complete operand matches verbatim.
+    let codex_msg_err = agent_client_protocol::Error::new(-32002, "Session Sess-K1 not found");
+    assert!(is_acp_session_missing_error(&codex_msg_err, expected));
 
-    let single_quoted_err = agent_client_protocol::Error::new(-32002, "Session not found: 'K-1'");
-    assert!(is_acp_session_missing_error(
-        &single_quoted_err,
-        Some("K-1")
-    ));
+    let no_conv_id_err =
+        agent_client_protocol::Error::new(-32002, "No conversation found with session ID: Sess-K1");
+    assert!(is_acp_session_missing_error(&no_conv_id_err, expected));
+
+    for punct_err in [
+        agent_client_protocol::Error::new(-32002, "Session not found: K-1.other:v2/a"),
+        agent_client_protocol::Error::new(-32002, "Session K-1.other:v2/a not found"),
+        agent_client_protocol::Error::new(-32002, "Resource not found")
+            .data(serde_json::json!({ "sessionId": "K-1.other:v2/a" })),
+    ] {
+        assert!(is_acp_session_missing_error(
+            &punct_err,
+            Some("K-1.other:v2/a")
+        ));
+    }
 
     // -32603 with structured data.sessionId and "Resource not found" message
     let structured_resource_err = agent_client_protocol::Error::new(-32603, "Resource not found")
