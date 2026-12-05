@@ -414,12 +414,18 @@ pub fn failure_lines(report: &UpdateReport) -> Vec<String> {
         lines.push(format!("cause: {cause}"));
     }
     if report.rollback.attempted {
-        let version = report.rollback.version.as_deref().unwrap_or("the previous version");
-        lines.push(match (&report.rollback.failure, report.rollback.succeeded) {
-            (_, true) => format!("rollback: succeeded; restored {version}"),
-            (Some(failure), false) => format!("rollback: failed at {failure}"),
-            (None, false) => "rollback: failed".to_owned(),
-        });
+        let version = report
+            .rollback
+            .version
+            .as_deref()
+            .unwrap_or("the previous version");
+        lines.push(
+            match (&report.rollback.failure, report.rollback.succeeded) {
+                (_, true) => format!("rollback: succeeded; restored {version}"),
+                (Some(failure), false) => format!("rollback: failed at {failure}"),
+                (None, false) => "rollback: failed".to_owned(),
+            },
+        );
     }
     if let Some(command) = &error.recovery_command {
         lines.push(format!("recovery: {command}"));

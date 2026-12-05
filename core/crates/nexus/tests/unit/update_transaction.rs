@@ -236,7 +236,10 @@ async fn install_failure_keeps_a_typed_first_cause() {
     let error = result.report.error.clone().expect("error");
     assert_eq!(error.code, "INSTALL_FAILED");
     assert_eq!(error.recovery_command.as_deref(), Some("recover 0.1.2"));
-    assert_eq!(cause_of(&result), UpdateFailure::new(UpdateStage::Install, None));
+    assert_eq!(
+        cause_of(&result),
+        UpdateFailure::new(UpdateStage::Install, None)
+    );
     assert!(!result.report.rollback.attempted);
     assert_no_sentinel(&port, &result);
 }
@@ -276,18 +279,28 @@ async fn each_forward_stage_survives_a_successful_rollback() {
         .fail_at(operation, &hostile(operation));
         let result = execute_transaction(&context(), &mut port, false).await;
 
-        assert_eq!(result.report.status, UpdateStatus::RolledBack, "{operation}");
+        assert_eq!(
+            result.report.status,
+            UpdateStatus::RolledBack,
+            "{operation}"
+        );
         assert_eq!(result.exit_code, 1, "{operation}");
         let error = result.report.error.clone().expect("error");
         assert_eq!(error.code, "POST_INSTALL_HEALTH_FAILED", "{operation}");
         assert_eq!(error.failed_facet, service, "{operation}");
         assert_eq!(error.recovery_command.as_deref(), Some("recover 0.1.2"));
-        assert_eq!(cause_of(&result), UpdateFailure::new(stage, service), "{operation}");
+        assert_eq!(
+            cause_of(&result),
+            UpdateFailure::new(stage, service),
+            "{operation}"
+        );
         assert!(result.report.rollback.succeeded, "{operation}");
         assert_eq!(result.report.rollback.failure, None, "{operation}");
 
         let lines = failure_lines(&result.report);
-        assert!(lines.iter().any(|line| line.starts_with(&format!("cause: {stage}"))));
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with(&format!("cause: {stage}"))));
         assert!(lines.contains(&"rollback: succeeded; restored 0.1.2".to_owned()));
         assert_no_sentinel(&port, &result);
     }
@@ -370,7 +383,10 @@ async fn success_and_check_reports_do_not_gain_failure_fields() {
         serde_json::from_str(port.receipts.last().expect("receipt")).expect("receipt JSON");
     assert_eq!(result.report.status, UpdateStatus::Updated);
     assert!(json.get("error").is_none());
-    assert_eq!(json["rollback"], serde_json::json!({"attempted": false, "succeeded": false}));
+    assert_eq!(
+        json["rollback"],
+        serde_json::json!({"attempted": false, "succeeded": false})
+    );
     assert!(failure_lines(&result.report).is_empty());
 
     let mut port = FakePort::ready("0.1.2", "0.1.3", &[ServiceFacet::Daemon]);
@@ -379,5 +395,8 @@ async fn success_and_check_reports_do_not_gain_failure_fields() {
     let json: serde_json::Value =
         serde_json::from_str(port.receipts.last().expect("receipt")).expect("receipt JSON");
     assert!(json.get("error").is_none());
-    assert_eq!(json["rollback"], serde_json::json!({"attempted": false, "succeeded": false}));
+    assert_eq!(
+        json["rollback"],
+        serde_json::json!({"attempted": false, "succeeded": false})
+    );
 }
