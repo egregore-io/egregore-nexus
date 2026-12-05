@@ -20,6 +20,7 @@ pub mod gateway_lifecycle;
 pub mod gateway_service;
 pub mod harness_registry;
 pub mod initial_prompt;
+pub mod login_path;
 pub(crate) mod lifecycle_process;
 pub(crate) mod local_operator;
 pub mod names;

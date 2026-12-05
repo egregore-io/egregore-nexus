@@ -156,6 +156,13 @@ fn main() -> ExitCode {
             eprintln!("error: {error}");
             return ExitCode::from(1);
         }
+        // Never fail the requested command because the PATH offer could not run.
+        if let Err(error) =
+            nexus::login_path::maybe_offer(&nexus::daemon::lifecycle::nexus_home(), &args[1..])
+                .await
+        {
+            eprintln!("warning: {error}");
+        }
         cli::run(cli).await
     })
 }

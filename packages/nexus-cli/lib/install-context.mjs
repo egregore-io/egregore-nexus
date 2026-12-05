@@ -37,5 +37,7 @@ export function npmInstallContext({
     NEXUS_MANAGED_PACKAGE_ROOT: context.packageRoot,
     NEXUS_LAUNCHER_PATH: context.launcherPath,
     NEXUS_NATIVE_BIN: realpathSync(nativeBinary),
+    // The npm launcher needs this node; the CLI checks that new login shells can find it.
+    NEXUS_NODE_PATH: process.execPath,
   };
 }

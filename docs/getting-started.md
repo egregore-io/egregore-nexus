@@ -37,9 +37,21 @@ Nexus uses the Claude Code already on your `PATH`. To install Claude Code separa
 systemd user manager, that first launch starts the daemon and Gateway directly. Those processes
 run for the lifetime of the container or login environment that permits them to stay running.
 
-The global installer adds npm's command directory to new Bash and Zsh terminals when it can safely
-update the user's profile. An already-open terminal keeps its current PATH. Use the manual commands
-below when the profile is managed separately or the shell needs manual setup:
+The global installer adds npm's command directory to new terminals and SSH logins when it can
+safely update the user's profile. It writes one marked line to `~/.bashrc` and Bash's login profile
+(`~/.bash_profile`, `~/.bash_login` or `~/.profile`, whichever Bash reads), to `~/.zshrc` and
+`~/.zprofile` for Zsh, and to `~/.profile` for `sh`, `dash` and other POSIX shells. Rerunning the
+install does not duplicate it. Symlinked, shared or group-writable profiles are left unchanged. An
+already-open terminal keeps its current PATH.
+
+npm hides installer output, so the CLI checks again. The first time you run an interactive
+command, `nexus` starts your login shell with a clean environment, as a new SSH session would. If
+that shell cannot find `nexus`, or the `node` the npm launcher needs, Nexus prints the exact line
+and the profiles it belongs in and asks before adding it. It never edits a profile without a yes,
+and it asks once per install directory. `nexus daemon doctor` reports the same check, plus whether
+the installed daemon service's `PATH` resolves `nexus` and `node`. Set `NEXUS_NO_SETUP=1` to skip
+the question. Use the manual commands below when the profile is managed separately or the shell
+needs manual setup:
 
 ```bash
 # Bash

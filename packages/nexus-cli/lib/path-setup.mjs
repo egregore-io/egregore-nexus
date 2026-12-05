@@ -11,10 +11,7 @@ export function persistNpmPath({ platform, shell, prefix, home, uid, nodeBin }) 
   if (!uid || !home || !prefix || !isAbsolute(home) || !isAbsolute(prefix)) return false;
   if (/[:\r\n]/.test(prefix) || statSync(home).uid !== uid) return false;
 
-  const shellName = basename(shell ?? "");
-  const profiles = shellName === "bash"
-    ? [".bashrc", bashLoginProfile(home)]
-    : shellName === "zsh" ? [".zshrc"] : [];
+  const profiles = profileFiles(basename(shell ?? ""), home);
   if (profiles.length === 0) return false;
 
   const bin = join(prefix, "bin");
@@ -24,6 +21,15 @@ export function persistNpmPath({ platform, shell, prefix, home, uid, nodeBin }) 
     : "";
   const line = `case ":\${PATH-}:" in *:${quoted}:*) ;; *) export PATH=${quoted}"\${PATH:+:$PATH}";; esac${nodeFallback}${marker}`;
   return profiles.map(profile => appendProfile(join(home, profile), line, uid)).every(Boolean);
+}
+
+// Files a new terminal or SSH login of each shell reads. Fish is configured with fish_add_path.
+// sh, dash, ksh or an unknown shell read ~/.profile as a login shell.
+export function profileFiles(shellName, home) {
+  if (shellName === "bash") return [".bashrc", bashLoginProfile(home)];
+  if (shellName === "zsh") return [".zshrc", ".zprofile"];
+  if (shellName === "fish") return [];
+  return [".profile"];
 }
 
 function quote(path) {

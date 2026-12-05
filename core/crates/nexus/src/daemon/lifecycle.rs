@@ -592,7 +592,8 @@ async fn logs(args: LogsArgs) -> Result<(), LifecycleError> {
 
 async fn doctor() -> Result<ExitCode, LifecycleError> {
     let status = collect_status().await;
-    let findings = doctor_findings(&status);
+    let mut findings = doctor_findings(&status);
+    findings.extend(path_findings().await);
     if findings.is_empty() {
         println!("daemon doctor: no issues found");
         return Ok(ExitCode::SUCCESS);
@@ -1740,6 +1741,54 @@ fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
         }
     }
     findings
+}
+
+/// Fresh login shell and installed service PATH checks for `nexus daemon doctor`.
+async fn path_findings() -> Vec<String> {
+    let mut findings = Vec::new();
+    #[cfg(unix)]
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        match crate::login_path::check(&home).await {
+            Ok(check) => findings.extend(check.finding(&home)),
+            Err(reason) => findings.push(format!("login shell PATH check inconclusive: {reason}")),
+        }
+    }
+    if let Some((definition, path)) = service_definition_path() {
+        findings.extend(crate::login_path::service_path_findings(
+            &definition,
+            path.as_deref(),
+            crate::login_path::node_dir().is_some(),
+        ));
+    }
+    findings
+}
+
+/// The installed daemon service definition and the PATH it sets, if a service is installed.
+fn service_definition_path() -> Option<(PathBuf, Option<String>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let unit = SystemdUserSupervisor {
+            paths: DaemonPaths::resolve(),
+            binary: PathBuf::new(),
+        }
+        .unit_path();
+        let text = fs::read_to_string(&unit).ok()?;
+        let path = crate::login_path::systemd_unit_path(&text);
+        return Some((unit, path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = LaunchdSupervisor {
+            paths: DaemonPaths::resolve(),
+            binary: PathBuf::new(),
+        }
+        .plist_path();
+        let text = fs::read_to_string(&plist).ok()?;
+        let path = crate::login_path::launchd_plist_path(&text);
+        return Some((plist, path));
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
 fn gateway_label(status: &GatewayStatus) -> String {

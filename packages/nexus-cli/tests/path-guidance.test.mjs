@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { platformTarget } from "../lib/platform-target.mjs";
+import { profileFiles } from "../lib/path-setup.mjs";
 
 import { findOtherNexusBinaries, pathGuidance } from "../lib/path-guidance.mjs";
 
@@ -280,6 +281,49 @@ test("global npm install leaves a symlinked shell profile untouched", {
     assert.equal(install.status, 0);
     assert.equal(readFileSync(destination, "utf8"), "# managed\n");
     assert.match(install.stdout, /not on PATH/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("profile files cover bash, zsh and POSIX login shells", () => {
+  const home = mkdtempSync(join(tmpdir(), "nx-profile-files-"));
+  try {
+    assert.deepEqual(profileFiles("bash", home), [".bashrc", ".profile"]);
+    writeFileSync(join(home, ".bash_profile"), "");
+    assert.deepEqual(profileFiles("bash", home), [".bashrc", ".bash_profile"]);
+    assert.deepEqual(profileFiles("zsh", home), [".zshrc", ".zprofile"]);
+    for (const shell of ["sh", "dash", "ksh", ""]) assert.deepEqual(profileFiles(shell, home), [".profile"]);
+    assert.deepEqual(profileFiles("fish", home), []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("global npm install reaches sh login shells and zsh login files once", {
+  skip: !["linux", "darwin"].includes(process.platform) || process.getuid?.() === 0,
+}, () => {
+  const home = mkdtempSync(join(tmpdir(), "nx-path-posix-"));
+  try {
+    const prefix = join(home, ".local", "opt", "node");
+    const bin = join(prefix, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "nexus"), "#!/bin/sh\nprintf 'found\\n'\n", { mode: 0o755 });
+    for (const shell of ["/bin/sh", "/bin/zsh"]) {
+      const env = {
+        npm_config_global: "true", npm_config_prefix: prefix,
+        PATH: "/usr/bin:/bin", SHELL: shell, HOME: home,
+      };
+      for (let i = 0; i < 2; i++) assert.equal(runPostinstall(env).status, 0);
+    }
+    for (const profile of [".profile", ".zshrc", ".zprofile"]) {
+      assert.equal(readFileSync(join(home, profile), "utf8").match(/Egregore Nexus npm PATH/g)?.length, 1, profile);
+    }
+    const login = spawnSync("/bin/sh", ["-l", "-c", "nexus"], {
+      env: { HOME: home, PATH: "/usr/bin:/bin" }, cwd: home, encoding: "utf8",
+    });
+    assert.equal(login.status, 0, login.stderr);
+    assert.equal(login.stdout, "found\n");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

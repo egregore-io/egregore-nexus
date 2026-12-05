@@ -35,7 +35,9 @@ nexus daemon doctor
 `nexus daemon run` runs the daemon in the foreground. Lifecycle commands are idempotent where
 possible and fail clearly when another process owns the same daemon home. `install` registers a
 per-user native service, enables restart-on-failure, and starts it immediately; `uninstall` stops
-and removes that registration. `start` remains the one-off detached path.
+and removes that registration. `start` remains the one-off detached path. `doctor` is read-only;
+besides daemon health it reports when a new login shell cannot find `nexus` (or the `node` the npm
+launcher needs), with the exact profile line, and when the installed service's `PATH` cannot.
 
 The daemon owns a file-backed identity/continuity store and a boot-scoped in-memory transport
 store. CLI clients do not accept a shared database URL and never open either store.

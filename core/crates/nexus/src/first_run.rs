@@ -97,7 +97,8 @@ pub async fn maybe_setup(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
-fn setup_disabled() -> bool {
+/// `CI`, `NEXUS_NO_SETUP` or `NEXUS_NO_AUTOSTART` turn off interactive first-run offers.
+pub(crate) fn setup_disabled() -> bool {
     ["CI", "NEXUS_NO_SETUP", "NEXUS_NO_AUTOSTART"]
         .iter()
         .any(|key| {

@@ -29,6 +29,12 @@
 
 ### Added
 
+- New SSH sessions and terminals find `nexus` after `npm install -g`. The installer also writes
+  `~/.zprofile` for Zsh and `~/.profile` for `sh`, `dash` and other POSIX login shells. The first
+  interactive command checks a clean login shell and, if `nexus` or its `node` is missing, shows
+  the exact profile line and asks before adding it. `nexus daemon doctor` reports that check
+  and whether the daemon service's `PATH` resolves `nexus` and `node`.
+
 - Choose per-peer agent visibility with `nexus link invite --visibility all|none|<list>`
   and change it later with `nexus link visibility <peer> <selection>`. Lists accept local
   agent names, IDs and existing Nexus admin groups; the default is all. Hidden agents are
