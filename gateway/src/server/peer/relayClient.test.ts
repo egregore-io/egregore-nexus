@@ -663,10 +663,13 @@ describe("Peer relay client + E2E integration", () => {
     expect((await jsonRequest(b, "POST", "/api/v1/links/accept", { inviteCode: (invite.body as { inviteCode: string }).inviteCode })).status).toBe(201);
     await waitFor(() => a.manager.isPeerConnected(b.name) && b.manager.isPeerConnected(a.name));
     const internal = b.manager as unknown as {
-      active: Map<string, object>;
+      active: Map<string, { ws: { terminate(): void } }>;
       outboundTargets: Map<string, PeerLinkSecretRecord>;
+      dialOwners: Map<string, object>;
+      pendingDialSockets: Set<object>;
       dialOutbound(link: PeerLinkSecretRecord): void;
       scheduleReconnect(node: string, generation: number): void;
+      cancelReconnect(node: string): void;
     };
     const owned = internal.active.get(a.name);
     const link = internal.outboundTargets.get(a.name)!;
@@ -683,6 +686,18 @@ describe("Peer relay client + E2E integration", () => {
       expect(relay.relay.getStats().activeSessions).toBe(1);
     } finally { release(); }
     expect(await pending).toEqual({ value: { ok: true }, error: undefined });
+    // After a real close, exactly one new handshake may own this node/generation.
+    owned!.ws.terminate();
+    await waitFor(() => !internal.active.has(a.name));
+    internal.cancelReconnect(a.name);
+    internal.dialOutbound(link);
+    const attempt = internal.dialOwners.get(a.name);
+    expect(attempt).toBeDefined();
+    internal.dialOutbound(link);
+    expect(internal.dialOwners.get(a.name)).toBe(attempt);
+    expect(internal.pendingDialSockets.size).toBe(1);
+    await waitFor(() => b.manager.isPeerConnected(a.name));
+    expect(internal.dialOwners.size).toBe(0);
   });
 
   it("T1006: decrypts a legacy rejection PSK only to return an actionable 4403 before application admission", async () => {

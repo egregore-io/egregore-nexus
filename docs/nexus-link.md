@@ -16,9 +16,7 @@ renewal message; remove them and create a new invite after updating both nodes. 
 cannot establish a new link. Later releases retain compatibility with this same minimum
 protocol; the application release number is not an exact-match pairing requirement.
 
-## Per-peer agent visibility
-
-### Lost DM receipts
+## Lost DM receipts
 
 If a peer socket is replaced or a DM RPC times out after transmission, the Gateway makes a bounded
 receipt-recovery attempt with the original delivery ID and exact recipient on the same approved
@@ -30,7 +28,7 @@ If recovery cannot establish the outcome, the request returns `peer_delivery_unc
 duplicate an already-delivered effect. Recovery does not queue messages for an offline node or
 cross a revoked, rotated, renamed or replaced peer link.
 
-### Visibility selection
+## Per-peer agent visibility
 
 With no visibility option, every local agent is visible. Set the starting selection when
 creating an invite, without another command after acceptance:
