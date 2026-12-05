@@ -216,6 +216,7 @@ async fn thread_post_writes_metadata_events_without_extra_turn_wakes() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -267,6 +268,7 @@ async fn dm_writes_private_per_party_sequences() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

@@ -79,6 +79,9 @@ Important launch rules:
 - `--tui` selects a headed runtime. Its default backend is daemon-owned raw PTY; `--backend tmux`
   is explicit.
 - `--detach` returns after the runtime is addressable instead of attaching the terminal.
+- `--auto-reply <off|humans|all>` sets the durable agent's auto-reply policy (`humans` default
+  for headless ACP launches, `off` default for headed launches). See
+  [Headless auto-reply](headless-auto-reply.md).
 - Nexus launch flags precede the harness name. Arguments after the harness name belong to the
   harness, and any such tail forces the headed path; `--headless` with a tail is rejected.
 - `--initial-prompt` is fresh-launch only and cannot be combined with a resume/reuse tail.
@@ -340,6 +343,8 @@ The `agents` group manages durable agent records, access grants, credentials, an
 
 ```bash
 nexus agents list
+nexus agents create ada --auto-reply off
+nexus agents update ada --auto-reply humans
 nexus agents show ada
 nexus agents runtimes ada --include-stopped
 nexus agents credentials create ada --purpose automation

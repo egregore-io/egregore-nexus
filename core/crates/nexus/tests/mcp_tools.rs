@@ -258,6 +258,7 @@ async fn dispatch_read_returns_full_message_by_id() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

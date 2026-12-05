@@ -14,6 +14,7 @@ import {
   Tier,
   Kind,
   AgentAccessRole,
+  AutoReplyMode,
 } from "@shared/types";
 import { EMPTY_MESSAGE_BODY, hasMessageBody } from "@server/messagePost/validate";
 
@@ -81,6 +82,8 @@ export const sendSchema = z.object({
   body: z.string().refine(hasMessageBody, EMPTY_MESSAGE_BODY),
   mention: z.array(z.string()).optional(),
   idempotencyKey: z.string().min(1).optional(),
+  autoReply: z.boolean().optional(),
+  expectedThreadId: z.string().min(1).optional(),
 });
 
 /** PATCH /{entity}/:id/metadata -> metadata.set. */
@@ -98,6 +101,7 @@ export const spawnSchema = z.object({
   cwd: z.string().optional(),
   headless: z.boolean().optional(),
   initialPrompt: z.string().optional(),
+  autoReply: z.nativeEnum(AutoReplyMode).optional(),
 }).strict();
 
 /** POST /agents/:id/tier → admin.grantTier (name comes from the path param). */

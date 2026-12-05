@@ -25,6 +25,10 @@ Terminal viewers use a [coherent snapshot and live-output boundary](docs/contrac
 for reconnect repainting and synchronized terminal updates.
 Explicit Stop projects [native terminal evidence](./docs/contracts/stop-observation.md)
 through the existing session-owned queue observation, independently of command acknowledgment.
+Headless ACP agents default to [`humans` auto-reply](./docs/headless-auto-reply.md) on cleanly
+completed bus turns (`--auto-reply off` opts out, `--auto-reply all` includes agents), with
+fail-closed cancellation, thread-identity pinning, duplicate suppression, and `before_auto_reply`
+hook support.
 
 ## What is Nexus
 

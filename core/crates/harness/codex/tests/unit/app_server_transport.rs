@@ -426,6 +426,7 @@ fn batch_with_agent_dm(msg: &str) -> NexusBatch {
             topic: None,
             body: msg.to_string(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: vec![],
         dm_message_ids: vec![],

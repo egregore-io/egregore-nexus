@@ -136,6 +136,9 @@ fn render_batch_inner(batch: &NexusBatch, receiver: Option<&str>, native: bool) 
         if m.truncated {
             attrs.push_str(" truncated=\"true\"");
         }
+        if m.auto_reply {
+            attrs.push_str(" auto_reply=\"true\"");
+        }
         s.push_str(&format!("  <nexus {attrs}>{}</nexus>\n", m.body));
     }
     s.push_str("</nexus-batch>");

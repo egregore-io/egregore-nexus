@@ -2,6 +2,7 @@ import type {
   DeliveryTiming,
   HookAfterReceiptRequest,
   HookAfterReceiptResult,
+  HookBeforeAutoReplyRequest,
   HookExecutedBy,
   HookMessage,
 } from "@shared/types";
@@ -151,6 +152,101 @@ export function createAfterReceiptAdapter(): HookEventAdapter<
     finish: (state) => ({
       invocationId: state.invocationId,
       metadata: state.metadata,
+      executedBy: [...state.executedBy],
+    }),
+  };
+}
+
+export interface BeforeAutoReplyOutcome {
+  action: "allow" | "veto" | "rewrite";
+  text?: string;
+  executedBy: readonly HookExecutedBy[];
+}
+
+interface BeforeAutoReplyState {
+  request: HookBeforeAutoReplyRequest;
+  action: "allow" | "veto" | "rewrite";
+  text: string;
+  rewritten: boolean;
+  executedBy: readonly HookExecutedBy[];
+}
+
+export function createBeforeAutoReplyAdapter(): HookEventAdapter<
+  HookBeforeAutoReplyRequest,
+  BeforeAutoReplyState,
+  BeforeAutoReplyOutcome
+> {
+  return {
+    event: "before_auto_reply",
+    blocking: true,
+    initial: (request) => ({
+      request: structuredClone(request),
+      action: "allow",
+      text: request.draftText,
+      rewritten: false,
+      executedBy: [],
+    }),
+    payload: (state) => ({
+      agentId: state.request.agentId,
+      sessionId: state.request.sessionId,
+      origin: structuredClone(state.request.origin),
+      scope: state.request.scope,
+      target: structuredClone(state.request.target),
+      draftText: state.text,
+      triggeringMessageIds: [...(state.request.triggeringMessageIds ?? [])],
+    }),
+    executions: (state) => state.executedBy,
+    attachExecution: (state, execution) => ({
+      ...state,
+      executedBy: appendExecution(state.executedBy, execution),
+    }),
+    apply(state, rawResult) {
+      if (!isPlainObject(rawResult)) {
+        throw new HookResultValidationError("hook result must be an object");
+      }
+      requireKnownFields(rawResult, new Set(["action", "text"]), "result");
+      const rawAction = rawResult.action;
+      if (
+        rawAction !== undefined &&
+        rawAction !== "allow" &&
+        rawAction !== "veto" &&
+        rawAction !== "rewrite"
+      ) {
+        throw new HookResultValidationError("result.action is not allowed");
+      }
+      if (rawResult.text !== undefined && typeof rawResult.text !== "string") {
+        throw new HookResultValidationError("result.text must be a string");
+      }
+      const action = rawAction ?? (rawResult.text !== undefined ? "rewrite" : "allow");
+      if (action === "veto") {
+        return {
+          state: { ...state, action: "veto" },
+          stop: true,
+        };
+      }
+      if (action === "rewrite") {
+        const nextText = typeof rawResult.text === "string" ? rawResult.text : state.text;
+        return {
+          state: {
+            ...state,
+            action: "rewrite",
+            text: nextText,
+            rewritten: true,
+          },
+          stop: nextText.trim().length === 0,
+        };
+      }
+      return {
+        state: {
+          ...state,
+          action: state.rewritten ? "rewrite" : "allow",
+        },
+        stop: false,
+      };
+    },
+    finish: (state) => ({
+      action: state.action,
+      ...(state.action === "rewrite" ? { text: state.text } : {}),
       executedBy: [...state.executedBy],
     }),
   };

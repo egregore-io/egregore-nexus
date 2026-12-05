@@ -434,9 +434,10 @@ impl Adapter for DirectEngineAdapter {
         prompt: String,
         accepted_event: Option<nexus_agent::StreamEvent>,
         on_turn_owned: Box<
-            dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<nexus_agent::StreamEvent>) + Send,
+            dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::StreamEvent>>)
+                + Send,
         >,
-    ) -> Result<(), nexus_agent::AdapterInjectError> {
+    ) -> Result<nexus_contracts::BusTurnOutcome, nexus_agent::AdapterInjectError> {
         self.engine
             .inject_with_owned_live_relay(prompt, accepted_event, on_turn_owned)
             .await
@@ -1649,6 +1650,7 @@ async fn r1_queued_bus_overlap_with_accepted_turn_never_steals_live_output() {
             topic: None,
             body: "BUS_T2".into(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: vec![],
         dm_message_ids: vec![mid.clone()],
@@ -1955,6 +1957,7 @@ async fn r1_aborted_bus_caller_while_service_sink_held_never_leaks_orphan_drain_
             topic: None,
             body: "BUS_ABORT".into(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: vec![],
         dm_message_ids: vec![mid.clone()],

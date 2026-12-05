@@ -225,6 +225,7 @@ pub async fn run(client: &StoreClient, cmd: AdminCmd, json: bool) -> ExitCode {
                         harness_args: Vec::new(),
                         headless: false,
                         backend: None,
+                        auto_reply: None,
                     },
                 )
                 .await;

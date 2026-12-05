@@ -209,6 +209,7 @@ fn representative_dm_and_thread_frames_are_smaller_and_accept_legacy_nulls() {
             stamp: None,
         },
         created_at: 1,
+        auto_reply: false,
     };
 
     for (label, compact) in [

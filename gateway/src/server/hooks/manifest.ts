@@ -55,8 +55,11 @@ export async function loadHookManifest(
     manifestPath,
     "on_failure",
   );
-  if (event !== "before_send" && onFailure === "reject") {
-    throw manifestError(manifestPath, "on_failure=reject is valid only for before_send");
+  if (event !== "before_send" && event !== "before_auto_reply" && onFailure === "reject") {
+    throw manifestError(
+      manifestPath,
+      "on_failure=reject is valid only for before_send or before_auto_reply",
+    );
   }
   const enabled = optionalBoolean(table.enabled, true, manifestPath, "enabled");
 

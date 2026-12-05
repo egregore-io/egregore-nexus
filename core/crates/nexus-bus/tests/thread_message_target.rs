@@ -159,6 +159,7 @@ async fn thread_post_stores_thread_name_as_to_name() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await
@@ -219,6 +220,7 @@ async fn archived_or_deleted_threads_do_not_route_as_thread_targets() {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await

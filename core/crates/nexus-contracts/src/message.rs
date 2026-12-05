@@ -75,6 +75,9 @@ pub struct Message {
     /// Unix epoch millis.
     #[typeshare(serialized_as = "number")]
     pub created_at: i64,
+    /// True when emitted by the daemon auto-reply engine (`T-954`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reply: bool,
 }
 
 /// `read` request — fetch a full message by id (used to pull a truncated batch body,

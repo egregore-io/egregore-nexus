@@ -143,6 +143,7 @@ async fn message_post_command_intent_writes_canonical_bus_rows() {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -254,6 +255,7 @@ async fn message_post_command_intent_keeps_dm_fanout_internal() {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -534,6 +536,7 @@ async fn duplicate_message_post_command_intents_return_original_ack() {
         mention: vec![],
         metadata: None,
         idempotency_key: Some("web:thread-retry:client-1".into()),
+        auto_reply: false,
     };
     let intents = CommandIntents::new(&state.store);
     for (command_id, created_at) in [
@@ -640,6 +643,7 @@ async fn reclaimed_message_post_promotes_command_idempotency_key_into_bus_write(
         // Store-backed callers may put the retry key on the durable command envelope only. The
         // worker must promote that key into the canonical Message Post write before dispatch.
         idempotency_key: None,
+        auto_reply: false,
     };
     let intents = CommandIntents::new(&state.store);
     intents
@@ -743,6 +747,7 @@ async fn message_post_dm_to_local_operator_writes_operator_view_row() {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -846,6 +851,7 @@ async fn message_post_reply_to_local_operator_writes_operator_view_row() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .unwrap(),
             created_at: 1,
@@ -876,6 +882,7 @@ async fn message_post_reply_to_local_operator_writes_operator_view_row() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .unwrap(),
             created_at: 2,
@@ -1373,6 +1380,7 @@ async fn verified_notification_command_reclaim_reuses_the_routed_message_and_del
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "nexus",
             None,

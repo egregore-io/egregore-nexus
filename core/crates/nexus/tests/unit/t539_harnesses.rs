@@ -1269,6 +1269,7 @@ async fn t539r3_agy_queued_bus_message_outlives_the_completion_timeout() {
                 stamp: None,
             },
             created_at: 0,
+            auto_reply: false,
         })
         .await
         .unwrap();

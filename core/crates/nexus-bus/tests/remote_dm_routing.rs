@@ -141,6 +141,7 @@ async fn qualified_remote_dm_is_explicitly_refused_on_local_daemon_mcp_path_with
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -191,6 +192,7 @@ async fn qualified_remote_dm_is_explicitly_refused_on_local_daemon_mcp_path_with
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -255,6 +257,7 @@ async fn expected_thread_id_is_enforced_into_native_send_and_membership_writes()
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
         Some(original_id.clone()),
     )
@@ -300,6 +303,7 @@ async fn expected_thread_id_is_enforced_into_native_send_and_membership_writes()
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
             Some(original_id.clone()),
         )

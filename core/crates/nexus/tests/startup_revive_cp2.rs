@@ -653,6 +653,7 @@ async fn pending_mail_overlap_and_tmux_default_removal_invariants() {
         harness_args: vec![],
         headless: false,
         backend: None,
+        auto_reply: None,
     };
     assert_eq!(hermes_req.resolved_backend(None), "pty");
     let explicit_tmux = SpawnRequest {
@@ -1211,6 +1212,7 @@ async fn r5_exhausted_crash_loop_retires_witness_and_never_recaptures_with_mirro
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "proj",
             Some(&admin_caller("proj")),
@@ -1466,6 +1468,7 @@ async fn d1_narrow_degraded_start_preserves_witnesses_honest_bus_acks_and_clean_
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("d1-ok-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -1507,6 +1510,7 @@ async fn d1_narrow_degraded_start_preserves_witnesses_honest_bus_acks_and_clean_
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("d1-fail-1".into()),
+                auto_reply: false,
             },
         )
         .await;
@@ -1880,6 +1884,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
                         harness_args: Vec::new(),
                         headless: true,
                         backend: None,
+                        auto_reply: None,
                     },
                     "proj",
                     Some(&admin_caller("proj")),
@@ -1944,6 +1949,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
                     idempotency_key: None,
                     mention: Vec::new(),
                     metadata: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -2163,6 +2169,7 @@ async fn n4_launch_tail_never_erases_newer_operator_stop_with_normal_and_clear_f
                     harness_args: Vec::new(),
                     headless: true,
                     backend: None,
+                    auto_reply: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2283,6 +2290,7 @@ async fn n4_launch_tail_never_erases_newer_operator_stop_with_normal_and_clear_f
             harness_args: Vec::new(),
             headless: true,
             backend: None,
+            auto_reply: None,
         };
         let err = state
             .launch_agent(req.clone(), "proj", Some(&admin_caller("proj")))
@@ -2374,6 +2382,7 @@ async fn n4_launch_tail_never_erases_newer_operator_stop_with_normal_and_clear_f
                     harness_args: Vec::new(),
                     headless: true,
                     backend: None,
+                    auto_reply: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2542,6 +2551,7 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
                     harness_args: Vec::new(),
                     headless: true,
                     backend: None,
+                    auto_reply: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2661,6 +2671,7 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
                     harness_args: Vec::new(),
                     headless: true,
                     backend: None,
+                    auto_reply: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2764,6 +2775,7 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
             harness_args: Vec::new(),
             headless: true,
             backend: None,
+            auto_reply: None,
         };
         let err = state
             .launch_agent(req.clone(), "proj", Some(&admin_caller("proj")))
@@ -3138,6 +3150,7 @@ async fn t636_explicit_retry_open_is_fenced_by_shutdown_without_a_second_budget_
                     kind: HarnessId::new("other").unwrap(), name: Some(aid.into()), identity_policy: None,
                     cwd: Some("/tmp".into()), project: Some("proj".into()), role: None,
                     initial_prompt: None, resume: None, harness_args: Vec::new(), headless: true, backend: None,
+                    auto_reply: None,
                 }, "proj", Some(&admin_caller("proj"))).await
             }));
             wait_for(Duration::from_secs(2), || async { probe.spawns.load(Ordering::SeqCst) == 1 }).await;

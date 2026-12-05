@@ -221,6 +221,7 @@ impl BrokerClient for LiveBrokerClient {
             mention: vec![],
             metadata: None,
             idempotency_key: req.idempotency_key.clone(),
+            auto_reply: false,
         };
         self.send_message(caller, &send_req, req.idempotency_key)
             .await
@@ -234,6 +235,7 @@ impl BrokerClient for LiveBrokerClient {
             mention: req.mention,
             metadata: None,
             idempotency_key: req.idempotency_key.clone(),
+            auto_reply: false,
         };
         self.send_message(caller, &send_req, req.idempotency_key)
             .await
@@ -251,6 +253,7 @@ impl BrokerClient for LiveBrokerClient {
             mention: req.mention,
             metadata: None,
             idempotency_key: req.idempotency_key.clone(),
+            auto_reply: false,
         };
         self.send_message(caller, &send_req, req.idempotency_key)
             .await
@@ -268,6 +271,7 @@ impl BrokerClient for LiveBrokerClient {
             mention: vec![],
             metadata: None,
             idempotency_key: req.idempotency_key.clone(),
+            auto_reply: false,
         };
         self.send_message(caller, &send_req, req.idempotency_key)
             .await

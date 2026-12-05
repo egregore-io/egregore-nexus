@@ -186,11 +186,13 @@ impl Adapter for BusyInterruptibleAcpAdapter {
         &self,
         prompt: String,
         accepted_event: Option<StreamEvent>,
-        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
-    ) -> Result<(), AdapterInjectError> {
+        on_turn_owned: Box<
+            dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+        >,
+    ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
         let _guard = self.turn_lock.lock().await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        on_turn_owned(rx);
+        on_turn_owned(Some(rx));
         if let Some(event) = accepted_event {
             let _ = tx.send(event);
         }
@@ -210,7 +212,7 @@ impl Adapter for BusyInterruptibleAcpAdapter {
         } else if idx == 2 {
             self.second_started.notify_waiters();
         }
-        Ok(())
+        Ok(nexus_contracts::BusTurnOutcome::Completed)
     }
 }
 
@@ -234,6 +236,7 @@ fn dm(id: &str, from: &str, body: &str) -> Message {
             stamp: None,
         },
         created_at: 0,
+        auto_reply: false,
     }
 }
 

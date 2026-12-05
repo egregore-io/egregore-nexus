@@ -11,7 +11,8 @@ use nexus_contracts::{
     AgentAccessRevokeResponse, AgentAccessRole, AgentCreateRequest, AgentCreateResponse,
     AgentCredentialCreateRequest, AgentCredentialCreateResponse, AgentCredentialRevokeRequest,
     AgentCredentialRevokeResponse, AgentOwnerTransferRequest, AgentOwnerTransferResponse,
-    AgentRuntimeListResponse, AgentShowResponse, HarnessId, MemberListRequest, MemberListResponse,
+    AgentRuntimeListResponse, AgentShowResponse, AutoReplyMode, HarnessId, MemberListRequest,
+    MemberListResponse, MetadataEntityKind, MetadataResponse, MetadataSetRequest,
 };
 
 use crate::cli::commands::parse;
@@ -33,6 +34,14 @@ pub enum AgentsCmd {
         project: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
+        auto_reply: Option<AutoReplyMode>,
+    },
+    /// Update settings on one durable agent identity.
+    Update {
+        name: String,
+        #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
+        auto_reply: AutoReplyMode,
     },
     /// Show one durable agent identity.
     Show { name: String },
@@ -97,7 +106,9 @@ pub async fn run(store: &StoreClient, read: &ReadClient, cmd: AgentsCmd, json: b
             harness,
             project,
             role,
-        } => create(store, name, harness, project, role, json).await,
+            auto_reply,
+        } => create(store, name, harness, project, role, auto_reply, json).await,
+        AgentsCmd::Update { name, auto_reply } => update(store, name, auto_reply, json).await,
         AgentsCmd::Show { name } => show(read, name, json).await,
         AgentsCmd::GrantAccess {
             name,
@@ -246,6 +257,7 @@ async fn create(
     default_harness: Option<HarnessId>,
     project: Option<String>,
     role: Option<String>,
+    auto_reply: Option<AutoReplyMode>,
     json: bool,
 ) -> ExitCode {
     let res: Result<AgentCreateResponse, _> = client
@@ -256,10 +268,44 @@ async fn create(
                 default_harness,
                 project,
                 role,
+                auto_reply,
             },
         )
         .await;
     finish_with(res, json, |r| format_agent_summary(&r.agent))
+}
+
+async fn update(
+    client: &StoreClient,
+    name: String,
+    auto_reply: AutoReplyMode,
+    json: bool,
+) -> ExitCode {
+    let res: Result<MetadataResponse, _> = client
+        .command(
+            nexus_store::command_kinds::metadata::SET,
+            &MetadataSetRequest {
+                entity: MetadataEntityKind::Agent,
+                id: name.clone(),
+                metadata: serde_json::json!({
+                    nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY: auto_reply.as_str(),
+                }),
+                expected_revision: None,
+                replace: Some(false),
+            },
+        )
+        .await;
+    finish_with(res, json, |r| {
+        let mode = r
+            .metadata
+            .get(nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(auto_reply.as_str());
+        format!(
+            "{} auto_reply={mode}",
+            r.agent_id.as_deref().unwrap_or(&name)
+        )
+    })
 }
 
 async fn show(client: &ReadClient, name: String, json: bool) -> ExitCode {
@@ -361,15 +407,20 @@ async fn runtimes(
 }
 
 fn format_agent_summary(agent: &nexus_contracts::AgentSummary) -> String {
+    let auto_reply = agent
+        .auto_reply
+        .map(AutoReplyMode::as_str)
+        .unwrap_or("-");
     format!(
-        "{} {} {}",
+        "{} {} {} auto_reply={}",
         agent.agent_id.0,
         agent.name.as_deref().unwrap_or("<unnamed>"),
         agent
             .default_harness
             .as_ref()
             .map(HarnessId::as_str)
-            .unwrap_or("-")
+            .unwrap_or("-"),
+        auto_reply
     )
 }
 

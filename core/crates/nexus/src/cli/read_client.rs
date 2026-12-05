@@ -682,6 +682,7 @@ impl ReadClient {
             harness_args,
             headless,
             backend,
+            auto_reply: None,
         };
         Ok(AttachRevivePlan {
             session_id: row.session_id,
@@ -1417,6 +1418,13 @@ fn source_from_row(row: nexus_store::repos::SourceRow) -> Source {
 }
 
 fn agent_summary_from_row(row: AgentRow, active_runtime: Option<AgentRuntimeRow>) -> AgentSummary {
+    let active_transport = active_runtime
+        .as_ref()
+        .and_then(|rt| rt.transport.as_deref());
+    let auto_reply = Some(nexus_store::repos::resolve_agent_auto_reply(
+        row.metadata_json.as_deref(),
+        active_transport,
+    ));
     AgentSummary {
         agent_id: AgentId(row.agent_id),
         name: row.name,
@@ -1425,6 +1433,7 @@ fn agent_summary_from_row(row: AgentRow, active_runtime: Option<AgentRuntimeRow>
         role: row.role,
         tier: Some(row.tier),
         disabled: row.disabled_at.is_some(),
+        auto_reply,
         active_runtime: active_runtime.map(runtime_summary_from_row),
     }
 }

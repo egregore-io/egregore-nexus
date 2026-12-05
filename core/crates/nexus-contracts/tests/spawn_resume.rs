@@ -15,6 +15,7 @@ fn resumed_codex_spawn() -> SpawnRequest {
         harness_args: Vec::new(),
         headless: false,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -43,6 +44,7 @@ fn spawn_request_harness_args_roundtrips() {
         harness_args: vec!["--resume".into(), "claude-session-test".into()],
         headless: false,
         backend: None,
+        auto_reply: None,
     };
 
     let json = serde_json::to_value(&req).unwrap();

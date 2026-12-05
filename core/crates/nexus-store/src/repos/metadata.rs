@@ -11,6 +11,7 @@
 use libsql::params;
 
 use nexus_common::NexusError;
+use nexus_contracts::AutoReplyMode;
 
 use crate::error::{store_err, store_msg};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
@@ -68,6 +69,99 @@ pub const AGENT_ACL_AUDIT_METADATA_KEY: &str = "nexusAclAudit";
 
 /// Most recent ACL audit events kept on one agent.
 pub const AGENT_ACL_AUDIT_MAX_EVENTS: usize = 20;
+
+/// Canonical agent-metadata key configuring the daemon auto-reply policy (`off` | `humans` | `all`).
+pub const AGENT_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
+const AGENT_AUTO_REPLY_CAMEL_KEY: &str = "autoReply";
+
+/// Canonical message-metadata key marking daemon-emitted automatic replies (`T-954`).
+pub const MESSAGE_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
+const MESSAGE_AUTO_REPLY_CAMEL_KEY: &str = "autoReply";
+
+/// Parse an explicit `auto_reply` mode from serialized agent `metadata_json`, accepting both
+/// canonical `auto_reply` and camelCase `autoReply`.
+pub fn parse_agent_auto_reply(metadata_json: Option<&str>) -> Option<AutoReplyMode> {
+    let raw = metadata_json?;
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    let token = obj
+        .get(AGENT_AUTO_REPLY_METADATA_KEY)
+        .or_else(|| obj.get(AGENT_AUTO_REPLY_CAMEL_KEY))
+        .and_then(serde_json::Value::as_str)?;
+    AutoReplyMode::parse(token)
+}
+
+/// Resolve the effective `auto_reply` policy for an agent given its stored metadata and current
+/// runtime transport (`"acp"` => headless ACP default `humans`, anything else => `off`).
+pub fn resolve_agent_auto_reply(
+    metadata_json: Option<&str>,
+    transport: Option<&str>,
+) -> AutoReplyMode {
+    if let Some(explicit) = parse_agent_auto_reply(metadata_json) {
+        return explicit;
+    }
+    AutoReplyMode::default_for_headless(matches!(transport, Some("acp")))
+}
+
+/// Strictly resolve the effective `auto_reply` policy for an agent, distinguishing a
+/// legitimately absent optional field from corrupt or unreadable persisted policy metadata.
+pub fn try_resolve_agent_auto_reply(
+    metadata_json: Option<&str>,
+    transport: Option<&str>,
+) -> Result<AutoReplyMode, NexusError> {
+    let default = || AutoReplyMode::default_for_headless(matches!(transport, Some("acp")));
+    let Some(raw) = metadata_json.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(default());
+    };
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|error| NexusError::Invalid(format!("invalid agent metadata JSON: {error}")))?;
+    if parsed.is_null() {
+        return Ok(default());
+    }
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| NexusError::Invalid("agent metadata JSON must be an object".to_string()))?;
+    let parse_field = |key: &str| -> Result<Option<AutoReplyMode>, NexusError> {
+        let Some(value) = obj.get(key) else {
+            return Ok(None);
+        };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let token = value.as_str().ok_or_else(|| {
+            NexusError::Invalid(format!("{key} metadata must be a string (off|humans|all)"))
+        })?;
+        let mode = AutoReplyMode::parse(token)
+            .ok_or_else(|| NexusError::Invalid(format!("invalid {key} policy value '{token}'")))?;
+        Ok(Some(mode))
+    };
+    let snake = parse_field(AGENT_AUTO_REPLY_METADATA_KEY)?;
+    let camel = parse_field(AGENT_AUTO_REPLY_CAMEL_KEY)?;
+    match (snake, camel) {
+        (Some(a), Some(b)) if a != b => Err(NexusError::Invalid(
+            "conflicting auto_reply and autoReply agent metadata values".to_string(),
+        )),
+        (Some(mode), _) | (_, Some(mode)) => Ok(mode),
+        (None, None) => Ok(default()),
+    }
+}
+
+/// Return `true` when serialized message `metadata_json` marks an auto-reply (`auto_reply: true`
+/// or `autoReply: true`).
+pub fn message_metadata_is_auto_reply(metadata_json: Option<&str>) -> bool {
+    let Some(raw) = metadata_json else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    parsed.as_object().is_some_and(|obj| {
+        obj.get(MESSAGE_AUTO_REPLY_METADATA_KEY)
+            .or_else(|| obj.get(MESSAGE_AUTO_REPLY_CAMEL_KEY))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    })
+}
 
 /// The `nexusAclAudit` value that results from appending `event` to the trail in `metadata`
 /// (bounded to the newest [`AGENT_ACL_AUDIT_MAX_EVENTS`]).
@@ -273,6 +367,23 @@ impl<'a> Metadata<'a> {
             .await
     }
 
+    /// Persist `auto_reply` (`off` | `humans` | `all`) into one agent's metadata bag cleanly
+    /// via merge patch (daemon/CLI internal configuration path).
+    pub async fn set_agent_auto_reply(
+        &self,
+        id: &str,
+        mode: AutoReplyMode,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        self.merge_patch(
+            "",
+            MetadataEntity::Agent,
+            id,
+            &serde_json::json!({ AGENT_AUTO_REPLY_METADATA_KEY: mode.as_str() }),
+            None,
+        )
+        .await
+    }
+
     /// Merge-patch (`replace == false`) or replace one durable agent's metadata on behalf of an
     /// external caller.
     ///
@@ -354,6 +465,7 @@ impl<'a> Metadata<'a> {
             } else {
                 value.clone()
             };
+            normalize_and_validate_agent_auto_reply(&mut next_metadata)?;
             let next_revision = current_revision
                 .checked_add(1)
                 .ok_or_else(|| NexusError::Store("agent metadata revision exhausted".into()))?;
@@ -526,6 +638,41 @@ impl<'a> Metadata<'a> {
         let _ = get_text(&row, 0)?;
         Ok(Some(get_opt_text(&row, 1)?))
     }
+}
+
+fn normalize_and_validate_agent_auto_reply(
+    metadata: &mut serde_json::Value,
+) -> Result<(), NexusError> {
+    let Some(map) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(camel_val) = map.remove(AGENT_AUTO_REPLY_CAMEL_KEY) {
+        if !camel_val.is_null() && !map.contains_key(AGENT_AUTO_REPLY_METADATA_KEY) {
+            map.insert(AGENT_AUTO_REPLY_METADATA_KEY.to_string(), camel_val);
+        }
+    }
+    let Some(raw) = map.get(AGENT_AUTO_REPLY_METADATA_KEY) else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove(AGENT_AUTO_REPLY_METADATA_KEY);
+        return Ok(());
+    }
+    let Some(token) = raw.as_str() else {
+        return Err(NexusError::Invalid(format!(
+            "agent metadata `{AGENT_AUTO_REPLY_METADATA_KEY}` must be one of off, humans, all"
+        )));
+    };
+    let Some(mode) = AutoReplyMode::parse(token) else {
+        return Err(NexusError::Invalid(format!(
+            "invalid `{AGENT_AUTO_REPLY_METADATA_KEY}` value {token:?} (expected off|humans|all)"
+        )));
+    };
+    map.insert(
+        AGENT_AUTO_REPLY_METADATA_KEY.to_string(),
+        serde_json::Value::String(mode.as_str().to_string()),
+    );
+    Ok(())
 }
 
 /// Compare the protected agent-metadata keys before and after an external write (see

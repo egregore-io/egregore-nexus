@@ -10,6 +10,7 @@ use nexus_contracts::message::{Message, Provenance};
 use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, Kind};
 
 use crate::error::{store_err, store_msg};
+use crate::repos::metadata::{message_metadata_is_auto_reply, MESSAGE_AUTO_REPLY_METADATA_KEY};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::Agents;
 use crate::state::Store;
@@ -71,12 +72,16 @@ impl<'a> Messages<'a> {
             Scope::Dm => None,
         }
         .unwrap_or_else(|| msg.provenance.from.clone());
+        let metadata_json = msg
+            .auto_reply
+            .then(|| serde_json::json!({ MESSAGE_AUTO_REPLY_METADATA_KEY: true }).to_string());
         let txn = self.store.begin_write_txn("messages.insert").await?;
         let result = async {
             txn.execute(
                 "INSERT INTO messages (message_id, from_name, kind, to_name, thread_id, topic, \
-                     summary, body, provenance, project, created_at, from_agent_id, to_agent_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     summary, body, provenance, project, created_at, from_agent_id, to_agent_id, \
+                     metadata_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     msg.id.0.clone(),
                     msg.from.clone(),
@@ -90,7 +95,8 @@ impl<'a> Messages<'a> {
                     msg.project.0.clone(),
                     msg.created_at,
                     resolved_from_agent_id,
-                    to_agent_id.map(str::to_string)
+                    to_agent_id.map(str::to_string),
+                    metadata_json
                 ],
             )
             .await?;
@@ -125,7 +131,7 @@ impl<'a> Messages<'a> {
             .conn
             .query(
                 "SELECT message_id, from_name, kind, thread_id, topic, summary, body, \
-                 provenance, project, created_at FROM messages \
+                 provenance, project, created_at, metadata_json FROM messages \
                  WHERE message_id = ?1 AND project = ?2",
                 params![id.0.clone(), project],
             )
@@ -165,7 +171,9 @@ impl<'a> Messages<'a> {
         let provenance_raw = get_text(&row, 10)?;
         let provenance: Provenance = serde_json::from_str(&provenance_raw).map_err(store_msg)?;
         let occurred_at = get_opt_int(&row, 12)?.unwrap_or(0);
-        let metadata = get_opt_text(&row, 13)?
+        let metadata_raw = get_opt_text(&row, 13)?;
+        let auto_reply = message_metadata_is_auto_reply(metadata_raw.as_deref());
+        let metadata = metadata_raw
             .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
             .transpose()
             .map_err(store_msg)?
@@ -191,6 +199,7 @@ impl<'a> Messages<'a> {
             "project": get_text(&row, 11)?,
             "createdAt": occurred_at,
             "metadata": metadata,
+            "autoReply": auto_reply,
             "mention": mention,
         });
         let mut effects = vec![GatewayProjectionEffect {
@@ -211,13 +220,18 @@ impl<'a> Messages<'a> {
     }
 
     /// Map a row whose message columns start at index 1 (used by joined queries that select an
-    /// extra column at index 0, e.g. the `in_flight` join in [`Inbox::pending_for`]). The column
-    /// order is: `_extra, message_id, from_name, kind, thread_id, topic, summary, body,
-    /// provenance, project, created_at`.
+    /// extra column at index 0, e.g. the `in_flight` join in [`Inbox::pending_for`]).
     ///
     /// [`Inbox::pending_for`]: crate::repos::inbox::Inbox::pending_for
-    pub(crate) fn row_to_message_joined(row: &libsql::Row) -> Result<Message, NexusError> {
+    pub(crate) fn row_to_message_joined_with_metadata(
+        row: &libsql::Row,
+        metadata_col: Option<i32>,
+    ) -> Result<Message, NexusError> {
         let provenance: Provenance = serde_json::from_str(&get_text(row, 8)?).map_err(store_msg)?;
+        let auto_reply = match metadata_col {
+            Some(col) => message_metadata_is_auto_reply(get_opt_text(row, col)?.as_deref()),
+            None => false,
+        };
         Ok(Message {
             id: MessageId(get_text(row, 1)?),
             from: get_text(row, 2)?,
@@ -229,12 +243,14 @@ impl<'a> Messages<'a> {
             provenance,
             project: ProjectId(get_text(row, 9)?),
             created_at: get_opt_int(row, 10)?.unwrap_or(0),
+            auto_reply,
         })
     }
 }
 
 fn row_to_message(row: &libsql::Row) -> Result<Message, NexusError> {
     let provenance: Provenance = serde_json::from_str(&get_text(row, 7)?).map_err(store_msg)?;
+    let auto_reply = message_metadata_is_auto_reply(get_opt_text(row, 10)?.as_deref());
     Ok(Message {
         id: MessageId(get_text(row, 0)?),
         from: get_text(row, 1)?,
@@ -246,5 +262,6 @@ fn row_to_message(row: &libsql::Row) -> Result<Message, NexusError> {
         provenance,
         project: ProjectId(get_text(row, 8)?),
         created_at: get_opt_int(row, 9)?.unwrap_or(0),
+        auto_reply,
     })
 }

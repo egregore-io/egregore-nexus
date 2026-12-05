@@ -883,6 +883,7 @@ fn message(id: &str, from: &str, body: &str, kind: Kind) -> Message {
             stamp: None,
         },
         created_at: 0,
+        auto_reply: false,
     }
 }
 

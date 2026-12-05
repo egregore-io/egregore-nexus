@@ -86,6 +86,7 @@ async fn insert_thread_msg(store: &Store, id: &str, thread_id: &str, body: &str)
                 stamp: None,
             },
             created_at: 1,
+            auto_reply: false,
         })
         .await
         .unwrap();

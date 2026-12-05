@@ -806,6 +806,7 @@ async fn cli_send_commands_reject_empty_or_whitespace_bodies_before_enqueue() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .await
             .unwrap_err()

@@ -48,6 +48,7 @@ fn full_flow_uses_consistent_top_level_names() {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     };
     let _: SendRequest = serde_json::from_str(&serde_json::to_string(&send).unwrap()).unwrap();
     let ack = Ack {
@@ -72,6 +73,7 @@ fn full_flow_uses_consistent_top_level_names() {
             topic: None,
             body: "hi".into(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId("m_01".into())],
@@ -109,6 +111,7 @@ fn full_flow_uses_consistent_top_level_names() {
             stamp: None,
         },
         created_at: 1,
+        auto_reply: false,
     };
     let _: Message = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
 }

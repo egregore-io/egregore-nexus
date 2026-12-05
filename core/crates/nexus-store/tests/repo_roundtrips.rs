@@ -37,6 +37,7 @@ mod search_index {
                 stamp: None,
             },
             created_at: 1_700_000_000,
+            auto_reply: false,
         }
     }
 
@@ -744,6 +745,7 @@ mod inbox {
                 stamp: None,
             },
             created_at: 1_700_000_000,
+            auto_reply: false,
         }
     }
 
@@ -3469,6 +3471,7 @@ mod sessions {
                 stamp: None,
             },
             created_at: 1_700_000_000,
+            auto_reply: false,
         }
     }
 
@@ -4873,6 +4876,7 @@ mod messages {
                 stamp: None,
             },
             created_at: 1_700_000_000,
+            auto_reply: false,
         }
     }
 

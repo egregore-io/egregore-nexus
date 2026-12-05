@@ -212,6 +212,7 @@ fn request(key: &str) -> SendRequest {
             serde_json::json!("test"),
         )])),
         idempotency_key: Some(key.into()),
+        auto_reply: false,
     }
 }
 

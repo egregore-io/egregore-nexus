@@ -161,6 +161,7 @@ impl InboxDrainer {
                 topic: None,
                 body: format!("… more messages waiting (next id: {})", next.id),
                 truncated: false,
+                auto_reply: false,
             };
             dms.push(note);
         }
@@ -211,6 +212,7 @@ fn to_batch_message(msg: &Message, preview_chars: u32) -> BatchMessage {
         topic: msg.provenance.topic.clone(),
         body,
         truncated,
+        auto_reply: msg.auto_reply,
     }
 }
 
@@ -262,6 +264,7 @@ mod tests {
                 stamp: None,
             },
             created_at: 0,
+            auto_reply: false,
         }
     }
 

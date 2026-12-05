@@ -185,6 +185,7 @@ impl SourceService {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: command_idempotency_key,
+                    auto_reply: false,
                 },
                 Kind::Notification,
             )

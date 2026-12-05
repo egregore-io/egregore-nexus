@@ -92,6 +92,7 @@ pub async fn dm_with_reader(
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
         json,
     )
@@ -137,6 +138,7 @@ pub async fn post_with_reader(
             mention: a.mention,
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
         json,
     )
@@ -170,6 +172,7 @@ pub fn build_reply_request(
         mention,
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     }
 }
 /// Reply into the current conversation.
@@ -233,6 +236,7 @@ pub async fn publish_with_reader(
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
         json,
     )
@@ -282,6 +286,7 @@ pub async fn send_with_reader(
             mention: a.mention,
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
         json,
     )

@@ -729,21 +729,25 @@ pub trait Adapter: Send + Sync {
 
     /// Inject one rendered prompt and, when the adapter owns a live engine, install an exact-owned
     /// realtime relay channel ONLY AFTER acquiring the native turn serialization lock, passing its
-    /// receiver to `on_turn_owned` and dropping only its exact relay token when the turn ends.
+    /// receiver (`Some(rx)`) to `on_turn_owned` and dropping only its exact relay token when the
+    /// turn ends.
     ///
-    /// Adapters without a live engine inherit the default fallback (no live channel published).
+    /// Adapters without a live engine inherit the default fallback, invoking `on_turn_owned(None)`
+    /// right before injection (no live channel published).
     async fn inject_with_owned_live_relay(
         &self,
         prompt: String,
         accepted_event: Option<StreamEvent>,
-        _on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
-    ) -> Result<(), AdapterInjectError> {
-        if accepted_event.is_some() {
+        on_turn_owned: Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
+    ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
+        on_turn_owned(None);
+        let res = if accepted_event.is_some() {
             self.inject_with_accepted_event(prompt, accepted_event)
                 .await
         } else {
             self.inject(prompt).await
-        }
+        };
+        res.map(|()| nexus_contracts::BusTurnOutcome::Completed)
     }
 
     /// Transport-written prompt acceptance seam for headless ACP adapters.

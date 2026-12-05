@@ -59,7 +59,7 @@ describe("Gateway hook service", () => {
         connection,
         now: (() => { let value = 100; return () => ++value; })(),
       });
-      expect(capabilities).toMatchObject({ events: ["before_send"] });
+      expect(capabilities).toMatchObject({ events: ["before_send", "before_auto_reply"] });
 
       const response = await evaluate?.({
         event: "before_send",

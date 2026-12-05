@@ -561,6 +561,7 @@ async fn boot_adoption_restarts_drain_loop_for_active_claude_pty_runtime() {
                 stamp: None,
             },
             created_at: nexus_common::now(),
+            auto_reply: false,
         })
         .await
         .unwrap();

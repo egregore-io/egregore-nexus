@@ -197,6 +197,7 @@ impl Fixture {
                     stamp: None,
                 },
                 created_at: 0,
+                auto_reply: false,
             })
             .await
             .unwrap();

@@ -134,6 +134,7 @@ async fn live_claude_receives_a_dm_and_its_reply_reaches_the_store() {
             headless: false, // headed: this e2e asserts the daemon-owned PTY/tmux path
             harness_args: Vec::new(),
             backend: None,
+            auto_reply: None,
         },
     )
     .await;
@@ -189,6 +190,7 @@ async fn live_claude_receives_a_dm_and_its_reply_reaches_the_store() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;

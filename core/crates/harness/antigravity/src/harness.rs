@@ -477,8 +477,10 @@ impl Adapter for AntigravityAdapter {
         &self,
         prompt: String,
         accepted_event: Option<StreamEvent>,
-        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
-    ) -> Result<(), nexus_agent::AdapterInjectError> {
+        on_turn_owned: Box<
+            dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+        >,
+    ) -> Result<nexus_contracts::BusTurnOutcome, nexus_agent::AdapterInjectError> {
         self.engine
             .inject_with_owned_live_relay(prompt, accepted_event, on_turn_owned)
             .await

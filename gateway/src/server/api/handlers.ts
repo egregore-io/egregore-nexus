@@ -373,6 +373,9 @@ export const getHistory: Handler = async ({ deps, req }) => {
     topic: req.query.topic,
     limit: intParam(req.query.limit) ?? 50,
     before: intParam(req.query.before),
+    beforeId: req.query.beforeId?.trim() || undefined,
+    since: intParam(req.query.since),
+    until: intParam(req.query.until),
   }));
 };
 
@@ -630,11 +633,22 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
     ? { ...body, idempotencyKey }
     : body;
   const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
-  let effectiveRequestBody: SendRequest = requestBody as SendRequest;
+  const { expectedThreadId: rawExpectedThreadId, ...requestBodyBase } = requestBody;
+  let effectiveRequestBody: SendRequest = requestBodyBase as SendRequest;
   let mirrorThreadName: string | undefined =
     effectiveRequestBody.to.verb === "post" ? effectiveRequestBody.to.thread : undefined;
   let pinnedThreadId: string | undefined;
   let replyPeerWitness: PeerDmRouteWitness | undefined;
+  if (rawExpectedThreadId !== undefined) {
+    if (effectiveRequestBody.to.verb !== "post") {
+      return fail(400, "expectedThreadId is only valid for thread posts", "bad_request");
+    }
+    const trimmed = rawExpectedThreadId.trim();
+    if (!trimmed) {
+      return fail(400, "expectedThreadId must be a non-empty string", "bad_request");
+    }
+    pinnedThreadId = trimmed;
+  }
 
   if (requestBody.to.verb === "reply") {
     const explicitMessageId =
@@ -784,6 +798,16 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
       );
     }
   }
+  if (mirrorThreadName && pinnedThreadId && deps.canonicalDb) {
+    const activeThreadName = await lookupThreadNameById(await deps.canonicalDb(), pinnedThreadId);
+    if (!activeThreadName || activeThreadName !== mirrorThreadName) {
+      return fail(
+        409,
+        `thread ${mirrorThreadName} projection is missing or does not match expectedThreadId ${pinnedThreadId}`,
+        "thread_identity_mismatch",
+      );
+    }
+  }
   if (effectiveRequestBody.to.verb === "dm" && peerBus) {
     try {
       const remoteAck = await peerBus.trySendRemoteDm(
@@ -849,6 +873,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         summary: effectiveRequestBody.summary,
         body: effectiveRequestBody.body,
         mention: effectiveRequestBody.mention,
+        ...(effectiveRequestBody.autoReply ? { autoReply: true } : {}),
       });
     } catch (error) {
       if (error instanceof PeerLinkError) {
