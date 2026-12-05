@@ -85,11 +85,14 @@ describe("durable DM receipt recovery", () => {
     const held = new Promise<void>(resolve => { release = resolve; });
     f.current.mockResolvedValueOnce(undefined).mockImplementationOnce(() => held);
     f.call.mockRejectedValueOnce(new PeerLinkError("peer_unreachable", "replaced", 503));
+    let settled = false;
     const outcome = f.send().then(value => ({ value, error: undefined }), error => ({ value: undefined, error }));
+    void outcome.then(() => { settled = true; });
     await vi.advanceTimersByTimeAsync(0);
     expect(f.current).toHaveBeenCalledTimes(2);
     now = 5001;
     await vi.advanceTimersByTimeAsync(5001);
+    expect(settled).toBe(true);
     expect((await outcome).error).toMatchObject({ code: "peer_delivery_uncertain" });
     if (mode === "held") { release(); await vi.advanceTimersByTimeAsync(0); }
     expect(f.call).toHaveBeenCalledTimes(1);
@@ -112,10 +115,13 @@ describe("durable DM receipt recovery", () => {
     const f = fixture();
     f.call.mockRejectedValueOnce(new PeerLinkError("peer_timeout", "timeout", 504));
     f.ready.mockImplementationOnce(() => new Promise<boolean>(() => {}));
+    let settled = false;
     const outcome = f.send().catch(error => error);
+    void outcome.then(() => { settled = true; });
     await vi.advanceTimersByTimeAsync(0);
     now = 5001;
     await vi.advanceTimersByTimeAsync(5001);
+    expect(settled).toBe(true);
     expect(await outcome).toMatchObject({ code: "peer_delivery_uncertain" });
     expect(f.call).toHaveBeenCalledTimes(1);
   });

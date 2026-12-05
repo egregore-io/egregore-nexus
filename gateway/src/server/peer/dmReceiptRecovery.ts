@@ -75,7 +75,11 @@ function beforeDeadline<T>(operation: () => Promise<T>, deadline: number): Promi
     const timer = setTimeout(() => reject(new ReceiptDeadlineExpired()), remaining);
     try {
       operation().then(
-        value => { clearTimeout(timer); resolve(value); },
+        value => {
+          clearTimeout(timer);
+          if (performance.now() >= deadline) reject(new ReceiptDeadlineExpired());
+          else resolve(value);
+        },
         error => { clearTimeout(timer); reject(error); },
       );
     } catch (error) { clearTimeout(timer); reject(error); }
