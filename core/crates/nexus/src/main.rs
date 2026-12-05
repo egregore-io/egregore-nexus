@@ -265,7 +265,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("nexus daemon runtime identity directory restored");
     nexus_store::repos::daemon_state::recover_prompt_receipts(&state.store).await?;
-    let mut command_worker = nexus::daemon::command_worker::spawn(state.clone());
+    let command_worker = nexus::daemon::command_worker::spawn(state.clone());
     tracing::info!("nexus daemon command worker running");
     let daemon_ipc = nexus::daemon::daemon_ipc::spawn_daemon_ipc(
         state.clone(),
@@ -328,21 +328,23 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     if watcher_stopped.is_err() {
         tracing::warn!("nexus daemon worker watcher exceeded shutdown budget");
     }
-    let graceful_drain = async {
-        let worker_result = (&mut command_worker).await;
-        nexus::daemon::command_worker::wait_for_active_turns(&state).await;
-        worker_result
-    };
-    let drain_budget = remaining_until(shutdown_deadline).min(Duration::from_millis(1_500));
-    match tokio::time::timeout(drain_budget, graceful_drain).await {
-        Ok(Ok(())) => tracing::info!("nexus daemon command lanes drained for shutdown"),
-        Ok(Err(error)) => {
+    let drain_deadline =
+        shutdown_deadline.min(tokio::time::Instant::now() + Duration::from_millis(1_500));
+    match drain_command_worker(
+        command_worker,
+        nexus::daemon::command_worker::wait_for_active_turns(&state),
+        drain_deadline,
+    )
+    .await
+    {
+        CommandDrainOutcome::Drained => {
+            tracing::info!("nexus daemon command lanes drained for shutdown")
+        }
+        CommandDrainOutcome::WorkerFailed(error) => {
             tracing::warn!(%error, "nexus daemon command worker ended abnormally during shutdown")
         }
-        Err(_) => {
+        CommandDrainOutcome::TimedOut => {
             tracing::warn!("nexus daemon command drain timed out; cancelling ambiguous work");
-            command_worker.abort();
-            let _ = command_worker.await;
         }
     }
     tracing::info!("nexus daemon tearing down recorded transports for shutdown");
@@ -379,6 +381,44 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     Ok(())
+}
+
+#[derive(Debug)]
+enum CommandDrainOutcome {
+    Drained,
+    WorkerFailed(tokio::task::JoinError),
+    TimedOut,
+}
+
+/// Join the worker once, then spend only the remaining drain deadline on active turns.
+/// A timeout after the join must not poll the consumed JoinHandle again. Only a join that
+/// timed out still owns an unconsumed handle to abort and reap; native turns are not killed.
+async fn drain_command_worker<F>(
+    mut worker: tokio::task::JoinHandle<()>,
+    active_turns: F,
+    deadline: tokio::time::Instant,
+) -> CommandDrainOutcome
+where
+    F: Future<Output = ()>,
+{
+    let worker_result = match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(result) => result,
+        Err(_) => {
+            worker.abort();
+            let _ = worker.await;
+            return CommandDrainOutcome::TimedOut;
+        }
+    };
+    if tokio::time::timeout_at(deadline, active_turns)
+        .await
+        .is_err()
+    {
+        return CommandDrainOutcome::TimedOut;
+    }
+    match worker_result {
+        Ok(()) => CommandDrainOutcome::Drained,
+        Err(error) => CommandDrainOutcome::WorkerFailed(error),
+    }
 }
 
 /// Finish normal Result-error paths without skipping later cleanup. Cancellation or panic of

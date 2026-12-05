@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Avoid a daemon shutdown panic when the command worker has finished but active-turn or
+  projection draining times out. Join the worker only once, keep the existing shared shutdown
+  deadline, and continue the remaining cleanup after the timeout.
+
 ### Changed
 
 - Install only the matching native CLI/daemon package through exact-version npm optional

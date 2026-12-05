@@ -43,6 +43,120 @@ impl Drop for StreamDrop {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_completed_worker_with_tail_timeout_still_finalizes() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let start = tokio::time::Instant::now();
+    let worker = tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    });
+    let deadline = start + std::time::Duration::from_millis(50);
+    let outcome = super::drain_command_worker(
+        worker,
+        async {
+            events.lock().unwrap().push("tail-start");
+            std::future::pending::<()>().await;
+        },
+        deadline,
+    )
+    .await;
+    assert!(matches!(outcome, super::CommandDrainOutcome::TimedOut));
+    // The worker consumed 30ms of the same 50ms deadline; the tail gets only 20ms.
+    assert_eq!(tokio::time::Instant::now(), deadline);
+    let stream = StreamDrop(events.clone());
+    assert_eq!(
+        super::finalize_shutdown(
+            Ok(()),
+            async {
+                events.lock().unwrap().push("reap");
+                Ok(1)
+            },
+            move || drop(stream),
+            async {
+                events.lock().unwrap().push("checkpoint");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["tail-start", "reap", "release", "checkpoint"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_worker_timeout_aborts_and_reaps_without_polling_tail() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker_events = events.clone();
+    let worker = tokio::spawn(async move {
+        let _on_exit = StreamDrop(worker_events.clone());
+        worker_events.lock().unwrap().push("worker-start");
+        std::future::pending::<()>().await;
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+    let outcome = super::drain_command_worker(
+        worker,
+        async { panic!("active-turn tail must not be polled before the worker joins") },
+        deadline,
+    )
+    .await;
+    assert!(matches!(outcome, super::CommandDrainOutcome::TimedOut));
+    assert_eq!(tokio::time::Instant::now(), deadline);
+    // Drop runs in the worker; seeing it here proves abort was joined, not detached.
+    assert_eq!(*events.lock().unwrap(), ["worker-start", "release"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_success_uses_one_shared_deadline() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker_events = events.clone();
+    let start = tokio::time::Instant::now();
+    let worker = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        worker_events.lock().unwrap().push("worker-end");
+    });
+    let outcome = super::drain_command_worker(
+        worker,
+        async {
+            events.lock().unwrap().push("tail-start");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            events.lock().unwrap().push("tail-end");
+        },
+        start + std::time::Duration::from_millis(50),
+    )
+    .await;
+    assert!(matches!(outcome, super::CommandDrainOutcome::Drained));
+    assert_eq!(
+        tokio::time::Instant::now(),
+        start + std::time::Duration::from_millis(40)
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["worker-end", "tail-start", "tail-end"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drain_join_error_is_preserved_after_tail() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker = tokio::spawn(async { panic!("shutdown-worker-marker") });
+    let outcome = super::drain_command_worker(
+        worker,
+        async { events.lock().unwrap().push("tail-end") },
+        tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+    )
+    .await;
+    let super::CommandDrainOutcome::WorkerFailed(error) = outcome else {
+        panic!("worker JoinError was lost: {outcome:?}");
+    };
+    assert!(error.is_panic());
+    assert!(error.to_string().contains("shutdown-worker-marker"));
+    assert_eq!(*events.lock().unwrap(), ["tail-end"]);
+}
+
 #[tokio::test]
 async fn shutdown_finalizer_awaits_reaper_then_releases_then_awaits_checkpoint() {
     let events = Arc::new(Mutex::new(Vec::new()));
