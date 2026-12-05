@@ -263,6 +263,9 @@ Managed harness readiness and recovery use [silent daemon supervision](docs/runt
 For busy-input authority, adapter mechanisms and separate live qualification, see
 [Busy input delivery](docs/contracts/busy-input-delivery.md).
 
+Linked-node DMs recover lost receipts using their original durable delivery ID; unresolved outcomes
+are [reported as uncertain](docs/nexus-link.md#lost-dm-receipts), not as non-delivery.
+
 Linked nodes can message and reply to each other's agents without peer grants. A link created
 from your invite needs no separate approval. See [peer pairing](docs/nexus-link.md) for setup
 and compatibility; Talk/Owner session controls and MCP Hub ACLs remain separate.

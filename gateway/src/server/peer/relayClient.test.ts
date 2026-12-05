@@ -1,5 +1,8 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
+import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
+import { existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -7,10 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Client } from "@libsql/client";
+import { createClient } from "@libsql/client";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { COMMAND_KINDS } from "@server/command/ingress";
+import { createCommandIngressSubmitter } from "@server/command/ingress";
 import { GatewayError, type CommandIntentSender, type GatewayCallerIdentity } from "@server/api/http";
 import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "@server/projection/apply";
@@ -27,7 +32,7 @@ import {
   connectEncryptedPeerSocket,
   rawDataToBuffer,
 } from "./e2e";
-import { PeerLinkManager } from "./manager";
+import { PeerLinkManager, type PeerRpcHandler } from "./manager";
 import {
   PEER_PROTOCOL_VERSION,
   LINK_PROTOCOL_CLOSE_REASON,
@@ -50,6 +55,7 @@ import { registerPeerSessionHandlers } from "./sessionProxy";
 import {
   authenticateInboundPeerToken, expireLegacyPeerLinks, getPeerLink,
   getOrCreatePeerRelaySlot, hashPeerTokenRaw, LEGACY_PEER_LINK_RENEWAL_ERROR,
+  type PeerLinkSecretRecord,
 } from "./store";
 
 interface CapturedRelayTraffic {
@@ -230,6 +236,7 @@ async function createPeerNode(
     reconnectMaxMs?: number;
     pingIntervalMs?: number;
     now?: () => number;
+    realDaemonHome?: string;
     dbFactory?: (realDb: Client) => Promise<Client> | Client;
     existingDb?: { db: Client; folder: string };
   } = {},
@@ -261,7 +268,20 @@ async function createPeerNode(
     }
   };
 
-  const commands: CommandIntentSender = {
+  const realCommands = options.realDaemonHome ? createCommandIngressSubmitter({ nexusHome: options.realDaemonHome }) : undefined;
+  const commands: CommandIntentSender = realCommands ? {
+    async submit<T>(kind: string, req: unknown, caller?: GatewayCallerIdentity, opts?: { idempotencyKey?: string }): Promise<T> {
+      console.log("T1028_IPC_METADATA", JSON.stringify({ phase: "submit", node: name, kind, at: Date.now() }));
+      try {
+        const result = await realCommands.submit<T>(kind, req, caller, opts);
+        console.log("T1028_IPC_METADATA", JSON.stringify({ phase: "receipt", node: name, kind, at: Date.now(), messageId: (result as {messageId?: string})?.messageId }));
+        return result;
+      } catch (error) {
+        console.log("T1028_IPC_METADATA", JSON.stringify({ phase: "error", node: name, kind, at: Date.now(), error: error instanceof Error ? error.message : String(error) }));
+        throw error;
+      }
+    },
+  } : {
     async submit<T = unknown>(
       kind: string,
       req: unknown,
@@ -473,7 +493,213 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 
   throw new Error("timed out waiting for relay client condition");
 }
 
+describe("T1028 hermetic real-daemon receipt path", () => {
+  it.skipIf(!process.env.T1028_HERMETIC_CONTAINER).each(["replacement", "timeout"] as const)(
+    "T1028 durable DM recovers original receipt after %s", async (fault) => {
+    const binary = process.env.T1028_NEXUS_BINARY;
+    if (!binary || !process.env.T1028_HERMETIC_CONTAINER) throw new Error("requires explicit disposable-container fixture");
+    const replacements: PeerLinkManager[] = [];
+    let releaseReceipt = () => {};
+    const children: ChildProcess[] = [];
+    const daemonHomes: Array<{ name: string; home: string }> = [];
+    const diagnostic: Record<string, unknown>[] = [];
+    const exec = promisify(execFile);
+    const startDaemon = async (name: string) => {
+      const home = await mkdtemp(join(tmpdir(), `p28-${name}-`));
+      const env = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, USER: "fixture", LANG: "C.UTF-8",
+        NEXUS_HOME: home, NEXUS_NO_AUTOSTART: "1", NEXUS_DB_PATH: join(home, "nexus.db"),
+        NEXUS_STREAM_DB_PATH: join(home, "stream.db"), RUST_MIN_STACK: "33554432" };
+      const child = spawn(binary, ["daemon", "run"], { env, stdio: ["ignore", "pipe", "pipe"] });
+      children.push(child);
+      let log = "";
+      child.on("error", error => { log = `spawn-error ${String(error)}`; });
+      child.stdout?.on("data", data => { log = (log + data.toString()).slice(-24000); });
+      child.stderr?.on("data", data => { log = (log + data.toString()).slice(-24000); });
+      await waitFor(() => {
+        if (child.exitCode !== null) throw new Error(`private daemon ${name} exited ${child.exitCode}: ${log}`);
+        return existsSync(join(home, "daemon-ipc-endpoint.json"));
+      }, 30000);
+      // Register inert bus identities with the real daemon; do not launch any harness/provider.
+      const clientKey = `p28-inert-${name}-client-key`;
+      const created = await exec(binary, ["--json", "register", "--name", name, "--agent", "claude", "--client-key", clientKey], { env, timeout: 30000 });
+      const parsed = JSON.parse(created.stdout);
+      const agentId = parsed.agentId;
+      const sessionId = parsed.sessionId;
+      if (typeof agentId !== "string" || typeof sessionId !== "string") throw new Error(`register response lacks exact agent/session IDs (keys ${Object.keys(parsed)})`);
+      diagnostic.push({ phase: "registered", name, agentId, sessionId });
+      // The authenticated query resolves clientKey against the daemon's real session authority.
+      // Do not inject expected agent/session IDs or query a guessed physical split-store table.
+      const verified = await exec(binary, ["--json", "whoami"], {
+        env: { ...env, NEXUS_NAME: name, NEXUS_CLIENT_KEY: clientKey, NEXUS_KIND: "agent" }, timeout: 30000,
+      });
+      const bound = JSON.parse(verified.stdout);
+      expect(bound.agentId).toBe(agentId);
+      expect(bound.sessionId).toBe(sessionId);
+      expect(bound.name).toBe(name);
+      diagnostic.push({ phase: "daemon-session-verified", name, agentId, sessionId, pid: child.pid });
+      daemonHomes.push({ name, home });
+      return { home, agentId, sessionId };
+    };
+    try {
+      const prefix = `fixture-${fault}`;
+      const nameA = `${prefix}-a`, nameB = `${prefix}-b`;
+      const daemonA = await startDaemon(nameA);
+      const daemonB = await startDaemon(nameB);
+      const relay = await createRelayHarness();
+      const { token } = await relay.relay.createMember("fixture-host");
+      const a = await createPeerNode(nameA, "operator", { realDaemonHome: daemonA.home, relayUrl: relay.httpUrl, relayToken: token });
+      const b = await createPeerNode(nameB, "operator", { realDaemonHome: daemonB.home, reconnectInitialMs: 60_000, reconnectMaxMs: 60_000 });
+      for (const [node, daemon] of [[a, daemonA], [b, daemonB]] as const) {
+        await seedLocalAgent(node.db, node.bus, { agentId: daemon.agentId, name: node.name, sessionId: daemon.sessionId });
+      }
+      await waitFor(() => relay.relay.getStats().activeListeners === 1);
+      const invite = await jsonRequest(a, "POST", "/api/v1/links/invites", { node: b.name, mode: "owner", expiresInMs: 60000 });
+      diagnostic.push({ phase: "invite", status: invite.status });
+      expect(invite.status).toBe(201);
+      const accepted = await jsonRequest(b, "POST", "/api/v1/links/accept", { inviteCode: (invite.body as {inviteCode: string}).inviteCode });
+      diagnostic.push({ phase: "accepted", status: accepted.status });
+      expect(accepted.status).toBe(201);
+      await waitFor(() => a.manager.isPeerConnected(b.name) && b.manager.isPeerConnected(a.name), 10000);
+      await waitFor(async () => (await canonicalMembers(a.db)).some(m => m.name === `${nameB}@${nameB}`)
+        && (await canonicalMembers(b.db)).some(m => m.name === `${nameA}@${nameA}`), 10000);
+      const send = async (sender: PeerNodeHarness, recipient: PeerNodeHarness, agentId: string, key: string) => {
+        const started = Date.now();
+        diagnostic.push({ phase: "send", from: sender.name, key, at: started });
+        const result = await sender.bridge.trySendRemoteDm({ to: { verb: "dm", name: `${recipient.name}@${recipient.name}`, agentId }, body: `synthetic-${key}` },
+          { name: "operator", id: "fixture-operator", sessionId: "local-operator", runtimeId: "local-operator", project: "default", kind: Kind.Human, locality: Locality.Local, tier: Tier.Admin }, key);
+        diagnostic.push({ phase: "ack", from: sender.name, key, elapsedMs: Date.now() - started, messageId: result?.messageId });
+        expect(result?.messageId).toMatch(/^m_/);
+        return result;
+      };
+      // Hold only the first SUCCESS reply, after the real daemon has committed.
+      const handlers = (b.manager as unknown as { rpcHandlers: Map<string, PeerRpcHandler> }).rpcHandlers;
+      const originalHandler = handlers.get("bus.dm.send")!;
+      let committed!: (receipt: unknown) => void;
+      const committedReceipt = new Promise<unknown>(resolve => { committed = resolve; });
+      const hold = new Promise<void>(resolve => { releaseReceipt = resolve; });
+      let calls = 0;
+      b.manager.registerRpcHandler("bus.dm.send", async (params, ctx) => {
+        const result = await originalHandler(params, ctx);
+        if (++calls === 1) { committed(result); await hold; }
+        return result;
+      });
+      const rpc = vi.spyOn(a.manager, "callRpcForGeneration");
+      // Attach rejection handling immediately, including for the expected RED base.
+      const pending = send(a, b, daemonB.agentId, "original").then(
+        ack => ({ ack, error: undefined }), error => ({ ack: undefined, error }),
+      );
+      const originalReceipt = await committedReceipt as { messageId: string };
+      const realDb = createClient({ url: pathToFileURL(join(daemonB.home, "nexus.db")).href });
+      try {
+        const done = await realDb.execute("SELECT status, json_extract(result_json, '$.messageId') AS message_id FROM command_intents WHERE kind='message.post.send'");
+        expect(done.rows).toHaveLength(1);
+        expect(done.rows[0]!.status).toBe("done");
+        expect(done.rows[0]!.message_id).toBe(originalReceipt.messageId);
+        diagnostic.push({ phase: "committed-before-fault", fault, messageId: originalReceipt.messageId });
+        if (fault === "replacement") {
+          // Another authenticated socket for EXACTLY the same peer UUID/link generation.
+          // The first Gateway is still alive and owns the held response: this is replacement,
+          // not stopping a daemon, rotating a token, or fabricating a peer ACK.
+          const next = new PeerLinkManager({
+            db: () => b.db, localNodeName: b.name, nexusHome: b.folder,
+            machineIdReader: () => `test-machine-${b.folder}`, localOwnerName: () => "operator",
+            changeBus: b.bus, reconnectInitialMs: 60_000, reconnectMaxMs: 60_000,
+          });
+          replacements.push(next);
+          const nextBridge = new PeerBusBridge({ manager: next, db: () => b.db,
+            commands: createCommandIngressSubmitter({ nexusHome: daemonB.home }), changeBus: b.bus,
+            localOperatorName: () => "operator" });
+          nextBridge.register();
+          await next.start();
+          await waitFor(() => next.isPeerConnected(a.name));
+        }
+        const outcome = await pending;
+        if (outcome.error) diagnostic.push({ phase: "original-error", fault,
+          code: outcome.error.code, status: outcome.error.status, message: outcome.error.message });
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.ack?.messageId).toMatch(/^m_/);
+        expect(rpc).toHaveBeenCalledTimes(2);
+        expect(rpc.mock.calls[1]!.slice(0, 4)).toEqual(rpc.mock.calls[0]!.slice(0, 4));
+        const origin = await a.db.execute("SELECT remote_message_id FROM peer_dm_deliveries");
+        expect(origin.rows).toHaveLength(1);
+        expect(origin.rows[0]!.remote_message_id).toBe(originalReceipt.messageId);
+        expect(await send(a, b, daemonB.agentId, "original")).toEqual(outcome.ack);
+        expect((await realDb.execute("SELECT command_id FROM command_intents WHERE kind='message.post.send'")).rows).toHaveLength(1);
+      } finally { realDb.close(); releaseReceipt(); }
+      console.log("T1028_METADATA", JSON.stringify(diagnostic));
+    } finally {
+      releaseReceipt();
+      for (const manager of replacements) await manager.stop();
+      for (const daemon of daemonHomes) {
+        const db = createClient({ url: pathToFileURL(join(daemon.home, "nexus.db")).href });
+        try {
+          const rows = await db.execute("SELECT command_id, kind, status, created_at, completed_at, json_extract(result_json, '$.messageId') AS message_id, json_extract(error_json, '$.code') AS error_code FROM command_intents ORDER BY created_at DESC LIMIT 16");
+          console.log("T1028_DURABLE_METADATA", JSON.stringify({ node: daemon.name, rows: rows.rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, value == null ? null : String(value)]))) }));
+        } finally { db.close(); }
+      }
+      console.log("T1028_FINAL_METADATA", JSON.stringify(diagnostic));
+      for (const node of activeNodes.splice(0).reverse()) await node.close().catch(() => undefined);
+      for (const relay of activeRelays.splice(0).reverse()) await relay.close().catch(() => undefined);
+      for (const child of children) {
+        if (child.exitCode !== null) continue;
+        child.kill("SIGTERM");
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, 8000);
+          child.once("exit", () => { clearTimeout(timer); resolve(); });
+        });
+      }
+    }
+  }, 120000);
+});
+
 describe("Peer relay client + E2E integration", () => {
+  it("T1028: redundant dials and stale reconnect timers cannot replace a healthy RPC owner", async () => {
+    const relay = await createRelayHarness();
+    const { token } = await relay.relay.createMember("dial-host");
+    const a = await createPeerNode("dial-host", "operator", { relayUrl: relay.httpUrl, relayToken: token });
+    const b = await createPeerNode("dial-guest", "operator");
+    const invite = await jsonRequest(a, "POST", "/api/v1/links/invites", { node: b.name, mode: "owner" });
+    expect(invite.status).toBe(201);
+    expect((await jsonRequest(b, "POST", "/api/v1/links/accept", { inviteCode: (invite.body as { inviteCode: string }).inviteCode })).status).toBe(201);
+    await waitFor(() => a.manager.isPeerConnected(b.name) && b.manager.isPeerConnected(a.name));
+    const internal = b.manager as unknown as {
+      active: Map<string, { ws: { terminate(): void } }>;
+      outboundTargets: Map<string, PeerLinkSecretRecord>;
+      dialOwners: Map<string, object>;
+      pendingDialSockets: Set<object>;
+      dialOutbound(link: PeerLinkSecretRecord): void;
+      scheduleReconnect(node: string, generation: number): void;
+      cancelReconnect(node: string): void;
+    };
+    const owned = internal.active.get(a.name);
+    const link = internal.outboundTargets.get(a.name)!;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    a.manager.registerRpcHandler("fixture.held", async () => { await held; return { ok: true }; });
+    const pending = b.manager.callRpc(a.name, "fixture.held", {}).then(value => ({ value, error: undefined }), error => ({ value: undefined, error }));
+    internal.scheduleReconnect(a.name, link.generation);
+    internal.dialOutbound(link);
+    internal.dialOutbound(link);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      expect(internal.active.get(a.name) === owned).toBe(true);
+      expect(relay.relay.getStats().activeSessions).toBe(1);
+    } finally { release(); }
+    expect(await pending).toEqual({ value: { ok: true }, error: undefined });
+    // After a real close, exactly one new handshake may own this node/generation.
+    owned!.ws.terminate();
+    await waitFor(() => !internal.active.has(a.name));
+    internal.cancelReconnect(a.name);
+    internal.dialOutbound(link);
+    const attempt = internal.dialOwners.get(a.name);
+    expect(attempt).toBeDefined();
+    internal.dialOutbound(link);
+    expect(internal.dialOwners.get(a.name)).toBe(attempt);
+    expect(internal.pendingDialSockets.size).toBe(1);
+    await waitFor(() => b.manager.isPeerConnected(a.name));
+    expect(internal.dialOwners.size).toBe(0);
+  });
+
   it("T1006: decrypts a legacy rejection PSK only to return an actionable 4403 before application admission", async () => {
     const relay = await createRelayHarness();
     const { token: relayToken } = await relay.relay.createMember("legacy-host");

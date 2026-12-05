@@ -11,6 +11,7 @@ import { insertCanonicalMessage, publishCanonicalMessageKeys, type CanonicalGate
 import { Kind, Locality, type Ack, type SendRequest } from "@shared/types";
 import { PeerLinkError, type PeerLinkManager, type PeerLinkRequestContext } from "./manager";
 import { buildDelegatedPeerCaller } from "./sessionProxy";
+import { sendDmWithReceiptRecovery } from "./dmReceiptRecovery";
 import {
   formatQualifiedRemoteName,
   isValidNodeName,
@@ -819,10 +820,19 @@ export class PeerBusBridge {
     const operatorBinding = isOperatorBindingMarker(pinnedTargetAgentId);
     const fromQualified = qualifySenderForOrigin(caller.name, this.manager.localNodeName);
 
-    const remoteRes = await this.manager.callRpc<{ ok?: boolean; messageId?: string }>(
-      target.node,
-      PEER_BUS_RPC_METHODS.dmSend,
-      {
+    const remoteRes = await sendDmWithReceiptRecovery<{ ok?: boolean; messageId?: string }>({
+      manager: this.manager,
+      node: target.node,
+      generation: peerLink.generation,
+      deliveryId,
+      assertCurrentLink: async () => {
+        const current = await getPeerLinkByLinkId(db, peerLink.linkId);
+        if (!current || current.node !== target.node || current.generation !== peerLink.generation ||
+            current.remoteNodeId !== peerLink.remoteNodeId || current.approvalState !== "approved") {
+          throw new PeerLinkError("link_generation_mismatch", "DM receipt recovery link changed", 409);
+        }
+      },
+      params: {
         deliveryId,
         originNode: this.manager.localNodeName,
         via: [this.manager.localNodeName],
@@ -842,7 +852,7 @@ export class PeerBusBridge {
         createdAt,
         ...(request.autoReply ? { autoReply: true } : {}),
       },
-    );
+    });
     const confirmedRemoteId =
       typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
         ? remoteRes.messageId.trim()

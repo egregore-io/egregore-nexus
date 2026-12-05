@@ -13,6 +13,10 @@
 
 ### Changed
 
+- Recover linked-node DM receipts after socket replacement or an RPC timeout using the original
+  durable delivery ID. Unresolved receipts report delivery uncertainty rather than non-delivery;
+  redundant outbound dials no longer replace a healthy peer connection.
+
 - Install only the matching native CLI/daemon package through exact-version npm optional
   dependencies instead of downloading all five platforms. Preserve the native path used by
   existing services and the 0.2.3 updater; verify platform, version and binary digest before use.
