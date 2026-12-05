@@ -2664,9 +2664,10 @@ impl HarnessInput for ClaudeRawPtyInput {
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         // Send Escape (0x1b) rather than raw Ctrl+C (0x03) so interrupting an active Claude turn
         // never arms or triggers Claude Code's "Press Ctrl-C again to exit" path (T-219).
-        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await?;
+        let pre_write_key_seq =
+            fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await?;
         self.completion
-            .mark_interrupted_on_stop(Some(self.terminal.key_seq()));
+            .mark_interrupted_on_stop(Some(pre_write_key_seq));
         Ok(())
     }
 
@@ -2777,21 +2778,23 @@ fn fenced_interrupt_key(
 async fn fenced_interrupt_key_async(
     terminal: &ScreenModelBackend,
     owner: &dyn HeadedTurnState,
-) -> Result<(), String> {
-    let pending = {
+) -> Result<u64, String> {
+    let (pending, pre_write_key_seq) = {
         let _lane = owner.raw_write_lane().lock().unwrap();
         let _keys = terminal.lock_key_fence();
         if !owner.is_current() {
             return Err("native binding was replaced".into());
         }
         let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+        let pre_write_key_seq = terminal.key_seq();
         terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
-        terminal.begin_automated_delivery_write(&[0x1b], expected_mux_viewer_seq)
+        let pending = terminal.begin_automated_delivery_write(&[0x1b], expected_mux_viewer_seq);
+        (pending, pre_write_key_seq)
     };
     pending.wait().await.map_err(|e| e.to_string())?;
     super::app::stop_observation::record_interrupt_write();
     terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
-    Ok(())
+    Ok(pre_write_key_seq)
 }
 
 /// Enqueue Ctrl+B under the raw write lane and key fence while the binding is current and
@@ -4182,7 +4185,9 @@ impl HarnessInput for AntigravityRawPtyInput {
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await
+        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref())
+            .await
+            .map(|_| ())
     }
 
     async fn compact(&self) -> Result<(), String> {

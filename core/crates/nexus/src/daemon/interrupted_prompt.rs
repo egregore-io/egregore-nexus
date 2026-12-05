@@ -190,9 +190,11 @@ impl InterruptedPromptTracker {
                     || tracked.native_session.as_deref() == native_session)
             {
                 tracked.interrupted = true;
-                if tracked.interrupt_key_mark.is_none() {
-                    tracked.interrupt_key_mark = key_mark;
-                }
+                tracked.interrupt_key_mark = match (tracked.interrupt_key_mark, key_mark) {
+                    (Some(prev), Some(next)) => Some(prev.min(next)),
+                    (None, next) => next,
+                    (prev, None) => prev,
+                };
             }
         }
     }
@@ -578,9 +580,11 @@ pub(crate) fn mark_prompts_interrupted(
                 && tracked.prompt_id.as_deref() == Some(pid)
             {
                 tracked.interrupted = true;
-                if tracked.interrupt_key_mark.is_none() {
-                    tracked.interrupt_key_mark = key_mark;
-                }
+                tracked.interrupt_key_mark = match (tracked.interrupt_key_mark, key_mark) {
+                    (Some(prev), Some(next)) => Some(prev.min(next)),
+                    (None, next) => next,
+                    (prev, None) => prev,
+                };
                 any = true;
             }
         }
@@ -776,7 +780,6 @@ impl ClaudeTurnCompletion {
         };
         self.notify.notify_waiters();
         let observer = observer?;
-        let activity = Arc::clone(&self.activity);
         let reason = reason.to_string();
         let settlement_id = {
             let mut state = self.activity.lock().unwrap();
@@ -784,64 +787,39 @@ impl ClaudeTurnCompletion {
                 .interrupted
                 .stage_operator_settlement(observer.clone(), reason.clone(), delivered)
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            Some(handle.spawn(async move {
-                match observer.input_interrupted(&reason, delivered).await {
-                    Ok(()) => {
-                        let mut state = activity.lock().unwrap();
-                        state.interrupted.complete_operator_settlement(settlement_id);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "nexus::interrupted_prompt",
-                            settlement_id,
-                            %err,
-                            "interrupted operator settlement failed durable commit; retaining obligation for reconciliation"
-                        );
-                        let mut state = activity.lock().unwrap();
-                        state
-                            .interrupted
-                            .release_failed_operator_settlement(settlement_id);
-                    }
-                }
-            }))
-        } else {
-            let mut state = self.activity.lock().unwrap();
-            state
-                .interrupted
-                .release_failed_operator_settlement(settlement_id);
-            None
-        }
+        spawn_operator_settlement_task(
+            &self.activity,
+            settlement_id,
+            observer,
+            reason,
+            delivered,
+            "interrupted operator settlement failed durable commit; retaining obligation for reconciliation",
+        )
     }
 
-    /// Retry any retained operator interruption settlements whose durable store write failed.
-    pub(crate) async fn reconcile_interrupted_operator_settlements(&self) {
+    /// Synchronously claim retained operator interruption settlements and spawn an independent,
+    /// non-cancellable task for each so caller cancellation cannot strand or drop publication.
+    pub(crate) fn reconcile_interrupted_operator_settlements(
+        &self,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let items = {
             let mut state = self.activity.lock().unwrap();
             state.interrupted.claim_operator_settlements_for_reconcile()
         };
+        let mut handles = Vec::with_capacity(items.len());
         for (settlement_id, observer, reason, delivered) in items {
-            match observer.input_interrupted(&reason, delivered).await {
-                Ok(()) => {
-                    let mut state = self.activity.lock().unwrap();
-                    state
-                        .interrupted
-                        .complete_operator_settlement(settlement_id);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "nexus::interrupted_prompt",
-                        settlement_id,
-                        %err,
-                        "retained operator interruption settlement retry failed"
-                    );
-                    let mut state = self.activity.lock().unwrap();
-                    state
-                        .interrupted
-                        .release_failed_operator_settlement(settlement_id);
-                }
+            if let Some(handle) = spawn_operator_settlement_task(
+                &self.activity,
+                settlement_id,
+                observer,
+                reason,
+                delivered,
+                "retained operator interruption settlement retry failed",
+            ) {
+                handles.push(handle);
             }
         }
+        handles
     }
 
     pub(crate) fn retained_operator_settlements_count(&self) -> usize {
@@ -1163,5 +1141,46 @@ pub(super) fn observe_delivered_prompt_turn_records(
                     .mark_active_prompts_replied(root, pid.as_deref());
             }
         }
+    }
+}
+
+fn spawn_operator_settlement_task(
+    activity: &Arc<Mutex<ClaudeActivity>>,
+    settlement_id: u64,
+    observer: Arc<dyn TurnAcceptanceObserver>,
+    reason: String,
+    delivered: bool,
+    failure_message: &'static str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let activity = Arc::clone(activity);
+        Some(handle.spawn(async move {
+            match observer.input_interrupted(&reason, delivered).await {
+                Ok(()) => {
+                    let mut state = activity.lock().unwrap();
+                    state
+                        .interrupted
+                        .complete_operator_settlement(settlement_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::interrupted_prompt",
+                        settlement_id,
+                        %err,
+                        "{failure_message}"
+                    );
+                    let mut state = activity.lock().unwrap();
+                    state
+                        .interrupted
+                        .release_failed_operator_settlement(settlement_id);
+                }
+            }
+        }))
+    } else {
+        let mut state = activity.lock().unwrap();
+        state
+            .interrupted
+            .release_failed_operator_settlement(settlement_id);
+        None
     }
 }

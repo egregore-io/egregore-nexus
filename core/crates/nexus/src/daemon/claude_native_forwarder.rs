@@ -2819,7 +2819,7 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                 Ok(stats) => {
                     if let Some(owner) = &completion {
                         owner.observe_forwarder_stats(&stats);
-                        owner.reconcile_interrupted_operator_settlements().await;
+                        owner.reconcile_interrupted_operator_settlements();
                     }
                     spawn_archive_for_lifecycle_stats(store.clone(), session.clone(), stats);
                     if should_ring_delivery_for_stats(stats) {
