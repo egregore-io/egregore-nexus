@@ -27,16 +27,26 @@ enum T1030OnEnter {
 #[derive(Default)]
 struct T1030FakeState {
     composer: String,
+    composer_placeholder: Option<String>,
     submitted_log: Vec<String>,
     pasted_log: Vec<String>,
     enters: usize,
     pastes: usize,
     clears: usize,
+    saw_collapsed_placeholder_on_screen: bool,
     line_by_line_clear: bool,
     paste_paint_delay: Option<Duration>,
     fail_paste_ack: Option<String>,
     quiet_on_second_clear: Option<(Arc<ScreenModelBackend>, Duration)>,
     composer_painted_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl T1030FakeState {
+    fn display_composer(&self) -> &str {
+        self.composer_placeholder
+            .as_deref()
+            .unwrap_or(&self.composer)
+    }
 }
 
 struct T1030FakeClaude {
@@ -84,18 +94,36 @@ fn build_frame(composer: &str) -> String {
     frame
 }
 
+fn send_frame(
+    output: &tokio::sync::broadcast::Sender<Vec<u8>>,
+    frame: String,
+    notify: Option<Arc<tokio::sync::Notify>>,
+) {
+    let _ = output.send(frame.into_bytes());
+    if let Some(n) = notify {
+        n.notify_waiters();
+    }
+}
+
 impl T1030FakeClaude {
     fn paint(&self) {
         let (frame, notify) = {
             let state = self.state.lock().unwrap();
             (
-                build_frame(&state.composer),
+                build_frame(state.display_composer()),
                 state.composer_painted_notify.clone(),
             )
         };
-        let _ = self.output.send(frame.into_bytes());
-        if let Some(n) = notify {
-            n.notify_waiters();
+        send_frame(&self.output, frame, notify);
+    }
+
+    fn record_placeholder_on_screen(&self, state: &mut T1030FakeState) {
+        if let Some(placeholder) = state.composer_placeholder.as_deref() {
+            if let Some(screen) = self.screen.get().and_then(Weak::upgrade) {
+                if screen.contents().contains(placeholder) {
+                    state.saw_collapsed_placeholder_on_screen = true;
+                }
+            }
         }
     }
 
@@ -111,17 +139,14 @@ impl TerminalWriter for T1030FakeClaude {
                 .trim_end_matches(['\n', '\r'])
                 .replace('\r', "\n");
             let collapse = *self.collapse_paste.lock().unwrap();
-            let rendered = if collapse {
-                "[Pasted text #1 +5 lines]".to_string()
-            } else {
-                text
-            };
+            let placeholder = collapse.then(|| "[Pasted text #1 +5 lines]".to_string());
             let paint_delay = {
                 let mut state = self.state.lock().unwrap();
                 state.pastes += 1;
-                state.pasted_log.push(rendered.clone());
+                state.pasted_log.push(text.clone());
                 if state.paste_paint_delay.is_none() {
-                    state.composer = rendered.clone();
+                    state.composer.push_str(&text);
+                    state.composer_placeholder = placeholder.clone();
                 }
                 state.paste_paint_delay
             };
@@ -132,13 +157,14 @@ impl TerminalWriter for T1030FakeClaude {
                     tokio::time::sleep(delay).await;
                     let (frame, notify) = {
                         let mut st = shared_state.lock().unwrap();
-                        st.composer = rendered.clone();
-                        (build_frame(&rendered), st.composer_painted_notify.clone())
+                        st.composer.push_str(&text);
+                        st.composer_placeholder = placeholder;
+                        (
+                            build_frame(st.display_composer()),
+                            st.composer_painted_notify.clone(),
+                        )
                     };
-                    let _ = output.send(frame.into_bytes());
-                    if let Some(n) = notify {
-                        n.notify_waiters();
-                    }
+                    send_frame(&output, frame, notify);
                 });
             } else {
                 self.paint();
@@ -154,8 +180,10 @@ impl TerminalWriter for T1030FakeClaude {
                 }
                 let submitted_entry = {
                     let mut state = self.state.lock().unwrap();
+                    self.record_placeholder_on_screen(&mut state);
                     state.enters += 1;
                     let entry = std::mem::take(&mut state.composer);
+                    state.composer_placeholder = None;
                     state.submitted_log.push(entry.clone());
                     entry
                 };
@@ -200,15 +228,18 @@ impl TerminalWriter for T1030FakeClaude {
             b"\x0b" => {
                 let quiet_hook = {
                     let mut state = self.state.lock().unwrap();
+                    self.record_placeholder_on_screen(&mut state);
                     state.clears += 1;
                     if state.line_by_line_clear {
                         if let Some(pos) = state.composer.find('\n') {
                             state.composer = state.composer[pos + 1..].to_string();
                         } else {
                             state.composer.clear();
+                            state.composer_placeholder = None;
                         }
                     } else {
                         state.composer.clear();
+                        state.composer_placeholder = None;
                     }
                     if state.clears == 2 {
                         state.quiet_on_second_clear.take()
@@ -224,8 +255,10 @@ impl TerminalWriter for T1030FakeClaude {
             b"\x15" | b"\x7f" => {
                 {
                     let mut state = self.state.lock().unwrap();
+                    self.record_placeholder_on_screen(&mut state);
                     if !state.line_by_line_clear {
                         state.composer.clear();
+                        state.composer_placeholder = None;
                     }
                 }
                 self.paint();
@@ -340,6 +373,18 @@ impl nexus_pty::TurnAcceptanceObserver for NoopObserver {
     async fn accepted(&self) {}
 }
 
+async fn wait_for_first_paste(rig: &T1030Rig, painted: &tokio::sync::Notify) {
+    loop {
+        let notified = painted.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if rig.fake.snapshot(|s| s.pastes) > 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
 async fn deliver_t1030(
     rig: &T1030Rig,
     text: &str,
@@ -400,12 +445,13 @@ async fn t1030_paste_visible_timeout_retry_clears_late_paste_instead_of_piling_o
             super::super::headed_delivery::Delivered::Accepted
         );
 
-        let (pastes, clears, submitted, composer) = rig.fake.snapshot(|s| {
+        let (pastes, clears, submitted, composer, saw_placeholder) = rig.fake.snapshot(|s| {
             (
                 s.pastes,
                 s.clears,
                 s.submitted_log.clone(),
                 s.composer.clone(),
+                s.saw_collapsed_placeholder_on_screen,
             )
         });
         assert_eq!(
@@ -413,12 +459,13 @@ async fn t1030_paste_visible_timeout_retry_clears_late_paste_instead_of_piling_o
             "initial paste + 1 clean retry (collapse={collapse})"
         );
         assert!(clears >= 1, "must clear late paste before pasting again");
-        let expected_submitted = if collapse {
-            "[Pasted text #1 +5 lines]"
-        } else {
-            payload
-        };
-        assert_eq!(submitted, vec![expected_submitted.to_string()]);
+        if collapse {
+            assert!(
+                saw_placeholder,
+                "collapsed placeholder must be painted on screen before clear (collapse={collapse})"
+            );
+        }
+        assert_eq!(submitted, vec![payload.to_string()]);
         assert!(composer.is_empty(), "composer must end empty: {composer:?}");
         assert!(
             rig.screen.saved_drafts().is_empty(),
@@ -467,10 +514,21 @@ async fn t1030_aborted_or_uncertain_delivery_leftover_paste_cleared_before_next_
             )
             .await;
         });
-        while rig.fake.snapshot(|s| s.pastes) == 0 {
-            painted.notified().await;
+        wait_for_first_paste(&rig, &painted).await;
+        if collapse {
+            for _ in 0..100 {
+                if rig.screen.contents().contains("[Pasted text #1 +5 lines]") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                rig.screen.contents().contains("[Pasted text #1 +5 lines]"),
+                "collapsed placeholder must be painted on screen before clear"
+            );
+        } else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
         task.abort();
         let _ = task.await;
 
@@ -482,15 +540,17 @@ async fn t1030_aborted_or_uncertain_delivery_leftover_paste_cleared_before_next_
             delivered,
             super::super::headed_delivery::Delivered::Accepted
         );
-        let expected_y = if collapse {
-            "[Pasted text #1 +5 lines]"
-        } else {
-            "fresh message Y"
-        };
         assert_eq!(
             rig.fake.snapshot(|s| s.submitted_log.clone()),
-            vec![expected_y.to_string()]
+            vec!["fresh message Y".to_string()]
         );
+        assert!(rig.fake.snapshot(|s| s.clears >= 1));
+        if collapse {
+            assert!(
+                rig.fake.snapshot(|s| s.saw_collapsed_placeholder_on_screen),
+                "collapsed placeholder must be observed on screen before clear (Case A)"
+            );
+        }
         assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
         assert!(rig.screen.saved_drafts().is_empty());
 
@@ -515,6 +575,14 @@ async fn t1030_aborted_or_uncertain_delivery_leftover_paste_cleared_before_next_
                 .snapshot(|s| s.clears >= 1 && s.composer.is_empty()),
             "remove_own_paste must wait briefly for 50ms delayed paint and clear it"
         );
+        if collapse {
+            assert!(
+                rig_b1
+                    .fake
+                    .snapshot(|s| s.saw_collapsed_placeholder_on_screen),
+                "collapsed placeholder must be painted on screen before clear (Case B1)"
+            );
+        }
 
         // Case B2: FencedWriteError::Fenced(other) with 600ms delayed paint (past remove_own_paste's
         // brief wait) -> ownership survives and next delivery Y clears leftover X before pasting Y.
@@ -540,15 +608,19 @@ async fn t1030_aborted_or_uncertain_delivery_leftover_paste_cleared_before_next_
             delivered,
             super::super::headed_delivery::Delivered::Accepted
         );
-        let expected_yb = if collapse {
-            "[Pasted text #1 +5 lines]"
-        } else {
-            "clean Y after uncertain"
-        };
         assert_eq!(
             rig_b2.fake.snapshot(|s| s.submitted_log.clone()),
-            vec![expected_yb.to_string()]
+            vec!["clean Y after uncertain".to_string()]
         );
+        assert!(rig_b2.fake.snapshot(|s| s.clears >= 1));
+        if collapse {
+            assert!(
+                rig_b2
+                    .fake
+                    .snapshot(|s| s.saw_collapsed_placeholder_on_screen),
+                "collapsed placeholder must be painted on screen before clear (Case B2)"
+            );
+        }
         assert!(rig_b2.fake.snapshot(|s| s.composer.is_empty()));
         assert!(rig_b2.screen.saved_drafts().is_empty());
     }
@@ -592,9 +664,7 @@ async fn t1030_human_keystroke_after_failed_paste_transfers_ownership_to_human_d
         )
         .await;
     });
-    while rig.fake.snapshot(|s| s.pastes) == 0 {
-        painted.notified().await;
-    }
+    wait_for_first_paste(&rig, &painted).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     task.abort();
     let _ = task.await;
@@ -604,6 +674,7 @@ async fn t1030_human_keystroke_after_failed_paste_transfers_ownership_to_human_d
     {
         let mut st = rig.fake.state.lock().unwrap();
         st.composer = "abandoned X + human edit".into();
+        st.composer_placeholder = None;
     }
     rig.fake.paint();
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -623,14 +694,15 @@ async fn t1030_human_keystroke_after_failed_paste_transfers_ownership_to_human_d
     for _ in 0..100 {
         if rig
             .fake
-            .snapshot(|s| s.composer == "abandoned X + human edit")
+            .snapshot(|s| s.composer.trim_start_matches('\u{a0}') == "abandoned X + human edit")
         {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
-        rig.fake.snapshot(|s| s.composer.clone()),
+        rig.fake
+            .snapshot(|s| s.composer.trim_start_matches('\u{a0}').to_string()),
         "abandoned X + human edit",
         "human-edited draft must be preserved and restored, never discarded"
     );
@@ -687,9 +759,7 @@ async fn t1030_multiline_clear_removes_30_line_paste_beyond_2s_cap() {
         )
         .await;
     });
-    while rig.fake.snapshot(|s| s.pastes) == 0 {
-        painted.notified().await;
-    }
+    wait_for_first_paste(&rig, &painted).await;
     while !rig.screen.contents().contains("line 30 content") {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
