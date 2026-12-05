@@ -879,6 +879,9 @@ async fn writable_composer(
         }
         let key_mark = last_key(target.terminal);
         let key_seq = target.terminal.key_seq();
+        target
+            .owner
+            .retire_settled_operator_prompts_on_key_advance(key_seq);
         let expected_mux_viewer_seq = target.terminal.human_input_snapshot().mux_viewer_seq;
         if key_mark.is_some_and(|at| at.elapsed() < timing.typing_quiet) {
             waiting = format!(
@@ -934,7 +937,6 @@ async fn writable_composer(
             if target.strategy.prompt_rendered(&full) {
                 match composer_state(target) {
                     ComposerDraftState::Empty => {
-                        target.owner.retire_settled_operator_prompts();
                         return Ok((key_mark, expected_mux_viewer_seq, ComposerContent::Empty));
                     }
                     ComposerDraftState::Readable(draft) => {

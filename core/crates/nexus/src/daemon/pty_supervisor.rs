@@ -711,7 +711,7 @@ pub(super) trait HeadedTurnState: Send + Sync {
         None
     }
     fn release_operator_interrupt(&self, _tracked_id: u64) {}
-    fn retire_settled_operator_prompts(&self) {}
+    fn retire_settled_operator_prompts_on_key_advance(&self, _key_seq: u64) {}
     fn is_prompt_interrupted_on_stop(&self, _written: &str) -> bool {
         false
     }
@@ -783,8 +783,8 @@ impl HeadedTurnState for ClaudeTurnCompletion {
     fn release_operator_interrupt(&self, tracked_id: u64) {
         ClaudeTurnCompletion::release_operator_interrupt(self, tracked_id);
     }
-    fn retire_settled_operator_prompts(&self) {
-        ClaudeTurnCompletion::retire_settled_operator_prompts(self);
+    fn retire_settled_operator_prompts_on_key_advance(&self, key_seq: u64) {
+        ClaudeTurnCompletion::retire_settled_operator_prompts_on_key_advance(self, key_seq);
     }
     fn is_prompt_interrupted_on_stop(&self, written: &str) -> bool {
         ClaudeTurnCompletion::is_prompt_interrupted_on_stop(self, written)
@@ -1211,6 +1211,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             }
             let before_read = terminal.human_input_snapshot();
             let key_seq = terminal.key_seq();
+            turn_state.retire_settled_operator_prompts_on_key_advance(key_seq);
             if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
                 saw_typing_or_draft = true;
                 terminal.set_waiting_delivery_notice(Some(
@@ -1322,7 +1323,6 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                             tokio::time::sleep(config.poll_interval).await;
                             continue;
                         }
-                        turn_state.retire_settled_operator_prompts();
                         break (before_read, None, None);
                     }
                     nexus_pty::ComposerDraftState::Readable(draft) => {
@@ -3428,6 +3428,11 @@ impl ClaudeNativeHarness {
                             return self.settle_interrupted_operator_submission(accepted).await;
                         }
                         Err(_) => {}
+                    }
+                    if !accepted.was_accepted()
+                        && self.completion.is_pending_interrupted(accepted.id)
+                    {
+                        return self.settle_interrupted_operator_submission(accepted).await;
                     }
                     match retain_claude_operator(accepted, observer.clone()) {
                         Ok(Admission::NativeQueued) => Ok(ObservedAdmission::Retained),

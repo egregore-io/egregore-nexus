@@ -1407,6 +1407,7 @@ impl ClaudeTurnCompletion {
         // Revoke under the same activity exclusion as native model dispatch. No late current
         // owner lookup, async wait, or change to the native input/terminal policy.
         state.model_reporting.take();
+        state.interrupted.retire_settled_operator_prompts();
         self.accepted_inputs
             .lock()
             .unwrap()
@@ -2436,6 +2437,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             tracked.prompt_id = Some(pid.clone());
                         }
                     }
+                    state
+                        .interrupted
+                        .retire_settled_operator_prompts_for_new_turn(record.prompt_id.as_deref());
                 }
                 Some("Stop" | "StopFailure") => {
                     let is_failure = record.kind.as_deref() == Some("StopFailure");

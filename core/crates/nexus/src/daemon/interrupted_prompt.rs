@@ -205,11 +205,38 @@ impl InterruptedPromptTracker {
             tracked.was_native_queued = false;
             tracked.transcript_credited = true;
         }
+        self.retire_settled_operator_prompts_except(pending_id);
     }
 
     pub(crate) fn retire_settled_operator_prompts(&mut self) {
         self.prompts.retain(|tracked| {
             !(tracked.origin == DeliveredPromptOrigin::Operator && tracked.settled)
+        });
+    }
+
+    pub(crate) fn retire_settled_operator_prompts_except(&mut self, pending_id: u64) {
+        self.prompts.retain(|tracked| {
+            !(tracked.origin == DeliveredPromptOrigin::Operator
+                && tracked.settled
+                && tracked.pending_id != pending_id)
+        });
+    }
+
+    pub(crate) fn retire_settled_operator_prompts_on_key_advance(&mut self, key_seq: u64) {
+        self.prompts.retain(|tracked| {
+            !(tracked.origin == DeliveredPromptOrigin::Operator
+                && tracked.settled
+                && tracked
+                    .interrupt_key_mark
+                    .is_some_and(|mark| key_seq > mark))
+        });
+    }
+
+    pub(crate) fn retire_settled_operator_prompts_for_new_turn(&mut self, prompt_id: Option<&str>) {
+        self.prompts.retain(|tracked| {
+            !(tracked.origin == DeliveredPromptOrigin::Operator
+                && tracked.settled
+                && (prompt_id.is_none() || tracked.prompt_id.as_deref() != prompt_id))
         });
     }
 
@@ -582,11 +609,12 @@ pub(crate) fn mark_active_prompts_replied(
             || native_session.is_none()
             || tracked.native_session.as_deref() == native_session
     };
+    let mut marked_any = false;
     if let Some(pid) = prompt_id {
-        let mut any = false;
         for tracked in prompts.iter_mut() {
             if tracked.delivered_to_tui
                 && !tracked.was_native_queued
+                && !tracked.settled
                 && matches_session(tracked)
                 && tracked.prompt_id.as_deref() == Some(pid)
             {
@@ -594,16 +622,20 @@ pub(crate) fn mark_active_prompts_replied(
                 tracked.interrupted = false;
                 tracked.interrupted_at = None;
                 tracked.turn_closed_by_interrupt = false;
-                any = true;
+                marked_any = true;
             }
         }
-        if any {
+        if marked_any {
+            prompts.retain(|tracked| {
+                !(tracked.origin == DeliveredPromptOrigin::Operator && tracked.settled)
+            });
             return;
         }
     }
     if let Some(tracked) = prompts.iter_mut().rev().find(|tracked| {
         tracked.delivered_to_tui
             && !tracked.was_native_queued
+            && !tracked.settled
             && matches_session(tracked)
             && (prompt_id.is_none() || tracked.prompt_id.is_none())
     }) {
@@ -611,6 +643,12 @@ pub(crate) fn mark_active_prompts_replied(
         tracked.interrupted = false;
         tracked.interrupted_at = None;
         tracked.turn_closed_by_interrupt = false;
+        marked_any = true;
+    }
+    if marked_any {
+        prompts.retain(|tracked| {
+            !(tracked.origin == DeliveredPromptOrigin::Operator && tracked.settled)
+        });
     }
 }
 
@@ -725,14 +763,23 @@ impl ClaudeTurnCompletion {
         }
     }
 
-    pub(crate) fn retire_settled_operator_prompts(&self) {
+    pub(crate) fn retire_settled_operator_prompts_on_key_advance(&self, key_seq: u64) {
         let mut state = self.activity.lock().unwrap();
-        state.interrupted.retire_settled_operator_prompts();
+        state
+            .interrupted
+            .retire_settled_operator_prompts_on_key_advance(key_seq);
     }
 
     pub(crate) fn is_pending_interrupted(&self, pending_id: u64) -> bool {
         let state = self.activity.lock().unwrap();
         if !state.valid_owner {
+            return false;
+        }
+        let inputs = self.accepted_inputs.lock().unwrap();
+        if inputs
+            .iter()
+            .any(|p| p.id == pending_id && (p.transcript_credited || p.accepting))
+        {
             return false;
         }
         state
@@ -771,6 +818,35 @@ impl ClaudeTurnCompletion {
             .iter()
             .rev()
             .any(|t| t.pending_id == pending.id && t.interrupted && !t.replied && !t.settled)
+    }
+
+    fn deadline_operator_outcome(
+        &self,
+        pending_id: u64,
+        accepted: &AtomicBool,
+    ) -> Result<OperatorAcceptance, String> {
+        let state = self.activity.lock().unwrap();
+        let inputs = self.accepted_inputs.lock().unwrap();
+        if accepted.load(Ordering::SeqCst) {
+            return Ok(OperatorAcceptance::Accepted);
+        }
+        if !state.valid_owner {
+            return Err("native binding was replaced".into());
+        }
+        let in_flight_transcript = inputs
+            .iter()
+            .any(|p| p.id == pending_id && (p.transcript_credited || p.accepting));
+        if !in_flight_transcript
+            && state
+                .interrupted
+                .prompts
+                .iter()
+                .rev()
+                .any(|t| t.pending_id == pending_id && t.interrupted && !t.replied && !t.settled)
+        {
+            return Ok(OperatorAcceptance::Interrupted);
+        }
+        Err("native input receipt timed out; submission outcome is unknown".to_string())
     }
 
     pub(crate) async fn wait_pending_operator_accepted(
@@ -842,9 +918,7 @@ impl ClaudeTurnCompletion {
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err(
-                    "native input receipt timed out; submission outcome is unknown".to_string(),
-                );
+                return self.deadline_operator_outcome(pending_id, accepted);
             }
             let remaining = deadline.saturating_duration_since(now);
             match wake_after {
@@ -857,10 +931,7 @@ impl ClaudeTurnCompletion {
                 }
                 None => {
                     if tokio::time::timeout(remaining, changed).await.is_err() {
-                        return Err(
-                            "native input receipt timed out; submission outcome is unknown"
-                                .to_string(),
-                        );
+                        return self.deadline_operator_outcome(pending_id, accepted);
                     }
                 }
             }
@@ -891,13 +962,16 @@ impl ClaudeTurnCompletion {
         key_seq: u64,
         active_obligation_id: Option<u64>,
     ) -> Option<InterruptedPromptMatch> {
-        let state = self.activity.lock().unwrap();
+        let mut state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return None;
         }
-        let session = state.native_session.as_deref();
+        state
+            .interrupted
+            .retire_settled_operator_prompts_on_key_advance(key_seq);
+        let session = state.native_session.clone();
         state.interrupted.match_readable(
-            session,
+            session.as_deref(),
             box_text,
             key_seq,
             active_obligation_id,
@@ -912,14 +986,17 @@ impl ClaudeTurnCompletion {
         key_seq: u64,
         active_obligation_id: Option<u64>,
     ) -> Option<InterruptedPromptMatch> {
-        let state = self.activity.lock().unwrap();
+        let mut state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return None;
         }
-        let session = state.native_session.as_deref();
         state
             .interrupted
-            .match_placeholder(session, key_seq, active_obligation_id)
+            .retire_settled_operator_prompts_on_key_advance(key_seq);
+        let session = state.native_session.clone();
+        state
+            .interrupted
+            .match_placeholder(session.as_deref(), key_seq, active_obligation_id)
     }
 
     pub(crate) fn claim_operator_interrupt(&self, tracked_id: u64) -> Option<bool> {
