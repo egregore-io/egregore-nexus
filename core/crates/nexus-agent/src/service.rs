@@ -5,7 +5,7 @@
 //! adapter init failure as `agent.status=errored` while retaining the session for retry.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -440,21 +440,15 @@ impl Agent {
         errored: bool,
         reporting: Option<Arc<dyn ModelObservationSink>>,
     ) -> Arc<SessionBinding> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
         Self::insert_session_entry(
-            &mut sessions,
-            session,
-            name,
-            project,
-            adapter,
-            errored,
-            reporting,
+            sessions, session, name, project, adapter, errored, reporting,
         )
         .0
     }
 
     fn insert_session_entry(
-        sessions: &mut HashMap<SessionId, SessionEntry>,
+        mut sessions: MutexGuard<'_, HashMap<SessionId, SessionEntry>>,
         session: SessionId,
         name: String,
         project: String,
@@ -491,6 +485,7 @@ impl Agent {
                 projection_tail: Arc::new(ProjectionTail::default()),
             },
         );
+        drop(sessions);
         if let Some(old) = old_deferred {
             old.revoke();
         }
@@ -863,9 +858,9 @@ impl Agent {
             let _ = self.identity.set_resume_key(&u.session, acp).await;
         }
         let (binding, replaced_adapter) = {
-            let mut sessions = self.sessions.lock().unwrap();
+            let sessions = self.sessions.lock().unwrap();
             Self::insert_session_entry(
-                &mut sessions,
+                sessions,
                 u.session.clone(),
                 u.name.clone(),
                 u.project.clone(),
@@ -906,7 +901,7 @@ impl Agent {
         expected: &SessionPublicationFence,
     ) -> Result<OpenedSession, UnpublishedAcpSession> {
         let (binding, replaced_adapter) = {
-            let mut sessions = self.sessions.lock().unwrap();
+            let sessions = self.sessions.lock().unwrap();
             let current = sessions.get(&u.session).map(|entry| &entry.binding);
             let matches = match (current, expected.binding.as_ref()) {
                 (None, None) => true,
@@ -917,7 +912,7 @@ impl Agent {
                 return Err(u);
             }
             Self::insert_session_entry(
-                &mut sessions,
+                sessions,
                 u.session.clone(),
                 u.name.clone(),
                 u.project.clone(),

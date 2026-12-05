@@ -483,6 +483,59 @@ impl AppState {
             .map_err(|e| e.to_contract_error())
     }
 
+    /// Reload the compatibility row and identity capsule under the lifecycle lease, confirm the
+    /// runtime is still on the ACP route, resolve the selected native root, and verify any
+    /// non-empty `requested_key` against it.
+    async fn resolve_acp_revive_identity(
+        &self,
+        row: &SessionRow,
+        requested_key: Option<&str>,
+    ) -> Result<
+        (
+            SessionRow,
+            Option<nexus_store::repos::IdentitySessionRow>,
+            Option<String>,
+            Option<String>,
+        ),
+        ContractError,
+    > {
+        let sid = &row.session_id;
+        let fresh_row = Sessions::new(&self.store)
+            .find_by_session_id(sid)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .unwrap_or_else(|| row.clone());
+        if revive_route(fresh_row.transport.as_deref()) != ReviveRoute::Acp {
+            return Err(ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: format!(
+                    "runtime {} transport changed to {:?}; refusing ACP revive",
+                    sid, fresh_row.transport
+                ),
+            });
+        }
+        let publication_capsule = self.find_identity_capsule(sid).await?;
+        let native_root = selected_acp_resume_root(
+            &fresh_row,
+            publication_capsule
+                .as_ref()
+                .and_then(|c| c.native_resume_key.as_deref()),
+        )?;
+        let expected_key = requested_key.filter(|k| !k.is_empty()).map(str::to_owned);
+        if let Some(expected) = expected_key.as_deref() {
+            if native_root.as_deref() != Some(expected) {
+                return Err(ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: format!(
+                        "requested ACP resume key {expected:?} does not match runtime {} stored native key {:?}",
+                        sid, native_root
+                    ),
+                });
+            }
+        }
+        Ok((fresh_row, publication_capsule, native_root, expected_key))
+    }
+
     pub(crate) async fn is_operator_stopped_revive_error(
         &self,
         err: &ContractError,
@@ -539,8 +592,10 @@ impl AppState {
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
             // On explicit operator resume, never let a wedged/unresponsive backend (or a dead/
-            // session-lost ACP binding whose phase allows respawn) short-circuit to
-            // `RevivePlan::AlreadyLive`: tear it down first so the planner replaces it cleanly.
+            // session-lost or native-key-drifted ACP binding whose phase allows respawn)
+            // short-circuit to `RevivePlan::AlreadyLive` or fail `unpublished_can_bind`: tear it
+            // down first so the planner replaces it cleanly. Never tear down a live session when
+            // `requested_key` fails validation against the stored durable `native_root`.
             let health = self.agent.check_harness_input_health(&sid);
             let teardown_unresponsive =
                 matches!(health, Some(nexus_contracts::InputHealth::Unresponsive(_)));
@@ -550,8 +605,34 @@ impl AppState {
                     .agent_concrete
                     .as_ref()
                     .is_some_and(|agent| agent.has_session(&sid) && agent.can_respawn(&sid));
+            let teardown_mismatched_acp = if authority == EnsureAuthority::ExplicitOperatorResume
+                && !teardown_unresponsive
+                && !teardown_dead_acp
+                && revive_route(row.transport.as_deref()) == ReviveRoute::Acp
+            {
+                if let Some(agent) = self
+                    .agent_concrete
+                    .as_ref()
+                    .filter(|agent| agent.has_session(&sid) && agent.can_respawn(&sid))
+                {
+                    match self.resolve_acp_revive_identity(&row, requested_key).await {
+                        Ok((_, _, native_root, _)) => matches!(
+                            (
+                                native_root.as_deref(),
+                                agent.acp_session_id(&sid).await.as_deref(),
+                            ),
+                            (Some(expected), Some(actual)) if actual != expected
+                        ),
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if authority == EnsureAuthority::ExplicitOperatorResume
-                && (teardown_unresponsive || teardown_dead_acp)
+                && (teardown_unresponsive || teardown_dead_acp || teardown_mismatched_acp)
             {
                 self.teardown_harness_row(&row).await;
                 if let Some(w) = &self.loop_wiring {
@@ -821,45 +902,10 @@ impl AppState {
                 // Reload compatibility row and identity capsule strictly UNDER the lifecycle
                 // lease so a concurrent capsule/session rebind while waiting for the lease can
                 // never slip past `requested_key` verification.
-                let fresh_row = Sessions::new(&self.store)
-                    .find_by_session_id(sid)
-                    .await
-                    .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
-                    .unwrap_or_else(|| row.clone());
-                if revive_route(fresh_row.transport.as_deref()) != ReviveRoute::Acp {
-                    return Err(PlanRejection::Ineligible(ContractError {
-                        code: nexus_contracts::codes::INVALID_PARAMS,
-                        message: format!(
-                            "runtime {} transport changed to {:?}; refusing ACP revive",
-                            sid, fresh_row.transport
-                        ),
-                    }));
-                }
-                let publication_capsule = self
-                    .find_identity_capsule(sid)
+                let (fresh_row, publication_capsule, native_root, expected_key) = self
+                    .resolve_acp_revive_identity(row, requested_key)
                     .await
                     .map_err(PlanRejection::Ineligible)?;
-                let native_root = selected_acp_resume_root(
-                    &fresh_row,
-                    publication_capsule
-                        .as_ref()
-                        .and_then(|c| c.native_resume_key.as_deref()),
-                )
-                .map_err(PlanRejection::Ineligible)?;
-                let expected_key = requested_key
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_owned);
-                if let Some(expected) = expected_key.as_deref() {
-                    if native_root.as_deref() != Some(expected) {
-                        return Err(PlanRejection::Ineligible(ContractError {
-                            code: nexus_contracts::codes::INVALID_PARAMS,
-                            message: format!(
-                                "requested ACP resume key {expected:?} does not match runtime {} stored native key {:?}",
-                                sid, native_root
-                            ),
-                        }));
-                    }
-                }
                 let Some(agent) = &self.agent_concrete else {
                     return Ok(RevivePlan::AlreadyLive);
                 };
