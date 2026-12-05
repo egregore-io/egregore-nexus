@@ -148,23 +148,25 @@ function copyPaths(source, destination, paths) {
 }
 
 function npmPack(directory, packs) {
-  const result = spawnSync("npm", ["pack", "--ignore-scripts", "--pack-destination", packs, "--json"], {
+  const result = spawnSync("npm", ["pack", "--offline", "--ignore-scripts", "--pack-destination", packs, "--json"], {
     cwd: directory,
-    encoding: "utf8",
+    encoding: "utf8", timeout: 25_000, maxBuffer: 512 * 1024,
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const report = JSON.parse(result.stdout);
   return join(packs, report[0].filename);
 }
 
+// Local exact tarballs supply this command-wrapper fixture; npm must never fetch
+// missing optional metadata. platform-install.test.mjs covers real registry selection.
 function verifyTopology(root, topology) {
   const install = join(root, "installs", topology.name.split("/").at(-1));
   mkdirSync(install, { recursive: true });
   writeFileSync(join(install, "package.json"), '{"private":true}');
   const installed = spawnSync(
     "npm",
-    ["install", "--ignore-scripts", "--no-audit", "--no-fund", ...topology.tarballs],
-    { cwd: install, encoding: "utf8" },
+    ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", ...topology.tarballs],
+    { cwd: install, encoding: "utf8", timeout: 25_000, maxBuffer: 512 * 1024 },
   );
   assert.equal(installed.status, 0, installed.stderr || installed.stdout);
   for (const path of topology.absent) {
@@ -182,7 +184,7 @@ function verifyTopology(root, topology) {
   for (const args of commands) {
     const result = spawnSync(process.execPath, [launcher, ...args], {
       cwd: install,
-      encoding: "utf8",
+      encoding: "utf8", timeout: 10_000, maxBuffer: 512 * 1024,
       env: { ...process.env, NEXUS_PACKAGE_SMOKE_LOG: log },
     });
     assert.equal(result.status, 0, result.stderr || result.stdout);
