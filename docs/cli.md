@@ -284,6 +284,17 @@ The command reports the active Gateway hook generation, registered `before_send`
 `$NEXUS_HOME/gateway/hooks.d`; the CLI does not add, edit, enable, or remove hook programs. See
 [Message hooks](hooks.md).
 
+Gateway-hosted external transport secrets:
+
+```bash
+nexus gateway transport secret set <key>      # reads the value from standard input
+nexus gateway transport secret rotate <key>   # reads the replacement value from standard input
+nexus gateway transport secret rm <key>
+```
+
+These commands manage Gateway-owned transport secrets. Values are read from standard input, not
+passed as arguments.
+
 ## Webconsole lifecycle
 
 ```bash
@@ -368,6 +379,47 @@ nexus mcp
 
 This runs the stdio MCP server used by harness integrations. It uses the same daemon IPC and
 identity rules as the CLI; MCP is not a second transport authority.
+
+### MCP Hub and proxy
+
+`nexus mcp-hub` is the per-machine MCP Hub service, a separate process behind the Gateway:
+
+```bash
+nexus mcp-hub run       # run the Hub server in the foreground
+nexus mcp-hub doctor    # inspect Hub configuration, vault backend, and default focus settings
+```
+
+`nexus mcp-hub run` options:
+
+- `--bind <addr>`: loopback TCP address to bind (default `127.0.0.1:4102`);
+- `--node <node>`: logical node name for this machine (defaults to the hostname or `local`);
+- `--nexus-home <dir>`: Nexus home for daemon IPC and Gateway discovery (defaults to `$NEXUS_HOME`);
+- `--state-dir <dir>`: state directory for focus config, token digests, the singleton lock, and the
+  `0600` admin token file;
+- `--no-playwright`: disable automatic registration of the lazy shared Playwright browser pool;
+- `--playwright-command <cmd>` and repeatable `--playwright-arg <arg>`: override the executable
+  (default `npx`) and arguments used for the shared Playwright MCP server;
+- `--allow-stub-broker`: use an in-memory stub broker (dev/test only).
+
+`nexus mcp-hub doctor` accepts `--nexus-home`, `--state-dir` (defaults to `$NEXUS_HOME/mcp-hub`),
+and `--allow-stub-broker` (reports stub mode instead of live mode).
+
+`nexus mcp-proxy` is a stdio proxy to the local Hub's Streamable HTTP MCP endpoint:
+
+```bash
+nexus mcp-proxy [--url <url>] [--token-fd <fd>]
+```
+
+`--url` defaults to `NEXUS_MCP_URL` or `http://127.0.0.1:4102/mcp` and must be a loopback
+endpoint. The bearer token comes from `NEXUS_MCP_TOKEN`, or is read once from an inherited file
+descriptor greater than 2 with `--token-fd`.
+
+## Peer links
+
+`nexus link` manages peer links between Nexus nodes. Besides invite, accept, approve, and thread
+sharing, `nexus link rename <current> <new>` renames a link's local label and
+`nexus link visibility <node> <visibility>` sets roster visibility (`all`, `none`, or delimited
+agent names/IDs and existing admin groups). See [Peer links](nexus-link.md).
 
 ## See also
 
