@@ -683,6 +683,9 @@ pub(crate) async fn route_request_for_prompt_attempt(
     let result = match req.method.as_str() {
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
+        "prompt" => Box::pin(route_prompt(state, &caller, &req, attempt)).await,
+        "steer" => Box::pin(route_steer(state, &caller, &req, attempt)).await,
+        "interrupt" => Box::pin(route_interrupt(state, &caller, &req)).await,
         _ => Box::pin(route_request_inner(state, &caller, &req, attempt)).await,
     };
     match result {
@@ -748,13 +751,430 @@ async fn route_revive(
     Ok(serde_json::to_value(response).unwrap())
 }
 
+#[inline(never)]
+async fn route_prompt(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+    attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+) -> Result<Value, RpcError> {
+    let p = &req.params;
+    let c = require(caller)?;
+    if let Some(params) = p {
+        nexus_contracts::prompt::validate_expected_session(params)
+            .map_err(|error| contract_to_rpc(&error))?;
+        nexus_contracts::PromptRequest::validate_supported_options(params)
+            .map_err(|error| contract_to_rpc(&error))?;
+    }
+    let expected_runtime_id = extract_expected_runtime_id(p.as_ref())?;
+    let r: nexus_contracts::PromptRequest = parse(p)?;
+    let row = resolve_prompt_or_steer_row(
+        state,
+        c,
+        r.agent_id.as_ref(),
+        &r.name,
+        r.expected_session_id.as_ref(),
+        expected_runtime_id.as_deref(),
+        &r.text,
+    )
+    .await?;
+    let session = row.session_id.clone();
+    let timing = crate::daemon::prompt_timing::current();
+    if let Some(timing) = timing.as_ref() {
+        timing.set_target(&session.0, row.agent.as_deref().unwrap_or("unknown"));
+    }
+    let slash = prompt_slash_action(&row, &r.text).map_err(|e| contract_to_rpc(&e))?;
+    let slash_command = slash.is_some();
+    match slash {
+        Some(PromptSlashAction::QueueModelSwitch(model)) => {
+            if attempt.is_some() {
+                return Err(text_control_error().into());
+            }
+            let agent_id = row
+                .agent_id
+                .ok_or_else(|| invalid_params("/model requires agentId"))?;
+            return state
+                .acp_session_call(
+                    c,
+                    super::services::acp_session::CallRequest {
+                        agent_id,
+                        expected_session_id: session.0.clone(),
+                        method: nexus_contracts::headed_models::QUEUE_MODEL_SWITCH.to_owned(),
+                        params: json!({"sessionId": session.0, "modelId": model}),
+                    },
+                )
+                .await;
+        }
+        Some(PromptSlashAction::NativeCompact) => {
+            state
+                .prompt_entry_before_shutdown(attempt, state.agent.compact(&session))
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            return Ok(serde_json::to_value(nexus_contracts::PromptResponse {
+                delivered: true,
+                session_id: Some(session.clone()),
+            })
+            .unwrap());
+        }
+        Some(PromptSlashAction::PromptVerbatim) | None => {}
+    }
+    let caller_kind = authenticated_caller_kind(state, c).await?;
+    let prompt_client_message_id = r
+        .client_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("nexus_prompt_{}", uuid::Uuid::new_v4().simple()));
+    let accepted_event = WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: json!({
+            "text": r.text,
+            "clientMessageId": prompt_client_message_id,
+            "name": c.name,
+            "kind": caller_kind,
+        }),
+    };
+    let tracked_command = attempt
+        .and_then(|attempt| attempt.command_claim())
+        .filter(|_| !slash_command)
+        .filter(|_| {
+            r.client_message_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
+        });
+    let native_text = r.text;
+    if attempt.is_some_and(|a| a.allows_transport_acceptance())
+        && row.transport.as_deref() == Some("acp")
+    {
+        if let Err(error) = state
+            .submit_prompt_for_acceptance(
+                attempt,
+                &session,
+                native_text,
+                std::sync::Arc::new(state.ws.clone()),
+                accepted_event,
+            )
+            .await
+        {
+            if let Some(timing) = timing.as_ref() {
+                timing.finish_and_log("error");
+            }
+            return Err(contract_to_rpc(&error));
+        }
+        if let Some(timing) = timing.as_ref() {
+            timing.finish_and_log("submitted");
+        }
+        return Ok(json!({
+            "accepted": true,
+            "receipt": "transport_written",
+            "sessionId": session.0,
+            "clientMessageId": r.client_message_id,
+        }));
+    }
+    if state.agent.bus_delivery_held(&session) {
+        if let Some(attempt) = attempt {
+            attempt.mark_busy_deferred();
+        }
+        if let Some(timing) = timing.as_ref() {
+            timing.finish_and_log("busy_deferred");
+        }
+        return Err(contract_to_rpc(&ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: format!("{}; prompt deferred", nexus_pty::WAITING_ON_A_QUESTION),
+        }));
+    }
+    let tracked = attempt.and_then(|attempt| attempt.command_claim()).map(
+        |(command_id, attempts)| {
+            std::sync::Arc::new(PromptDeliveryEvents {
+                store: state.store.clone(),
+                events: state.ws.clone(),
+                pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
+                    command_id: command_id.clone(),
+                    attempt: *attempts,
+                    session: session.0.clone(),
+                    harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
+                    message_id: r.client_message_id.clone().unwrap_or_default(),
+                },
+                arm_pending: tracked_command.is_some(),
+                delivered: std::sync::atomic::AtomicBool::new(false),
+                interrupted: std::sync::atomic::AtomicBool::new(false),
+                settlement_lock: tokio::sync::Mutex::new(()),
+                timing: timing.clone(),
+            })
+        },
+    );
+    let delivery: std::sync::Arc<dyn nexus_contracts::EventSink> =
+        if let Some(tracked) = &tracked {
+            if let Some(attempt) = attempt {
+                attempt.track_tagged_input(tracked.clone());
+            }
+            tracked.clone()
+        } else {
+            std::sync::Arc::new(state.ws.clone())
+        };
+    let daemon_state = nexus_store::repos::DaemonState::new(&state.store);
+    let captured_boot_epoch = daemon_state
+        .boot_epoch()
+        .await
+        .ok()
+        .flatten()
+        .filter(|epoch| !epoch.is_empty());
+    let captured_binding_epoch = daemon_state
+        .runtime_binding_epoch(&session.0)
+        .await
+        .ok()
+        .filter(|epoch| !epoch.is_empty());
+    use nexus_contracts::OperatorPromptAdmission as Admission;
+    let admission = state
+        .prompt_entry_before_shutdown(attempt, async {
+            if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
+                tracked
+                    .pending
+                    .arm(&state.store)
+                    .await
+                    .map_err(|error| ContractError {
+                        code: nexus_contracts::codes::INTERNAL_ERROR,
+                        message: nexus_pty::headed_pre_entry_deferred_error(format!(
+                            "could not persist the native input fence: {error}"
+                        )),
+                    })?;
+            }
+            state
+                .agent
+                .admit_operator_prompt(
+                    &session,
+                    native_text,
+                    delivery.clone(),
+                    accepted_event,
+                )
+                .await
+        })
+        .await;
+    let receipt = match admission {
+        Ok(Admission::NativeQueued) => {
+            if tracked
+                .as_ref()
+                .is_some_and(|tracked| tracked.was_delivered())
+            {
+                None
+            } else {
+                Some("native_queued")
+            }
+        }
+        Ok(Admission::Written) => {
+            if tracked
+                .as_ref()
+                .is_some_and(|tracked| tracked.was_delivered())
+            {
+                None
+            } else {
+                Some("transport_written")
+            }
+        }
+        Ok(Admission::Submitted) => {
+            if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
+                tracked.clear_pending().await;
+            }
+            if let Some(timing) = timing.as_ref() {
+                timing.finish_and_log("submitted");
+            }
+            None
+        }
+        Err(error)
+            if tracked_command.is_some()
+                && attempt.is_some_and(|attempt| attempt.entered())
+                && (error.code == nexus_contracts::codes::DELIVERY_UNCERTAIN
+                    || error.message.starts_with("headed_delivery_uncertain:")) =>
+        {
+            delivery.input_delivery_unknown(&error.message).await;
+            if let Some(timing) = timing.as_ref() {
+                timing.finish_and_log("delivery_uncertain");
+            }
+            Some("transport_written")
+        }
+        Err(error) => {
+            if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
+                tracked.clear_pending().await;
+            }
+            if let Some(timing) = timing.as_ref() {
+                timing.finish_and_log("error");
+            }
+            return Err(contract_to_rpc(&error));
+        }
+    };
+    if let Some(receipt) = receipt {
+        let mut payload = json!({
+            "delivered": false,
+            "accepted": true,
+            "receipt": receipt,
+            "sessionId": session.0,
+            "clientMessageId": r.client_message_id,
+        });
+        if let Some(epoch) = captured_boot_epoch {
+            payload["bootEpoch"] = json!(epoch);
+        }
+        if let Some(epoch) = captured_binding_epoch {
+            payload["bindingEpoch"] = json!(epoch);
+        }
+        return Ok(payload);
+    }
+    Ok(serde_json::to_value(nexus_contracts::PromptResponse {
+        delivered: true,
+        session_id: Some(session),
+    })
+    .unwrap())
+}
+
+#[inline(never)]
+async fn route_steer(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+    attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+) -> Result<Value, RpcError> {
+    let p = &req.params;
+    let c = require(caller)?;
+    if let Some(params) = p {
+        nexus_contracts::prompt::validate_expected_session(params)
+            .map_err(|error| contract_to_rpc(&error))?;
+        nexus_contracts::PromptRequest::validate_supported_options(params)
+            .map_err(|error| contract_to_rpc(&error))?;
+    }
+    let expected_runtime_id = extract_expected_runtime_id(p.as_ref())?;
+    let r: SteerRequest = parse(p)?;
+    let row = resolve_prompt_or_steer_row(
+        state,
+        c,
+        r.agent_id.as_ref(),
+        &r.name,
+        r.expected_session_id.as_ref(),
+        expected_runtime_id.as_deref(),
+        &r.text,
+    )
+    .await?;
+    let session = row.session_id.clone();
+    if is_model_switch(&r.text) && has_headed_model_switch(&row) {
+        return Err(text_control_error().into());
+    }
+    let caller_kind = authenticated_caller_kind(state, c).await?;
+    let steer_client_message_id = r
+        .client_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("nexus_steer_{}", uuid::Uuid::new_v4().simple()));
+    let mut response = state
+        .prompt_entry_before_shutdown(
+            attempt,
+            state.agent.steer_observed(
+                &session,
+                r.text.clone(),
+                std::sync::Arc::new(state.ws.clone()),
+                WsEvent::AgentUpdate {
+                    session_id: session.clone(),
+                    kind: AgentUpdateKind::UserInput,
+                    data: json!({
+                        "text": r.text,
+                        "clientMessageId": steer_client_message_id,
+                        "source": "steer",
+                        "name": c.name,
+                        "kind": caller_kind,
+                    }),
+                },
+            ),
+        )
+        .await
+        .map_err(|e| contract_to_rpc(&e))?;
+    response.session_id = Some(session);
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+#[inline(never)]
+async fn route_interrupt(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    let p = &req.params;
+    let c = require(caller)?;
+    if let Some(params) = p {
+        nexus_contracts::prompt::validate_expected_session(params)
+            .map_err(|error| contract_to_rpc(&error))?;
+    }
+    let expected_runtime_id = extract_expected_runtime_id(p.as_ref())?;
+    let r: InterruptRequest = parse(p)?;
+    let session = resolve_session_dispatch_target(
+        state,
+        c,
+        r.agent_id.as_ref(),
+        &r.name,
+        r.expected_session_id.as_ref(),
+        expected_runtime_id.as_deref(),
+    )
+    .await?;
+    prompt_target_row_by_session(state, &session).await?;
+    let request_fallback = serde_json::to_string(&req.id).unwrap_or_default();
+    let diagnostic = super::app::stop_observation::StopDiagnostic::new(
+        &session,
+        r.client_message_id
+            .as_deref()
+            .unwrap_or(&request_fallback),
+    );
+    diagnostic.record("stop.dispatch");
+    let obs = state.agent.observe_turn(&session);
+    if obs.state == nexus_contracts::TurnState::VerifiedIdle {
+        diagnostic.record("stop.already_idle");
+        return Ok(serde_json::to_value(InterruptResponse {
+            interrupted: false,
+            held: Some(true),
+            reason: Some("idle".into()),
+            session_id: Some(session),
+        })
+        .unwrap());
+    }
+    if !state.allow_interrupt_now(&session) {
+        diagnostic.record("stop.repeat_cooldown");
+        return Ok(serde_json::to_value(InterruptResponse {
+            interrupted: false,
+            held: Some(true),
+            reason: Some("repeat_cooldown".into()),
+            session_id: Some(session),
+        })
+        .unwrap());
+    }
+    let observation_watch = state.begin_fast_stop_observation(&session, &obs, &diagnostic);
+    let span = tracing::info_span!("explicit_stop", stop_id=%diagnostic.stop_id, session_id=%session.0);
+    use tracing::Instrument;
+    if let Err(error) = super::app::stop_observation::with_stop_diagnostic(
+        diagnostic.clone(),
+        state.agent.interrupt_active_turn(&session).instrument(span),
+    )
+    .await
+    {
+        state.refund_interrupt(&session);
+        return Err(contract_to_rpc(&error));
+    }
+    diagnostic.record("stop.adapter_acknowledged");
+    observation_watch.retain();
+    Ok(serde_json::to_value(InterruptResponse {
+        interrupted: true,
+        held: None,
+        reason: None,
+        session_id: Some(session),
+    })
+    .unwrap())
+}
+
 /// Inner registry: returns the success `Value` or an `RpcError`. Splitting it keeps the `match`
 /// arms terse (each ends in a serialized success value).
 async fn route_request_inner(
     state: &AppState,
     caller: &Option<Caller>,
     req: &Request,
-    attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+    _attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
     match req.method.as_str() {
@@ -1051,420 +1471,6 @@ async fn route_request_inner(
                     .await;
             }
             Ok(serde_json::to_value(out).unwrap())
-        }
-        // DIRECT operator→agent DM — inject straight into the agent's ACP session, NOT the bus.
-        // Resolve the target name → its session (in the caller's project), then prompt it. The
-        // reply is captured as `agent.update` rows (the gateway formats them to AG-UI via observe).
-        "prompt" => {
-            let c = require(caller)?;
-            if let Some(params) = p {
-                nexus_contracts::prompt::validate_expected_session(params)
-                    .map_err(|error| contract_to_rpc(&error))?;
-                nexus_contracts::PromptRequest::validate_supported_options(params)
-                    .map_err(|error| contract_to_rpc(&error))?;
-            }
-            let expected_runtime_id = extract_expected_runtime_id(p.as_ref())?;
-            let r: nexus_contracts::PromptRequest = parse(p)?;
-            let row = resolve_prompt_or_steer_row(
-                state,
-                c,
-                r.agent_id.as_ref(),
-                &r.name,
-                r.expected_session_id.as_ref(),
-                expected_runtime_id.as_deref(),
-                &r.text,
-            )
-            .await?;
-            let session = row.session_id.clone();
-            let timing = crate::daemon::prompt_timing::current();
-            if let Some(timing) = timing.as_ref() {
-                timing.set_target(&session.0, row.agent.as_deref().unwrap_or("unknown"));
-            }
-            let slash = prompt_slash_action(&row, &r.text).map_err(|e| contract_to_rpc(&e))?;
-            let slash_command = slash.is_some();
-            match slash {
-                Some(PromptSlashAction::QueueModelSwitch(model)) => {
-                    // Every durable prompt attempt (including a later queue edit) lacks configure scope.
-                    if attempt.is_some() {
-                        return Err(text_control_error().into());
-                    }
-                    let agent_id = row
-                        .agent_id
-                        .ok_or_else(|| invalid_params("/model requires agentId"))?;
-                    return state
-                        .acp_session_call(
-                            c,
-                            super::services::acp_session::CallRequest {
-                                agent_id,
-                                expected_session_id: session.0.clone(),
-                                method: nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
-                                    .to_owned(),
-                                params: json!({"sessionId": session.0, "modelId": model}),
-                            },
-                        )
-                        .await;
-                }
-                Some(PromptSlashAction::NativeCompact) => {
-                    state
-                        .prompt_entry_before_shutdown(attempt, state.agent.compact(&session))
-                        .await
-                        .map_err(|e| contract_to_rpc(&e))?;
-                    return Ok(serde_json::to_value(nexus_contracts::PromptResponse {
-                        delivered: true,
-                        session_id: Some(session.clone()),
-                    })
-                    .unwrap());
-                }
-                Some(PromptSlashAction::PromptVerbatim) | None => {}
-            }
-            let caller_kind = authenticated_caller_kind(state, c).await?;
-            let prompt_client_message_id = r
-                .client_message_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("nexus_prompt_{}", uuid::Uuid::new_v4().simple()));
-            let accepted_event = WsEvent::AgentUpdate {
-                session_id: session.clone(),
-                kind: AgentUpdateKind::UserInput,
-                data: json!({
-                    "text": r.text,
-                    "clientMessageId": prompt_client_message_id,
-                    "name": c.name,
-                    "kind": caller_kind,
-                }),
-            };
-            let tracked_command = attempt
-                .and_then(|attempt| attempt.command_claim())
-                .filter(|_| !slash_command)
-                .filter(|_| {
-                    r.client_message_id
-                        .as_deref()
-                        .is_some_and(|id| !id.is_empty())
-                });
-            let native_text = r.text;
-            if attempt.is_some_and(|a| a.allows_transport_acceptance())
-                && row.transport.as_deref() == Some("acp")
-            {
-                if let Err(error) = state
-                    .submit_prompt_for_acceptance(
-                        attempt,
-                        &session,
-                        native_text,
-                        std::sync::Arc::new(state.ws.clone()),
-                        accepted_event,
-                    )
-                    .await
-                {
-                    if let Some(timing) = timing.as_ref() {
-                        timing.finish_and_log("error");
-                    }
-                    return Err(contract_to_rpc(&error));
-                }
-                if let Some(timing) = timing.as_ref() {
-                    timing.finish_and_log("submitted");
-                }
-                return Ok(json!({
-                    "accepted": true,
-                    "receipt": "transport_written",
-                    "sessionId": session.0,
-                    "clientMessageId": r.client_message_id,
-                }));
-            }
-            // A question or permission the harness UI is asking holds the prompt unwritten:
-            // a durable attempt returns to pending (known not accepted) and is retried.
-            if state.agent.bus_delivery_held(&session) {
-                if let Some(attempt) = attempt {
-                    attempt.mark_busy_deferred();
-                }
-                if let Some(timing) = timing.as_ref() {
-                    timing.finish_and_log("busy_deferred");
-                }
-                return Err(contract_to_rpc(&ContractError {
-                    code: nexus_contracts::codes::INTERNAL_ERROR,
-                    message: format!("{}; prompt deferred", nexus_pty::WAITING_ON_A_QUESTION),
-                }));
-            }
-            let tracked = attempt.and_then(|attempt| attempt.command_claim()).map(
-                |(command_id, attempts)| {
-                    std::sync::Arc::new(PromptDeliveryEvents {
-                        store: state.store.clone(),
-                        events: state.ws.clone(),
-                        pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
-                            command_id: command_id.clone(),
-                            attempt: *attempts,
-                            session: session.0.clone(),
-                            harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
-                            message_id: r.client_message_id.clone().unwrap_or_default(),
-                        },
-                        arm_pending: tracked_command.is_some(),
-                        delivered: std::sync::atomic::AtomicBool::new(false),
-                        timing: timing.clone(),
-                    })
-                },
-            );
-            let delivery: std::sync::Arc<dyn nexus_contracts::EventSink> =
-                if let Some(tracked) = &tracked {
-                    if let Some(attempt) = attempt {
-                        attempt.track_tagged_input(tracked.clone());
-                    }
-                    tracked.clone()
-                } else {
-                    std::sync::Arc::new(state.ws.clone())
-                };
-            // Capture daemon boot and runtime binding ownership BEFORE entering native admission so
-            // a stop/revival during or after admission invalidates this receipt rather than
-            // stamping old work with the successor's epoch. Read errors omit the unavailable proof
-            // (failing closed on presentation without fabricating delivery or retrying).
-            let daemon_state = nexus_store::repos::DaemonState::new(&state.store);
-            let captured_boot_epoch = daemon_state
-                .boot_epoch()
-                .await
-                .ok()
-                .flatten()
-                .filter(|epoch| !epoch.is_empty());
-            let captured_binding_epoch = daemon_state
-                .runtime_binding_epoch(&session.0)
-                .await
-                .ok()
-                .filter(|epoch| !epoch.is_empty());
-            use nexus_contracts::OperatorPromptAdmission as Admission;
-            let admission = state
-                .prompt_entry_before_shutdown(attempt, async {
-                    if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
-                        tracked
-                            .pending
-                            .arm(&state.store)
-                            .await
-                            .map_err(|error| ContractError {
-                                code: nexus_contracts::codes::INTERNAL_ERROR,
-                                message: nexus_pty::headed_pre_entry_deferred_error(format!(
-                                    "could not persist the native input fence: {error}"
-                                )),
-                            })?;
-                    }
-                    state
-                        .agent
-                        .admit_operator_prompt(
-                            &session,
-                            native_text,
-                            delivery.clone(),
-                            accepted_event,
-                        )
-                        .await
-                })
-                .await;
-            let receipt = match admission {
-                Ok(Admission::NativeQueued) => {
-                    if tracked
-                        .as_ref()
-                        .is_some_and(|tracked| tracked.was_delivered())
-                    {
-                        None
-                    } else {
-                        Some("native_queued")
-                    }
-                }
-                Ok(Admission::Written) => {
-                    if tracked
-                        .as_ref()
-                        .is_some_and(|tracked| tracked.was_delivered())
-                    {
-                        None
-                    } else {
-                        Some("transport_written")
-                    }
-                }
-                Ok(Admission::Submitted) => {
-                    if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
-                        tracked.clear_pending().await;
-                    }
-                    if let Some(timing) = timing.as_ref() {
-                        timing.finish_and_log("submitted");
-                    }
-                    None
-                }
-                Err(error)
-                    if tracked_command.is_some()
-                        && attempt.is_some_and(|attempt| attempt.entered())
-                        && (error.code == nexus_contracts::codes::DELIVERY_UNCERTAIN
-                            || error.message.starts_with("headed_delivery_uncertain:")) =>
-                {
-                    delivery.input_delivery_unknown(&error.message).await;
-                    if let Some(timing) = timing.as_ref() {
-                        timing.finish_and_log("delivery_uncertain");
-                    }
-                    Some("transport_written")
-                }
-                Err(error) => {
-                    if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
-                        tracked.clear_pending().await;
-                    }
-                    if let Some(timing) = timing.as_ref() {
-                        timing.finish_and_log("error");
-                    }
-                    return Err(contract_to_rpc(&error));
-                }
-            };
-            if let Some(receipt) = receipt {
-                let mut payload = json!({
-                    "delivered": false,
-                    "accepted": true,
-                    "receipt": receipt,
-                    "sessionId": session.0,
-                    "clientMessageId": r.client_message_id,
-                });
-                if let Some(epoch) = captured_boot_epoch {
-                    payload["bootEpoch"] = json!(epoch);
-                }
-                if let Some(epoch) = captured_binding_epoch {
-                    payload["bindingEpoch"] = json!(epoch);
-                }
-                return Ok(payload);
-            }
-            Ok(serde_json::to_value(nexus_contracts::PromptResponse {
-                delivered: true,
-                session_id: Some(session),
-            })
-            .unwrap())
-        }
-        // EXPLICIT active-turn redirect. This is intentionally a separate command from `prompt`:
-        // normal `harness.prompt` rows retain their per-session boundary queue. The routed adapter
-        // either performs native steer or interrupt-and-send and emits the user-input row only at
-        // its accepted boundary.
-        "steer" => {
-            let c = require(caller)?;
-            // Queue redirection preserves the original prompt JSON. Validate before decoding
-            // (and before revive) so retained delivery/model intent cannot disappear in serde.
-            if let Some(params) = p {
-                nexus_contracts::prompt::validate_expected_session(params)
-                    .map_err(|error| contract_to_rpc(&error))?;
-                nexus_contracts::PromptRequest::validate_supported_options(params)
-                    .map_err(|error| contract_to_rpc(&error))?;
-            }
-            let expected_runtime_id = extract_expected_runtime_id(p.as_ref())?;
-            let r: SteerRequest = parse(p)?;
-            let row = resolve_prompt_or_steer_row(
-                state,
-                c,
-                r.agent_id.as_ref(),
-                &r.name,
-                r.expected_session_id.as_ref(),
-                expected_runtime_id.as_deref(),
-                &r.text,
-            )
-            .await?;
-            let session = row.session_id.clone();
-            if is_model_switch(&r.text) && has_headed_model_switch(&row) {
-                return Err(text_control_error().into());
-            }
-            let caller_kind = authenticated_caller_kind(state, c).await?;
-            let steer_client_message_id = r
-                .client_message_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("nexus_steer_{}", uuid::Uuid::new_v4().simple()));
-            let mut response = state
-                .prompt_entry_before_shutdown(
-                    attempt,
-                    state.agent.steer_observed(
-                        &session,
-                        r.text.clone(),
-                        std::sync::Arc::new(state.ws.clone()),
-                        WsEvent::AgentUpdate {
-                            session_id: session.clone(),
-                            kind: AgentUpdateKind::UserInput,
-                            data: json!({
-                                "text": r.text,
-                                "clientMessageId": steer_client_message_id,
-                                "source": "steer",
-                                "name": c.name,
-                                "kind": caller_kind,
-                            }),
-                        },
-                    ),
-                )
-                .await
-                .map_err(|e| contract_to_rpc(&e))?;
-            response.session_id = Some(session);
-            Ok(serde_json::to_value(response).unwrap())
-        }
-        // EXPLICIT active-turn stop. Unlike steer this never injects replacement text; the
-        // adapter owns the correct interrupt mechanism for native and headed transports.
-        "interrupt" => {
-            let c = require(caller)?;
-            if let Some(params) = p {
-                nexus_contracts::prompt::validate_expected_session(params)
-                    .map_err(|error| contract_to_rpc(&error))?;
-            }
-            let expected_runtime_id = extract_expected_runtime_id(p.as_ref())?;
-            let r: InterruptRequest = parse(p)?;
-            let session = resolve_session_dispatch_target(
-                state,
-                c,
-                r.agent_id.as_ref(),
-                &r.name,
-                r.expected_session_id.as_ref(),
-                expected_runtime_id.as_deref(),
-            )
-            .await?;
-            prompt_target_row_by_session(state, &session).await?;
-            // T-219: never send an interrupt to an idle agent or during the repeat cooldown.
-            let request_fallback = serde_json::to_string(&req.id).unwrap_or_default();
-            let diagnostic = super::app::stop_observation::StopDiagnostic::new(
-                &session,
-                r.client_message_id
-                    .as_deref()
-                    .unwrap_or(&request_fallback),
-            );
-            diagnostic.record("stop.dispatch");
-            let obs = state.agent.observe_turn(&session);
-            if obs.state == nexus_contracts::TurnState::VerifiedIdle {
-                diagnostic.record("stop.already_idle");
-                return Ok(serde_json::to_value(InterruptResponse {
-                    interrupted: false,
-                    held: Some(true),
-                    reason: Some("idle".into()),
-                    session_id: Some(session),
-                })
-                .unwrap());
-            }
-            if !state.allow_interrupt_now(&session) {
-                diagnostic.record("stop.repeat_cooldown");
-                return Ok(serde_json::to_value(InterruptResponse {
-                    interrupted: false,
-                    held: Some(true),
-                    reason: Some("repeat_cooldown".into()),
-                    session_id: Some(session),
-                })
-                .unwrap());
-            }
-            let observation_watch = state.begin_fast_stop_observation(&session, &obs, &diagnostic);
-            let span = tracing::info_span!("explicit_stop", stop_id=%diagnostic.stop_id, session_id=%session.0);
-            use tracing::Instrument;
-            if let Err(error) = super::app::stop_observation::with_stop_diagnostic(
-                diagnostic.clone(),
-                state.agent.interrupt_active_turn(&session).instrument(span),
-            )
-            .await
-            {
-                // Not sent (a model switch holds the lane, the binding moved): Stop can be
-                // pressed again at once.
-                state.refund_interrupt(&session);
-                return Err(contract_to_rpc(&error));
-            }
-            diagnostic.record("stop.adapter_acknowledged");
-            observation_watch.retain();
-            Ok(serde_json::to_value(InterruptResponse {
-                interrupted: true,
-                held: None,
-                reason: None,
-                session_id: Some(session),
-            })
-            .unwrap())
         }
         // NATIVE context compaction — same resolve+revive spine as `prompt`, but the
         // transport runs the REAL operation (structured app-server RPC `thread/compact/start`;
@@ -2019,18 +2025,24 @@ async fn route_request_inner(
 }
 
 /// A prompt owns its private audit context even when the native receipt settles later.
-pub(super) struct PromptDeliveryEvents {
-    store: std::sync::Arc<nexus_store::Store>,
-    events: crate::daemon::app::WsSink,
-    pending: nexus_store::repos::daemon_state::PendingPromptReceipt,
-    arm_pending: bool,
-    delivered: std::sync::atomic::AtomicBool,
-    timing: Option<std::sync::Arc<crate::daemon::prompt_timing::PromptTiming>>,
+pub(crate) struct PromptDeliveryEvents {
+    pub(crate) store: std::sync::Arc<nexus_store::Store>,
+    pub(crate) events: crate::daemon::app::WsSink,
+    pub(crate) pending: nexus_store::repos::daemon_state::PendingPromptReceipt,
+    pub(crate) arm_pending: bool,
+    pub(crate) delivered: std::sync::atomic::AtomicBool,
+    pub(crate) interrupted: std::sync::atomic::AtomicBool,
+    pub(crate) settlement_lock: tokio::sync::Mutex<()>,
+    pub(crate) timing: Option<std::sync::Arc<crate::daemon::prompt_timing::PromptTiming>>,
 }
 
 #[async_trait::async_trait]
 impl nexus_contracts::EventSink for PromptDeliveryEvents {
     async fn emit(&self, event: WsEvent) {
+        let _guard = self.settlement_lock.lock().await;
+        if self.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Some(timing) = &self.timing {
             timing.finish_and_log("confirmed");
         }
@@ -2044,6 +2056,10 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
     }
 
     async fn input_delivery_unknown(&self, reason: &str) {
+        let _guard = self.settlement_lock.lock().await;
+        if self.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Some(timing) = &self.timing {
             timing.finish_and_log("delivery_uncertain");
         }
@@ -2064,6 +2080,28 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
         } else {
             self.clear_pending().await;
         }
+    }
+
+    async fn input_interrupted(
+        &self,
+        event: WsEvent,
+        reason: &str,
+        delivered: bool,
+    ) -> Result<(), String> {
+        let _guard = self.settlement_lock.lock().await;
+        self.interrupted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let updated = self.mark_interrupted(reason, delivered).await?;
+        if updated {
+            if let Some(timing) = &self.timing {
+                timing.finish_and_log("interrupted");
+            }
+            nexus_contracts::EventSink::emit(&self.events, event).await;
+            if self.arm_pending {
+                self.clear_pending().await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2089,6 +2127,55 @@ impl PromptDeliveryEvents {
                 "could not mark native-queued prompt delivered"
             );
         }
+    }
+
+    pub(super) async fn mark_interrupted(
+        &self,
+        reason: &str,
+        native_recorded: bool,
+    ) -> Result<bool, String> {
+        let result_json = self.interrupted_receipt(native_recorded).to_string();
+        let error_json = json!({
+            "code": -32004,
+            "reason": "interrupted",
+            "message": reason,
+        })
+        .to_string();
+        nexus_store::repos::CommandIntents::new(&self.store)
+            .mark_prompt_interrupted(
+                &self.pending.command_id,
+                self.pending.attempt,
+                &result_json,
+                &error_json,
+                nexus_common::now(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    command_id = %self.pending.command_id,
+                    session = %self.pending.session,
+                    "could not mark interrupted operator prompt"
+                );
+                error.to_string()
+            })
+    }
+
+    pub(super) fn interrupted_receipt(&self, native_recorded: bool) -> Value {
+        let delivered =
+            self.delivered.load(std::sync::atomic::Ordering::SeqCst) || native_recorded;
+        let mut receipt = json!({
+            "accepted": true,
+            "delivered": delivered,
+            "interrupted": true,
+            "answered": false,
+            "status": "interrupted",
+            "sessionId": self.pending.session,
+        });
+        if !self.pending.message_id.is_empty() {
+            receipt["clientMessageId"] = json!(self.pending.message_id);
+        }
+        receipt
     }
 
     pub(super) fn delivered_receipt(&self) -> Value {

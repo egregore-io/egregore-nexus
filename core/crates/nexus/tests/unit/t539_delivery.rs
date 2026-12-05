@@ -2848,6 +2848,7 @@ async fn t539r3_prewrite_deadline_bounds_the_wait_for_a_writable_composer() {
         super::super::headed_delivery::DeliveryScope {
             prewrite_deadline: Some(Instant::now() + Duration::from_millis(300)),
             held: None,
+            ..Default::default()
         },
         deliver(&rig, "lens prompt", timing),
     )
@@ -2915,6 +2916,7 @@ async fn t539r3_unreadable_composer_before_enter_is_waited_out_then_delivered() 
         super::super::headed_delivery::DeliveryScope {
             prewrite_deadline: None,
             held: Some(Arc::new(held_tx)),
+            ..Default::default()
         },
         deliver(&rig, "through a redraw", fast()),
     )
@@ -2989,6 +2991,7 @@ fn held_scope() -> (
         super::super::headed_delivery::DeliveryScope {
             prewrite_deadline: None,
             held: Some(Arc::new(held_tx)),
+            ..Default::default()
         },
         held_rx,
     )
