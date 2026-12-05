@@ -13,8 +13,8 @@ transport; the WebUI talks only to the Gateway.
 
 ## Prerequisites
 
-- Linux x64 or arm64 with glibc 2.35 or newer, Windows x64, or WSL; the packaged targets follow the
-  status in [Distribution](distribution.md);
+- Linux x64 or arm64 with glibc 2.35 or newer, macOS x64 or arm64, Windows x64, or WSL; the
+  packaged targets follow the status in [Distribution](distribution.md);
 - one or more supported harnesses: Claude Code, Codex, OpenCode, or Hermes.
 
 Building from source additionally requires Rust, Node.js, and `pnpm`.

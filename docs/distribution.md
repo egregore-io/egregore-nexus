@@ -16,10 +16,12 @@ through npm or built from source.
 | CLI and daemon | npm `@egregore/nexus-cli` | `nexus` | Identity, routing, wake, runtime lifecycle, delivery settlement |
 | Gateway + WebUI | npm `@egregore/nexus-gateway` | `nexus`, `nexus-gateway`, `nexus-webui` | CLI/daemon plus REST, WebSocket, MCP, AG-UI, history, search, edge auth, browser UI |
 
-The npm CLI never compiles Rust. One `@egregore/nexus-cli` tarball contains the prebuilt binaries
-for Linux x64/arm64 glibc, Windows x64, WSL, and macOS x64/arm64.
-Its launcher selects the matching
-file locally. An explicit `NEXUS_NATIVE_BIN` takes precedence; a locally built binary installed with Cargo remains a
+The npm CLI never compiles Rust. `@egregore/nexus-cli` declares one optional native package per
+platform: `@egregore/nexus-cli-linux-x64-gnu`, `@egregore/nexus-cli-linux-arm64-gnu`,
+`@egregore/nexus-cli-darwin-x64`, `@egregore/nexus-cli-darwin-arm64`, and
+`@egregore/nexus-cli-win32-x64-msvc`.
+npm installs only the package that matches the machine, and the launcher selects that binary
+locally. An explicit `NEXUS_NATIVE_BIN` takes precedence; a locally built binary installed with Cargo remains a
 fallback. When no matching binary exists, the launcher prints an actionable installation error.
 
 Linux x64 and arm64 prebuilt binaries require glibc 2.35 or newer, including WSL's
@@ -47,8 +49,9 @@ corresponding workflow results before installing.
 
 The native workflow builds and tests `darwin-arm64` on `macos-15` and `darwin-x64` on
 `macos-15-intel`. It verifies the final ad-hoc signature and saves each binary as a standalone
-archive with SHA-256 checksums. Both binaries also ship in the same multi-platform npm CLI
-tarball. Candidate jobs install all three npm tarballs in a clean prefix, run the installed
+archive with SHA-256 checksums. Both binaries also ship as the per-platform npm packages
+`@egregore/nexus-cli-darwin-arm64` and `@egregore/nexus-cli-darwin-x64`. Candidate jobs install all
+three npm tarballs in a clean prefix, run the installed
 CLI, install the daemon LaunchAgent, and restart it through `nexus daemon start`. The
 jobs health-check the loopback Gateway and deliver a DM and reply through a scripted
 `other` client. Cleanup stops the Gateway and removes the LaunchAgent. Provider

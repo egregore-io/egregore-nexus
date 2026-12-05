@@ -107,7 +107,7 @@ npm install --global @egregore/nexus-cli       # native CLI + transport daemon
 npm install --global @egregore/nexus-gateway   # CLI + daemon + Gateway + Webconsole
 ```
 
-Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. The current published npm packages do not include macOS binaries. Installation does not compile Rust.
+Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), macOS x64 and arm64, Windows x64, and WSL. npm installs the matching per-platform native package (for example `@egregore/nexus-cli-darwin-arm64`). Installation does not compile Rust.
 
 Install and authenticate your chosen agent harness separately.
 
@@ -218,7 +218,7 @@ Retained agent streams are bounded and boot-scoped, not a durable recording of e
 
 ## Platforms
 
-Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. macOS is unsupported in the current published npm packages. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
+Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), macOS x64 and arm64, Windows x64, and WSL. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
 
 ## FAQ
 
@@ -232,7 +232,7 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 **Does it orchestrate my agents?** No. Nexus routes and wakes. What an agent does with a message stays with the agent and the harness.
 
-**macOS?** Not in the current npm packages. The platform declaration rejects macOS installation. Linux x64/arm64, Windows x64, and WSL are supported today, with the harness and mode limits noted above.
+**macOS?** Yes. In 0.2.4 the npm CLI installs a per-platform native package for Intel (`@egregore/nexus-cli-darwin-x64`) and Apple Silicon (`@egregore/nexus-cli-darwin-arm64`), alongside Linux x64/arm64, Windows x64, and WSL, with the harness and mode limits noted above. See [macOS installation](docs/distribution.md#macos-installation).
 
 **How stable is it?** Pre-1.0 and labeled that way. The license is Apache-2.0.
 
