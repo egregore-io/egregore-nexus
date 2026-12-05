@@ -318,6 +318,8 @@ function canonicalRowToMessage(row: Row): MessagePostMessage {
   const kind = String(row.kind);
   const createdAt = Number(row.created_at);
   const rawProvenance = parseCanonicalProvenance(row.provenance_json);
+  const rawMetadata = parseCanonicalProvenance(row.metadata_json);
+  const autoReply = rawMetadata.auto_reply === true || rawMetadata.autoReply === true;
   const from = row.from_name === null ? "" : String(row.from_name);
   const entityKind = parseEntityKind(rawProvenance.kind ?? Kind.Agent, rawProvenance.locality);
   const provenance: Message["provenance"] = {
@@ -338,6 +340,7 @@ function canonicalRowToMessage(row: Row): MessagePostMessage {
     summary: row.summary === null ? undefined : String(row.summary),
     provenance,
     createdAt,
+    ...(autoReply ? { autoReply: true } : {}),
     cursor: { createdAt, rowid: Number(row.rowid) },
   };
 }

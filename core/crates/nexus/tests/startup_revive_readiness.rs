@@ -438,6 +438,7 @@ async fn pending_mail_and_explicit_requeue_do_not_block_other_recipients() {
                             idempotency_key: None,
                             mention: vec![],
                             metadata: None,
+                            auto_reply: false,
                         },
                     )
                     .await
@@ -573,6 +574,7 @@ async fn older_explicit_resume_cannot_outlive_later_stop() {
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "proj",
             Some(&admin_caller()),

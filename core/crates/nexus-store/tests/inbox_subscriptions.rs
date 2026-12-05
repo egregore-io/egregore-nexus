@@ -46,6 +46,7 @@ fn batch() -> NexusBatch {
             topic: None,
             body: "hello".to_string(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId("m_1".to_string())],
@@ -74,6 +75,7 @@ fn message() -> Message {
             stamp: None,
         },
         created_at: 250,
+        auto_reply: false,
     }
 }
 

@@ -15,6 +15,7 @@ export interface CanonicalGatewayMessage {
   body: string;
   provenance: Record<string, unknown>;
   createdAt: number;
+  autoReply?: boolean;
 }
 
 export type CanonicalMessageTarget =
@@ -145,8 +146,8 @@ export async function insertCanonicalMessage(
   const result = await db.execute({
     sql: `INSERT OR IGNORE INTO bus_messages
           (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-           thread_id, topic, summary, body, provenance_json, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           thread_id, topic, summary, body, provenance_json, metadata_json, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       message.messageId,
       message.kind,
@@ -159,6 +160,7 @@ export async function insertCanonicalMessage(
       message.summary ?? null,
       message.body,
       JSON.stringify(message.provenance),
+      message.autoReply ? JSON.stringify({ auto_reply: true }) : "{}",
       message.createdAt,
     ],
   });
@@ -251,6 +253,7 @@ function toPage(messages: CanonicalGatewayMessage[], rebased: boolean): Canonica
 }
 
 function mapMessage(row: Row): CanonicalGatewayMessage {
+  const autoReply = isAutoReplyMetadata(row.metadata_json);
   return {
     messageId: String(row.message_id),
     kind: String(row.kind),
@@ -264,7 +267,18 @@ function mapMessage(row: Row): CanonicalGatewayMessage {
     body: String(row.body),
     provenance: JSON.parse(String(row.provenance_json)) as Record<string, unknown>,
     createdAt: Number(row.created_at),
+    ...(autoReply ? { autoReply: true } : {}),
   };
+}
+
+function isAutoReplyMetadata(value: unknown): boolean {
+  if (typeof value !== "string" || !value.trim()) return false;
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown> | null;
+    return parsed?.auto_reply === true || parsed?.autoReply === true;
+  } catch {
+    return false;
+  }
 }
 
 function optionalString(value: unknown): string | undefined {

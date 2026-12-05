@@ -75,6 +75,7 @@ async fn runtimeless_agent_metadata_merge_emits_projection_and_enforces_revision
                 default_harness: Some(HarnessId::new("codex").unwrap()),
                 project: Some("demo".into()),
                 role: None,
+                auto_reply: None,
             },
         ),
     )

@@ -9,7 +9,7 @@
 //! routing change.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libsql::params;
 use nexus_common::{new_message_id, new_thread_id, now, NexusError};
@@ -22,8 +22,8 @@ use nexus_contracts::hooks::{
 use nexus_contracts::ids::{AgentId, MessageId, SessionId};
 use nexus_contracts::notify::{NotifySendRequest, NotifyTarget};
 use nexus_contracts::ports::{
-    BusPort, Caller, DispatchPort, EventSink, IdentityPort, MessageHookPort, PortResult,
-    PreparedBusSend,
+    BusPort, Caller, CommittedExplicitSend, DispatchPort, EventSink, ExplicitSendObserver,
+    ExplicitSendTarget, IdentityPort, MessageHookPort, PortResult, PreparedBusSend,
 };
 use nexus_contracts::send::{
     validate_send_body, validate_send_request, Ack, ReplyTarget, SendRequest, SendTarget,
@@ -160,6 +160,7 @@ pub struct Bus {
     /// Accepted-but-uncommitted sends. The opaque token freezes routing and the evaluated hook
     /// output across multi-effect producers and the one-shot runtime-hold boundary.
     prepared_sends: Mutex<HashMap<String, PreparedSendEntry>>,
+    explicit_send_observer: OnceLock<Arc<dyn ExplicitSendObserver>>,
 }
 
 impl Bus {
@@ -209,7 +210,14 @@ impl Bus {
             now,
             sender_kinds: Mutex::new(HashMap::new()),
             prepared_sends: Mutex::new(HashMap::new()),
+            explicit_send_observer: OnceLock::new(),
         }
+    }
+
+    /// Install a synchronous observer notified right after a non-auto-reply local DM or thread
+    /// message commits.
+    pub fn set_explicit_send_observer(&self, observer: Arc<dyn ExplicitSendObserver>) -> bool {
+        self.explicit_send_observer.set(observer).is_ok()
     }
 
     /// Build a bus with an injected clock for tests that exercise short timing windows.
@@ -342,6 +350,7 @@ impl Bus {
                     mention: Vec::new(),
                     metadata: None,
                     idempotency_key: req.idempotency_key,
+                    auto_reply: false,
                 },
                 Some(Kind::Notification),
                 resolved,
@@ -570,6 +579,9 @@ impl Bus {
         }
         let use_legacy_duplicate_window = idempotency_key.is_none();
         let created_at = (self.now)();
+        let explicit_observer = (!req.auto_reply && sender_kind != Some(Kind::Notification))
+            .then(|| self.explicit_send_observer.get().cloned())
+            .flatten();
 
         let (message_id, fanout, event): (MessageId, Option<u32>, WsEvent) = match resolved {
             Resolved::Dm(recipient) => {
@@ -591,6 +603,20 @@ impl Bus {
                         return Ok(ack);
                     }
                 }
+                let explicit_commit = explicit_observer.clone().map(|obs| {
+                    (
+                        obs,
+                        CommittedExplicitSend {
+                            sender_session: caller.session.clone(),
+                            sender_agent_id: caller.agent_id.clone(),
+                            target: ExplicitSendTarget::LocalDm {
+                                recipient_agent_id: recipient.agent_id.clone(),
+                                recipient_name: recipient.name.clone().unwrap_or_default(),
+                            },
+                            created_at_ms: created_at,
+                        },
+                    )
+                });
                 let recipients = [recipient];
                 let (id, delivered) = self
                     .broadcast_idempotent(
@@ -599,11 +625,13 @@ impl Bus {
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
+                        req.auto_reply,
                         req.mention.clone(),
                         timing,
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        explicit_commit,
                     )
                     .await?;
                 (
@@ -627,6 +655,20 @@ impl Bus {
                         return Ok(ack);
                     }
                 }
+                let explicit_commit = explicit_observer.clone().map(|obs| {
+                    (
+                        obs,
+                        CommittedExplicitSend {
+                            sender_session: caller.session.clone(),
+                            sender_agent_id: caller.agent_id.clone(),
+                            target: ExplicitSendTarget::LocalDm {
+                                recipient_agent_id: None,
+                                recipient_name: operator_name.clone(),
+                            },
+                            created_at_ms: created_at,
+                        },
+                    )
+                });
                 let recipients: [Recipient; 0] = [];
                 let (id, delivered) = self
                     .broadcast_idempotent(
@@ -635,11 +677,13 @@ impl Bus {
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
+                        req.auto_reply,
                         req.mention.clone(),
                         timing,
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        explicit_commit,
                     )
                     .await?;
                 (
@@ -666,6 +710,19 @@ impl Bus {
                         return Ok(ack);
                     }
                 }
+                let explicit_commit = explicit_observer.clone().map(|obs| {
+                    (
+                        obs,
+                        CommittedExplicitSend {
+                            sender_session: caller.session.clone(),
+                            sender_agent_id: caller.agent_id.clone(),
+                            target: ExplicitSendTarget::Thread {
+                                thread_id: thread_id.clone(),
+                            },
+                            created_at_ms: created_at,
+                        },
+                    )
+                });
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
@@ -679,11 +736,13 @@ impl Bus {
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
+                        req.auto_reply,
                         req.mention.clone(),
                         timing,
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        explicit_commit,
                     )
                     .await?;
                 (
@@ -714,11 +773,13 @@ impl Bus {
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
+                        req.auto_reply,
                         req.mention.clone(),
                         timing,
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        None,
                     )
                     .await?;
                 (
@@ -746,11 +807,13 @@ impl Bus {
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
+                        req.auto_reply,
                         req.mention.clone(),
                         timing,
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        None,
                     )
                     .await?;
                 (
@@ -792,6 +855,7 @@ impl Bus {
         Err(NexusError::NotFound(format!("thread:{}", thread_id.0)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn broadcast_idempotent(
         &self,
         caller: &Caller,
@@ -799,16 +863,21 @@ impl Bus {
         summary: Option<String>,
         body: String,
         metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        auto_reply: bool,
         mention: Vec<String>,
         timing: DeliveryTiming,
         created_at: i64,
         idempotency_key: Option<&str>,
         sender_kind: Option<Kind>,
+        explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
     ) -> Result<(MessageId, u32), NexusError> {
         let sender_kind = match sender_kind {
             Some(kind) => kind,
             None => self.sender_kind(caller).await?,
         };
+        let explicit_send_commit = (sender_kind != Kind::Notification)
+            .then_some(explicit_send_commit)
+            .flatten();
         let result = broadcast_messages(
             &self.store,
             &self.realtime,
@@ -817,15 +886,17 @@ impl Bus {
             summary,
             body,
             metadata,
+            auto_reply,
             mention,
             timing,
             created_at,
             idempotency_key,
             sender_kind,
+            explicit_send_commit,
         )
         .await;
         match (result, idempotency_key) {
-            (Ok(done), _) => Ok(done),
+            (Ok((id, fanout)), _) => Ok((id, fanout)),
             (Err(err), Some(key)) if is_unique_constraint(&err) => {
                 let ack = self
                     .ack_for_idempotency_key(caller, key)
@@ -919,6 +990,7 @@ impl Bus {
                 mention: result.message.mention,
                 metadata: (!metadata.is_empty()).then_some(metadata),
                 idempotency_key: req.idempotency_key,
+                auto_reply: req.auto_reply,
             },
             timing: result.timing.unwrap_or_default(),
         })
@@ -1498,6 +1570,19 @@ impl BusPort for Bus {
     ) -> PortResult<Ack> {
         to_port(
             self.send_inner_checked(caller, req, None, expected_thread_id)
+                .await,
+        )
+    }
+
+    async fn send_with_expected_thread_id_and_kind(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        expected_thread_id: Option<String>,
+        sender_kind: Option<Kind>,
+    ) -> PortResult<Ack> {
+        to_port(
+            self.send_inner_checked(caller, req, sender_kind, expected_thread_id)
                 .await,
         )
     }

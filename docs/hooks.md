@@ -6,12 +6,15 @@ Nexus Gateway can run local programs at the canonical message boundary. A hook r
 versioned JSON document on standard input and must return one JSON object on standard output. The
 same protocol works with shell scripts, JavaScript, Python, or a native executable.
 
-Nexus exposes two events:
+Nexus exposes three events:
 
 - `before_send` runs before Nexus accepts a new logical message. It may change message text,
   summary, mentions, developer metadata, or delivery timing, and it may reject the send.
 - `after_receipt` runs after Nexus has accepted the message and assigned its canonical message ID.
   It may add metadata or perform a local side effect, but it cannot change the accepted message.
+- `before_auto_reply` runs in Gateway before the daemon dispatches an automatic reply from a
+  completed headless ACP turn (`allow`, `veto`, or `rewrite`). See
+  [Headless auto-reply](headless-auto-reply.md).
 
 > **Capability truth:** read `GET /api/v1/capabilities` and inspect
 > `protocol.surfaces.hooks`. Its `events` list is generated from the same registry that validates
@@ -133,10 +136,10 @@ pass_env = []
 |---|---:|---|
 | `version` | yes | Manifest version. Accepts `1`. |
 | `id` | yes | Unique ID matching `[a-z0-9][a-z0-9._-]{0,63}`. |
-| `event` | yes | `before_send` or `after_receipt`. |
+| `event` | yes | `before_send`, `after_receipt`, or `before_auto_reply`. |
 | `order` | no | Numeric pipeline order, default `0`. Equal values sort by hook ID. |
 | `timeout_ms` | no | Wall-clock deadline, default `1000`; allowed range `1..30000`. |
-| `on_failure` | no | `continue` or `reject`, default `continue`. `reject` is valid only for `before_send`. |
+| `on_failure` | no | `continue` or `reject`, default `continue`. `reject` is valid only for `before_send` and `before_auto_reply`. |
 | `enabled` | no | Whether the hook participates, default `true`. |
 | `handler.kind` | yes | `local`. |
 | `handler.entry` | yes | Regular, non-symlink file resolved relative to the manifest. |
@@ -210,6 +213,11 @@ Its result may contain only `{ "metadata": { ... } }`. Logs belong on standard e
 extra, or malformed standard output, unknown fields, forbidden mutations, non-zero exit, timeout,
 and resource-limit violations are hook failures.
 
+A `before_auto_reply` invocation carries `agentId`, `sessionId`, `origin`, `scope`, `target`,
+`draftText`, and `triggeringMessageIds`. Its result accepts `{ "action": "allow" | "veto" | "rewrite", "text": "..." }`.
+Returning `veto`, empty/whitespace `rewrite` text, or failing when `on_failure = "reject"`
+suppresses that origin's auto-reply.
+
 ## Delivery timing
 
 A `before_send` hook may choose one policy:
@@ -244,6 +252,11 @@ NEXUS_HOOK_GATEWAY_MODE=required nexus daemon start
 
 This is a transport setting, not a per-message field. `after_receipt` never blocks recipient
 delivery. When Gateway returns, accepted-message projection replay resumes receipt processing.
+
+For `before_auto_reply`, `NEXUS_HOOK_GATEWAY_MODE=required` fails closed when Gateway is
+unavailable, disconnected, or lacks `before_auto_reply` capability. In `optional` mode, missing
+Gateway/capability allows auto-reply, but once a provider advertises `before_auto_reply`, any
+attempted evaluation that times out, disconnects, or hits backpressure still fails closed.
 
 ## Side effects and idempotency
 
@@ -285,9 +298,10 @@ not to transitive files or programs loaded by that artifact.
 
 ## Supported surface
 
-Local executables, the two message-boundary events, and the three named timing policies are the
-complete public hook surface. Additional events, HTTP callback runners, hook language SDKs, and
-programmable custom timing policies are not supported.
+Local executables, the three message-boundary events (`before_send`, `after_receipt`, and
+`before_auto_reply`), and the three named delivery timing policies are the complete public hook
+surface. Additional events, HTTP callback runners, hook language SDKs, and programmable custom
+timing policies are not supported.
 
 ## See also
 

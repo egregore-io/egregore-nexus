@@ -325,6 +325,13 @@ export interface AgentAccessRevokeResponse {
 	revoked: boolean;
 }
 
+/** Per-agent automatic reply policy applied on bus-triggered turn completion (`T-954`). */
+export enum AutoReplyMode {
+	Off = "off",
+	Humans = "humans",
+	All = "all",
+}
+
 /** `nexus agents create <name>` — create a durable agent identity. */
 export interface AgentCreateRequest {
 	/** Globally unique display/addressing name for the first implementation pass. */
@@ -335,6 +342,8 @@ export interface AgentCreateRequest {
 	project?: string;
 	/** Operator-facing label; not used for authorization. */
 	role?: string;
+	/** Optional per-agent auto-reply setting (`off` | `humans` | `all`). */
+	autoReply?: AutoReplyMode;
 }
 
 /** Presence state (backend §8). */
@@ -547,6 +556,8 @@ export interface AgentSummary {
 	role?: string;
 	tier?: string;
 	disabled: boolean;
+	/** Effective auto-reply policy (`off` | `humans` | `all`). */
+	autoReply?: AutoReplyMode;
 	activeRuntime?: AgentRuntimeSummary;
 }
 
@@ -735,6 +746,8 @@ export interface BatchMessage {
 	body: string;
 	/** True when the body was truncated to the preview budget. */
 	truncated: boolean;
+	/** True when the message was emitted by the daemon auto-reply engine. */
+	autoReply?: boolean;
 }
 
 /** Channel op for `nexus admin channel <op> <topic>` (CLI §8). */
@@ -1337,7 +1350,8 @@ export interface GatewayHookCapabilities {
 /** Event-specific payload carried by one correlated daemon-to-Gateway evaluation. */
 export type HookEvaluationRequest =
 	| { event: "before_send", request: HookBeforeSendRequest }
-	| { event: "after_receipt", request: HookAfterReceiptRequest };
+	| { event: "after_receipt", request: HookAfterReceiptRequest }
+	| { event: "before_auto_reply", request: HookBeforeAutoReplyRequest };
 
 /** One daemon request on the private correlated hook lane. */
 export interface GatewayHookEvaluation {
@@ -1476,6 +1490,42 @@ export interface HookAfterReceiptRequest {
 export interface HookAfterReceiptResult {
 	invocationId: string;
 	metadata?: Record<string, unknown>;
+	executedBy?: HookExecutedBy[];
+}
+
+/** Distinct origin conversation that triggered a daemon auto-reply evaluation. */
+export interface HookAutoReplyOrigin {
+	name: string;
+	agentId?: AgentId;
+	kind?: Kind;
+	thread?: string;
+	threadId?: ThreadId;
+}
+
+/** Correlated request from the daemon before an automatic reply is sent (`T-954`). */
+export interface HookBeforeAutoReplyRequest {
+	evaluationId: string;
+	agentId?: AgentId;
+	sessionId: SessionId;
+	origin: HookAutoReplyOrigin;
+	scope: Scope;
+	target: SendTarget;
+	draftText: string;
+	triggeringMessageIds?: MessageId[];
+}
+
+/** Terminal pipeline decision for `before_auto_reply`. */
+export enum BeforeAutoReplyAction {
+	Allow = "allow",
+	Veto = "veto",
+	Rewrite = "rewrite",
+}
+
+/** Final Gateway result for one `before_auto_reply` evaluation. */
+export interface HookBeforeAutoReplyResult {
+	evaluationId: string;
+	action?: BeforeAutoReplyAction;
+	text?: string;
 	executedBy?: HookExecutedBy[];
 }
 
@@ -1713,6 +1763,8 @@ export interface Message {
 	provenance: Provenance;
 	/** Unix epoch millis. */
 	createdAt: number;
+	/** True when emitted by the daemon auto-reply engine (`T-954`). */
+	autoReply?: boolean;
 }
 
 /** Idempotent recursive metadata merge produced by one completed hook invocation. */
@@ -2391,6 +2443,8 @@ export interface SendRequest {
 	/** Developer-owned metadata that is committed atomically with the message body. */
 	metadata?: Record<string, unknown>;
 	idempotencyKey?: string;
+	/** True when this send is an automatic reply emitted by the daemon (`T-954`). */
+	autoReply?: boolean;
 }
 
 /** A registered notification source. */
@@ -2486,6 +2540,8 @@ export interface SpawnRequest {
 	 * (`launch_backend` in `nexus.toml` / `NEXUS_LAUNCH_BACKEND`), else `"pty"`.
 	 */
 	backend?: string;
+	/** Optional per-agent automatic reply setting persisted at launch (`off` | `humans` | `all`). */
+	autoReply?: AutoReplyMode;
 }
 
 /** Spawn result. */
@@ -2746,7 +2802,8 @@ export enum DeliveryState {
 /** Event-specific terminal result returned by Gateway. */
 export type HookEvaluationResponse =
 	| { event: "before_send", result: HookBeforeSendResult }
-	| { event: "after_receipt", result: HookAfterReceiptResult };
+	| { event: "after_receipt", result: HookAfterReceiptResult }
+	| { event: "before_auto_reply", result: HookBeforeAutoReplyResult };
 
 export enum ModelInvalidReason {
 	/** Persisted report JSON could not be trusted; no native decoder evidence is inferred. */

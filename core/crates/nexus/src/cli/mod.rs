@@ -5,7 +5,7 @@
 
 pub mod ambient;
 pub mod commands;
-mod gateway_read_client;
+pub(crate) mod gateway_read_client;
 pub mod read_client;
 pub mod render;
 pub mod store_client;

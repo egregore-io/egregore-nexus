@@ -101,6 +101,9 @@ pub struct SendRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// True when this send is an automatic reply emitted by the daemon (`T-954`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reply: bool,
 }
 
 /// Public send acknowledgement. Routing and recipient counts stay internal; callers receive only

@@ -378,6 +378,10 @@ async function materialize(
     case "message.accepted": {
       const provenance = objectPayload(payload.provenance ?? {});
       if (payload.project !== undefined) provenance.project = payload.project;
+      const metadata = objectOrEmpty(payload.metadata);
+      if (payload.autoReply === true && metadata.auto_reply === undefined) {
+        metadata.auto_reply = true;
+      }
       const inserted = await tx.execute({
         sql: `INSERT OR IGNORE INTO bus_messages
               (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
@@ -396,7 +400,7 @@ async function materialize(
           optionalString(payload.summary),
           requiredString(payload, "body"),
           JSON.stringify(provenance),
-          JSON.stringify(objectOrEmpty(payload.metadata)),
+          JSON.stringify(metadata),
           JSON.stringify(stringArray(payload.mention)),
           optionalNumber(payload.createdAt) ?? event.occurredAt,
         ],

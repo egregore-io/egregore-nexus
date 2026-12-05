@@ -5,6 +5,7 @@ import { RuntimeSubagentKind } from "@shared/types";
 import { migrateGatewayStore } from "../store/migrations";
 import {
   canonicalDmHistory,
+  canonicalHistory,
   canonicalMessageById,
   canonicalAgentShow,
   canonicalAgentRuntimesFor,
@@ -539,6 +540,43 @@ describe("canonical Gateway REST reads", () => {
     expect(runtimes.find((r) => r.runtimeId === "r_tmux")?.transport).toBe("pty");
     expect(runtimes.find((r) => r.runtimeId === "r_codex")?.transport).toBe("codex-appserver");
     expect(runtimes.find((r) => r.runtimeId === "r_acp")?.transport).toBe("acp");
+    db.close();
+  });
+
+  it("canonicalHistory bounds by since/until and paginates losslessly across same-ms ties with beforeId", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO bus_messages
+        (message_id, kind, from_name, to_name, body, provenance_json, metadata_json, created_at) VALUES
+        ('m_1','dm','worker','Earl@desk','before turn','{}','{}',900),
+        ('m_2','dm','worker','Earl@desk','in turn first','{}','{}',1000),
+        ('m_3','dm','Earl@desk','worker','in turn tie a','{}','{}',1000),
+        ('m_4','dm','Earl@desk','worker','in turn tie b','{}','{}',1000),
+        ('m_5','dm','worker','Earl@desk','delayed auto reply','{}','{"auto_reply":true}',1050),
+        ('m_6','dm','worker','Earl@desk','after turn','{}','{}',1200)`,
+    ], "write");
+
+    const page1 = await canonicalHistory(db, {
+      caller: "worker",
+      with: "Earl@desk",
+      since: 1000,
+      until: 1100,
+      limit: 2,
+    });
+    expect(page1.map((r) => r.messageId)).toEqual(["m_4", "m_5"]);
+    expect(page1[1]?.autoReply).toBe(true);
+
+    const page2 = await canonicalHistory(db, {
+      caller: "worker",
+      with: "Earl@desk",
+      since: 1000,
+      until: 1100,
+      limit: 2,
+      before: page1[0]!.when,
+      beforeId: page1[0]!.messageId,
+    });
+    expect(page2.map((r) => r.messageId)).toEqual(["m_2", "m_3"]);
     db.close();
   });
 });

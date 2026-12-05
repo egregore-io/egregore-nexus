@@ -81,9 +81,11 @@ pub use initial_prompts::{
 pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
 pub use metadata::{
-    agent_acl_audit_with_event, json_merge_patch, AgentMetadataWriter, EntityMetadataRow,
-    Metadata, MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS, AGENT_ACL_AUDIT_METADATA_KEY,
-    AGENT_ROLE_METADATA_KEY,
+    agent_acl_audit_with_event, json_merge_patch, message_metadata_is_auto_reply,
+    parse_agent_auto_reply, resolve_agent_auto_reply, try_resolve_agent_auto_reply,
+    AgentMetadataWriter, EntityMetadataRow, Metadata, MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS,
+    AGENT_ACL_AUDIT_METADATA_KEY, AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY,
+    MESSAGE_AUTO_REPLY_METADATA_KEY,
 };
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
 pub use notifications::Notifications;

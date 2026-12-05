@@ -244,6 +244,15 @@ impl AppState {
             hub_guard.revoke_now().await;
             return Err(error);
         }
+        if let Some(auto_reply) = req.auto_reply {
+            if let Err(error) = self
+                .persist_launch_auto_reply(&identity.agent_id, identity.name.as_deref(), auto_reply)
+                .await
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+        }
 
         // Establish the resurrection capsule before opening the adapter. A successful ACP
         // session/new reports its native session id from `open_session_for`, whose identity port

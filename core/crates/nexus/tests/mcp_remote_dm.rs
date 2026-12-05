@@ -858,6 +858,7 @@ async fn run_gateway_post_and_reply_forward(identity: nexus_contracts::RegisterR
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         })
         .await
         .unwrap();
@@ -980,6 +981,7 @@ async fn run_gateway_503_and_daemon_fallback(identity: nexus_contracts::Register
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1149,6 +1151,7 @@ fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() 
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .await
             .unwrap();
@@ -1174,6 +1177,7 @@ fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() 
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .await
             .unwrap();
@@ -1189,6 +1193,7 @@ fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() 
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .await
             .unwrap();
@@ -1536,6 +1541,7 @@ fn store_client_implicit_reply_obeys_reply_contexts_over_newer_queue_messages() 
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await

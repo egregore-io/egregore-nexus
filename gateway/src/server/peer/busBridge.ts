@@ -635,6 +635,7 @@ export class PeerBusBridge {
           summary: effectiveRequest.summary,
           body: effectiveRequest.body,
           createdAt: existing.createdAt,
+          autoReply: request.autoReply,
         });
         return { messageId: existing.localMessageId };
       }
@@ -796,6 +797,7 @@ export class PeerBusBridge {
         summary: effectiveRequest.summary,
         body: effectiveRequest.body,
         createdAt: bound.createdAt,
+        autoReply: request.autoReply,
       });
       return { messageId: bound.localMessageId };
     }
@@ -848,6 +850,7 @@ export class PeerBusBridge {
         body: effectiveRequest.body,
         mention: effectiveRequest.mention ?? [],
         createdAt,
+        ...(request.autoReply ? { autoReply: true } : {}),
       },
     });
     const confirmedRemoteId =
@@ -875,6 +878,7 @@ export class PeerBusBridge {
       summary: effectiveRequest.summary,
       body: effectiveRequest.body,
       createdAt,
+      autoReply: request.autoReply,
     });
     this.seenOutboundDm.set(bound.localMessageId, bound.localMessageId);
     const inserted = await commitPeerDmDeliveryReceipt(db, {
@@ -1042,6 +1046,7 @@ export class PeerBusBridge {
     summary?: string;
     body: string;
     createdAt: number;
+    autoReply?: boolean;
   }): CanonicalGatewayMessage {
     return {
       messageId: input.localMessageId,
@@ -1066,6 +1071,7 @@ export class PeerBusBridge {
         },
       },
       createdAt: input.createdAt,
+      ...(input.autoReply ? { autoReply: true } : {}),
     };
   }
 
@@ -1084,6 +1090,7 @@ export class PeerBusBridge {
       summary?: string;
       body: string;
       createdAt: number;
+      autoReply?: boolean;
     },
   ): Promise<void> {
     const existingRow = await db.execute({
@@ -1128,6 +1135,7 @@ export class PeerBusBridge {
     summary?: string;
     body: string;
     mention?: string[];
+    autoReply?: boolean;
   }): Promise<void> {
     const cleanThread = input.threadName.trim();
     if (!cleanThread) return;
@@ -1174,7 +1182,12 @@ export class PeerBusBridge {
       );
     }
 
-    const committedPeerTargets = extractPeerTargets(parseJsonValue(committedRow.metadata_json));
+    const committedMetadata = parseJsonValue(committedRow.metadata_json);
+    const committedPeerTargets = extractPeerTargets(committedMetadata);
+    const committedAutoReply =
+      input.autoReply === true ||
+      asPlainObject(committedMetadata)?.auto_reply === true ||
+      asPlainObject(committedMetadata)?.autoReply === true;
 
     const createdAt = this.now();
     const fromName =
@@ -1300,6 +1313,7 @@ export class PeerBusBridge {
           mention: input.mention ?? [],
           createdAt,
           messageId: input.messageId,
+          ...(committedAutoReply ? { autoReply: true } : {}),
         })
         .catch((error: unknown) => {
           if (error instanceof PeerLinkError) {
@@ -1630,6 +1644,7 @@ export class PeerBusBridge {
         body: typeof params.body === "string" ? params.body : "",
         mention: stringArray(params.mention),
         remoteMessageId: optionalString(params.messageId),
+        autoReply: params.autoReply === true,
       },
       ctx,
     );
@@ -1665,6 +1680,7 @@ export class PeerBusBridge {
         mention: stringArray(params.mention),
         createdAt: optionalNumber(params.createdAt) ?? this.now(),
         remoteMessageId: optionalString(params.messageId),
+        autoReply: params.autoReply === true,
       },
       ctx,
     );
@@ -1706,6 +1722,7 @@ export class PeerBusBridge {
             mention: stringArray(p.mention),
             createdAt: optionalNumber(p.createdAt) ?? this.now(),
             remoteMessageId: optionalString(p.messageId),
+            autoReply: p.autoReply === true,
           },
           ctx,
         );
@@ -1835,6 +1852,7 @@ export class PeerBusBridge {
       body: string;
       mention: string[];
       remoteMessageId?: string;
+      autoReply?: boolean;
     },
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
@@ -1921,6 +1939,7 @@ export class PeerBusBridge {
           ...(input.summary !== undefined ? { summary: input.summary } : {}),
           body: input.body,
           ...(input.mention.length > 0 ? { mention: input.mention } : {}),
+          ...(input.autoReply ? { autoReply: true } : {}),
           metadata: {
             peer: {
               originNode,
@@ -1967,6 +1986,7 @@ export class PeerBusBridge {
       mention: string[];
       createdAt: number;
       remoteMessageId?: string;
+      autoReply?: boolean;
     },
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
@@ -2071,6 +2091,7 @@ export class PeerBusBridge {
               ...(input.summary !== undefined ? { summary: input.summary } : {}),
               body: input.body,
               ...(input.mention.length > 0 ? { mention: input.mention } : {}),
+              ...(input.autoReply ? { autoReply: true } : {}),
               metadata: {
                 peer: {
                   originNode,
@@ -2128,6 +2149,7 @@ export class PeerBusBridge {
             },
           },
           createdAt: input.createdAt,
+          ...(input.autoReply ? { autoReply: true } : {}),
         },
         this.changeBus,
       );

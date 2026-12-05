@@ -22,8 +22,8 @@ use crate::batch::{ConsumeRequest, NexusBatch};
 use crate::enums::Kind;
 use crate::events::WsEvent;
 use crate::harness::HarnessId;
-pub use crate::hook_ports::MessageHookPort;
-use crate::ids::{AgentId, MessageId, SessionId};
+pub use crate::hook_ports::{AutoReplyHookPort, MessageHookPort};
+use crate::ids::{AgentId, MessageId, SessionId, ThreadId};
 use crate::notify::{NotifyRequest, NotifyResponse, NotifySendRequest};
 use crate::prompt::SteerResponse;
 use crate::register::{
@@ -513,6 +513,30 @@ pub trait BusPort: Send + Sync {
         }
         self.send(caller, req).await
     }
+    /// Send with an optional immutable `expected_thread_id` fence and optional verified
+    /// `sender_kind` override for session-less trusted ingress callers.
+    async fn send_with_expected_thread_id_and_kind(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        expected_thread_id: Option<String>,
+        sender_kind: Option<Kind>,
+    ) -> PortResult<Ack> {
+        match (expected_thread_id, sender_kind) {
+            (None, None) => self.send(caller, req).await,
+            (Some(thread_id), None) => {
+                self.send_with_expected_thread_id(caller, req, Some(thread_id))
+                    .await
+            }
+            (None, Some(kind)) => self.send_with_kind(caller, req, kind).await,
+            (Some(_), Some(_)) => Err(ContractError {
+                code: crate::codes::METHOD_NOT_FOUND,
+                message:
+                    "conditional expectedThreadId with explicit kind is not supported by this bus"
+                        .into(),
+            }),
+        }
+    }
     /// Trusted internal-origin variant used by notification transports whose synthetic caller has
     /// no durable session row. Ordinary client sends must use [`Self::send`]; the default keeps
     /// test doubles and non-overriding ports source-compatible.
@@ -719,6 +743,92 @@ pub enum BusyInputBehavior {
     NativeComposerQueue,
     /// Use the harness's non-cancelling native steering protocol for the active turn.
     NativeSteer,
+}
+
+/// Authoritative terminal outcome of a bus-triggered agent turn (`T-954`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusTurnOutcome {
+    /// Turn reached a genuine non-cancelled completion (`EndTurn` / quiescence).
+    Completed,
+    /// Turn was cancelled locally or natively (`StopReason::Cancelled` / `TurnEnd::Cancelled`).
+    Cancelled,
+    /// Turn failed or timed out before clean completion.
+    Failed,
+}
+
+/// Monotonic per-attempt token identifying one bus-triggered agent turn (`T-954`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BusTurnToken(pub u64);
+
+impl BusTurnToken {
+    /// Allocate a process-unique monotonic turn token.
+    pub fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Captured completion record for a single bus-triggered ACP turn (`T-954`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletedBusTurn {
+    pub turn_token: BusTurnToken,
+    pub session_id: SessionId,
+    pub batch: NexusBatch,
+    pub final_text: String,
+    pub outcome: BusTurnOutcome,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
+}
+
+/// Target of a committed local explicit (non-auto-reply) bus send (`T-954`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExplicitSendTarget {
+    LocalDm {
+        recipient_agent_id: Option<AgentId>,
+        recipient_name: String,
+    },
+    Thread {
+        thread_id: ThreadId,
+    },
+}
+
+/// Authoritative record of a committed non-auto-reply bus send (`T-954`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedExplicitSend {
+    pub sender_session: SessionId,
+    pub sender_agent_id: Option<AgentId>,
+    pub target: ExplicitSendTarget,
+    pub created_at_ms: i64,
+}
+
+/// Synchronous observer notified right after a non-auto-reply local DM or thread message commits
+/// in `Bus` (`T-954`).
+pub trait ExplicitSendObserver: Send + Sync {
+    fn on_explicit_send(&self, send: &CommittedExplicitSend);
+}
+
+/// Daemon observer notified when a bus-triggered headless turn completes successfully (`T-954`).
+#[async_trait]
+pub trait BusTurnCompletionObserver: Send + Sync {
+    /// Called immediately before a bus-triggered turn is injected/settled, while the triggering
+    /// `messages` rows are still present prior to split-authority settlement pruning.
+    async fn on_bus_turn_started(
+        &self,
+        _turn_token: BusTurnToken,
+        _session_id: &SessionId,
+        _batch: &NexusBatch,
+    ) {
+    }
+
+    /// Called synchronously once the enrolled turn attempt actually owns the session's native
+    /// execution lock (and before any explicit sends during the turn can be attributed to it).
+    fn on_bus_turn_activated(&self, _session_id: &SessionId, _turn_token: BusTurnToken) {}
+
+    async fn on_bus_turn_completed(&self, completed: CompletedBusTurn);
+
+    /// Called synchronously if an observed bus-triggered turn aborts/drops before
+    /// `on_bus_turn_completed` can run.
+    fn on_bus_turn_aborted(&self, _session_id: &SessionId, _turn_token: BusTurnToken) {}
 }
 
 /// Drives ACP `session/prompt` and relays `session/update` (backend §2.3). Implemented by `nexus-agent`.

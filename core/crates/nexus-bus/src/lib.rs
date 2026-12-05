@@ -358,6 +358,7 @@ mod tests {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -385,6 +386,7 @@ mod tests {
                         mention: vec![],
                         metadata: None,
                         idempotency_key: None,
+                        auto_reply: false,
                     },
                 )
                 .await
@@ -411,6 +413,7 @@ mod tests {
             mention: vec![],
             metadata: None,
             idempotency_key: Some("web:dm:ben:client-1".into()),
+            auto_reply: false,
         };
         let first = bus
             .send(&caller("erin", "s_erin"), req.clone())
@@ -445,6 +448,7 @@ mod tests {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         let first = bus
             .send(&caller("erin", "s_erin"), req.clone())
@@ -480,6 +484,7 @@ mod tests {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         let first = bus
             .send(&caller("erin", "s_erin"), req.clone())
@@ -509,6 +514,7 @@ mod tests {
             mention: vec![],
             metadata: None,
             idempotency_key: Some("web:dm:ben:first".into()),
+            auto_reply: false,
         };
         let mut second = first.clone();
         second.idempotency_key = Some("web:dm:ben:second".into());
@@ -540,6 +546,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -634,6 +641,7 @@ mod tests {
                     mention: vec!["dylan".into()],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -710,6 +718,7 @@ mod tests {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -776,6 +785,7 @@ mod tests {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -851,6 +861,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -900,6 +911,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1048,6 +1060,7 @@ mod tests {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -1077,6 +1090,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1106,6 +1120,7 @@ mod tests {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -1134,6 +1149,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1151,6 +1167,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1183,6 +1200,7 @@ mod tests {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 },
             )
             .await
@@ -1222,6 +1240,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1251,6 +1270,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1266,6 +1286,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1325,6 +1346,7 @@ mod tests {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

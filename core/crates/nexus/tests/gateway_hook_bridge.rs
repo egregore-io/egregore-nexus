@@ -53,7 +53,9 @@ fn response(request: &HookEvaluationRequest) -> HookEvaluationResponse {
                 executed_by: Vec::new(),
             })
         }
-        HookEvaluationRequest::AfterReceipt(_) => unreachable!(),
+        HookEvaluationRequest::AfterReceipt(_) | HookEvaluationRequest::BeforeAutoReply(_) => {
+            unreachable!()
+        }
     }
 }
 
@@ -83,7 +85,9 @@ async fn concurrent_evaluations_complete_by_correlation_not_arrival_order() {
     let second = second.await.expect("second task").expect("second result");
     let ids = [first, second].map(|result| match result {
         HookEvaluationResponse::BeforeSend(result) => result.evaluation_id,
-        HookEvaluationResponse::AfterReceipt(_) => unreachable!(),
+        HookEvaluationResponse::AfterReceipt(_) | HookEvaluationResponse::BeforeAutoReply(_) => {
+            unreachable!()
+        }
     });
     assert_eq!(ids, ["he_first", "he_second"]);
     assert_eq!(bridge.pending_count(), 0);
@@ -214,7 +218,9 @@ async fn optional_gateway_mode_bypasses_absence_but_required_mode_fails_typed() 
         GatewayMessageHookPort::new(None, HookGatewayMode::Optional, Duration::from_millis(20));
     let request = match request("he_optional") {
         HookEvaluationRequest::BeforeSend(request) => request,
-        HookEvaluationRequest::AfterReceipt(_) => unreachable!(),
+        HookEvaluationRequest::AfterReceipt(_) | HookEvaluationRequest::BeforeAutoReply(_) => {
+            unreachable!()
+        }
     };
     let result = optional.before_send(request.clone()).await.unwrap();
     assert_eq!(result.evaluation_id, "he_optional");

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::enums::Tier;
+use crate::enums::{AutoReplyMode, Tier};
 use crate::harness::HarnessId;
 use crate::ids::{AgentId, MessageId, SessionId};
 
@@ -76,6 +76,10 @@ pub struct SpawnRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Optional per-agent automatic reply setting persisted at launch (`off` | `humans` | `all`).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reply: Option<AutoReplyMode>,
 }
 
 impl SpawnRequest {

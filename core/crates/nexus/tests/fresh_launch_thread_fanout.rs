@@ -143,6 +143,7 @@ async fn fresh_codex_launch_receives_thread_fanout_without_self_register_or_bus_
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

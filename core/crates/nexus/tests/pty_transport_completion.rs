@@ -332,6 +332,7 @@ async fn inject_turn_sends_the_rendered_batch_to_the_bound_harness() {
             topic: None,
             body: "verify this".into(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId("m_pty".into())],

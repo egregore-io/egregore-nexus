@@ -2009,6 +2009,7 @@ export async function commitPeerDmDeliveryReceipt(
       body: string;
       provenance: Record<string, unknown>;
       createdAt: number;
+      autoReply?: boolean;
     };
   },
 ): Promise<"inserted" | "duplicate"> {
@@ -2017,8 +2018,8 @@ export async function commitPeerDmDeliveryReceipt(
     const insertRes = await tx.execute({
       sql: `INSERT OR IGNORE INTO bus_messages
             (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-             thread_id, topic, summary, body, provenance_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+             thread_id, topic, summary, body, provenance_json, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
       args: [
         input.message.messageId,
         input.message.kind,
@@ -2029,6 +2030,7 @@ export async function commitPeerDmDeliveryReceipt(
         input.message.summary ?? null,
         input.message.body,
         JSON.stringify(input.message.provenance),
+        input.message.autoReply ? JSON.stringify({ auto_reply: true }) : "{}",
         input.message.createdAt,
       ],
     });

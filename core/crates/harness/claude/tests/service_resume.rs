@@ -96,6 +96,7 @@ fn one_dm_batch() -> NexusBatch {
         topic: None,
         body: "ping after restart".into(),
         truncated: false,
+        auto_reply: false,
     };
     NexusBatch {
         counts: BatchCounts {

@@ -36,6 +36,7 @@ const textStart = (
   createdAt: number,
   kind?: string,
   cursor?: { createdAt: number; rowid: number },
+  autoReply?: boolean,
 ): BaseEvent =>
   ({
     type: EventType.TEXT_MESSAGE_START,
@@ -44,6 +45,7 @@ const textStart = (
     name,
     createdAt,
     ...(kind ? { kind } : {}),
+    ...(autoReply ? { autoReply: true } : {}),
     ...(cursor ? { cursor } : {}),
   }) as BaseEvent;
 const userStart = (
@@ -51,6 +53,7 @@ const userStart = (
   createdAt: number,
   kind?: string,
   cursor?: { createdAt: number; rowid: number },
+  autoReply?: boolean,
 ): BaseEvent =>
   ({
     type: EventType.TEXT_MESSAGE_START,
@@ -58,6 +61,7 @@ const userStart = (
     role: "user",
     createdAt,
     ...(kind ? { kind } : {}),
+    ...(autoReply ? { autoReply: true } : {}),
     ...(cursor ? { cursor } : {}),
   }) as BaseEvent;
 const textContent = (messageId: string, delta: string): BaseEvent =>
@@ -82,8 +86,9 @@ export function messageToAguiEvents(msg: Message, selfName?: string): BaseEvent[
       ? (provenance as Record<string, unknown>).kind
       : undefined;
   const authorKind = typeof kind === "string" ? kind : undefined;
+  const autoReply = msg.autoReply === true;
   const start = isSelf
-    ? userStart(msg.id, msg.createdAt, authorKind, cursor)
-    : textStart(msg.id, msg.from, msg.createdAt, authorKind, cursor);
+    ? userStart(msg.id, msg.createdAt, authorKind, cursor, autoReply)
+    : textStart(msg.id, msg.from, msg.createdAt, authorKind, cursor, autoReply);
   return [start, textContent(msg.id, msg.body), textEnd(msg.id)];
 }

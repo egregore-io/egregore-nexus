@@ -349,9 +349,10 @@ fn route_request_for_prompt_attempt_boxed<'a>(
     caller: Option<Caller>,
     request: Request,
     attempt: Option<&'a PromptAttempt>,
+    sender_kind: Option<nexus_contracts::Kind>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nexus_contracts::Response> + Send + 'a>> {
-    Box::pin(routing::route_request_for_prompt_attempt(
-        state, caller, request, attempt,
+    Box::pin(routing::route_request_with_sender_kind(
+        state, caller, request, attempt, sender_kind,
     ))
 }
 
@@ -1206,10 +1207,11 @@ async fn execute_rpc(
     {
         clamp_inbox_consume_timeout(&mut params);
     }
-    let caller = if command_requires_caller(row.kind.as_str()) {
-        Some(resolve_command_caller(state, &row).await?)
+    let (caller, sender_kind) = if command_requires_caller(row.kind.as_str()) {
+        let (caller, kind) = resolve_command_caller_with_kind(state, &row).await?;
+        (Some(caller), kind)
     } else {
-        None
+        (None, None)
     };
     if row.kind == command_kinds::notification::SEND {
         let caller = caller.as_ref().ok_or_else(|| ContractError {
@@ -1278,6 +1280,7 @@ async fn execute_rpc(
             params: Some(params),
         },
         attempt,
+        sender_kind,
     )
     .await;
     if let Some(error) = response.error {
@@ -1902,85 +1905,119 @@ fn command_requires_caller(kind: &str) -> bool {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn resolve_command_caller(
     state: &AppState,
     row: &CommandIntentRow,
 ) -> Result<Caller, ContractError> {
+    resolve_command_caller_with_kind(state, row)
+        .await
+        .map(|(caller, _)| caller)
+}
+
+async fn resolve_command_caller_with_kind(
+    state: &AppState,
+    row: &CommandIntentRow,
+) -> Result<(Caller, Option<Kind>), ContractError> {
     if is_local_operator(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: nexus_contracts::SessionId(
-                row.caller_session_id
-                    .clone()
-                    .unwrap_or_else(|| LOCAL_OPERATOR_SESSION_ID.to_string()),
-            ),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: nexus_contracts::Tier::Admin,
-            locality: Default::default(),
-            access: None,
-            principal_id: None,
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: nexus_contracts::SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .unwrap_or_else(|| LOCAL_OPERATOR_SESSION_ID.to_string()),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: nexus_contracts::Tier::Admin,
+                locality: Default::default(),
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::Human),
+        ));
     }
 
     if is_verified_source_push(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId(format!("source:{}", row.caller_name)),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Default::default(),
-            access: None,
-            principal_id: None,
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(format!("source:{}", row.caller_name)),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Default::default(),
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::Notification),
+        ));
     }
 
     if is_gateway_transport_external_principal(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId(
-                row.caller_session_id
-                    .clone()
-                    .expect("verified transport caller has a session id"),
-            ),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Locality::External,
-            access: Some("guest".into()),
-            principal_id: row.caller_principal_id.clone(),
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .expect("verified transport caller has a session id"),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::External,
+                access: Some("guest".into()),
+                principal_id: row.caller_principal_id.clone(),
+            },
+            Some(Kind::Human),
+        ));
     }
 
     if is_gateway_delegated_peer_principal(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId(
-                row.caller_session_id
-                    .clone()
-                    .expect("verified peer caller has a session id"),
-            ),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Locality::Trusted,
-            access: Some("peer".into()),
-            principal_id: row.caller_principal_id.clone(),
-        });
+        let (_, kind) = row
+            .caller_kind
+            .as_deref()
+            .and_then(entity_kind::parse)
+            .ok_or_else(|| {
+                unauthorized_command_caller(
+                    "delegated peer command caller requires a verified entity kind",
+                )
+            })?;
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .expect("verified peer caller has a session id"),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Trusted,
+                access: Some("peer".into()),
+                principal_id: row.caller_principal_id.clone(),
+            },
+            Some(kind),
+        ));
     }
 
     if is_gateway_local_bus_bridge_principal(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId("local-bus-cli".into()),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Locality::Local,
-            access: None,
-            principal_id: None,
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId("local-bus-cli".into()),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::Human),
+        ));
     }
 
     // A human command accepted under the previous daemon boot owns the exact caller snapshot
@@ -1988,7 +2025,7 @@ async fn resolve_command_caller(
     // session before the new worker drains that command; the new registration must not replace
     // or invalidate the already-accepted authority.
     if let Some(caller) = resolve_restart_validated_human_caller(state, row).await? {
-        return Ok(caller);
+        return Ok((caller, Some(Kind::Human)));
     }
 
     let sessions = Sessions::new(&state.store);
@@ -2078,7 +2115,7 @@ async fn resolve_command_caller(
             .await;
     }
 
-    Ok(caller)
+    Ok((caller, None))
 }
 
 async fn resolve_restart_validated_human_caller(

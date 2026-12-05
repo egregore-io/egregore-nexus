@@ -676,6 +676,16 @@ pub(crate) async fn route_request_for_prompt_attempt(
     req: Request,
     attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
 ) -> Response {
+    route_request_with_sender_kind(state, caller, req, attempt, None).await
+}
+
+pub(crate) async fn route_request_with_sender_kind(
+    state: &AppState,
+    caller: Option<Caller>,
+    req: Request,
+    attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+    sender_kind: Option<nexus_contracts::Kind>,
+) -> Response {
     let id = req.id.clone();
     // Launch can descend through cold revival into native process setup. Do not stack
     // that path beneath the large general registry's poll frame. Both handlers remain
@@ -686,7 +696,16 @@ pub(crate) async fn route_request_for_prompt_attempt(
         "prompt" => Box::pin(route_prompt(state, &caller, &req, attempt)).await,
         "steer" => Box::pin(route_steer(state, &caller, &req, attempt)).await,
         "interrupt" => Box::pin(route_interrupt(state, &caller, &req)).await,
-        _ => Box::pin(route_request_inner(state, &caller, &req, attempt)).await,
+        _ => {
+            Box::pin(route_request_inner(
+                state,
+                &caller,
+                &req,
+                attempt,
+                sender_kind,
+            ))
+            .await
+        }
     };
     match result {
         Ok(resp_value) => ok(id, resp_value),
@@ -1178,6 +1197,7 @@ async fn route_request_inner(
     caller: &Option<Caller>,
     req: &Request,
     _attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+    sender_kind: Option<nexus_contracts::Kind>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
     match req.method.as_str() {
@@ -1456,7 +1476,12 @@ async fn route_request_inner(
             }
             let out = state
                 .bus
-                .send_with_expected_thread_id(c, r, expected_thread_id.clone())
+                .send_with_expected_thread_id_and_kind(
+                    c,
+                    r,
+                    expected_thread_id.clone(),
+                    sender_kind,
+                )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             if let Some((name, agent_id)) = dm_target {

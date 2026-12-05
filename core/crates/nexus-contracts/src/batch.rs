@@ -38,6 +38,9 @@ pub struct BatchMessage {
     pub body: String,
     /// True when the body was truncated to the preview budget.
     pub truncated: bool,
+    /// True when the message was emitted by the daemon auto-reply engine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reply: bool,
 }
 
 /// `consume` (drain-once) request — the held-receive window for one drain.

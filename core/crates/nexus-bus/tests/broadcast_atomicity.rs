@@ -248,6 +248,7 @@ async fn reply_broadcast_owns_its_transaction_and_fails_loud_inside_a_foreign_on
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await
@@ -264,6 +265,7 @@ async fn reply_broadcast_owns_its_transaction_and_fails_loud_inside_a_foreign_on
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await;
@@ -284,6 +286,7 @@ async fn reply_broadcast_owns_its_transaction_and_fails_loud_inside_a_foreign_on
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -362,6 +365,7 @@ async fn fanout_statement_failure_rolls_back_message_fts_and_every_recipient_bef
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("atomic-failure-1".into()),
+                auto_reply: false,
             },
         )
         .await;
@@ -411,6 +415,7 @@ async fn large_quoted_unicode_body_is_bound_once_and_round_trips_through_fts() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("parameterized-large-body".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -481,6 +486,7 @@ async fn recipient_bells_run_in_parallel_and_one_failure_does_not_reject_durable
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("parallel-bells-1".into()),
+                auto_reply: false,
             },
         ),
     )

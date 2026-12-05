@@ -286,6 +286,7 @@ async fn human_thread_and_dm_projections_never_claim_an_agent_identity() {
             mention: Vec::new(),
             metadata: None,
             idempotency_key: Some("human:dm".into()),
+            auto_reply: false,
         },
     )
     .await
@@ -301,6 +302,7 @@ async fn human_thread_and_dm_projections_never_claim_an_agent_identity() {
             mention: Vec::new(),
             metadata: None,
             idempotency_key: Some("human:thread".into()),
+            auto_reply: false,
         },
     )
     .await
@@ -373,6 +375,7 @@ async fn thread_fanout_is_daemon_resolved_but_projects_one_message_fact() {
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("thread:one".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -418,6 +421,7 @@ async fn terminal_delivery_projection_is_stable_and_failed_mutation_emits_nothin
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("invalid".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -434,6 +438,7 @@ async fn terminal_delivery_projection_is_stable_and_failed_mutation_emits_nothin
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("settle".into()),
+                auto_reply: false,
             },
         )
         .await

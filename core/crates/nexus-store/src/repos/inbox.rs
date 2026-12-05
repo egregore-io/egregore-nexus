@@ -338,7 +338,8 @@ impl<'a> Inbox<'a> {
             .query(
                 &format!(
                     "SELECT f.in_flight_id, m.message_id, m.from_name, m.kind, m.thread_id, m.topic, \
-                 m.summary, m.body, m.provenance, m.project, m.created_at, f.delivery_timing \
+                 m.summary, m.body, m.provenance, m.project, m.created_at, f.delivery_timing, \
+                 m.metadata_json \
                  FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
                  WHERE ((f.recipient_session = ?1 AND EXISTS ( \
                    SELECT 1 FROM sessions s WHERE s.session_id = ?1 \
@@ -355,7 +356,7 @@ impl<'a> Inbox<'a> {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
             let in_flight_id = crate::repos::sessions::get_text(&row, 0)?;
-            let msg = Messages::row_to_message_joined(&row)?;
+            let msg = Messages::row_to_message_joined_with_metadata(&row, Some(12))?;
             let timing_wire = crate::repos::sessions::get_text(&row, 11)?;
             let timing = DeliveryTiming::from_str(&timing_wire).ok_or_else(|| {
                 NexusError::Store(format!(
@@ -1533,14 +1534,15 @@ impl<'a> Inbox<'a> {
                     let mut rows = txn.query(
                         "SELECT f.in_flight_id, m.message_id, m.from_name, m.kind, m.thread_id,
                          m.topic, m.summary, m.body, m.provenance, m.project, m.created_at,
-                         f.delivery_timing, f.recipient_agent_id, f.recipient_session, f.attempt_count
+                         f.delivery_timing, f.recipient_agent_id, f.recipient_session, f.attempt_count,
+                         m.metadata_json
                          FROM in_flight f JOIN messages m ON m.message_id = f.message_id
                          WHERE f.in_flight_id = ?1 AND f.state = 'error' AND f.error_code IS NOT 'delivery_outcome_unknown'",
                         params![id.clone()],
                     ).await?;
                     let row = rows.next().await.map_err(store_err)?
                         .ok_or_else(|| NexusError::Store(format!("missing requeue payload for {id}")))?;
-                    let message = Messages::row_to_message_joined(&row)?;
+                    let message = Messages::row_to_message_joined_with_metadata(&row, Some(15))?;
                     let timing_wire = get_text(&row, 11)?;
                     let timing = DeliveryTiming::from_str(&timing_wire).ok_or_else(||
                         NexusError::Store(format!("invalid in_flight delivery_timing value {timing_wire:?}")))?;

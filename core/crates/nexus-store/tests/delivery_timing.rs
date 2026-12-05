@@ -26,6 +26,7 @@ fn message(id: &str) -> Message {
             stamp: None,
         },
         created_at: 1,
+        auto_reply: false,
     }
 }
 

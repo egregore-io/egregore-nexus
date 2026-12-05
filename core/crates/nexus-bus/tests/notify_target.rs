@@ -79,6 +79,7 @@ async fn positional_dm_target_accepts_a_stable_agent_id_without_a_name() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("id-only-delivery".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -144,6 +145,7 @@ async fn named_agent_dm_resolves_the_alias_then_routes_by_stable_agent_id() {
             mention: vec![],
             metadata: None,
             idempotency_key: Some("alias-to-id".into()),
+            auto_reply: false,
         },
     )
     .await

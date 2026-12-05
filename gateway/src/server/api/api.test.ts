@@ -3159,4 +3159,71 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
 
     canonicalDb.close();
   });
+
+  it("POST /api/v1/messages pins expectedThreadId against canonicalDb projection and forwards it on matching active threads", async () => {
+    const canonicalDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(canonicalDb);
+    await canonicalDb.execute({
+      sql: "INSERT INTO threads (thread_id, name, created_at, updated_at) VALUES (?, ?, 1, 1)",
+      args: ["th_new_2", "ops"],
+    });
+    const sent: Array<Record<string, unknown>> = [];
+    const testDeps: ApiDeps = {
+      ...deps(),
+      canonicalDb: () => canonicalDb,
+      messagePost: {
+        async send(sendReq) {
+          sent.push(sendReq as unknown as Record<string, unknown>);
+          return { messageId: "m_pinned_1" };
+        },
+      },
+    };
+
+    const nonPost = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/messages",
+        body: { to: { verb: "dm", name: "earl" }, body: "hi", expectedThreadId: "th_new_2" },
+      }),
+      testDeps,
+    );
+    expect(nonPost).toMatchObject({ status: 400, body: { error: { code: "bad_request" } } });
+
+    const stale = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/messages",
+        body: { to: { verb: "post", thread: "ops" }, body: "stale reply", expectedThreadId: "th_old_1" },
+      }),
+      testDeps,
+    );
+    expect(stale).toMatchObject({
+      status: 409,
+      body: { error: { code: "thread_identity_mismatch" } },
+    });
+    expect(sent).toHaveLength(0);
+
+    const okRes = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/messages",
+        body: {
+          to: { verb: "post", thread: "ops" },
+          body: "pinned reply",
+          expectedThreadId: "th_new_2",
+          autoReply: true,
+        },
+      }),
+      testDeps,
+    );
+    expect(okRes).toMatchObject({ status: 201, body: { messageId: "m_pinned_1" } });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      to: { verb: "post", thread: "ops" },
+      expectedThreadId: "th_new_2",
+      autoReply: true,
+    });
+
+    canonicalDb.close();
+  });
 });

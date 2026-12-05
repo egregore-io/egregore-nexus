@@ -156,6 +156,7 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 identity_policy: None, cwd: Some(cwd), project: Some("default".into()),
                 role: None, initial_prompt: explicit, resume: is_resume.then(|| "fake-thread".into()), harness_args: vec![],
                 headless: false, backend: Some("pty".into()),
+                auto_reply: None,
             }, "default", "codex", None).await
         });
         if is_resume || case == "empty" {
@@ -723,6 +724,7 @@ fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule(
                 harness_args: Vec::new(),
                 headless: false,
                 backend: Some("pty".into()),
+                auto_reply: None,
             },
             "default",
             "codex",
@@ -859,6 +861,7 @@ fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule(
                     harness_args: vec![],
                     headless: false,
                     backend: Some("pty".into()),
+                    auto_reply: None,
                 },
                 "default",
                 "codex",

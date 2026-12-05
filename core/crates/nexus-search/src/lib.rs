@@ -127,6 +127,7 @@ mod tests {
                 stamp: None,
             },
             created_at: at,
+            auto_reply: false,
         };
         Messages::new(store).insert(&msg).await.unwrap();
         // `to_name` is not set by Messages::insert for DMs derived from Message (no `to`), so set it
@@ -169,6 +170,7 @@ mod tests {
                 stamp: None,
             },
             created_at: at,
+            auto_reply: false,
         };
         Messages::new(store).insert(&msg).await.unwrap();
     }

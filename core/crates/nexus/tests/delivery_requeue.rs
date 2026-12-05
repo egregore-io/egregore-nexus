@@ -145,6 +145,7 @@ async fn terminal_delivery_retries_only_after_explicit_admin_requeue() {
                 stamp: None,
             },
             created_at: now(),
+            auto_reply: false,
         })
         .await
         .unwrap();

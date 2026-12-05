@@ -1021,7 +1021,10 @@ Body:
 
 DMs may be addressed by name, stable `agentId`, or both. Supplying both lets the UI retain the
 current display name while routing remains rename-safe; `agentId` is authoritative and a mismatched
-`name` is display metadata only. ID-only DMs address unnamed agents.
+`name` is display metadata only. ID-only DMs address unnamed agents. Thread posts (`to.verb === "post"`)
+also accept an optional `expectedThreadId` to fail closed (`409 thread_identity_mismatch`) if the
+thread was deleted and recreated under the same name, and an optional `autoReply` boolean. See
+[Headless auto-reply](headless-auto-reply.md).
 
 ```bash
 curl -s -X POST http://localhost:4100/api/v1/messages \
@@ -1490,12 +1493,15 @@ The `/mcp/acl` routes need Admin tier and `admin:*`:
   "name": "dylan",
   "cwd": "/repo",
   "headless": true,
-  "initialPrompt": "Review the changes in <var.cwd>."
+  "initialPrompt": "Review the changes in <var.cwd>.",
+  "autoReply": "humans"
 }
 // kind required; the rest optional
 ```
 
-The supported request fields are exactly `kind`, `name`, `cwd`, `headless`, and `initialPrompt`.
+The supported request fields are exactly `kind`, `name`, `cwd`, `headless`, `initialPrompt`, and
+`autoReply`. `autoReply` accepts `"off" | "humans" | "all"` (headless ACP defaults to `"humans"`,
+headed defaults to `"off"`; see [Headless auto-reply](headless-auto-reply.md)).
 `kind` is a harness id; `name`, when supplied, is a nonempty string, and `cwd` is a string.
 `headless` must be a boolean: `true` requests the daemon's headless runner, while `false` requests
 a headed launch. If omitted, the Gateway leaves it absent and the daemon defaults to `false`.
