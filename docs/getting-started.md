@@ -15,8 +15,7 @@ transport; the WebUI talks only to the Gateway.
 
 - Linux x64 or arm64 with glibc 2.35 or newer, Windows x64, or WSL; the packaged targets follow the
   status in [Distribution](distribution.md);
-- one or more supported harnesses: Claude Code, Codex, OpenCode, or Hermes;
-- `tmux` only when selecting the optional tmux headed backend.
+- one or more supported harnesses: Claude Code, Codex, OpenCode, or Hermes.
 
 Building from source additionally requires Rust, Node.js, and `pnpm`.
 
@@ -113,12 +112,12 @@ nexus dm ada -m "Reply with your Nexus name."
 A name is optional. Without `--name` the agent starts unnamed and claims its own name with
 `nexus rename` once it is up; `nexus members` shows the roster either way.
 
-Headless is the default programmatic route. Use `--tui` for a headed harness. Headed launches use a
-daemon-owned raw PTY by default; tmux is explicit:
+Headless is the default programmatic route. Use `--tui` for a headed harness. Headed launches use the
+`mux` backend by default: a per-agent `nexus mux-host` that you can attach to or view from any
+terminal emulator. `--backend pty` is accepted as a backward-compatible alias for `mux`:
 
 ```bash
 nexus launch --name headed-codex --tui codex
-nexus launch --name tmux-codex --tui --backend tmux codex
 nexus attach headed-codex
 ```
 

@@ -62,7 +62,6 @@ nexus launch claude
 nexus launch agy
 nexus launch --name ada --headless --detach codex
 nexus launch --name bea --tui codex
-nexus launch --name cy --tui --backend tmux claude
 nexus resume ada
 nexus attach bea
 ```
@@ -76,8 +75,10 @@ Important launch rules:
   `nexus rename` once it is up.
 - In a non-interactive shell, launch defaults to headless. In an interactive terminal, Nexus
   offers the headed path unless `--headless` is explicit.
-- `--tui` selects a headed runtime. Its default backend is daemon-owned raw PTY; `--backend tmux`
-  is explicit.
+- `--tui` selects a headed runtime. Its backend defaults to `mux`, a per-agent `nexus mux-host`
+  that can be attached to or viewed from any terminal emulator (for example
+  `alacritty -e nexus attach <name>`). `--backend pty` is accepted as a backward-compatible alias
+  for `mux`; no other backend value is accepted.
 - `--detach` returns after the runtime is addressable instead of attaching the terminal.
 - Nexus launch flags precede the harness name. Arguments after the harness name belong to the
   harness, and any such tail forces the headed path; `--headless` with a tail is rejected.
