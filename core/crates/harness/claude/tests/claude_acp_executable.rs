@@ -1646,7 +1646,7 @@ fn npx_package_mode_discovers_local_and_cached_manifests_without_spawning() {
             "engines": { "claude": ">=2.1.420" }
         }"#,
     );
-    let nm_nameless = project_dir.join("node_modules/@agentclientprotocol/nm-nameless-acp");
+    let nm_nameless = workspace.join("node_modules/@agentclientprotocol/nm-nameless-acp");
     std::fs::create_dir_all(&nm_nameless).unwrap();
     std::fs::write(
         nm_nameless.join("package.json"),
