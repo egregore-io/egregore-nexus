@@ -534,9 +534,11 @@ fn visibility_cli_parses_opaque_strings_and_help_has_no_side_effects() {
         }
         let parsed = Cli::try_parse_from(["nexus", "link", "visibility", "earl-2", raw]).unwrap();
         match parsed.command {
-            crate::cli::Command::Link(LinkCmd::Visibility { node, visibility }) => {
+            crate::cli::Command::Link(LinkCmd::Visibility {
+                node, visibility, ..
+            }) => {
                 assert_eq!(node, "earl-2");
-                assert_eq!(visibility, raw);
+                assert_eq!(visibility.as_deref(), Some(raw));
             }
             _ => panic!("expected visibility"),
         }
@@ -626,7 +628,9 @@ async fn visibility_update_posts_raw_selector_and_keeps_gateway_version_error_ac
         &boot,
         LinkCmd::Visibility {
             node: "Earl-2".into(),
-            visibility: raw.into(),
+            visibility: Some(raw.into()),
+            add: vec![],
+            remove: vec![],
         },
     )
     .await
@@ -645,7 +649,9 @@ async fn visibility_update_posts_raw_selector_and_keeps_gateway_version_error_ac
         &boot,
         LinkCmd::Visibility {
             node: "earl-2".into(),
-            visibility: "old-protocol".into(),
+            visibility: Some("old-protocol".into()),
+            add: vec![],
+            remove: vec![],
         },
     )
     .await
@@ -667,4 +673,93 @@ fn link_list_and_status_keep_protocol_renewal_last_error_visible() {
     let link = json!({"node":"earl-2","status":"error","lastError":error});
     assert!(format_links_list(&json!({"links":[link.clone()]})).contains(error));
     assert!(format_link_detail(&json!({"link":link})).contains(error));
+}
+
+#[test]
+fn visibility_add_remove_parse_repeat_and_exclude_the_positional_form() {
+    let parsed = Cli::try_parse_from([
+        "nexus",
+        "link",
+        "visibility",
+        "earl",
+        "--add",
+        "alice,bob",
+        "--add",
+        "team",
+        "--remove",
+        "carol",
+    ])
+    .unwrap();
+    match parsed.command {
+        crate::cli::Command::Link(LinkCmd::Visibility {
+            node,
+            visibility,
+            add,
+            remove,
+        }) => {
+            assert_eq!(node, "earl");
+            assert_eq!(visibility, None);
+            assert_eq!(add, ["alice,bob", "team"]);
+            assert_eq!(remove, ["carol"]);
+            assert_eq!(
+                visibility_body(visibility, &add, &remove).unwrap(),
+                json!({"add":"alice,bob,team","remove":"carol"})
+            );
+        }
+        _ => panic!("expected visibility"),
+    }
+    assert_eq!(
+        visibility_body(None, &[], &["bob".into()]).unwrap(),
+        json!({"remove":"bob"})
+    );
+    for args in [
+        vec!["nexus", "link", "visibility", "earl"],
+        vec![
+            "nexus",
+            "link",
+            "visibility",
+            "earl",
+            "all",
+            "--add",
+            "alice",
+        ],
+        vec![
+            "nexus",
+            "link",
+            "visibility",
+            "earl",
+            "none",
+            "--remove",
+            "alice",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    let error = visibility_body(None, &["alice; bob".into()], &["carol bob".into()]).unwrap_err();
+    assert!(error
+        .format_message()
+        .contains("'bob' is in both --add and --remove"));
+}
+
+#[test]
+fn visibility_change_output_names_entries_setting_and_warnings() {
+    let change = json!({
+        "added":[{"kind":"agent","agentId":"a_alice","name":"alice"},{"kind":"group","group":"team"}],
+        "removed":[{"kind":"agent","agentId":"a_bob"}],
+        "unchanged":[{"kind":"selector","selector":"ghost"}],
+        "warnings":["bob is still visible via group team"]
+    });
+    let link = json!({"visibility":{"mode":"selected","agentIds":["a_alice"],"groups":["team"]}});
+    assert_eq!(
+        format_visibility_change("earl", &change, Some(&link)),
+        "Updated peer visibility for earl: added alice, group team; removed a_bob; unchanged ghost; now selected (1 agents, 1 groups)\nwarning: bob is still visible via group team"
+    );
+    assert_eq!(
+        format_visibility_change(
+            "earl",
+            &json!({"added":[],"removed":[],"unchanged":[]}),
+            Some(&json!({"visibility":{"mode":"none","agentIds":[]}}))
+        ),
+        "Updated peer visibility for earl: no change; now none"
+    );
 }

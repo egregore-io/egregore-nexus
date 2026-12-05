@@ -98,6 +98,7 @@ import {
   setPeerLinkMetadata,
   setPeerLinkStatus,
   setPeerVisibility,
+  updatePeerVisibility,
   suggestAvailableNodeAlias,
   type PeerGrantRow,
   type PeerGrantSubjectKind,
@@ -107,7 +108,10 @@ import {
   type PeerLinkRow,
   type PeerLinkSecretRecord,
 } from "./store";
-import { filterVisiblePeerAgents, resolveVisibilitySelection, InvalidVisibility } from "./visibility";
+import {
+  applyVisibilityDelta, filterVisiblePeerAgents, resolvePeerVisibilityGroup, resolveVisibilityDelta,
+  resolveVisibilitySelection, InvalidVisibility, VisibilityIsAll, type VisibilityEntry,
+} from "./visibility";
 
 import { deriveLocalNodeId, NodeIdentityUnavailableError } from "./nodeIdentity";
 
@@ -1178,6 +1182,54 @@ export class PeerLinkManager {
     await this.syncLocalRosterNow(true);
     this.notifyRosterChanged();
     return link;
+  }
+
+  /**
+   * Add to or remove from an explicit visibility list atomically. Removing from `all` is refused:
+   * the stored model has no "all except", and a snapshot would stop sharing new agents.
+   */
+  async changeVisibility(node: string, input: { add?: string; remove?: string }): Promise<{
+    link: PeerLinkRow;
+    change: { added: VisibilityEntry[]; removed: VisibilityEntry[]; unchanged: VisibilityEntry[]; warnings: string[] };
+  }> {
+    const normalized = node.trim().toLowerCase();
+    const db = await this.getDb();
+    const existing = await getPeerLink(db, normalized);
+    if (!existing) throw new PeerLinkError("not_found", "peer link not found", 404);
+    if (!isCompatibleLinkProtocol(existing.protocolVersion)) throw new PeerLinkError("link_needs_renewal", LINK_PROTOCOL_UPDATE_MESSAGE, 409);
+    const agents = await collectLocalAgentSnapshots(db);
+    let updated;
+    try {
+      const delta = await resolveVisibilityDelta(input.add, input.remove, agents);
+      updated = await updatePeerVisibility(db, normalized, current => applyVisibilityDelta(current, delta, normalized), this.now());
+    } catch (error) {
+      if (error instanceof InvalidVisibility) throw new PeerLinkError("invalid_visibility", error.message, 400);
+      if (error instanceof VisibilityIsAll) throw new PeerLinkError(error.code, error.message, error.status);
+      throw error;
+    }
+    if (!updated) throw new PeerLinkError("not_found", "peer link not found", 404);
+    const { link, result } = updated;
+    if (result.added.length || result.removed.length) {
+      this.visibilityRevision++;
+      this.lastRosterDigestByPeer.delete(normalized);
+      await this.syncLocalRosterNow(true);
+      this.notifyRosterChanged();
+    }
+    // A removed agent stays visible while a remaining group still contains it.
+    const names = new Map(agents.map(agent => [agent.agentId, agent.name]));
+    const warnings: string[] = [];
+    const removedIds = result.removed.flatMap(entry => entry.kind === "agent" ? [entry.agentId] : []);
+    if (removedIds.length && result.next.mode === "selected") {
+      for (const group of result.next.groups ?? []) {
+        const members = await resolvePeerVisibilityGroup(group).catch(() => ({ exists: false, agentIds: [] as string[] }));
+        for (const id of removedIds) {
+          if (members.exists && members.agentIds.includes(id)) warnings.push(`${names.get(id) ?? id} is still visible via group ${group}`);
+        }
+      }
+    }
+    const named = (entries: VisibilityEntry[]) => entries.map(entry =>
+      entry.kind === "agent" && names.has(entry.agentId) ? { ...entry, name: names.get(entry.agentId) } : entry);
+    return { link, change: { added: named(result.added), removed: named(result.removed), unchanged: named(result.unchanged), warnings } };
   }
 
   /** Hidden agents are indistinguishable from missing recipients to the requesting peer. */

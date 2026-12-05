@@ -2271,8 +2271,12 @@ export const postLinkVisibility: Handler = async ({ deps, params, ...rest }) => 
   const node = params.node?.trim().toLowerCase() ?? "";
   if (!node) return fail(400, "peer node name is required", "bad_request");
   try {
-    const link = await manager.setVisibility(node, body.visibility);
-    return ok({ ok: true, link });
+    if (body.visibility !== undefined) {
+      const link = await manager.setVisibility(node, body.visibility);
+      return ok({ ok: true, link });
+    }
+    const { link, change } = await manager.changeVisibility(node, { add: body.add, remove: body.remove });
+    return ok({ ok: true, link, change });
   } catch (error) {
     if (error instanceof PeerLinkError) {
       return fail(error.status, error.message, error.code, error.extra);

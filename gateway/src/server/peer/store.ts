@@ -798,6 +798,41 @@ export async function setPeerVisibility(
   }
 }
 
+/**
+ * Read-modify-write visibility inside one write transaction so concurrent changes never lose
+ * updates. `change` must be pure; if it throws, nothing is written.
+ */
+export async function updatePeerVisibility<T extends { next: PeerVisibility }>(
+  db: Client,
+  node: string,
+  change: (current: PeerVisibility) => T,
+  now = Date.now(),
+): Promise<{ link: PeerLinkRow; result: T } | null> {
+  if (!(await peerTablesExist(db))) return null;
+  const tx = await db.transaction("write");
+  try {
+    const current = await tx.execute({
+      sql: "SELECT visibility_json FROM peer_links WHERE node_name = ? LIMIT 1",
+      args: [node],
+    });
+    if (!current.rows[0]) { await tx.rollback(); return null; }
+    const before = readPeerVisibility(current.rows[0].visibility_json);
+    const result = change(before);
+    if (result.next !== before) {
+      await tx.execute({
+        sql: "UPDATE peer_links SET visibility_json = ?, updated_at = ? WHERE node_name = ?",
+        args: [JSON.stringify(normalizePeerVisibility(result.next)), now, node],
+      });
+    }
+    const link = await readPeerLinkRow(tx, node);
+    await tx.commit();
+    return link ? { link, result } : null;
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function listPeerLinks(db: Client): Promise<PeerLinkRow[]> {
   if (!(await peerTablesExist(db))) return [];
   const result = await db.execute(`${PEER_LINK_SELECT_SQL}
