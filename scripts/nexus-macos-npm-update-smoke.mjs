@@ -1,11 +1,11 @@
 // Exercise a published npm installation with unpublished candidate tarballs.
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { releaseTarballs, usesPlatformPackages } from "./nexus-npm-release-layout.mjs";
-import { startFixtureRegistry } from "./nexus-macos-update-fixture-registry.mjs";
+import { fetchPublishedRollbackArchives, startFixtureRegistry } from "./nexus-macos-update-fixture-registry.mjs";
 
 if (process.platform !== "darwin" || process.arch !== "arm64"
     || process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
@@ -72,6 +72,7 @@ const env = {
   npm_config_cache: join(root, "npm-cache"), npm_config_update_notifier: "false",
 };
 const errors = [];
+const updateReceipt = join(root, "update-receipt.json");
 let installed = false;
 let registry;
 let receipt;
@@ -79,7 +80,13 @@ try {
   writeFileSync(env.npm_config_userconfig, "");
   writeFileSync(env.npm_config_globalconfig, "");
   writeFileSync(join(root, "nexus.toml"), `db_path = ${JSON.stringify(join(root, "nexus.db"))}\n`);
-  invoke(process.execPath, [npm, "install", "--global", "--ignore-scripts", "--no-fund", "--no-audit", `@egregore/nexus@${fromVersion}`], env);
+  if (split) {
+    // The same registry serves both the candidate and the byte-exact public
+    // predecessor. Start on the predecessor by exact version, not latest.
+    registry = startFixtureRegistry(join(root, "registry.port"), archives, env, await fetchPublishedRollbackArchives(root));
+  }
+  const installEnv = registry ? { ...env, npm_config_registry: registry.url } : env;
+  invoke(process.execPath, [npm, "install", "--global", "--ignore-scripts", "--no-fund", "--no-audit", `@egregore/nexus@${fromVersion}`], installEnv);
   installed = true;
   if (invoke(nexus, ["--version"], env) !== "nexus " + fromVersion) throw new Error("Wrong starting release");
 
@@ -114,12 +121,11 @@ try {
 
   // Keep npm's real dependency graph: install the umbrella by name, with
   // its two Nexus dependencies resolved from exact candidate tarballs.
-  registry = startFixtureRegistry(join(root, "registry.port"), archives, env);
+  registry ??= startFixtureRegistry(join(root, "registry.port"), archives, env);
   const candidateEnv = { ...env, npm_config_registry: registry.url };
   if (split) {
     // Published 0.2.3 writes service progress to stdout. Validate its
     // machine-readable transaction receipt instead of parsing that stream.
-    const updateReceipt = join(env.NEXUS_HOME, "update-receipt.json");
     if (existsSync(updateReceipt)) throw new Error("Unexpected pre-existing update receipt");
     invoke(nexus, ["update"], candidateEnv);
     const update = JSON.parse(readFileSync(updateReceipt, "utf8"));
@@ -172,6 +178,19 @@ try {
   console.log(`Nexus ${fromVersion} upgraded to ${version}; the edited LaunchAgent was repaired and both services stayed healthy.`);
 } catch (error) {
   errors.push(error.message);
+  if (existsSync(updateReceipt)) {
+    const { status, currentVersion, targetVersion, rollback, error: failure } = JSON.parse(readFileSync(updateReceipt, "utf8"));
+    console.error(`[upgrade-smoke] updater receipt ${JSON.stringify({ status, currentVersion, targetVersion, rollback,
+      errorCode: failure?.code, failedFacet: failure?.failedFacet ?? null })}`);
+  }
+  const npmLogs = join(env.npm_config_cache, "_logs");
+  if (existsSync(npmLogs)) {
+    for (const file of readdirSync(npmLogs).filter(name => name.endsWith("-debug-0.log")).sort().slice(-6)) {
+      const lines = readFileSync(join(npmLogs, file), "utf8").split("\n");
+      const evidence = lines.filter(line => /^\d+ (?:error code [A-Z_]+|verbose exit -?\d+|info run @egregore\/nexus(?:-cli|-gateway)?@\d+\.\d+\.\d+ postinstall \{ code: \d+, signal: null \})$/.test(line));
+      if (evidence.length) console.error(`[upgrade-smoke] npm ${file}: ${evidence.join(" | ")}`);
+    }
+  }
   for (const log of ["gateway.log", "daemon.log"]) {
     if (existsSync(join(root, log))) {
       const last = readFileSync(join(root, log), "utf8").trim().split("\n").slice(-25).join("\n");

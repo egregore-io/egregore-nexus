@@ -1,0 +1,46 @@
+name: Apple Silicon npm upgrade rehearsal
+on:
+  push:
+    branches: [ci/024-arm64-upgrade]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  arm64-upgrade:
+    name: Apple Silicon upgrade from published 0.2.3
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.21.1
+      - name: Test exact-version rollback in the isolated npm registry
+        run: node --test scripts/nexus-macos-update-fixture-registry.test.mjs
+      - name: Verify and extract the existing CI tarballs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/nexus-024-ci.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15919235329/zip" > "$archive"
+          printf '%s  %s\n' c756ecec5b0b99bbc5aeb64e7a06bf7a007f79475c316af3691d0d54f14b16c9 "$archive" | shasum -a 256 -c -
+          mkdir -p dist/npm
+          unzip -q "$archive" -d dist/npm
+          node scripts/nexus-npm-packet.mjs dist/npm 0.2.4 > dist/recomputed-inventory.json
+          cmp dist/npm/nexus-package-inventory.json dist/recomputed-inventory.json
+      - name: Verify plain 0.2.3 to 0.2.4 update with exact rollback packages available
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/nexus-macos-npm-update-smoke.mjs dist/npm 0.2.4 dist/macos-npm-upgrade-arm64.json 2>&1 | tee dist/macos-npm-upgrade-arm64.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm64-npm-upgrade-rehearsal
+          path: |
+            dist/macos-npm-upgrade-arm64.json
+            dist/macos-npm-upgrade-arm64.log
+          if-no-files-found: warn
