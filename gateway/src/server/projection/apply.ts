@@ -541,7 +541,30 @@ function deliveryErrorJson(payload: Record<string, unknown>): string {
 }
 
 function deliverySettledAt(payload: Record<string, unknown>, occurredAt: number): number {
-  return optionalNumber(payload.deliveredAt) ?? optionalNumber(payload.failedAt) ?? occurredAt;
+  return (
+    optionalNumber(payload.ackedAt)
+    ?? optionalNumber(payload.deliveredAt)
+    ?? optionalNumber(payload.failedAt)
+    ?? occurredAt
+  );
+}
+
+function deliveryStatePhaseRank(state: string): number | null {
+  switch (state) {
+    case "pending":
+      return 0;
+    case "injecting":
+      return 1;
+    case "failed":
+    case "dead_letter":
+      return 2;
+    case "delivered":
+      return 3;
+    case "acked":
+      return 4;
+    default:
+      return null;
+  }
 }
 
 function parseDeliveryAttemptIdentity(
@@ -620,7 +643,29 @@ async function isAlreadyAppliedStableCanonicalEvent(
           && incomingIdentity
           && existingIdentity.inFlightId === incomingIdentity.inFlightId
         ) {
-          return incomingIdentity.attemptCount <= existingIdentity.attemptCount;
+          if (incomingIdentity.attemptCount < existingIdentity.attemptCount) {
+            return true;
+          }
+          if (incomingIdentity.attemptCount > existingIdentity.attemptCount) {
+            return false;
+          }
+          const existingPhase = deliveryStatePhaseRank(String(row.state));
+          const incomingPhase = deliveryStatePhaseRank(state);
+          if (existingPhase !== null && incomingPhase !== null) {
+            if (incomingPhase > existingPhase) {
+              return false;
+            }
+            if (incomingPhase < existingPhase) {
+              return true;
+            }
+          }
+        }
+      } else {
+        if (String(row.state) === "delivered" && state === "acked") {
+          return false;
+        }
+        if (String(row.state) === "acked" && state === "delivered") {
+          return true;
         }
       }
       return String(row.state) === state && String(row.error_json ?? "") === incomingErrorJson;

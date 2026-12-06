@@ -936,4 +936,202 @@ describe("canonical Gateway projection application", () => {
       },
     ]);
   });
+
+  it("applies same-attempt delivered->acked transitions (newer ackedAt and same-ms) and rejects reverse stale delivered replays", async () => {
+    // 1. Fresh same-epoch delivered -> acked with newer ackedAt (same attempt=1, same deliveredAt=100).
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_newer:1:delivered",
+        daemonEpoch: "boot-1",
+        seq: 1,
+        occurredAt: 100,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_newer",
+          messageId: "m_ack_newer",
+          recipientAgentId: "a_dest",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 100,
+        },
+      }),
+    ).resolves.toBe("applied");
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_newer:1:acked",
+        daemonEpoch: "boot-1",
+        seq: 2,
+        occurredAt: 150,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_newer",
+          messageId: "m_ack_newer",
+          recipientAgentId: "a_dest",
+          state: "acked",
+          attempt: 1,
+          deliveredAt: 100,
+          ackedAt: 150,
+        },
+      }),
+    ).resolves.toBe("applied");
+    expect(
+      (await db.execute(
+        "SELECT state, settled_at, last_event_id FROM delivery_outcomes WHERE message_id = 'm_ack_newer'",
+      )).rows,
+    ).toEqual([
+      { state: "acked", settled_at: 150, last_event_id: "delivery:ack_newer:1:acked" },
+    ]);
+
+    // 2. Fresh same-epoch delivered -> acked in the exact same millisecond (ackedAt === deliveredAt === 500).
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_same_ms:1:delivered",
+        daemonEpoch: "boot-1",
+        seq: 3,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_same_ms",
+          messageId: "m_ack_same_ms",
+          recipientAgentId: "a_dest",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 500,
+        },
+      }),
+    ).resolves.toBe("applied");
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_same_ms:1:acked",
+        daemonEpoch: "boot-1",
+        seq: 4,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_same_ms",
+          messageId: "m_ack_same_ms",
+          recipientAgentId: "a_dest",
+          state: "acked",
+          attempt: 1,
+          deliveredAt: 500,
+          ackedAt: 500,
+        },
+      }),
+    ).resolves.toBe("applied");
+    expect(
+      (await db.execute(
+        "SELECT state, settled_at, last_event_id FROM delivery_outcomes WHERE message_id = 'm_ack_same_ms'",
+      )).rows,
+    ).toEqual([
+      { state: "acked", settled_at: 500, last_event_id: "delivery:ack_same_ms:1:acked" },
+    ]);
+
+    // 3. Seed another delivered row, advance & prune boot-1, then verify cross-epoch same-ms acked
+    //    applies and reverse stale delivered replays (older timestamp AND same-ms) stay duplicate.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_cross:1:delivered",
+        daemonEpoch: "boot-1",
+        seq: 5,
+        occurredAt: 600,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_cross",
+          messageId: "m_ack_cross",
+          recipientAgentId: "a_dest",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 600,
+        },
+      }),
+    ).resolves.toBe("applied");
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "message:m_ack_tail",
+        daemonEpoch: "boot-1",
+        seq: 6,
+        occurredAt: 700,
+        kind: "message.accepted",
+        version: 1,
+        payload: { messageId: "m_ack_tail", scope: "dm", body: "tail", createdAt: 700 },
+      }),
+    ).resolves.toBe("applied");
+    await pruneProjectionEventsBatch(db, { cutoffMs: 650, maxRows: 100, batchSize: 20 });
+
+    // Cross-epoch same-ms delivered -> acked after delivered receipt was pruned -> applied.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_cross:1:acked",
+        daemonEpoch: "boot-2",
+        seq: 1,
+        occurredAt: 600,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_cross",
+          messageId: "m_ack_cross",
+          recipientAgentId: "a_dest",
+          state: "acked",
+          attempt: 1,
+          deliveredAt: 600,
+          ackedAt: 600,
+        },
+      }),
+    ).resolves.toBe("applied");
+
+    // Reverse stale replay in boot-2 for older-timestamp acked row -> duplicate, stays acked.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_newer:1:delivered",
+        daemonEpoch: "boot-2",
+        seq: 2,
+        occurredAt: 800,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_newer",
+          messageId: "m_ack_newer",
+          recipientAgentId: "a_dest",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 100,
+        },
+      }),
+    ).resolves.toBe("duplicate");
+
+    // Reverse stale replay in boot-2 for same-ms acked row -> duplicate, stays acked.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:ack_same_ms:1:delivered",
+        daemonEpoch: "boot-2",
+        seq: 3,
+        occurredAt: 801,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "ack_same_ms",
+          messageId: "m_ack_same_ms",
+          recipientAgentId: "a_dest",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 500,
+        },
+      }),
+    ).resolves.toBe("duplicate");
+
+    expect(
+      (await db.execute(
+        "SELECT message_id, state, settled_at, last_event_id FROM delivery_outcomes WHERE message_id IN ('m_ack_newer', 'm_ack_same_ms', 'm_ack_cross') ORDER BY message_id",
+      )).rows,
+    ).toEqual([
+      { message_id: "m_ack_cross", state: "acked", settled_at: 600, last_event_id: "delivery:ack_cross:1:acked" },
+      { message_id: "m_ack_newer", state: "acked", settled_at: 150, last_event_id: "delivery:ack_newer:1:acked" },
+      { message_id: "m_ack_same_ms", state: "acked", settled_at: 500, last_event_id: "delivery:ack_same_ms:1:acked" },
+    ]);
+  });
 });
