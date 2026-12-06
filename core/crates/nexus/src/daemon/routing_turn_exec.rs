@@ -86,6 +86,14 @@ impl RoutingTurnExec {
         }
     }
 
+    fn observation_backend(&self, recipient: &SessionId) -> &dyn AgentTurnExecutionPort {
+        if self.codex.claims_turn_observation(recipient) {
+            &self.codex
+        } else {
+            self.turn_backend(recipient)
+        }
+    }
+
     fn app_server(&self, recipient: &SessionId) -> Option<&CodexAppServerTransport> {
         let backend = &self.codex;
         (backend.is_bound(recipient) || backend.is_app_server_live(recipient)).then_some(backend)
@@ -462,7 +470,7 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
     }
 
     fn steer_capability(&self, recipient: &SessionId) -> SteerCapability {
-        self.turn_backend(recipient).steer_capability(recipient)
+        self.observation_backend(recipient).steer_capability(recipient)
     }
 
     fn busy_input_behavior(&self, recipient: &SessionId) -> nexus_contracts::BusyInputBehavior {
@@ -480,16 +488,16 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
     }
 
     fn request_fast_turn_observation(&self, recipient: &SessionId) {
-        self.turn_backend(recipient)
+        self.observation_backend(recipient)
             .request_fast_turn_observation(recipient);
     }
 
     fn observe_turn(&self, recipient: &SessionId) -> nexus_contracts::TurnObservation {
-        self.turn_backend(recipient).observe_turn(recipient)
+        self.observation_backend(recipient).observe_turn(recipient)
     }
 
     async fn interrupt_active_turn(&self, recipient: &SessionId) -> PortResult<()> {
-        self.turn_backend(recipient)
+        self.observation_backend(recipient)
             .interrupt_active_turn(recipient)
             .await
     }
@@ -1070,6 +1078,30 @@ mod tests {
             Some(true),
             "is_harness_alive(B) must return Some(true) from the ACP path, NOT Some(false)"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_prethread_turn_observation_and_stop_do_not_fall_through() {
+        let codex = CodexAppServerTransport::new();
+        let session = SessionId("s_codex_prethread".into());
+        let unrelated = SessionId("s_headless_only".into());
+        codex.mark_live(session.clone());
+        let fake_acp = FakeAcp::default();
+        let router = RoutingTurnExec::new(codex.clone(), PtyTransport::default(), Arc::new(fake_acp.clone()));
+
+        let observation = router.observe_turn(&session);
+        assert_eq!(observation.state, nexus_contracts::TurnState::Unavailable);
+        assert!(observation.stamp.is_none());
+        assert_eq!(router.steer_capability(&session), SteerCapability::None);
+        assert!(router.interrupt_active_turn(&session).await.is_err());
+        assert!(fake_acp.interrupt_sessions().is_empty());
+
+        // Unknown on an unrelated or de-registered route keeps legacy behavior.
+        assert_eq!(router.observe_turn(&unrelated), fake_acp.observe_turn(&unrelated));
+        codex.unmark_live(&session);
+        assert_eq!(router.observe_turn(&session), fake_acp.observe_turn(&session));
+        router.interrupt_active_turn(&session).await.unwrap();
+        assert_eq!(fake_acp.interrupt_sessions(), vec![session]);
     }
 
     #[tokio::test]

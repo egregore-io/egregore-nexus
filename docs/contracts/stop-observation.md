@@ -11,7 +11,7 @@ Lifecycle Stop/removal and ordinary prompt delivery retain their separate author
 | Headless ACP | A matched `session/prompt` response with `stopReason: cancelled` | Same connection and current request required; older unresolved work keeps state unknown. Local `session/cancel` enqueue is not terminal evidence. Strict delivery still rejects a cancelled prompt. |
 | Headed Claude | Structured native root interruption naming the current hook prompt and assistant message ancestry | Requires captured source identity, append floor, prefix continuity and complete typed tail; rejects sidechains, foreign/stale roots, malformed tails and ambiguous ancestry. Rendered interruption text is not evidence. |
 | Headed Antigravity | A matched root `Stop` with known `fullyIdle` | Ends the foreground turn even when `fullyIdle=false`; child liveness and reporting remain independent. Foreign, missing or ambiguous terminal records cannot end it. |
-| Codex app-server | Existing exact-owner, exact-active-turn `turn/completed` or non-retrying terminal failure | RPC interrupt acknowledgment is not terminal evidence. Stale, sibling or replaced ownership cannot end the current turn. |
+| Codex app-server | Existing exact-owner, exact-active-turn `turn/completed` or non-retrying terminal failure | RPC interrupt acknowledgment is not terminal evidence. Stale, sibling or replaced ownership cannot end the current turn. A registered pre-thread app-server reports unavailable and never falls through to PTY or ACP for observation or Stop. |
 
 ## Bounded fast path
 

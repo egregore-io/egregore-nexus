@@ -264,16 +264,24 @@ impl PtySupervisorCtrlCGuard {
     }
 }
 
+fn held_terminal_interrupt(state: nexus_contracts::TurnState) -> CtrlCOutcome {
+    let notice = if state == nexus_contracts::TurnState::VerifiedIdle {
+        "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)"
+    } else {
+        "Ctrl+C held: no verified active turn"
+    };
+    CtrlCOutcome::Held { notice: notice.into() }
+}
+
 #[async_trait]
 impl CtrlCInterruptGuard for PtySupervisorCtrlCGuard {
     async fn handle_ctrl_c(&self, session: &SessionId) -> CtrlCOutcome {
         use nexus_contracts::AgentTurnExecutionPort as _;
         // 1. Check live busy state first; idle/unknown/unavailable is always held fail-closed.
-        if self.codex.is_bound(session) {
-            if self.codex.observe_turn(session).state != nexus_contracts::TurnState::NativeOpen {
-                return CtrlCOutcome::Held {
-                    notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
-                };
+        if self.codex.claims_turn_observation(session) {
+            let state = self.codex.observe_turn(session).state;
+            if state != nexus_contracts::TurnState::NativeOpen {
+                return held_terminal_interrupt(state);
             }
             if !self.allow_interrupt_now(session) {
                 return CtrlCOutcome::Held {
@@ -291,16 +299,12 @@ impl CtrlCInterruptGuard for PtySupervisorCtrlCGuard {
         }
 
         let Ok(harness) = self.transport.harness_for(session) else {
-            return CtrlCOutcome::Held {
-                notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
-            };
+            return held_terminal_interrupt(nexus_contracts::TurnState::Unavailable);
         };
-        let busy = harness.has_observed_open_turn()
-            || harness.observe_turn().state == nexus_contracts::TurnState::NativeOpen;
+        let state = harness.observe_turn().state;
+        let busy = harness.has_observed_open_turn() || state == nexus_contracts::TurnState::NativeOpen;
         if !busy {
-            return CtrlCOutcome::Held {
-                notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
-            };
+            return held_terminal_interrupt(state);
         }
         if !self.allow_interrupt_now(session) {
             return CtrlCOutcome::Held {

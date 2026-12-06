@@ -867,6 +867,18 @@ impl CodexAppServerTransport {
             .is_some_and(|slot| slot.binding.is_some())
     }
 
+    /// An in-memory Codex routing claim, not process liveness or idle proof.
+    /// During setup/replacement it reserves the observation and interrupt paths
+    /// even before a thread is published. No process or network I/O.
+    pub fn claims_turn_observation(&self, session: &SessionId) -> bool {
+        if self.sessions.lock().unwrap().get(session)
+            .is_some_and(|slot| slot.binding.is_some() || slot.candidate.is_some())
+        {
+            return true;
+        }
+        self.live.lock().unwrap().contains_key(session)
+    }
+
     /// Current Codex native thread bound to `session`, if the structured turn client is bound.
     pub fn bound_thread_id(&self, session: &SessionId) -> Option<String> {
         self.sessions.lock().unwrap().get(session).and_then(|slot| {
