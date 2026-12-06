@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 
 mod acp_host;
 mod adoption;
+mod auto_reply;
 mod delivery_recovery;
 mod initial_launch;
 mod launch_lifecycle;
@@ -480,12 +481,6 @@ impl AppState {
             auto_reply: None,
             agent_memory: Arc::new(std::sync::RwLock::new(Config::default().agent_memory)),
         }
-    }
-
-    /// Override the per-attempt prompt execution timeout for test harnesses.
-    pub fn with_prompt_execution_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.prompt_execution_timeout = Some(timeout);
-        self
     }
 
     /// Attach the daemon-owned durable hook decision broker (`T-118` / `T-341`).
@@ -1265,18 +1260,7 @@ impl AppState {
             subagents,
         );
         state.boot_readiness = BootReadiness::pending();
-        let auto_reply_hook: Arc<dyn nexus_contracts::AutoReplyHookPort> = message_hooks;
-        let auto_reply = Arc::new(crate::daemon::auto_reply::AutoReplyEngine::new(
-            state.store.clone(),
-            state.bus.clone(),
-            std::path::PathBuf::from(&state.nexus_home),
-            Some(auto_reply_hook),
-        ));
-        bus_svc.set_explicit_send_observer(auto_reply.clone());
-        if let Some(agent_svc) = &agent_concrete {
-            agent_svc.set_bus_turn_observer(auto_reply.clone());
-        }
-        state.auto_reply = Some(auto_reply);
+        state.wire_auto_reply(&bus_svc, agent_concrete.as_ref(), message_hooks);
         state.presence = state
             .presence
             .with_model_reporting(state.model_reporting.clone());
@@ -1690,53 +1674,6 @@ impl AppState {
         req: MetadataSetRequest,
     ) -> Result<MetadataResponse, RpcError> {
         self.identity_admin.set_entity_metadata(caller, req).await
-    }
-
-    #[doc(hidden)]
-    pub fn with_nexus_home(mut self, nexus_home: impl Into<String>) -> Self {
-        self.nexus_home = nexus_home.into();
-        if let Some(auto_reply) = &self.auto_reply {
-            auto_reply.set_nexus_home(std::path::PathBuf::from(&self.nexus_home));
-        }
-        self
-    }
-
-    /// Override the daemon `before_auto_reply` hook port (used in integration tests).
-    #[doc(hidden)]
-    pub fn with_auto_reply_hook(
-        self,
-        hook: Arc<dyn nexus_contracts::AutoReplyHookPort>,
-    ) -> Self {
-        if let Some(auto_reply) = &self.auto_reply {
-            auto_reply.set_hook(Some(hook));
-        }
-        self
-    }
-
-    /// Override the per-agent auto-reply sliding-window rate cap (used in integration tests).
-    #[doc(hidden)]
-    pub fn with_auto_reply_rate_limit(self, max_replies: usize, window_ms: i64) -> Self {
-        if let Some(auto_reply) = &self.auto_reply {
-            auto_reply.set_rate_limit(crate::daemon::auto_reply::AutoReplyRateLimitConfig {
-                max_replies,
-                window_ms,
-            });
-        }
-        self
-    }
-
-    pub fn nexus_home_path(&self) -> &std::path::Path {
-        std::path::Path::new(&self.nexus_home)
-    }
-
-    /// Expose the daemon's explicit-send observer for integration tests wiring custom `Bus` instances.
-    #[doc(hidden)]
-    pub fn explicit_send_observer(
-        &self,
-    ) -> Option<Arc<dyn nexus_contracts::ExplicitSendObserver>> {
-        self.auto_reply
-            .as_ref()
-            .map(|engine| engine.clone() as Arc<dyn nexus_contracts::ExplicitSendObserver>)
     }
 
     /// Snapshot the current agent memory settings as the normalized wire response.
