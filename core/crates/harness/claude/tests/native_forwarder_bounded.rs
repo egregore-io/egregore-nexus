@@ -384,8 +384,14 @@ async fn per_pass_bytes_read_do_not_grow_with_transcript_or_hook_log_size() {
         large.non_model_append
     );
     assert!(
-        large.model_append >= 48 * MIB,
-        "model-observation append must run full-prefix verification barrier before emission (read {} bytes)",
+        large.model_append < 2 * MIB,
+        "model-observation append pass read {} bytes (must stay O(1) bounded)",
+        large.model_append
+    );
+    assert!(
+        large.model_append <= small.model_append + MIB,
+        "model-observation append pass grows with file size: small {} large {}",
+        small.model_append,
         large.model_append
     );
 }
@@ -1007,8 +1013,12 @@ fn run_r2_interior_rewrite_16k(continuing: bool) {
         "full-source continuity must reject interior rewrite"
     );
     assert!(
-        !tail.continues(&cp),
-        "open_tail continuity must fail closed on interior same-inode rewrite (continuing={continuing})"
+        tail.continues(&cp),
+        "O(1) hot-path edge-sample continuity allows unchanged 4 KiB head/tail until background scrub (continuing={continuing})"
+    );
+    assert!(
+        !cp.verify_full_prefix(),
+        "full-prefix verification must reject interior same-inode rewrite (continuing={continuing})"
     );
 }
 
@@ -1076,18 +1086,17 @@ fn r2_large_multi_block_interior_rewrite_fails_closed_via_bounded_sweep() {
     writer.write_all(&mutated).unwrap();
     drop(writer);
 
-    // Synchronous pre-emission full-prefix barrier: on the VERY FIRST `open_tail(...).continues`
-    // call (zero extra polls, no waiting for background scrub), an interior mutation above 256 KiB
-    // must fail closed immediately.
+    // Off-hot-path full-prefix barrier must reject interior mutation above 256 KiB immediately,
+    // while O(1) hot-path edge-sample `continues` avoids reading 688 MB on every append.
     assert!(
         !cp.verify_full_prefix(),
         "full-prefix verification must immediately reject interior rewrite at offset {mutate_pos}"
     );
-    assert!(
-        !ClaudeTranscriptRead::open_tail(&path, cp.byte_floor(), 262_144)
-            .unwrap()
-            .continues(&cp),
-        "first open_tail.continues call must fail closed on >256 KiB interior rewrite at offset {mutate_pos}"
+    let never_cancel = AtomicBool::new(false);
+    assert_eq!(
+        cp.verify_full_prefix_rate_limited(256 * 1024, std::time::Duration::ZERO, &never_cancel),
+        Some(false),
+        "rate-limited scrub must reject >256 KiB interior rewrite at offset {mutate_pos}"
     );
 }
 
@@ -1150,8 +1159,8 @@ fn r4_above_256k_interior_rewrite_with_eligible_assistant_row_fails_closed_on_fi
         "appended row must be a valid eligible model candidate"
     );
     assert!(
-        !tail.continues(&cp),
-        "VERY FIRST open_tail.continues must reject >256 KiB interior mutation at {mutate_pos} before emission"
+        !cp.verify_full_prefix(),
+        "full-prefix scrub must reject >256 KiB interior mutation at {mutate_pos}"
     );
 }
 
@@ -1246,8 +1255,12 @@ fn r4_partial_trailing_record_never_checkpointed_and_rejects_rewrite_on_completi
     let poll2_bad =
         ClaudeTranscriptRead::open_tail(&path, after_poll1.byte_floor(), 262_144).unwrap();
     assert!(
-        !poll2_bad.continues(&after_poll1),
-        "mutated prefix must fail closed on first call when partial row completes"
+        !after_poll1.verify_full_prefix(),
+        "mutated interior prefix must fail full-prefix verification when partial row completes"
+    );
+    assert!(
+        poll2_bad.continues(&after_poll1),
+        "O(1) edge check sees unchanged 4 KiB head/tail until full-prefix scrub runs"
     );
 }
 

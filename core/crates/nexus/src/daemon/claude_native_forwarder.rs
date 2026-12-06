@@ -46,6 +46,7 @@ use nexus_harness_claude::native::{
     statusline::decode as decode_statusline,
     statusline_capture::StatuslineSnapshot,
     transcript::{ClaudeHookRecord, TranscriptUserInput, TranscriptUserInputRow},
+    transcript_watch::TranscriptFileWatcher,
     turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
 };
 use nexus_harness_claude::storage::ClaudeRuntimeStateRepo;
@@ -2130,11 +2131,10 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if source.is_none() && checkpoint.is_missing() && checkpoint.matches_path(path) {
             return;
         }
-        // Pre-emission verification barrier: whenever any new model/telemetry candidate exists
-        // beyond `reporter.offset`, synchronously verify 100% of `0..checkpoint.byte_floor()`
-        // before admitting or emitting anything. Pure non-model appends emit nothing and check
-        // handle/path/bounds metadata while keeping all historical block hashes intact for the
-        // next pre-emission barrier.
+        // Hot-path continuity check: for new candidates beyond `reporter.offset`, `continues()`
+        // verifies OS file handle + O(1) 4 KiB head/tail edge samples before admitting, while
+        // `verify_full_prefix_rate_limited` performs the periodic off-hot-path full-prefix scrub.
+        // Non-model appends check handle/path/bounds metadata via `continues_metadata()`.
         let (turn_records, native_turn_tail_complete) = source.map_or_else(
             || (Vec::new(), false),
             |source| source.native_turn_records_after(reporter.offset),
@@ -2754,6 +2754,7 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
         let delay = Duration::from_millis(poll_ms.max(1));
         let scrub_in_flight = Arc::new(AtomicBool::new(false));
         let mut last_full_verify = std::time::Instant::now();
+        let mut watcher = TranscriptFileWatcher::from_bridge_paths(&paths);
         loop {
             if completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
@@ -2767,10 +2768,12 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                 {
                     if let Some((generation, checkpoint)) = owner.snapshot_model_checkpoint() {
                         last_full_verify = std::time::Instant::now();
-                        let owner = owner.clone();
-                        let session_for_log = session.clone();
-                        let cancel = scrub_cancel.clone();
-                        let in_flight = scrub_in_flight.clone();
+                        let (owner, session_for_log, cancel, in_flight) = (
+                            owner.clone(),
+                            session.clone(),
+                            scrub_cancel.clone(),
+                            scrub_in_flight.clone(),
+                        );
                         tokio::task::spawn_blocking(move || {
                             let _guard = ScrubInFlightGuard(in_flight);
                             if checkpoint.verify_full_prefix_rate_limited(
@@ -2809,10 +2812,7 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                     if should_ring_delivery_for_stats(stats) {
                         bell.ring(&session);
                     }
-                    if stats.text_events > 0
-                        || stats.turn_end_events > 0
-                        || stats.compaction_events > 0
-                    {
+                    if stats.text_events + stats.turn_end_events + stats.compaction_events > 0 {
                         tracing::debug!(
                             target: "nexus::claude_native_forwarder",
                             session = %session,
@@ -2841,21 +2841,20 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                 }
             }
             if let Some(owner) = completion.as_ref() {
+                if let Some((path, _, _)) = owner.transcript_source.lock().unwrap().as_ref() {
+                    watcher.set_path(2, path);
+                }
+                let wake = owner.receipt_poll_wake().notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
                 if owner.has_in_flight_receipt_wait() || owner.fast_poll_active() {
-                    tokio::time::sleep(delay.min(FAST_RECEIPT_POLL)).await;
-                } else {
-                    let wake = owner.receipt_poll_wake().notified();
-                    tokio::pin!(wake);
-                    wake.as_mut().enable();
-                    if !owner.has_in_flight_receipt_wait()
-                        && !owner.fast_poll_active()
-                        && owner.is_current()
-                    {
-                        let _ = tokio::time::timeout(delay, wake).await;
-                    }
+                    let fast_delay = delay.min(FAST_RECEIPT_POLL);
+                    watcher.wait_with_timeout(fast_delay).await;
+                } else if owner.is_current() {
+                    watcher.wait_or_future(delay, wake).await;
                 }
             } else {
-                tokio::time::sleep(delay).await;
+                watcher.wait_with_timeout(delay).await;
             }
         }
     })

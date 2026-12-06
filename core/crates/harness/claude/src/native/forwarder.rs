@@ -31,7 +31,10 @@ use crate::native::compaction::{
     TranscriptCompactionSignal,
 };
 use crate::native::message_delta::parse_message_display_value;
-use crate::native::model_reporting::ClaudeTranscriptRead;
+use crate::native::model_reporting::{
+    open_regular_transcript_file, update_edge_samples, verify_edge_samples, ClaudeTranscriptRead,
+    TranscriptFileId,
+};
 use crate::native::transcript::{
     parse_hook_record, parse_transcript_value, transcript_user_input_row, AssistantText,
     ClaudeHookRecord, ClaudeToolUpdate, CompactionPhase, TranscriptRecord, TranscriptUserInputRow,
@@ -812,6 +815,7 @@ async fn forward_pass(
         producer_ids.clear_runtime(&session.0).await?;
         clear_message_reorder_state(&session, &paths.message_delta_log_path);
         clear_tool_phase_dedupe(&session);
+        clear_transcript_stat_cache(&session);
         clear_deferred_hooks_file(&paths.bridge_dir);
         if let Some(sink) = tool_observations.as_deref() {
             sink.reset_tool_call_dedupe(&session);
@@ -838,11 +842,13 @@ async fn forward_pass(
     let has_model_observer = hooks.is_some();
     let tpath_for_read = transcript_path.clone();
     let stored_tid_for_read = stored_transcript_file_id.clone();
+    let session_for_read = session.clone();
     let transcript_read = match tokio::task::spawn_blocking(move || {
         if let Some(probe) = &probe {
             (probe.on_point)(ForwarderPassPoint::BeforeTranscriptRead);
         }
         read_transcript_records_bounded(
+            &session_for_read,
             &tpath_for_read,
             transcript_start_cursor,
             stored_tid_for_read.as_deref(),
@@ -918,6 +924,7 @@ async fn forward_pass(
     let transcript_file_len = transcript_read.file_len;
     if transcript_reset {
         clear_tool_phase_dedupe(&session);
+        clear_transcript_stat_cache(&session);
         clear_deferred_hooks_file(&paths.bridge_dir);
         if let Some(sink) = tool_observations.as_deref() {
             sink.reset_tool_call_dedupe(&session);
@@ -3274,6 +3281,128 @@ enum BridgeJsonLog<'a> {
     MessageDisplay,
 }
 
+#[derive(Clone)]
+struct JsonLogStatEntry {
+    file_id: String,
+    sys_id: TranscriptFileId,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    cursor: u64,
+    saw_eof: bool,
+}
+
+#[derive(Default)]
+struct JsonLogStatRegistry {
+    entries: HashMap<PathBuf, JsonLogStatEntry>,
+    order: VecDeque<PathBuf>,
+}
+
+impl JsonLogStatRegistry {
+    fn get_matching(
+        &self,
+        path: &Path,
+        file_id: &str,
+        sys_id: TranscriptFileId,
+        file_len: u64,
+        modified: Option<std::time::SystemTime>,
+        start_u64: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.get(path) else {
+            return false;
+        };
+        entry.saw_eof
+            && entry.sys_id.is_reliable()
+            && entry.sys_id == sys_id
+            && entry.file_id == file_id
+            && entry.file_len == file_len
+            && entry.modified.is_some()
+            && entry.modified == modified
+            && entry.cursor == start_u64
+    }
+
+    fn record(&mut self, path: PathBuf, entry: JsonLogStatEntry) {
+        if !self.entries.contains_key(&path) {
+            self.order.push_back(path.clone());
+        }
+        self.entries.insert(path, entry);
+        while self.entries.len() > MAX_TOOL_DEDUPE_SESSIONS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+        self.order.retain(|candidate| candidate != path);
+    }
+}
+
+fn json_log_stat_registry() -> &'static Mutex<JsonLogStatRegistry> {
+    static REGISTRY: OnceLock<Mutex<JsonLogStatRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(JsonLogStatRegistry::default()))
+}
+
+#[derive(Clone)]
+struct TranscriptStatEntry {
+    path: PathBuf,
+    file_id: String,
+    sys_id: TranscriptFileId,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    display_cursor: u64,
+    display_saw_eof: bool,
+    model_floor: Option<u64>,
+    model_saw_eof: bool,
+    edge_anchor: Option<(u64, Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct TranscriptStatRegistry {
+    entries: HashMap<SessionId, TranscriptStatEntry>,
+    order: VecDeque<SessionId>,
+}
+
+impl TranscriptStatRegistry {
+    fn clear(&mut self, session: &SessionId) {
+        self.entries.remove(session);
+        self.order.retain(|candidate| candidate != session);
+    }
+
+    fn get_for_path(&self, session: &SessionId, path: &Path) -> Option<TranscriptStatEntry> {
+        self.entries
+            .get(session)
+            .filter(|entry| entry.path == path)
+            .cloned()
+    }
+
+    fn record(&mut self, session: &SessionId, entry: TranscriptStatEntry) {
+        if !self.entries.contains_key(session) {
+            self.order.push_back(session.clone());
+        }
+        self.entries.insert(session.clone(), entry);
+        while self.entries.len() > MAX_TOOL_DEDUPE_SESSIONS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+fn transcript_stat_registry() -> &'static Mutex<TranscriptStatRegistry> {
+    static REGISTRY: OnceLock<Mutex<TranscriptStatRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(TranscriptStatRegistry::default()))
+}
+
+fn clear_transcript_stat_cache(session: &SessionId) {
+    transcript_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear(session);
+}
+
 fn read_json_records_bounded(
     path: &Path,
     start_cursor: i64,
@@ -3283,6 +3412,10 @@ fn read_json_records_bounded(
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json_log_stat_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(path);
             return Ok(JsonRead {
                 values: Vec::new(),
                 cursor: start_cursor.max(0),
@@ -3306,11 +3439,14 @@ fn read_json_records_bounded(
         )));
     }
     let current_file_id = file_identity(&meta);
+    let sys_id = TranscriptFileId::from_metadata(&meta);
     let file_len = meta.len();
+    let modified = meta.modified().ok();
     let start_u64 = u64::try_from(start_cursor.max(0)).unwrap_or(0);
     let replaced_or_truncated =
         stored_file_id.is_some_and(|id| id != current_file_id) || file_len < start_u64;
     let effective_start = if replaced_or_truncated { 0 } else { start_u64 };
+    let allow_stat_cache = !matches!(log, BridgeJsonLog::Hooks(Some(_)));
     let hook_prefix_remaining = match log {
         BridgeJsonLog::Hooks(probe) => {
             if let Some(probe) = probe {
@@ -3321,15 +3457,30 @@ fn read_json_records_bounded(
         BridgeJsonLog::MessageDisplay => None,
     };
 
-    // Fast metadata skip: unchanged file at EOF requires zero read/parse work.
-    if !replaced_or_truncated && effective_start >= file_len {
+    // Fast metadata skip: unchanged file at EOF (or unchanged trailing partial line) requires zero
+    // read/parse work.
+    if !replaced_or_truncated
+        && (effective_start >= file_len
+            || (allow_stat_cache
+                && json_log_stat_registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get_matching(
+                        path,
+                        &current_file_id,
+                        sys_id,
+                        file_len,
+                        modified,
+                        effective_start,
+                    )))
+    {
         return Ok(JsonRead {
             values: Vec::new(),
-            cursor: i64::try_from(file_len).unwrap_or(start_cursor),
+            cursor: i64::try_from(effective_start.min(file_len)).unwrap_or(start_cursor),
             file_len: Some(file_len),
             file_id: Some(current_file_id),
             reset: false,
-            complete: true,
+            complete: effective_start >= file_len,
         });
     }
 
@@ -3340,21 +3491,43 @@ fn read_json_records_bounded(
         read_bounded_slice(path, effective_start, limit)
     };
     let bytes = read_slice(MAX_HOOK_BYTES_PER_PASS)?;
+    let bytes_hit_eof = effective_start.saturating_add(bytes.len() as u64) >= file_len;
     let (mut values, mut consumed, mut complete) =
         parse_json_stream_bounded_with_spans(&bytes, effective_start, MAX_HOOK_RECORDS_PER_PASS);
+    let mut saw_eof = bytes_hit_eof && values.len() < MAX_HOOK_RECORDS_PER_PASS;
     if values.is_empty() && !complete && bytes.len() >= MAX_HOOK_BYTES_PER_PASS {
         let wider = read_slice(MAX_SINGLE_RECORD_BYTES)?;
+        let wider_hit_eof = effective_start.saturating_add(wider.len() as u64) >= file_len;
         let (v, c, done) = parse_json_stream_bounded_with_spans(&wider, effective_start, 1);
         values = v;
         consumed = c;
+        saw_eof = wider_hit_eof && values.is_empty();
         complete = done && effective_start + consumed as u64 >= file_len;
     } else {
         complete = complete && effective_start + consumed as u64 >= file_len;
     }
 
+    let next_cursor_u64 = effective_start + consumed as u64;
+    if allow_stat_cache {
+        json_log_stat_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(
+                path.to_path_buf(),
+                JsonLogStatEntry {
+                    file_id: current_file_id.clone(),
+                    sys_id,
+                    file_len,
+                    modified,
+                    cursor: next_cursor_u64,
+                    saw_eof,
+                },
+            );
+    }
+
     Ok(JsonRead {
         values,
-        cursor: i64::try_from(effective_start + consumed as u64).unwrap_or(start_cursor),
+        cursor: i64::try_from(next_cursor_u64).unwrap_or(start_cursor),
         file_len: Some(file_len),
         file_id: Some(current_file_id),
         reset: replaced_or_truncated,
@@ -3364,6 +3537,7 @@ fn read_json_records_bounded(
 
 #[allow(clippy::too_many_arguments)]
 fn read_transcript_records_bounded(
+    session: &SessionId,
     path: &Path,
     start_cursor: i64,
     stored_file_id: Option<&str>,
@@ -3375,6 +3549,7 @@ fn read_transcript_records_bounded(
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            clear_transcript_stat_cache(session);
             return Ok(TranscriptJsonRead {
                 values: Vec::new(),
                 cursor: start_cursor.max(0),
@@ -3401,7 +3576,9 @@ fn read_transcript_records_bounded(
         )));
     }
     let current_file_id = file_identity(&meta);
+    let sys_id = TranscriptFileId::from_metadata(&meta);
     let file_len = meta.len();
+    let modified = meta.modified().ok();
     let start_u64 = u64::try_from(start_cursor.max(0)).unwrap_or(0);
     let replaced_or_truncated =
         stored_file_id.is_some_and(|id| id != current_file_id) || file_len < start_u64;
@@ -3409,6 +3586,7 @@ fn read_transcript_records_bounded(
     // A replaced or truncated transcript resyncs display to the new EOF so historical content is
     // not replayed, while returning the new OS handle so model reporting revokes authority.
     if replaced_or_truncated {
+        clear_transcript_stat_cache(session);
         let source = ClaudeTranscriptRead::open_tail(path, file_len, 0).map_err(|e| {
             NexusError::Internal(format!(
                 "read claude native bridge file {}: {e}",
@@ -3434,7 +3612,96 @@ fn read_transcript_records_bounded(
             Some(floor) => floor < file_len,
             None => file_len > 0 && effective_start == 0,
         };
+    let cached = transcript_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_for_path(session, path);
+
+    let stat_matches = cached.as_ref().is_some_and(|entry| {
+        entry.sys_id.is_reliable()
+            && entry.sys_id == sys_id
+            && entry.file_id == current_file_id
+            && entry.file_len == file_len
+            && entry.modified.is_some()
+            && entry.modified == modified
+            && entry.display_cursor == effective_start
+            && entry.display_saw_eof
+            && (entry.model_floor == model_byte_floor
+                || !has_model_observer
+                || (!model_needs_read && entry.model_saw_eof))
+    });
+    if stat_matches {
+        return Ok(TranscriptJsonRead {
+            values: Vec::new(),
+            cursor: i64::try_from(effective_start).unwrap_or(start_cursor),
+            source: None,
+            file_id: Some(current_file_id),
+            file_len,
+            reset: false,
+            unchanged: true,
+            display_complete: effective_start >= file_len,
+            complete: effective_start >= file_len
+                && (!has_model_observer || model_byte_floor.is_none_or(|f| f >= file_len)),
+        });
+    }
+
+    // When stat changed (or modified is unavailable), verify O(1) 4 KiB edge samples if we have
+    // an anchor at `effective_start` so same-inode prefix/tail rewrites fail closed immediately.
+    let mut next_anchor: Option<(u64, Vec<u8>, Vec<u8>)> = cached.as_ref().and_then(|entry| {
+        entry
+            .edge_anchor
+            .as_ref()
+            .filter(|(off, _, _)| *off == effective_start)
+            .cloned()
+    });
+    if let Some((anchor_off, ref prefix, ref boundary)) = next_anchor {
+        let (file, _) = open_regular_transcript_file(path).map_err(|e| {
+            NexusError::Internal(format!(
+                "open claude native bridge file {}: {e}",
+                path.display()
+            ))
+        })?;
+        if !verify_edge_samples(&file, anchor_off, prefix, boundary).0 {
+            clear_transcript_stat_cache(session);
+            let source = ClaudeTranscriptRead::open_tail(path, file_len, 0).map_err(|e| {
+                NexusError::Internal(format!(
+                    "read claude native bridge file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            return Ok(TranscriptJsonRead {
+                values: Vec::new(),
+                cursor: i64::try_from(file_len).unwrap_or(start_cursor),
+                source: Some(source),
+                file_id: Some(current_file_id),
+                file_len,
+                reset: true,
+                unchanged: false,
+                display_complete: true,
+                complete: true,
+            });
+        }
+    }
+
     if effective_start >= file_len && !model_needs_read {
+        transcript_stat_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(
+                session,
+                TranscriptStatEntry {
+                    path: path.to_path_buf(),
+                    file_id: current_file_id.clone(),
+                    sys_id,
+                    file_len,
+                    modified,
+                    display_cursor: effective_start,
+                    display_saw_eof: true,
+                    model_floor: model_byte_floor,
+                    model_saw_eof: true,
+                    edge_anchor: next_anchor,
+                },
+            );
         return Ok(TranscriptJsonRead {
             values: Vec::new(),
             cursor: i64::try_from(file_len).unwrap_or(start_cursor),
@@ -3451,6 +3718,7 @@ fn read_transcript_records_bounded(
     let display_needs_read = effective_start < file_len;
     let mut display_source: Option<ClaudeTranscriptRead> = None;
     let (mut values, mut consumed, mut display_complete) = (Vec::new(), 0usize, true);
+    let mut display_saw_eof = !display_needs_read;
     if display_needs_read {
         let mut read =
             ClaudeTranscriptRead::open_tail(path, effective_start, max_bytes).map_err(|e| {
@@ -3459,6 +3727,10 @@ fn read_transcript_records_bounded(
                     path.display()
                 ))
             })?;
+        let mut read_hit_eof = read
+            .start_offset()
+            .saturating_add(read.bytes().len() as u64)
+            >= read.file_len();
         let (v, c, done) = parse_json_stream_bounded(read.bytes(), effective_start, max_records);
         values = v;
         consumed = c;
@@ -3475,13 +3747,31 @@ fn read_transcript_records_bounded(
                         path.display()
                     ))
                 })?;
+            read_hit_eof = read
+                .start_offset()
+                .saturating_add(read.bytes().len() as u64)
+                >= read.file_len();
             let (v, c, done) = parse_json_stream_bounded(read.bytes(), effective_start, 1);
             values = v;
             consumed = c;
             display_complete = done && effective_start + consumed as u64 >= read.file_len();
+            display_saw_eof = read_hit_eof && values.is_empty();
         } else {
             display_complete =
                 display_complete && effective_start + consumed as u64 >= read.file_len();
+            display_saw_eof = read_hit_eof && values.len() < max_records;
+        }
+        if consumed > 0 {
+            let committed = &read.bytes()[..consumed];
+            if let Some((ref mut off, ref mut prefix, ref mut boundary)) = next_anchor {
+                update_edge_samples(prefix, boundary, *off, committed);
+                *off = effective_start + consumed as u64;
+            } else if effective_start == 0 {
+                let mut prefix = Vec::new();
+                let mut boundary = Vec::new();
+                update_edge_samples(&mut prefix, &mut boundary, 0, committed);
+                next_anchor = Some((consumed as u64, prefix, boundary));
+            }
         }
         display_source = Some(read);
     }
@@ -3489,10 +3779,12 @@ fn read_transcript_records_bounded(
     // Model scanning progresses independently from display so a lagging model floor can never pin
     // the display cursor at a bounded read-page boundary, while still reusing `display_source` in
     // the common steady state when both start at the same offset.
+    let mut model_saw_eof = !has_model_observer;
     let (model_source, model_complete) = if !has_model_observer {
         (None, display_complete)
     } else if let Some(floor) = model_byte_floor {
         if floor >= file_len {
+            model_saw_eof = true;
             (None, true)
         } else if display_source
             .as_ref()
@@ -3500,6 +3792,8 @@ fn read_transcript_records_bounded(
         {
             let src = display_source.take().unwrap();
             let done = src.scanned_end() >= src.file_len();
+            model_saw_eof =
+                src.start_offset().saturating_add(src.bytes().len() as u64) >= src.file_len();
             (Some(src), done)
         } else {
             let mut src = ClaudeTranscriptRead::open_tail(path, floor, max_bytes).map_err(|e| {
@@ -3521,9 +3815,13 @@ fn read_transcript_records_bounded(
                     })?;
             }
             let done = src.scanned_end() >= src.file_len();
+            model_saw_eof =
+                src.start_offset().saturating_add(src.bytes().len() as u64) >= src.file_len();
             (Some(src), done)
         }
     } else if let Some(src) = display_source.take() {
+        model_saw_eof =
+            src.start_offset().saturating_add(src.bytes().len() as u64) >= src.file_len();
         (Some(src), display_complete)
     } else if model_needs_read {
         let src = ClaudeTranscriptRead::open_tail(path, 0, max_bytes).map_err(|e| {
@@ -3533,14 +3831,37 @@ fn read_transcript_records_bounded(
             ))
         })?;
         let done = src.scanned_end() >= src.file_len();
+        model_saw_eof =
+            src.start_offset().saturating_add(src.bytes().len() as u64) >= src.file_len();
         (Some(src), done)
     } else {
+        model_saw_eof = true;
         (None, display_complete)
     };
 
+    let next_display_cursor = effective_start + consumed as u64;
+    transcript_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record(
+            session,
+            TranscriptStatEntry {
+                path: path.to_path_buf(),
+                file_id: current_file_id.clone(),
+                sys_id,
+                file_len,
+                modified,
+                display_cursor: next_display_cursor,
+                display_saw_eof,
+                model_floor: model_byte_floor,
+                model_saw_eof,
+                edge_anchor: next_anchor,
+            },
+        );
+
     Ok(TranscriptJsonRead {
         values,
-        cursor: i64::try_from(effective_start + consumed as u64).unwrap_or(start_cursor),
+        cursor: i64::try_from(next_display_cursor).unwrap_or(start_cursor),
         source: model_source,
         file_id: Some(current_file_id),
         file_len,
