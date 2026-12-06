@@ -10,6 +10,7 @@ pub const MANUAL: &str = "needs_confirmation_in_terminal";
 pub const QUEUED: &str = "waiting_for_idle";
 pub const AWAITING_NATIVE: &str = "waiting_for_native_model_record";
 const STAGE_WAIT: Duration = Duration::from_secs(8);
+const PENDING_AUTH_RECHECK: Duration = Duration::from_secs(5);
 const NATIVE_RECORD_WAIT: Duration = Duration::from_secs(12);
 
 /// A current-binding precondition that prevented staging any bytes.
@@ -124,6 +125,8 @@ struct Request {
     confirmation_attempted_at: Option<Instant>,
     phase_started_at: Option<Instant>,
     stage_guard: Option<ModelStageGuard>,
+    stage_write_unsettled: bool,
+    last_pending_auth_check: Option<Instant>,
     picker_cancelled: bool,
     confirmed: Option<Value>,
     reason: Option<&'static str>,
@@ -190,7 +193,10 @@ impl SwitchControl {
                 });
             }
         }
-        if self.barrier.is_some() || matches!(self.reason(), Some(MANUAL | AWAITING_NATIVE)) {
+        if self.barrier.is_some()
+            || self.stage_write_unsettled()
+            || matches!(self.reason(), Some(MANUAL | AWAITING_NATIVE))
+        {
             let mut rejected = json!({
                 "bindingId": self.binding_id,
                 "requestId": id,
@@ -242,6 +248,7 @@ impl SwitchControl {
                 && r.effort == params.effort
                 && r.reason == Some(QUEUED)
                 && r.sent_at.is_none()
+                && !r.stage_write_unsettled
         }) {
             // Coalesce only an unwritten command. This caller receives a fresh
             // correlation id and authorization; an older receipt cannot own it.
@@ -258,6 +265,7 @@ impl SwitchControl {
             r.confirmed_model = initial_confirmed_model;
             r.phase_started_at = None;
             r.stage_guard = None;
+            r.last_pending_auth_check = None;
             return Ok(false);
         }
 
@@ -285,6 +293,8 @@ impl SwitchControl {
             confirmation_attempted_at: None,
             phase_started_at: None,
             stage_guard: None,
+            stage_write_unsettled: false,
+            last_pending_auth_check: None,
             picker_cancelled: false,
             confirmed: None,
             reason: Some(QUEUED),
@@ -545,6 +555,7 @@ impl SwitchControl {
             r.confirmation_attempted_at = None;
             r.phase_started_at = None;
             r.stage_guard = None;
+            r.last_pending_auth_check = None;
             r.picker_cancelled = false;
             r.evidence_after = at.max(nexus_common::now());
         } else {
@@ -613,6 +624,60 @@ impl SwitchControl {
 
     pub fn stage_guard(&self) -> Option<ModelStageGuard> {
         self.request.as_ref()?.stage_guard
+    }
+
+    /// Called only while the input lane is owned, before any pending stage
+    /// write. Stable guards must not keep revoked authority indefinitely.
+    pub fn waiting_authorized(&mut self, guard: ModelStageGuard, now: Instant) -> bool {
+        let Some(r) = self.request.as_mut().filter(|r| r.reason == Some(QUEUED)) else {
+            return false;
+        };
+        if r.stage_guard == Some(guard)
+            && r.last_pending_auth_check
+                .is_some_and(|at| now.saturating_duration_since(at) < PENDING_AUTH_RECHECK)
+        {
+            return true;
+        }
+        r.last_pending_auth_check = Some(now);
+        self.check_authority()
+    }
+
+    /// Once Stage has been handed to the terminal, no pre-send snapshot can
+    /// certify that it wrote zero bytes, even if the await is canceled.
+    pub fn stage_write_enqueued(&mut self) {
+        if let Some(r) = &mut self.request {
+            r.stage_guard = None;
+            r.stage_write_unsettled = true;
+        }
+    }
+
+    pub fn stage_write_unsettled(&self) -> bool {
+        self.request.as_ref().is_some_and(|r| r.stage_write_unsettled)
+    }
+
+    pub fn stage_write_rejected_before_bytes(&mut self) {
+        if let Some(r) = &mut self.request {
+            r.stage_write_unsettled = false;
+        }
+    }
+
+    /// Called only by explicit Stop while holding the exclusive input lane.
+    pub fn retire_unwritten_for_stop(&mut self) -> bool {
+        if self.barrier.is_some() || self.check_composer {
+            return false;
+        }
+        let Some(r) = self.request.as_mut().filter(|r| {
+            r.reason == Some(QUEUED) && r.sent_at.is_none() && !r.stage_write_unsettled
+                && r.stage_guard.is_some_and(|guard| guard.wait_reason() == "waiting_for_native_proof")
+        }) else {
+            return false;
+        };
+        r.reason = Some("model_command_not_sent");
+        let mut fact = r.failure_fact("model_command_not_sent");
+        fact["stageGuard"] = json!(r.stage_guard.map(ModelStageGuard::as_str));
+        fact["disposition"] = "canceled_for_explicit_stop".into();
+        self.not_sent = Some(fact);
+        true
     }
 
     /// Only a composer/write-fence wait after native idle spends STAGE_WAIT.
@@ -693,6 +758,7 @@ impl SwitchControl {
         if let Some(r) = &mut self.request {
             r.reason = Some(MANUAL);
             r.stage_guard = None;
+            r.stage_write_unsettled = false;
         }
     }
     pub fn staged(&mut self) {

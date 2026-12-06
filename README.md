@@ -51,6 +51,8 @@ choices through the Gateway. A controller can queue a choice from a picker or ty
 native model error are hidden on that connection until an account update or
 reconnection; native listings alone cannot prove account entitlement. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
 `/model <id>` in the agent conversation. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
+Headed Claude keeps a model choice queued through the current turn. If the terminal
+cannot accept the change after verified idle, Nexus reports that it was not sent.
 If initial model-source capture fails, the existing presence reconciler retries attachment for the
 same live owned runtime. Only fresh native responses activate recovered model evidence.
 reconnection; native listings alone cannot prove account entitlement. After a successful

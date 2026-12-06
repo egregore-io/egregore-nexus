@@ -3380,7 +3380,10 @@ impl HarnessInput for ClaudeNativeHarness {
         let queued_model_first = self.completion.can_interrupt_before_queued_model();
         // Stop never starts or awaits a queued model command before its interrupt. Refuse a
         // staged/confirming switch at once, retaining the existing exact native-key fences.
-        if !queued_model_first && !self.completion.model_switch_quiet() {
+        let canceled_unwritten = !queued_model_first
+            && lane.is_some()
+            && self.completion.retire_unwritten_model_for_stop();
+        if !queued_model_first && !canceled_unwritten && !self.completion.model_switch_quiet() {
             return Err(nexus_pty::headed_pre_entry_deferred_error(
                 INTERRUPT_LANE_BUSY,
             ));

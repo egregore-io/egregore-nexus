@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 fn seeded_claude_catalog() -> nexus_harness_claude::native::model_catalog::ModelCatalog {
@@ -254,6 +256,11 @@ impl HarnessInput for ModelTerminal {
     async fn send_turn(&self, text: &str) -> Result<(), String> {
         self.writes.lock().unwrap().push(text.into());
         Err("fixture received user prompt".into())
+    }
+
+    async fn interrupt_active_turn(&self) -> Result<(), String> {
+        self.writes.lock().unwrap().push("\u{1b}".into());
+        Ok(())
     }
 
     fn slash_command_surface(&self) -> nexus_pty::CommandSurface {
@@ -587,6 +594,92 @@ async fn claude_headed_model_interrupt_open_turn_before_queued_switch_is_staged(
     assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
     completion.invalidate();
     drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_headed_model_stop_retires_only_lane_owned_unwritten_proof_wait() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    let ack = harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    // A lane-owned probe deterministically records missing native proof.
+    let lane = completion.lock_input().await;
+    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_err());
+    let state = harness.acp_state().await.unwrap();
+    assert_eq!(state["modelSwitch"]["stageGuard"], "hook_tail_unobserved");
+    assert!(state["modelSwitch"]["sent"].is_null());
+    // No lane means no retirement and no interrupt of the queued switch.
+    assert!(harness.interrupt_active_turn().await.is_err());
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    assert!(harness.acp_state().await.unwrap()["modelSwitch"]["notSent"].is_null());
+    drop(lane);
+
+    harness.interrupt_active_turn().await.unwrap();
+    let after = harness.acp_state().await.unwrap();
+    let not_sent = &after["modelSwitch"]["notSent"];
+    assert_eq!(not_sent["requestId"], ack["modelSwitch"]["requested"]["requestId"]);
+    assert_eq!(not_sent["bindingId"], ack["modelSwitch"]["requested"]["bindingId"]);
+    assert_eq!(not_sent["disposition"], "canceled_for_explicit_stop");
+    assert!(after["modelSwitch"]["sent"].is_null());
+    assert!(after["modelSwitch"]["rejected"].is_null());
+    assert!(completion.model_switch_quiet());
+    assert_eq!(terminal.writes.lock().unwrap().as_slice(), ["\u{1b}"]);
+    completion.invalidate();
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_headed_model_rechecks_revocation_without_native_guard_change() {
+    let completion = seeded_completion(Some("native".into()), None);
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    let permitted = Arc::new(AtomicBool::new(true));
+    let check = {
+        let permitted = permitted.clone();
+        Arc::new(move || permitted.load(Ordering::SeqCst).then_some(()).ok_or("authority_revoked"))
+    };
+    crate::daemon::services::acp_session::MODEL_SWITCH_CHECK
+        .scope(
+            check,
+            harness.acp_call(
+                "_nexus/session/queue_model_switch",
+                serde_json::json!({"sessionId":"s","modelId":"opus"}),
+            ),
+        )
+        .await
+        .unwrap();
+    {
+        let _lane = completion.lock_input().await;
+        assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_err());
+    }
+    let waiting = harness.acp_state().await.unwrap();
+    assert_eq!(waiting["modelSwitch"]["stageGuard"], "hook_tail_unobserved");
+    permitted.store(false, Ordering::SeqCst);
+    // No hook, terminal or binding transition wakes this queued request.
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["rejected"].is_null() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after = harness.acp_state().await.unwrap();
+    assert_eq!(after["modelSwitch"]["rejected"]["reason"], "authority_revoked");
+    assert!(after["modelSwitch"]["sent"].is_null());
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    assert!(completion.model_switch_quiet());
+    completion.invalidate();
 }
 
 #[tokio::test]

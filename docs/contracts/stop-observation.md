@@ -48,7 +48,10 @@ check authority, current terminal observation, and the human-input fences. If
 the composer cannot accept the command after verified idle, the request settles
 as not sent, not a provider refusal. Only a correlated native confirmation
 establishes a successful switch. The model state exposes a bounded pre-send
-guard code without terminal text, tool data, or credentials.
+guard code without terminal text, tool data, or credentials. An explicit Stop
+at an unproved boundary may retire an entirely unwritten selection only while
+holding the input lane. Stop during a known open turn preserves the queued
+selection, and Stop still cannot overtake a staged or partially sent switch.
 
 ## Timing diagnostics and evidence limits
 

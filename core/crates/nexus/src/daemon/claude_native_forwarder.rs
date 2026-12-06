@@ -3200,6 +3200,28 @@ impl ClaudeTurnCompletion {
         )
     }
 
+    /// The caller holds the input lane through Escape. A known open turn
+    /// uses the normal path and keeps its pending model selection.
+    pub(super) fn retire_unwritten_model_for_stop(&self) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || (state.open.is_some() && !state.unknown && !state.ambiguous)
+            || !state.model_switch.retire_unwritten_for_stop()
+        {
+            return false;
+        }
+        state.revision += 1;
+        tracing::info!(
+            target: "nexus::model_switch",
+            observation_owner = %self.owner,
+            observation_revision = state.revision,
+            "retired unwritten headed model switch for explicit Stop"
+        );
+        drop(state);
+        self.notify.notify_waiters();
+        true
+    }
+
     pub(crate) fn can_interrupt_before_queued_model(&self) -> bool {
         let state = self.activity.lock().unwrap();
         state.valid_owner
@@ -3207,6 +3229,7 @@ impl ClaudeTurnCompletion {
             && !state.ambiguous
             && state.open.is_some()
             && state.model_switch.queued_command().is_some()
+            && !state.model_switch.stage_write_unsettled()
             && !state.model_switch.blocked_by_old_command()
             && !state.model_switch.check_composer
     }
@@ -3329,6 +3352,7 @@ impl ClaudeTurnCompletion {
         // The task owns this captured binding. Replacement wakes the task and revokes
         // its emission authority. The caller canceling after acceptance cannot replay a write.
         tokio::spawn(async move {
+            let mut reported_lane_wait = false;
             loop {
                 let changed = owner.notify.notified();
                 tokio::pin!(changed);
@@ -3344,13 +3368,20 @@ impl ClaudeTurnCompletion {
                             state.model_switch_worker = false;
                             return;
                         }
-                        if state.model_switch.queued_command().is_some()
-                            && !state.model_switch.blocked_by_old_command()
-                        {
-                            owner.wait_for_model_stage(&mut state, ModelStageGuard::InputLaneBusy);
+                        if !reported_lane_wait {
+                            // The other lane owner may already be staging bytes.
+                            // Log this worker's wait, not a zero-write proof.
+                            tracing::info!(
+                                target: "nexus::model_switch",
+                                observation_owner = %owner.owner,
+                                stage_guard = ModelStageGuard::InputLaneBusy.as_str(),
+                                "headed model worker waiting for the input lane"
+                            );
+                            reported_lane_wait = true;
                         }
                         continue;
                     };
+                    reported_lane_wait = false;
                     if !owner.dispatch_model(&*input).await {
                         owner.confirm_model_dialog(&*input).await;
                         let mut state = owner.activity.lock().unwrap();
@@ -3487,15 +3518,12 @@ impl ClaudeTurnCompletion {
 
     fn wait_for_model_stage(&self, state: &mut ClaudeActivity, guard: ModelStageGuard) -> bool {
         let changed = state.model_switch.stage_guard() != Some(guard);
-        // Recheck when the gate changes and retain the independent checks at
-        // Stage and Enter. A pending request has no authority to write keys.
-        if changed && !state.model_switch.check_authority() {
+        let now = tokio::time::Instant::now().into_std();
+        if !state.model_switch.waiting_authorized(guard, now) {
             state.revision += 1;
             return false;
         }
-        let waiting = state
-            .model_switch
-            .wait_for_stage(guard, tokio::time::Instant::now().into_std());
+        let waiting = state.model_switch.wait_for_stage(guard, now);
         if changed || !waiting {
             state.revision += 1;
             tracing::info!(
@@ -3519,6 +3547,14 @@ impl ClaudeTurnCompletion {
                 return false;
             };
             if !state.valid_owner {
+                return false;
+            }
+            if state.model_switch.stage_write_unsettled() {
+                // A previous lane owner was canceled while Stage was in flight.
+                // Do not stage again or turn this into an unwritten wait.
+                state.model_switch.manual();
+                state.model_switch.staged();
+                state.revision += 1;
                 return false;
             }
             if state.model_switch.blocked_by_old_command() {
@@ -3602,7 +3638,10 @@ impl ClaudeTurnCompletion {
                     state.revision += 1;
                     return false;
                 }
-                Ok(Some(pending)) => (command, generation, pending),
+                Ok(Some(pending)) => {
+                    state.model_switch.stage_write_enqueued();
+                    (command, generation, pending)
+                }
             }
         };
         match pending_stage.wait().await {
@@ -3621,6 +3660,7 @@ impl ClaudeTurnCompletion {
                 if !state.valid_owner {
                     return false;
                 }
+                state.model_switch.stage_write_rejected_before_bytes();
                 return self.wait_for_model_stage(&mut state, ModelStageGuard::WriteFenceChanged);
             }
             Err(_) => {
