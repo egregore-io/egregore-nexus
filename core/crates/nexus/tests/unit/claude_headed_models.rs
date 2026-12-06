@@ -637,6 +637,65 @@ async fn claude_headed_model_stop_retires_only_lane_owned_unwritten_proof_wait()
 }
 
 #[tokio::test(start_paused = true)]
+async fn claude_headed_model_stop_refuses_when_fresh_native_end_supersedes_held_guard() {
+    let hook_dir = tempfile::tempdir().unwrap();
+    let hook_path = hook_dir.path().join("hooks.jsonl");
+    let completion = seeded_completion(Some("native".into()), Some(hook_path.clone()));
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+    std::fs::write(&hook_path, [0, 0]).unwrap();
+    completion.observe_hooks(&[native_hook("UserPromptSubmit", "work", 1)], Some(2), false);
+    let ack = harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId":"s","modelId":"opus"}),
+        )
+        .await
+        .unwrap();
+    let lane = completion.lock_input().await;
+    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_err());
+    let waiting = harness.acp_state().await.unwrap();
+    assert_eq!(waiting["modelSwitch"]["stageGuard"], "native_turn_unknown");
+
+    // A matching root Stop completes the previously unread tail. The queued
+    // worker has not redispatched, so its last guard still says Unknown.
+    std::fs::write(&hook_path, [0, 0, 0]).unwrap();
+    completion.observe_hooks(&[native_hook("Stop", "", 3)], Some(3), true);
+    assert_eq!(
+        completion.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+    assert_eq!(
+        harness.acp_state().await.unwrap()["modelSwitch"]["stageGuard"],
+        "native_turn_unknown"
+    );
+    drop(lane);
+
+    // No yield before the real Stop tries the free lane. It must refuse
+    // without either canceling the queued selection or writing Escape.
+    assert!(completion.try_lock_operator_input().is_some());
+    let mut stop = Box::pin(harness.interrupt_active_turn());
+    let refused = match futures::poll!(stop.as_mut()) {
+        std::task::Poll::Ready(Err(error)) => error,
+        other => panic!("Stop must refuse once the native boundary proves idle: {other:?}"),
+    };
+    drop(stop);
+    assert!(nexus_pty::parse_headed_pre_entry_deferred(&refused).is_some());
+    let after = harness.acp_state().await.unwrap();
+    assert_eq!(
+        after["modelSwitch"]["requested"],
+        ack["modelSwitch"]["requested"]
+    );
+    assert!(after["modelSwitch"]["notSent"].is_null());
+    assert!(after["modelSwitch"]["sent"].is_null());
+    assert!(terminal.writes.lock().unwrap().is_empty());
+    completion.invalidate();
+}
+
+#[tokio::test(start_paused = true)]
 async fn claude_headed_model_rechecks_revocation_without_native_guard_change() {
     let completion = seeded_completion(Some("native".into()), None);
     let terminal = Arc::new(ModelTerminal::default());

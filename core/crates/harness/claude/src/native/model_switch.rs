@@ -46,6 +46,17 @@ impl ModelStageGuard {
         matches!(self, Self::ComposerUnavailable | Self::WriteFenceChanged)
     }
 
+    fn is_unproved_native_boundary(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingSubmit
+                | Self::HookUnobserved
+                | Self::HookAdvanced
+                | Self::TurnAmbiguous
+                | Self::TurnUnknown
+        )
+    }
+
     fn wait_reason(self) -> &'static str {
         match self {
             Self::TurnOpen => "waiting_for_turn",
@@ -661,20 +672,24 @@ impl SwitchControl {
         }
     }
 
-    /// Called only by explicit Stop while holding the exclusive input lane.
-    pub fn retire_unwritten_for_stop(&mut self) -> bool {
-        if self.barrier.is_some() || self.check_composer {
+    /// Called only by explicit Stop with current native proof checked under the input lane.
+    pub fn retire_unwritten_for_stop(&mut self, current_guard: ModelStageGuard) -> bool {
+        if !current_guard.is_unproved_native_boundary() || self.barrier.is_some() || self.check_composer
+        {
             return false;
         }
         let Some(r) = self.request.as_mut().filter(|r| {
-            r.reason == Some(QUEUED) && r.sent_at.is_none() && !r.stage_write_unsettled
-                && r.stage_guard.is_some_and(|guard| guard.wait_reason() == "waiting_for_native_proof")
+            r.reason == Some(QUEUED)
+                && r.sent_at.is_none()
+                && !r.stage_write_unsettled
+                && r.stage_guard.is_some_and(ModelStageGuard::is_unproved_native_boundary)
         }) else {
             return false;
         };
         r.reason = Some("model_command_not_sent");
+        r.stage_guard = Some(current_guard);
         let mut fact = r.failure_fact("model_command_not_sent");
-        fact["stageGuard"] = json!(r.stage_guard.map(ModelStageGuard::as_str));
+        fact["stageGuard"] = json!(current_guard.as_str());
         fact["disposition"] = "canceled_for_explicit_stop".into();
         self.not_sent = Some(fact);
         true

@@ -11,7 +11,7 @@ use nexus_contracts::{
     RuntimeSubagentSummary,
 };
 use nexus_harness_claude::native::model_catalog::{ClaudeProbeContext, ModelCatalog};
-use nexus_harness_claude::native::model_switch::{ModelStageGuard, SwitchControl, MANUAL};
+use nexus_harness_claude::native::model_switch::{ModelStageGuard, SwitchControl, MANUAL, QUEUED};
 use nexus_pty::{HarnessInput, PendingAutomatedWrite, PtyError, SlashCommandStep};
 use serde_json::{json, Value};
 
@@ -3200,14 +3200,18 @@ impl ClaudeTurnCompletion {
         )
     }
 
-    /// The caller holds the input lane through Escape. A known open turn
-    /// uses the normal path and keeps its pending model selection.
+    /// The caller holds the input lane through Escape. Neither a known open
+    /// turn nor a now-proven idle boundary lets this path retire the selection.
     pub(super) fn retire_unwritten_model_for_stop(&self) -> bool {
         let mut state = self.activity.lock().unwrap();
-        if !state.valid_owner
-            || (state.open.is_some() && !state.unknown && !state.ambiguous)
-            || !state.model_switch.retire_unwritten_for_stop()
-        {
+        if !state.valid_owner || state.model_switch.reason() != Some(QUEUED) {
+            return false;
+        }
+        // A worker's last diagnostic can outlive the hook update that proves idle.
+        let Err(guard) = self.model_native_stage_boundary(&state) else {
+            return false;
+        };
+        if !state.model_switch.retire_unwritten_for_stop(guard) {
             return false;
         }
         state.revision += 1;
@@ -3538,6 +3542,36 @@ impl ClaudeTurnCompletion {
         waiting
     }
 
+    /// Shared by staging and explicit Stop, with the input lane and activity held.
+    /// Returns the current complete hook length only at a model-safe native boundary.
+    fn model_native_stage_boundary(&self, state: &ClaudeActivity) -> Result<u64, ModelStageGuard> {
+        if state.ambiguous {
+            return Err(ModelStageGuard::TurnAmbiguous);
+        }
+        if state.open.is_some() {
+            return Err(if state.unknown {
+                ModelStageGuard::TurnUnknown
+            } else {
+                ModelStageGuard::TurnOpen
+            });
+        }
+        if state.model_switch.awaiting_submit.is_some() {
+            return Err(ModelStageGuard::AwaitingSubmit);
+        }
+        let (Some(observed), Some(current)) = (state.model_switch.hook_len, self.hook_length(state))
+        else {
+            return Err(ModelStageGuard::HookUnobserved);
+        };
+        if current != observed {
+            return Err(ModelStageGuard::HookAdvanced);
+        }
+        let startup = state.model_switch.startup_offset == Some(state.offset) && !self.adopting;
+        if state.unknown && !startup {
+            return Err(ModelStageGuard::TurnUnknown);
+        }
+        Ok(current)
+    }
+
     /// Called with the input lane held. True means to keep waiting for a native boundary.
     async fn dispatch_model(&self, input: &dyn HarnessInput) -> bool {
         let transcript_source = self.transcript_source_snapshot();
@@ -3563,36 +3597,13 @@ impl ClaudeTurnCompletion {
                     return true;
                 }
             }
-            if state.ambiguous {
-                return self.wait_for_model_stage(&mut state, ModelStageGuard::TurnAmbiguous);
-            }
-            if state.open.is_some() {
-                let guard = if state.unknown {
-                    ModelStageGuard::TurnUnknown
-                } else {
-                    ModelStageGuard::TurnOpen
-                };
-                return self.wait_for_model_stage(&mut state, guard);
-            }
             // Don't spend the composer budget while the binding has not proved
             // a native boundary, even if its open-turn record is missing.
-            let hook_len = self.hook_length(&state);
-            let startup = state.model_switch.startup_offset == Some(state.offset) && !self.adopting;
-            let blocked = if state.model_switch.awaiting_submit.is_some() {
-                Some(ModelStageGuard::AwaitingSubmit)
-            } else if state.model_switch.hook_len.is_none() || hook_len.is_none() {
-                Some(ModelStageGuard::HookUnobserved)
-            } else if hook_len != state.model_switch.hook_len {
-                Some(ModelStageGuard::HookAdvanced)
-            } else if state.unknown && !startup {
-                Some(ModelStageGuard::TurnUnknown)
-            } else {
-                None
+            let hook_len = match self.model_native_stage_boundary(&state) {
+                Ok(hook_len) => hook_len,
+                Err(guard) => return self.wait_for_model_stage(&mut state, guard),
             };
-            if let Some(guard) = blocked {
-                return self.wait_for_model_stage(&mut state, guard);
-            }
-            let floor = hook_len.unwrap_or(state.offset).max(state.offset);
+            let floor = hook_len.max(state.offset);
             let transcript_floor =
                 Self::transcript_floor_with_source(&state, transcript_source.as_ref());
             state
