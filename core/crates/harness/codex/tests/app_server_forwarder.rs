@@ -542,3 +542,164 @@ async fn forwarder_publishes_tool_call_observations_once_per_item_phase() {
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-1062: `RolloutTailer` + `poll_and_confirm_rollout` settle receipts for both the idle
+/// `turn/start` (`event_msg` `user_message`) shape and the `event_msg` `item_completed`
+/// (`UserMessage`) shape, while rejecting non-UserMessage items and mismatched ids.
+#[tokio::test]
+async fn t1062_rollout_tailer_confirms_both_user_message_and_item_completed_user_message() {
+    use nexus_common::input_receipt::InputReceiptKind;
+    use nexus_harness_codex::app_server::{spawn_codex_forwarder_scoped, CodexThreadScope};
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    let dir = tempdir("t1062-forwarder-rollout");
+    let sessions = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout_path = sessions.join("rollout-fake-thread.jsonl");
+    let init_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns());
+    std::fs::write(
+        &rollout_path,
+        format!(
+            "{}\n",
+            json!({"timestamp": init_ts, "type": "session_meta", "payload": {"id": "fake-thread"}})
+        ),
+    )
+    .unwrap();
+
+    let srv = CodexAppServer::start(SupervisorOpts {
+        codex_exe: FAKE_BIN.to_string(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("codex-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
+        env: vec![("FAKE_CODEX_NO_ROLLOUT".into(), "1".into())],
+    })
+    .await
+    .expect("fake app-server should start");
+
+    let cli = Arc::new(
+        CodexAppServerClient::connect(srv.socket(), "nexus")
+            .await
+            .expect("nexus client should connect"),
+    );
+    let thread = cli
+        .thread_start()
+        .await
+        .expect("thread_start should succeed");
+    assert_eq!(thread, "fake-thread");
+
+    let tracker = CodexTurnTracker::default();
+    tracker.set_rollout_source(&thread, Some(sessions.clone()), Some(rollout_path.clone()));
+    let sink = Arc::new(RecSink::default());
+    let h = spawn_codex_forwarder_scoped(
+        SessionId("s_t1062_fwd".into()),
+        cli,
+        sink.clone(),
+        Arc::new(AutoApprove),
+        tracker.clone(),
+        None,
+        CodexThreadScope::bound(thread.clone(), Some(sessions)),
+    );
+
+    let append_row = |entry: serde_json::Value| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_path)
+            .unwrap();
+        writeln!(file, "{entry}").unwrap();
+        file.flush().unwrap();
+    };
+    let ts = || nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 50_000);
+
+    // 1. Idle `turn/start` `event_msg` `user_message` shape.
+    let q_idle = tracker.queue_accepted_user_input_echo(&thread, "idle prompt".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q_idle, "t1");
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": "idle prompt"
+        }
+    }));
+    tracker
+        .wait_for_accepted_user_input_echo(&thread, "t1", "idle prompt", Duration::from_secs(2))
+        .await
+        .expect("idle user_message rollout row must settle receipt");
+
+    // 2. Busy `turn/steer` `event_msg` `item_completed` `UserMessage` shape.
+    let dm_text = "<nexus-batch dms=\"1\" thread=\"0\" total=\"1\" receiver=\"s_t1062_fwd\">\n  <nexus from=\"quill\" kind=\"agent\" scope=\"dm\" id=\"m_fwd_t1062\">steered dm</nexus>\n</nexus-batch>".to_string();
+    let dm_kind = InputReceiptKind::bus_from_envelope(&dm_text);
+    let q_steer =
+        tracker.queue_accepted_user_input_echo_with_kind(&thread, dm_text.clone(), dm_kind.clone());
+    tracker.record_accepted_user_input_echo_for_queued(&q_steer, "t1");
+
+    // Negative controls do not settle.
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t1",
+            "item": {"type": "AgentMessage", "id": "am-neg", "content": [{"type": "text", "text": dm_text}]}
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-other",
+            "item": {"type": "UserMessage", "id": "um-wrong-turn", "content": [{"type": "text", "text": dm_text}]}
+        }
+    }));
+    assert!(
+        tracker
+            .wait_for_accepted_user_input_echo_with_kind(
+                &thread,
+                "t1",
+                &dm_kind,
+                &dm_text,
+                Duration::from_millis(150),
+            )
+            .await
+            .is_err(),
+        "negative control rows must not confirm receipt"
+    );
+
+    // Matching `item_completed` `UserMessage` settles immediately.
+    append_row(json!({
+        "timestamp": ts(),
+        "ordinal": 70,
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t1",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-steer-1",
+                "content": [{"type": "text", "text": dm_text, "text_elements": []}]
+            }
+        }
+    }));
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            &thread,
+            "t1",
+            &dm_kind,
+            &dm_text,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("busy item_completed UserMessage rollout row must settle receipt");
+
+    h.abort();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

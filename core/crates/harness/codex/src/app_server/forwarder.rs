@@ -1738,7 +1738,7 @@ impl RolloutTailer {
     }
 }
 
-fn rollout_user_message_row(
+pub(super) fn rollout_user_message_row(
     line: &[u8],
     end_offset: u64,
     file_id: Option<String>,
@@ -1748,32 +1748,80 @@ fn rollout_user_message_row(
         return None;
     }
     let payload = value.get("payload")?;
-    if payload.get("type").and_then(Value::as_str) != Some("user_message") {
-        return None;
-    }
-    let message = payload.get("message").and_then(Value::as_str)?;
-    if message.is_empty() {
-        return None;
-    }
-    let id = value
-        .get("id")
-        .and_then(Value::as_str)
-        .or_else(|| payload.get("id").and_then(Value::as_str))
-        .map(str::to_string);
     let raw_timestamp = value
         .get("timestamp")
         .and_then(Value::as_str)
         .or_else(|| payload.get("timestamp").and_then(Value::as_str))
         .map(str::to_string);
     let timestamp = raw_timestamp.as_deref().and_then(parse_rfc3339_timestamp);
-    Some(RolloutUserMessageRow {
-        id,
-        text: message.to_string(),
-        raw_timestamp,
-        timestamp,
-        end_offset,
-        file_id,
-    })
+    let turn_id = payload
+        .get("turn_id")
+        .or_else(|| payload.get("turnId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let thread_id = payload
+        .get("thread_id")
+        .or_else(|| payload.get("threadId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+
+    match payload.get("type").and_then(Value::as_str)? {
+        "user_message" => {
+            let message = payload.get("message").and_then(Value::as_str)?;
+            if message.is_empty() {
+                return None;
+            }
+            let id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("id").and_then(Value::as_str))
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            Some(RolloutUserMessageRow {
+                id,
+                text: message.to_string(),
+                raw_timestamp,
+                timestamp,
+                end_offset,
+                file_id,
+                turn_id,
+                thread_id,
+            })
+        }
+        "item_completed" => {
+            let item = payload.get("item")?;
+            if !matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("UserMessage" | "userMessage")
+            ) {
+                return None;
+            }
+            let text = user_message_text(item);
+            if text.is_empty() {
+                return None;
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("id").and_then(Value::as_str))
+                .or_else(|| value.get("id").and_then(Value::as_str))
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            Some(RolloutUserMessageRow {
+                id,
+                text,
+                raw_timestamp,
+                timestamp,
+                end_offset,
+                file_id,
+                turn_id,
+                thread_id,
+            })
+        }
+        _ => None,
+    }
 }
 
 async fn poll_and_confirm_rollout(

@@ -402,13 +402,22 @@ fn tool_item_ok(item: &Value) -> bool {
 }
 
 pub(super) fn user_message_text(item: &Value) -> String {
-    let Some(content) = item.get("content").and_then(Value::as_array) else {
-        return String::new();
+    let Some(content) = item
+        .get("content")
+        .and_then(Value::as_array)
+        .or_else(|| item.get("input").and_then(Value::as_array))
+    else {
+        return item
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
     };
     content
         .iter()
         .filter_map(|part| match part.get("type").and_then(Value::as_str) {
-            Some("text") => part
+            Some("text" | "input_text") => part
                 .get("text")
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())

@@ -57,7 +57,8 @@ impl InputKey {
     }
 }
 
-/// One `event_msg` `user_message` entry read from Codex's rollout `.jsonl`.
+/// One user-message entry (`user_message` or `item_completed` `UserMessage`) read from Codex's
+/// rollout `.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RolloutUserMessageRow {
     pub id: Option<String>,
@@ -66,6 +67,8 @@ pub(super) struct RolloutUserMessageRow {
     pub timestamp: Option<RowTimestamp>,
     pub end_offset: u64,
     pub file_id: Option<String>,
+    pub(super) turn_id: Option<String>,
+    pub(super) thread_id: Option<String>,
 }
 
 impl RolloutUserMessageRow {
@@ -1681,6 +1684,8 @@ impl CodexTurnTracker {
                 timestamp: None,
                 end_offset,
                 file_id: file_id.map(str::to_owned),
+                turn_id: None,
+                thread_id: None,
             },
         )
         .into_iter()
@@ -1693,6 +1698,13 @@ impl CodexTurnTracker {
         thread_id: &str,
         row: &RolloutUserMessageRow,
     ) -> Vec<(Option<String>, InputReceiptKind, String)> {
+        if row
+            .thread_id
+            .as_deref()
+            .is_some_and(|row_tid| row_tid != thread_id)
+        {
+            return Vec::new();
+        }
         let row_identity = row.row_identity();
         let mut inner = self.lock(thread_id);
         let (exact_consumed_before, bus_consumed_before) = {
@@ -1715,8 +1727,13 @@ impl CodexTurnTracker {
                 } else {
                     exact_consumed_before || exact_claimed
                 };
+                let turn_matches = row
+                    .turn_id
+                    .as_deref()
+                    .is_none_or(|row_turn| row_turn == queue[idx].turn_id);
                 let matches = !queue[idx].rollout_confirmed
                     && !blocked_by_fence
+                    && turn_matches
                     && row_is_fresh_for_pending(
                         queue[idx].rollout_file_id.as_deref(),
                         queue[idx].rollout_after_offset,
@@ -1780,7 +1797,11 @@ impl CodexTurnTracker {
                     } else {
                         exact_claimed = true;
                     }
-                    confirmed.push((None, pending.receipt_kind.clone(), pending.text.clone()));
+                    confirmed.push((
+                        row.turn_id.clone(),
+                        pending.receipt_kind.clone(),
+                        pending.text.clone(),
+                    ));
                 }
             }
         }

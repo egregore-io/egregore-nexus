@@ -810,3 +810,177 @@ async fn t539_bus_to_busy_codex_echoed_promptly_is_submitted() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// T-1062: busy Codex `turn/steer` writes `event_msg` `item_completed` with `UserMessage`
+/// (not `user_message`) to the rollout `.jsonl`. `RolloutTailer` + `poll_and_confirm_rollout`
+/// must settle the steered DM receipt from that shape while rejecting non-UserMessage items,
+/// empty content, and mismatched `thread_id`/`turn_id`.
+#[tokio::test]
+async fn t1062_busy_steer_bus_dm_settles_from_rollout_item_completed_user_message() {
+    use nexus_contracts::ports::AgentTurnExecutionPort;
+    use nexus_contracts::BusPromptAdmission;
+    use std::io::Write as _;
+
+    let dir = tempdir("t1062_steer_rollout");
+    let sessions = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout_path = sessions.join("rollout-fake-thread.jsonl");
+    let init_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns());
+    std::fs::write(
+        &rollout_path,
+        format!(
+            "{}\n",
+            json!({"timestamp": init_ts, "type": "session_meta", "payload": {"id": "fake-thread"}})
+        ),
+    )
+    .unwrap();
+
+    let (dir, server, transport, session) = setup_with_env(
+        "t1062_steer_rollout",
+        dir,
+        vec![("FAKE_CODEX_NO_ROLLOUT".into(), "1".into())],
+    )
+    .await;
+    transport
+        .turn_tracker()
+        .observe_active_turn("fake-thread", "t1");
+    let sink = Arc::new(RecSink::default());
+    let client = Arc::new(
+        CodexAppServerClient::connect(server.socket(), "observer")
+            .await
+            .unwrap(),
+    );
+    client.thread_resume("fake-thread").await.unwrap();
+    let forwarder = spawn_steer_forwarder(
+        &dir,
+        "fake-thread",
+        session.clone(),
+        client,
+        sink.clone(),
+        transport.turn_tracker().clone(),
+    );
+
+    let dm_text = "<nexus-batch dms=\"1\" thread=\"0\" total=\"1\" receiver=\"s_t1062_steer_rollout\">\n  <nexus from=\"quill\" kind=\"agent\" scope=\"dm\" id=\"m_t1062_steer\">check steer receipt</nexus>\n</nexus-batch>".to_string();
+    let admission = tokio::time::timeout(
+        Duration::from_secs(6),
+        AgentTurnExecutionPort::queue_prompt_observed(
+            &transport,
+            &session,
+            dm_text.clone(),
+            sink.clone(),
+            accepted_event(&session, "check steer receipt"),
+        ),
+    )
+    .await
+    .expect("busy steer returns NativeQueued without blocking on turn completion")
+    .expect("steer admitted");
+    let BusPromptAdmission::NativeQueued(settlement) = admission else {
+        panic!("expected NativeQueued while rollout has not recorded UserMessage yet, got {admission:?}");
+    };
+    assert_eq!(user_inputs(&sink.0.lock().await), 0);
+
+    let mut settlement = tokio::spawn(settlement);
+    let append_row = |entry: serde_json::Value| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_path)
+            .unwrap();
+        writeln!(file, "{entry}").unwrap();
+        file.flush().unwrap();
+    };
+    let ts = || nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 50_000);
+
+    // Negative controls: AgentMessage, Reasoning, empty content, wrong turn_id, wrong thread_id.
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t1",
+            "item": {"type": "AgentMessage", "id": "am-neg", "content": [{"type": "text", "text": dm_text}]}
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t1",
+            "item": {"type": "Reasoning", "id": "r-neg", "content": [{"type": "text", "text": dm_text}]}
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t1",
+            "item": {"type": "UserMessage", "id": "um-empty", "content": []}
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-other",
+            "item": {"type": "UserMessage", "id": "um-wrong-turn", "content": [{"type": "text", "text": dm_text}]}
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "other-thread",
+            "turn_id": "t1",
+            "item": {"type": "UserMessage", "id": "um-wrong-thread", "content": [{"type": "text", "text": dm_text}]}
+        }
+    }));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut settlement)
+            .await
+            .is_err(),
+        "negative control rollout entries must not settle the steered DM receipt"
+    );
+    assert_eq!(user_inputs(&sink.0.lock().await), 0);
+
+    // Matching busy `turn/steer` rollout entry (`event_msg` `item_completed` `UserMessage`).
+    append_row(json!({
+        "timestamp": ts(),
+        "ordinal": 70,
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t1",
+            "item": {
+                "type": "UserMessage",
+                "id": "01a21885-1034-7622-a5f4-3833ed0c2e74",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": dm_text,
+                        "text_elements": []
+                    }
+                ]
+            }
+        }
+    }));
+
+    let settled = tokio::time::timeout(Duration::from_secs(3), settlement)
+        .await
+        .expect("matching item_completed UserMessage settles steer receipt")
+        .unwrap();
+    settled.expect("steer delivery confirmed from rollout item_completed UserMessage");
+    assert_eq!(user_inputs(&sink.0.lock().await), 1);
+
+    forwarder.abort();
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
