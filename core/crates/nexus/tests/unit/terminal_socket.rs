@@ -598,3 +598,86 @@ async fn unbind_terminates_connected_terminal_client() {
     let _ = pty.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn forward_attached_input_swallows_ctrl_c_when_binding_is_retired() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingWriter(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl nexus_pty::TerminalWriter for RecordingWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    struct RetiredBackend {
+        output: broadcast::Sender<Vec<u8>>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl TerminalBackend for RetiredBackend {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.output.subscribe(),
+                writer: Arc::new(RecordingWriter(self.writes.clone())),
+            }
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NeverCalledCtrlCGuard(AtomicUsize);
+    #[async_trait::async_trait]
+    impl CtrlCInterruptGuard for NeverCalledCtrlCGuard {
+        async fn handle_ctrl_c(&self, _session: &SessionId) -> CtrlCOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            CtrlCOutcome::Interrupted
+        }
+    }
+
+    let (output, _keepalive) = broadcast::channel(8);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn TerminalBackend> = Arc::new(RetiredBackend {
+        output,
+        writes: writes.clone(),
+    });
+    let writer = backend.attach().writer;
+    let guard_impl = Arc::new(NeverCalledCtrlCGuard(AtomicUsize::new(0)));
+    let ctrl_c_guard: Arc<dyn CtrlCInterruptGuard> = guard_impl.clone();
+    let (_binding_tx, binding_active) = watch::channel(false);
+    let (notice_tx, mut notice_rx) = mpsc::channel(8);
+    let session = SessionId("s_t1007_retired_forward".into());
+
+    forward_attached_input(
+        b"ab\x03cd".to_vec(),
+        &session,
+        &backend,
+        &writer,
+        &ctrl_c_guard,
+        &binding_active,
+        &notice_tx,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    assert_eq!(
+        guard_impl.0.load(Ordering::SeqCst),
+        0,
+        "retired binding must swallow 0x03 without invoking CtrlCInterruptGuard"
+    );
+    let notice = notice_rx
+        .try_recv()
+        .expect("expected retired-binding held OSC notice");
+    let notice_text = String::from_utf8_lossy(&notice);
+    assert!(
+        notice_text.contains("terminal binding retired (swallowed)"),
+        "unexpected notice: {notice_text}"
+    );
+    let written = writes.lock().unwrap().clone();
+    assert!(
+        !written.iter().flatten().any(|&b| b == 0x03),
+        "raw 0x03 must never reach PTY writer: {written:?}"
+    );
+    assert_eq!(written, vec![b"ab".to_vec(), b"cd".to_vec()]);
+}
