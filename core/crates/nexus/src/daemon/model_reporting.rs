@@ -54,6 +54,117 @@ use crate::daemon::services::presence::{PresenceWriter, TransportRegistry, Trans
 
 type Outcome = Result<bool, String>;
 
+pub(crate) const MODEL_PROJECTION_COALESCE_WINDOW: Duration = Duration::from_secs(1);
+
+fn reports_semantically_equal(a: &RuntimeModelReport, b: &RuntimeModelReport) -> bool {
+    a.backend == b.backend
+        && a.observer_active == b.observer_active
+        && a.configured == b.configured
+        && a.turn_selected == b.turn_selected
+        && a.response_reported == b.response_reported
+        && a.telemetry == b.telemetry
+}
+
+fn model_slot_changed_semantically(
+    prev: &ModelEvidenceSlot,
+    next: &ModelEvidenceSlot,
+    is_response: bool,
+) -> bool {
+    match (prev, next) {
+        (
+            ModelEvidenceSlot::Observed {
+                capability: prev_cap,
+                observation: prev_obs,
+            },
+            ModelEvidenceSlot::Observed {
+                capability: next_cap,
+                observation: next_obs,
+            },
+        ) => {
+            prev_cap != next_cap
+                || prev_obs.model_id != next_obs.model_id
+                || prev_obs.provider_id != next_obs.provider_id
+                || (is_response
+                    && (prev_obs.native_turn_id != next_obs.native_turn_id
+                        || prev_obs.native_message_id != next_obs.native_message_id))
+        }
+        (
+            ModelEvidenceSlot::Unknown {
+                capability: prev_cap,
+                reason: prev_reason,
+            },
+            ModelEvidenceSlot::Unknown {
+                capability: next_cap,
+                reason: next_reason,
+            },
+        ) => prev_cap != next_cap || prev_reason != next_reason,
+        (
+            ModelEvidenceSlot::Invalid {
+                capability: prev_cap,
+                reason: prev_reason,
+            },
+            ModelEvidenceSlot::Invalid {
+                capability: next_cap,
+                reason: next_reason,
+            },
+        ) => prev_cap != next_cap || prev_reason != next_reason,
+        _ => true,
+    }
+}
+
+fn telemetry_slot_immediate_transition(
+    prev: TelemetryAvailability,
+    next: TelemetryAvailability,
+) -> bool {
+    (prev != TelemetryAvailability::Invalid && next == TelemetryAvailability::Invalid)
+        || (prev == TelemetryAvailability::Unknown && next == TelemetryAvailability::Observed)
+}
+
+fn telemetry_changed_immediately(
+    prev: Option<&RuntimeTelemetryReport>,
+    next: Option<&RuntimeTelemetryReport>,
+) -> bool {
+    match (prev, next) {
+        (None, None) => false,
+        (Some(_), None) => true,
+        (None, Some(next)) => [next.usage.status, next.context.status, next.quota.status]
+            .into_iter()
+            .any(|status| {
+                matches!(
+                    status,
+                    TelemetryAvailability::Invalid | TelemetryAvailability::Observed
+                )
+            }),
+        (Some(prev), Some(next)) => {
+            telemetry_slot_immediate_transition(prev.usage.status, next.usage.status)
+                || telemetry_slot_immediate_transition(prev.context.status, next.context.status)
+                || telemetry_slot_immediate_transition(prev.quota.status, next.quota.status)
+        }
+    }
+}
+
+fn should_project_immediately(
+    prev: &RuntimeModelReport,
+    next: &RuntimeModelReport,
+    last_projected_at: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> bool {
+    if prev.observer_active != next.observer_active || prev.backend != next.backend {
+        return true;
+    }
+    if model_slot_changed_semantically(&prev.configured, &next.configured, false)
+        || model_slot_changed_semantically(&prev.turn_selected, &next.turn_selected, false)
+        || model_slot_changed_semantically(&prev.response_reported, &next.response_reported, true)
+    {
+        return true;
+    }
+    if telemetry_changed_immediately(prev.telemetry.as_deref(), next.telemetry.as_deref()) {
+        return true;
+    }
+    last_projected_at
+        .is_none_or(|t| now.saturating_duration_since(t) >= MODEL_PROJECTION_COALESCE_WINDOW)
+}
+
 enum OfflineOperation {
     Presence {
         writer: PresenceWriter,
@@ -2576,6 +2687,10 @@ impl Inner {
         }
         cell.claimed.send_replace(Some(Ok(true)));
         let mut persisted_sequence = 0;
+        let mut last_projected = cell.initial.clone();
+        let mut last_applied_report = cell.initial.clone();
+        let mut last_projected_at = Some(tokio::time::Instant::now());
+        let mut pending_flush_deadline: Option<tokio::time::Instant> = None;
         loop {
             let snapshot = updates.borrow_and_update().clone();
             if snapshot.closed {
@@ -2584,7 +2699,7 @@ impl Inner {
                     require_lane(cell, &lane)?;
                     self.cleanup(cell, &mut lane).await?
                 };
-                if changed {
+                if changed || pending_flush_deadline.is_some() {
                     self.events
                         .project_runtime_binding(&cell.key.runtime_id, &cell.key.agent_id)
                         .await;
@@ -2596,17 +2711,58 @@ impl Inner {
                     continue;
                 };
                 persisted_sequence = snapshot.sequence;
-                if changed {
+                if !changed {
+                    cell.close();
+                    continue;
+                }
+                last_applied_report = snapshot.report.clone();
+                if reports_semantically_equal(&snapshot.report, &last_projected) {
+                    pending_flush_deadline = None;
+                    continue;
+                }
+                let now = tokio::time::Instant::now();
+                if should_project_immediately(
+                    &last_projected,
+                    &snapshot.report,
+                    last_projected_at,
+                    now,
+                ) {
+                    pending_flush_deadline = None;
                     self.events
                         .project_runtime_binding(&cell.key.runtime_id, &cell.key.agent_id)
                         .await;
-                } else {
-                    cell.close();
+                    last_projected = snapshot.report;
+                    last_projected_at = Some(tokio::time::Instant::now());
+                } else if pending_flush_deadline.is_none() {
+                    let base = last_projected_at.unwrap_or(now);
+                    pending_flush_deadline = Some(base + MODEL_PROJECTION_COALESCE_WINDOW);
                 }
                 continue;
             }
-            if updates.changed().await.is_err() {
-                cell.close();
+            match pending_flush_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        changed = updates.changed() => {
+                            if changed.is_err() {
+                                cell.close();
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            pending_flush_deadline = None;
+                            self.events
+                                .project_runtime_binding(&cell.key.runtime_id, &cell.key.agent_id)
+                                .await;
+                            last_projected = last_applied_report.clone();
+                            last_projected_at = Some(tokio::time::Instant::now());
+                        }
+                    }
+                }
+                None => {
+                    if updates.changed().await.is_err() {
+                        cell.close();
+                    }
+                }
             }
         }
     }

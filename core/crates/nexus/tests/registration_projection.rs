@@ -11,7 +11,8 @@ use nexus::daemon::{
 };
 use nexus_common::Config;
 use nexus_contracts::{
-    GatewayProjectionEvent, GatewayProjectionKind, HarnessId, RegisterRequest, SessionId, Tier,
+    AgentId, EventSink, GatewayProjectionEffect, GatewayProjectionEvent, GatewayProjectionKind,
+    HarnessId, Presence, RegisterRequest, SessionId, Tier,
 };
 use nexus_store::{
     repos::{AgentRuntimes, Sessions},
@@ -506,4 +507,124 @@ async fn boot_adoption_upgrades_legacy_tmux_capsule_and_keeps_pty_transport_proj
     supervisor.kill_all();
 }
 
-use nexus_contracts::EventSink;
+#[tokio::test]
+async fn noop_resumed_register_does_not_emit_duplicate_projections() {
+    let (_dir, store, state, publisher, sid, aid) = fixture(Path::Identity).await;
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET last_heartbeat = 1 WHERE session_id = ?1",
+            [sid.0.clone()],
+        )
+        .await
+        .unwrap();
+
+    let mut rx = publisher.subscribe();
+    let mut lifecycle = state.ws.subscribe();
+    assert_eq!(
+        register(&state, Path::Identity, &sid, &aid).await.unwrap(),
+        sid
+    );
+    assert!(
+        projections(&mut rx).is_empty(),
+        "no-op online resume must emit zero identity/runtime projections"
+    );
+    while let Ok(event) = lifecycle.try_recv() {
+        assert_ne!(event.method, "agent.spawned");
+        assert_ne!(event.method, "agent.status");
+    }
+    let heartbeat = Sessions::new(&store)
+        .find_by_session_id(&sid)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_heartbeat
+        .unwrap();
+    assert!(heartbeat > 1, "no-op resume must still advance heartbeat");
+
+    // A genuine presence/runtime change must still emit projections.
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Offline)
+        .await
+        .unwrap();
+    AgentRuntimes::new(&store)
+        .set_presence(&sid.0, Presence::Offline)
+        .await
+        .unwrap();
+    assert_eq!(
+        register(&state, Path::Identity, &sid, &aid).await.unwrap(),
+        sid
+    );
+    let events = projections(&mut rx);
+    assert_bound(&events, &sid, &aid);
+    assert!(
+        matches!(lifecycle.try_recv(), Ok(event) if event.method == "agent.status"),
+        "offline -> online resume must still emit agent.status"
+    );
+}
+
+#[tokio::test]
+async fn runtime_only_change_does_not_reemit_unchanged_identity_projection() {
+    let (_dir, store, state, publisher, sid, aid) = fixture(Path::Identity).await;
+    let agent_id = AgentId(aid.clone());
+    let mut rx = publisher.subscribe();
+
+    // First project_runtime_binding primes the WsSink diff cache for both entities.
+    state.ws.project_runtime_binding(&sid, &agent_id).await;
+    let first = projections(&mut rx);
+    assert_eq!(
+        first.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            GatewayProjectionKind::IdentityUpserted,
+            GatewayProjectionKind::RuntimeUpserted,
+        ]
+    );
+
+    // Mutate only the runtime; unchanged IdentityUpserted must be suppressed.
+    AgentRuntimes::new(&store)
+        .set_presence(&sid.0, Presence::Busy)
+        .await
+        .unwrap();
+    state.ws.project_runtime_binding(&sid, &agent_id).await;
+    let second = projections(&mut rx);
+    assert_eq!(
+        second.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![GatewayProjectionKind::RuntimeUpserted]
+    );
+    assert_eq!(second[0].payload["presence"], "busy");
+
+    // Repeating with neither changed emits zero projections.
+    state.ws.project_runtime_binding(&sid, &agent_id).await;
+    assert!(projections(&mut rx).is_empty());
+
+    // Delete/stop invalidates the cached entries so re-upserting the same state emits again.
+    state
+        .ws
+        .project(GatewayProjectionEffect {
+            event_id: "test-identity-removed".into(),
+            occurred_at: nexus_common::now(),
+            kind: GatewayProjectionKind::IdentityRemoved,
+            payload: serde_json::json!({ "agentId": aid }),
+        })
+        .await;
+    state
+        .ws
+        .project(GatewayProjectionEffect {
+            event_id: "test-runtime-stopped".into(),
+            occurred_at: nexus_common::now(),
+            kind: GatewayProjectionKind::RuntimeStopped,
+            payload: serde_json::json!({ "runtimeId": sid.0 }),
+        })
+        .await;
+    let _ = projections(&mut rx);
+
+    state.ws.project_runtime_binding(&sid, &agent_id).await;
+    let reupserted = projections(&mut rx);
+    assert_eq!(
+        reupserted.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            GatewayProjectionKind::IdentityUpserted,
+            GatewayProjectionKind::RuntimeUpserted,
+        ]
+    );
+}

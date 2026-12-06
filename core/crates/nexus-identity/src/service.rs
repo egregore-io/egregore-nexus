@@ -1427,7 +1427,7 @@ impl IdentityPort for Identity {
             });
 
             let completion: Result<(RegisterResponse, Option<String>), NexusError> = async {
-            let (session_id, lifecycle, publish_resume_status, publish_spawn) = match outcome {
+            let (session_id, lifecycle, publish_resume_status, publish_spawn, resumed_pre_state) = match outcome {
                 RegisterOutcome::Resumed(row) => {
                     if row.entity_kind()? != (req.locality, requested_nature) {
                         return Err(NexusError::Invalid(format!(
@@ -1455,9 +1455,29 @@ impl IdentityPort for Identity {
                                 .await?;
                         }
                     }
+                    let pre_runtime = if row.is_agent() {
+                        AgentRuntimes::new(&self.store)
+                            .find_by_runtime_id(&row.session_id.0)
+                            .await?
+                    } else {
+                        None
+                    };
+                    let has_active_siblings = match pre_runtime.as_ref() {
+                        Some(rt) => !AgentRuntimes::new(&self.store)
+                            .active_sibling_runtime_pairs(&rt.agent_id, &rt.runtime_id)
+                            .await?
+                            .is_empty(),
+                        None => false,
+                    };
                     let publish = row.presence.as_deref() != Some("online");
                     self.rebind_resume(&row, &req).await?;
-                    (row.session_id, "resume", publish, false)
+                    (
+                        row.session_id.clone(),
+                        "resume",
+                        publish,
+                        false,
+                        Some((row, pre_runtime, has_active_siblings)),
+                    )
                 }
                 RegisterOutcome::Created(row) => {
                     // An explicit immutable identity is already fully preflighted. Stamp it on the
@@ -1471,7 +1491,7 @@ impl IdentityPort for Identity {
                                 .await?;
                         }
                     }
-                    (row.session_id, "register", false, true)
+                    (row.session_id, "register", false, true, None)
                 }
             };
             let row = Sessions::new(&self.store)
@@ -1494,23 +1514,64 @@ impl IdentityPort for Identity {
             } else {
                 (None, None)
             };
-            if !publish_spawn {
+            let mut should_project_binding = false;
+            if let Some((pre_row, pre_runtime, has_active_siblings)) = resumed_pre_state.as_ref() {
                 // The exact stable binding is committed before either representation becomes
                 // live. Human resumes refresh only their session, never an agent runtime.
+                let canonical_name = req.agent_id.as_ref().and(req.name.as_deref());
+                let expected_metadata =
+                    metadata_with_access(pre_row.metadata_json.as_deref(), req.access.as_deref())?;
+                let session_changed =
+                    pre_row.agent_id.as_deref() != agent_id.as_ref().map(|id| id.0.as_str())
+                        || pre_row.presence.as_deref() != Some("online")
+                        || canonical_name
+                            .is_some_and(|name| pre_row.name.as_deref() != Some(name))
+                        || pre_row.agent.as_deref() != Some(req.harness.as_str())
+                        || pre_row.kind != requested_kind
+                        || pre_row.tier != tier_str(req.tier)
+                        || (pre_row.transport.is_none()
+                            && pre_row.harness_session_id.as_deref()
+                                != Some(req.harness_session_id.as_str()))
+                        || expected_metadata != pre_row.metadata_json;
+
                 Sessions::new(&self.store).touch_heartbeat(&session_id).await?;
-                Sessions::new(&self.store).set_presence(&session_id, Presence::Online).await?;
+                if pre_row.presence.as_deref() != Some("online") {
+                    Sessions::new(&self.store)
+                        .set_presence(&session_id, Presence::Online)
+                        .await?;
+                }
                 if let Some(agent_id) = agent_id.as_ref() {
+                    let runtime_needs_activation = pre_runtime.as_ref().is_none_or(|rt| {
+                        !rt.active || rt.stopped_at.is_some() || *has_active_siblings
+                    });
+                    let runtime_needs_presence_online = pre_runtime
+                        .as_ref()
+                        .is_none_or(|rt| rt.presence.as_deref() != Some("online"));
+                    let runtime_changed = pre_runtime.as_ref().is_none_or(|rt| {
+                        rt.agent_id != agent_id.0 || rt.presence.as_deref() != Some("online")
+                    });
+
                     let runtimes = AgentRuntimes::new(&self.store);
-                    if self.runtime_activation.is_some() {
-                        self.activate_registration_runtime(
-                            RuntimeActivationRequest::ActivateExisting {
-                                runtime_id: session_id.clone(), agent_id: agent_id.clone(),
-                            }, &transition, &mut disposition,
-                        ).await?;
-                    } else {
-                        runtimes.set_active(&session_id.0, true).await?;
+                    if runtime_needs_activation {
+                        if self.runtime_activation.is_some() {
+                            self.activate_registration_runtime(
+                                RuntimeActivationRequest::ActivateExisting {
+                                    runtime_id: session_id.clone(),
+                                    agent_id: agent_id.clone(),
+                                },
+                                &transition,
+                                &mut disposition,
+                            )
+                            .await?;
+                        } else {
+                            runtimes.set_active(&session_id.0, true).await?;
+                        }
                     }
-                    runtimes.set_presence(&session_id.0, Presence::Online).await?;
+                    if runtime_needs_presence_online {
+                        runtimes.set_presence(&session_id.0, Presence::Online).await?;
+                    }
+                    should_project_binding =
+                        session_changed || runtime_changed || runtime_needs_activation;
                 }
             }
             if publish_spawn {
@@ -1549,7 +1610,7 @@ impl IdentityPort for Identity {
                     })
                     .await;
             }
-            if !publish_spawn {
+            if should_project_binding {
                 if let Some(agent_id) = &agent_id {
                     self.events.project_runtime_binding(&session_id, agent_id).await;
                 }

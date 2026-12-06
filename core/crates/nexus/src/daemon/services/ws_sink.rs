@@ -1,13 +1,17 @@
 //! Daemon event-sink projection and gateway publication.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use nexus_contracts::{EventSink, GatewayProjectionEffect, Notification, WsEvent, JSONRPC_VERSION};
+use nexus_contracts::{
+    EventSink, GatewayProjectionEffect, GatewayProjectionKind, Notification, WsEvent,
+    JSONRPC_VERSION,
+};
 use nexus_store::repos::{
     AgentAccessGrants, AgentRuntimes, Agents, AppendOutcome, ChildStreamBounds, ChildStreamEvents,
     DaemonState, IdentitySessions, Sessions,
@@ -15,6 +19,50 @@ use nexus_store::repos::{
 use nexus_store::Store;
 
 use crate::daemon::transcript_archive::archive_codex_once;
+
+#[derive(Default)]
+struct ProjectionDiffCache {
+    daemon_epoch: Option<String>,
+    identities: HashMap<String, serde_json::Value>,
+    runtimes: HashMap<String, serde_json::Value>,
+}
+
+impl ProjectionDiffCache {
+    fn sync_epoch(
+        &mut self,
+        gateway_stream: Option<&crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
+    ) {
+        let Some(gateway_stream) = gateway_stream else {
+            return;
+        };
+        let epoch = gateway_stream.projection_stats().daemon_epoch;
+        if self.daemon_epoch.as_deref() != Some(epoch.as_str()) {
+            self.daemon_epoch = Some(epoch);
+            self.identities.clear();
+            self.runtimes.clear();
+        }
+    }
+
+    fn invalidate(&mut self, effect: &GatewayProjectionEffect) {
+        match effect.kind {
+            GatewayProjectionKind::IdentityUpserted
+            | GatewayProjectionKind::IdentityRemoved
+            | GatewayProjectionKind::IdentityMetadataUpdated => {
+                if let Some(agent_id) = effect.payload.get("agentId").and_then(|v| v.as_str()) {
+                    self.identities.remove(agent_id);
+                }
+            }
+            GatewayProjectionKind::RuntimeUpserted
+            | GatewayProjectionKind::RuntimeStopped
+            | GatewayProjectionKind::PresenceChanged => {
+                if let Some(runtime_id) = effect.payload.get("runtimeId").and_then(|v| v.as_str()) {
+                    self.runtimes.remove(runtime_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// The daemon's [`EventSink`]. Every service emits `WsEvent`s through this; the sink buffers live
 /// session activity in the volatile store, materializes finalized `/agent` history rows at turn
@@ -33,6 +81,12 @@ pub struct WsSink {
     /// The daemon boot epoch, captured once from the store's daemon state. Child lane rows are
     /// recorded only under this captured authority, never under a placeholder.
     boot_epoch: Arc<std::sync::OnceLock<String>>,
+    /// Last-emitted canonical projection payloads for `project_runtime_binding`, keyed by
+    /// `agent_id` / `runtime_id` and scoped to the active `daemon_epoch`.
+    projection_cache: Arc<Mutex<ProjectionDiffCache>>,
+    /// Serializes `project_runtime_binding` reads and cache-diff publication so concurrent calls
+    /// cannot observe stale SQLite snapshots and overwrite newer cached projections.
+    projection_serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WsSink {
@@ -45,6 +99,8 @@ impl WsSink {
             store,
             child_stream_bounds: ChildStreamBounds::default(),
             boot_epoch: Arc::new(std::sync::OnceLock::new()),
+            projection_cache: Arc::new(Mutex::new(ProjectionDiffCache::default())),
+            projection_serial: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -98,6 +154,17 @@ impl WsSink {
     /// Subscribe a local observer to the in-process notification stream.
     pub fn subscribe(&self) -> broadcast::Receiver<Notification> {
         self.tx.subscribe()
+    }
+
+    fn publish_projection_effect(&self, effect: GatewayProjectionEffect) {
+        if let Some(gateway_stream) = &self.gateway_stream {
+            gateway_stream.publish_projection(
+                effect.event_id,
+                effect.kind,
+                effect.occurred_at,
+                effect.payload,
+            );
+        }
     }
 
     /// Wrap a [`WsEvent`] into a JSON-RPC [`Notification`] (dotted `type` → `method`).
@@ -435,20 +502,54 @@ impl EventSink for WsSink {
             name: None,
             agent_id: Some(agent.0.clone()),
         };
+        let _serial = self.projection_serial.lock().await;
         for effect in self.lifecycle_projection_effects(&binding).await {
-            self.project(effect).await;
+            let mut cache = self.projection_cache.lock().unwrap();
+            cache.sync_epoch(self.gateway_stream.as_ref());
+            let should_emit = match effect.kind {
+                GatewayProjectionKind::IdentityUpserted => {
+                    let key = effect
+                        .payload
+                        .get("agentId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(agent.0.as_str());
+                    if cache.identities.get(key) == Some(&effect.payload) {
+                        false
+                    } else {
+                        cache
+                            .identities
+                            .insert(key.to_string(), effect.payload.clone());
+                        true
+                    }
+                }
+                GatewayProjectionKind::RuntimeUpserted => {
+                    let key = effect
+                        .payload
+                        .get("runtimeId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(session.0.as_str());
+                    if cache.runtimes.get(key) == Some(&effect.payload) {
+                        false
+                    } else {
+                        cache
+                            .runtimes
+                            .insert(key.to_string(), effect.payload.clone());
+                        true
+                    }
+                }
+                _ => true,
+            };
+            if should_emit {
+                self.publish_projection_effect(effect);
+            }
         }
     }
 
     async fn project(&self, effect: GatewayProjectionEffect) {
-        if let Some(gateway_stream) = &self.gateway_stream {
-            gateway_stream.publish_projection(
-                effect.event_id,
-                effect.kind,
-                effect.occurred_at,
-                effect.payload,
-            );
-        }
+        let mut cache = self.projection_cache.lock().unwrap();
+        cache.sync_epoch(self.gateway_stream.as_ref());
+        cache.invalidate(&effect);
+        self.publish_projection_effect(effect);
     }
 
     async fn emit(&self, event: WsEvent) {
