@@ -17,10 +17,11 @@ use nexus_contracts::{AgentUpdateKind, SessionId};
 use nexus_harness_claude::native::bridge::{write_launch_settings, ClaudeNativeBridgePaths};
 use nexus_harness_claude::native::forwarder::{
     file_identity, forward_once, forward_once_with_observations, read_transcript_records_bounded,
-    ClaudeHookObservationSink,
+    transcript_read_metrics, ClaudeHookObservationSink,
 };
 use nexus_harness_claude::native::model_reporting::{
-    ClaudeResponseModel, ClaudeTranscriptCheckpoint, ClaudeTranscriptRead, CONTINUITY_SAMPLE_BYTES,
+    ClaudeResponseModel, ClaudeTranscriptCheckpoint, ClaudeTranscriptRead, TranscriptReadMetrics,
+    CONTINUITY_SAMPLE_BYTES,
 };
 use nexus_harness_claude::native::transcript::ClaudeHookRecord;
 use nexus_harness_claude::native::transcript_watch::TranscriptFileWatcher;
@@ -30,18 +31,6 @@ use nexus_harness_claude::storage::{
 use nexus_store::Store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-
-#[cfg(target_os = "linux")]
-static MEASURE: Mutex<()> = Mutex::new(());
-
-#[cfg(target_os = "linux")]
-fn rchar() -> u64 {
-    let io = std::fs::read_to_string("/proc/self/io").expect("/proc/self/io");
-    io.lines()
-        .find_map(|line| line.strip_prefix("rchar:"))
-        .map(|value| value.trim().parse().unwrap())
-        .expect("rchar")
-}
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -279,7 +268,7 @@ async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
     std::fs::write(&path, &initial).unwrap();
 
     // Direct production reader control: second unchanged poll returns `unchanged: true`,
-    // `source: None`, and performs zero `read()` bytes.
+    // `source: None`, and performs zero transcript opens or reads.
     let probe_session = SessionId("s_stat_skip_probe".to_string());
     let first = read_transcript_records_bounded(
         &probe_session,
@@ -297,26 +286,15 @@ async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
     assert!(first.source.is_some());
     assert_eq!(first.cursor, initial.len() as i64);
     assert!(first.complete);
+    assert_eq!(
+        first.read_metrics,
+        TranscriptReadMetrics {
+            file_opens: 1,
+            bytes_read: initial.len() as u64,
+        }
+    );
 
-    #[cfg(target_os = "linux")]
-    let (second, read_delta) = {
-        let _guard = MEASURE.lock().unwrap();
-        let before = rchar();
-        let second = read_transcript_records_bounded(
-            &probe_session,
-            &path,
-            first.cursor,
-            first.file_id.as_deref(),
-            Some(initial.len() as u64),
-            true,
-            262_144,
-            256,
-        )
-        .unwrap();
-        let after = rchar();
-        (second, after.saturating_sub(before))
-    };
-    #[cfg(not(target_os = "linux"))]
+    let probe_before = transcript_read_metrics(&probe_session);
     let second = read_transcript_records_bounded(
         &probe_session,
         &path,
@@ -328,6 +306,7 @@ async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
         256,
     )
     .unwrap();
+    let probe_delta = transcript_read_metrics(&probe_session).saturating_sub(probe_before);
 
     assert!(second.unchanged);
     assert!(second.source.is_none());
@@ -335,10 +314,25 @@ async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
     assert!(second.values.is_empty());
     assert!(second.complete);
     assert_eq!(second.cursor, initial.len() as i64);
-    #[cfg(target_os = "linux")]
-    assert_eq!(read_delta, 0, "unchanged stat-skip poll must read 0 bytes");
+    assert_eq!(
+        second.read_metrics,
+        TranscriptReadMetrics {
+            file_opens: 0,
+            bytes_read: 0,
+        },
+        "unchanged stat-skip poll must perform 0 transcript opens and read 0 bytes"
+    );
+    assert_eq!(
+        probe_delta,
+        TranscriptReadMetrics {
+            file_opens: 0,
+            bytes_read: 0,
+        },
+        "session-scoped transcript read counter must stay at 0 across unchanged stat-skip poll"
+    );
 
-    // End-to-end forwarder control: idle poll does not invoke `observe_models` or emit events.
+    // End-to-end forwarder control: idle poll does not invoke `observe_models`, emit events,
+    // or open/read the transcript file.
     let (store, session, paths, sink, fdir) = setup_forwarder("stat-skip-fwd").await;
     let transcript = paths.bridge_dir.join("transcript.jsonl");
     std::fs::write(&transcript, &initial).unwrap();
@@ -357,9 +351,10 @@ async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
     assert_eq!(sink.take_texts(), vec!["HELLO_STAT"]);
     let calls_after_first = owner.observe_calls.load(Ordering::SeqCst);
 
+    let fwd_before = transcript_read_metrics(&session);
     forward_once_with_observations(
         store,
-        session,
+        session.clone(),
         paths,
         Arc::new(sink.clone()),
         None,
@@ -367,11 +362,20 @@ async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
     )
     .await
     .unwrap();
+    let fwd_delta = transcript_read_metrics(&session).saturating_sub(fwd_before);
     assert!(sink.take_all().is_empty());
     assert_eq!(
         owner.observe_calls.load(Ordering::SeqCst),
         calls_after_first,
         "unchanged poll must stat-skip without invoking observe_models"
+    );
+    assert_eq!(
+        fwd_delta,
+        TranscriptReadMetrics {
+            file_opens: 0,
+            bytes_read: 0,
+        },
+        "idle forward_once poll must perform 0 transcript opens and read 0 transcript bytes"
     );
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -448,10 +452,11 @@ async fn append_only_growth_parses_delta_with_exact_sha256_and_floor_filtered_mo
     assert!(direct_cp.verify_full_prefix());
 
     // Real forwarder pass processes only the appended delta and updates `ModelOwner`'s checkpoint
-    // to the bit-for-bit exact full-file SHA-256.
+    // to the bit-for-bit exact full-file SHA-256 without re-reading the >150 KiB prefix.
+    let fwd_before = transcript_read_metrics(&session);
     forward_once_with_observations(
         store,
-        session,
+        session.clone(),
         paths,
         Arc::new(sink.clone()),
         None,
@@ -459,6 +464,17 @@ async fn append_only_growth_parses_delta_with_exact_sha256_and_floor_filtered_mo
     )
     .await
     .unwrap();
+    let fwd_delta = transcript_read_metrics(&session).saturating_sub(fwd_before);
+    assert!(fwd_delta.file_opens >= 1);
+    assert!(fwd_delta.bytes_read > 0);
+    assert!(
+        fwd_delta.bytes_read <= (4 * CONTINUITY_SAMPLE_BYTES + appended.len()) as u64
+            && fwd_delta.bytes_read < initial.len() as u64,
+        "append poll must perform bounded O(delta) reads, got {} bytes for {} delta vs {} prefix",
+        fwd_delta.bytes_read,
+        appended.len(),
+        initial.len()
+    );
 
     assert_eq!(sink.take_texts(), vec!["DELTA_REPLY"]);
     assert_eq!(*owner.seen.lock().unwrap(), vec!["m-new"]);
@@ -582,8 +598,16 @@ async fn partial_trailing_json_line_split_across_forwarder_polls_never_drops_or_
     .unwrap();
     assert!(p_idle.unchanged);
     assert!(p_idle.source.is_none());
+    assert_eq!(
+        p_idle.read_metrics,
+        TranscriptReadMetrics {
+            file_opens: 0,
+            bytes_read: 0,
+        }
+    );
 
     let calls_before_idle = owner.observe_calls.load(Ordering::SeqCst);
+    let idle_before = transcript_read_metrics(&session);
     forward_once_with_observations(
         store.clone(),
         session.clone(),
@@ -594,9 +618,17 @@ async fn partial_trailing_json_line_split_across_forwarder_polls_never_drops_or_
     )
     .await
     .unwrap();
+    let idle_delta = transcript_read_metrics(&session).saturating_sub(idle_before);
     assert_eq!(
         owner.observe_calls.load(Ordering::SeqCst),
         calls_before_idle
+    );
+    assert_eq!(
+        idle_delta,
+        TranscriptReadMetrics {
+            file_opens: 0,
+            bytes_read: 0,
+        }
     );
     assert!(sink.take_all().is_empty());
 
@@ -886,26 +918,8 @@ async fn resumed_nonzero_display_floor_seeds_edge_anchor_and_detects_head_and_ta
         .unwrap();
         assert!(sink.take_all().is_empty());
 
-        // Second unchanged poll at nonzero EOF stat-skips with zero reads.
-        #[cfg(target_os = "linux")]
-        let (p2, read_delta) = {
-            let _guard = MEASURE.lock().unwrap();
-            let before = rchar();
-            let p2 = read_transcript_records_bounded(
-                &probe_session,
-                &transcript,
-                initial_eof as i64,
-                Some(&live_fid),
-                None,
-                false,
-                262_144,
-                256,
-            )
-            .unwrap();
-            let after = rchar();
-            (p2, after.saturating_sub(before))
-        };
-        #[cfg(not(target_os = "linux"))]
+        // Second unchanged poll at nonzero EOF stat-skips with zero transcript opens or reads.
+        let probe_before = transcript_read_metrics(&probe_session);
         let p2 = read_transcript_records_bounded(
             &probe_session,
             &transcript,
@@ -917,11 +931,28 @@ async fn resumed_nonzero_display_floor_seeds_edge_anchor_and_detects_head_and_ta
             256,
         )
         .unwrap();
+        let probe_delta = transcript_read_metrics(&probe_session).saturating_sub(probe_before);
         assert!(p2.unchanged);
         assert!(p2.source.is_none());
-        #[cfg(target_os = "linux")]
-        assert_eq!(read_delta, 0);
+        assert!(!p2.reset);
+        assert_eq!(
+            p2.read_metrics,
+            TranscriptReadMetrics {
+                file_opens: 0,
+                bytes_read: 0,
+            },
+            "{mode}: unchanged poll at nonzero EOF must perform 0 opens and read 0 bytes"
+        );
+        assert_eq!(
+            probe_delta,
+            TranscriptReadMetrics {
+                file_opens: 0,
+                bytes_read: 0,
+            },
+            "{mode}: session-scoped read counter must stay at 0 on unchanged nonzero-EOF poll"
+        );
 
+        let fwd_before = transcript_read_metrics(&session);
         forward_once(
             store.clone(),
             session.clone(),
@@ -930,7 +961,16 @@ async fn resumed_nonzero_display_floor_seeds_edge_anchor_and_detects_head_and_ta
         )
         .await
         .unwrap();
+        let fwd_delta = transcript_read_metrics(&session).saturating_sub(fwd_before);
         assert!(sink.take_all().is_empty());
+        assert_eq!(
+            fwd_delta,
+            TranscriptReadMetrics {
+                file_opens: 0,
+                bytes_read: 0,
+            },
+            "{mode}: second forward_once poll at nonzero EOF must perform 0 opens and read 0 bytes"
+        );
 
         // Perform same-inode rewrite (head offset 0..4096 or boundary-tail right before floor) + append.
         let mutate_at = match mode {

@@ -33,7 +33,8 @@ use crate::native::compaction::{
 use crate::native::message_delta::parse_message_display_value;
 use crate::native::model_reporting::{
     capture_edge_samples_from_file, open_regular_transcript_file, update_edge_samples,
-    verify_edge_samples, ClaudeTranscriptRead, TranscriptFileId,
+    verify_edge_samples, ClaudeTranscriptRead, TranscriptFileId, TranscriptReadCounters,
+    TranscriptReadMetrics,
 };
 use crate::native::transcript::{
     parse_hook_record, parse_transcript_value, transcript_user_input_row, AssistantText,
@@ -3275,6 +3276,8 @@ pub struct TranscriptJsonRead {
     /// EOF for the transcript cursor, independent of the model observation floor.
     pub display_complete: bool,
     pub complete: bool,
+    /// Transcript file opens and bytes read during this `read_transcript_records_bounded` call.
+    pub read_metrics: TranscriptReadMetrics,
 }
 
 enum BridgeJsonLog<'a> {
@@ -3363,12 +3366,36 @@ struct TranscriptStatEntry {
 struct TranscriptStatRegistry {
     entries: HashMap<SessionId, TranscriptStatEntry>,
     order: VecDeque<SessionId>,
+    counters: HashMap<SessionId, Arc<TranscriptReadCounters>>,
+    counters_order: VecDeque<SessionId>,
 }
 
 impl TranscriptStatRegistry {
     fn clear(&mut self, session: &SessionId) {
         self.entries.remove(session);
         self.order.retain(|candidate| candidate != session);
+    }
+
+    fn counters_for(&mut self, session: &SessionId) -> Arc<TranscriptReadCounters> {
+        if let Some(existing) = self.counters.get(session) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(TranscriptReadCounters::default());
+        self.counters.insert(session.clone(), Arc::clone(&fresh));
+        self.counters_order.push_back(session.clone());
+        while self.counters.len() > MAX_TOOL_DEDUPE_SESSIONS {
+            let Some(oldest) = self.counters_order.pop_front() else {
+                break;
+            };
+            self.counters.remove(&oldest);
+        }
+        fresh
+    }
+
+    fn metrics_for(&self, session: &SessionId) -> TranscriptReadMetrics {
+        self.counters
+            .get(session)
+            .map_or_else(TranscriptReadMetrics::default, |c| c.snapshot())
     }
 
     fn get_for_path(&self, session: &SessionId, path: &Path) -> Option<TranscriptStatEntry> {
@@ -3402,6 +3429,14 @@ fn clear_transcript_stat_cache(session: &SessionId) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear(session);
+}
+
+#[doc(hidden)]
+pub fn transcript_read_metrics(session: &SessionId) -> TranscriptReadMetrics {
+    transcript_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .metrics_for(session)
 }
 
 fn read_json_records_bounded(
@@ -3556,6 +3591,7 @@ fn transcript_reset_read(
     file_id: String,
     file_len: u64,
     source: Option<ClaudeTranscriptRead>,
+    read_metrics: TranscriptReadMetrics,
 ) -> TranscriptJsonRead {
     clear_transcript_stat_cache(session);
     TranscriptJsonRead {
@@ -3568,6 +3604,7 @@ fn transcript_reset_read(
         unchanged: false,
         display_complete: true,
         complete: true,
+        read_metrics,
     }
 }
 
@@ -3583,6 +3620,11 @@ pub fn read_transcript_records_bounded(
     max_bytes: usize,
     max_records: usize,
 ) -> Result<TranscriptJsonRead, NexusError> {
+    let counters = transcript_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .counters_for(session);
+    let metrics_before = counters.snapshot();
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3597,6 +3639,7 @@ pub fn read_transcript_records_bounded(
                 unchanged: false,
                 display_complete: false,
                 complete: false,
+                read_metrics: counters.snapshot().saturating_sub(metrics_before),
             });
         }
         Err(e) => {
@@ -3623,7 +3666,13 @@ pub fn read_transcript_records_bounded(
     // A replaced or truncated transcript resyncs display to the new EOF so historical content is
     // not replayed, while returning the new OS handle so model reporting revokes authority.
     if replaced_or_truncated {
-        let source = ClaudeTranscriptRead::open_tail(path, file_len, 0).map_err(|e| {
+        let source = ClaudeTranscriptRead::open_tail_counted(
+            path,
+            file_len,
+            0,
+            Some(Arc::clone(&counters)),
+        )
+        .map_err(|e| {
             NexusError::Internal(format!(
                 "read claude native bridge file {}: {e}",
                 path.display()
@@ -3635,6 +3684,7 @@ pub fn read_transcript_records_bounded(
             current_file_id,
             file_len,
             Some(source),
+            counters.snapshot().saturating_sub(metrics_before),
         ));
     }
 
@@ -3679,6 +3729,7 @@ pub fn read_transcript_records_bounded(
             display_complete: effective_start >= file_len,
             complete: effective_start >= file_len
                 && (!has_model_observer || model_byte_floor.is_none_or(|f| f >= file_len)),
+            read_metrics: counters.snapshot().saturating_sub(metrics_before),
         });
     }
 
@@ -3692,7 +3743,7 @@ pub fn read_transcript_records_bounded(
             .cloned()
     });
     if let Some((anchor_off, ref prefix, ref boundary)) = next_anchor {
-        let (file, fmeta) = open_regular_transcript_file(path).map_err(|e| {
+        let (file, fmeta) = open_regular_transcript_file(path, Some(&counters)).map_err(|e| {
             NexusError::Internal(format!(
                 "open claude native bridge file {}: {e}",
                 path.display()
@@ -3700,32 +3751,42 @@ pub fn read_transcript_records_bounded(
         })?;
         let (same_file_id, opened_file_id) =
             matches_stat_identity(&fmeta, &current_file_id, sys_id);
-        if !same_file_id || !verify_edge_samples(&file, anchor_off, prefix, boundary).0 {
+        if !same_file_id
+            || !verify_edge_samples(&file, anchor_off, prefix, boundary, Some(&counters)).0
+        {
             return Ok(transcript_reset_read(
                 session,
                 start_cursor,
                 opened_file_id,
                 fmeta.len(),
                 None,
+                counters.snapshot().saturating_sub(metrics_before),
             ));
         }
     }
 
     if effective_start >= file_len && !model_needs_read {
         if next_anchor.is_none() && effective_start > 0 {
-            let (file, fmeta) = open_regular_transcript_file(path).map_err(|e| {
-                NexusError::Internal(format!(
-                    "open claude native bridge file {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let (file, fmeta) =
+                open_regular_transcript_file(path, Some(&counters)).map_err(|e| {
+                    NexusError::Internal(format!(
+                        "open claude native bridge file {}: {e}",
+                        path.display()
+                    ))
+                })?;
             let (same_file_id, opened_file_id) =
                 matches_stat_identity(&fmeta, &current_file_id, sys_id);
             if !same_file_id || fmeta.len() < effective_start {
                 let reset_len = fmeta.len();
                 let source = if !same_file_id {
                     Some(
-                        ClaudeTranscriptRead::open_tail(path, reset_len, 0).map_err(|e| {
+                        ClaudeTranscriptRead::open_tail_counted(
+                            path,
+                            reset_len,
+                            0,
+                            Some(Arc::clone(&counters)),
+                        )
+                        .map_err(|e| {
                             NexusError::Internal(format!(
                                 "read claude native bridge file {}: {e}",
                                 path.display()
@@ -3741,15 +3802,18 @@ pub fn read_transcript_records_bounded(
                     opened_file_id,
                     reset_len,
                     source,
+                    counters.snapshot().saturating_sub(metrics_before),
                 ));
             }
-            let Some((prefix, boundary)) = capture_edge_samples_from_file(&file, effective_start)
-                .map_err(|e| {
-                NexusError::Internal(format!(
-                    "read claude native bridge file {}: {e}",
-                    path.display()
-                ))
-            })?
+            let Some((prefix, boundary)) =
+                capture_edge_samples_from_file(&file, effective_start, Some(&counters)).map_err(
+                    |e| {
+                        NexusError::Internal(format!(
+                            "read claude native bridge file {}: {e}",
+                            path.display()
+                        ))
+                    },
+                )?
             else {
                 let reset_len = file.metadata().map_or(0, |m| m.len());
                 return Ok(transcript_reset_read(
@@ -3758,6 +3822,7 @@ pub fn read_transcript_records_bounded(
                     opened_file_id,
                     reset_len,
                     None,
+                    counters.snapshot().saturating_sub(metrics_before),
                 ));
             };
             next_anchor = Some((effective_start, prefix, boundary));
@@ -3790,6 +3855,7 @@ pub fn read_transcript_records_bounded(
             unchanged: true,
             display_complete: true,
             complete: true,
+            read_metrics: counters.snapshot().saturating_sub(metrics_before),
         });
     }
 
@@ -3798,13 +3864,18 @@ pub fn read_transcript_records_bounded(
     let (mut values, mut consumed, mut display_complete) = (Vec::new(), 0usize, true);
     let mut display_saw_eof = !display_needs_read;
     if display_needs_read {
-        let mut read =
-            ClaudeTranscriptRead::open_tail(path, effective_start, max_bytes).map_err(|e| {
-                NexusError::Internal(format!(
-                    "read claude native bridge file {}: {e}",
-                    path.display()
-                ))
-            })?;
+        let mut read = ClaudeTranscriptRead::open_tail_counted(
+            path,
+            effective_start,
+            max_bytes,
+            Some(Arc::clone(&counters)),
+        )
+        .map_err(|e| {
+            NexusError::Internal(format!(
+                "read claude native bridge file {}: {e}",
+                path.display()
+            ))
+        })?;
         let mut read_hit_eof = read
             .start_offset()
             .saturating_add(read.bytes().len() as u64)
@@ -3818,13 +3889,18 @@ pub fn read_transcript_records_bounded(
             && read.bytes().len() >= max_bytes
             && max_bytes < MAX_SINGLE_RECORD_BYTES
         {
-            read = ClaudeTranscriptRead::open_tail(path, effective_start, MAX_SINGLE_RECORD_BYTES)
-                .map_err(|e| {
-                    NexusError::Internal(format!(
-                        "read claude native bridge file {}: {e}",
-                        path.display()
-                    ))
-                })?;
+            read = ClaudeTranscriptRead::open_tail_counted(
+                path,
+                effective_start,
+                MAX_SINGLE_RECORD_BYTES,
+                Some(Arc::clone(&counters)),
+            )
+            .map_err(|e| {
+                NexusError::Internal(format!(
+                    "read claude native bridge file {}: {e}",
+                    path.display()
+                ))
+            })?;
             read_hit_eof = read
                 .start_offset()
                 .saturating_add(read.bytes().len() as u64)
@@ -3851,7 +3927,13 @@ pub fn read_transcript_records_bounded(
             let reset_len = read_meta.len();
             let source = if !same_read_file {
                 Some(
-                    ClaudeTranscriptRead::open_tail(path, reset_len, 0).map_err(|e| {
+                    ClaudeTranscriptRead::open_tail_counted(
+                        path,
+                        reset_len,
+                        0,
+                        Some(Arc::clone(&counters)),
+                    )
+                    .map_err(|e| {
                         NexusError::Internal(format!(
                             "read claude native bridge file {}: {e}",
                             path.display()
@@ -3867,6 +3949,7 @@ pub fn read_transcript_records_bounded(
                 read_file_id,
                 reset_len,
                 source,
+                counters.snapshot().saturating_sub(metrics_before),
             ));
         }
         let next_cursor = effective_start + consumed as u64;
@@ -3886,12 +3969,13 @@ pub fn read_transcript_records_bounded(
             }
         } else if next_cursor > 0 {
             let Some((prefix, boundary)) =
-                capture_edge_samples_from_file(read.as_file(), next_cursor).map_err(|e| {
-                    NexusError::Internal(format!(
-                        "read claude native bridge file {}: {e}",
-                        path.display()
-                    ))
-                })?
+                capture_edge_samples_from_file(read.as_file(), next_cursor, Some(&counters))
+                    .map_err(|e| {
+                        NexusError::Internal(format!(
+                            "read claude native bridge file {}: {e}",
+                            path.display()
+                        ))
+                    })?
             else {
                 let reset_len = read.as_file().metadata().map_or(0, |m| m.len());
                 return Ok(transcript_reset_read(
@@ -3900,6 +3984,7 @@ pub fn read_transcript_records_bounded(
                     read_file_id,
                     reset_len,
                     None,
+                    counters.snapshot().saturating_sub(metrics_before),
                 ));
             };
             next_anchor = Some((next_cursor, prefix, boundary));
@@ -3927,7 +4012,13 @@ pub fn read_transcript_records_bounded(
                 src.start_offset().saturating_add(src.bytes().len() as u64) >= src.file_len();
             (Some(src), done)
         } else {
-            let mut src = ClaudeTranscriptRead::open_tail(path, floor, max_bytes).map_err(|e| {
+            let mut src = ClaudeTranscriptRead::open_tail_counted(
+                path,
+                floor,
+                max_bytes,
+                Some(Arc::clone(&counters)),
+            )
+            .map_err(|e| {
                 NexusError::Internal(format!(
                     "read claude native bridge file {}: {e}",
                     path.display()
@@ -3937,13 +4028,18 @@ pub fn read_transcript_records_bounded(
                 && src.bytes().len() >= max_bytes
                 && max_bytes < MAX_SINGLE_RECORD_BYTES
             {
-                src = ClaudeTranscriptRead::open_tail(path, floor, MAX_SINGLE_RECORD_BYTES)
-                    .map_err(|e| {
-                        NexusError::Internal(format!(
-                            "read claude native bridge file {}: {e}",
-                            path.display()
-                        ))
-                    })?;
+                src = ClaudeTranscriptRead::open_tail_counted(
+                    path,
+                    floor,
+                    MAX_SINGLE_RECORD_BYTES,
+                    Some(Arc::clone(&counters)),
+                )
+                .map_err(|e| {
+                    NexusError::Internal(format!(
+                        "read claude native bridge file {}: {e}",
+                        path.display()
+                    ))
+                })?;
             }
             let done = src.scanned_end() >= src.file_len();
             model_saw_eof =
@@ -3955,7 +4051,13 @@ pub fn read_transcript_records_bounded(
             src.start_offset().saturating_add(src.bytes().len() as u64) >= src.file_len();
         (Some(src), display_complete)
     } else if model_needs_read {
-        let src = ClaudeTranscriptRead::open_tail(path, 0, max_bytes).map_err(|e| {
+        let src = ClaudeTranscriptRead::open_tail_counted(
+            path,
+            0,
+            max_bytes,
+            Some(Arc::clone(&counters)),
+        )
+        .map_err(|e| {
             NexusError::Internal(format!(
                 "read claude native bridge file {}: {e}",
                 path.display()
@@ -3976,9 +4078,11 @@ pub fn read_transcript_records_bounded(
             if let Ok(src_meta) = src.as_file().metadata() {
                 let (same_src, _) = matches_stat_identity(&src_meta, &current_file_id, sys_id);
                 if same_src {
-                    if let Ok(Some((prefix, boundary))) =
-                        capture_edge_samples_from_file(src.as_file(), next_display_cursor)
-                    {
+                    if let Ok(Some((prefix, boundary))) = capture_edge_samples_from_file(
+                        src.as_file(),
+                        next_display_cursor,
+                        Some(&counters),
+                    ) {
                         next_anchor = Some((next_display_cursor, prefix, boundary));
                     }
                 }
@@ -4016,6 +4120,7 @@ pub fn read_transcript_records_bounded(
         unchanged: false,
         display_complete,
         complete: display_complete && model_complete,
+        read_metrics: counters.snapshot().saturating_sub(metrics_before),
     })
 }
 
