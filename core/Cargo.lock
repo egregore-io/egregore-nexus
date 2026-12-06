@@ -1967,6 +1967,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "nexus-mcp-hub",
  "rand",
  "serde",
  "serde_json",

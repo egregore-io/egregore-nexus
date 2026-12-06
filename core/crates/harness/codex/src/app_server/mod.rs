@@ -60,10 +60,13 @@ pub use questions::{CodexQuestionConfig, QuestionPort};
 #[doc(hidden)]
 pub use supervisor::build_app_server_spawn_command;
 pub use supervisor::{
-    canonicalize_codex_home_path, codex_homes_match, codex_mcp_hub_config_overrides, is_shared_app_server_dir,
-    is_shared_app_server_socket, thread_launch_config_from_opts, AppServerDeathWitness,
-    AppServerPidFile, BusMcp, CodexAppServer, RecordedProcessStatus, SocketProbeState,
-    SupervisorOpts, SHARED_APP_SERVER_DIR_NAME, SHARED_APP_SERVER_SCOPE_PREFIX,
+    canonicalize_codex_home_path, codex_homes_match, codex_mcp_hub_config_overrides,
+    codex_mcp_hub_config_overrides_for_config, codex_mcp_hub_config_overrides_for_paths,
+    inspect_codex_mcp_servers, is_shared_app_server_dir, is_shared_app_server_socket,
+    select_codex_hub_entry_name, thread_launch_config_from_opts, AppServerDeathWitness,
+    AppServerPidFile, BusMcp, CodexAppServer, CodexConfiguredMcpServers, RecordedProcessStatus,
+    SocketProbeState, SupervisorOpts, CODEX_MCP_HUB_FALLBACK_ENTRY_NAME,
+    SHARED_APP_SERVER_DIR_NAME, SHARED_APP_SERVER_SCOPE_PREFIX,
 };
 pub use translate::{tool_call_observations, translate_codex};
 pub use transport::CodexAppServerTransport;

@@ -41,7 +41,7 @@ use crate::browser_pool::{PlaywrightPoolConfig, SharedPlaywrightProvider};
 use crate::builtin_bus::NexusBusProvider;
 use crate::dynamic::{
     DynamicProvider, DynamicToolDecl, HeartbeatResponse, RegisterDynamicProviderRequest,
-    RegisterDynamicProviderResponse,
+    RegisterDynamicProviderResponse, RegistrationEnd,
 };
 use crate::focus::FocusStore;
 use crate::session::SessionTable;
@@ -93,7 +93,17 @@ pub struct McpHub {
     vault: Arc<dyn SecretVault>,
     providers: RwLock<BTreeMap<String, Arc<dyn McpProvider>>>,
     dynamic_providers: RwLock<BTreeMap<String, Arc<DynamicProvider>>>,
+    /// Bounded, expiring record of dynamic provider ids removed by unregister (T-896): a fresh
+    /// `tools/call` to one of their tools reports `ProviderOffline` (-32004, like an in-flight
+    /// call interrupted by the removal) instead of `UnknownTool` (-32601).
+    /// Order: acquire `providers` first, then `dynamic_providers` if needed, then this lock.
+    /// Publishing or clearing a tombstone on a registry change shares the provider write guard.
+    removed_dynamic: std::sync::Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
 }
+
+/// How many removed dynamic provider ids are remembered, and for how long (T-896).
+pub const REMOVED_DYNAMIC_TOMBSTONES: usize = 256;
+pub const REMOVED_DYNAMIC_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl McpHub {
     /// Construct a hub with the built-in `nexus_bus` provider wired to `broker` (in-memory tokens).
@@ -139,6 +149,7 @@ impl McpHub {
             vault,
             providers: RwLock::new(BTreeMap::new()),
             dynamic_providers: RwLock::new(BTreeMap::new()),
+            removed_dynamic: std::sync::Mutex::new(std::collections::VecDeque::new()),
         });
         let bus_provider: Arc<dyn McpProvider> = Arc::new(NexusBusProvider::new(broker));
         hub.register_provider(bus_provider)?;
@@ -259,6 +270,7 @@ impl McpHub {
         if guard.contains_key(&id) {
             return Err(HubError::DuplicateProvider(id));
         }
+        self.forget_removed_dynamic(&id);
         guard.insert(id, provider);
         drop(guard);
         self.sessions.notify_tools_list_changed_all();
@@ -273,10 +285,15 @@ impl McpHub {
                 .dynamic_providers
                 .write()
                 .expect("dynamic_providers lock poisoned");
-            (providers.remove(provider_id), dyn_map.remove(provider_id))
+            let removed = providers.remove(provider_id);
+            let removed_dyn = dyn_map.remove(provider_id);
+            if removed_dyn.is_some() {
+                self.remember_removed_dynamic(provider_id);
+            }
+            (removed, removed_dyn)
         };
         if let Some(d) = removed_dyn {
-            d.mark_offline();
+            d.mark_offline(RegistrationEnd::Unregistered);
         }
         if removed.is_some() {
             self.sessions.notify_tools_list_changed_all();
@@ -290,6 +307,23 @@ impl McpHub {
             .expect("providers lock poisoned")
             .get(provider_id)
             .cloned()
+    }
+
+    /// Resolve a provider or its tombstone at the same registry snapshot. A concurrent
+    /// re-registration must not clear the tombstone between the miss and its classification.
+    pub(crate) fn provider_for_call(
+        &self,
+        provider_id: &str,
+        wire_name: &str,
+    ) -> Result<Arc<dyn McpProvider>, HubError> {
+        let providers = self.providers.read().expect("providers lock poisoned");
+        if let Some(provider) = providers.get(provider_id) {
+            return Ok(Arc::clone(provider));
+        }
+        if self.was_recently_removed_dynamic(provider_id) {
+            return Err(HubError::ProviderOffline(provider_id.to_string()));
+        }
+        Err(HubError::UnknownTool(wire_name.to_string()))
     }
 
     /// Look up a dynamically registered provider by ID.
@@ -311,6 +345,7 @@ impl McpHub {
         &self,
         req: RegisterDynamicProviderRequest,
     ) -> Result<RegisterDynamicProviderResponse, HubError> {
+        let if_vacant = req.if_vacant;
         let (provider, resp) = DynamicProvider::from_registration(req)?;
         let id = provider.id().to_string();
         let old_dyn = {
@@ -324,12 +359,22 @@ impl McpHub {
                     return Err(HubError::DuplicateProvider(id));
                 }
             }
+            if let Some(prev) = dyn_map.get(&id) {
+                // Admission guard (T-885 no-takeover): an ifVacant registration never replaces a
+                // live owner. retire_if_vacant decides and, for a lapsed lease, retires it under the
+                // lease mutex, so a heartbeat racing this admission cannot renew it before the swap.
+                if if_vacant && !prev.retire_if_vacant() {
+                    return Err(HubError::ProviderOwned(id));
+                }
+                provider.inherit_superseded(prev);
+            }
+            self.forget_removed_dynamic(&id);
             let prev = dyn_map.insert(id.clone(), Arc::clone(&provider));
             providers.insert(id, provider as Arc<dyn McpProvider>);
             prev
         };
         if let Some(old) = old_dyn {
-            old.mark_offline();
+            old.mark_offline(RegistrationEnd::Replaced);
         }
         self.sessions.notify_tools_list_changed_all();
         Ok(resp)
@@ -382,13 +427,44 @@ impl McpHub {
             };
             existing.check_registration_id(registration_id)?;
             providers.remove(provider_id);
-            dyn_map.remove(provider_id)
+            let removed = dyn_map.remove(provider_id);
+            if removed.is_some() {
+                self.remember_removed_dynamic(provider_id);
+            }
+            removed
         };
         if let Some(d) = removed {
-            d.mark_offline();
+            d.mark_offline(RegistrationEnd::Unregistered);
             self.sessions.notify_tools_list_changed_all();
         }
         Ok(())
+    }
+
+    fn remember_removed_dynamic(&self, provider_id: &str) {
+        let Ok(mut tombstones) = self.removed_dynamic.lock() else {
+            return;
+        };
+        tombstones.retain(|(id, _)| id != provider_id);
+        tombstones.push_back((provider_id.to_string(), std::time::Instant::now()));
+        while tombstones.len() > REMOVED_DYNAMIC_TOMBSTONES {
+            tombstones.pop_front();
+        }
+    }
+
+    fn forget_removed_dynamic(&self, provider_id: &str) {
+        if let Ok(mut tombstones) = self.removed_dynamic.lock() {
+            tombstones.retain(|(id, _)| id != provider_id);
+        }
+    }
+
+    /// Whether `provider_id` names a dynamic provider unregistered within the tombstone window.
+    pub fn was_recently_removed_dynamic(&self, provider_id: &str) -> bool {
+        let Ok(mut tombstones) = self.removed_dynamic.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        tombstones.retain(|(_, at)| now.duration_since(*at) < REMOVED_DYNAMIC_TOMBSTONE_TTL);
+        tombstones.iter().any(|(id, _)| id == provider_id)
     }
 
     /// List all tools visible to `caller` after applying the caller's soft focus toggle.
