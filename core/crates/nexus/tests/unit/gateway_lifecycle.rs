@@ -871,6 +871,69 @@ fn gateway_health_probe_handles_overflowing_content_length_and_chunk_size_withou
     }
 }
 
+#[test]
+fn gateway_health_probe_enforces_total_deadline_on_trickled_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 256];
+        let _ = stream.read(&mut request);
+        let partial = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+        for byte in partial {
+            if stream.write_all(&[*byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let probe = probe_health_with_timeout(&format!("http://{address}"), Duration::from_millis(180));
+    let elapsed = started.elapsed();
+    let _ = server.join();
+
+    assert!(probe.is_none(), "trickled partial headers must fail closed");
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "probe exceeded bounded total deadline: {elapsed:?}"
+    );
+}
+
+#[test]
+fn gateway_health_probe_enforces_total_deadline_on_trickled_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 256];
+        let _ = stream.read(&mut request);
+        if stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return;
+        }
+        for _ in 0..40 {
+            if stream.write_all(b"{").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let probe = probe_health_with_timeout(&format!("http://{address}"), Duration::from_millis(180));
+    let elapsed = started.elapsed();
+    let _ = server.join();
+
+    assert!(probe.is_none(), "trickled incomplete body must fail closed");
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "probe exceeded bounded total deadline: {elapsed:?}"
+    );
+}
+
 #[cfg(unix)]
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;

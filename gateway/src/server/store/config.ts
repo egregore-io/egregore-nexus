@@ -20,6 +20,7 @@ export interface GatewayProjectionRetentionConfig {
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MIB = 1024 * 1024;
+export const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_MAX_ROWS = 100_000;
 const DEFAULT_MAX_MB = 256;
@@ -29,6 +30,20 @@ const DEFAULT_PRUNE_BATCH_YIELD_MS = 25;
 const DEFAULT_PRUNE_MAX_BATCHES_PER_PASS = 20;
 const DEFAULT_VACUUM_BATCH_PAGES = 256;
 const DEFAULT_VACUUM_MAX_BATCHES_PER_PASS = 16;
+
+export function validateBoundedTimerDelayMs(
+  name: string,
+  value: number,
+  options: { allowZero?: boolean } = {},
+): number {
+  const min = options.allowZero ? 0 : 1;
+  if (!Number.isSafeInteger(value) || value < min || value > MAX_NODE_TIMER_DELAY_MS) {
+    throw new GatewayStoreConfigError(
+      `${name} must be an integer between ${min} and ${MAX_NODE_TIMER_DELAY_MS}`,
+    );
+  }
+  return value;
+}
 
 function parsePositiveIntEnv(
   env: NodeJS.ProcessEnv,
@@ -59,14 +74,20 @@ export function gatewayProjectionRetentionConfig(
     "NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS",
     DEFAULT_RETENTION_DAYS,
   );
+  const derivedRetentionMs = retentionDays * MS_PER_DAY;
+  if (!Number.isSafeInteger(derivedRetentionMs)) {
+    throw new GatewayStoreConfigError(
+      "NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS exceeds maximum safe millisecond range",
+    );
+  }
   const retentionMsOverride = env.NEXUS_GATEWAY_PROJECTION_RETENTION_MS?.trim();
   const retentionMs = retentionMsOverride
     ? parsePositiveIntEnv(
         env,
         "NEXUS_GATEWAY_PROJECTION_RETENTION_MS",
-        retentionDays * MS_PER_DAY,
+        derivedRetentionMs,
       )
-    : retentionDays * MS_PER_DAY;
+    : derivedRetentionMs;
   const maxRows = parsePositiveIntEnv(
     env,
     "NEXUS_GATEWAY_PROJECTION_MAX_ROWS",
@@ -77,16 +98,25 @@ export function gatewayProjectionRetentionConfig(
     "NEXUS_GATEWAY_PROJECTION_MAX_MB",
     DEFAULT_MAX_MB,
   );
-  const pruneIntervalMs = parsePositiveIntEnv(
-    env,
+  const maxBytes = maxMb * MIB;
+  if (!Number.isSafeInteger(maxBytes)) {
+    throw new GatewayStoreConfigError(
+      "NEXUS_GATEWAY_PROJECTION_MAX_MB exceeds maximum safe byte range",
+    );
+  }
+  const pruneIntervalMs = validateBoundedTimerDelayMs(
     "NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS",
-    DEFAULT_PRUNE_INTERVAL_MS,
+    parsePositiveIntEnv(
+      env,
+      "NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS",
+      DEFAULT_PRUNE_INTERVAL_MS,
+    ),
   );
   return {
     retentionDays,
     retentionMs,
     maxRows,
-    maxBytes: maxMb * MIB,
+    maxBytes,
     pruneIntervalMs,
     pruneBatchSize: DEFAULT_PRUNE_BATCH_SIZE,
     pruneBatchYieldMs: DEFAULT_PRUNE_BATCH_YIELD_MS,

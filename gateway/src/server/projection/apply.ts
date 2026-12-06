@@ -60,18 +60,32 @@ export async function applyCanonicalProjection(
     "daemon",
     event,
     async (tx, context) => {
-      if (context.epochChanged) {
-        await tx.execute({
-          sql: `UPDATE runtime_descriptors
-                SET status = 'stopped', updated_at = ?
-                WHERE lower(status) NOT IN ('stopped', 'offline')`,
-          args: [event.occurredAt],
-        });
-      }
-      await materialize(tx, event, recordAfterCommitObligation);
-    },
-    options,
-  );
+        if (context.epochChanged) {
+          await tx.execute({
+            sql: `UPDATE runtime_descriptors
+                  SET status = 'stopped', updated_at = ?
+                  WHERE lower(status) NOT IN ('stopped', 'offline')`,
+            args: [event.occurredAt],
+          });
+        }
+        if (context.alreadyAppliedStable) return;
+        if (
+          context.replayedFromPriorEpoch
+          && event.kind === "delivery.settled"
+          && (await isAlreadyAppliedStableCanonicalEvent(tx, event))
+        ) {
+          return;
+        }
+        await materialize(tx, event, recordAfterCommitObligation);
+      },
+      {
+        ...options,
+        isAlreadyAppliedStableEvent: async (tx) =>
+          options?.isAlreadyAppliedStableEvent
+            ? options.isAlreadyAppliedStableEvent(tx)
+            : isAlreadyAppliedStableCanonicalEvent(tx, event),
+      },
+    );
   if (result === "applied" && event.kind === "message.accepted") notifyTransportOutbox();
   return result;
 }
@@ -518,6 +532,62 @@ function optionalNumber(value: unknown): number | null {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function isAlreadyAppliedStableCanonicalEvent(
+  tx: Transaction,
+  event: CanonicalProjectionEvent,
+): Promise<boolean> {
+  if (!isPlainObject(event.payload)) return false;
+  const payload = event.payload;
+  if (event.kind === "message.accepted") {
+    const messageId = optionalString(payload.messageId);
+    if (!messageId) return false;
+    const existing = await tx.execute({
+      sql: "SELECT 1 FROM bus_messages WHERE message_id = ? LIMIT 1",
+      args: [messageId],
+    });
+    return existing.rows.length > 0;
+  }
+  if (event.kind === "notification.emitted") {
+    const messageId = optionalString(payload.messageId);
+    if (!messageId) return false;
+    const existing = await tx.execute({
+      sql: "SELECT 1 FROM notifications WHERE notification_id = ? LIMIT 1",
+      args: [messageId],
+    });
+    return existing.rows.length > 0;
+  }
+  if (event.kind === "delivery.settled") {
+    const messageId = optionalString(payload.messageId);
+    const recipientSessionId = optionalString(payload.recipientSessionId);
+    const recipientAgentId = optionalString(payload.recipientAgentId)
+      ?? (recipientSessionId ? `session:${recipientSessionId}` : null);
+    const state = optionalString(payload.state);
+    if (!messageId || !recipientAgentId || !state) return false;
+    const eventSettledAt =
+      optionalNumber(payload.deliveredAt) ?? optionalNumber(payload.failedAt) ?? event.occurredAt;
+    const existing = await tx.execute({
+      sql: `SELECT state, settled_at
+            FROM delivery_outcomes
+            WHERE message_id = ? AND recipient_agent_id = ?
+            LIMIT 1`,
+      args: [messageId, recipientAgentId],
+    });
+    const row = existing.rows[0];
+    if (!row) return false;
+    const existingSettledAt =
+      row.settled_at === null || row.settled_at === undefined ? null : Number(row.settled_at);
+    if (
+      existingSettledAt !== null
+      && Number.isFinite(existingSettledAt)
+      && existingSettledAt >= eventSettledAt
+    ) {
+      return true;
+    }
+    return String(row.state) === state;
+  }
+  return false;
 }
 
 function optionalNonNegativeInteger(value: unknown): number | null {

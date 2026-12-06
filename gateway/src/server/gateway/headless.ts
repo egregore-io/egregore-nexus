@@ -132,7 +132,7 @@ export async function migrateHeadlessGatewayStore(
           }
         } else {
           process.stderr.write(
-            `[gateway:store] skipping automatic auto_vacuum=INCREMENTAL migration on large database (${storage.dbBytes} bytes > ${AUTO_VACUUM_MIGRATE_THRESHOLD_BYTES}); run one-time offline VACUUM or set NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=force when disk space allows\n`,
+            `[gateway:store] skipping automatic auto_vacuum=INCREMENTAL migration on large database (${storage.dbBytes} bytes > ${AUTO_VACUUM_MIGRATE_THRESHOLD_BYTES}); run \`sqlite3 <gateway.db> "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"\` offline or set NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=force when disk space allows\n`,
           );
         }
       }

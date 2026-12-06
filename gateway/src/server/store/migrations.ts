@@ -461,6 +461,17 @@ const PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA: InStatement[] = [
     ON projection_after_commit_obligations(state, created_at, seq, event_id)`,
 ];
 
+const PROJECTION_EPOCH_WATERMARKS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS projection_epoch_watermarks (
+    source TEXT NOT NULL,
+    daemon_epoch TEXT NOT NULL,
+    max_seq INTEGER NOT NULL,
+    retired_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source, daemon_epoch)
+  )`,
+];
+
 const AGENT_METADATA_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS agent_metadata (
     agent_id      TEXT PRIMARY KEY,
@@ -533,6 +544,7 @@ const MCP_ACL_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [s
 /** Tables created additively after the versioned ladder (never required by its validators). */
 const ADDITIVE_TABLES = new Set([
   "projection_after_commit_obligations",
+  "projection_epoch_watermarks",
   "agent_metadata",
   "mcp_acl",
   "mcp_acl_audit",
@@ -737,6 +749,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...MCP_ACL_SCHEMA,
         ...PROJECTION_QUARANTINE_SCHEMA,
         ...PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA,
+        ...PROJECTION_EPOCH_WATERMARKS_SCHEMA,
         ...HOOK_AUDIT_SCHEMA,
         ...MESSAGE_HOOK_PROJECTION_SCHEMA,
         ...BEARER_AUTHORITY_UPGRADE_SCHEMA,
@@ -766,6 +779,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   }
 
   await ensureProjectionAfterCommitObligationsTable(db);
+  await ensureProjectionEpochWatermarksTable(db);
   await ensureProjectionEventsRetentionIndex(db);
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
@@ -1265,6 +1279,65 @@ async function ensureProjectionAfterCommitObligationsTable(db: Client): Promise<
         `invalid projection after-commit schema column projection_after_commit_obligations.${name}`,
       );
     }
+  }
+}
+
+async function ensureProjectionEpochWatermarksTable(db: Client): Promise<void> {
+  for (const statement of PROJECTION_EPOCH_WATERMARKS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const info = await db.execute("PRAGMA table_info(projection_epoch_watermarks)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["source", "TEXT", true, true],
+    ["daemon_epoch", "TEXT", true, true],
+    ["max_seq", "INTEGER", true, false],
+    ["retired_at", "INTEGER", false, false],
+    ["updated_at", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || Number(row.pk) > 0),
+    );
+    if (!found) {
+      throw new Error(
+        `invalid projection epoch watermarks schema column projection_epoch_watermarks.${name}`,
+      );
+    }
+  }
+  // Seed legacy stores that already hold cursor / prior-epoch projection state before
+  // `projection_epoch_watermarks` existed. Guarded on an empty watermarks table and uses a
+  // recursive index skip-scan over `UNIQUE(daemon_epoch, seq)` (O(distinct_epochs * log N))
+  // so multi-gigabyte legacy databases never perform a full-table scan at startup.
+  const existingWatermarks = await db.execute(
+    "SELECT 1 FROM projection_epoch_watermarks LIMIT 1",
+  );
+  if (existingWatermarks.rows.length === 0) {
+    await db.execute(
+      `WITH RECURSIVE epochs(e) AS (
+         SELECT MIN(daemon_epoch) FROM projection_events
+         UNION ALL
+         SELECT (SELECT MIN(daemon_epoch) FROM projection_events WHERE daemon_epoch > e)
+         FROM epochs WHERE e IS NOT NULL
+       )
+       INSERT OR IGNORE INTO projection_epoch_watermarks
+         (source, daemon_epoch, max_seq, retired_at, updated_at)
+       SELECT 'daemon', epochs.e,
+              COALESCE((SELECT MAX(seq) FROM projection_events WHERE daemon_epoch = epochs.e), 0),
+              pc.updated_at, pc.updated_at
+       FROM epochs
+       INNER JOIN projection_cursors AS pc ON pc.source = 'daemon'
+       WHERE epochs.e IS NOT NULL AND epochs.e != pc.daemon_epoch`,
+    );
+    await db.execute(
+      `INSERT OR IGNORE INTO projection_epoch_watermarks
+         (source, daemon_epoch, max_seq, retired_at, updated_at)
+       SELECT source, daemon_epoch, through_seq, NULL, updated_at
+       FROM projection_cursors`,
+    );
   }
 }
 

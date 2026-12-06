@@ -7,8 +7,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { removeTempPath } from "../../test/removeTempPath";
 import { migrateGatewayStore } from "../store/migrations";
 import { countAfterCommitObligations } from "../store/repos/afterCommitObligations";
+import { pruneProjectionEventsBatch } from "../store/repos/events";
 import { applyCanonicalProjection } from "./apply";
-import { GatewayProjectionConsumer, type ProjectionTransport } from "./consumer";
+import {
+  GatewayProjectionConsumer,
+  type ProjectionFrame,
+  type ProjectionTransport,
+} from "./consumer";
 
 function event(seq: number, overrides: Record<string, unknown> = {}) {
   return {
@@ -495,4 +500,234 @@ describe("Gateway projection consumer", () => {
       stderrSpy.mockRestore();
     }
   }, 30_000);
+
+  it("R1: same-epoch prune -> newer state -> replay preserves newer state, suppresses duplicate afterCommit, and ACKs truthfully", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const seenAfterCommit: Array<{ eventId: string; result: "applied" | "duplicate" }> = [];
+    const consumer = new GatewayProjectionConsumer(db, { ack }, {
+      afterCommit: async (ev, result) => {
+        seenAfterCommit.push({ eventId: ev.eventId, result });
+      },
+    });
+
+    const v1Identity: ProjectionFrame = {
+      t: "projection",
+      event: {
+        eventId: "id:v1",
+        daemonEpoch: "boot-1",
+        seq: 1,
+        occurredAt: 10,
+        kind: "identity.upserted",
+        version: 1,
+        payload: { agentId: "a_ada", name: "ada-v1" },
+      },
+    };
+    const v1Runtime: ProjectionFrame = {
+      t: "projection",
+      event: {
+        eventId: "rt:v1",
+        daemonEpoch: "boot-1",
+        seq: 2,
+        occurredAt: 20,
+        kind: "runtime.upserted",
+        version: 1,
+        payload: { runtimeId: "r_ada", agentId: "a_ada", presence: "online", active: true },
+      },
+    };
+    const v1Members: ProjectionFrame = {
+      t: "projection",
+      event: {
+        eventId: "tm:v1",
+        daemonEpoch: "boot-1",
+        seq: 3,
+        occurredAt: 30,
+        kind: "thread.membership.changed",
+        version: 1,
+        payload: { threadId: "t_1", members: [{ agentId: "a_ada" }] },
+      },
+    };
+    const v1Msg = event(4, { occurredAt: 40 });
+    const v2Identity: ProjectionFrame = {
+      t: "projection",
+      event: {
+        eventId: "id:v2",
+        daemonEpoch: "boot-1",
+        seq: 5,
+        occurredAt: 100,
+        kind: "identity.upserted",
+        version: 1,
+        payload: { agentId: "a_ada", name: "ada-v2" },
+      },
+    };
+    const v2Runtime: ProjectionFrame = {
+      t: "projection",
+      event: {
+        eventId: "rt:v2",
+        daemonEpoch: "boot-1",
+        seq: 6,
+        occurredAt: 110,
+        kind: "runtime.stopped",
+        version: 1,
+        payload: { runtimeId: "r_ada" },
+      },
+    };
+    const v2Members: ProjectionFrame = {
+      t: "projection",
+      event: {
+        eventId: "tm:v2",
+        daemonEpoch: "boot-1",
+        seq: 7,
+        occurredAt: 120,
+        kind: "thread.membership.changed",
+        version: 1,
+        payload: { threadId: "t_1", members: [{ agentId: "a_ada" }, { agentId: "a_ben" }] },
+      },
+    };
+
+    for (const f of [v1Identity, v1Runtime, v1Members, v1Msg, v2Identity, v2Runtime, v2Members]) {
+      await consumer.handleFrame(f);
+    }
+    expect(seenAfterCommit.filter((s) => s.result === "applied")).toHaveLength(7);
+
+    // Prune all v1 rows (occurredAt < 50).
+    const pruned = await pruneProjectionEventsBatch(db, {
+      cutoffMs: 50,
+      maxRows: 100,
+      batchSize: 10,
+    });
+    expect(pruned.deleted).toBe(4);
+
+    // Replay pruned v1 frames (lost ACK / hotCache replay): MUST NOT roll back v2 state or run applied afterCommit!
+    seenAfterCommit.length = 0;
+    ack.mockClear();
+    for (const f of [v1Identity, v1Runtime, v1Members, v1Msg]) {
+      const outcome = await consumer.handleFrame(f);
+      expect(outcome).toMatchObject({
+        outcome: "duplicate",
+        daemonEpoch: "boot-1",
+        throughSeq: f.t === "projection" ? f.event.seq : 0,
+      });
+    }
+    expect(seenAfterCommit.every((s) => s.result === "duplicate")).toBe(true);
+    expect(ack).toHaveBeenCalledTimes(4);
+    expect(ack).toHaveBeenNthCalledWith(1, { daemonEpoch: "boot-1", throughSeq: 1 });
+    expect(ack).toHaveBeenNthCalledWith(4, { daemonEpoch: "boot-1", throughSeq: 4 });
+
+    expect((await db.execute("SELECT name FROM identities WHERE agent_id = 'a_ada'")).rows[0]?.name).toBe("ada-v2");
+    expect((await db.execute("SELECT status FROM runtime_descriptors WHERE runtime_id = 'r_ada'")).rows[0]?.status).toBe("stopped");
+    expect((await db.execute("SELECT agent_id FROM thread_members WHERE thread_id = 't_1' ORDER BY agent_id")).rows).toEqual([
+      { agent_id: "a_ada" },
+      { agent_id: "a_ben" },
+    ]);
+    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows).toEqual([
+      { daemon_epoch: "boot-1", through_seq: 7 },
+    ]);
+  });
+
+  it("R1: protects pending durable obligation across prune and executes afterCommit once on replay", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    let blockSeq1 = true;
+    const appliedReceipts: string[] = [];
+    const consumer = new GatewayProjectionConsumer(db, { ack }, {
+      afterCommit: async (ev, result) => {
+        if (result !== "applied") return;
+        if (blockSeq1 && ev.seq === 1) {
+          throw Object.assign(new Error("SQLITE_BUSY"), { code: "SQLITE_BUSY" });
+        }
+        appliedReceipts.push(ev.eventId);
+      },
+    });
+
+    await expect(consumer.handleFrame(event(1, { occurredAt: 10 }))).rejects.toThrow(/SQLITE_BUSY/);
+    // Advance cursor with seq=2 so seq=1 is eligible by age/cursor, EXCEPT its pending obligation pins it.
+    await consumer.handleFrame(event(2, { occurredAt: 200 }));
+
+    const pruned = await pruneProjectionEventsBatch(db, {
+      cutoffMs: 100,
+      maxRows: 100,
+      batchSize: 10,
+    });
+    expect(pruned.deleted).toBe(0);
+    expect((await db.execute("SELECT event_id FROM projection_events WHERE event_id = 'message:m1'")).rows).toHaveLength(1);
+
+    blockSeq1 = false;
+    await consumer.handleFrame(event(1, { occurredAt: 10 }));
+    expect(appliedReceipts).toEqual(["message:m2", "message:m1"]);
+    expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+  });
+
+  it("R1: ignores retired prior-epoch frames (including seq > 1) without gaps, cursor regression, or stale ACK", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const afterCommitCalls: string[] = [];
+    const consumer = new GatewayProjectionConsumer(db, { ack }, {
+      afterCommit: async (ev, result) => {
+        afterCommitCalls.push(`${ev.daemonEpoch}:${ev.seq}:${result}`);
+      },
+    });
+
+    await consumer.handleFrame(event(1, { daemonEpoch: "boot-1", occurredAt: 10 }));
+    await consumer.handleFrame(event(1, { eventId: "boot2:1", daemonEpoch: "boot-2", seq: 1, occurredAt: 100 }));
+    await pruneProjectionEventsBatch(db, { cutoffMs: 50, maxRows: 100, batchSize: 10 });
+
+    ack.mockClear();
+    afterCommitCalls.length = 0;
+
+    // Replay a retired boot-1 frame with seq > 1 -> must NOT record a gap, regress cursor, run afterCommit, or ACK!
+    const outcome = await consumer.handleFrame(event(5, { eventId: "boot1:stale-5", daemonEpoch: "boot-1", seq: 5, occurredAt: 40 }));
+    expect(outcome).toEqual({ outcome: "duplicate" });
+    expect(ack).not.toHaveBeenCalled();
+    expect(afterCommitCalls).toEqual([]);
+    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows).toEqual([
+      { daemon_epoch: "boot-2", through_seq: 1 },
+    ]);
+  });
+
+  it("R2: preserves epochChanged witness across normal retained duplicate and ambiguous duplicate commit/retry", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const seen: Array<{ eventId: string; result: "applied" | "duplicate"; epochChanged: boolean }> = [];
+    const consumer = new GatewayProjectionConsumer(db, { ack }, {
+      afterCommit: async (ev, result, context) => {
+        seen.push({ eventId: ev.eventId, result, epochChanged: context.epochChanged });
+      },
+    });
+
+    // Normal retained stable-ID duplicate transitioning boot-1 -> boot-2.
+    await consumer.handleFrame(event(1, { daemonEpoch: "boot-1", occurredAt: 10 }));
+    seen.length = 0;
+    await consumer.handleFrame(event(1, { daemonEpoch: "boot-2", occurredAt: 20 }));
+    expect(seen).toEqual([{ eventId: "message:m1", result: "duplicate", epochChanged: true }]);
+
+    // Ambiguous commit on duplicate branch transitioning boot-2 -> boot-3: tx.commit() commits then throws SQLITE_IOERR.
+    let throwAfterCommitOnce = true;
+    const origTransaction = db.transaction.bind(db);
+    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      const tx = await origTransaction(mode);
+      if (mode === "write" && throwAfterCommitOnce) {
+        const origCommit = tx.commit.bind(tx);
+        tx.commit = (async () => {
+          await origCommit();
+          if (throwAfterCommitOnce) {
+            throwAfterCommitOnce = false;
+            throw Object.assign(new Error("SQLITE_IOERR"), { code: "SQLITE_IOERR" });
+          }
+        }) as typeof tx.commit;
+      }
+      return tx;
+    }) as typeof db.transaction);
+
+    seen.length = 0;
+    await expect(
+      consumer.handleFrame(event(1, { daemonEpoch: "boot-3", occurredAt: 30 })),
+    ).rejects.toThrow(/SQLITE_IOERR/);
+    expect(seen).toEqual([]);
+
+    // Retry sees cursor already on boot-3, yet MUST retain epochChanged=true with result="duplicate"!
+    await consumer.handleFrame(event(1, { daemonEpoch: "boot-3", occurredAt: 30 }));
+    expect(seen).toEqual([{ eventId: "message:m1", result: "duplicate", epochChanged: true }]);
+  });
 });

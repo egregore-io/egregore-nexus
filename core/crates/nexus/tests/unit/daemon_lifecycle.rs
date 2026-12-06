@@ -666,7 +666,9 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
     });
 
     let findings = doctor_findings(&unhealthy);
-    assert!(findings.iter().any(|f| f.contains("auto_vacuum is 'none'")));
+    assert!(findings.iter().any(|f| {
+        f.contains("auto_vacuum is 'none'") && f.contains("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+    }));
     assert!(findings.iter().any(|f| f.contains("freelist is")));
     assert!(findings
         .iter()

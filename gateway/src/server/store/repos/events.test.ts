@@ -6,9 +6,12 @@ import {
   applyProjectionEvent,
   getProjectionCursor,
   getProjectionEventsMetrics,
+  isRetiredProjectionEpoch,
   pruneProjectionEventsBatch,
   recordProjectionGap,
   type GatewayProjectionRecord,
+  type ProjectionApplyContext,
+  type PruneScanCursor,
 } from "./events";
 
 function event(overrides: Partial<GatewayProjectionRecord> = {}): GatewayProjectionRecord {
@@ -36,6 +39,7 @@ describe("Gateway projection repository", () => {
       await activeDb.batch([
         "DELETE FROM projection_after_commit_obligations",
         "DELETE FROM projection_gaps",
+        "DELETE FROM projection_epoch_watermarks",
         "DELETE FROM projection_cursors",
         "DELETE FROM projection_events",
         "DELETE FROM identities",
@@ -170,21 +174,48 @@ describe("Gateway projection repository", () => {
       args: [],
     });
 
-    // Batch 1: cutoffMs=1000, batchSize=2 -> deletes oldest 2 eligible (old-epoch-1, cur-1), skipping nothing before them.
+    // Batch 1: cutoffMs=1000, batchSize=2 -> deletes oldest 2 eligible (old-epoch-1, cur-1).
     const batch1 = await pruneProjectionEventsBatch(db, {
       cutoffMs: 1_000,
       maxRows: 100,
       batchSize: 2,
     });
-    expect(batch1).toEqual({ deleted: 2, hasMore: true });
+    expect(batch1).toMatchObject({
+      deleted: 2,
+      scanned: 2,
+      hasMore: true,
+      nextExcessCursor: null,
+    });
+    expect(batch1.nextAgeCursor).not.toBeNull();
 
-    // Batch 2: deletes cur-3 (skips cur-2-obligated and cur-5-head).
+    // Batch 2: scans cur-2-obligated (pinned) and cur-3 (deleted), advancing keyset cursor.
     const batch2 = await pruneProjectionEventsBatch(db, {
       cutoffMs: 1_000,
       maxRows: 100,
       batchSize: 2,
+      ageCursor: batch1.nextAgeCursor,
     });
-    expect(batch2).toEqual({ deleted: 1, hasMore: false });
+    expect(batch2).toMatchObject({
+      deleted: 1,
+      scanned: 2,
+      hasMore: true,
+      nextExcessCursor: null,
+    });
+
+    // Batch 3: scans cur-5-head (protected cursor head) and finishes the age range.
+    const batch3 = await pruneProjectionEventsBatch(db, {
+      cutoffMs: 1_000,
+      maxRows: 100,
+      batchSize: 2,
+      ageCursor: batch2.nextAgeCursor,
+    });
+    expect(batch3).toEqual({
+      deleted: 0,
+      scanned: 1,
+      hasMore: false,
+      nextAgeCursor: null,
+      nextExcessCursor: null,
+    });
 
     const remainingIds = (
       await db.execute("SELECT event_id FROM projection_events ORDER BY occurred_at ASC")
@@ -197,7 +228,13 @@ describe("Gateway projection repository", () => {
       maxRows: 2,
       batchSize: 5,
     });
-    expect(excessBatch).toEqual({ deleted: 1, hasMore: false });
+    expect(excessBatch).toEqual({
+      deleted: 1,
+      scanned: 3,
+      hasMore: false,
+      nextAgeCursor: null,
+      nextExcessCursor: null,
+    });
 
     const afterExcess = (
       await db.execute("SELECT event_id FROM projection_events ORDER BY occurred_at ASC")
@@ -212,10 +249,239 @@ describe("Gateway projection repository", () => {
       batchSize: 5,
       forceExcessCount: 5,
     });
-    expect(forcedBatch).toEqual({ deleted: 1, hasMore: false });
+    expect(forcedBatch).toEqual({
+      deleted: 1,
+      scanned: 2,
+      hasMore: false,
+      nextAgeCursor: null,
+      nextExcessCursor: null,
+    });
     const finalIds = (await db.execute("SELECT event_id FROM projection_events")).rows.map((r) =>
       String(r.event_id),
     );
     expect(finalIds).toEqual(["cur-5-head"]);
+  });
+
+  it("R1: enforces same-epoch pruned watermark and retired prior-epoch fences while preserving collision checks", async () => {
+    await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "e1-s1", daemonEpoch: "epoch-1", seq: 1, occurredAt: 100 }),
+      async (tx) => {
+        await tx.execute(
+          `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+           VALUES ('a_1', 'old-name', null, 'agent', 'Member', '{}', 100)`,
+        );
+      },
+    );
+    await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "e1-s2", daemonEpoch: "epoch-1", seq: 2, occurredAt: 200 }),
+      async (tx) => {
+        await tx.execute("UPDATE identities SET name = 'new-name', updated_at = 200 WHERE agent_id = 'a_1'");
+      },
+    );
+
+    // Prune seq=1 so its projection_events receipt row is gone.
+    await pruneProjectionEventsBatch(db, { cutoffMs: 150, maxRows: 100, batchSize: 10 });
+    expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
+      { event_id: "e1-s2" },
+    ]);
+
+    // Replaying pruned same-epoch seq=1 must NOT re-insert, re-project, or regress cursor.
+    let projectCalled = false;
+    let replayCtx: ProjectionApplyContext | undefined;
+    const replayOutcome = await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "e1-s1", daemonEpoch: "epoch-1", seq: 1, occurredAt: 100 }),
+      async () => {
+        projectCalled = true;
+      },
+      {
+        onContext: (ctx) => {
+          replayCtx = ctx;
+        },
+      },
+    );
+    expect(replayOutcome).toBe("duplicate");
+    expect(projectCalled).toBe(false);
+    expect(replayCtx).toEqual({
+      epochChanged: false,
+      replayedFromPriorEpoch: false,
+      retiredEpoch: false,
+    });
+    expect(await getProjectionCursor(db, "daemon")).toEqual({
+      daemonEpoch: "epoch-1",
+      throughSeq: 2,
+    });
+    expect((await db.execute("SELECT name FROM identities WHERE agent_id = 'a_1'")).rows[0]?.name).toBe("new-name");
+    expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
+      { event_id: "e1-s2" },
+    ]);
+
+    // Retained row at seq=2 still enforces sequence collision detection.
+    await expect(
+      applyProjectionEvent(
+        db,
+        "daemon",
+        event({ eventId: "e1-s2-conflict", daemonEpoch: "epoch-1", seq: 2, occurredAt: 205 }),
+      ),
+    ).rejects.toThrow(/collision/);
+
+    // Transition to epoch-2 -> retires epoch-1 in projection_epoch_watermarks.
+    await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "e2-s1", daemonEpoch: "epoch-2", seq: 1, occurredAt: 300 }),
+    );
+    expect(await isRetiredProjectionEpoch(db, "daemon", "epoch-1")).toBe(true);
+    expect(await isRetiredProjectionEpoch(db, "daemon", "epoch-2")).toBe(false);
+
+    // Prune epoch-1 rows, then replay an epoch-1 frame (seq=99): must be ignored as retired!
+    await pruneProjectionEventsBatch(db, { cutoffMs: 250, maxRows: 100, batchSize: 10 });
+    let retiredProjectCalled = false;
+    let retiredCtx: ProjectionApplyContext | undefined;
+    const retiredOutcome = await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "e1-s99", daemonEpoch: "epoch-1", seq: 99, occurredAt: 299 }),
+      async () => {
+        retiredProjectCalled = true;
+      },
+      {
+        onContext: (ctx) => {
+          retiredCtx = ctx;
+        },
+      },
+    );
+    expect(retiredOutcome).toBe("duplicate");
+    expect(retiredProjectCalled).toBe(false);
+    expect(retiredCtx).toEqual({
+      epochChanged: false,
+      replayedFromPriorEpoch: true,
+      retiredEpoch: true,
+    });
+    expect(await getProjectionCursor(db, "daemon")).toEqual({
+      daemonEpoch: "epoch-2",
+      throughSeq: 1,
+    });
+    expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
+      { event_id: "e2-s1" },
+    ]);
+  });
+
+  it("R4: walks past a long protected prefix in bounded candidate windows without unbounded scans", async () => {
+    // Seed 25 oldest pinned rows (occurredAt 100..124), 10 eligible rows (200..209), and cursor head (9000).
+    for (let i = 1; i <= 25; i += 1) {
+      await applyProjectionEvent(
+        db,
+        "daemon",
+        event({ eventId: `pinned-${i}`, daemonEpoch: "epoch-1", seq: i, occurredAt: 100 + i }),
+      );
+      await db.execute({
+        sql: `INSERT INTO projection_after_commit_obligations
+              (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
+              VALUES (?, 'epoch-1', ?, 'message.accepted', ?, '{}', 'failed', 1, ?, ?)`,
+        args: [`pinned-${i}`, i, `m-${i}`, 100 + i, 100 + i],
+      });
+    }
+    for (let i = 26; i <= 35; i += 1) {
+      await applyProjectionEvent(
+        db,
+        "daemon",
+        event({ eventId: `elig-${i}`, daemonEpoch: "epoch-1", seq: i, occurredAt: 200 + (i - 26) }),
+      );
+    }
+    await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "head-36", daemonEpoch: "epoch-1", seq: 36, occurredAt: 9_000 }),
+    );
+
+    let ageCursor: PruneScanCursor | null = null;
+    let excessCursor: PruneScanCursor | null = null;
+    const batchResults: Array<{ deleted: number; scanned: number; hasMore: boolean }> = [];
+    for (let step = 0; step < 20; step += 1) {
+      const res = await pruneProjectionEventsBatch(db, {
+        cutoffMs: 1_000,
+        maxRows: 100,
+        batchSize: 5,
+        ageCursor,
+        excessCursor,
+      });
+      batchResults.push({ deleted: res.deleted, scanned: res.scanned, hasMore: res.hasMore });
+      ageCursor = res.nextAgeCursor;
+      excessCursor = res.nextExcessCursor;
+      if (!res.hasMore) break;
+    }
+
+    // First 5 batches scan 5 pinned rows each (deleted=0, hasMore=true),
+    // next 2 batches delete the 10 eligible rows (5 each), batch 8 finishes with 0 scanned.
+    expect(batchResults).toEqual([
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 5, scanned: 5, hasMore: true },
+      { deleted: 5, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 0, hasMore: false },
+    ]);
+    expect(ageCursor).toBeNull();
+    expect(excessCursor).toBeNull();
+
+    const remaining = (await db.execute("SELECT event_id FROM projection_events ORDER BY seq")).rows.map(
+      (r) => String(r.event_id),
+    );
+    expect(remaining).toHaveLength(26);
+    expect(remaining[0]).toBe("pinned-1");
+    expect(remaining[24]).toBe("pinned-25");
+    expect(remaining[25]).toBe("head-36");
+  });
+
+  it("R4: terminates cleanly on a 100% protected table without infinite cursor loops", async () => {
+    for (let i = 1; i <= 7; i += 1) {
+      await applyProjectionEvent(
+        db,
+        "daemon",
+        event({ eventId: `all-pin-${i}`, daemonEpoch: "epoch-1", seq: i, occurredAt: 100 + i }),
+      );
+      await db.execute({
+        sql: `INSERT INTO projection_after_commit_obligations
+              (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
+              VALUES (?, 'epoch-1', ?, 'message.accepted', ?, '{}', 'pending', 0, ?, ?)`,
+        args: [`all-pin-${i}`, i, `mp-${i}`, 100 + i, 100 + i],
+      });
+    }
+
+    let ageCursor: PruneScanCursor | null = null;
+    let excessCursor: PruneScanCursor | null = null;
+    const batches: Array<{ deleted: number; scanned: number; hasMore: boolean }> = [];
+    for (let step = 0; step < 10; step += 1) {
+      const res = await pruneProjectionEventsBatch(db, {
+        cutoffMs: 1_000,
+        maxRows: 3,
+        batchSize: 5,
+        ageCursor,
+        excessCursor,
+      });
+      batches.push({ deleted: res.deleted, scanned: res.scanned, hasMore: res.hasMore });
+      ageCursor = res.nextAgeCursor;
+      excessCursor = res.nextExcessCursor;
+      if (!res.hasMore) break;
+    }
+
+    // Age phase: batch 1 scans 5 (hasMore=true), batch 2 scans 2 (<5 -> age finishes, excess starts with budget 3 and scans 3 -> hasMore=true),
+    // batch 3 skips age phase (excessCursor != null), scans remaining 4 (<5 -> terminates!).
+    expect(batches).toEqual([
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 5, hasMore: true },
+      { deleted: 0, scanned: 4, hasMore: false },
+    ]);
+    expect(ageCursor).toBeNull();
+    expect(excessCursor).toBeNull();
+    expect((await db.execute("SELECT COUNT(*) AS n FROM projection_events")).rows[0]?.n).toBe(7);
   });
 });

@@ -3,6 +3,7 @@ export const GATEWAY_CANONICAL_TABLES = [
   "gateway_schema_migrations",
   "projection_events",
   "projection_cursors",
+  "projection_epoch_watermarks",
   "projection_gaps",
   "projection_quarantine",
   "projection_after_commit_obligations",

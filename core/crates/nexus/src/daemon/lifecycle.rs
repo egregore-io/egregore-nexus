@@ -1780,7 +1780,7 @@ fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
             || storage.reclaim_needs_vacuum
         {
             findings.push(
-                "gateway database auto_vacuum is 'none'; run one-time offline VACUUM or set NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=force when disk space allows".into(),
+                "gateway database auto_vacuum is 'none'; run `sqlite3 <gateway.db> \"PRAGMA auto_vacuum = INCREMENTAL; VACUUM;\"` offline or set NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=force when disk space allows".into(),
             );
         }
         if let Some(freelist_bytes) = storage.freelist_bytes {

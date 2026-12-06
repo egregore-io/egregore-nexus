@@ -650,6 +650,53 @@ describe("Gateway v0.1.0 store baseline", () => {
       db.close();
     }
   });
+
+  it("creates, validates, and backfills projection_epoch_watermarks for legacy stores", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      expect(await columnNames(db, "projection_epoch_watermarks")).toEqual([
+        "source",
+        "daemon_epoch",
+        "max_seq",
+        "retired_at",
+        "updated_at",
+      ]);
+
+      // Simulate a legacy DB that has active cursor + prior-epoch events before watermark table existed.
+      await db.execute("DROP TABLE projection_epoch_watermarks");
+      await db.execute(
+        `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
+         VALUES ('daemon', 'boot-2', 4, 2000)`,
+      );
+      await db.execute(
+        `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+         VALUES ('ev-old', 'boot-1', 7, 'message.accepted', 1000, '{}')`,
+      );
+      await db.execute(
+        `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+         VALUES ('ev-cur', 'boot-2', 4, 'message.accepted', 2000, '{}')`,
+      );
+
+      await migrateGatewayStore(db);
+      await migrateGatewayStore(db);
+
+      const watermarks = (
+        await db.execute(
+          "SELECT source, daemon_epoch, max_seq, retired_at, updated_at FROM projection_epoch_watermarks ORDER BY daemon_epoch",
+        )
+      ).rows;
+      expect(watermarks).toMatchObject([
+        { source: "daemon", daemon_epoch: "boot-1", max_seq: 7, retired_at: 2000, updated_at: 2000 },
+        { source: "daemon", daemon_epoch: "boot-2", max_seq: 4, retired_at: null, updated_at: 2000 },
+      ]);
+
+      await db.execute("ALTER TABLE projection_epoch_watermarks DROP COLUMN retired_at");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("projection_epoch_watermarks.retired_at");
+    } finally {
+      db.close();
+    }
+  });
 });
 
 async function tableExists(db: Client, table: string): Promise<boolean> {

@@ -12,6 +12,7 @@ import {
 } from "../store/client";
 import {
   gatewayProjectionRetentionConfig,
+  validateBoundedTimerDelayMs,
   type GatewayProjectionRetentionConfig,
 } from "../store/config";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
@@ -19,6 +20,7 @@ import {
   getProjectionCursor,
   getProjectionEventsMetrics,
   pruneProjectionEventsBatch,
+  type PruneScanCursor,
 } from "../store/repos/events";
 import {
   formatErrorForLog,
@@ -172,6 +174,8 @@ export class GatewayProjectionService {
   private startupPruneTimer?: ReturnType<typeof setTimeout>;
   private pruneTimer?: ReturnType<typeof setInterval>;
   private pruneRunning?: Promise<void>;
+  private retentionAgeCursor: PruneScanCursor | null = null;
+  private retentionExcessCursor: PruneScanCursor | null = null;
   private readonly yieldResolvers = new Set<() => void>();
   private closed = false;
   private needsResync = false;
@@ -230,12 +234,23 @@ export class GatewayProjectionService {
       ...defaultRetention,
       ...options.retention,
     };
+    validateBoundedTimerDelayMs(
+      "retention.pruneIntervalMs",
+      this.retentionConfig.pruneIntervalMs,
+      { allowZero: true },
+    );
+    validateBoundedTimerDelayMs(
+      "retention.pruneBatchYieldMs",
+      this.retentionConfig.pruneBatchYieldMs,
+      { allowZero: true },
+    );
     this.retentionEnabled =
       options.enableRetention ??
       (options.retention !== undefined || options.startupPruneDelayMs !== undefined);
-    this.startupPruneDelayMs = Math.max(
-      0,
+    this.startupPruneDelayMs = validateBoundedTimerDelayMs(
+      "startupPruneDelayMs",
       options.startupPruneDelayMs ?? DEFAULT_STARTUP_PRUNE_DELAY_MS,
+      { allowZero: true },
     );
     this.vacuumMinFreelistPages = Math.max(
       1,
@@ -255,7 +270,12 @@ export class GatewayProjectionService {
       ack: (ack) => Promise.resolve(connection.ackProjection(ack)),
     }, {
       afterCommit: async (event, result, context) => {
-        if (result !== "applied") return;
+        if (result !== "applied") {
+          if (context.epochChanged) {
+            changeBus.publish("runtime-snapshots");
+          }
+          return;
+        }
         try {
           if (event.kind === "message.accepted") await options.afterReceipt?.(event);
         } finally {
@@ -449,14 +469,23 @@ export class GatewayProjectionService {
         const cutoffMs = this.now() - config.retentionMs;
         const forceExcessCount =
           storage.dbBytes > config.maxBytes ? config.pruneBatchSize : 0;
-        const { deleted, hasMore } = await pruneProjectionEventsBatch(this.db, {
+        const {
+          deleted,
+          hasMore,
+          nextAgeCursor,
+          nextExcessCursor,
+        } = await pruneProjectionEventsBatch(this.db, {
           cutoffMs,
           maxRows: config.maxRows,
           batchSize: config.pruneBatchSize,
           forceExcessCount,
+          ageCursor: this.retentionAgeCursor,
+          excessCursor: this.retentionExcessCursor,
         });
+        this.retentionAgeCursor = hasMore ? nextAgeCursor : null;
+        this.retentionExcessCursor = hasMore ? nextExcessCursor : null;
         totalDeleted += deleted;
-        if (deleted === 0 || !hasMore) break;
+        if (!hasMore) break;
         if (batch + 1 < config.pruneMaxBatchesPerPass && config.pruneBatchYieldMs > 0) {
           await this.sleepYield(config.pruneBatchYieldMs);
         }
@@ -792,7 +821,7 @@ export class GatewayProjectionService {
         if (result.ackSkipped) {
           this.unackedTailError = result.ackErrorClass ?? "projection_error";
           this.unackedTailSince ??= this.now();
-        } else if (result.outcome !== "gap") {
+        } else if (result.outcome !== "gap" && result.daemonEpoch !== undefined) {
           // Daemon ACK is cumulative throughSeq: a later successful ACK supersedes earlier ACK skips.
           this.unackedTailError = null;
           this.unackedTailSince = null;

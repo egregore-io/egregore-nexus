@@ -685,8 +685,26 @@ fn health_ok(base_url: &str) -> bool {
     probe_health(base_url).is_some()
 }
 
+fn remaining_probe_timeout(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        None
+    } else {
+        // Avoid sub-millisecond durations rounding to zero in SO_RCVTIMEO / SO_SNDTIMEO.
+        Some(remaining.max(Duration::from_millis(1)))
+    }
+}
+
 fn probe_health(base_url: &str) -> Option<GatewayHealthProbe> {
+    probe_health_with_timeout(base_url, GATEWAY_HEALTH_IO_TIMEOUT)
+}
+
+fn probe_health_with_timeout(
+    base_url: &str,
+    total_timeout: Duration,
+) -> Option<GatewayHealthProbe> {
     const HEALTH_RESPONSE_LIMIT: usize = 16 * 1024;
+    let deadline = Instant::now() + total_timeout;
     let authority = base_url.strip_prefix("http://")?;
     let authority = authority.split('/').next().unwrap_or(authority);
     let address = if authority.starts_with("localhost:") {
@@ -695,14 +713,15 @@ fn probe_health(base_url: &str) -> Option<GatewayHealthProbe> {
         authority.to_string()
     };
     let address = address.parse::<SocketAddr>().ok()?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
+    let connect_timeout = remaining_probe_timeout(deadline)?.min(Duration::from_millis(500));
+    let mut stream = TcpStream::connect_timeout(&address, connect_timeout).ok()?;
     // Gateway status is an operator diagnostic, not a request-path latency metric. Under the
     // deliberately constrained twelve-harness gate, Node can remain healthy while its event loop
-    // is unavailable for longer than the former 750 ms probe. Keep the check bounded, but use the
-    // same three-second tolerance as the release gate so a loaded live Gateway does not flicker to
-    // `degraded` between two successful readiness checks.
-    let _ = stream.set_read_timeout(Some(GATEWAY_HEALTH_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(GATEWAY_HEALTH_IO_TIMEOUT));
+    // is unavailable for longer than the former 750 ms probe. Keep the check bounded by a single
+    // monotonic deadline across connect, write, and every read so trickling peers cannot stretch
+    // probes past `total_timeout`.
+    let write_timeout = remaining_probe_timeout(deadline)?;
+    let _ = stream.set_write_timeout(Some(write_timeout));
     let request =
         format!("GET /api/v1/health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
@@ -720,6 +739,10 @@ fn probe_health(base_url: &str) -> Option<GatewayHealthProbe> {
         if response.len() >= HEALTH_RESPONSE_LIMIT {
             break;
         }
+        let Some(read_timeout) = remaining_probe_timeout(deadline) else {
+            return None;
+        };
+        let _ = stream.set_read_timeout(Some(read_timeout));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -749,6 +772,14 @@ fn probe_health(base_url: &str) -> Option<GatewayHealthProbe> {
                         }
                     }
                 }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return None;
             }
             Err(_) => break,
         }

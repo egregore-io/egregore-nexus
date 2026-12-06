@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   GatewayStoreConfigError,
+  MAX_NODE_TIMER_DELAY_MS,
   gatewayAcpContextAliasesEnabled,
   gatewayProjectionRetentionConfig,
   gatewayStoreConfig,
   parseLocalGatewayStoreUrl,
+  validateBoundedTimerDelayMs,
 } from "./config";
 
 describe("ACP context alias flag", () => {
@@ -166,13 +168,32 @@ describe("Gateway projection retention configuration", () => {
 
   it.each([
     ["NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS", "0"],
+    ["NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS", "104249992"],
     ["NEXUS_GATEWAY_PROJECTION_RETENTION_MS", "-1"],
     ["NEXUS_GATEWAY_PROJECTION_MAX_ROWS", "1.5"],
     ["NEXUS_GATEWAY_PROJECTION_MAX_MB", "abc"],
+    ["NEXUS_GATEWAY_PROJECTION_MAX_MB", "8589934592"],
     ["NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS", "0"],
+    ["NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS", String(MAX_NODE_TIMER_DELAY_MS + 1)],
   ])("rejects invalid %s=%s", (key, value) => {
     expect(() => gatewayProjectionRetentionConfig({ [key]: value })).toThrow(
       GatewayStoreConfigError,
     );
+  });
+
+  it("validates bounded Node timer delays against 32-bit signed max", () => {
+    expect(validateBoundedTimerDelayMs("pruneIntervalMs", MAX_NODE_TIMER_DELAY_MS)).toBe(
+      MAX_NODE_TIMER_DELAY_MS,
+    );
+    expect(validateBoundedTimerDelayMs("yieldMs", 0, { allowZero: true })).toBe(0);
+    expect(() => validateBoundedTimerDelayMs("yieldMs", -1, { allowZero: true })).toThrow(
+      GatewayStoreConfigError,
+    );
+    expect(() => validateBoundedTimerDelayMs("yieldMs", 1.5, { allowZero: true })).toThrow(
+      GatewayStoreConfigError,
+    );
+    expect(() =>
+      validateBoundedTimerDelayMs("pruneIntervalMs", MAX_NODE_TIMER_DELAY_MS + 1),
+    ).toThrow(GatewayStoreConfigError);
   });
 });

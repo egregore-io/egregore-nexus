@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
 import { migrateGatewayStore } from "../store/migrations";
+import { pruneProjectionEventsBatch } from "../store/repos/events";
 import { applyCanonicalProjection } from "./apply";
 
 describe("canonical Gateway projection application", () => {
@@ -17,9 +18,11 @@ describe("canonical Gateway projection application", () => {
     await migrateGatewayStore(db);
     await db.batch([
       "DELETE FROM projection_events",
+      "DELETE FROM projection_epoch_watermarks",
       "DELETE FROM projection_cursors",
       "DELETE FROM bus_messages",
       "DELETE FROM delivery_outcomes",
+      "DELETE FROM notifications",
     ]);
   });
   afterEach(async () => {
@@ -550,5 +553,133 @@ describe("canonical Gateway projection application", () => {
       })).rows[0];
       expect(row).toMatchObject({ mode: c.expectedMode, backend: c.expectedBackend });
     }
+  });
+
+  it("R1: classifies cross-epoch pruned stable-ID replays as duplicate without duplicating rows or overwriting newer delivery_outcomes", async () => {
+    await db.execute(`INSERT INTO transport_lane_bindings
+      (provider, external_chat_id, lane_kind, lane_name, created_at)
+      VALUES ('telegram', 'group-r1', 'thread', 'r1-thread', 1)`);
+    await applyCanonicalProjection(db, {
+      eventId: "runtime:r_boot1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 10,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_boot1",
+        agentId: "a_boot1",
+        harness: "codex",
+        presence: "online",
+        active: true,
+      },
+    });
+    const messageEvent = {
+      eventId: "message:m_stable",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 20,
+      kind: "message.accepted" as const,
+      version: 1,
+      payload: {
+        messageId: "m_stable",
+        scope: "thread",
+        threadId: "t_r1",
+        toName: "r1-thread",
+        fromAgentId: "a_boot1",
+        body: "stable body",
+        createdAt: 20,
+      },
+    };
+    const notifEvent = {
+      eventId: "notification:m_stable",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 30,
+      kind: "notification.emitted" as const,
+      version: 1,
+      payload: {
+        messageId: "m_stable",
+        threadId: "t_r1",
+        fromName: "ada",
+        body: "stable body",
+        createdAt: 30,
+      },
+    };
+    const oldDelivery = {
+      eventId: "delivery:m_stable:a_dest:1",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 40,
+      kind: "delivery.settled" as const,
+      version: 1,
+      payload: {
+        messageId: "m_stable",
+        recipientAgentId: "a_dest",
+        state: "failed",
+        errorReason: "timeout",
+        failedAt: 40,
+      },
+    };
+    const newerDelivery = {
+      eventId: "delivery:m_stable:a_dest:2",
+      daemonEpoch: "boot-1",
+      seq: 5,
+      occurredAt: 50,
+      kind: "delivery.settled" as const,
+      version: 1,
+      payload: {
+        messageId: "m_stable",
+        recipientAgentId: "a_dest",
+        state: "delivered",
+        deliveredAt: 50,
+      },
+    };
+
+    for (const ev of [messageEvent, notifEvent, oldDelivery, newerDelivery]) {
+      await expect(applyCanonicalProjection(db, ev)).resolves.toBe("applied");
+    }
+
+    // Prune boot-1 rows except cursor head (seq=5).
+    await pruneProjectionEventsBatch(db, { cutoffMs: 45, maxRows: 100, batchSize: 10 });
+    expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
+      { event_id: "delivery:m_stable:a_dest:2" },
+    ]);
+
+    // Cross-epoch replay under boot-2 of pruned stable events:
+    // 1) message:m_stable -> duplicate, retires r_boot1, advances cursor to boot-2, zero duplicate outbox/bus_messages.
+    let epochChangedSeen = false;
+    await expect(
+      applyCanonicalProjection(
+        db,
+        { ...messageEvent, daemonEpoch: "boot-2", seq: 1, occurredAt: 100 },
+        {
+          onContext: (ctx) => {
+            epochChangedSeen = ctx.epochChanged;
+          },
+        },
+      ),
+    ).resolves.toBe("duplicate");
+    expect(epochChangedSeen).toBe(true);
+    expect((await db.execute("SELECT status FROM runtime_descriptors WHERE runtime_id = 'r_boot1'")).rows[0]?.status).toBe("stopped");
+    expect((await db.execute("SELECT * FROM bus_messages")).rows).toHaveLength(1);
+    expect((await db.execute("SELECT * FROM transport_outbox")).rows).toHaveLength(1);
+
+    // 2) notification:m_stable -> duplicate, zero duplicate notifications.
+    await expect(
+      applyCanonicalProjection(db, { ...notifEvent, daemonEpoch: "boot-2", seq: 2, occurredAt: 101 }),
+    ).resolves.toBe("duplicate");
+    expect((await db.execute("SELECT * FROM notifications")).rows).toHaveLength(1);
+
+    // 3) stale delivery.settled from boot-1 -> duplicate, MUST NOT overwrite state='delivered' settled_at=50!
+    await expect(
+      applyCanonicalProjection(db, { ...oldDelivery, daemonEpoch: "boot-2", seq: 3, occurredAt: 102 }),
+    ).resolves.toBe("duplicate");
+    expect((await db.execute("SELECT state, settled_at FROM delivery_outcomes")).rows).toEqual([
+      { state: "delivered", settled_at: 50 },
+    ]);
+    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows).toEqual([
+      { daemon_epoch: "boot-2", through_seq: 3 },
+    ]);
   });
 });
