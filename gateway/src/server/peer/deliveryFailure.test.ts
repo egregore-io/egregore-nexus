@@ -95,9 +95,9 @@ describe("committed peer DM receiver failure", () => {
     await settlement(f); // projection replay, not a second failure effect
     const rows = await f.db.execute("SELECT * FROM peer_delivery_failures");
     expect(rows.rows).toHaveLength(1);
-    expect(JSON.parse(String(rows.rows[0].report_json))).toEqual(report());
-    expect(String(rows.rows[0].report_json)).not.toContain("PRIVATE_PROVIDER");
-    expect((await f.db.execute("SELECT body FROM bus_messages")).rows[0].body).toBe("original payload");
+    expect(JSON.parse(String(rows.rows[0]!.report_json))).toEqual(report());
+    expect(String(rows.rows[0]!.report_json)).not.toContain("PRIVATE_PROVIDER");
+    expect((await f.db.execute("SELECT body FROM bus_messages")).rows[0]!.body).toBe("original payload");
   });
 
   it("rolls back the settlement and projection cursor if durable report admission fails", async () => {
@@ -129,12 +129,12 @@ describe("committed peer DM receiver failure", () => {
     await f.reopen();
     expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
     expect(f.effects.size).toBe(1);
-    const { caller, request } = f.submissions[0];
+    const { caller, request } = f.submissions[0]!;
     expect(request.target).toEqual({ kind: "agent", agentId: "a-original-sender" });
     expect(caller).toMatchObject({ kind: Kind.Notification, locality: Locality.Trusted, tier: Tier.Agent, access: "peer-delivery" });
     expect(caller?.agentId).toBeUndefined();
     expect(JSON.parse(String(request.body))).toMatchObject({ localMessageId: "m-original", remoteMessageId: report().remoteMessageId });
-    expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries")).rows[0].remote_message_id).toBe(report().remoteMessageId);
+    expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries")).rows[0]!.remote_message_id).toBe(report().remoteMessageId);
   });
 
   it("rejects wrong message, failed recipient, generation and replacement link proofs", async () => {
@@ -155,8 +155,8 @@ describe("committed peer DM receiver failure", () => {
     expect(f.submissions).toHaveLength(0);
     const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
     expect(notices.rows).toHaveLength(1);
-    expect(notices.rows[0].to_agent_id).toBeNull();
-    expect(JSON.parse(String(notices.rows[0].provenance_json)).kind).toBe(Kind.Notification);
+    expect(notices.rows[0]!.to_agent_id).toBeNull();
+    expect(JSON.parse(String(notices.rows[0]!.provenance_json)).kind).toBe(Kind.Notification);
   });
 
   it("retains a lost report ACK and resends only the same report, never the original DM", async () => {
@@ -172,10 +172,10 @@ describe("committed peer DM receiver failure", () => {
     receiver.reporter.start();
     await vi.waitFor(() => expect(sender.effects.size).toBe(1));
     await vi.waitFor(async () => { await receiver.reporter.flush(); expect(rpc.mock.calls.length).toBeGreaterThanOrEqual(2); });
-    await vi.waitFor(async () => expect((await receiver.db.execute("SELECT state FROM peer_delivery_failures")).rows[0].state).toBe("done"));
+    await vi.waitFor(async () => expect((await receiver.db.execute("SELECT state FROM peer_delivery_failures")).rows[0]!.state).toBe("done"));
     receiver.reporter.stop();
     expect(sender.effects.size).toBe(1);
-    expect(rpc.mock.calls.every((call) => JSON.stringify(call[3]) === JSON.stringify(rpc.mock.calls[0][3]))).toBe(true);
-    expect((await receiver.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0].n).toBe(1);
+    expect(rpc.mock.calls.every((call) => JSON.stringify(call[3]) === JSON.stringify(rpc.mock.calls[0]![3]))).toBe(true);
+    expect((await receiver.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(1);
   });
 });

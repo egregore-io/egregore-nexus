@@ -462,20 +462,20 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(ack?.messageId).toBeTruthy();
     expect(notifications).toHaveLength(0);
     const original = await desk.db.execute({ sql: "SELECT * FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] });
-    const remoteId = String(original.rows[0].remote_message_id);
+    const remoteId = String(original.rows[0]!.remote_message_id);
     await applyCanonicalProjection(box2.db, {
       version: 1, daemonEpoch: "t1032-terminal-error", seq: 1, eventId: "t1032-error", occurredAt: Date.now(), kind: "delivery.settled",
       payload: { messageId: remoteId, recipientAgentId: "a_receiver", recipientSessionId: "s_a_receiver", attempt: 1,
         state: "error", errorCode: "inject_failed", errorReason: "PRIVATE_PROVIDER_ERROR" },
     });
     await waitFor(() => notifications.length === 1);
-    const notice = notifications[0].request as { target: unknown; body: string };
+    const notice = notifications[0]!.request as { target: unknown; body: string };
     expect(notice.target).toEqual({ kind: "agent", agentId: "a_sender" });
     expect(JSON.parse(notice.body)).toMatchObject({ localMessageId: ack!.messageId, remoteMessageId: remoteId, errorCode: "receiver_delivery_failed" });
     expect(notice.body).not.toContain("PRIVATE_PROVIDER_ERROR");
-    expect(notifications[0].caller?.kind).toBe(Kind.Notification);
+    expect(notifications[0]!.caller?.kind).toBe(Kind.Notification);
     expect(box2.receivedDms).toHaveLength(1);
-    expect((await desk.db.execute({ sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] })).rows[0].remote_message_id).toBe(remoteId);
+    expect((await desk.db.execute({ sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] })).rows[0]!.remote_message_id).toBe(remoteId);
   });
 
   it("T1032: deterministic precommit refusals are typed and sanitized; unknown acceptance failures remain uncertain", async () => {
@@ -1095,10 +1095,14 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     };
     const p1 = desk.manager.callRpc("box2", "bus.dm.send", payload);
     const p2 = desk.manager.callRpc("box2", "bus.dm.send", payload);
+    const uncertain = { code: "peer_delivery_uncertain", status: 504 };
+    const failures = Promise.all([
+      expect(p1).rejects.toMatchObject(uncertain),
+      expect(p2).rejects.toMatchObject(uncertain),
+    ]);
     await waitFor(() => submitCount === 1);
     releaseFirst();
-    await expect(p1).rejects.toMatchObject({ status: 500 });
-    await expect(p2).rejects.toMatchObject({ status: 500 });
+    await failures;
     expect(submitCount).toBe(1);
 
     // Retry with same `deliveryId` once healthy succeeds with real durable messageId (and dedupes cleanly).
