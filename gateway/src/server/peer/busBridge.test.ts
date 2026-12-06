@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AddressInfo } from "node:net";
 import type { Client } from "@libsql/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { handle } from "@server/api/router";
@@ -22,8 +23,10 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
 import { PEER_BUS_RPC_METHODS, PeerBusBridge } from "./busBridge";
+import { PeerDeliveryFailureReporter, failureReportId } from "./deliveryFailure";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
+import { bindPeerDmDelivery, getPeerLink } from "./store";
 
 interface LocalThreadState {
   threadId: string;
@@ -2063,5 +2066,285 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(
       (await earl.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-th-msg'")).rows,
     ).toHaveLength(1);
+  });
+
+  it("post-bind bound.remoteMessageId preserves stored peerLinkGeneration and witness for failure-report replay", async () => {
+    const earl = await createBusNode("earl", "Earl");
+    const milan = await createBusNode("milan", "MilanOwner");
+    await seedLocalAgent(earl.db, { agentId: "a_earl_ada", name: "ada" });
+    await seedLocalAgent(milan.db, { agentId: "a_milan_bob", name: "bob" });
+
+    await earl.manager.createInboundLink("milan", "nxlink_post_bind_prov_1234", "owner");
+    await milan.manager.addOutboundLink("earl", earl.url, "nxlink_post_bind_prov_1234", "owner");
+    await waitFor(
+      () => earl.manager.isPeerConnected("milan") && milan.manager.isPeerConnected("earl"),
+    );
+    await earl.manager.syncLocalRosterNow(true);
+    await milan.manager.syncLocalRosterNow(true);
+
+    const link = (await getPeerLink(earl.db, "milan"))!;
+    expect(link).toBeTruthy();
+    expect(link.remoteNodeId).toBeTruthy();
+
+    // Strict command-submit double matching nexus-store's matching_existing_command rule.
+    const committedRequests = new Map<string, string>();
+    const committedReceipts = new Map<string, { messageId: string }>();
+    const strictCommands: CommandIntentSender = {
+      async submit<T = unknown>(
+        kind: string,
+        req: unknown,
+        caller?: GatewayCallerIdentity,
+        opts?: { idempotencyKey?: string },
+      ): Promise<T> {
+        const key = opts?.idempotencyKey ?? "missing";
+        const canonical = JSON.stringify({ kind, caller, req });
+        const existingReq = committedRequests.get(key);
+        if (existingReq !== undefined) {
+          if (existingReq !== canonical) {
+            throw new Error("idempotency key already belongs to a different command request");
+          }
+          return committedReceipts.get(key) as T;
+        }
+        committedRequests.set(key, canonical);
+        const receipt = { messageId: `notif_${committedReceipts.size + 1}` };
+        committedReceipts.set(key, receipt);
+        return receipt as T;
+      },
+    };
+    const reporter = new PeerDeliveryFailureReporter({
+      db: () => earl.db,
+      manager: earl.manager,
+      commands: strictCommands,
+      localOperatorName: () => earl.operatorName,
+    });
+
+    const adaCaller: GatewayCallerIdentity = {
+      id: "a_earl_ada",
+      agentId: "a_earl_ada",
+      name: "ada",
+      project: "default",
+      kind: Kind.Agent,
+      locality: Locality.Local,
+      tier: Tier.Agent,
+      sessionId: "s_a_earl_ada",
+      runtimeId: "rt_a_earl_ada",
+      credentialFacet: "local",
+    };
+    const idemKey = "idem-post-bind-race-1";
+    const deliveryId = `dm_${createHash("sha256")
+      .update(`${earl.name}\0${adaCaller.agentId}\0${idemKey}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
+    const localMessageId = `peer_dm_out_${createHash("sha256")
+      .update(`${earl.name}\0${deliveryId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    // Seed initial uncertain-receipt binding (remote_message_id = NULL, zero bus_messages rows).
+    await bindPeerDmDelivery(earl.db, {
+      originNode: earl.name,
+      deliveryId,
+      callerKey: adaCaller.agentId!,
+      peerNode: "milan",
+      targetName: "bob",
+      targetAgentId: "a_milan_bob",
+      localMessageId,
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: link.generation,
+      senderAgentId: adaCaller.agentId,
+      senderName: adaCaller.name,
+      senderKind: Kind.Agent,
+      senderLocality: Locality.Local,
+      now: 100,
+    });
+    expect((await earl.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+
+    // Hold DM retry right between getPeerDmDelivery (remoteMessageId = null) and bindPeerDmDelivery.
+    const origExecute = earl.db.execute.bind(earl.db);
+    let reachedBind!: () => void;
+    const bindReached = new Promise<void>((resolve) => { reachedBind = resolve; });
+    let releaseBind!: () => void;
+    const bindGate = new Promise<void>((resolve) => { releaseBind = resolve; });
+    let holdNextBind = true;
+    const executeSpy = vi.spyOn(earl.db, "execute").mockImplementation(async (stmt: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
+      if (holdNextBind && sql.includes("INSERT OR IGNORE INTO peer_dm_deliveries")) {
+        holdNextBind = false;
+        reachedBind();
+        await bindGate;
+      }
+      return origExecute(stmt as Parameters<Client["execute"]>[0]);
+    });
+
+    const retryPromise = earl.bridge.trySendRemoteDm(
+      {
+        to: { verb: "dm", agentId: "a_milan_bob", name: "bob@milan" },
+        body: "hello post-bind",
+      },
+      adaCaller,
+      idemKey,
+    );
+    await bindReached;
+
+    // While retry is held, failure report arrives and CAS-binds remote_message_id without creating bus_messages.
+    const reportFields = {
+      deliveryId,
+      remoteMessageId: "m_milan_remote_1",
+      failedRecipientAgentId: "a_milan_bob",
+      originGeneration: link.generation,
+      attempt: 1,
+      errorCode: "receiver_delivery_failed" as const,
+    };
+    const report = { ...reportFields, reportId: failureReportId(reportFields) };
+    const ctx = { peerNode: "milan", linkMode: "owner" as const, linkGeneration: link.generation };
+    const firstNotice = await reporter.receive(report, ctx);
+    expect(firstNotice).toEqual({ ok: true, messageId: "notif_1" });
+    expect((await earl.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+
+    // Release held retry -> takes post-bind `if (bound.remoteMessageId)` branch and creates origin bus_messages row.
+    releaseBind();
+    const ack = await retryPromise;
+    executeSpy.mockRestore();
+    expect(ack).toEqual({ messageId: localMessageId });
+    expect(milan.receivedDms).toHaveLength(0);
+
+    const originRows = await earl.db.execute({
+      sql: "SELECT provenance_json FROM bus_messages WHERE message_id = ?",
+      args: [localMessageId],
+    });
+    expect(originRows.rows).toHaveLength(1);
+    const provenance = JSON.parse(String(originRows.rows[0]!.provenance_json));
+    expect(provenance.peer).toMatchObject({
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: link.generation,
+      deliveryId,
+      remoteMessageId: "m_milan_remote_1",
+    });
+
+    // Replay failure report now that bus_messages exists -> succeeds cleanly with no 409 and no mismatch.
+    const replayNotice = await reporter.receive(report, ctx);
+    expect(replayNotice).toEqual(firstNotice);
+    expect(committedReceipts.size).toBe(1);
+  });
+
+  it("post-bind bound.remoteMessageId uses stored witness from bound even if peerLink generation/nodeId changed concurrently", async () => {
+    const earl = await createBusNode("earl", "Earl");
+    const milan = await createBusNode("milan", "MilanOwner");
+    await seedLocalAgent(earl.db, { agentId: "a_earl_ada", name: "ada" });
+    await seedLocalAgent(milan.db, { agentId: "a_milan_bob", name: "bob" });
+
+    await earl.manager.createInboundLink("milan", "nxlink_post_bind_wit_1234", "owner");
+    await milan.manager.addOutboundLink("earl", earl.url, "nxlink_post_bind_wit_1234", "owner");
+    await waitFor(
+      () => earl.manager.isPeerConnected("milan") && milan.manager.isPeerConnected("earl"),
+    );
+    await earl.manager.syncLocalRosterNow(true);
+    await milan.manager.syncLocalRosterNow(true);
+
+    const link = (await getPeerLink(earl.db, "milan"))!;
+    const adaCaller: GatewayCallerIdentity = {
+      id: "a_earl_ada",
+      agentId: "a_earl_ada",
+      name: "ada",
+      project: "default",
+      kind: Kind.Agent,
+      locality: Locality.Local,
+      tier: Tier.Agent,
+      sessionId: "s_a_earl_ada",
+      runtimeId: "rt_a_earl_ada",
+      credentialFacet: "local",
+    };
+    const idemKey = "idem-post-bind-witness-2";
+    const deliveryId = `dm_${createHash("sha256")
+      .update(`${earl.name}\0${adaCaller.agentId}\0${idemKey}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
+    const localMessageId = `peer_dm_out_${createHash("sha256")
+      .update(`${earl.name}\0${deliveryId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    await bindPeerDmDelivery(earl.db, {
+      originNode: earl.name,
+      deliveryId,
+      callerKey: adaCaller.agentId!,
+      peerNode: "milan",
+      targetName: "bob",
+      targetAgentId: "a_milan_bob",
+      localMessageId,
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: 1,
+      senderAgentId: adaCaller.agentId,
+      senderName: adaCaller.name,
+      senderKind: Kind.Agent,
+      senderLocality: Locality.Local,
+      now: 100,
+    });
+
+    // Hold right before getPeerLink in trySendRemoteDm (after getPeerDmDelivery returned remoteMessageId = null).
+    const origExecute = earl.db.execute.bind(earl.db);
+    let reachedLinkLookup!: () => void;
+    const linkLookupReached = new Promise<void>((resolve) => { reachedLinkLookup = resolve; });
+    let releaseLinkLookup!: () => void;
+    const linkLookupGate = new Promise<void>((resolve) => { releaseLinkLookup = resolve; });
+    let sawInitialDeliveryLookup = false;
+    let holdNextLinkLookup = true;
+    const executeSpy = vi.spyOn(earl.db, "execute").mockImplementation(async (stmt: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
+      if (sql.includes("FROM peer_dm_deliveries")) {
+        sawInitialDeliveryLookup = true;
+      } else if (
+        sawInitialDeliveryLookup &&
+        holdNextLinkLookup &&
+        sql.includes("FROM peer_links l") &&
+        sql.includes("WHERE l.node_name = ?")
+      ) {
+        holdNextLinkLookup = false;
+        reachedLinkLookup();
+        await linkLookupGate;
+      }
+      return origExecute(stmt as Parameters<Client["execute"]>[0]);
+    });
+
+    const retryPromise = earl.bridge.trySendRemoteDm(
+      {
+        to: { verb: "dm", agentId: "a_milan_bob", name: "bob@milan" },
+        body: "hello concurrent witness",
+      },
+      adaCaller,
+      idemKey,
+    );
+    await linkLookupReached;
+
+    // Bind remote_message_id (as failure reporter CAS does) and concurrently mutate peer_links generation & remote_node_id.
+    await origExecute({
+      sql: "UPDATE peer_dm_deliveries SET remote_message_id = 'm_milan_remote_2' WHERE origin_node = ? AND delivery_id = ?",
+      args: [earl.name, deliveryId],
+    });
+    await origExecute({
+      sql: "UPDATE peer_links SET generation = 2, remote_node_id = '99999999-9999-4999-8999-999999999999' WHERE node_name = 'milan'",
+      args: [],
+    });
+
+    releaseLinkLookup();
+    const ack = await retryPromise;
+    executeSpy.mockRestore();
+    expect(ack).toEqual({ messageId: localMessageId });
+
+    const originRows = await earl.db.execute({
+      sql: "SELECT provenance_json FROM bus_messages WHERE message_id = ?",
+      args: [localMessageId],
+    });
+    const provenance = JSON.parse(String(originRows.rows[0]!.provenance_json));
+    expect(provenance.peer).toMatchObject({
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: 1,
+      deliveryId,
+      remoteMessageId: "m_milan_remote_2",
+    });
   });
 });
