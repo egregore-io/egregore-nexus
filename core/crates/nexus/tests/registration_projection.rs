@@ -628,3 +628,6 @@ async fn runtime_only_change_does_not_reemit_unchanged_identity_projection() {
         ]
     );
 }
+
+#[path = "unit/ws_sink.rs"]
+mod ws_sink;

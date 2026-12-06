@@ -20,9 +20,12 @@ use nexus_store::Store;
 
 use crate::daemon::transcript_archive::archive_codex_once;
 
+const MAX_PROJECTION_REREAD_ATTEMPTS: usize = 8;
+
 #[derive(Default)]
 struct ProjectionDiffCache {
     daemon_epoch: Option<String>,
+    invalidation_gen: u64,
     identities: HashMap<String, serde_json::Value>,
     runtimes: HashMap<String, serde_json::Value>,
 }
@@ -469,6 +472,99 @@ impl WsSink {
             _ => Vec::new(),
         }
     }
+
+    async fn project_runtime_binding_inner<F, Fut>(
+        &self,
+        session: &nexus_contracts::SessionId,
+        agent: &nexus_contracts::AgentId,
+        mut after_read: F,
+    ) where
+        F: FnMut(usize) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        // Reuse the exact canonical builder, but do not emit a duplicate spawn notification
+        // or ephemeral fleet event. Missing/mismatched store authority yields no projection.
+        let binding = WsEvent::AgentSpawned {
+            session_id: session.clone(),
+            name: None,
+            agent_id: Some(agent.0.clone()),
+        };
+        let _serial = self.projection_serial.lock().await;
+        for attempt in 0..MAX_PROJECTION_REREAD_ATTEMPTS {
+            let pre_gen = self.projection_cache.lock().unwrap().invalidation_gen;
+            let effects = self.lifecycle_projection_effects(&binding).await;
+            if effects.is_empty() {
+                return;
+            }
+            after_read(attempt).await;
+            let mut cache = self.projection_cache.lock().unwrap();
+            if cache.invalidation_gen != pre_gen {
+                continue;
+            }
+            cache.sync_epoch(self.gateway_stream.as_ref());
+            for effect in effects {
+                let should_emit = match effect.kind {
+                    GatewayProjectionKind::IdentityUpserted => {
+                        let key = effect
+                            .payload
+                            .get("agentId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(agent.0.as_str());
+                        if cache.identities.get(key) == Some(&effect.payload) {
+                            false
+                        } else {
+                            cache
+                                .identities
+                                .insert(key.to_string(), effect.payload.clone());
+                            true
+                        }
+                    }
+                    GatewayProjectionKind::RuntimeUpserted => {
+                        let key = effect
+                            .payload
+                            .get("runtimeId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(session.0.as_str());
+                        if cache.runtimes.get(key) == Some(&effect.payload) {
+                            false
+                        } else {
+                            cache
+                                .runtimes
+                                .insert(key.to_string(), effect.payload.clone());
+                            true
+                        }
+                    }
+                    _ => true,
+                };
+                if should_emit {
+                    self.publish_projection_effect(effect);
+                }
+            }
+            return;
+        }
+        tracing::warn!(
+            target: "nexus::gateway_projection",
+            session_id = %session,
+            agent_id = %agent,
+            attempts = MAX_PROJECTION_REREAD_ATTEMPTS,
+            "aborted runtime binding projection after concurrent invalidations persisted across bounded rereads"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn project_runtime_binding_with_hook<F, Fut>(
+        &self,
+        session: &nexus_contracts::SessionId,
+        agent: &nexus_contracts::AgentId,
+        after_read: F,
+    ) where
+        F: FnMut(usize) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.project_runtime_binding_inner(session, agent, after_read)
+            .await;
+    }
 }
 
 fn lifecycle_effect(
@@ -495,60 +591,15 @@ impl EventSink for WsSink {
         session: &nexus_contracts::SessionId,
         agent: &nexus_contracts::AgentId,
     ) {
-        // Reuse the exact canonical builder, but do not emit a duplicate spawn notification
-        // or ephemeral fleet event. Missing/mismatched store authority yields no projection.
-        let binding = WsEvent::AgentSpawned {
-            session_id: session.clone(),
-            name: None,
-            agent_id: Some(agent.0.clone()),
-        };
-        let _serial = self.projection_serial.lock().await;
-        for effect in self.lifecycle_projection_effects(&binding).await {
-            let mut cache = self.projection_cache.lock().unwrap();
-            cache.sync_epoch(self.gateway_stream.as_ref());
-            let should_emit = match effect.kind {
-                GatewayProjectionKind::IdentityUpserted => {
-                    let key = effect
-                        .payload
-                        .get("agentId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(agent.0.as_str());
-                    if cache.identities.get(key) == Some(&effect.payload) {
-                        false
-                    } else {
-                        cache
-                            .identities
-                            .insert(key.to_string(), effect.payload.clone());
-                        true
-                    }
-                }
-                GatewayProjectionKind::RuntimeUpserted => {
-                    let key = effect
-                        .payload
-                        .get("runtimeId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(session.0.as_str());
-                    if cache.runtimes.get(key) == Some(&effect.payload) {
-                        false
-                    } else {
-                        cache
-                            .runtimes
-                            .insert(key.to_string(), effect.payload.clone());
-                        true
-                    }
-                }
-                _ => true,
-            };
-            if should_emit {
-                self.publish_projection_effect(effect);
-            }
-        }
+        self.project_runtime_binding_inner(session, agent, |_| std::future::ready(()))
+            .await;
     }
 
     async fn project(&self, effect: GatewayProjectionEffect) {
         let mut cache = self.projection_cache.lock().unwrap();
         cache.sync_epoch(self.gateway_stream.as_ref());
         cache.invalidate(&effect);
+        cache.invalidation_gen = cache.invalidation_gen.wrapping_add(1);
         self.publish_projection_effect(effect);
     }
 
