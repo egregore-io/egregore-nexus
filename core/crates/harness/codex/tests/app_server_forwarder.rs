@@ -920,3 +920,355 @@ async fn t1062_rollout_tailer_confirms_both_user_message_and_item_completed_user
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn forwarder_enriches_command_output_delta_with_shell_tool_and_started_title() {
+    let dir = tempdir("t1071-command-output-delta");
+    let script = serde_json::to_string(&json!([
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-1",
+                    "command": "git status --short",
+                    "cwd": "/repo",
+                    "status": "inProgress"
+                }
+            }
+        },
+        {
+            "method": "item/commandExecution/outputDelta",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "itemId": "exec-1",
+                "delta": "M egregore-nexus/translate.rs\n"
+            }
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "exec-1",
+                    "command": "git status --short",
+                    "cwd": "/repo",
+                    "aggregatedOutput": "M egregore-nexus/translate.rs\n",
+                    "status": "completed",
+                    "exitCode": 0
+                }
+            }
+        },
+        {
+            "method": "item/commandExecution/outputDelta",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "itemId": "exec-2",
+                "delta": "nexus status\n"
+            }
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1"
+            }
+        }
+    ]))
+    .expect("script serializes");
+
+    let srv = CodexAppServer::start(SupervisorOpts {
+        codex_exe: FAKE_BIN.to_string(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("codex-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
+        env: vec![("FAKE_CODEX_SCRIPT".into(), script)],
+    })
+    .await
+    .expect("fake app-server should start");
+
+    let cli = CodexAppServerClient::connect(srv.socket(), "nexus")
+        .await
+        .expect("nexus client should connect");
+    let thread = cli
+        .thread_start()
+        .await
+        .expect("thread_start should succeed");
+
+    let session = SessionId("s_t1071_cmd_delta".into());
+    let sink = Arc::new(RecSink::default());
+    let h = spawn_codex_forwarder(
+        session,
+        Arc::new(cli),
+        sink.clone(),
+        Arc::new(AutoApprove),
+        CodexTurnTracker::default(),
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let driver = CodexAppServerClient::connect(srv.socket(), "driver")
+        .await
+        .expect("driver client should connect");
+    driver
+        .turn_start(&thread, "go")
+        .await
+        .expect("turn_start should succeed");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let saw_end = sink.0.lock().await.iter().any(|e| {
+            matches!(
+                e,
+                WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::TurnEnd,
+                    ..
+                }
+            )
+        });
+        if saw_end {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for turn/completed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let tool_calls: Vec<serde_json::Value> = sink
+        .0
+        .lock()
+        .await
+        .iter()
+        .filter_map(|e| match e {
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::ToolCall,
+                data,
+                ..
+            } => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_calls.len(), 3, "got tool_calls={tool_calls:?}");
+
+    // Streaming delta after item/started carries tool="shell" + started command title + kind.
+    assert_eq!(tool_calls[0]["id"], "exec-1");
+    assert_eq!(tool_calls[0]["status"], "in_progress");
+    assert_eq!(tool_calls[0]["tool"], "shell");
+    assert_eq!(tool_calls[0]["title"], "git status --short");
+    assert_eq!(tool_calls[0]["kind"], "commandExecution");
+
+    // Completed item keeps tool="shell" + title.
+    assert_eq!(tool_calls[1]["id"], "exec-1");
+    assert_eq!(tool_calls[1]["status"], "completed");
+    assert_eq!(tool_calls[1]["tool"], "shell");
+    assert_eq!(tool_calls[1]["title"], "git status --short");
+
+    // Streaming delta WITHOUT prior item/started still carries tool="shell" + fallback title.
+    assert_eq!(tool_calls[2]["id"], "exec-2");
+    assert_eq!(tool_calls[2]["status"], "in_progress");
+    assert_eq!(tool_calls[2]["tool"], "shell");
+    assert_eq!(tool_calls[2]["title"], "commandExecution");
+    assert_eq!(tool_calls[2]["kind"], "commandExecution");
+
+    h.abort();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn turn_start_operator_prompt_confirms_0174_rollout_and_suppresses_pascal_user_message_echo() {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    let dir = tempdir("t1071-0174-operator-prompt");
+    let sessions_dir = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+    let rollout_path = sessions_dir.join("rollout-2026-12-06-t1071.jsonl");
+    std::fs::write(
+        &rollout_path,
+        format!(
+            "{}\n",
+            json!({"timestamp":"2026-11-20T12:47:10.559Z","ordinal":0,"type":"session_meta","payload":{"id":"fake-thread"}})
+        ),
+    )
+    .expect("seed rollout");
+
+    let prompt_text = "what is taking so long?";
+    let script = serde_json::to_string(&json!([
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "01a24b42-bc26-78b3-b524-8704aaf13036",
+                    "content": [{"type": "text", "text": prompt_text, "text_elements": []}]
+                }
+            }
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "THREAD_ID",
+                "turnId": "t1",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "manual-msg-1",
+                    "content": [{"type": "Text", "text": "manual follow-up"}]
+                }
+            }
+        }
+    ]))
+    .expect("script serializes");
+
+    let srv = CodexAppServer::start(SupervisorOpts {
+        codex_exe: FAKE_BIN.to_string(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("codex-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
+        env: vec![
+            ("FAKE_CODEX_SCRIPT".into(), script),
+            ("FAKE_CODEX_NO_ROLLOUT".into(), "1".into()),
+        ],
+    })
+    .await
+    .expect("fake app-server should start");
+
+    let cli = Arc::new(
+        CodexAppServerClient::connect(srv.socket(), "nexus")
+            .await
+            .expect("nexus client should connect"),
+    );
+    let thread = cli
+        .thread_start()
+        .await
+        .expect("thread_start should succeed");
+    assert_eq!(thread, "fake-thread");
+
+    let session = SessionId("s_t1071_0174".into());
+    let transport = nexus_harness_codex::CodexAppServerTransport::new();
+    transport.bind(session.clone(), cli.clone(), thread.clone());
+    let tracker = transport
+        .bound_tracker(&session)
+        .expect("bound tracker");
+    tracker.set_rollout_source(&thread, Some(sessions_dir.clone()), Some(rollout_path.clone()));
+
+    let sink = Arc::new(RecSink::default());
+    let h = nexus_harness_codex::app_server::spawn_codex_forwarder_scoped(
+        session.clone(),
+        cli.clone(),
+        sink.clone(),
+        Arc::new(AutoApprove),
+        tracker.clone(),
+        None,
+        nexus_harness_codex::app_server::CodexThreadScope::bound(
+            thread.clone(),
+            Some(sessions_dir.clone()),
+        ),
+    );
+
+    let rollout_writer = rollout_path.clone();
+    let prompt_for_rollout = prompt_text.to_string();
+    let writer_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 50_000);
+        let row = json!({
+            "timestamp": ts,
+            "ordinal": 135005,
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": "fake-thread",
+                "turn_id": "t1",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "01a24b42-bc26-78b3-b524-8704aaf13036",
+                    "content": [{"type": "text", "text": prompt_for_rollout, "text_elements": []}]
+                },
+                "started_at_ms": 1796558994471_i64,
+                "completed_at_ms": 1796558994471_i64
+            }
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_writer)
+            .expect("open rollout");
+        writeln!(f, "{row}").expect("append 0.174.0 item_completed UserMessage");
+        f.flush().expect("flush rollout");
+    });
+
+    let accepted = WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind: AgentUpdateKind::UserInput,
+        data: json!({"text": prompt_text, "role": "operator"}),
+    };
+    let admission = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.admit_operator_prompt(&session, prompt_text.into(), sink.clone(), accepted),
+    )
+    .await
+    .expect("0.174.0 operator prompt must not time out waiting for receipt")
+    .expect("0.174.0 operator prompt must succeed");
+    assert_eq!(admission, nexus_contracts::OperatorPromptAdmission::Submitted);
+    writer_task.await.unwrap();
+
+    // Wait for the unrelated manual PascalCase UserMessage to arrive and ensure the Nexus-owned
+    // UserMessage echo was suppressed (exactly 1 operator row + 1 manual row).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let user_inputs: Vec<serde_json::Value> = sink
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter_map(|e| match e {
+                WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::UserInput,
+                    data,
+                    ..
+                } => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+        if user_inputs.iter().any(|d| d["text"] == "manual follow-up") {
+            assert_eq!(
+                user_inputs
+                    .iter()
+                    .filter(|d| d["text"] == prompt_text)
+                    .count(),
+                1,
+                "accepted operator prompt must appear once (duplicate PascalCase UserMessage echo suppressed): {user_inputs:?}"
+            );
+            assert!(
+                user_inputs
+                    .iter()
+                    .any(|d| d["text"] == prompt_text && d["role"] == "operator"),
+                "operator accepted_event must be emitted: {user_inputs:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for manual follow-up; got: {user_inputs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    h.abort();
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

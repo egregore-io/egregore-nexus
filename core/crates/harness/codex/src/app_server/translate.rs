@@ -53,7 +53,7 @@ use super::protocol::method;
 /// | item/agentMessage/delta               | Text             | {"text": params["delta"], "itemId": params["itemId"]}   |
 /// | item/reasoning/textDelta              | Thinking         | {"text": params["delta"]}                                |
 /// | item/plan/delta                       | Plan             | {"text": params["delta"]}                                |
-/// | item/commandExecution/outputDelta     | ToolCall         | {"id", "status":"in_progress", "output": delta}          |
+/// | item/commandExecution/outputDelta     | ToolCall         | {"id", "tool":"shell", "title", "status":"in_progress", "kind":"commandExecution", "output": delta} |
 /// | item/completed (commandExecution etc) | ToolCall         | {"id", "title", "status":"completed", "kind", ...}       |
 /// | item/completed (agentMessage)         | Text             | {"text": item["text"], "itemId": item["id"]}            |
 /// | item/completed (userMessage)          | UserInput        | {"text": joined text/placeholder content}                |
@@ -123,11 +123,20 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
         m if m == method::COMMAND_OUTPUT_DELTA => {
             let id = params["itemId"].as_str().unwrap_or("");
             let raw = sanitize_str(params["delta"].as_str().unwrap_or(""));
+            let title = params
+                .get("command")
+                .and_then(Value::as_str)
+                .map(sanitize_str)
+                .filter(|cmd| !cmd.is_empty())
+                .unwrap_or_else(|| "commandExecution".to_string());
             Some(StreamEvent {
                 kind: AgentUpdateKind::ToolCall,
                 data: json!({
                     "id": id,
+                    "tool": "shell",
+                    "title": title,
                     "status": "in_progress",
+                    "kind": "commandExecution",
                     "output": raw,
                 }),
             })
@@ -156,7 +165,7 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
                     })
                 }
 
-                "userMessage" => {
+                "userMessage" | "UserMessage" => {
                     let text = user_message_text(item);
                     if text.is_empty() {
                         return None;
@@ -417,7 +426,7 @@ pub(super) fn user_message_text(item: &Value) -> String {
     content
         .iter()
         .filter_map(|part| match part.get("type").and_then(Value::as_str) {
-            Some("text" | "input_text") => part
+            Some("text" | "Text" | "input_text") => part
                 .get("text")
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())

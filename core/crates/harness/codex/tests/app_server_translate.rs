@@ -53,8 +53,48 @@ fn command_output_delta_is_tool_call_in_progress() {
 
     assert_eq!(event.kind, AgentUpdateKind::ToolCall);
     assert_eq!(event.data["id"], "i42");
+    assert_eq!(event.data["tool"], "shell");
+    assert_eq!(event.data["title"], "commandExecution");
+    assert_eq!(event.data["kind"], "commandExecution");
     assert_eq!(event.data["status"], "in_progress");
     assert_eq!(event.data["output"], "stdout line\n");
+}
+
+#[test]
+fn command_output_delta_uses_command_title_when_present() {
+    let params =
+        serde_json::json!({"itemId":"exec-1","command":"git status","delta":"egregore-nexus\n"});
+    let event = ev(method::COMMAND_OUTPUT_DELTA, params).unwrap();
+
+    assert_eq!(event.kind, AgentUpdateKind::ToolCall);
+    assert_eq!(event.data["id"], "exec-1");
+    assert_eq!(event.data["tool"], "shell");
+    assert_eq!(event.data["title"], "git status");
+    assert_eq!(event.data["kind"], "commandExecution");
+    assert_eq!(event.data["status"], "in_progress");
+    assert_eq!(event.data["output"], "egregore-nexus\n");
+}
+
+#[test]
+fn completed_user_message_0174_pascal_case_and_text_elements_extracts_text() {
+    let params = serde_json::json!({
+        "item": {
+            "type": "UserMessage",
+            "id": "01a24b42-bc26-78b3-b524-8704aaf13036",
+            "content": [
+                {"type": "text", "text": "what is taking so long?", "text_elements": []},
+                {"type": "Text", "text": "second line"}
+            ]
+        }
+    });
+    let event = ev(method::ITEM_COMPLETED, params).unwrap();
+
+    assert_eq!(event.kind, AgentUpdateKind::UserInput);
+    assert_eq!(event.data["text"], "what is taking so long?\nsecond line");
+    assert_eq!(
+        event.data["clientMessageId"],
+        "codex_user:01a24b42-bc26-78b3-b524-8704aaf13036"
+    );
 }
 
 #[test]

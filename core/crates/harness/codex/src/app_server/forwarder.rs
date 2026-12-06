@@ -39,7 +39,7 @@ use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::AgentUpdateKind;
 use nexus_harness_core::{DecisionCancelReason, HookRecordPort};
-use nexus_transcript::{ToolCallObservation, ToolCallPhase};
+use nexus_transcript::{sanitize_tool_str, ToolCallObservation, ToolCallPhase};
 use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
@@ -936,6 +936,9 @@ pub fn spawn_codex_forwarder_with_hooks(
         // Codex command-output deltas repeat while a process streams. Publish the pre phase once
         // per native item id; terminal item/completed rows still publish their post phase.
         let mut started_tool_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
+        // Remember sanitized command titles from `item/started` (`commandExecution`) so subsequent
+        // `item/commandExecution/outputDelta` updates carry the actual command title while running.
+        let mut started_command_titles = BoundedStringMap::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
         // Fallback block ID tracker for Codex Text/Thinking deltas that arrive without a native itemId.
         let mut fallback_block: Option<(AgentUpdateKind, String)> = None;
         // Server requests answered off the reader task. Owned by this forwarder: when it ends or
@@ -1134,10 +1137,21 @@ pub fn spawn_codex_forwarder_with_hooks(
                 observe_turn_authority(&turn_tracker, &n.method, &n.params);
             }
 
+            record_started_or_completed_command_title(
+                &mut started_command_titles,
+                &n.method,
+                &n.params,
+            );
             let Some(mut ev) = translate_codex(&n.method, &n.params) else {
                 emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params).await;
                 continue;
             };
+            enrich_command_output_delta_title(
+                &started_command_titles,
+                &n.method,
+                &n.params,
+                &mut ev,
+            );
 
             emit_accepted_if_turn_notification(&turn_tracker, &n.method, &n.params).await;
 
@@ -1427,6 +1441,103 @@ impl BoundedStringSet {
             self.order.retain(|item| self.entries.contains(item));
         }
         true
+    }
+}
+
+struct BoundedStringMap {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedStringMap {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, key: String, value: String) {
+        if self.entries.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+        }
+        while self.entries.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() && self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|item| self.entries.contains_key(item));
+        }
+    }
+}
+
+fn record_started_or_completed_command_title(
+    titles: &mut BoundedStringMap,
+    method: &str,
+    params: &Value,
+) {
+    let Some(item) = params.get("item") else {
+        return;
+    };
+    let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return;
+    };
+    if method == method::ITEM_STARTED {
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("commandExecution" | "CommandExecution")
+        ) {
+            if let Some(command) = item
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|cmd| !cmd.is_empty())
+            {
+                titles.insert(id.to_string(), sanitize_tool_str(command));
+            }
+        }
+    } else if method == method::ITEM_COMPLETED {
+        titles.remove(id);
+    }
+}
+
+fn enrich_command_output_delta_title(
+    titles: &BoundedStringMap,
+    method: &str,
+    params: &Value,
+    ev: &mut nexus_agent::StreamEvent,
+) {
+    if method != method::COMMAND_OUTPUT_DELTA || ev.kind != AgentUpdateKind::ToolCall {
+        return;
+    }
+    if params
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| !cmd.is_empty())
+    {
+        return;
+    }
+    let Some(id) = params
+        .get("itemId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if let Some(title) = titles.get(id) {
+        if let Some(obj) = ev.data.as_object_mut() {
+            obj.insert("title".to_string(), Value::String(title.to_string()));
+        }
     }
 }
 
@@ -1895,7 +2006,10 @@ fn suppress_accepted_user_input_echo(
     let Some(item) = params.get("item") else {
         return false;
     };
-    if item.get("type").and_then(Value::as_str) != Some("userMessage") {
+    if !matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("userMessage" | "UserMessage")
+    ) {
         return false;
     }
     let (Some(thread_id), Some(turn_id)) = (
