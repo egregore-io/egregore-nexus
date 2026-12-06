@@ -1154,7 +1154,9 @@ impl CodexAppServerTransport {
         let turn_id = started.native_turn_id;
         if let Some(turn_id) = turn_id.as_deref() {
             tracker.record_turn_start_acceptance(&thread_id, turn_id);
-            tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, turn_id);
+            tracker
+                .bind_accepted_user_input_echo_for_queued(&accepted_echo, turn_id)
+                .await;
         }
         if tagged {
             let outcome = match turn_id.as_deref() {
@@ -1301,7 +1303,9 @@ impl CodexAppServerTransport {
         };
         if let Some(turn_id) = started.native_turn_id {
             tracker.record_turn_start_acceptance(&thread_id, &turn_id);
-            tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id);
+            tracker
+                .bind_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id)
+                .await;
         }
         client
             .read_queued_configuration(&tracker, &thread_id, started.configured_readback)
@@ -1442,7 +1446,9 @@ impl CodexAppServerTransport {
         };
         acceptance_cleanup.turn_id = Some(turn_id.clone());
         tracker.record_turn_start_acceptance(thread_id, &turn_id);
-        tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id);
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id)
+            .await;
         if let Err(error) = tracker
             .wait_for_accepted_user_input_echo_with_kind(
                 thread_id,
@@ -1557,7 +1563,9 @@ impl CodexAppServerTransport {
             return Ok(SteerEcho::Echoed);
         };
         acceptance_cleanup.turn_id = Some(turn_id.clone());
-        tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id);
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&accepted_echo, &turn_id)
+            .await;
         match tracker
             .wait_for_accepted_user_input_echo_with_kind(
                 thread_id,
@@ -1694,7 +1702,9 @@ impl CodexAppServerTransport {
 
         if let Some(turn_id) = decision.turn_id.as_deref() {
             acceptance_cleanup.turn_id = Some(turn_id.to_owned());
-            tracker.record_accepted_user_input_echo_for_queued(&accepted_echo, turn_id);
+            tracker
+                .bind_accepted_user_input_echo_for_queued(&accepted_echo, turn_id)
+                .await;
             tracker
                 .wait_for_accepted_user_input_echo(
                     &thread_id,

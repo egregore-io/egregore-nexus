@@ -699,6 +699,223 @@ async fn t1062_rollout_tailer_confirms_both_user_message_and_item_completed_user
         .await
         .expect("busy item_completed UserMessage rollout row must settle receipt");
 
+    // 3. Pre-response wrong-turn negative control through live forwarder:
+    // unbound `item_completed` `UserMessage` for `t-other` must neither emit `accepted_event`
+    // nor credit `t-actual` when `bind_accepted_user_input_echo_for_queued` binds `t-actual`.
+    let pre_neg_text = "pre-response-wrong-turn-prompt".to_string();
+    let pre_neg_kind = InputReceiptKind::exact_prompt();
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        &thread,
+        sink.clone(),
+        WsEvent::AgentUpdate {
+            session_id: SessionId("s_t1062_fwd".into()),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({"text": pre_neg_text}),
+        },
+        &pre_neg_kind,
+        &pre_neg_text,
+    );
+    let q_pre_neg = tracker.queue_accepted_user_input_echo_with_kind(
+        &thread,
+        pre_neg_text.clone(),
+        pre_neg_kind.clone(),
+    );
+    let q_barrier_neg = tracker.queue_accepted_user_input_echo(&thread, "barrier-neg".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q_barrier_neg, "t-barrier-neg");
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-other",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-pre-wrong",
+                "content": [{"type": "text", "text": pre_neg_text}]
+            }
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-barrier-neg",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-barrier-neg",
+                "content": [{"type": "text", "text": "barrier-neg"}]
+            }
+        }
+    }));
+    tracker
+        .wait_for_accepted_user_input_echo(
+            &thread,
+            "t-barrier-neg",
+            "barrier-neg",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("barrier proves forwarder processed um-pre-wrong while unbound");
+    let user_input_count = || async {
+        sink.0
+            .lock()
+            .await
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    WsEvent::AgentUpdate {
+                        kind: AgentUpdateKind::UserInput,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        user_input_count().await,
+        0,
+        "pre-response wrong-turn row must not consume/emit accepted_event"
+    );
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_pre_neg, "t-actual")
+            .await
+    );
+    assert_eq!(
+        user_input_count().await,
+        0,
+        "binding mismatched turn must not emit accepted_event"
+    );
+    assert!(
+        tracker
+            .wait_for_accepted_user_input_echo_with_kind(
+                &thread,
+                "t-actual",
+                &pre_neg_kind,
+                &pre_neg_text,
+                Duration::from_millis(120),
+            )
+            .await
+            .is_err(),
+        "mismatched pre-response turn must leave t-actual unconfirmed"
+    );
+    // Real `t-actual` row arrives later -> emits the intact accepted_event and settles receipt.
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-actual",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-pre-actual",
+                "content": [{"type": "text", "text": pre_neg_text}]
+            }
+        }
+    }));
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            &thread,
+            "t-actual",
+            &pre_neg_kind,
+            &pre_neg_text,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("matching t-actual row must settle receipt after wrong-turn mismatch");
+    assert_eq!(user_input_count().await, 1);
+
+    // 4. Pre-response matching-turn positive control through live forwarder:
+    // matching `t-fast` row arrives before RPC returns `t-fast`; stays deferred until bind,
+    // then bind reconciles, emits `accepted_event`, and settles delivery immediately.
+    let pre_pos_text = "<nexus id=\"m_pre_fast\">fast steer</nexus>".to_string();
+    let pre_pos_kind = InputReceiptKind::bus_from_envelope(&pre_pos_text);
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        &thread,
+        sink.clone(),
+        WsEvent::AgentUpdate {
+            session_id: SessionId("s_t1062_fwd".into()),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({"text": pre_pos_text}),
+        },
+        &pre_pos_kind,
+        &pre_pos_text,
+    );
+    let q_pre_pos = tracker.queue_accepted_user_input_echo_with_kind(
+        &thread,
+        pre_pos_text.clone(),
+        pre_pos_kind.clone(),
+    );
+    let q_barrier_pos = tracker.queue_accepted_user_input_echo(&thread, "barrier-pos".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q_barrier_pos, "t-barrier-pos");
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-fast",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-pre-fast",
+                "content": [{"type": "text", "text": pre_pos_text}]
+            }
+        }
+    }));
+    append_row(json!({
+        "timestamp": ts(),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "fake-thread",
+            "turn_id": "t-barrier-pos",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-barrier-pos",
+                "content": [{"type": "text", "text": "barrier-pos"}]
+            }
+        }
+    }));
+    tracker
+        .wait_for_accepted_user_input_echo(
+            &thread,
+            "t-barrier-pos",
+            "barrier-pos",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("barrier proves forwarder processed um-pre-fast while unbound");
+    assert_eq!(
+        user_input_count().await,
+        1,
+        "pre-response explicit-turn row must stay deferred until turn_id is bound"
+    );
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_pre_pos, "t-fast")
+            .await
+    );
+    assert_eq!(
+        user_input_count().await,
+        2,
+        "binding matching turn must emit deferred accepted_event"
+    );
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            &thread,
+            "t-fast",
+            &pre_pos_kind,
+            &pre_pos_text,
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("reconciled matching pre-response row must settle receipt immediately");
+
     h.abort();
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

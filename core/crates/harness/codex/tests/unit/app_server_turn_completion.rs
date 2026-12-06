@@ -910,7 +910,8 @@ async fn t1062_take_rollout_user_message_row_enforces_ids_and_duplicate_turn_saf
         )]
     );
 
-    // 5. Unbound queue (e.g. turn/steer before RPC returns turn_id) propagates row.turn_id.
+    // 5. Unbound queue (e.g. turn/steer before RPC returns turn_id): explicit-turn rows defer
+    // delivery and accepted_event credit until binding reconciles the RPC-returned turn_id.
     let bus_dm = "<nexus id=\"m_unbound\">steer dm</nexus>".to_string();
     let bus_kind = InputReceiptKind::bus_from_envelope(&bus_dm);
     let q_bus = tracker.queue_bus_accepted_user_input_echo(thread_id, bus_dm.clone());
@@ -931,12 +932,17 @@ async fn t1062_take_rollout_user_message_row_enforces_ids_and_duplicate_turn_saf
     .to_string();
     let bus_row =
         rollout_user_message_row(bus_line.as_bytes(), before_offset + 320, Some(file_id)).unwrap();
-    assert_eq!(
-        tracker.take_rollout_user_message_row(thread_id, &bus_row),
-        vec![(Some("t2".into()), bus_kind.clone(), bus_dm.clone())]
+    assert!(
+        tracker
+            .take_rollout_user_message_row(thread_id, &bus_row)
+            .is_empty(),
+        "pre-response explicit-turn row must wait for turn_id reconciliation before crediting"
     );
-    tracker.observe_accepted_user_input_echo_with_kind(thread_id, "t2", &bus_kind, &bus_dm);
-    assert!(tracker.record_accepted_user_input_echo_for_queued(&q_bus, "t2"));
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_bus, "t2")
+            .await
+    );
     tracker
         .wait_for_accepted_user_input_echo_with_kind(
             thread_id,
@@ -946,7 +952,263 @@ async fn t1062_take_rollout_user_message_row_enforces_ids_and_duplicate_turn_saf
             Duration::from_millis(50),
         )
         .await
-        .expect("bus steer receipt settles immediately");
+        .expect("bus steer receipt settles immediately once reconciled to matching t2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitting_accepted_event()
+{
+    use crate::app_server::forwarder::rollout_user_message_row;
+    use async_trait::async_trait;
+    use nexus_common::time::format_rfc3339_ns;
+    use nexus_contracts::ids::SessionId;
+
+    #[derive(Default)]
+    struct TestSink(tokio::sync::Mutex<Vec<WsEvent>>);
+
+    #[async_trait]
+    impl EventSink for TestSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().await.push(event);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t1062-r1-{}-{}",
+        std::process::id(),
+        nexus_common::time::now_ns()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rollout_path = dir.join("rollout.jsonl");
+    std::fs::write(&rollout_path, "{\"type\":\"session_meta\"}\n").unwrap();
+    let meta = std::fs::symlink_metadata(&rollout_path).unwrap();
+    let before_offset = meta.len();
+    let file_id = crate::app_server::bridge::rollout_file_identity(&meta);
+
+    let tracker = CodexTurnTracker::default();
+    let thread_id = "thr-t1062-r1";
+    tracker.set_rollout_source(thread_id, None, Some(rollout_path.clone()));
+
+    let make_event = |label: &str| WsEvent::AgentUpdate {
+        session_id: SessionId("s-t1062-r1".into()),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({ "text": label }),
+    };
+    let make_item_row = |turn_id: &str, id: &str, text: &str, offset: u64, delta_ns: i128| {
+        let line = serde_json::json!({
+            "timestamp": format_rfc3339_ns(nexus_common::time::now_ns() + delta_ns),
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "item": {
+                    "type": "UserMessage",
+                    "id": id,
+                    "content": [{"type": "text", "text": text}]
+                }
+            }
+        })
+        .to_string();
+        rollout_user_message_row(line.as_bytes(), offset, Some(file_id.clone())).unwrap()
+    };
+
+    // 1. Pre-response wrong-turn negative control: explicit `t-other` row arrives while
+    // pending is unbound, then RPC returns `t1`. Must NOT credit `t1` and must NOT consume
+    // `accepted_event`; later `t1` row must still emit `accepted_event` and confirm `t1`.
+    let sink_neg = Arc::new(TestSink::default());
+    let text_neg = "shared-prompt-neg".to_string();
+    let kind_neg = InputReceiptKind::exact_prompt();
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        thread_id,
+        sink_neg.clone(),
+        make_event("neg-accepted"),
+        &kind_neg,
+        &text_neg,
+    );
+    let q_neg = tracker.queue_accepted_user_input_echo_with_kind(
+        thread_id,
+        text_neg.clone(),
+        kind_neg.clone(),
+    );
+    let wrong_turn_row = make_item_row("t-other", "um-neg-wrong", &text_neg, before_offset + 64, 50_000);
+    assert!(
+        tracker
+            .take_rollout_user_message_row(thread_id, &wrong_turn_row)
+            .is_empty(),
+        "unbound explicit-turn row must not immediately emit or credit"
+    );
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_neg, "t1")
+            .await
+    );
+    assert!(
+        sink_neg.0.lock().await.is_empty(),
+        "mismatched pre-response turn must not emit/consume accepted_event"
+    );
+    assert!(
+        tracker
+            .wait_for_accepted_user_input_echo_with_kind(
+                thread_id,
+                "t1",
+                &kind_neg,
+                &text_neg,
+                Duration::from_millis(40),
+            )
+            .await
+            .is_err(),
+        "mismatched pre-response turn must leave t1 unconfirmed"
+    );
+
+    // Real `t1` row arrives after binding -> confirms `t1` and still emits queued `accepted_event`.
+    let right_turn_row = make_item_row("t1", "um-neg-right", &text_neg, before_offset + 128, 60_000);
+    assert_eq!(
+        tracker.take_rollout_user_message_row(thread_id, &right_turn_row),
+        vec![(Some("t1".into()), kind_neg.clone(), text_neg.clone())]
+    );
+    assert!(
+        tracker
+            .emit_native_user_input_accepted_event_with_kind(thread_id, "t1", &kind_neg, &text_neg)
+            .await
+    );
+    assert_eq!(sink_neg.0.lock().await.len(), 1);
+    tracker.observe_accepted_user_input_echo_with_kind(thread_id, "t1", &kind_neg, &text_neg);
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t1",
+            &kind_neg,
+            &text_neg,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("matching t1 row settles delivery after wrong-turn mismatch");
+
+    // 2. Pre-response matching-turn positive control (even after an earlier wrong-turn row):
+    // binding to `t2` reconciles the retained `t2` row, emits `accepted_event`, and confirms `t2`.
+    let sink_pos = Arc::new(TestSink::default());
+    let text_pos = "<nexus id=\"m_pre_match\">matched pre-response</nexus>".to_string();
+    let kind_pos = InputReceiptKind::bus_from_envelope(&text_pos);
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        thread_id,
+        sink_pos.clone(),
+        make_event("pos-accepted"),
+        &kind_pos,
+        &text_pos,
+    );
+    let q_pos = tracker.queue_accepted_user_input_echo_with_kind(
+        thread_id,
+        text_pos.clone(),
+        kind_pos.clone(),
+    );
+    let pre_wrong = make_item_row("t-stale", "um-pos-stale", &text_pos, before_offset + 192, 70_000);
+    let pre_match = make_item_row("t2", "um-pos-match", &text_pos, before_offset + 256, 80_000);
+    assert!(tracker.take_rollout_user_message_row(thread_id, &pre_wrong).is_empty());
+    assert!(tracker.take_rollout_user_message_row(thread_id, &pre_match).is_empty());
+    assert!(sink_pos.0.lock().await.is_empty());
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_pos, "t2")
+            .await
+    );
+    assert_eq!(
+        sink_pos.0.lock().await.len(),
+        1,
+        "reconciling matching pre-response row must emit deferred accepted_event"
+    );
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t2",
+            &kind_pos,
+            &text_pos,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("matching pre-response row must credit t2 on bind");
+
+    // 3. Single pre-response exact-prompt row cannot double-confirm two unbound prompts.
+    let dup_text = "dup-exact-prompt".to_string();
+    let tracker_dup = CodexTurnTracker::default();
+    tracker_dup.set_rollout_source(thread_id, None, Some(rollout_path.clone()));
+    let d1 = tracker_dup.queue_accepted_user_input_echo(thread_id, dup_text.clone());
+    let d2 = tracker_dup.queue_accepted_user_input_echo(thread_id, dup_text.clone());
+    let d_row = make_item_row("t-dup", "um-dup-row", &dup_text, before_offset + 384, 95_000);
+    assert!(tracker_dup.take_rollout_user_message_row(thread_id, &d_row).is_empty());
+    assert!(tracker_dup.bind_accepted_user_input_echo_for_queued(&d1, "t-dup").await);
+    // After d1 binds and fences `um-dup-row`, d2 bound to `t-dup` stays unconfirmed (`has_pending_rollout_receipt` remains true).
+    assert!(tracker_dup.bind_accepted_user_input_echo_for_queued(&d2, "t-dup").await);
+    assert!(
+        tracker_dup.has_pending_rollout_receipt(thread_id),
+        "second unbound prompt must not reuse a row already fenced by the first reconciled prompt"
+    );
+
+    // 4. Legacy `user_message` (no turn_id) pre-response control preserved without double-emitting.
+    let sink_legacy = Arc::new(TestSink::default());
+    let text_legacy = "legacy-pre-response".to_string();
+    let kind_legacy = InputReceiptKind::exact_prompt();
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        thread_id,
+        sink_legacy.clone(),
+        make_event("legacy-accepted"),
+        &kind_legacy,
+        &text_legacy,
+    );
+    let q_legacy = tracker.queue_accepted_user_input_echo_with_kind(
+        thread_id,
+        text_legacy.clone(),
+        kind_legacy.clone(),
+    );
+    let legacy_line = serde_json::json!({
+        "timestamp": format_rfc3339_ns(nexus_common::time::now_ns() + 100_000),
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": text_legacy
+        }
+    })
+    .to_string();
+    let legacy_row =
+        rollout_user_message_row(legacy_line.as_bytes(), before_offset + 448, Some(file_id))
+            .unwrap();
+    assert_eq!(
+        tracker.take_rollout_user_message_row(thread_id, &legacy_row),
+        vec![(None, kind_legacy.clone(), text_legacy.clone())]
+    );
+    assert!(
+        tracker
+            .emit_native_user_input_accepted_event_with_kind(
+                thread_id,
+                "",
+                &kind_legacy,
+                &text_legacy
+            )
+            .await
+    );
+    assert_eq!(sink_legacy.0.lock().await.len(), 1);
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_legacy, "t-legacy")
+            .await
+    );
+    assert_eq!(
+        sink_legacy.0.lock().await.len(),
+        1,
+        "legacy pre-confirmed row must not double-emit accepted_event on bind"
+    );
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t-legacy",
+            &kind_legacy,
+            &text_legacy,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("legacy user_message pre-response confirmation stays intact");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
