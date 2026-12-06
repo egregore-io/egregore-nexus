@@ -39,6 +39,9 @@ use super::{CodexAppServerClient, CodexRpcError};
 
 // Return catalog failures inside the Gateway's 30-second IPC request deadline.
 const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const SETTINGS_WAIT_IDLE: &str = "native model waits for verified idle";
+const SETTINGS_POLL: Duration = Duration::from_millis(50);
+const SETTINGS_AUTH_RECHECK: Duration = Duration::from_millis(500);
 const TURN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(600);
 const PROMPT_INPUT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A Lens prompt steered into a running turn waits this long for Codex's userMessage echo before
@@ -345,6 +348,102 @@ impl CodexViewerReadiness {
             .ok_or_else(binding_revoked)
     }
 
+    /// Only the captured owner may consume this choice. The start lane is
+    /// free for Stop/steer while we wait; every write is checked again after
+    /// the socket writer is ready, not just when the task sees idle.
+    async fn apply_settings_when_idle(self, id: u64) {
+        let tracker = &self.binding.tracker;
+        let thread = self.thread_id();
+        let client = &self.binding.client;
+        let mut next_auth = tokio::time::Instant::now();
+        loop {
+            if tokio::time::Instant::now() >= next_auth {
+                if !matches!(
+                    self.with_switch_state(|state| state.settings_live(id)),
+                    Ok(true)
+                ) {
+                    return;
+                }
+                next_auth = tokio::time::Instant::now() + SETTINGS_AUTH_RECHECK;
+            }
+            if tracker.observe_turn(thread).state != nexus_contracts::TurnState::VerifiedIdle {
+                tokio::select! {
+                    _ = tracker.revoked() => return,
+                    _ = tokio::time::sleep(SETTINGS_POLL) => continue,
+                }
+            }
+            let Ok(_start) =
+                tokio::time::timeout(SETTINGS_POLL, self.binding.lock_start(true)).await
+            else {
+                continue;
+            };
+            let fence_write =
+                client
+                    .rpc
+                    .request_prepared(super::model_switch::SETTINGS_UPDATE, |submit| {
+                        self.with_current(|| {
+                            client
+                                .check_raw_start_settled()
+                                .map_err(|_| CodexRpcError::NotAdmitted(SETTINGS_WAIT_IDLE))?;
+                            tracker.admit_settings_update(thread, id, submit)
+                        })
+                        .map_err(|_| CodexRpcError::Closed)?
+                    });
+            let write = tokio::select! {
+                _ = tracker.revoked() => return,
+                result = tokio::time::timeout(MODEL_CATALOG_TIMEOUT, fence_write) => result.unwrap_or(Err(CodexRpcError::Timeout)),
+            };
+            let (reason, refused) = match write {
+                Err(CodexRpcError::NotAdmitted(SETTINGS_WAIT_IDLE)) => {
+                    drop(_start);
+                    tokio::time::sleep(SETTINGS_POLL).await;
+                    continue;
+                }
+                Err(CodexRpcError::Rpc { code: -32601, .. }) => {
+                    ("native_thread_settings_unsupported", false)
+                }
+                Err(CodexRpcError::Rpc { .. }) => ("settings_update_rejected", true),
+                Ok(ack) if ack.is_object() => {
+                    let mut fence = None;
+                    let read = client.rpc.request_with_admission(
+                        super::protocol::method::THREAD_READ,
+                        serde_json::json!({"threadId":thread,"includeTurns":false}),
+                        |submit| {
+                            self.with_switch_state(|state| {
+                                fence = state.settings_read_fence(id);
+                                if fence.is_some() {
+                                    submit()
+                                } else {
+                                    Err(CodexRpcError::Closed)
+                                }
+                            })
+                            .map_err(|_| CodexRpcError::Closed)?
+                        },
+                    );
+                    let read = tokio::select! {
+                        _ = tracker.revoked() => return,
+                        result = tokio::time::timeout(Duration::from_secs(2), read) => result,
+                    };
+                    if let (Ok(Ok(result)), Some(fence)) = (read, fence) {
+                        if matches!(
+                            self.with_current(
+                                || tracker.confirm_settings_update(thread, id, fence, &result)
+                            ),
+                            Ok(true)
+                        ) {
+                            return;
+                        }
+                    }
+                    ("settings_readback_unconfirmed", false)
+                }
+                _ => ("settings_update_outcome_unknown", false),
+            };
+            let _ =
+                self.with_switch_state(|state| state.finish_settings_failure(id, reason, refused));
+            return;
+        }
+    }
+
     pub fn is_current(&self) -> bool {
         !self.binding.tracker.is_revoked()
             && self
@@ -458,8 +557,7 @@ pub struct CodexAppServerTransport {
 fn os_pid_alive(pid: u32) -> bool {
     #[cfg(any(target_os = "linux", windows))]
     {
-        nexus_common::process_ids::process_identity_for_pid(pid)
-            .is_some_and(|ident| ident.is_live)
+        nexus_common::process_ids::process_identity_for_pid(pid).is_some_and(|ident| ident.is_live)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -569,12 +667,9 @@ impl CodexAppServerTransport {
             Ok(options) => (options, None),
             Err(_) => (Vec::new(), Some("native_model_catalog_unavailable")),
         };
-        let methods: Vec<_> = reason
-            .is_none()
-            .then_some(super::model_switch::METHOD)
-            .into_iter()
-            .collect();
         owner.with_switch_state(|state| {
+            let reason = if state.settings_unsupported { Some("native_thread_settings_unsupported") } else { reason };
+            let methods: Vec<_> = reason.is_none().then_some(super::model_switch::METHOD).into_iter().collect();
             serde_json::json!({
                 "modelCatalog": {
                     "source": super::model_catalog::SOURCE,
@@ -621,7 +716,8 @@ impl CodexAppServerTransport {
             .as_ref()
             .map_err(|_| ("native_model_catalog_unavailable", -32004))
             .and_then(|options| choice.validate(options).map_err(|reason| (reason, -32602)));
-        owner.with_switch_state(|state| {
+        let direct = owner.binding.client.native_settings;
+        let (id, reply) = owner.with_switch_state(|state| {
             check().map_err(|reason| ContractError {
                 code: nexus_contracts::codes::UNAUTHORIZED,
                 message: reason.into(),
@@ -640,8 +736,24 @@ impl CodexAppServerTransport {
                     message: reason.into(),
                 });
             }
-            Ok(state.queue(choice, check))
-        })?
+            if direct {
+                let (id, reply) =
+                    state
+                        .queue_settings(choice, check)
+                        .map_err(|reason| ContractError {
+                            code: -32004,
+                            message: reason.into(),
+                        })?;
+                Ok((Some(id), reply))
+            } else {
+                Ok((None, state.queue(choice, check)))
+            }
+        })??;
+        drop(_guard);
+        if let Some(id) = id {
+            tokio::spawn(owner.apply_settings_when_idle(id));
+        }
+        Ok(reply)
     }
 
     pub(super) fn with_owned_children(owned_children: super::bridge::OwnedChildren) -> Self {
@@ -871,7 +983,11 @@ impl CodexAppServerTransport {
     /// During setup/replacement it reserves the observation and interrupt paths
     /// even before a thread is published. No process or network I/O.
     pub fn claims_turn_observation(&self, session: &SessionId) -> bool {
-        if self.sessions.lock().unwrap().get(session)
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session)
             .is_some_and(|slot| slot.binding.is_some() || slot.candidate.is_some())
         {
             return true;

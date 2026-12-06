@@ -27,6 +27,7 @@ use super::turn_completion::CodexTurnTracker;
 /// one WebSocket connection to the server.
 pub struct CodexAppServerClient {
     pub(super) rpc: JsonRpc,
+    pub(super) native_settings: bool,
     #[allow(dead_code)] // No production raw-lane activation in this prerequisite.
     pub(super) raw_turns: Mutex<Option<Arc<super::raw_turn::RawTurnState>>>,
     origin: Mutex<Option<CodexTurnTracker>>,
@@ -151,12 +152,19 @@ impl CodexAppServerClient {
         if let Some(tracker) = tracker.clone() {
             rpc.install_close_observer(Arc::new(move || tracker.observe_disconnect()));
         }
-        rpc.request(method::INITIALIZE, initialize_params(client_name))
-            .await?;
+        // Only the tracked Nexus bridge opts into the native per-thread setter.
+        // Raw/public clients keep their original protocol and behavior.
+        let native_settings = tracker.is_some();
+        let mut initialize = initialize_params(client_name);
+        if native_settings {
+            initialize["capabilities"] = serde_json::json!({"experimentalApi": true});
+        }
+        rpc.request(method::INITIALIZE, initialize).await?;
         rpc.notify(method::INITIALIZED, serde_json::json!({}))
             .await?;
         Ok(Self {
             rpc,
+            native_settings,
             raw_turns: Mutex::new(None),
             origin: Mutex::new(tracker),
             attached: Mutex::new(Vec::new()),
@@ -568,6 +576,7 @@ impl CodexAppServerClient {
     pub async fn from_test_stream(stream: tokio::io::DuplexStream) -> Self {
         Self {
             rpc: JsonRpc::from_test_stream(stream).await,
+            native_settings: false,
             raw_turns: Mutex::new(None),
             origin: Mutex::new(None),
             attached: Mutex::new(Vec::new()),

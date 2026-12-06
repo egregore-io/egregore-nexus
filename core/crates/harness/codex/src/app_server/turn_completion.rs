@@ -587,7 +587,9 @@ impl CodexTurnTracker {
             return Err(CodexRpcError::Closed);
         }
         if inner.active_turn_ids.get(thread).map(String::as_str) != Some(turn) {
-            return Err(CodexRpcError::NotAdmitted("native turn is no longer active"));
+            return Err(CodexRpcError::NotAdmitted(
+                "native turn is no longer active",
+            ));
         }
         submit()
     }
@@ -651,6 +653,61 @@ impl CodexTurnTracker {
         let selected = inner.model_switch.admit_start(params, active, submit)?;
         inner.queued_start_unsettled = true;
         Ok(selected)
+    }
+
+    pub(super) fn admit_settings_update(
+        &self,
+        thread: &str,
+        id: u64,
+        submit: &mut dyn FnMut(&Value) -> Result<(), CodexRpcError>,
+    ) -> Result<(), CodexRpcError> {
+        let mut inner = self.published_state(thread).ok_or(CodexRpcError::Closed)?;
+        if inner.retiring {
+            return Err(CodexRpcError::Closed);
+        }
+        if inner.queued_start_unsettled
+            || inner.active_turn_ids.contains_key(thread)
+            || !inner.idle_threads.contains(thread)
+        {
+            return Err(CodexRpcError::NotAdmitted(
+                super::transport::SETTINGS_WAIT_IDLE,
+            ));
+        }
+        inner.model_switch.admit_settings(id, thread, submit)
+    }
+
+    pub(super) fn confirm_settings_update(
+        &self,
+        thread: &str,
+        id: u64,
+        fence: u64,
+        result: &Value,
+    ) -> bool {
+        let Some((observation, effort)) =
+            super::model_reporting::decode_configured_readback(result, thread)
+        else {
+            return false;
+        };
+        let Some(mut inner) = self.published_state(thread) else {
+            return false;
+        };
+        if inner.retiring
+            || !inner
+                .model_switch
+                .confirm_settings(id, fence, &observation, effort.as_deref())
+        {
+            return false;
+        }
+        if let Some(reporting) = inner.model_reporting.as_ref() {
+            reporting
+                .sink()
+                .observe(nexus_contracts::model_report::NativeModelUpdate {
+                    native_session_id: thread.into(),
+                    field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                    value: nexus_contracts::model_report::ModelEvidenceValue::Observed(observation),
+                });
+        }
+        true
     }
 
     pub(super) fn capture_configured_readback(
@@ -1287,7 +1344,8 @@ impl CodexTurnTracker {
         queued: &QueuedAcceptedEvent,
         turn_id: Option<&str>,
     ) -> bool {
-        let Some(mut accepted) = self.take_accepted_event(&queued.thread_id, Some(queued.id)) else {
+        let Some(mut accepted) = self.take_accepted_event(&queued.thread_id, Some(queued.id))
+        else {
             return false;
         };
         ensure_accepted_user_input_id(&mut accepted.event);

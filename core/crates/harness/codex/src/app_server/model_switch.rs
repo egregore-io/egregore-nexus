@@ -20,6 +20,8 @@ fn bounded_refusal_id(value: &str) -> bool {
 }
 pub(super) const READBACK_SOURCE: &str = "codex.appserver.thread/read";
 const SETTINGS_SOURCE: &str = "codex.appserver.thread/settings/updated";
+pub(super) const SETTINGS_UPDATE: &str = "thread/settings/update";
+const SETTINGS_UPDATE_SOURCE: &str = "codex.appserver.thread/settings/update";
 
 #[derive(Clone)]
 pub(super) struct Selection {
@@ -89,6 +91,11 @@ struct TurnRequest {
     account_generation: u64,
     after_event: u64,
     choice: Selection,
+}
+
+struct DirectSettings {
+    request: Request,
+    admitted: bool,
 }
 impl From<&Request> for TurnRequest {
     fn from(request: &Request) -> Self {
@@ -268,6 +275,10 @@ pub(super) struct State {
     pending: Option<Request>,
     in_flight: Option<Request>,
     accepted: Option<Request>,
+    settings: Option<DirectSettings>,
+    pub(super) settings_unsupported: bool,
+    settings_not_sent: Value,
+    settings_unconfirmed: Value,
     denied_models: HashSet<String>,
     denied_overflow: bool,
     /// Provider from this owner's exact setup reply. Settings updates may omit it.
@@ -301,6 +312,10 @@ impl Default for State {
             pending: None,
             in_flight: None,
             accepted: None,
+            settings: None,
+            settings_unsupported: false,
+            settings_not_sent: Value::Null,
+            settings_unconfirmed: Value::Null,
             denied_models: HashSet::new(),
             denied_overflow: false,
             model_provider: None,
@@ -360,11 +375,25 @@ impl State {
     }
 
     pub(super) fn facts(&self) -> Value {
-        json!({"bindingId":self.binding_id,"requested":self.requested,"sent":self.sent,"confirmed":self.confirmed,
-            "rejected":self.rejected,"rerouted":self.rerouted})
+        let mut facts = json!({"bindingId":self.binding_id,"requested":self.requested,"sent":self.sent,"confirmed":self.confirmed,
+            "rejected":self.rejected,"rerouted":self.rerouted});
+        if let Some(settings) = &self.settings {
+            if !settings.admitted {
+                // This is a durable internal wait, not a failed request and
+                // not a claim that a native turn is currently open.
+                facts["reason"] = "waiting_for_native_proof".into();
+            }
+        }
+        if !self.settings_not_sent.is_null() {
+            facts["notSent"] = self.settings_not_sent.clone();
+        }
+        if !self.settings_unconfirmed.is_null() {
+            facts["unconfirmed"] = self.settings_unconfirmed.clone();
+        }
+        facts
     }
 
-    pub(super) fn queue(&mut self, choice: Selection, check: ConfigureCheck) -> Value {
+    fn new_request(&mut self, choice: Selection, check: ConfigureCheck) -> Request {
         self.sequence += 1;
         let refusal_summary = Arc::new(TurnRequest {
             id: self.sequence,
@@ -372,7 +401,7 @@ impl State {
             after_event: self.event_sequence,
             choice: choice.clone(),
         });
-        let request = Request {
+        Request {
             id: self.sequence,
             binding_id: self.binding_id.clone(),
             account_generation: self.account_generation,
@@ -380,10 +409,151 @@ impl State {
             choice,
             check,
             refusal_summary,
-        };
+        }
+    }
+
+    pub(super) fn queue(&mut self, choice: Selection, check: ConfigureCheck) -> Value {
+        let request = self.new_request(choice, check);
         self.requested = request.fact("nexus.queue_model_switch");
         self.pending = Some(request);
         json!({"modelSwitch":self.facts()})
+    }
+
+    pub(super) fn queue_settings(
+        &mut self,
+        choice: Selection,
+        check: ConfigureCheck,
+    ) -> Result<(u64, Value), &'static str> {
+        if self.settings_unsupported {
+            return Err("native_thread_settings_unsupported");
+        }
+        if self.settings.is_some() {
+            return Err("native_model_switch_pending");
+        }
+        let request = self.new_request(choice, check);
+        let id = request.id;
+        self.requested = request.fact("nexus.queue_model_switch");
+        self.sent = Value::Null;
+        self.rejected = Value::Null;
+        self.settings_not_sent = Value::Null;
+        self.settings_unconfirmed = Value::Null;
+        self.settings = Some(DirectSettings {
+            request,
+            admitted: false,
+        });
+        Ok((id, json!({"modelSwitch":self.facts()})))
+    }
+
+    fn settings_request(&self, id: u64) -> Option<&DirectSettings> {
+        self.settings
+            .as_ref()
+            .filter(|settings| settings.request.id == id)
+    }
+
+    /// Check even while no turn event is arriving. The account and ACL captured
+    /// when the user made the choice do not transfer to a successor owner.
+    pub(super) fn settings_live(&mut self, id: u64) -> bool {
+        let Some(settings) = self.settings_request(id) else {
+            return false;
+        };
+        let reason = if settings.request.account_generation != self.account_generation {
+            Some("native_account_changed")
+        } else if self.model_denied(&settings.request.choice.model_id) {
+            Some("model_not_usable")
+        } else {
+            (settings.request.check)().err()
+        };
+        if let Some(reason) = reason {
+            self.finish_settings_failure(id, reason, false);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn admit_settings(
+        &mut self,
+        id: u64,
+        thread: &str,
+        submit: &mut dyn FnMut(&Value) -> Result<(), CodexRpcError>,
+    ) -> Result<(), CodexRpcError> {
+        if !self.settings_live(id) {
+            return Err(CodexRpcError::NotAdmitted(
+                "native model choice no longer authorized",
+            ));
+        }
+        let settings = self.settings.as_mut().unwrap();
+        if settings.admitted {
+            return Err(CodexRpcError::NotAdmitted(
+                "native settings already admitted",
+            ));
+        }
+        let mut params = json!({"threadId":thread,"model":settings.request.choice.model_id});
+        if let Some(effort) = &settings.request.choice.effort {
+            params["effort"] = effort.clone().into();
+        }
+        submit(&params)?;
+        settings.admitted = true;
+        self.sent = settings.request.fact(SETTINGS_UPDATE_SOURCE);
+        self.sent["evidence"] = "local_admission".into();
+        Ok(())
+    }
+
+    pub(super) fn finish_settings_failure(&mut self, id: u64, reason: &str, refused: bool) {
+        if self.settings_request(id).is_none() {
+            return;
+        }
+        let settings = self.settings.take().unwrap();
+        let mut fact = settings.request.fact(SETTINGS_UPDATE_SOURCE);
+        fact["reason"] = reason.into();
+        if reason == "native_thread_settings_unsupported" {
+            self.settings_unsupported = true;
+            self.rejected = fact;
+        } else if refused {
+            self.rejected = fact;
+        } else if settings.admitted {
+            self.settings_unconfirmed = fact;
+        } else {
+            self.settings_not_sent = fact;
+        }
+    }
+
+    pub(super) fn settings_read_fence(&mut self, id: u64) -> Option<u64> {
+        (self.settings_live(id)
+            && self
+                .settings_request(id)
+                .is_some_and(|settings| settings.admitted))
+        .then_some(self.configured_observation_revision)
+    }
+
+    pub(super) fn confirm_settings(
+        &mut self,
+        id: u64,
+        fence: u64,
+        observation: &ModelObservation,
+        effort: Option<&str>,
+    ) -> bool {
+        if !self.settings_live(id) || fence != self.configured_observation_revision {
+            return false;
+        }
+        let settings = self.settings.as_ref().unwrap();
+        if !settings.admitted
+            || settings.request.choice.model_id != observation.model_id
+            || settings
+                .request
+                .choice
+                .effort
+                .as_deref()
+                .is_some_and(|wanted| Some(wanted) != effort)
+        {
+            return false;
+        }
+        self.observe(observation, effort);
+        self.sent["evidence"] = "native_receipt".into();
+        self.confirmed = self.reported_active.clone();
+        self.confirmed["bindingId"] = self.binding_id.clone().into();
+        self.confirmed["requestId"] = id.into();
+        self.settings = None;
+        true
     }
 
     pub(super) fn reject(&mut self, choice: &Selection, reason: &str) {
