@@ -341,12 +341,39 @@ fn update_codex_config_env(
     Ok(())
 }
 
+fn resolve_codex_home_for_launch_env(env: &[(String, String)]) -> Option<std::path::PathBuf> {
+    if let Some((_, value)) = env
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "CODEX_HOME" && !v.is_empty())
+    {
+        return Some(std::path::PathBuf::from(value));
+    }
+    if let Some(value) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(value));
+    }
+    if let Some((_, home)) = env
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "HOME" && !v.is_empty())
+    {
+        return Some(std::path::PathBuf::from(home).join(".codex"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| std::path::PathBuf::from(home).join(".codex"))
+}
+
 fn add_mcp_hub_codex_config(
     command: &mut HarnessCommand,
     hub: &nexus_common::McpHubLaunchConfig,
 ) -> Result<(), String> {
     hub.validate()?;
     let suppressed = hub.suppressed_servers_for_launch();
+    let codex_home = resolve_codex_home_for_launch_env(&command.env);
+    let cwd = command.cwd.as_deref().map(Path::new);
+    let configured =
+        crate::app_server::supervisor::inspect_codex_mcp_servers(codex_home.as_deref(), cwd);
     update_codex_config_env(command, |object| {
         let mcp_servers = object
             .entry("mcp_servers")
@@ -355,15 +382,26 @@ fn add_mcp_hub_codex_config(
             .ok_or("CODEX_CONFIG mcp_servers must be an object")?;
         // Never embed the bearer token inside CODEX_CONFIG JSON because codex-acp logs
         // CODEX_CONFIG on startup; pass the token strictly via NEXUS_MCP_TOKEN env.
+        let hub_entry_name = if configured.legacy_stdio_nexus_bus {
+            mcp_servers.insert(
+                nexus_common::MCP_HUB_ENTRY_NAME.to_string(),
+                serde_json::json!({ "enabled": false }),
+            );
+            crate::app_server::supervisor::CODEX_MCP_HUB_FALLBACK_ENTRY_NAME
+        } else {
+            nexus_common::MCP_HUB_ENTRY_NAME
+        };
         mcp_servers.insert(
-            nexus_common::MCP_HUB_ENTRY_NAME.to_string(),
+            hub_entry_name.to_string(),
             serde_json::json!({
                 "url": hub.hub_url,
                 "bearer_token_env_var": nexus_common::NEXUS_MCP_TOKEN_ENV,
             }),
         );
         for name in &suppressed {
-            mcp_servers.insert(name.clone(), serde_json::json!({ "enabled": false }));
+            if configured.names.contains(name) {
+                mcp_servers.insert(name.clone(), serde_json::json!({ "enabled": false }));
+            }
         }
         if suppressed
             .iter()

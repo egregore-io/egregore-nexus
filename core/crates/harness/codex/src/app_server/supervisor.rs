@@ -2593,22 +2593,105 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
     }
 }
 
-/// Build Codex `-c` TOML overrides for the single `"nexus-bus"` MCP Hub entry (as a full inline
-/// table so stale user `command`/`args` under `[mcp_servers.nexus-bus]` cannot collide) and
-/// launch-local suppression of migrated global MCP servers/plugins (with zero tokens in `argv`).
-pub fn codex_mcp_hub_config_overrides(hub: &nexus_common::McpHubLaunchConfig) -> Vec<String> {
-    let mut overrides = vec![format!(
-        "mcp_servers.{}={{ url = {}, bearer_token_env_var = {} }}",
-        codex_toml_key_segment(nexus_common::MCP_HUB_ENTRY_NAME),
-        toml_string(&hub.hub_url),
-        toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
-    )];
-    let mut playwright_plugin_suppressed = false;
-    for server in hub.suppressed_servers_for_launch() {
+/// MCP server names discovered from Codex config files (`<codex_home>/config.toml` and
+/// `<cwd>/.codex/config.toml`). Only table keys and whether `nexus-bus` defines a legacy stdio
+/// `command` are inspected; no credentials or values are read or retained.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexConfiguredMcpServers {
+    pub names: std::collections::BTreeSet<String>,
+    pub legacy_stdio_nexus_bus: bool,
+}
+
+fn collect_codex_mcp_servers_from_toml(path: &Path, out: &mut CodexConfiguredMcpServers) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(value) = raw.parse::<toml::Value>() else {
+        return;
+    };
+    let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (name, entry) in servers {
+        out.names.insert(name.clone());
+        if name == nexus_common::MCP_HUB_ENTRY_NAME
+            && entry
+                .as_table()
+                .and_then(|table| table.get("command"))
+                .is_some()
+        {
+            out.legacy_stdio_nexus_bus = true;
+        }
+    }
+}
+
+/// Inspect existing `[mcp_servers]` keys from Codex config layers (`codex_home/config.toml` and
+/// `cwd/.codex/config.toml`). Missing or unreadable files are safely ignored.
+pub fn inspect_codex_mcp_servers(
+    codex_home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> CodexConfiguredMcpServers {
+    let mut configured = CodexConfiguredMcpServers::default();
+    if let Some(home) = codex_home {
+        collect_codex_mcp_servers_from_toml(&home.join("config.toml"), &mut configured);
+    }
+    if let Some(dir) = cwd {
+        collect_codex_mcp_servers_from_toml(&dir.join(".codex").join("config.toml"), &mut configured);
+    }
+    configured
+}
+
+fn default_machine_codex_home_for_mcp_inspection() -> Option<PathBuf> {
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(codex_home));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".codex"))
+}
+
+/// Fallback MCP server name used when a user's `config.toml` already defines legacy stdio
+/// `[mcp_servers.nexus-bus]` (`command = ...`), because Codex `-c` deep-merges inline tables and
+/// rejects `{ command, url }` on the same server entry.
+pub const CODEX_MCP_HUB_FALLBACK_ENTRY_NAME: &str = "nexus-hub";
+
+/// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression against an
+/// inspected set of configured Codex MCP servers (zero tokens in `argv`).
+///
+/// Real `codex-cli` rejects `-c mcp_servers.<name>.enabled=false` with `invalid transport` when
+/// `<name>` is not defined in Codex's config, and rejects merging `url` onto an existing stdio
+/// `command` entry with `url is not supported for stdio`. Therefore:
+/// - Only suppressed servers actually present in `configured.names` receive `.enabled=false`.
+/// - When `configured.legacy_stdio_nexus_bus` is true, `nexus-bus` is disabled and the Hub is
+///   registered under `nexus-hub` instead of colliding on `nexus-bus`.
+pub fn codex_mcp_hub_config_overrides_for_config(
+    hub: &nexus_common::McpHubLaunchConfig,
+    configured: &CodexConfiguredMcpServers,
+) -> Vec<String> {
+    let mut overrides = Vec::new();
+    let hub_entry_name = if configured.legacy_stdio_nexus_bus {
         overrides.push(format!(
             "mcp_servers.{}.enabled=false",
-            codex_toml_key_segment(&server)
+            codex_toml_key_segment(nexus_common::MCP_HUB_ENTRY_NAME)
         ));
+        CODEX_MCP_HUB_FALLBACK_ENTRY_NAME
+    } else {
+        nexus_common::MCP_HUB_ENTRY_NAME
+    };
+    overrides.push(format!(
+        "mcp_servers.{}={{ url = {}, bearer_token_env_var = {} }}",
+        codex_toml_key_segment(hub_entry_name),
+        toml_string(&hub.hub_url),
+        toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
+    ));
+    let mut playwright_plugin_suppressed = false;
+    for server in hub.suppressed_servers_for_launch() {
+        if configured.names.contains(&server) {
+            overrides.push(format!(
+                "mcp_servers.{}.enabled=false",
+                codex_toml_key_segment(&server)
+            ));
+        }
         if matches!(server.as_str(), "playwright" | "playwright-mcp")
             && !playwright_plugin_suppressed
         {
@@ -2620,8 +2703,30 @@ pub fn codex_mcp_hub_config_overrides(hub: &nexus_common::McpHubLaunchConfig) ->
     overrides
 }
 
+/// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression using
+/// explicit `codex_home` / `cwd` config locations (zero tokens in `argv`).
+pub fn codex_mcp_hub_config_overrides_for_paths(
+    hub: &nexus_common::McpHubLaunchConfig,
+    codex_home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<String> {
+    let configured = inspect_codex_mcp_servers(codex_home, cwd);
+    codex_mcp_hub_config_overrides_for_config(hub, &configured)
+}
+
+/// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression (with zero
+/// tokens in `argv`), inspecting the resolved machine `CODEX_HOME` config when present.
+pub fn codex_mcp_hub_config_overrides(hub: &nexus_common::McpHubLaunchConfig) -> Vec<String> {
+    let codex_home = default_machine_codex_home_for_mcp_inspection();
+    codex_mcp_hub_config_overrides_for_paths(hub, codex_home.as_deref(), None)
+}
+
 fn codex_toml_key_segment(key: &str) -> String {
-    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         key.to_string()
     } else {
         toml_string(key)
@@ -2657,7 +2762,15 @@ fn build_codex_app_server_args(opts: &SupervisorOpts, listen_url: &str) -> Vec<S
         args.push(override_arg);
     }
     if let Some(hub) = &opts.mcp_hub {
-        for override_arg in codex_mcp_hub_config_overrides(hub) {
+        let effective_codex_home = opts
+            .codex_home
+            .clone()
+            .or_else(|| resolve_machine_codex_home_from_env(&opts.session_dir).ok());
+        for override_arg in codex_mcp_hub_config_overrides_for_paths(
+            hub,
+            effective_codex_home.as_deref(),
+            opts.cwd.as_deref(),
+        ) {
             args.push("-c".to_string());
             args.push(override_arg);
         }

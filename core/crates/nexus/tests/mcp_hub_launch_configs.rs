@@ -43,7 +43,8 @@ use nexus_harness_claude::native::bridge::{
 };
 use nexus_harness_claude::ClaudeAdapter;
 use nexus_harness_codex::app_server::supervisor::{
-    build_app_server_spawn_command, codex_mcp_hub_config_overrides, BusMcp, SupervisorOpts,
+    build_app_server_spawn_command, codex_mcp_hub_config_overrides_for_paths, BusMcp,
+    SupervisorOpts,
 };
 use nexus_harness_codex::headed::{
     headed_cli_args_with_mcp_hub as codex_cli_args_with_mcp_hub,
@@ -240,23 +241,23 @@ fn codex_headed_app_server_and_pty_args_emit_inline_nexus_bus_and_suppress_dupli
     std::fs::write(&fake_global_codex, global_before).unwrap();
 
     let hub = sample_hub();
-    let overrides = codex_mcp_hub_config_overrides(&hub);
+    // Only configured suppressed servers (here `playwright`) get `.enabled=false`; unconfigured
+    // servers like dynamic providers or `nexus_bus` must NOT emit bare `.enabled=false` because
+    // codex-cli rejects transportless `[mcp_servers.<name>]` tables with `invalid transport`.
+    let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(dir.path()), None);
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers."nexus-bus"={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"mcp_servers."custom.dotted-server".enabled=false"#,
-            r#"mcp_servers.nexus_bus.enabled=false"#,
+            r#"mcp_servers.nexus-bus={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
             r#"mcp_servers.playwright.enabled=false"#,
             r#"plugins."playwright@claude-plugins-official".enabled=false"#,
-            r#"mcp_servers."playwright-mcp".enabled=false"#,
         ]
     );
 
     let opts = SupervisorOpts {
         codex_exe: "/usr/bin/codex".into(),
         session_dir,
-        codex_home: None,
+        codex_home: Some(dir.path().to_path_buf()),
         model: None,
         bus_mcp: None,
         mcp_hub: Some(hub.clone()),
@@ -287,17 +288,21 @@ fn codex_headed_app_server_and_pty_args_emit_inline_nexus_bus_and_suppress_dupli
             "missing -c {ov} in {app_server_args:?}"
         );
     }
+    assert!(
+        !app_server_args
+            .iter()
+            .any(|a| a.contains("mcp_servers.nexus_bus.enabled=false")),
+        "unconfigured suppressed server must not emit transportless override: {app_server_args:?}"
+    );
 
     let pty_args = codex_pty_args_with_mcp_hub(&hub);
     assert_no_token_in_args(&pty_args, &hub.token);
     assert!(pty_args
         .iter()
         .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
-    for ov in &overrides {
-        assert!(pty_args
-            .windows(2)
-            .any(|w| w[0] == "-c" && &w[1] == ov));
-    }
+    assert!(pty_args
+        .windows(2)
+        .any(|w| w[0] == "-c" && w[1].contains(r#"bearer_token_env_var = "NEXUS_MCP_TOKEN""#)));
 
     let cli_args = codex_cli_args_with_mcp_hub(&hub);
     assert_no_token_in_args(&cli_args, &hub.token);
@@ -308,6 +313,39 @@ fn codex_headed_app_server_and_pty_args_emit_inline_nexus_bus_and_suppress_dupli
     assert_eq!(
         std::fs::read_to_string(&fake_global_codex).unwrap(),
         global_before
+    );
+}
+
+#[test]
+fn codex_hub_overrides_disable_legacy_stdio_nexus_bus_and_avoid_transport_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::create_dir_all(cwd.join(".codex")).unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[mcp_servers.nexus-bus]\ncommand = \"nexus\"\nargs = [\"mcp\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join(".codex/config.toml"),
+        "[mcp_servers.playwright-mcp]\nurl = \"http://127.0.0.1:9999/mcp\"\n",
+    )
+    .unwrap();
+
+    let mut hub = sample_hub();
+    hub.suppressed_servers
+        .push("action_board_72u5lf4x".to_string());
+    let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(&codex_home), Some(&cwd));
+    assert_eq!(
+        overrides,
+        vec![
+            r#"mcp_servers.nexus-bus.enabled=false"#,
+            r#"mcp_servers.nexus-hub={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
+            r#"mcp_servers.playwright-mcp.enabled=false"#,
+        ]
     );
 }
 
@@ -1189,6 +1227,7 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
                 fake_bin.to_string_lossy().into_owned(),
             ),
             ("CODEX_PATH".into(), fake_bin.to_string_lossy().into_owned()),
+            ("CODEX_HOME".into(), dir.path().to_string_lossy().into_owned()),
             ("CODEX_CONFIG".into(), initial_codex_config),
             (NEXUS_MCP_TOKEN_ENV.into(), "stale_token_must_replace".into()),
         ],
@@ -1230,12 +1269,18 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
         })
     );
-    for suppressed in hub.suppressed_servers_for_launch() {
-        assert_eq!(
-            codex_cfg["mcp_servers"][&suppressed],
-            serde_json::json!({ "enabled": false })
-        );
-    }
+    assert_eq!(
+        codex_cfg["mcp_servers"]["playwright"],
+        serde_json::json!({ "enabled": false })
+    );
+    assert!(
+        codex_cfg["mcp_servers"].get("nexus_bus").is_none(),
+        "unconfigured suppressed server must not emit transportless entry: {codex_cfg}"
+    );
+    assert!(
+        codex_cfg["mcp_servers"].get("playwright-mcp").is_none(),
+        "unconfigured suppressed server must not emit transportless entry: {codex_cfg}"
+    );
     assert_eq!(
         codex_cfg["plugins"]["playwright@claude-plugins-official"],
         serde_json::json!({ "enabled": false })

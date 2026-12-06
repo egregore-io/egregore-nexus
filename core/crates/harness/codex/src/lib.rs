@@ -43,9 +43,12 @@ pub use app_server::policy::CodexPolicy;
 pub use app_server::questions::{CodexQuestionConfig, QuestionPort};
 pub use app_server::protocol::ThreadLaunchConfig;
 pub use app_server::supervisor::{
-    codex_mcp_hub_config_overrides, is_shared_app_server_dir, is_shared_app_server_socket, AppServerDeathWitness,
-    AppServerPidFile, BusMcp, CodexAppServer, RecordedProcessStatus, SocketProbeState,
-    SupervisorOpts, SHARED_APP_SERVER_DIR_NAME, SHARED_APP_SERVER_SCOPE_PREFIX,
+    codex_mcp_hub_config_overrides, codex_mcp_hub_config_overrides_for_config,
+    codex_mcp_hub_config_overrides_for_paths, inspect_codex_mcp_servers, is_shared_app_server_dir,
+    is_shared_app_server_socket, AppServerDeathWitness, AppServerPidFile, BusMcp, CodexAppServer,
+    CodexConfiguredMcpServers, RecordedProcessStatus, SocketProbeState, SupervisorOpts,
+    CODEX_MCP_HUB_FALLBACK_ENTRY_NAME, SHARED_APP_SERVER_DIR_NAME,
+    SHARED_APP_SERVER_SCOPE_PREFIX,
 };
 pub use app_server::transport::CodexAppServerTransport;
 pub use app_server::turn_completion::{CodexTurnFailure, CodexTurnTracker, CodexTurnWaitError};
