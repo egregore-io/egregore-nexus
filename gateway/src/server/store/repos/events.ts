@@ -284,9 +284,42 @@ export interface ProjectionEventsMetrics {
 }
 
 /**
+ * Read the trigger-maintained `projection_events` row count via an O(1) primary-key
+ * lookup on `projection_events_stats`. Falls back to `COUNT(*)` only when the stats row
+ * or table is absent (e.g., an unmigrated custom test mock).
+ */
+export async function getProjectionEventsRowCount(
+  db: Pick<Client, "execute"> | Pick<Transaction, "execute">,
+): Promise<number> {
+  try {
+    const statsResult = await db.execute(
+      "SELECT row_count FROM projection_events_stats WHERE id = 1 LIMIT 1",
+    );
+    const rawCount = statsResult.rows[0]?.row_count;
+    if (rawCount !== undefined && rawCount !== null) {
+      const count = Number(rawCount);
+      if (Number.isFinite(count) && count >= 0) {
+        return count;
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/no such table:\s*projection_events_stats/i.test(message)) {
+      throw error;
+    }
+  }
+  const fallbackResult = await db.execute(
+    "SELECT COUNT(*) AS cnt FROM projection_events",
+  );
+  const rawFallback = fallbackResult.rows[0]?.cnt;
+  const fallback = rawFallback === undefined || rawFallback === null ? 0 : Number(rawFallback);
+  return Number.isFinite(fallback) && fallback >= 0 ? fallback : 0;
+}
+
+/**
  * Read lightweight `projection_events` metrics in bounded time:
  * - `MIN(occurred_at)` via `idx_projection_events_occurred_at` (O(log N))
- * - `LIMIT 1 OFFSET maxRows` (O(maxRows) bounded, never scanning an 8 GB table)
+ * - `exceedsMaxRows` via O(1) `projection_events_stats` primary-key lookup
  */
 export async function getProjectionEventsMetrics(
   db: Pick<Client, "execute">,
@@ -302,11 +335,8 @@ export async function getProjectionEventsMetrics(
   let exceedsMaxRows = false;
   if (maxRows !== undefined) {
     const boundedMaxRows = Math.max(0, Math.floor(maxRows));
-    const excessResult = await db.execute({
-      sql: "SELECT 1 FROM projection_events LIMIT 1 OFFSET ?",
-      args: [boundedMaxRows],
-    });
-    exceedsMaxRows = excessResult.rows.length > 0;
+    const rowCount = await getProjectionEventsRowCount(db);
+    exceedsMaxRows = rowCount > boundedMaxRows;
   }
 
   return {
@@ -469,11 +499,8 @@ export async function pruneProjectionEventsBatch(
     let nextExcessCursor: PruneScanCursor | null = null;
 
     if (remainingScanBudget > 0) {
-      const excessProbe = await tx.execute({
-        sql: "SELECT 1 FROM projection_events LIMIT ? OFFSET ?",
-        args: [remainingScanBudget, maxRows],
-      });
-      const rowExcess = excessProbe.rows.length;
+      const rowCountBeforeExcess = await getProjectionEventsRowCount(tx);
+      const rowExcess = Math.max(0, rowCountBeforeExcess - maxRows);
       const targetExcess = Math.min(
         remainingScanBudget,
         Math.max(rowExcess, forceExcessCount),
@@ -512,14 +539,12 @@ export async function pruneProjectionEventsBatch(
             targetExcess,
           );
           if (excessCandidates.length === remainingScanBudget) {
-            if (forceExcessCount > excessDeleted || excessDeleted < rowExcess) {
+            const remainingRowExcess = Math.max(
+              0,
+              rowCountBeforeExcess - excessDeleted - maxRows,
+            );
+            if (forceExcessCount > excessDeleted || remainingRowExcess > 0) {
               excessHasMore = true;
-            } else if (rowExcess >= remainingScanBudget) {
-              const stillExceeds = await tx.execute({
-                sql: "SELECT 1 FROM projection_events LIMIT 1 OFFSET ?",
-                args: [maxRows],
-              });
-              excessHasMore = stillExceeds.rows.length > 0;
             }
             if (excessHasMore) {
               const last = excessCandidates[excessCandidates.length - 1]!;

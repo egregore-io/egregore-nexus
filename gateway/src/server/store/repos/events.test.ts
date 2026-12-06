@@ -1,11 +1,12 @@
-import { createClient, type Client } from "@libsql/client";
-import { beforeEach, describe, expect, it } from "vitest";
+import { createClient, type Client, type InStatement, type TransactionMode } from "@libsql/client";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { migrateGatewayStore } from "../migrations";
 import {
   applyProjectionEvent,
   getProjectionCursor,
   getProjectionEventsMetrics,
+  getProjectionEventsRowCount,
   isRetiredProjectionEpoch,
   pruneProjectionEventsBatch,
   recordProjectionGap,
@@ -483,5 +484,170 @@ describe("Gateway projection repository", () => {
     expect(ageCursor).toBeNull();
     expect(excessCursor).toBeNull();
     expect((await db.execute("SELECT COUNT(*) AS n FROM projection_events")).rows[0]?.n).toBe(7);
+  });
+
+  it("R4: bounds metrics and protected-prefix pruning at large maxRows cap with zero OFFSET or COUNT(*) queries", async () => {
+    // Seed 25 oldest pinned rows, 15 recent eligible rows (occurredAt 200..214), and cursor head (9000).
+    for (let i = 1; i <= 25; i += 1) {
+      await applyProjectionEvent(
+        db,
+        "daemon",
+        event({ eventId: `pin-${i}`, daemonEpoch: "epoch-1", seq: i, occurredAt: 100 + i }),
+      );
+      await db.execute({
+        sql: `INSERT INTO projection_after_commit_obligations
+              (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
+              VALUES (?, 'epoch-1', ?, 'message.accepted', ?, '{}', 'pending', 0, ?, ?)`,
+        args: [`pin-${i}`, i, `mp-${i}`, 100 + i, 100 + i],
+      });
+    }
+    for (let i = 26; i <= 40; i += 1) {
+      await applyProjectionEvent(
+        db,
+        "daemon",
+        event({ eventId: `elig-${i}`, daemonEpoch: "epoch-1", seq: i, occurredAt: 200 + (i - 26) }),
+      );
+    }
+    await applyProjectionEvent(
+      db,
+      "daemon",
+      event({ eventId: "head-41", daemonEpoch: "epoch-1", seq: 41, occurredAt: 9_000 }),
+    );
+    expect(await getProjectionEventsRowCount(db)).toBe(41);
+
+    // Verify query plans: O(1) PK lookup on projection_events_stats and indexed candidate scan.
+    const statsPlan = (
+      await db.execute("EXPLAIN QUERY PLAN SELECT row_count FROM projection_events_stats WHERE id = 1 LIMIT 1")
+    ).rows.map((row) => String(row.detail)).join(" ");
+    expect(statsPlan).toMatch(/INTEGER PRIMARY KEY/i);
+
+    const candidatePlan = (
+      await db.execute({
+        sql: `EXPLAIN QUERY PLAN
+              SELECT rowid, occurred_at
+              FROM projection_events
+              WHERE occurred_at < ?
+              ORDER BY occurred_at ASC, rowid ASC
+              LIMIT ?`,
+        args: [1_000, 5],
+      })
+    ).rows.map((row) => String(row.detail)).join(" ");
+    expect(candidatePlan).toContain("idx_projection_events_occurred_at");
+
+    const queries: string[] = [];
+    const recordSql = (stmt: InStatement) => {
+      queries.push(typeof stmt === "string" ? stmt : stmt.sql);
+    };
+    const origExecute = db.execute.bind(db);
+    const origBatch = db.batch.bind(db);
+    const origTransaction = db.transaction.bind(db);
+    const executeSpy = vi.spyOn(db, "execute").mockImplementation((async (
+      ...args: Parameters<Client["execute"]>
+    ) => {
+      recordSql(args[0] as InStatement);
+      return origExecute(...args);
+    }) as typeof db.execute);
+    const batchSpy = vi.spyOn(db, "batch").mockImplementation(((
+      ...args: Parameters<Client["batch"]>
+    ) => {
+      for (const raw of args[0]) recordSql(Array.isArray(raw) ? raw[0] : raw);
+      return origBatch(...args);
+    }) as typeof db.batch);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+      const tx = await origTransaction(mode);
+      const origTxExecute = tx.execute.bind(tx);
+      const origTxBatch = tx.batch.bind(tx);
+      vi.spyOn(tx, "execute").mockImplementation((async (
+        ...args: Parameters<typeof tx.execute>
+      ) => {
+        recordSql(args[0] as InStatement);
+        return origTxExecute(...args);
+      }) as typeof tx.execute);
+      vi.spyOn(tx, "batch").mockImplementation(((
+        ...args: Parameters<typeof tx.batch>
+      ) => {
+        for (const raw of args[0]) recordSql(Array.isArray(raw) ? raw[0] : raw);
+        return origTxBatch(...args);
+      }) as typeof tx.batch);
+      return tx;
+    }) as typeof db.transaction);
+
+    try {
+      // 1) Large cap (maxRows = 10_000_000): metrics + full protected-prefix age prune execute ZERO OFFSET or COUNT(*).
+      expect(await getProjectionEventsMetrics(db, 10_000_000)).toEqual({
+        oldestOccurredAt: 101,
+        exceedsMaxRows: false,
+      });
+
+      let ageCursor: PruneScanCursor | null = null;
+      let excessCursor: PruneScanCursor | null = null;
+      let totalDeleted = 0;
+      for (let step = 0; step < 20; step += 1) {
+        const res = await pruneProjectionEventsBatch(db, {
+          cutoffMs: 1_000,
+          maxRows: 10_000_000,
+          batchSize: 5,
+          ageCursor,
+          excessCursor,
+        });
+        totalDeleted += res.deleted;
+        ageCursor = res.nextAgeCursor;
+        excessCursor = res.nextExcessCursor;
+        if (!res.hasMore) break;
+      }
+
+      expect(totalDeleted).toBe(15);
+      expect(await getProjectionEventsRowCount(db)).toBe(26);
+      expect(queries.some((sql) => /\bOFFSET\b/i.test(sql))).toBe(false);
+      expect(queries.some((sql) => /\bCOUNT\s*\(/i.test(sql))).toBe(false);
+
+      // Re-seed the 15 eligible rows as non-expired, then excess-prune at maxRows=30 past the 25-row protected prefix.
+      queries.length = 0;
+      for (let i = 26; i <= 40; i += 1) {
+        await db.execute({
+          sql: `INSERT INTO projection_events
+                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'epoch-1', ?, 'message.accepted', ?, '{}')`,
+          args: [`recent-${i}`, i, 5_000 + (i - 26)],
+        });
+      }
+      expect(await getProjectionEventsRowCount(db)).toBe(41);
+
+      queries.length = 0;
+      expect(await getProjectionEventsMetrics(db, 30)).toEqual({
+        oldestOccurredAt: 101,
+        exceedsMaxRows: true,
+      });
+
+      ageCursor = null;
+      excessCursor = null;
+      let excessDeletedTotal = 0;
+      for (let step = 0; step < 20; step += 1) {
+        const res = await pruneProjectionEventsBatch(db, {
+          cutoffMs: 0,
+          maxRows: 30,
+          batchSize: 5,
+          ageCursor,
+          excessCursor,
+        });
+        excessDeletedTotal += res.deleted;
+        ageCursor = res.nextAgeCursor;
+        excessCursor = res.nextExcessCursor;
+        if (!res.hasMore) break;
+      }
+
+      expect(excessDeletedTotal).toBe(11);
+      expect(await getProjectionEventsRowCount(db)).toBe(30);
+      expect(queries.some((sql) => /\bOFFSET\b/i.test(sql))).toBe(false);
+      expect(queries.some((sql) => /\bCOUNT\s*\(/i.test(sql))).toBe(false);
+    } finally {
+      executeSpy.mockRestore();
+      batchSpy.mockRestore();
+      txSpy.mockRestore();
+    }
+
+    expect((await db.execute("SELECT COUNT(*) AS n FROM projection_events")).rows[0]?.n).toBe(30);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM projection_after_commit_obligations")).rows[0]?.n).toBe(25);
+    expect((await db.execute("SELECT 1 FROM projection_events WHERE event_id = 'head-41'")).rows).toHaveLength(1);
   });
 });

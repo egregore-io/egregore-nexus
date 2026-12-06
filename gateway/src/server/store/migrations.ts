@@ -355,6 +355,7 @@ const INITIAL_SCHEMA: InStatement[] = [
     error_json TEXT,
     attempted_at INTEGER,
     settled_at INTEGER,
+    last_event_id TEXT,
     PRIMARY KEY(message_id, recipient_agent_id)
   )`,
   `CREATE TABLE IF NOT EXISTS notifications (
@@ -472,6 +473,32 @@ const PROJECTION_EPOCH_WATERMARKS_SCHEMA: InStatement[] = [
   )`,
 ];
 
+const PROJECTION_EVENTS_STATS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS projection_events_stats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    row_count INTEGER NOT NULL CHECK (row_count >= 0)
+  )`,
+];
+
+const PROJECTION_EVENTS_STATS_TRIGGERS: InStatement[] = [
+  `CREATE TRIGGER IF NOT EXISTS trg_projection_events_stats_insert
+   AFTER INSERT ON projection_events
+   BEGIN
+     INSERT INTO projection_events_stats (id, row_count)
+     VALUES (1, 1)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = projection_events_stats.row_count + 1;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_projection_events_stats_delete
+   AFTER DELETE ON projection_events
+   BEGIN
+     INSERT INTO projection_events_stats (id, row_count)
+     VALUES (1, 0)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = MAX(0, projection_events_stats.row_count - 1);
+   END`,
+];
+
 const AGENT_METADATA_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS agent_metadata (
     agent_id      TEXT PRIMARY KEY,
@@ -545,6 +572,7 @@ const MCP_ACL_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [s
 const ADDITIVE_TABLES = new Set([
   "projection_after_commit_obligations",
   "projection_epoch_watermarks",
+  "projection_events_stats",
   "agent_metadata",
   "mcp_acl",
   "mcp_acl_audit",
@@ -750,6 +778,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...PROJECTION_QUARANTINE_SCHEMA,
         ...PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA,
         ...PROJECTION_EPOCH_WATERMARKS_SCHEMA,
+        ...PROJECTION_EVENTS_STATS_SCHEMA,
         ...HOOK_AUDIT_SCHEMA,
         ...MESSAGE_HOOK_PROJECTION_SCHEMA,
         ...BEARER_AUTHORITY_UPGRADE_SCHEMA,
@@ -781,10 +810,12 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensureProjectionAfterCommitObligationsTable(db);
   await ensureProjectionEpochWatermarksTable(db);
   await ensureProjectionEventsRetentionIndex(db);
+  await ensureProjectionEventsStatsTable(db);
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
   await validateRequiredObjects(db);
+  await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
   await ensureHumanSessionLocalityColumn(db);
   await validateModelReportColumns(db);
@@ -1338,6 +1369,62 @@ async function ensureProjectionEpochWatermarksTable(db: Client): Promise<void> {
        SELECT source, daemon_epoch, through_seq, NULL, updated_at
        FROM projection_cursors`,
     );
+  }
+}
+
+async function ensureProjectionEventsStatsTable(db: Client): Promise<void> {
+  for (const statement of PROJECTION_EVENTS_STATS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const info = await db.execute("PRAGMA table_info(projection_events_stats)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["id", "INTEGER", false, true],
+    ["row_count", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(
+        `invalid projection events stats schema column projection_events_stats.${name}`,
+      );
+    }
+  }
+  const [statsRow, insertTriggerExists, deleteTriggerExists] = await Promise.all([
+    db.execute("SELECT 1 FROM projection_events_stats WHERE id = 1 LIMIT 1"),
+    objectExists(db, "trigger", "trg_projection_events_stats_insert"),
+    objectExists(db, "trigger", "trg_projection_events_stats_delete"),
+  ]);
+  if (statsRow.rows.length > 0 && insertTriggerExists && deleteTriggerExists) {
+    return;
+  }
+  // Atomically seed row_count from projection_events and activate both triggers in one
+  // serialized write transaction so concurrent inserts/deletes cannot skew the count.
+  await db.batch(
+    [
+      `INSERT OR REPLACE INTO projection_events_stats (id, row_count)
+       SELECT 1, COUNT(*) FROM projection_events`,
+      ...PROJECTION_EVENTS_STATS_TRIGGERS,
+    ],
+    "write",
+  );
+}
+
+async function ensureDeliveryOutcomesLastEventIdColumn(db: Client): Promise<void> {
+  if (!(await columnExists(db, "delivery_outcomes", "last_event_id"))) {
+    await db.execute("ALTER TABLE delivery_outcomes ADD COLUMN last_event_id TEXT");
+  }
+  const info = await db.execute("PRAGMA table_info(delivery_outcomes)");
+  const column = info.rows.find(
+    (row) => row.name === "last_event_id" && row.type === "TEXT" && row.notnull === 0,
+  );
+  if (!column) {
+    throw new Error("invalid delivery outcomes schema column delivery_outcomes.last_event_id");
   }
 }
 

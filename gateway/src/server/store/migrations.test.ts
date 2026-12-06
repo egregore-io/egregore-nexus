@@ -697,6 +697,99 @@ describe("Gateway v0.1.0 store baseline", () => {
       db.close();
     }
   });
+
+  it("creates, backfills, validates, and maintains projection_events_stats triggers across fresh and legacy stores", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      expect(await columnNames(db, "projection_events_stats")).toEqual(["id", "row_count"]);
+      expect((await db.execute("SELECT id, row_count FROM projection_events_stats")).rows).toEqual([
+        { id: 1, row_count: 0 },
+      ]);
+      const triggers = (
+        await db.execute(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_projection_events_stats_%' ORDER BY name",
+        )
+      ).rows.map((row) => String(row.name));
+      expect(triggers).toEqual([
+        "trg_projection_events_stats_delete",
+        "trg_projection_events_stats_insert",
+      ]);
+
+      // Inserts, individual deletes, and full table clears keep row_count exact.
+      for (let seq = 1; seq <= 3; seq += 1) {
+        await db.execute({
+          sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
+          args: [`ev-${seq}`, seq, seq * 10],
+        });
+      }
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(3);
+
+      await db.execute("DELETE FROM projection_events WHERE event_id = 'ev-1'");
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(2);
+
+      await db.execute("DELETE FROM projection_events");
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(0);
+
+      // Simulate a legacy DB containing existing projection_events rows before stats table/triggers existed.
+      await db.execute("DROP TRIGGER trg_projection_events_stats_insert");
+      await db.execute("DROP TRIGGER trg_projection_events_stats_delete");
+      await db.execute("DROP TABLE projection_events_stats");
+      for (let seq = 1; seq <= 3; seq += 1) {
+        await db.execute({
+          sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'boot-2', ?, 'message.accepted', ?, '{}')`,
+          args: [`legacy-${seq}`, seq, seq * 10],
+        });
+      }
+
+      await migrateGatewayStore(db);
+      await migrateGatewayStore(db);
+
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(3);
+      await db.execute(
+        `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+         VALUES ('legacy-4', 'boot-2', 4, 'message.accepted', 40, '{}')`,
+      );
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(4);
+      await db.execute("DELETE FROM projection_events WHERE event_id = 'legacy-2'");
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(3);
+      await db.execute("DELETE FROM projection_events");
+      expect((await db.execute("SELECT row_count FROM projection_events_stats WHERE id = 1")).rows[0]?.row_count).toBe(0);
+
+      // Fail closed if a required column is missing on projection_events_stats.
+      await db.execute("ALTER TABLE projection_events_stats DROP COLUMN row_count");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("projection_events_stats.row_count");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("adds delivery_outcomes.last_event_id idempotently to fresh and legacy stores without data loss", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      expect(await columnNames(db, "delivery_outcomes")).toContain("last_event_id");
+
+      await db.execute("ALTER TABLE delivery_outcomes DROP COLUMN last_event_id");
+      await db.execute(
+        `INSERT INTO delivery_outcomes
+         (message_id, recipient_agent_id, state, attempted_at, settled_at)
+         VALUES ('m_legacy', 'a_dest', 'failed', 100, 100)`,
+      );
+
+      await migrateGatewayStore(db);
+      await migrateGatewayStore(db);
+
+      expect(await columnNames(db, "delivery_outcomes")).toContain("last_event_id");
+      expect(
+        (await db.execute("SELECT message_id, state, last_event_id FROM delivery_outcomes WHERE message_id = 'm_legacy'")).rows,
+      ).toEqual([{ message_id: "m_legacy", state: "failed", last_event_id: null }]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 async function tableExists(db: Client, table: string): Promise<boolean> {

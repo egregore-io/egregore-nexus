@@ -730,4 +730,109 @@ describe("Gateway projection consumer", () => {
     await consumer.handleFrame(event(1, { daemonEpoch: "boot-3", occurredAt: 30 }));
     expect(seen).toEqual([{ eventId: "message:m1", result: "duplicate", epochChanged: true }]);
   });
+
+  it("R1: delivers newer same-state delivery.settled retries as applied (same-epoch and cross-epoch after prune) while suppressing stale/exact replays", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const seen: Array<{ eventId: string; result: "applied" | "duplicate"; epochChanged: boolean }> = [];
+    const consumer = new GatewayProjectionConsumer(db, { ack }, {
+      afterCommit: async (ev, result, context) => {
+        seen.push({ eventId: ev.eventId, result, epochChanged: context.epochChanged });
+      },
+    });
+
+    const deliveryFrame = (
+      daemonEpoch: string,
+      seq: number,
+      attempt: number,
+      failedAt: number,
+      errorCode: string,
+      errorReason: string,
+    ): ProjectionFrame => ({
+      t: "projection",
+      event: {
+        eventId: `delivery:if1:${attempt}:failed`,
+        daemonEpoch,
+        seq,
+        occurredAt: failedAt,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "if1",
+          messageId: "m_delivery",
+          recipientAgentId: "a_dest",
+          state: "failed",
+          attempt,
+          failedAt,
+          errorCode,
+          errorReason,
+        },
+      },
+    });
+
+    // Same-epoch retries (increasing timestamp and same-millisecond retry) MUST apply and trigger afterCommit="applied".
+    await expect(consumer.handleFrame(deliveryFrame("boot-1", 1, 1, 100, "E1", "first"))).resolves.toMatchObject({
+      outcome: "applied",
+      throughSeq: 1,
+    });
+    await expect(consumer.handleFrame(deliveryFrame("boot-1", 2, 2, 200, "E2", "second"))).resolves.toMatchObject({
+      outcome: "applied",
+      throughSeq: 2,
+    });
+    await expect(consumer.handleFrame(deliveryFrame("boot-1", 3, 3, 200, "E3", "third"))).resolves.toMatchObject({
+      outcome: "applied",
+      throughSeq: 3,
+    });
+    expect(seen).toEqual([
+      { eventId: "delivery:if1:1:failed", result: "applied", epochChanged: false },
+      { eventId: "delivery:if1:2:failed", result: "applied", epochChanged: false },
+      { eventId: "delivery:if1:3:failed", result: "applied", epochChanged: false },
+    ]);
+
+    // Advance boot-1 and prune attempt 1..3.
+    await consumer.handleFrame(event(4, { daemonEpoch: "boot-1", occurredAt: 250 }));
+    await pruneProjectionEventsBatch(db, { cutoffMs: 220, maxRows: 100, batchSize: 10 });
+
+    // Cross-epoch newer same-state retry (attempt 4) after prune MUST apply with epochChanged=true.
+    seen.length = 0;
+    await expect(consumer.handleFrame(deliveryFrame("boot-2", 1, 4, 300, "E4", "fourth"))).resolves.toMatchObject({
+      outcome: "applied",
+      daemonEpoch: "boot-2",
+      throughSeq: 1,
+    });
+    expect(seen).toEqual([
+      { eventId: "delivery:if1:4:failed", result: "applied", epochChanged: true },
+    ]);
+
+    // Advance boot-2 and prune attempt 4.
+    await consumer.handleFrame(event(2, { eventId: "message:m_boot2_tail", daemonEpoch: "boot-2", occurredAt: 350 }));
+    await pruneProjectionEventsBatch(db, { cutoffMs: 320, maxRows: 100, batchSize: 10 });
+
+    // Exact replay (attempt 4) and stale replay (attempt 3 at same or older timestamp) in boot-3 MUST be duplicates.
+    seen.length = 0;
+    await expect(consumer.handleFrame(deliveryFrame("boot-3", 1, 4, 300, "E4", "fourth"))).resolves.toMatchObject({
+      outcome: "duplicate",
+      daemonEpoch: "boot-3",
+      throughSeq: 1,
+    });
+    await expect(consumer.handleFrame(deliveryFrame("boot-3", 2, 3, 300, "E3", "stale"))).resolves.toMatchObject({
+      outcome: "duplicate",
+      daemonEpoch: "boot-3",
+      throughSeq: 2,
+    });
+    expect(seen).toEqual([
+      { eventId: "delivery:if1:4:failed", result: "duplicate", epochChanged: true },
+      { eventId: "delivery:if1:3:failed", result: "duplicate", epochChanged: false },
+    ]);
+    expect(
+      (await db.execute("SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_delivery'")).rows,
+    ).toEqual([
+      {
+        state: "failed",
+        settled_at: 300,
+        error_json: JSON.stringify({ code: "E4", reason: "fourth" }),
+        last_event_id: "delivery:if1:4:failed",
+      },
+    ]);
+  });
 });

@@ -427,23 +427,21 @@ async function materialize(
       await tx.execute({
         sql: `INSERT INTO delivery_outcomes
               (message_id, recipient_agent_id, recipient_session_id, state, error_json,
-               attempted_at, settled_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+               attempted_at, settled_at, last_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(message_id, recipient_agent_id) DO UPDATE SET
                 recipient_session_id = excluded.recipient_session_id,
                 state = excluded.state, error_json = excluded.error_json,
-                attempted_at = excluded.attempted_at, settled_at = excluded.settled_at`,
+                attempted_at = excluded.attempted_at, settled_at = excluded.settled_at,
+                last_event_id = excluded.last_event_id`,
         args: [
           messageId,
           recipientAgentId,
           recipientSessionId,
           requiredString(payload, "state"),
-          JSON.stringify({
-            code: optionalString(payload.errorCode),
-            reason: optionalString(payload.errorReason),
-            details: payload.errorDetails,
-          }),
+          deliveryErrorJson(payload),
           event.occurredAt,
-          optionalNumber(payload.deliveredAt) ?? optionalNumber(payload.failedAt) ?? event.occurredAt,
+          deliverySettledAt(payload, event.occurredAt),
+          event.eventId,
         ],
       });
       return;
@@ -534,6 +532,28 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function deliveryErrorJson(payload: Record<string, unknown>): string {
+  return JSON.stringify({
+    code: optionalString(payload.errorCode),
+    reason: optionalString(payload.errorReason),
+    details: payload.errorDetails,
+  });
+}
+
+function deliverySettledAt(payload: Record<string, unknown>, occurredAt: number): number {
+  return optionalNumber(payload.deliveredAt) ?? optionalNumber(payload.failedAt) ?? occurredAt;
+}
+
+function parseDeliveryAttemptIdentity(
+  eventId: string,
+): { inFlightId: string; attemptCount: number } | null {
+  const match = /^delivery:(.+):(\d+):([^:]+)$/.exec(eventId);
+  if (!match) return null;
+  const attemptCount = Number(match[2]);
+  if (!Number.isSafeInteger(attemptCount) || attemptCount < 0) return null;
+  return { inFlightId: match[1]!, attemptCount };
+}
+
 async function isAlreadyAppliedStableCanonicalEvent(
   tx: Transaction,
   event: CanonicalProjectionEvent,
@@ -565,10 +585,10 @@ async function isAlreadyAppliedStableCanonicalEvent(
       ?? (recipientSessionId ? `session:${recipientSessionId}` : null);
     const state = optionalString(payload.state);
     if (!messageId || !recipientAgentId || !state) return false;
-    const eventSettledAt =
-      optionalNumber(payload.deliveredAt) ?? optionalNumber(payload.failedAt) ?? event.occurredAt;
+    const eventSettledAt = deliverySettledAt(payload, event.occurredAt);
+    const incomingErrorJson = deliveryErrorJson(payload);
     const existing = await tx.execute({
-      sql: `SELECT state, settled_at
+      sql: `SELECT state, settled_at, error_json, last_event_id
             FROM delivery_outcomes
             WHERE message_id = ? AND recipient_agent_id = ?
             LIMIT 1`,
@@ -576,16 +596,36 @@ async function isAlreadyAppliedStableCanonicalEvent(
     });
     const row = existing.rows[0];
     if (!row) return false;
-    const existingSettledAt =
-      row.settled_at === null || row.settled_at === undefined ? null : Number(row.settled_at);
-    if (
-      existingSettledAt !== null
-      && Number.isFinite(existingSettledAt)
-      && existingSettledAt >= eventSettledAt
-    ) {
+    const existingLastEventId =
+      row.last_event_id === null || row.last_event_id === undefined
+        ? null
+        : String(row.last_event_id);
+    if (existingLastEventId !== null && existingLastEventId === event.eventId) {
       return true;
     }
-    return String(row.state) === state;
+    const existingSettledAt =
+      row.settled_at === null || row.settled_at === undefined ? null : Number(row.settled_at);
+    if (existingSettledAt !== null && Number.isFinite(existingSettledAt)) {
+      if (existingSettledAt > eventSettledAt) {
+        return true;
+      }
+      if (existingSettledAt < eventSettledAt) {
+        return false;
+      }
+      if (existingLastEventId !== null) {
+        const existingIdentity = parseDeliveryAttemptIdentity(existingLastEventId);
+        const incomingIdentity = parseDeliveryAttemptIdentity(event.eventId);
+        if (
+          existingIdentity
+          && incomingIdentity
+          && existingIdentity.inFlightId === incomingIdentity.inFlightId
+        ) {
+          return incomingIdentity.attemptCount <= existingIdentity.attemptCount;
+        }
+      }
+      return String(row.state) === state && String(row.error_json ?? "") === incomingErrorJson;
+    }
+    return false;
   }
   return false;
 }

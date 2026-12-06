@@ -682,4 +682,258 @@ describe("canonical Gateway projection application", () => {
       { daemon_epoch: "boot-2", through_seq: 3 },
     ]);
   });
+
+  it("R1: applies newer same-state delivery.settled retries in same epoch (including same-ms attempts) while rejecting stale/exact replays after prune", async () => {
+    const attempt1 = {
+      eventId: "delivery:if1:1:failed",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 100,
+      kind: "delivery.settled" as const,
+      version: 1,
+      payload: {
+        inFlightId: "if1",
+        messageId: "m_retry",
+        recipientAgentId: "a_dest",
+        state: "failed",
+        attempt: 1,
+        failedAt: 100,
+        errorCode: "E1",
+        errorReason: "first",
+      },
+    };
+    const attempt2 = {
+      eventId: "delivery:if1:2:failed",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 200,
+      kind: "delivery.settled" as const,
+      version: 1,
+      payload: {
+        inFlightId: "if1",
+        messageId: "m_retry",
+        recipientAgentId: "a_dest",
+        state: "failed",
+        attempt: 2,
+        failedAt: 200,
+        errorCode: "E2",
+        errorReason: "second",
+      },
+    };
+    const attempt3SameMs = {
+      eventId: "delivery:if1:3:failed",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 200,
+      kind: "delivery.settled" as const,
+      version: 1,
+      payload: {
+        inFlightId: "if1",
+        messageId: "m_retry",
+        recipientAgentId: "a_dest",
+        state: "failed",
+        attempt: 3,
+        failedAt: 200,
+        errorCode: "E3",
+        errorReason: "third",
+      },
+    };
+
+    await expect(applyCanonicalProjection(db, attempt1)).resolves.toBe("applied");
+    await expect(applyCanonicalProjection(db, attempt2)).resolves.toBe("applied");
+    await expect(applyCanonicalProjection(db, attempt3SameMs)).resolves.toBe("applied");
+
+    const row = (
+      await db.execute(
+        "SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_retry'",
+      )
+    ).rows[0];
+    expect(row).toMatchObject({
+      state: "failed",
+      settled_at: 200,
+      last_event_id: "delivery:if1:3:failed",
+    });
+    expect(JSON.parse(String(row?.error_json))).toEqual({
+      code: "E3",
+      reason: "third",
+    });
+
+    // Prune seq 1..2, keeping seq=3 cursor head; replaying pruned same-epoch seq=1 returns duplicate without overwrite.
+    await pruneProjectionEventsBatch(db, { cutoffMs: 250, maxRows: 100, batchSize: 10 });
+    await expect(applyCanonicalProjection(db, attempt1)).resolves.toBe("duplicate");
+    expect(
+      (await db.execute("SELECT last_event_id, error_json FROM delivery_outcomes WHERE message_id = 'm_retry'")).rows[0],
+    ).toMatchObject({
+      last_event_id: "delivery:if1:3:failed",
+      error_json: JSON.stringify({ code: "E3", reason: "third" }),
+    });
+  });
+
+  it("R1: applies cross-epoch newer same-state delivery.settled retry after prune and rejects exact/stale replays", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "runtime:r_boot1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 10,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_boot1",
+        agentId: "a_boot1",
+        harness: "codex",
+        presence: "online",
+        active: true,
+      },
+    });
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:if1:1:failed",
+        daemonEpoch: "boot-1",
+        seq: 2,
+        occurredAt: 100,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "if1",
+          messageId: "m_cross_retry",
+          recipientAgentId: "a_dest",
+          state: "failed",
+          attempt: 1,
+          failedAt: 100,
+          errorCode: "E1",
+          errorReason: "first",
+        },
+      }),
+    ).resolves.toBe("applied");
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "message:m_boot1_tail",
+        daemonEpoch: "boot-1",
+        seq: 3,
+        occurredAt: 150,
+        kind: "message.accepted",
+        version: 1,
+        payload: { messageId: "m_boot1_tail", scope: "dm", body: "tail", createdAt: 150 },
+      }),
+    ).resolves.toBe("applied");
+
+    // Prune boot-1 delivery:if1:1:failed (occurredAt=100 < 120).
+    await pruneProjectionEventsBatch(db, { cutoffMs: 120, maxRows: 100, batchSize: 10 });
+    expect(
+      (await db.execute("SELECT 1 FROM projection_events WHERE event_id = 'delivery:if1:1:failed'")).rows,
+    ).toHaveLength(0);
+
+    // Cross-epoch newer same-state retry in boot-2: MUST apply, update delivery_outcomes, and retire boot-1 runtimes!
+    const retryBoot2 = {
+      eventId: "delivery:if1:2:failed",
+      daemonEpoch: "boot-2",
+      seq: 1,
+      occurredAt: 200,
+      kind: "delivery.settled" as const,
+      version: 1,
+      payload: {
+        inFlightId: "if1",
+        messageId: "m_cross_retry",
+        recipientAgentId: "a_dest",
+        state: "failed",
+        attempt: 2,
+        failedAt: 200,
+        errorCode: "E2",
+        errorReason: "second",
+      },
+    };
+    await expect(applyCanonicalProjection(db, retryBoot2)).resolves.toBe("applied");
+    expect((await db.execute("SELECT status FROM runtime_descriptors WHERE runtime_id = 'r_boot1'")).rows[0]?.status).toBe("stopped");
+    const afterBoot2 = (
+      await db.execute(
+        "SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_cross_retry'",
+      )
+    ).rows[0];
+    expect(afterBoot2).toMatchObject({
+      state: "failed",
+      settled_at: 200,
+      last_event_id: "delivery:if1:2:failed",
+    });
+    expect(JSON.parse(String(afterBoot2?.error_json))).toEqual({
+      code: "E2",
+      reason: "second",
+    });
+
+    // Advance boot-2 and prune delivery:if1:2:failed so boot-3 replays hit isAlreadyAppliedStableCanonicalEvent.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "message:m_boot2_tail",
+        daemonEpoch: "boot-2",
+        seq: 2,
+        occurredAt: 300,
+        kind: "message.accepted",
+        version: 1,
+        payload: { messageId: "m_boot2_tail", scope: "dm", body: "tail2", createdAt: 300 },
+      }),
+    ).resolves.toBe("applied");
+    await pruneProjectionEventsBatch(db, { cutoffMs: 250, maxRows: 100, batchSize: 10 });
+    expect(
+      (await db.execute("SELECT 1 FROM projection_events WHERE event_id = 'delivery:if1:2:failed'")).rows,
+    ).toHaveLength(0);
+
+    // Exact replay of pruned delivery:if1:2:failed in boot-3 -> duplicate, no overwrite.
+    await expect(
+      applyCanonicalProjection(db, { ...retryBoot2, daemonEpoch: "boot-3", seq: 1, occurredAt: 400 }),
+    ).resolves.toBe("duplicate");
+    // Stale older timestamp replay in boot-3 -> duplicate, no overwrite.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:if1:0:failed",
+        daemonEpoch: "boot-3",
+        seq: 2,
+        occurredAt: 401,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "if1",
+          messageId: "m_cross_retry",
+          recipientAgentId: "a_dest",
+          state: "failed",
+          attempt: 0,
+          failedAt: 100,
+          errorCode: "E0",
+          errorReason: "stale-time",
+        },
+      }),
+    ).resolves.toBe("duplicate");
+    // Stale lower-attempt replay at identical settled_at=200 in boot-3 -> duplicate, no overwrite.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:if1:1:failed",
+        daemonEpoch: "boot-3",
+        seq: 3,
+        occurredAt: 402,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "if1",
+          messageId: "m_cross_retry",
+          recipientAgentId: "a_dest",
+          state: "failed",
+          attempt: 1,
+          failedAt: 200,
+          errorCode: "E1",
+          errorReason: "stale-attempt",
+        },
+      }),
+    ).resolves.toBe("duplicate");
+
+    expect(
+      (await db.execute(
+        "SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_cross_retry'",
+      )).rows,
+    ).toEqual([
+      {
+        state: "failed",
+        settled_at: 200,
+        error_json: JSON.stringify({ code: "E2", reason: "second" }),
+        last_event_id: "delivery:if1:2:failed",
+      },
+    ]);
+  });
 });
