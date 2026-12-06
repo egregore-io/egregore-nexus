@@ -350,6 +350,44 @@ fn codex_hub_overrides_disable_legacy_stdio_nexus_bus_and_avoid_transport_collis
 }
 
 #[test]
+fn codex_hub_overrides_skip_occupied_or_suppressed_fallback_names_without_stdio_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let cfg_path = codex_home.join("config.toml");
+    let cfg_before = concat!(
+        "[mcp_servers.nexus-bus]\ncommand = \"nexus\"\nargs = [\"mcp\"]\n",
+        "[mcp_servers.nexus-hub]\ncommand = \"custom-hub\"\n",
+    );
+    std::fs::write(&cfg_path, cfg_before).unwrap();
+
+    let mut hub = sample_hub();
+    // Mark `nexus-hub-1` suppressed as well so the selector must skip both the occupied
+    // `nexus-hub` stdio entry and the suppressed `nexus-hub-1` candidate, landing on `nexus-hub-2`.
+    hub.suppressed_servers.push("nexus-hub-1".to_string());
+    let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(&codex_home), None);
+    assert_eq!(
+        overrides,
+        vec![
+            r#"mcp_servers.nexus-bus.enabled=false"#,
+            r#"mcp_servers.nexus-hub-2={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
+        ]
+    );
+    assert!(
+        !overrides.iter().any(|o| o.contains("mcp_servers.nexus-hub=")),
+        "occupied stdio nexus-hub must never receive url deep-merge: {overrides:?}"
+    );
+    assert!(
+        !overrides
+            .iter()
+            .any(|o| o.contains("mcp_servers.nexus-hub-2.enabled=false")),
+        "chosen Hub entry must never be suppressed: {overrides:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_before);
+}
+
+#[test]
 fn antigravity_acp_emits_http_or_stdio_proxy_based_on_capabilities() {
     let hub = sample_hub();
     let ctx = LaunchCtx {
@@ -1299,6 +1337,137 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
         std::fs::read_to_string(&fake_global_codex).unwrap(),
         global_before
     );
+}
+
+#[test]
+fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoids_fallback_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_codex_home = dir.path().join("empty-codex-home");
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&empty_codex_home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fake_bin = write_dummy_executable(dir.path(), "codex-acp-fake");
+
+    let mut hub = sample_hub();
+    hub.suppressed_servers
+        .push("action_board_72u5lf4x".to_string());
+
+    // Empty TOML files + incoming CODEX_CONFIG containing migrated servers (stdio + HTTP)
+    // and an unrelated user MCP server.
+    let incoming_json = serde_json::json!({
+        "mcp_servers": {
+            "playwright": { "command": "npx", "args": ["-y", "@playwright/mcp"] },
+            "action_board_72u5lf4x": { "url": "http://127.0.0.1:9191/mcp" },
+            "my-user-mcp": { "command": "my-mcp", "args": ["--serve"] }
+        }
+    })
+    .to_string();
+
+    let adapter = CodexAdapter::new(LaunchCtx {
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        bus_name: Some("ada".into()),
+        bus_project: Some("proj".into()),
+        mcp_hub: Some(hub.clone()),
+        env: vec![
+            ("NEXUS_CODEX_ACP_CMD".into(), fake_bin.to_string_lossy().into_owned()),
+            ("CODEX_PATH".into(), fake_bin.to_string_lossy().into_owned()),
+            ("CODEX_HOME".into(), empty_codex_home.to_string_lossy().into_owned()),
+            ("CODEX_CONFIG".into(), incoming_json),
+        ],
+        ..Default::default()
+    });
+    let cfg_raw = adapter
+        .command()
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CODEX_CONFIG")
+        .map(|(_, v)| v.as_str())
+        .expect("CODEX_CONFIG populated");
+    let cfg: serde_json::Value = serde_json::from_str(cfg_raw).unwrap();
+
+    // Canonical Hub registered on nexus-bus.
+    assert_eq!(
+        cfg["mcp_servers"][MCP_HUB_ENTRY_NAME],
+        serde_json::json!({
+            "url": hub.hub_url,
+            "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+        })
+    );
+    // JSON-only migrated servers are disabled while preserving their real transport fields.
+    assert_eq!(
+        cfg["mcp_servers"]["playwright"],
+        serde_json::json!({ "command": "npx", "args": ["-y", "@playwright/mcp"], "enabled": false })
+    );
+    assert_eq!(
+        cfg["mcp_servers"]["action_board_72u5lf4x"],
+        serde_json::json!({ "url": "http://127.0.0.1:9191/mcp", "enabled": false })
+    );
+    // Unrelated user server preserved untouched.
+    assert_eq!(
+        cfg["mcp_servers"]["my-user-mcp"],
+        serde_json::json!({ "command": "my-mcp", "args": ["--serve"] })
+    );
+    // Genuinely absent suppressed servers do not create spurious transportless tables.
+    assert!(cfg["mcp_servers"].get("nexus_bus").is_none());
+    assert!(cfg["mcp_servers"].get("playwright-mcp").is_none());
+
+    // Now verify occupied file-backed stdio `nexus-bus` + occupied `nexus-hub` on Codex ACP.
+    let occupied_home = dir.path().join("occupied-codex-home");
+    std::fs::create_dir_all(&occupied_home).unwrap();
+    let cfg_file = occupied_home.join("config.toml");
+    let cfg_before = concat!(
+        "[mcp_servers.nexus-bus]\ncommand = \"nexus\"\n",
+        "[mcp_servers.nexus-hub]\ncommand = \"custom-hub\"\n",
+    );
+    std::fs::write(&cfg_file, cfg_before).unwrap();
+
+    let adapter2 = CodexAdapter::new(LaunchCtx {
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        bus_name: Some("ada".into()),
+        bus_project: Some("proj".into()),
+        mcp_hub: Some(hub.clone()),
+        env: vec![
+            ("NEXUS_CODEX_ACP_CMD".into(), fake_bin.to_string_lossy().into_owned()),
+            ("CODEX_PATH".into(), fake_bin.to_string_lossy().into_owned()),
+            ("CODEX_HOME".into(), occupied_home.to_string_lossy().into_owned()),
+            (
+                "CODEX_CONFIG".into(),
+                serde_json::json!({
+                    "mcp_servers": {
+                        "nexus-hub": { "command": "custom-hub" }
+                    }
+                })
+                .to_string(),
+            ),
+        ],
+        ..Default::default()
+    });
+    let cfg2_raw = adapter2
+        .command()
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CODEX_CONFIG")
+        .map(|(_, v)| v.as_str())
+        .expect("CODEX_CONFIG populated");
+    let cfg2: serde_json::Value = serde_json::from_str(cfg2_raw).unwrap();
+    assert_eq!(
+        cfg2["mcp_servers"]["nexus-bus"],
+        serde_json::json!({ "enabled": false })
+    );
+    assert_eq!(
+        cfg2["mcp_servers"]["nexus-hub"],
+        serde_json::json!({ "command": "custom-hub" })
+    );
+    assert_eq!(
+        cfg2["mcp_servers"]["nexus-hub-1"],
+        serde_json::json!({
+            "url": hub.hub_url,
+            "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+        })
+    );
+    assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), cfg_before);
 }
 
 #[test]

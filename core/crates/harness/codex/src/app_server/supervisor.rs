@@ -2593,13 +2593,14 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
     }
 }
 
-/// MCP server names discovered from Codex config files (`<codex_home>/config.toml` and
-/// `<cwd>/.codex/config.toml`). Only table keys and whether `nexus-bus` defines a legacy stdio
-/// `command` are inspected; no credentials or values are read or retained.
+/// Summary of `[mcp_servers]` entries inspected from Codex config files (`<codex_home>/config.toml`
+/// and `<cwd>/.codex/config.toml`). The inspector reads and parses those TOML files when present,
+/// retaining only the `[mcp_servers]` table names and whether each entry defines a stdio `command`
+/// (no credentials or other values are retained or logged).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexConfiguredMcpServers {
     pub names: std::collections::BTreeSet<String>,
-    pub legacy_stdio_nexus_bus: bool,
+    pub stdio_names: std::collections::BTreeSet<String>,
 }
 
 fn collect_codex_mcp_servers_from_toml(path: &Path, out: &mut CodexConfiguredMcpServers) {
@@ -2614,18 +2615,17 @@ fn collect_codex_mcp_servers_from_toml(path: &Path, out: &mut CodexConfiguredMcp
     };
     for (name, entry) in servers {
         out.names.insert(name.clone());
-        if name == nexus_common::MCP_HUB_ENTRY_NAME
-            && entry
-                .as_table()
-                .and_then(|table| table.get("command"))
-                .is_some()
+        if entry
+            .as_table()
+            .and_then(|table| table.get("command"))
+            .is_some()
         {
-            out.legacy_stdio_nexus_bus = true;
+            out.stdio_names.insert(name.clone());
         }
     }
 }
 
-/// Inspect existing `[mcp_servers]` keys from Codex config layers (`codex_home/config.toml` and
+/// Inspect existing `[mcp_servers]` entries from Codex config files (`codex_home/config.toml` and
 /// `cwd/.codex/config.toml`). Missing or unreadable files are safely ignored.
 pub fn inspect_codex_mcp_servers(
     codex_home: Option<&Path>,
@@ -2650,10 +2650,39 @@ fn default_machine_codex_home_for_mcp_inspection() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".codex"))
 }
 
-/// Fallback MCP server name used when a user's `config.toml` already defines legacy stdio
-/// `[mcp_servers.nexus-bus]` (`command = ...`), because Codex `-c` deep-merges inline tables and
-/// rejects `{ command, url }` on the same server entry.
+/// Preferred fallback MCP server name when `[mcp_servers.nexus-bus]` is already configured as
+/// legacy stdio (`command = ...`) and cannot accept an HTTP `url` deep-merge.
 pub const CODEX_MCP_HUB_FALLBACK_ENTRY_NAME: &str = "nexus-hub";
+
+/// Choose a collision-free MCP server entry name for the Hub in Codex.
+///
+/// - Uses `nexus-bus` whenever `nexus-bus` is not an existing stdio (`command`) entry.
+/// - Otherwise selects the first candidate (`nexus-hub`, `nexus-hub-1`, `nexus-hub-2`, ...)
+///   that is neither already present in `configured.names` nor listed in `suppressed`.
+pub fn select_codex_hub_entry_name(
+    configured: &CodexConfiguredMcpServers,
+    suppressed: &[String],
+) -> String {
+    if !configured
+        .stdio_names
+        .contains(nexus_common::MCP_HUB_ENTRY_NAME)
+    {
+        return nexus_common::MCP_HUB_ENTRY_NAME.to_string();
+    }
+    let is_available = |candidate: &str| {
+        !configured.names.contains(candidate) && !suppressed.iter().any(|s| s == candidate)
+    };
+    if is_available(CODEX_MCP_HUB_FALLBACK_ENTRY_NAME) {
+        return CODEX_MCP_HUB_FALLBACK_ENTRY_NAME.to_string();
+    }
+    for idx in 1u32.. {
+        let candidate = format!("{CODEX_MCP_HUB_FALLBACK_ENTRY_NAME}-{idx}");
+        if is_available(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded candidate sequence always yields a free name")
+}
 
 /// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression against an
 /// inspected set of configured Codex MCP servers (zero tokens in `argv`).
@@ -2661,32 +2690,32 @@ pub const CODEX_MCP_HUB_FALLBACK_ENTRY_NAME: &str = "nexus-hub";
 /// Real `codex-cli` rejects `-c mcp_servers.<name>.enabled=false` with `invalid transport` when
 /// `<name>` is not defined in Codex's config, and rejects merging `url` onto an existing stdio
 /// `command` entry with `url is not supported for stdio`. Therefore:
-/// - Only suppressed servers actually present in `configured.names` receive `.enabled=false`.
-/// - When `configured.legacy_stdio_nexus_bus` is true, `nexus-bus` is disabled and the Hub is
-///   registered under `nexus-hub` instead of colliding on `nexus-bus`.
+/// - Only suppressed servers actually present in `configured.names` (and never the chosen Hub
+///   entry) receive `.enabled=false`.
+/// - When `nexus-bus` is a legacy stdio entry, `nexus-bus` is disabled and the Hub is registered
+///   under the first unoccupied, unsuppressed fallback name (`nexus-hub`, `nexus-hub-1`, ...).
 pub fn codex_mcp_hub_config_overrides_for_config(
     hub: &nexus_common::McpHubLaunchConfig,
     configured: &CodexConfiguredMcpServers,
 ) -> Vec<String> {
+    let suppressed = hub.suppressed_servers_for_launch();
+    let hub_entry_name = select_codex_hub_entry_name(configured, &suppressed);
     let mut overrides = Vec::new();
-    let hub_entry_name = if configured.legacy_stdio_nexus_bus {
+    if hub_entry_name != nexus_common::MCP_HUB_ENTRY_NAME {
         overrides.push(format!(
             "mcp_servers.{}.enabled=false",
             codex_toml_key_segment(nexus_common::MCP_HUB_ENTRY_NAME)
         ));
-        CODEX_MCP_HUB_FALLBACK_ENTRY_NAME
-    } else {
-        nexus_common::MCP_HUB_ENTRY_NAME
-    };
+    }
     overrides.push(format!(
         "mcp_servers.{}={{ url = {}, bearer_token_env_var = {} }}",
-        codex_toml_key_segment(hub_entry_name),
+        codex_toml_key_segment(&hub_entry_name),
         toml_string(&hub.hub_url),
         toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
     ));
     let mut playwright_plugin_suppressed = false;
-    for server in hub.suppressed_servers_for_launch() {
-        if configured.names.contains(&server) {
+    for server in suppressed {
+        if server != hub_entry_name && configured.names.contains(&server) {
             overrides.push(format!(
                 "mcp_servers.{}.enabled=false",
                 codex_toml_key_segment(&server)
