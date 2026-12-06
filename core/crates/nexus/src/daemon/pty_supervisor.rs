@@ -1855,7 +1855,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
         turn_state,
         before_read_input.seq,
         before_read_input.mux_viewer_seq,
-        || {
+        |paste_key_seq| {
             if bus.is_some() {
                 let current = terminal.paste_view(profile.strategy);
                 if !empty_before_paste
@@ -1879,7 +1879,6 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                     Arc::new(move || human_seq() != expected_seq),
                 );
             }
-            let paste_key_seq = terminal.key_seq();
             turn_state.record_unsubmitted_paste(&written_text, paste_key_seq, true);
             staged_paste_key_seq = Some(paste_key_seq);
             Ok(terminal.begin_automated_delivery_write(&paste, before_read_input.mux_viewer_seq))
@@ -2004,7 +2003,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             turn_state,
             before_read_input.seq,
             before_read_input.mux_viewer_seq,
-            || {
+            |_| {
                 if redeliver_probe.is_some() && !first_enter_recorded.swap(true, Ordering::SeqCst) {
                     turn_state.enter_pressed(&written_text);
                     mark_raw_redelivery_enter_attempted();
@@ -2308,7 +2307,7 @@ async fn submit_owned_bus_paste(
             turn_state,
             human_sequence,
             expected_mux_viewer_seq,
-            || -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
+            |_| -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
                 if context.was_accepted() {
                     return Err("native receipt appeared before owned Enter".into());
                 }
@@ -2446,7 +2445,7 @@ async fn recover_owned_bus_paste(
         turn_state,
         human_sequence,
         expected_mux_viewer_seq,
-        || {
+        |_| {
             if context.was_accepted() {
                 return WriteResult::NotNeeded;
             }
@@ -2639,7 +2638,7 @@ async fn restore_saved_draft_safely(
                 turn_state,
                 expected_human_seq,
                 expected_mux_viewer_seq,
-                || terminal.begin_automated_delivery_write(&paste, expected_mux_viewer_seq),
+                |_| terminal.begin_automated_delivery_write(&paste, expected_mux_viewer_seq),
             ) {
                 if pending.wait().await.is_ok() {
                     terminal.set_waiting_delivery_notice(None);
@@ -2691,10 +2690,14 @@ fn with_raw_composer_owner_fenced<T>(
     turn_state: &dyn HeadedTurnState,
     expected_seq: u64,
     expected_mux_viewer_seq: u64,
-    action: impl FnOnce() -> T,
+    action: impl FnOnce(u64) -> T,
 ) -> Option<T> {
     let _owner = acquire_raw_write_lane(terminal, turn_state)?;
-    terminal.with_input_generation_and_mux_seq(expected_seq, expected_mux_viewer_seq, action)
+    terminal.with_input_generation_and_mux_seq_with_key_seq(
+        expected_seq,
+        expected_mux_viewer_seq,
+        action,
+    )
 }
 
 async fn clear_headed_raw_composer(
@@ -2751,7 +2754,7 @@ async fn clear_headed_raw_composer_tracked(
             turn_state,
             expected_human_seq,
             expected_mux_viewer_seq,
-            || {
+            |_| {
                 if key != [0x01] {
                     if let Some(cb) = on_destructive_write {
                         cb();

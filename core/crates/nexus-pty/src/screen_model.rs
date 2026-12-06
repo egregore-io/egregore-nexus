@@ -896,9 +896,24 @@ impl ScreenModelBackend {
         expected_mux_viewer_seq: u64,
         action: impl FnOnce() -> T,
     ) -> Option<T> {
+        self.with_input_generation_and_mux_seq_with_key_seq(
+            expected_seq,
+            expected_mux_viewer_seq,
+            |_| action(),
+        )
+    }
+
+    /// Pass the key sequence from the same locked input snapshot to the write.
+    /// The callback must not read the input tracker again.
+    pub fn with_input_generation_and_mux_seq_with_key_seq<T>(
+        &self,
+        expected_seq: u64,
+        expected_mux_viewer_seq: u64,
+        action: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
         let input = self.human_input.state.lock().unwrap();
         (input.seq == expected_seq && input.mux_watermark_seq == expected_mux_viewer_seq)
-            .then(action)
+            .then(|| action(input.key_seq))
     }
 
     /// Record attached human input bytes arriving on this daemon-owned PTY.
