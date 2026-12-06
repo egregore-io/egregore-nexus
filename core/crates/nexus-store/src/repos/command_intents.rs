@@ -10,7 +10,10 @@ use nexus_common::NexusError;
 use nexus_contracts::entity_kind;
 
 use crate::error::{store_err, store_msg};
-use crate::peer_caller::{parse_peer_identity, parse_qualified_peer_name};
+use crate::peer_caller::{
+    parse_peer_delivery_failure_request, parse_peer_delivery_identity, parse_peer_identity,
+    parse_qualified_peer_name, PEER_DELIVERY_FAILURE_SOURCE,
+};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::{AgentRef, Agents, Sessions};
 use crate::state::Store;
@@ -1931,6 +1934,90 @@ fn matching_caller_and_request(existing: &CommandIntentRow, requested: &NewComma
         return true;
     }
     matching_renamed_delegated_peer_request(existing, requested)
+        || matching_legacy_peer_delivery_failure_request(existing, requested)
+}
+
+/// Allow an upgraded `peer.delivery.failure` retry (7-field body) to recover an already-persisted
+/// pre-upgrade `5760ea0d` command row that carried `"uncertainReceipt": true`, provided caller,
+/// idempotency key, target, and every remaining payload field match exactly.
+fn matching_legacy_peer_delivery_failure_request(
+    existing: &CommandIntentRow,
+    requested: &NewCommandIntent,
+) -> bool {
+    if existing.kind != crate::command_kinds::notification::SEND
+        || requested.kind != crate::command_kinds::notification::SEND
+        || existing.project != "default"
+        || requested.project != "default"
+        || existing.caller_name != PEER_DELIVERY_FAILURE_SOURCE
+        || requested.caller_name != PEER_DELIVERY_FAILURE_SOURCE
+        || existing.caller_agent_id.is_some()
+        || requested.caller_agent_id.is_some()
+        || existing.caller_client_key.is_some()
+        || requested.caller_client_key.is_some()
+        || existing.caller_runtime_id != existing.caller_session_id
+        || existing.caller_principal_id != existing.caller_session_id
+        || existing.caller_session_id != requested.caller_session_id
+        || existing.caller_tier.as_deref() != Some("agent")
+        || requested.caller_tier.as_deref() != Some("agent")
+        || existing.caller_kind.as_deref()
+            != Some(
+                entity_kind::dotted(
+                    nexus_contracts::Locality::Trusted,
+                    nexus_contracts::Kind::Notification,
+                )
+                .as_str(),
+            )
+        || requested.caller_kind != existing.caller_kind
+        || existing.idempotency_key != requested.idempotency_key
+    {
+        return false;
+    }
+    let Some((_, report_id)) = existing
+        .caller_session_id
+        .as_deref()
+        .and_then(parse_peer_delivery_identity)
+    else {
+        return false;
+    };
+    let (Ok(existing_json), Ok(requested_json)) = (
+        serde_json::from_str::<serde_json::Value>(&existing.request_json),
+        serde_json::from_str::<serde_json::Value>(&requested.request_json),
+    ) else {
+        return false;
+    };
+    let Some(mut existing_body) = parse_peer_delivery_failure_request(
+        &existing_json,
+        report_id,
+        existing.idempotency_key.as_deref(),
+        true,
+    ) else {
+        return false;
+    };
+    let Some(requested_body) = parse_peer_delivery_failure_request(
+        &requested_json,
+        report_id,
+        requested.idempotency_key.as_deref(),
+        false,
+    ) else {
+        return false;
+    };
+    if existing_body.remove("uncertainReceipt") != Some(serde_json::Value::Bool(true)) {
+        return false;
+    }
+    if existing_body != requested_body {
+        return false;
+    }
+    let (Some(mut existing_obj), Some(requested_obj)) = (
+        existing_json.as_object().cloned(),
+        requested_json.as_object(),
+    ) else {
+        return false;
+    };
+    let Some(requested_body_raw) = requested_obj.get("body").cloned() else {
+        return false;
+    };
+    existing_obj.insert("body".into(), requested_body_raw);
+    &existing_obj == requested_obj
 }
 
 /// Allow a delegated peer command retry whose immutable link namespace and sender match,

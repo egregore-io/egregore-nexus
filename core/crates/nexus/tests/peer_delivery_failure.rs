@@ -1,7 +1,9 @@
 //! The peer-failure return port cannot acquire generic peer or operator authority.
 #![recursion_limit = "256"]
 
-use nexus::daemon::peer_delivery_failure::{valid_identity, valid_request, SOURCE};
+use nexus::daemon::peer_delivery_failure::{
+    valid_durable_request, valid_identity, valid_request, SOURCE,
+};
 use nexus_contracts::{DaemonIpcCaller, Kind, Locality, Tier};
 use nexus_store::command_kinds;
 use serde_json::{json, Value};
@@ -140,6 +142,60 @@ fn spoofed_authority_and_unstructured_provider_text_are_refused() {
         command_kinds::notification::SEND,
         &original,
         &uncertain,
+        Some(&key())
+    ));
+    assert!(valid_durable_request(
+        command_kinds::notification::SEND,
+        &original,
+        &uncertain,
+        Some(&key())
+    ));
+    assert!(valid_durable_request(
+        command_kinds::notification::SEND,
+        &original,
+        &request(),
+        Some(&key())
+    ));
+
+    for bad_marker in [json!(false), json!("true"), json!(1), json!(null), json!({})] {
+        let mut malformed = request();
+        let mut malformed_body: Value =
+            serde_json::from_str(malformed["body"].as_str().unwrap()).unwrap();
+        malformed_body["uncertainReceipt"] = bad_marker;
+        malformed["body"] = json!(malformed_body.to_string());
+        assert!(!valid_request(
+            command_kinds::notification::SEND,
+            &original,
+            &malformed,
+            Some(&key())
+        ));
+        assert!(!valid_durable_request(
+            command_kinds::notification::SEND,
+            &original,
+            &malformed,
+            Some(&key())
+        ));
+    }
+
+    let mut uncertain_with_extra = request();
+    let mut extra_body: Value =
+        serde_json::from_str(uncertain_with_extra["body"].as_str().unwrap()).unwrap();
+    extra_body["uncertainReceipt"] = json!(true);
+    extra_body["extraKey"] = json!("nope");
+    uncertain_with_extra["body"] = json!(extra_body.to_string());
+    assert!(!valid_durable_request(
+        command_kinds::notification::SEND,
+        &original,
+        &uncertain_with_extra,
+        Some(&key())
+    ));
+
+    let mut extra_top = uncertain.clone();
+    extra_top["extraTop"] = json!(true);
+    assert!(!valid_durable_request(
+        command_kinds::notification::SEND,
+        &original,
+        &extra_top,
         Some(&key())
     ));
 }
@@ -325,4 +381,479 @@ fn real_ipc_worker_notification_is_idempotent_and_generic_peer_spoofs_never_pers
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[cfg(unix)]
+fn run_large_stack_async<F>(name: &str, fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(fut))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn legacy_request_for_report(agent_id: &str, report: &str, uncertain: Option<Value>) -> Value {
+    let mut body = json!({
+        "reportId": report,
+        "localMessageId": "m-original",
+        "remoteMessageId": "m-remote",
+        "failedRecipientAgentId": "a-failed-recipient",
+        "senderAgentId": agent_id,
+        "attempt": 1,
+        "errorCode": "receiver_delivery_failed",
+    });
+    if let Some(marker) = uncertain {
+        body.as_object_mut()
+            .unwrap()
+            .insert("uncertainReceipt".into(), marker);
+    }
+    json!({
+        "target": { "kind": "agent", "agentId": agent_id },
+        "source": SOURCE,
+        "idempotencyKey": format!("peer-delivery:{report}"),
+        "body": body.to_string(),
+    })
+}
+
+fn new_peer_delivery_intent(
+    command_id: &str,
+    report: &str,
+    params: &Value,
+) -> nexus_store::repos::NewCommandIntent {
+    let identity = format!("peer-delivery:lnk_test:{report}");
+    nexus_store::repos::NewCommandIntent {
+        command_id: command_id.into(),
+        kind: command_kinds::notification::SEND.into(),
+        project: "default".into(),
+        caller_name: SOURCE.into(),
+        caller_session_id: Some(identity.clone()),
+        caller_agent_id: None,
+        caller_runtime_id: Some(identity.clone()),
+        caller_client_key: None,
+        caller_principal_id: Some(identity),
+        caller_kind: Some("trusted.notification".into()),
+        caller_tier: Some("agent".into()),
+        idempotency_key: Some(format!("peer-delivery:{report}")),
+        request_json: params.to_string(),
+        created_at: 1,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_pending_and_recoverable_claimed_rows_drain_once_without_rewriting_request() {
+    run_large_stack_async("peer_failure_legacy_drain", async {
+        use nexus::daemon::{command_worker, AppState};
+        use nexus_common::Config;
+        use nexus_contracts::{HarnessId, RegisterRequest};
+        use nexus_store::{repos::CommandIntents, Store};
+        use std::sync::Arc;
+
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &Config::default());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let registered = state
+            .identity
+            .register(RegisterRequest {
+                agent_id: None,
+                name: Some("sender".into()),
+                harness: HarnessId::new("test").unwrap(),
+                harness_session_id: "native-inert".into(),
+                project: "default".into(),
+                client_key: "ck_inert_drain".into(),
+                runtime_credential: None,
+                tier: Tier::Agent,
+                kind: Some(Kind::Agent),
+                locality: Locality::Local,
+                access: None,
+                role: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        let agent_id = registered.agent_id.unwrap().0;
+        let commands = CommandIntents::new(&state.store);
+
+        // 1. Seed legacy 5760ea0d pending row with uncertainReceipt: true.
+        let report_pending = "1".repeat(64);
+        let pending_params =
+            legacy_request_for_report(&agent_id, &report_pending, Some(json!(true)));
+        let pending_intent =
+            new_peer_delivery_intent("cmd_legacy_pending", &report_pending, &pending_params);
+        let pending_request_bytes = pending_intent.request_json.clone();
+        commands.insert_pending(pending_intent).await.unwrap();
+
+        assert!(command_worker::process_next(&state).await.unwrap());
+        let pending_after = commands.get("cmd_legacy_pending").await.unwrap().unwrap();
+        assert_eq!(
+            pending_after.status, "done",
+            "legacy pending row failed to drain: {:?}",
+            pending_after.error_json
+        );
+        assert_eq!(pending_after.request_json, pending_request_bytes);
+
+        // 2. Seed legacy 5760ea0d recoverable claimed row (expired lease) with uncertainReceipt: true.
+        let report_claimed = "2".repeat(64);
+        let claimed_params =
+            legacy_request_for_report(&agent_id, &report_claimed, Some(json!(true)));
+        let claimed_intent =
+            new_peer_delivery_intent("cmd_legacy_claimed", &report_claimed, &claimed_params);
+        let claimed_request_bytes = claimed_intent.request_json.clone();
+        commands.insert_pending(claimed_intent).await.unwrap();
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE command_intents SET status = 'claimed', attempts = 1, claimed_at = 1, lease_until = 1 \
+                 WHERE command_id = 'cmd_legacy_claimed'",
+                (),
+            )
+            .await
+            .unwrap();
+
+        assert!(command_worker::process_next(&state).await.unwrap());
+        let claimed_after = commands.get("cmd_legacy_claimed").await.unwrap().unwrap();
+        assert_eq!(
+            claimed_after.status, "done",
+            "legacy recoverable claimed row failed to drain: {:?}",
+            claimed_after.error_json
+        );
+        assert_eq!(claimed_after.request_json, claimed_request_bytes);
+
+        let mut rows = state
+            .store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE from_name = ?1 AND to_agent_id = ?2",
+                libsql::params![SOURCE, agent_id.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            2
+        );
+        drop(rows);
+
+        // 3. Seed malformed legacy markers and extra field: durable drain MUST refuse all of them.
+        for (idx, (bad_marker, extra_key)) in [
+            (Some(json!(false)), false),
+            (Some(json!("true")), false),
+            (Some(json!(1)), false),
+            (Some(json!(null)), false),
+            (Some(json!(true)), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let report_bad = format!("{:064x}", 100 + idx);
+            let mut bad_params = legacy_request_for_report(&agent_id, &report_bad, bad_marker);
+            if extra_key {
+                let mut body: Value =
+                    serde_json::from_str(bad_params["body"].as_str().unwrap()).unwrap();
+                body["providerError"] = json!("must-reject");
+                bad_params["body"] = json!(body.to_string());
+            }
+            let cmd_id = format!("cmd_legacy_bad_{idx}");
+            commands
+                .insert_pending(new_peer_delivery_intent(&cmd_id, &report_bad, &bad_params))
+                .await
+                .unwrap();
+            assert!(command_worker::process_next(&state).await.unwrap());
+            let bad_after = commands.get(&cmd_id).await.unwrap().unwrap();
+            assert_eq!(
+                bad_after.status, "error",
+                "malformed legacy row {idx} must fail durable drain"
+            );
+        }
+
+        let mut rows = state
+            .store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE from_name = ?1",
+                libsql::params![SOURCE],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            2
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_replay_after_legacy_commit_and_origin_history_recovers_same_receipt() {
+    run_large_stack_async("peer_failure_upgrade_replay", async {
+        use nexus::daemon::{command_worker, daemon_ipc, AppState};
+        use nexus_common::{now, Config};
+        use nexus_contracts::{
+            DaemonIpcCall, DaemonIpcRequest, HarnessId, RegisterRequest,
+            DAEMON_IPC_PROTOCOL_VERSION,
+        };
+        use nexus_store::{repos::CommandIntents, repos::DaemonState, Store};
+        use std::{sync::Arc, time::Duration};
+
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &Config::default());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let registered = state
+            .identity
+            .register(RegisterRequest {
+                agent_id: None,
+                name: Some("sender".into()),
+                harness: HarnessId::new("test").unwrap(),
+                harness_session_id: "native-inert".into(),
+                project: "default".into(),
+                client_key: "ck_inert_replay".into(),
+                runtime_credential: None,
+                tier: Tier::Agent,
+                kind: Some(Kind::Agent),
+                locality: Locality::Local,
+                access: None,
+                role: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        let agent_id = registered.agent_id.unwrap().0;
+        let commands = CommandIntents::new(&state.store);
+
+        // (A) Seed legacy 5760ea0d committed notification (uncertainReceipt: true) whose ACK was lost.
+        let report_done = "a".repeat(64);
+        let legacy_done_params =
+            legacy_request_for_report(&agent_id, &report_done, Some(json!(true)));
+        let legacy_done_intent =
+            new_peer_delivery_intent("cmd_legacy_done_lost_ack", &report_done, &legacy_done_params);
+        let legacy_done_request_bytes = legacy_done_intent.request_json.clone();
+        commands.insert_pending(legacy_done_intent).await.unwrap();
+        assert!(command_worker::process_next(&state).await.unwrap());
+        let done_row = commands
+            .get("cmd_legacy_done_lost_ack")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_row.status, "done");
+        let original_result: Value =
+            serde_json::from_str(done_row.result_json.as_deref().unwrap()).unwrap();
+        let original_message_id = original_result["messageId"].as_str().unwrap().to_string();
+
+        // Commit canonical origin DM history row before the upgraded Gateway replays.
+        state
+            .store
+            .conn
+            .execute(
+                "INSERT INTO messages (message_id, from_name, kind, to_name, body, project, created_at, from_agent_id) \
+                 VALUES ('m-original', 'sender', 'dm', 'receiver@remote', 'origin dm', 'default', 1, ?1)",
+                libsql::params![agent_id.clone()],
+            )
+            .await
+            .unwrap();
+
+        // (B) Seed a not-yet-terminal legacy 5760ea0d recoverable claimed row before starting worker/IPC.
+        let report_claimed = "b".repeat(64);
+        let legacy_claimed_params =
+            legacy_request_for_report(&agent_id, &report_claimed, Some(json!(true)));
+        commands
+            .insert_pending(new_peer_delivery_intent(
+                "cmd_legacy_claimed_replay",
+                &report_claimed,
+                &legacy_claimed_params,
+            ))
+            .await
+            .unwrap();
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE command_intents SET status = 'claimed', attempts = 1, claimed_at = 1, lease_until = 1 \
+                 WHERE command_id = 'cmd_legacy_claimed_replay'",
+                (),
+            )
+            .await
+            .unwrap();
+
+        let worker = command_worker::spawn(state.clone());
+        let home = tempfile::tempdir().unwrap();
+        DaemonState::new(&state.store)
+            .set_boot_epoch("boot_peer_upgrade", now())
+            .await
+            .unwrap();
+        let handle =
+            daemon_ipc::spawn_daemon_ipc(state.clone(), "boot_peer_upgrade".into(), home.path())
+                .unwrap();
+
+        let make_caller = |report: &str| {
+            let id = format!("peer-delivery:lnk_test:{report}");
+            DaemonIpcCaller {
+                name: Some(SOURCE.into()),
+                project: "default".into(),
+                session_id: Some(id.clone()),
+                runtime_id: Some(id.clone()),
+                principal_id: Some(id),
+                agent_id: None,
+                client_key: None,
+                kind: Kind::Notification,
+                locality: Locality::Trusted,
+                tier: Tier::Agent,
+                access: Some("peer-delivery".into()),
+            }
+        };
+
+        // Replay completed lost-ACK row with upgraded 7-field body (no uncertainReceipt).
+        let upgraded_done_params = legacy_request_for_report(&agent_id, &report_done, None);
+        let response_done = daemon_ipc::call_daemon_ipc(
+            home.path(),
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: "req_upgrade_done".into(),
+                caller: Some(make_caller(&report_done)),
+                call: DaemonIpcCall::Command {
+                    command_id: "cmd_upgrade_done_replay".into(),
+                    kind: command_kinds::notification::SEND.into(),
+                    params: upgraded_done_params.clone(),
+                    idempotency_key: Some(format!("peer-delivery:{report_done}")),
+                },
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(response_done.error.is_none(), "{:?}", response_done.error);
+        assert_eq!(response_done.result.unwrap()["messageId"], original_message_id);
+        let persisted_done = commands
+            .get("cmd_legacy_done_lost_ack")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted_done.request_json, legacy_done_request_bytes);
+
+        // Replay not-yet-terminal claimed row with upgraded 7-field body.
+        let upgraded_claimed_params = legacy_request_for_report(&agent_id, &report_claimed, None);
+        let response_claimed = daemon_ipc::call_daemon_ipc(
+            home.path(),
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: "req_upgrade_claimed".into(),
+                caller: Some(make_caller(&report_claimed)),
+                call: DaemonIpcCall::Command {
+                    command_id: "cmd_upgrade_claimed_replay".into(),
+                    kind: command_kinds::notification::SEND.into(),
+                    params: upgraded_claimed_params,
+                    idempotency_key: Some(format!("peer-delivery:{report_claimed}")),
+                },
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(
+            response_claimed.error.is_none(),
+            "{:?}",
+            response_claimed.error
+        );
+        let claimed_message_id = response_claimed.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!claimed_message_id.is_empty());
+
+        // Conflicting replay against legacy done row MUST fail closed.
+        let mut mutated_done_params = upgraded_done_params;
+        let mut body: Value =
+            serde_json::from_str(mutated_done_params["body"].as_str().unwrap()).unwrap();
+        body["remoteMessageId"] = json!("m-remote-tampered");
+        mutated_done_params["body"] = json!(body.to_string());
+        let conflict_resp = daemon_ipc::call_daemon_ipc(
+            home.path(),
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: "req_conflict".into(),
+                caller: Some(make_caller(&report_done)),
+                call: DaemonIpcCall::Command {
+                    command_id: "cmd_conflict_replay".into(),
+                    kind: command_kinds::notification::SEND.into(),
+                    params: mutated_done_params,
+                    idempotency_key: Some(format!("peer-delivery:{report_done}")),
+                },
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(conflict_resp.error.is_some());
+
+        // New IPC submission carrying uncertainReceipt: true MUST be refused at ingress.
+        let report_new = "c".repeat(64);
+        let new_with_legacy_marker =
+            legacy_request_for_report(&agent_id, &report_new, Some(json!(true)));
+        let refused_new = daemon_ipc::call_daemon_ipc(
+            home.path(),
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: "req_refused_legacy_ingress".into(),
+                caller: Some(make_caller(&report_new)),
+                call: DaemonIpcCall::Command {
+                    command_id: "cmd_refused_legacy_ingress".into(),
+                    kind: command_kinds::notification::SEND.into(),
+                    params: new_with_legacy_marker,
+                    idempotency_key: Some(format!("peer-delivery:{report_new}")),
+                },
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(refused_new.error.is_some());
+
+        let mut rows = state
+            .store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE from_name = ?1",
+                libsql::params![SOURCE],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            2
+        );
+        drop(rows);
+
+        let mut rows = state
+            .store
+            .conn
+            .query("SELECT COUNT(*) FROM command_intents", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            2
+        );
+        drop(rows);
+
+        command_worker::begin_shutdown(&state).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker).await;
+        handle.shutdown().await;
+    });
 }

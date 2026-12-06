@@ -2235,7 +2235,7 @@ fn is_gateway_peer_delivery_notification(row: &CommandIntentRow) -> bool {
         tier: Tier::Agent,
     };
     serde_json::from_str(&row.request_json).is_ok_and(|params| {
-        super::peer_delivery_failure::valid_request(
+        super::peer_delivery_failure::valid_durable_request(
             &row.kind,
             &caller,
             &params,
