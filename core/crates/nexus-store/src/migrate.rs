@@ -375,6 +375,9 @@ impl Store {
         if self.object_exists("table", "agents").await? {
             self.ensure_agent_metadata_revision_column().await?;
         }
+        if self.object_exists("table", "command_intents").await? {
+            self.ensure_command_intents_indexes().await?;
+        }
         self.normalize_legacy_harness_token().await?;
         self.ensure_ephemeral_stream_schema().await
     }
@@ -442,6 +445,28 @@ impl Store {
             self.conn
                 .execute(
                     "ALTER TABLE agents ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 0",
+                    (),
+                )
+                .await
+                .map_err(store_err)?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_command_intents_indexes(&self) -> Result<(), NexusError> {
+        self.conn
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_command_intents_kind_created
+                 ON command_intents(kind, created_at)",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        if self.object_exists("table", "command_intent_events").await? {
+            self.conn
+                .execute(
+                    "CREATE INDEX IF NOT EXISTS idx_command_intent_events_command_seq
+                     ON command_intent_events(command_id, seq, session_id)",
                     (),
                 )
                 .await

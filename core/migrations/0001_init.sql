@@ -317,6 +317,8 @@ CREATE TABLE IF NOT EXISTS command_intents (
 
 CREATE INDEX IF NOT EXISTS idx_command_intents_pending
   ON command_intents(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_command_intents_kind_created
+  ON command_intents(kind, created_at);
 CREATE INDEX IF NOT EXISTS idx_command_intents_lease
   ON command_intents(status, lease_until);
 CREATE INDEX IF NOT EXISTS idx_command_intents_terminal_completed
@@ -356,6 +358,8 @@ CREATE TABLE IF NOT EXISTS command_intent_events (
 );
 CREATE INDEX IF NOT EXISTS idx_command_intent_events_session_seq
   ON command_intent_events(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_command_intent_events_command_seq
+  ON command_intent_events(command_id, seq, session_id);
 
 -- Idempotency ledger for queue edits/cancels/reorders/redirects. The gateway writes this in the
 -- same transaction as the authoritative command_intents mutation so ack loss is replay-safe.

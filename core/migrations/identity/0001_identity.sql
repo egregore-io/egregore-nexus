@@ -54,6 +54,11 @@ CREATE INDEX IF NOT EXISTS idx_delivery_obligations_pending
   ON delivery_obligations(state, created_at)
   WHERE state NOT IN ('delivered', 'rejected');
 
+CREATE INDEX IF NOT EXISTS idx_command_intents_kind_created
+  ON command_intents(kind, created_at);
+CREATE INDEX IF NOT EXISTS idx_command_intent_events_command_seq
+  ON command_intent_events(command_id, seq, session_id);
+
 -- The pre-release single-store queue projection resolved targets through the mixed `sessions`
 -- table.
 -- Split daemon storage has no live-session table on disk, so resolve only through durable

@@ -1223,3 +1223,145 @@ async fn same_id_restart_adoption_and_respawn_fence_native_queued_with_started_a
     assert_eq!(boot2_persisted["delivered"], false);
     assert_eq!(boot2_persisted["receipt"], "native_queued");
 }
+
+#[tokio::test]
+async fn queue_entries_uses_index_without_scanning_history_and_preserves_order() {
+    let store = store().await;
+    store
+        .identity_conn()
+        .execute_batch(
+            "INSERT INTO agents (agent_id, project, name, tier, created_at) VALUES ('a_otto', 'default', 'otto', 'agent', 1);
+             INSERT INTO agent_runtimes (runtime_id, agent_id, harness, active, started_at) VALUES ('s_otto', 'a_otto', 'codex', 1, 1);",
+        )
+        .await
+        .unwrap();
+
+    let intents = CommandIntents::new(&store);
+    for i in 0..500 {
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at, completed_at)
+                 VALUES (?1, 'inbox.subscription_next', 'done', 'default', 'otto', '{}', ?2, ?2)",
+                libsql::params![format!("sub_{i}"), i],
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut done_prompt = prompt("cmd_done", 10);
+    done_prompt.request_json = serde_json::json!({
+        "agentId": "a_otto", "expectedSessionId": "s_otto", "text": "finished",
+        "clientMessageId": "cm_done"
+    })
+    .to_string();
+    intents.insert_pending(done_prompt).await.unwrap();
+    intents
+        .mark_done("cmd_done", r#"{"ok":true}"#, 20)
+        .await
+        .unwrap();
+
+    let mut claimed_prompt = prompt("cmd_claimed", 30);
+    claimed_prompt.request_json = serde_json::json!({
+        "agentId": "a_otto", "expectedSessionId": "s_otto", "text": "running",
+        "clientMessageId": "cm_claimed"
+    })
+    .to_string();
+    intents.insert_pending(claimed_prompt).await.unwrap();
+    let _ = intents
+        .claim_next_kind(35, 5_000, command_kinds::harness::PROMPT)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut pending_steer = prompt("cmd_pending", 40);
+    pending_steer.kind = command_kinds::harness::STEER.into();
+    pending_steer.request_json = serde_json::json!({
+        "agentId": "a_otto", "expectedSessionId": "s_otto", "text": "steer",
+        "clientMessageId": "cm_pending"
+    })
+    .to_string();
+    intents.insert_pending(pending_steer).await.unwrap();
+
+    let sql = "EXPLAIN QUERY PLAN SELECT command_id, kind, status, request_json, error_json, revision, created_at, \
+        claimed_at, started_at, completed_at, COALESCE((SELECT MAX(seq) \
+        FROM command_intent_events e WHERE e.command_id = command_intents.command_id), 0), \
+        (SELECT session_id FROM command_intent_events e WHERE e.command_id = command_intents.command_id ORDER BY seq LIMIT 1), result_json \
+        FROM command_intents WHERE kind IN (?1, ?2) \
+        AND (?8 IS NULL OR json_extract(request_json, '$.clientMessageId') = ?8) AND ( \
+          (?3 = 1 AND json_extract(request_json, '$.agentId') = ?4) OR \
+          (?3 = 0 AND json_extract(request_json, '$.agentId') IS NULL \
+             AND json_extract(request_json, '$.name') = ?5) OR \
+          (?6 = 1 AND command_id IN (SELECT command_id FROM command_intent_events \
+             WHERE session_id = ?7)) \
+        ) ORDER BY CASE WHEN status IN ('pending', 'claimed') THEN 0 ELSE 1 END, \
+        created_at ASC";
+
+    for (has_agent_id, agent_id, name, has_session_id, session_id, client_msg_id) in [
+        (1i64, "a_otto", "", 1i64, "s_otto", None),
+        (1i64, "a_otto", "", 0i64, "", None),
+        (0i64, "", "otto", 1i64, "s_otto", None),
+        (0i64, "", "otto", 0i64, "", None),
+        (1i64, "a_otto", "", 1i64, "s_otto", Some("cm_pending")),
+    ] {
+        let mut rows = store
+            .identity_conn()
+            .query(
+                sql,
+                libsql::params![
+                    command_kinds::harness::PROMPT,
+                    command_kinds::harness::STEER,
+                    has_agent_id,
+                    agent_id,
+                    name,
+                    has_session_id,
+                    session_id,
+                    client_msg_id
+                ],
+            )
+            .await
+            .unwrap();
+        let mut plan = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            plan.push(row.get::<String>(3).unwrap());
+        }
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("SEARCH command_intents USING INDEX idx_command_intents_kind_created")),
+            "expected idx_command_intents_kind_created in plan {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("SCAN command_intents")),
+            "unexpected SCAN command_intents in plan {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("SCAN e")),
+            "unexpected SCAN e in plan {plan:?}"
+        );
+    }
+
+    let queue = CommandQueue::new(&store);
+    let snap = queue
+        .snapshot_for_requester(
+            None,
+            Some(&AgentId("a_otto".into())),
+            Some("s_otto"),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    let ids: Vec<(&str, CommandQueueState, &str)> = snap
+        .commands
+        .iter()
+        .map(|c| (c.command_id.as_str(), c.state, c.mode.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("cmd_claimed", CommandQueueState::Claimed, "queue"),
+            ("cmd_pending", CommandQueueState::Queued, "redirect"),
+            ("cmd_done", CommandQueueState::Completed, "queue"),
+        ]
+    );
+}
