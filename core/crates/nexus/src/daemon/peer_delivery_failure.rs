@@ -75,14 +75,10 @@ pub fn valid_request(
         "attempt",
         "errorCode",
         "senderAgentId",
-        "uncertainReceipt",
     ];
     if !body
         .as_object()
         .is_some_and(|o| o.keys().all(|k| fields.contains(&k.as_str())))
-        || body
-            .get("uncertainReceipt")
-            .is_some_and(|value| !value.is_boolean())
         || body.get("reportId").and_then(Value::as_str) != Some(report)
         || ![
             "localMessageId",

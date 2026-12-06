@@ -235,12 +235,10 @@ export class PeerDeliveryFailureReporter {
         );
       }
     }
-    const uncertainReceipt = row.m_message_id == null;
     const body = JSON.stringify({
       reportId: report.reportId, localMessageId: String(row.local_message_id), remoteMessageId: report.remoteMessageId,
       failedRecipientAgentId: report.failedRecipientAgentId, attempt: report.attempt,
       errorCode: report.errorCode, ...(agentId ? { senderAgentId: agentId } : { operatorName: this.deps.localOperatorName() }),
-      ...(uncertainReceipt ? { uncertainReceipt: true } : {}),
     });
     if (!agentId) {
       // The local operator sink is disjoint from agent name resolution, just like inbound
