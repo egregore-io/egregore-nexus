@@ -63,12 +63,15 @@ export interface PeerSocket {
   close(code?: number, reason?: string): void;
   terminate(): void;
   on(event: "message", listener: (data: RawData) => void): this;
+  on(event: "pong", listener: (data: Buffer) => void): this;
   on(event: "close", listener: (code: number, reason: Buffer) => void): this;
   on(event: "error", listener: (error: Error) => void): this;
   once(event: "message", listener: (data: RawData) => void): this;
+  once(event: "pong", listener: (data: Buffer) => void): this;
   once(event: "close", listener: (code: number, reason: Buffer) => void): this;
   once(event: "error", listener: (error: Error) => void): this;
   removeListener(event: "message", listener: (data: RawData) => void): this;
+  removeListener(event: "pong", listener: (data: Buffer) => void): this;
   removeListener(event: "close", listener: (code: number, reason: Buffer) => void): this;
   removeListener(event: "error", listener: (error: Error) => void): this;
   emit(event: "message", data: RawData): boolean;
@@ -168,6 +171,7 @@ export class EncryptedPeerSocket implements PeerSocket {
   private flushScheduled = false;
 
   private readonly onWsMessage: (raw: RawData, isBinary: boolean) => void;
+  private readonly onWsPong: (data: Buffer) => void;
   private readonly onWsClose: (code: number, reason: Buffer) => void;
   private readonly onWsError: (error: Error) => void;
 
@@ -206,6 +210,11 @@ export class EncryptedPeerSocket implements PeerSocket {
     this.onWsMessage = (raw: RawData, isBinary: boolean) => {
       this.handleInboundRaw(raw, isBinary);
     };
+    this.onWsPong = (data: Buffer) => {
+      if (!this.closed && !this.closing) {
+        this.emitter.emit("pong", data);
+      }
+    };
     this.onWsClose = (code: number, reason: Buffer) => {
       this.closed = true;
       this.closing = true;
@@ -221,6 +230,7 @@ export class EncryptedPeerSocket implements PeerSocket {
     };
 
     ws.on("message", this.onWsMessage);
+    ws.on("pong", this.onWsPong);
     ws.on("close", this.onWsClose);
     ws.on("error", this.onWsError);
   }
@@ -299,6 +309,7 @@ export class EncryptedPeerSocket implements PeerSocket {
   }
 
   on(event: "message", listener: (data: RawData) => void): this;
+  on(event: "pong", listener: (data: Buffer) => void): this;
   on(event: "close", listener: (code: number, reason: Buffer) => void): this;
   on(event: "error", listener: (error: Error) => void): this;
   on(event: string, listener: (...args: any[]) => void): this {
@@ -310,6 +321,7 @@ export class EncryptedPeerSocket implements PeerSocket {
   }
 
   once(event: "message", listener: (data: RawData) => void): this;
+  once(event: "pong", listener: (data: Buffer) => void): this;
   once(event: "close", listener: (code: number, reason: Buffer) => void): this;
   once(event: "error", listener: (error: Error) => void): this;
   once(event: string, listener: (...args: any[]) => void): this {
@@ -321,6 +333,7 @@ export class EncryptedPeerSocket implements PeerSocket {
   }
 
   removeListener(event: "message", listener: (data: RawData) => void): this;
+  removeListener(event: "pong", listener: (data: Buffer) => void): this;
   removeListener(event: "close", listener: (code: number, reason: Buffer) => void): this;
   removeListener(event: "error", listener: (error: Error) => void): this;
   removeListener(event: string, listener: (...args: any[]) => void): this {
@@ -458,6 +471,7 @@ export class EncryptedPeerSocket implements PeerSocket {
 
   private detachWsListeners(): void {
     this.ws.removeListener("message", this.onWsMessage);
+    this.ws.removeListener("pong", this.onWsPong);
     this.ws.removeListener("close", this.onWsClose);
     this.ws.removeListener("error", this.onWsError);
   }

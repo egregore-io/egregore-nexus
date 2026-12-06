@@ -37,6 +37,7 @@ import {
   getPeerLinkByRemoteNodeId,
   getPeerSharedThread,
   insertPeerLink,
+  markAllPeerLinksDisconnected,
   pinPeerRemoteNodeId,
   replacePeerRemoteAgents,
   setPeerLinkStatus,
@@ -364,7 +365,10 @@ describe("T-1040 opt-in peer lifecycle trace", () => {
       const host = await hostWithStoredLink({ now: () => now, pingIntervalMs: 250 });
       await (await open(host)).hello();
       now += 2_000;
-      await waitFor(() => !host.manager.isPeerConnected(peerLabel));
+      await waitFor(() =>
+        !host.manager.isPeerConnected(peerLabel) &&
+        stderr.mock.calls.some(([line]) => String(line).includes('"nexus.peer.close"')),
+      );
       const trace = stderr.mock.calls.map(([line]) => String(line))
         .filter(line => line.includes('"event":"nexus.peer.')).map(line => JSON.parse(line));
       expect(trace.map(event => event.event)).toEqual([
@@ -849,7 +853,7 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     }
   });
 
-  it("defaults pingIntervalMs to 5_000 and terminates silent peers within ~15s (3 ticks) while publishing all presence/link keys", async () => {
+  it("defaults pingIntervalMs to 10_000 and heartbeatIdleTimeoutMs to 35_000 (tolerating >11s stalls) while publishing all presence/link keys", async () => {
     const folder = await mkdtemp(join(tmpdir(), "nexus-peer-heartbeat-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
     const bus = new GatewayChangeBus();
@@ -861,7 +865,8 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       changeBus: bus,
       now: () => fakeNow,
     });
-    expect(manager.pingIntervalMs).toBe(5_000);
+    expect(manager.pingIntervalMs).toBe(10_000);
+    expect(manager.heartbeatIdleTimeoutMs).toBe(35_000);
 
     const wss = new WebSocketServer({ noServer: true });
     const server = createServer((_req, res) => {
@@ -944,18 +949,18 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         peerLinks: bus.revision("peer-links"),
       };
 
-      // Tick 1 (5s) and Tick 2 (10s): within 11s threshold -> link remains online.
-      fakeNow += 5_000;
-      await vi.advanceTimersByTimeAsync(5_000);
-      fakeNow += 5_000;
-      await vi.advanceTimersByTimeAsync(5_000);
+      // Ticks 1-3 (10s, 20s, 30s): tolerates transient >11s stalls up to 35_000ms.
+      for (let i = 0; i < 3; i++) {
+        fakeNow += 10_000;
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
       expect(
         (await canonicalMembers(db)).find((m) => m.name === "claude@box2")?.presence,
       ).toBe("online");
 
-      // Tick 3 (15s > 5_000 * 2 + 1_000 = 11_000ms): socket terminates and marks unreachable.
-      fakeNow += 5_000;
-      await vi.advanceTimersByTimeAsync(5_000);
+      // Tick 4 (40s > 10_000 * 3 + 5_000 = 35_000ms): socket terminates and marks unreachable.
+      fakeNow += 10_000;
+      await vi.advanceTimersByTimeAsync(10_000);
       await waitFor(async () => {
         const members = await canonicalMembers(db);
         return members.some((m) => m.name === "claude@box2" && m.presence === "unreachable");
@@ -1766,5 +1771,213 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
         wireNodeName: "earl",
       },
     });
+  });
+
+  it("fences outbound dials against an already-open socket and cancels pending dials on attach", async () => {
+    let fakeNow = 5_000_000;
+    const host = await createNode("fence-host", { now: () => fakeNow });
+    const guest = await createNode("fence-guest", { now: () => fakeNow });
+    const { token } = await host.manager.createInboundLink(guest.name, undefined, "owner");
+    await guest.manager.addOutboundLink(host.name, host.url, token, "owner");
+    await waitFor(() => guest.manager.isPeerConnected(host.name));
+
+    const mgr = guest.manager as unknown as {
+      active: Map<string, { ws: WebSocket; generation: number }>;
+      outboundTargets: Map<string, unknown>;
+      dialOwners: Map<string, { generation: number; ws: WebSocket }>;
+      reconnectTimers: Map<string, ReturnType<typeof setTimeout>>;
+      dialOutbound: (target: unknown) => void;
+      scheduleReconnect: (node: string, generation: number) => void;
+    };
+    const originalConn = mgr.active.get(host.name);
+    expect(originalConn).toBeTruthy();
+
+    // Calling dialOutbound or scheduleReconnect while OPEN at current generation must be a no-op.
+    const target = mgr.outboundTargets.get(host.name);
+    mgr.dialOutbound(target);
+    mgr.scheduleReconnect(host.name, originalConn!.generation);
+    expect(mgr.dialOwners.size).toBe(0);
+    expect(mgr.reconnectTimers.size).toBe(0);
+    expect(mgr.active.get(host.name)).toBe(originalConn);
+
+    // An attachConnection must cancel any pending reconnect timer and unattached dialOwner.
+    const staleWs = { readyState: WebSocket.CONNECTING, close: vi.fn(), terminate: vi.fn(), on: vi.fn(), once: vi.fn(), removeListener: vi.fn() } as unknown as WebSocket;
+    mgr.dialOwners.set("manual-peer", { generation: 1, ws: staleWs });
+    const fakeTimer = setTimeout(() => undefined, 60_000);
+    mgr.reconnectTimers.set("manual-peer", fakeTimer);
+    (guest.manager as unknown as { linkGenerations: Map<string, number> }).linkGenerations.set("manual-peer", 1);
+    const replacementWs = new WebSocket(resolvePeerWsUrl(host.url), {
+      headers: { authorization: `Bearer ${token}`, "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION) },
+    });
+    await new Promise<void>((resolve) => replacementWs.once("open", () => resolve()));
+    (guest.manager as unknown as {
+      attachConnection: (...args: unknown[]) => void;
+    }).attachConnection("manual-peer", 1, "owner", "approved", replacementWs, "inbound");
+    expect(mgr.dialOwners.has("manual-peer")).toBe(false);
+    expect(mgr.reconnectTimers.has("manual-peer")).toBe(false);
+    expect((staleWs.close as unknown as ReturnType<typeof vi.fn>)).toHaveBeenCalled();
+    replacementWs.terminate();
+  });
+
+  it("records last_disconnected_at on attach replacement and does not freeze stale disconnect timestamps across reconnects", async () => {
+    let fakeNow = 10_000;
+    const peerName = "peer-disconnect-ts";
+    const remoteUuid = "b315b98b-8ba2-4aba-952b-e824183758c8";
+    const token = "fixture-disconnect-secret-1234";
+    const host = await createNode("disconnect-host", { now: () => fakeNow, pingIntervalMs: 5_000 });
+    await insertPeerLink(host.db, {
+      node: peerName, wireNodeName: peerName, remoteNodeId: remoteUuid,
+      direction: "inbound", mode: "owner", token,
+    });
+    const openPeer = async () => {
+      const socket = new WebSocket(resolvePeerWsUrl(host.url), {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
+          "x-nexus-peer-node": peerName,
+          "x-nexus-peer-node-id": remoteUuid,
+        },
+      });
+      await new Promise<void>((resolve, reject) => {
+        socket.once("open", resolve);
+        socket.once("error", reject);
+      });
+      let welcomed = false;
+      socket.on("message", (raw) => {
+        if (JSON.parse(raw.toString()).t === "peer.welcome") welcomed = true;
+      });
+      return {
+        socket,
+        async hello() {
+          socket.send(JSON.stringify({
+            t: "peer.hello", node: peerName, nodeId: remoteUuid,
+            version: PEER_PROTOCOL_VERSION, linkProtocolVersion: LINK_PROTOCOL_VERSION,
+            ownerName: "earl", capabilities: [],
+          }));
+          await waitFor(() => welcomed);
+        },
+      };
+    };
+
+    const first = await openPeer();
+    try {
+      await first.hello();
+      await waitFor(async () => (await getPeerLink(host.db, peerName))?.status === "connected");
+      expect((await getPeerLink(host.db, peerName))?.lastConnectedAt).toBe(10_000);
+
+      // Replace active socket at t=20_000 without overwriting the successor's connected status.
+      fakeNow = 20_000;
+      const second = await openPeer();
+      try {
+        fakeNow = 20_500;
+        await second.hello();
+        await waitFor(async () => {
+          const row = await getPeerLink(host.db, peerName);
+          return row?.status === "connected" && row.lastConnectedAt === 20_500 && row.lastDisconnectedAt === 20_000;
+        });
+
+        // Startup/shutdown markAllPeerLinksDisconnected must advance last_disconnected_at when connected > last_disconnected_at.
+        await markAllPeerLinksDisconnected(host.db, 30_000);
+        const afterStop = await getPeerLink(host.db, peerName);
+        expect(afterStop?.status).toBe("disconnected");
+        expect(afterStop?.lastDisconnectedAt).toBe(30_000);
+
+        // Subsequent call while already disconnected (30_000 > 20_500) must not overwrite 30_000 unless reconnected.
+        await setPeerLinkStatus(host.db, peerName, "connecting", { now: 31_000 });
+        await markAllPeerLinksDisconnected(host.db, 35_000);
+        const afterConnectingStop = await getPeerLink(host.db, peerName);
+        expect(afterConnectingStop?.lastDisconnectedAt).toBe(30_000);
+      } finally {
+        second.socket.terminate();
+      }
+    } finally {
+      first.socket.terminate();
+    }
+  });
+
+  it("emits default-on structured info lifecycle logs for close, replace, and heartbeat_timeout and updates activity on WS pong", async () => {
+    vi.unstubAllEnvs();
+    const infoLogs: Array<Record<string, unknown>> = [];
+    const infoSpy = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      const line = String(args[0] ?? "");
+      if (line.startsWith("[gateway:peer] ")) {
+        infoLogs.push(JSON.parse(line.slice("[gateway:peer] ".length)) as Record<string, unknown>);
+      }
+    });
+    const peerName = "peer-info-logs";
+    const remoteUuid = "c315b98b-8ba2-4aba-952b-e824183758c8";
+    const token = "fixture-info-log-secret-1234";
+    const sockets: WebSocket[] = [];
+    try {
+      let fakeNow = 50_000;
+      const host = await createNode("info-log-host", { now: () => fakeNow, pingIntervalMs: 250 });
+      await insertPeerLink(host.db, {
+        node: peerName, wireNodeName: peerName, remoteNodeId: remoteUuid,
+        direction: "inbound", mode: "owner", token,
+      });
+      const openPeer = async () => {
+        const socket = new WebSocket(resolvePeerWsUrl(host.url), {
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
+            "x-nexus-peer-node": peerName,
+            "x-nexus-peer-node-id": remoteUuid,
+          },
+        });
+        sockets.push(socket);
+        await new Promise<void>((resolve, reject) => {
+          socket.once("open", resolve);
+          socket.once("error", reject);
+        });
+        let welcomed = false;
+        socket.on("message", (raw) => {
+          if (JSON.parse(raw.toString()).t === "peer.welcome") welcomed = true;
+        });
+        socket.send(JSON.stringify({
+          t: "peer.hello", node: peerName, nodeId: remoteUuid,
+          version: PEER_PROTOCOL_VERSION, linkProtocolVersion: LINK_PROTOCOL_VERSION,
+          ownerName: "earl", capabilities: [],
+        }));
+        await waitFor(() => welcomed);
+      };
+
+      await openPeer();
+
+      // WebSocket pong refreshes lastActivityAt so heartbeat does not time out prematurely.
+      fakeNow += 600;
+      const hostActive = (host.manager as unknown as {
+        active: Map<string, { ws: WebSocket; lastActivityAt: number }>;
+      }).active.get(peerName)!;
+      hostActive.ws.emit("pong", Buffer.alloc(0));
+      expect(hostActive.lastActivityAt).toBe(50_600);
+
+      // Replace first connection -> emits peer.connection.replaced and peer.connection.closed.
+      fakeNow += 100;
+      await openPeer();
+      await waitFor(() =>
+        infoLogs.some((e) => e.event === "peer.connection.replaced") &&
+        infoLogs.some((e) => e.event === "peer.connection.closed" && e.localCloseCause === "manager_replacement"),
+      );
+      const replacedEvent = infoLogs.find((e) => e.event === "peer.connection.replaced")!;
+      expect(replacedEvent).toMatchObject({
+        level: "info",
+        node: peerName,
+        generation: 1,
+        direction: "inbound",
+        localCloseCause: "manager_replacement",
+        inFlightRpcs: 0,
+      });
+      expect(typeof replacedEvent.linkId).toBe("string");
+
+      // Advance past heartbeatIdleTimeoutMs (250 * 3 + 125 = 875ms) -> emits peer.connection.heartbeat_timeout + closed.
+      fakeNow += 2_000;
+      await waitFor(() =>
+        infoLogs.some((e) => e.event === "peer.connection.heartbeat_timeout") &&
+        infoLogs.some((e) => e.event === "peer.connection.closed" && e.localCloseCause === "heartbeat_timeout"),
+      );
+    } finally {
+      for (const s of sockets) s.terminate();
+      infoSpy.mockRestore();
+    }
   });
 });

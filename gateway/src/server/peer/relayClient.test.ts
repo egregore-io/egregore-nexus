@@ -986,16 +986,16 @@ describe("Peer relay client + E2E integration", () => {
         ),
       );
 
-      // Tick 1 (5s) and Tick 2 (10s): within 11s cutoff (5_000 * 2 + 1_000), still online.
-      fakeNow += 5_000;
-      await vi.advanceTimersByTimeAsync(5_000);
-      fakeNow += 5_000;
-      await vi.advanceTimersByTimeAsync(5_000);
+      // Ticks 1-3 (5s, 10s, 15s): within 17.5s cutoff (5_000 * 3 + 2_500), still online.
+      for (let i = 0; i < 3; i += 1) {
+        fakeNow += 5_000;
+        await vi.advanceTimersByTimeAsync(5_000);
+      }
       expect(
         (await canonicalMembers(milan.db)).find((m) => m.name === "claude@earl")?.presence,
       ).toBe("online");
 
-      // Tick 3 (15s > 11s): encrypted heartbeat cutoff terminates socket and marks unreachable.
+      // Tick 4 (20s > 17.5s): encrypted heartbeat cutoff terminates socket and marks unreachable.
       fakeNow += 5_000;
       await vi.advanceTimersByTimeAsync(5_000);
       await waitFor(async () =>

@@ -1,12 +1,22 @@
 // @vitest-environment node
+import { createServer } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
+import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PeerLinkError, type PeerLinkManager } from "./manager";
+import { GatewayChangeBus } from "@server/store/changeBus";
+import { createGatewayStore } from "@server/store/client";
+import { PeerLinkError, PeerLinkManager } from "./manager";
+import { LINK_PROTOCOL_VERSION, PEER_PROTOCOL_VERSION } from "./protocol";
 import { sendDmWithReceiptRecovery } from "./dmReceiptRecovery";
 
 describe("durable DM receipt recovery", () => {
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
-  function fixture() {
+  function fixture(recoveryTimeoutMs = 5_000) {
     const call = vi.fn<PeerLinkManager["callRpcForGeneration"]>();
     const ready = vi.fn<PeerLinkManager["waitForPeerReady"]>().mockResolvedValue(true);
     const current = vi.fn(async () => {});
@@ -15,7 +25,7 @@ describe("durable DM receipt recovery", () => {
       async callRpcForGeneration<T>(...args: Parameters<PeerLinkManager["callRpcForGeneration"]>): Promise<T> {
         return await call(...args) as T;
       }, waitForPeerReady: ready },
-      node: "peer", generation: 7, deliveryId: "original", params, assertCurrentLink: current });
+      node: "peer", generation: 7, deliveryId: "original", params, assertCurrentLink: current, recoveryTimeoutMs });
     return { call, ready, current, params, send };
   }
 
@@ -126,5 +136,105 @@ describe("durable DM receipt recovery", () => {
     expect(settled).toBe(true);
     expect(await outcome).toMatchObject({ code: "peer_delivery_uncertain" });
     expect(f.call).toHaveBeenCalledTimes(1);
+  });
+
+  it("detects and recycles a half-open stalled socket on peer_timeout without burning recovery on the dead socket, while preserving live sockets", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "dm-stalled-recovery-"));
+    const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    const bus = new GatewayChangeBus();
+    let fakeNow = 1_000_000;
+    const manager = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "desk",
+      machineIdReader: () => `machine-${folder}`,
+      changeBus: bus,
+      reconnectInitialMs: 50,
+      reconnectMaxMs: 100,
+      pingIntervalMs: 500,
+      now: () => fakeNow,
+    });
+
+    const wss = new WebSocketServer({ noServer: true });
+    const server = createServer((_req, res) => { res.statusCode = 404; res.end(); });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const remoteNodeId = "d315b98b-8ba2-4aba-952b-e824183758c8";
+    let connCount = 0;
+    const sockets = new Set<WebSocket>();
+    wss.on("connection", (ws) => {
+      sockets.add(ws);
+      const connIndex = ++connCount;
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(String(raw)) as { t?: string; id?: string; method?: string; ts?: number };
+        if (frame.t === "peer.hello") {
+          ws.send(JSON.stringify({
+            t: "peer.welcome",
+            version: PEER_PROTOCOL_VERSION,
+            linkProtocolVersion: LINK_PROTOCOL_VERSION,
+            node: "box2",
+            nodeId: remoteNodeId,
+            ownerName: "earl",
+            fingerprint: "fp-box2",
+            approvalState: "approved",
+            capabilities: ["roster", "bus"],
+          }));
+        } else if (frame.t === "peer.ping") {
+          // Connection 1 simulates a half-open blackholed socket (ignores pings and RPCs);
+          // Connection 2 is healthy and answers pings.
+          if (connIndex >= 2) {
+            ws.send(JSON.stringify({ t: "peer.pong", ts: frame.ts }));
+          }
+        } else if (frame.t === "rpc.request" && frame.method === "bus.dm.send") {
+          if (connIndex >= 2) {
+            ws.send(JSON.stringify({
+              t: "rpc.response",
+              id: frame.id,
+              ok: true,
+              result: { ok: true, messageId: "m_remote_recovered" },
+            }));
+          }
+        }
+      });
+    });
+
+    try {
+      await manager.start();
+      await manager.addOutboundLink("box2", `http://127.0.0.1:${port}`, "nxlink_stalled_recovery_123456", "owner", {
+        expectedRemoteNodeId: remoteNodeId,
+      });
+      await vi.waitFor(() => expect(manager.isPeerConnected("box2")).toBe(true));
+
+      // Advance fake clock past pingIntervalMs so socket 1 appears stale when initial RPC times out.
+      fakeNow += 1_500;
+      const result = await sendDmWithReceiptRecovery<{ ok: boolean; messageId: string }>({
+        manager,
+        node: "box2",
+        generation: 1,
+        deliveryId: "dm_stalled_1",
+        params: { deliveryId: "dm_stalled_1", toAgentId: "a_box2_claude", body: "hello" },
+        assertCurrentLink: async () => {},
+        initialTimeoutMs: 250,
+        recoveryTimeoutMs: 6_000,
+      });
+      expect(result).toEqual({ ok: true, messageId: "m_remote_recovered" });
+      expect(connCount).toBe(2);
+
+      // On the now-healthy connection 2, even if lastActivityAt is stale, a live peer answering
+      // peer.ping must NOT be recycled.
+      fakeNow += 1_500;
+      const healthy = await manager.ensurePeerHealthyOrRecover("box2", 1, 3_000, { forceProbe: true });
+      expect(healthy).toBe(true);
+      expect(connCount).toBe(2);
+    } finally {
+      for (const s of sockets) s.terminate();
+      await manager.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    }
   });
 });
