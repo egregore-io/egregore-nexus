@@ -324,6 +324,9 @@ CREATE INDEX IF NOT EXISTS idx_command_intents_lease
 CREATE INDEX IF NOT EXISTS idx_command_intents_terminal_completed
   ON command_intents(status, completed_at)
   WHERE status IN ('done', 'error', 'cancelled') AND completed_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_command_intents_kind_completed_terminal
+  ON command_intents(kind, completed_at)
+  WHERE status IN ('done', 'error', 'cancelled') AND completed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_command_intents_harness_claim_agent
   ON command_intents(kind, status, json_extract(request_json, '$.agentId'), created_at)
   WHERE kind IN ('harness.prompt', 'harness.warm', 'harness.compact')

@@ -2527,3 +2527,137 @@ async fn delegated_peer_thread_and_prompt_crash_recovery_survive_link_rename_wit
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn reap_terminal_subscription_next_is_bounded_indexed_and_preserves_active_and_other_kinds() {
+    let store = migrated().await;
+    let repo = CommandIntents::new(&store);
+
+    let insert_row = |id: &str, kind: &str, status: &str, completed_at: Option<i64>| {
+        let store = &store;
+        let id = id.to_string();
+        let kind = kind.to_string();
+        let status = status.to_string();
+        async move {
+            store
+                .identity_conn()
+                .execute(
+                    "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at, completed_at)
+                     VALUES (?1, ?2, ?3, 'default', 'ada', '{}', 1, ?4)",
+                    libsql::params![id, kind, status, completed_at],
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    for i in 0..5 {
+        let status = match i % 3 {
+            0 => "done",
+            1 => "error",
+            _ => "cancelled",
+        };
+        insert_row(
+            &format!("sub_old_{i}"),
+            nexus_store::command_kinds::inbox::SUBSCRIPTION_NEXT,
+            status,
+            Some(100 + i),
+        )
+        .await;
+    }
+    insert_row(
+        "sub_fresh_done",
+        nexus_store::command_kinds::inbox::SUBSCRIPTION_NEXT,
+        "done",
+        Some(500),
+    )
+    .await;
+    insert_row(
+        "sub_pending",
+        nexus_store::command_kinds::inbox::SUBSCRIPTION_NEXT,
+        "pending",
+        None,
+    )
+    .await;
+    insert_row(
+        "sub_claimed",
+        nexus_store::command_kinds::inbox::SUBSCRIPTION_NEXT,
+        "claimed",
+        None,
+    )
+    .await;
+    insert_row(
+        "prompt_old_done",
+        nexus_store::command_kinds::harness::PROMPT,
+        "done",
+        Some(100),
+    )
+    .await;
+    insert_row(
+        "post_old_done",
+        nexus_store::command_kinds::message_post::SEND,
+        "done",
+        Some(100),
+    )
+    .await;
+
+    {
+        let mut plan_rows = store
+            .identity_conn()
+            .query(
+                "EXPLAIN QUERY PLAN DELETE FROM command_intents \
+                 WHERE command_id IN ( \
+                   SELECT command_id FROM command_intents \
+                   WHERE kind = ?1 \
+                     AND status IN ('done', 'error', 'cancelled') \
+                     AND completed_at IS NOT NULL \
+                     AND completed_at <= ?2 \
+                   ORDER BY completed_at ASC \
+                   LIMIT ?3 \
+                 )",
+                libsql::params![
+                    nexus_store::command_kinds::inbox::SUBSCRIPTION_NEXT,
+                    200i64,
+                    3i64
+                ],
+            )
+            .await
+            .unwrap();
+        let mut plan = Vec::new();
+        while let Some(row) = plan_rows.next().await.unwrap() {
+            plan.push(row.get::<String>(3).unwrap());
+        }
+        assert!(
+            plan.iter().any(|d| d.contains("idx_command_intents_kind_completed_terminal")),
+            "expected idx_command_intents_kind_completed_terminal in plan {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("SCAN command_intents")),
+            "unexpected SCAN command_intents in plan {plan:?}"
+        );
+    }
+
+    let first_batch = repo
+        .reap_terminal_subscription_next_older_than(200, 3)
+        .await
+        .unwrap();
+    assert_eq!(first_batch, 3);
+
+    let second_batch = repo
+        .reap_terminal_subscription_next_older_than(200, 3)
+        .await
+        .unwrap();
+    assert_eq!(second_batch, 2);
+
+    let third_batch = repo
+        .reap_terminal_subscription_next_older_than(200, 3)
+        .await
+        .unwrap();
+    assert_eq!(third_batch, 0);
+
+    assert!(repo.get("sub_fresh_done").await.unwrap().is_some());
+    assert!(repo.get("sub_pending").await.unwrap().is_some());
+    assert!(repo.get("sub_claimed").await.unwrap().is_some());
+    assert!(repo.get("prompt_old_done").await.unwrap().is_some());
+    assert!(repo.get("post_old_done").await.unwrap().is_some());
+}

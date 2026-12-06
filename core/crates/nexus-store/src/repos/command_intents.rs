@@ -1748,6 +1748,60 @@ impl<'a> CommandIntents<'a> {
         tx.commit().await?;
         Ok(reaped)
     }
+
+    /// Delete terminal `inbox.subscription_next` rows older than `cutoff_timestamp`, bounded to at
+    /// most `limit` rows per sweep so maintenance never stalls the identity write lane.
+    pub async fn reap_terminal_subscription_next_older_than(
+        &self,
+        cutoff_timestamp: i64,
+        limit: i64,
+    ) -> Result<u64, NexusError> {
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let tx = self
+            .store
+            .begin_identity_write_txn("command_intents_reap_subscription_next")
+            .await?;
+        tx.execute(
+            "DELETE FROM command_intent_events WHERE command_id IN ( \
+               SELECT command_id FROM command_intents \
+               WHERE kind = ?1 \
+                 AND status IN ('done', 'error', 'cancelled') \
+                 AND completed_at IS NOT NULL \
+                 AND completed_at <= ?2 \
+               ORDER BY completed_at ASC \
+               LIMIT ?3 \
+             )",
+            params![
+                crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
+                cutoff_timestamp,
+                limit
+            ],
+        )
+        .await?;
+        let reaped = tx
+            .execute(
+                "DELETE FROM command_intents \
+                 WHERE command_id IN ( \
+                   SELECT command_id FROM command_intents \
+                   WHERE kind = ?1 \
+                     AND status IN ('done', 'error', 'cancelled') \
+                     AND completed_at IS NOT NULL \
+                     AND completed_at <= ?2 \
+                   ORDER BY completed_at ASC \
+                   LIMIT ?3 \
+                 )",
+                params![
+                    crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
+                    cutoff_timestamp,
+                    limit
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(reaped)
+    }
 }
 
 enum ClaimFilter<'a> {

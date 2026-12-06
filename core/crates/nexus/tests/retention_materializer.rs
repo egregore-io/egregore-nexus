@@ -44,6 +44,7 @@ fn policy_with_materializer_window(window_ms: i64) -> OperationalRetentionPolicy
         materializer_retention_ms: window_ms,
         delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
         delivery_sweep_interval_ms: 60_000,
+        subscription_next_retention_ms: 0,
     }
 }
 

@@ -462,6 +462,15 @@ impl Store {
             )
             .await
             .map_err(store_err)?;
+        self.conn
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_command_intents_kind_completed_terminal
+                 ON command_intents(kind, completed_at)
+                 WHERE status IN ('done', 'error', 'cancelled') AND completed_at IS NOT NULL",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
         if self.object_exists("table", "command_intent_events").await? {
             self.conn
                 .execute(

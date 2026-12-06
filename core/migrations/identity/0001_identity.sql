@@ -56,6 +56,9 @@ CREATE INDEX IF NOT EXISTS idx_delivery_obligations_pending
 
 CREATE INDEX IF NOT EXISTS idx_command_intents_kind_created
   ON command_intents(kind, created_at);
+CREATE INDEX IF NOT EXISTS idx_command_intents_kind_completed_terminal
+  ON command_intents(kind, completed_at)
+  WHERE status IN ('done', 'error', 'cancelled') AND completed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_command_intent_events_command_seq
   ON command_intent_events(command_id, seq, session_id);
 

@@ -24,6 +24,12 @@ use crate::daemon::app::AppState;
 
 const DEFAULT_REAP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
 const DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS: i64 = 60 * 1_000;
+/// Default retention window for terminal `inbox.subscription_next` rows (10 minutes).
+/// Long-poll subscription ticks dominate `command_intents` volume; reaping them on a short
+/// bounded sweep prevents table bloat while keeping general 24h command history intact.
+pub const DEFAULT_SUBSCRIPTION_NEXT_RETENTION_MS: i64 = 10 * 60 * 1_000;
+const SUBSCRIPTION_NEXT_REAP_INTERVAL_MS: i64 = 60 * 1_000;
+const SUBSCRIPTION_NEXT_REAP_BATCH_LIMIT: i64 = 500;
 const MB: i64 = 1_024 * 1_024;
 /// Default materialized `/agent` transcript retention: 48 hours. An unbounded backlog can grow
 /// rapidly, and the resulting
@@ -39,6 +45,7 @@ pub(crate) struct RetentionPolicyState {
     last_reap_at_ms: i64,
     last_delivery_timeout_at_ms: i64,
     last_memory_trim_at_ms: i64,
+    last_subscription_next_reap_at_ms: i64,
     was_over_size_threshold: bool,
 }
 
@@ -62,6 +69,10 @@ pub struct OperationalRetentionPolicy {
     /// Cadence of the delivery-timeout sweep (`NEXUS_DELIVERY_SWEEP_INTERVAL_MS`).
     /// Defaults to 60s; same fallback rules as the TTL. Gate-only knob.
     pub delivery_sweep_interval_ms: i64,
+    /// Retention window for terminal `inbox.subscription_next` rows
+    /// (`NEXUS_SUBSCRIPTION_NEXT_RETENTION_MS`). Defaults to
+    /// [`DEFAULT_SUBSCRIPTION_NEXT_RETENTION_MS`] (10 min); `<= 0` disables.
+    pub subscription_next_retention_ms: i64,
 }
 
 /// Parse an env-provided millisecond knob: positive integers win, anything else
@@ -82,10 +93,19 @@ pub fn materializer_retention_from_env(raw: Option<&str>) -> i64 {
     }
 }
 
+/// Resolve `NEXUS_SUBSCRIPTION_NEXT_RETENTION_MS`: unset/junk → 10 min default; `<= 0` disables.
+pub fn subscription_next_retention_from_env(raw: Option<&str>) -> i64 {
+    match raw.map(str::trim).and_then(|v| v.parse::<i64>().ok()) {
+        Some(ms) => ms,
+        None => DEFAULT_SUBSCRIPTION_NEXT_RETENTION_MS,
+    }
+}
+
 /// Counts from one operational retention sweep.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionSweep {
     pub command_intents: u64,
+    pub subscription_next_command_intents: u64,
     pub delivery_timeouts: u64,
     pub materialized_turns: u64,
     pub materialized_messages: u64,
@@ -103,6 +123,7 @@ pub struct RetentionSweep {
 impl RetentionSweep {
     fn total(self) -> u64 {
         self.command_intents
+            + self.subscription_next_command_intents
             + self.delivery_timeouts
             + self.materialized_messages
             + self.materialized_turns
@@ -119,6 +140,7 @@ impl RetentionSweep {
 
     fn add(&mut self, other: RetentionSweep) {
         self.command_intents += other.command_intents;
+        self.subscription_next_command_intents += other.subscription_next_command_intents;
         self.delivery_timeouts += other.delivery_timeouts;
         self.materialized_messages += other.materialized_messages;
         self.materialized_turns += other.materialized_turns;
@@ -154,6 +176,11 @@ impl OperationalRetentionPolicy {
                     .ok()
                     .as_deref(),
                 DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
+            ),
+            subscription_next_retention_ms: subscription_next_retention_from_env(
+                std::env::var("NEXUS_SUBSCRIPTION_NEXT_RETENTION_MS")
+                    .ok()
+                    .as_deref(),
             ),
         }
     }
@@ -226,6 +253,16 @@ impl RetentionPolicyState {
         }
         false
     }
+
+    fn should_run_subscription_next_reap(&mut self, ts: i64) -> bool {
+        let due = self.last_subscription_next_reap_at_ms == 0
+            || ts.saturating_sub(self.last_subscription_next_reap_at_ms)
+                >= SUBSCRIPTION_NEXT_REAP_INTERVAL_MS;
+        if due {
+            self.last_subscription_next_reap_at_ms = ts;
+        }
+        due
+    }
 }
 
 /// Parse `NEXUS_REAP_INTERVAL`. Bare numbers are milliseconds; suffixes `ms`, `s`, `m`, `h`,
@@ -283,6 +320,20 @@ pub(crate) async fn maybe_reap_operational_tables(
             .as_deref(),
     );
     let periodic_trim_due = run_state.should_run_memory_hygiene(trim_interval_ms, ts);
+    let mut ran_subscription_next_reap = false;
+    if policy.retention_ms >= 0
+        && policy.subscription_next_retention_ms > 0
+        && run_state.should_run_subscription_next_reap(ts)
+    {
+        let sub_cutoff = ts.saturating_sub(policy.subscription_next_retention_ms);
+        sweep.subscription_next_command_intents = CommandIntents::new(&state.store)
+            .reap_terminal_subscription_next_older_than(
+                sub_cutoff,
+                SUBSCRIPTION_NEXT_REAP_BATCH_LIMIT,
+            )
+            .await?;
+        ran_subscription_next_reap = true;
+    }
     let db_size_bytes = match main_db_size_bytes(&state.store).await {
         Ok(size) => size,
         Err(err) => {
@@ -302,7 +353,16 @@ pub(crate) async fn maybe_reap_operational_tables(
         };
     }
 
-    sweep.add(reap_operational_tables_with_presence(&state.store, policy, ts, Some(state)).await?);
+    sweep.add(
+        reap_operational_tables_with_presence(
+            &state.store,
+            policy,
+            ts,
+            Some(state),
+            !ran_subscription_next_reap,
+        )
+        .await?,
+    );
     if sweep.total() > 0 {
         log_retention_sweep(sweep, policy);
     }
@@ -317,7 +377,7 @@ pub async fn reap_operational_tables(
     policy: OperationalRetentionPolicy,
     ts: i64,
 ) -> Result<RetentionSweep, NexusError> {
-    reap_operational_tables_with_presence(store, policy, ts, None).await
+    reap_operational_tables_with_presence(store, policy, ts, None, true).await
 }
 
 async fn reap_operational_tables_with_presence(
@@ -325,12 +385,26 @@ async fn reap_operational_tables_with_presence(
     policy: OperationalRetentionPolicy,
     ts: i64,
     state: Option<&AppState>,
+    include_subscription_next_reap: bool,
 ) -> Result<RetentionSweep, NexusError> {
     let Some(cutoff) = policy.cutoff(ts) else {
         return Ok(RetentionSweep::default());
     };
 
     let mut sweep = RetentionSweep {
+        subscription_next_command_intents: if include_subscription_next_reap
+            && policy.subscription_next_retention_ms > 0
+        {
+            let sub_cutoff = ts.saturating_sub(policy.subscription_next_retention_ms);
+            CommandIntents::new(store)
+                .reap_terminal_subscription_next_older_than(
+                    sub_cutoff,
+                    SUBSCRIPTION_NEXT_REAP_BATCH_LIMIT,
+                )
+                .await?
+        } else {
+            0
+        },
         command_intents: CommandIntents::new(store)
             .reap_terminal_older_than(cutoff)
             .await?,
@@ -591,6 +665,7 @@ fn sql_err(error: libsql::Error) -> NexusError {
 fn log_retention_sweep(sweep: RetentionSweep, policy: OperationalRetentionPolicy) {
     tracing::info!(
         command_intents = sweep.command_intents,
+        subscription_next_command_intents = sweep.subscription_next_command_intents,
         delivery_timeouts = sweep.delivery_timeouts,
         materialized_messages = sweep.materialized_messages,
         materialized_turns = sweep.materialized_turns,
@@ -713,6 +788,7 @@ mod tests {
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
             delivery_sweep_interval_ms: 5_000,
+            subscription_next_retention_ms: 0,
         };
         let mut state = RetentionPolicyState::default();
         assert!(
@@ -753,6 +829,7 @@ mod tests {
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
+            subscription_next_retention_ms: 0,
         };
         let sweep = reap_operational_tables(&store, off, 1_000_000)
             .await
@@ -768,6 +845,7 @@ mod tests {
             materializer_retention_ms: 100,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
+            subscription_next_retention_ms: 0,
         };
         let sweep = reap_operational_tables(&store, on, 1_000_000)
             .await
@@ -861,11 +939,13 @@ mod tests {
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
+            subscription_next_retention_ms: 0,
         };
         let mut state = RetentionPolicyState {
             last_reap_at_ms: 1_000,
             last_delivery_timeout_at_ms: 0,
             last_memory_trim_at_ms: 0,
+            last_subscription_next_reap_at_ms: 0,
             was_over_size_threshold: false,
         };
 
@@ -1025,6 +1105,7 @@ mod tests {
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
+            subscription_next_retention_ms: 0,
         };
         let sweep = reap_operational_tables(&store, policy, 1_000)
             .await
@@ -1160,6 +1241,7 @@ mod tests {
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
+            subscription_next_retention_ms: 0,
         };
         let sweep = reap_operational_tables(&store, policy, ts).await.unwrap();
 
@@ -1246,6 +1328,7 @@ mod tests {
             last_reap_at_ms: ts,
             last_delivery_timeout_at_ms: 0,
             last_memory_trim_at_ms: 0,
+            last_subscription_next_reap_at_ms: 0,
             was_over_size_threshold: false,
         };
 
@@ -1264,6 +1347,80 @@ mod tests {
                 "in_flight_id = 'if_old_pending' \
                  AND state = 'error' \
                  AND error_reason = 'delivery_timeout'"
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_next_reap_runs_between_daily_retention_intervals_in_bounded_batches() {
+        let store = Arc::new(migrated().await);
+        let ts = now();
+        let expired = ts - DEFAULT_SUBSCRIPTION_NEXT_RETENTION_MS - 1_000;
+        let fresh = ts - 1_000;
+
+        for i in 0..505 {
+            store
+                .identity_conn()
+                .execute(
+                    "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at, completed_at)
+                     VALUES (?1, 'inbox.subscription_next', 'done', 'p', 'ada', '{}', ?2, ?2)",
+                    params![format!("sub_expired_{i}"), expired + i],
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at, completed_at)
+                 VALUES ('sub_fresh', 'inbox.subscription_next', 'done', 'p', 'ada', '{}', ?1, ?1),
+                        ('sub_pending', 'inbox.subscription_next', 'pending', 'p', 'ada', '{}', ?2, NULL),
+                        ('prompt_expired_24h_window', 'harness.prompt', 'done', 'p', 'ada', '{}', ?2, ?2)",
+                params![fresh, expired],
+            )
+            .await
+            .unwrap();
+
+        let state = AppState::wire(store.clone(), &Config::default());
+        let mut retention_state = RetentionPolicyState {
+            last_reap_at_ms: ts,
+            last_delivery_timeout_at_ms: ts,
+            last_memory_trim_at_ms: 0,
+            last_subscription_next_reap_at_ms: 0,
+            was_over_size_threshold: false,
+        };
+
+        let sweep = maybe_reap_operational_tables(&state, &mut retention_state)
+            .await
+            .unwrap()
+            .expect("subscription_next reap should report work");
+
+        assert_eq!(sweep.subscription_next_command_intents, 500);
+        assert_eq!(sweep.command_intents, 0);
+        assert_eq!(
+            count_where(
+                &store,
+                "command_intents",
+                "kind = 'inbox.subscription_next' AND status = 'done'"
+            )
+            .await,
+            6
+        );
+        assert_eq!(
+            count_where(&store, "command_intents", "command_id = 'sub_fresh'").await,
+            1
+        );
+        assert_eq!(
+            count_where(&store, "command_intents", "command_id = 'sub_pending'").await,
+            1
+        );
+        assert_eq!(
+            count_where(
+                &store,
+                "command_intents",
+                "command_id = 'prompt_expired_24h_window'"
             )
             .await,
             1
