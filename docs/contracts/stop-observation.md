@@ -39,6 +39,17 @@ The usual periodic refresh remains the fallback for missed wakes or older daemon
 Clients keep the existing queue observation acceptance rules, even when the queue cursor
 has not advanced. Neither an interrupt receipt nor the private wake directly clears a turn.
 
+## Headed Claude model selection
+
+A queued model/effort change waits for the current binding's native turn boundary
+and releases the input lane between attempts. A missing or unread native fact
+does not spend the bounded composer readiness budget. Stage and Enter still
+check authority, current terminal observation, and the human-input fences. If
+the composer cannot accept the command after verified idle, the request settles
+as not sent, not a provider refusal. Only a correlated native confirmation
+establishes a successful switch. The model state exposes a bounded pre-send
+guard code without terminal text, tool data, or credentials.
+
 ## Timing diagnostics and evidence limits
 
 Release logs emit bounded structured `stop.*` phases with `at_ms`, canonical session and/or

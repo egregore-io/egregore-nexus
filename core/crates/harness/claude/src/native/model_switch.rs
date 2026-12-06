@@ -12,11 +12,54 @@ pub const AWAITING_NATIVE: &str = "waiting_for_native_model_record";
 const STAGE_WAIT: Duration = Duration::from_secs(8);
 const NATIVE_RECORD_WAIT: Duration = Duration::from_secs(12);
 
+/// A current-binding precondition that prevented staging any bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelStageGuard {
+    TurnOpen,
+    AwaitingSubmit,
+    InputLaneBusy,
+    HookUnobserved,
+    HookAdvanced,
+    TurnAmbiguous,
+    TurnUnknown,
+    ComposerUnavailable,
+    WriteFenceChanged,
+}
+
+impl ModelStageGuard {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnOpen => "native_turn_open",
+            Self::AwaitingSubmit => "native_submit_unobserved",
+            Self::InputLaneBusy => "input_lane_busy",
+            Self::HookUnobserved => "hook_tail_unobserved",
+            Self::HookAdvanced => "hook_tail_changed",
+            Self::TurnAmbiguous => "native_turn_ambiguous",
+            Self::TurnUnknown => "native_turn_unknown",
+            Self::ComposerUnavailable => "composer_not_writable",
+            Self::WriteFenceChanged => "pty_write_fence_changed",
+        }
+    }
+
+    fn waiting_for_composer(self) -> bool {
+        matches!(self, Self::ComposerUnavailable | Self::WriteFenceChanged)
+    }
+
+    fn wait_reason(self) -> &'static str {
+        match self {
+            Self::TurnOpen => "waiting_for_turn",
+            guard if guard.waiting_for_composer() => "waiting_for_composer",
+            _ => "waiting_for_native_proof",
+        }
+    }
+}
+
 pub struct SwitchControl {
     binding_id: String,
     next_request_id: u64,
     request: Option<Request>,
     rejected: Option<Value>,
+    not_sent: Option<Value>,
     unconfirmed: Option<Value>,
     // A superseded command can still own a draft or a modal.
     barrier: Option<String>,
@@ -37,6 +80,7 @@ impl Default for SwitchControl {
             next_request_id: 0,
             request: None,
             rejected: None,
+            not_sent: None,
             unconfirmed: None,
             barrier: None,
             saw_dialog: false,
@@ -79,6 +123,7 @@ struct Request {
     submitted_generation: Option<u64>,
     confirmation_attempted_at: Option<Instant>,
     phase_started_at: Option<Instant>,
+    stage_guard: Option<ModelStageGuard>,
     picker_cancelled: bool,
     confirmed: Option<Value>,
     reason: Option<&'static str>,
@@ -212,10 +257,12 @@ impl SwitchControl {
             r.step = initial_step;
             r.confirmed_model = initial_confirmed_model;
             r.phase_started_at = None;
+            r.stage_guard = None;
             return Ok(false);
         }
 
         self.unconfirmed = None;
+        self.not_sent = None;
         self.request = Some(Request {
             binding_id: self.binding_id.clone(),
             id,
@@ -237,6 +284,7 @@ impl SwitchControl {
             submitted_generation: None,
             confirmation_attempted_at: None,
             phase_started_at: None,
+            stage_guard: None,
             picker_cancelled: false,
             confirmed: None,
             reason: Some(QUEUED),
@@ -496,6 +544,7 @@ impl SwitchControl {
             r.submitted_generation = None;
             r.confirmation_attempted_at = None;
             r.phase_started_at = None;
+            r.stage_guard = None;
             r.picker_cancelled = false;
             r.evidence_after = at.max(nexus_common::now());
         } else {
@@ -562,21 +611,35 @@ impl SwitchControl {
         self.barrier.is_some()
     }
 
-    /// A transient or unwritable frame is not proof that a command was sent.
-    pub fn wait_for_stage(&mut self) -> bool {
+    pub fn stage_guard(&self) -> Option<ModelStageGuard> {
+        self.request.as_ref()?.stage_guard
+    }
+
+    /// Only a composer/write-fence wait after native idle spends STAGE_WAIT.
+    /// If a new turn begins while waiting for the composer, reset that budget.
+    pub fn wait_for_stage(&mut self, guard: ModelStageGuard, now: Instant) -> bool {
         let Some(r) = self.request.as_mut().filter(|r| r.reason == Some(QUEUED)) else {
             return false;
         };
-        if r.phase_started_at
-            .get_or_insert_with(Instant::now)
-            .elapsed()
-            < STAGE_WAIT
-        {
+        r.stage_guard = Some(guard);
+        if !guard.waiting_for_composer() {
+            r.phase_started_at = None;
+            return true;
+        }
+        if now.saturating_duration_since(*r.phase_started_at.get_or_insert(now)) < STAGE_WAIT {
             return true;
         }
         let reason = "model_command_not_sent";
         r.reason = Some(reason);
-        self.rejected = Some(r.failure_fact(reason));
+        let mut fact = r.failure_fact(reason);
+        fact["stageGuard"] = guard.as_str().into();
+        if r.sent_at.is_some() {
+            // A prior model step may already have applied before the effort
+            // step got blocked. The complete selection is not safe to replay.
+            self.unconfirmed = Some(fact);
+        } else {
+            self.not_sent = Some(fact);
+        }
         false
     }
 
@@ -629,6 +692,7 @@ impl SwitchControl {
     pub fn manual(&mut self) {
         if let Some(r) = &mut self.request {
             r.reason = Some(MANUAL);
+            r.stage_guard = None;
         }
     }
     pub fn staged(&mut self) {
@@ -662,6 +726,7 @@ impl SwitchControl {
             r.evidence_after = now;
             r.phase_started_at = Some(Instant::now());
             r.reason = Some(AWAITING_NATIVE);
+            r.stage_guard = None;
         }
     }
     pub fn record_submission_generation(&mut self, generation: Option<u64>) {
@@ -731,8 +796,13 @@ impl SwitchControl {
             "sent": r.and_then(|r| r.sent_at.map(|at| fact(r, at))),
             "confirmed": r.and_then(|r| r.confirmed.as_ref()),
             "rejected": self.rejected,
+            "notSent": self.not_sent,
             "unconfirmed": self.unconfirmed,
-            "reason": self.reason(),
+            "stageGuard": self.stage_guard().map(ModelStageGuard::as_str),
+            "reason": match (self.reason(), self.stage_guard()) {
+                (Some(QUEUED), Some(guard)) => Some(guard.wait_reason()),
+                (reason, _) => reason,
+            },
             "globalDefaultRisk": true
         })
     }

@@ -614,7 +614,7 @@ async fn claude_headed_model_switch_needs_bound_root_without_requiring_a_respons
 #[path = "deferred_authority.rs"]
 mod deferred_authority;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_headed_model_switch_waits_for_unread_native_activity() {
     let hook_dir = tempfile::tempdir().unwrap();
     let hook_path = hook_dir.path().join("hooks.jsonl");
@@ -642,10 +642,23 @@ async fn claude_headed_model_switch_waits_for_unread_native_activity() {
             .unwrap_err();
         assert!(error.contains("waiting_for_idle"), "{error}");
     }
-    assert_eq!(
-        harness.acp_state().await.unwrap()["modelSwitch"]["reason"],
-        "waiting_for_idle"
-    );
+    let waiting = harness.acp_state().await.unwrap();
+    assert_eq!(waiting["modelSwitch"]["reason"], "waiting_for_native_proof");
+    assert_eq!(waiting["modelSwitch"]["stageGuard"], "hook_tail_changed");
+    // The original 8s composer deadline also expired while native evidence
+    // was missing. Delay ingestion beyond it, then observe the real turn.
+    tokio::time::advance(Duration::from_secs(9)).await;
+    {
+        let _lane = completion.lock_input().await;
+        let error = completion
+            .before_model_sensitive_input(terminal.as_ref())
+            .await
+            .unwrap_err();
+        assert!(error.contains("waiting_for_idle"), "{error}");
+    }
+    let waiting = harness.acp_state().await.unwrap();
+    assert!(waiting["modelSwitch"]["notSent"].is_null());
+    assert!(waiting["modelSwitch"]["rejected"].is_null());
     assert!(terminal.writes.lock().unwrap().is_empty());
     completion.observe_hooks(&[native_hook("UserPromptSubmit", "held", 2)], Some(2), true);
     {
@@ -656,6 +669,11 @@ async fn claude_headed_model_switch_waits_for_unread_native_activity() {
             .unwrap_err();
         assert!(error.contains("waiting_for_idle"), "{error}");
     }
+    tokio::time::advance(Duration::from_secs(9)).await;
+    let open = harness.acp_state().await.unwrap();
+    assert_eq!(open["modelSwitch"]["reason"], "waiting_for_turn");
+    assert_eq!(open["modelSwitch"]["stageGuard"], "native_turn_open");
+    assert!(open["modelSwitch"]["notSent"].is_null());
     assert!(terminal.writes.lock().unwrap().is_empty());
     std::fs::write(&hook_path, [0, 0, 0]).unwrap();
     completion.observe_hooks(&[native_hook("Stop", "", 3)], Some(3), true);
@@ -670,8 +688,8 @@ async fn claude_headed_model_switch_waits_for_unread_native_activity() {
     completion.invalidate();
 }
 
-#[tokio::test]
-async fn claude_headed_model_switch_rejects_an_unwritten_command_without_holding_prompts() {
+#[tokio::test(start_paused = true)]
+async fn claude_headed_model_switch_reports_unsent_at_idle_without_holding_prompts() {
     let completion = seeded_completion(Some("native".into()), None);
     let terminal = Arc::new(ModelTerminal::default());
     *terminal.draft.lock().unwrap() = "operator draft".into();
@@ -688,21 +706,23 @@ async fn claude_headed_model_switch_rejects_an_unwritten_command_without_holding
         .await
         .unwrap();
     let requested = &initial["modelSwitch"]["requested"];
-    let rejected = tokio::time::timeout(Duration::from_secs(12), async {
+    let not_sent = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let facts = &harness.acp_state().await.unwrap()["modelSwitch"];
             assert!(facts["sent"].is_null());
-            if facts["rejected"].is_object() {
-                break facts["rejected"].clone();
+            assert!(facts["rejected"].is_null());
+            if facts["notSent"].is_object() {
+                break facts["notSent"].clone();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(rejected["bindingId"], requested["bindingId"]);
-    assert_eq!(rejected["requestId"], requested["requestId"]);
-    assert_eq!(rejected["reason"], "model_command_not_sent");
+    assert_eq!(not_sent["bindingId"], requested["bindingId"]);
+    assert_eq!(not_sent["requestId"], requested["requestId"]);
+    assert_eq!(not_sent["reason"], "model_command_not_sent");
+    assert_eq!(not_sent["stageGuard"], "composer_not_writable");
     assert!(terminal.writes.lock().unwrap().is_empty());
     assert_eq!(*terminal.draft.lock().unwrap(), "operator draft");
     assert!(completion.model_switch_quiet());

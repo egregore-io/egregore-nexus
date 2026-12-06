@@ -11,7 +11,7 @@ use nexus_contracts::{
     RuntimeSubagentSummary,
 };
 use nexus_harness_claude::native::model_catalog::{ClaudeProbeContext, ModelCatalog};
-use nexus_harness_claude::native::model_switch::{SwitchControl, MANUAL};
+use nexus_harness_claude::native::model_switch::{ModelStageGuard, SwitchControl, MANUAL};
 use nexus_pty::{HarnessInput, PendingAutomatedWrite, PtyError, SlashCommandStep};
 use serde_json::{json, Value};
 
@@ -3344,6 +3344,11 @@ impl ClaudeTurnCompletion {
                             state.model_switch_worker = false;
                             return;
                         }
+                        if state.model_switch.queued_command().is_some()
+                            && !state.model_switch.blocked_by_old_command()
+                        {
+                            owner.wait_for_model_stage(&mut state, ModelStageGuard::InputLaneBusy);
+                        }
                         continue;
                     };
                     if !owner.dispatch_model(&*input).await {
@@ -3480,6 +3485,31 @@ impl ClaudeTurnCompletion {
         )
     }
 
+    fn wait_for_model_stage(&self, state: &mut ClaudeActivity, guard: ModelStageGuard) -> bool {
+        let changed = state.model_switch.stage_guard() != Some(guard);
+        // Recheck when the gate changes and retain the independent checks at
+        // Stage and Enter. A pending request has no authority to write keys.
+        if changed && !state.model_switch.check_authority() {
+            state.revision += 1;
+            return false;
+        }
+        let waiting = state
+            .model_switch
+            .wait_for_stage(guard, tokio::time::Instant::now().into_std());
+        if changed || !waiting {
+            state.revision += 1;
+            tracing::info!(
+                target: "nexus::model_switch",
+                observation_owner = %self.owner,
+                observation_revision = state.revision,
+                stage_guard = guard.as_str(),
+                waiting,
+                "headed model switch pre-send gate"
+            );
+        }
+        waiting
+    }
+
     /// Called with the input lane held. True means to keep waiting for a native boundary.
     async fn dispatch_model(&self, input: &dyn HarnessInput) -> bool {
         let transcript_source = self.transcript_source_snapshot();
@@ -3497,30 +3527,34 @@ impl ClaudeTurnCompletion {
                     return true;
                 }
             }
-            if state.open.is_some()
-                || state
-                    .model_switch
-                    .awaiting_submit
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
-            {
-                return true;
+            if state.ambiguous {
+                return self.wait_for_model_stage(&mut state, ModelStageGuard::TurnAmbiguous);
             }
+            if state.open.is_some() {
+                let guard = if state.unknown {
+                    ModelStageGuard::TurnUnknown
+                } else {
+                    ModelStageGuard::TurnOpen
+                };
+                return self.wait_for_model_stage(&mut state, guard);
+            }
+            // Don't spend the composer budget while the binding has not proved
+            // a native boundary, even if its open-turn record is missing.
             let hook_len = self.hook_length(&state);
-            // An unread native hook may establish an open turn. Keep the command
-            // unwritten until the observed boundary and file length agree.
             let startup = state.model_switch.startup_offset == Some(state.offset) && !self.adopting;
-            let fresh =
-                state.model_switch.hook_len.is_some() && hook_len == state.model_switch.hook_len;
-            let safe = fresh
-                && state.model_switch.awaiting_submit.is_none()
-                && !state.ambiguous
-                && (!state.unknown || startup);
-            if !safe {
-                let waiting = state.model_switch.wait_for_stage();
-                if !waiting {
-                    state.revision += 1;
-                }
-                return waiting;
+            let blocked = if state.model_switch.awaiting_submit.is_some() {
+                Some(ModelStageGuard::AwaitingSubmit)
+            } else if state.model_switch.hook_len.is_none() || hook_len.is_none() {
+                Some(ModelStageGuard::HookUnobserved)
+            } else if hook_len != state.model_switch.hook_len {
+                Some(ModelStageGuard::HookAdvanced)
+            } else if state.unknown && !startup {
+                Some(ModelStageGuard::TurnUnknown)
+            } else {
+                None
+            };
+            if let Some(guard) = blocked {
+                return self.wait_for_model_stage(&mut state, guard);
             }
             let floor = hook_len.unwrap_or(state.offset).max(state.offset);
             let transcript_floor =
@@ -3555,11 +3589,10 @@ impl ClaudeTurnCompletion {
                         state.revision += 1;
                         return false;
                     }
-                    let waiting = state.model_switch.wait_for_stage();
-                    if !waiting {
-                        state.revision += 1;
-                    }
-                    return waiting;
+                    return self.wait_for_model_stage(
+                        &mut state,
+                        ModelStageGuard::ComposerUnavailable,
+                    );
                 }
                 Err(_) => {
                     // A transport failure may have written part of the command.
@@ -3588,11 +3621,7 @@ impl ClaudeTurnCompletion {
                 if !state.valid_owner {
                     return false;
                 }
-                let waiting = state.model_switch.wait_for_stage();
-                if !waiting {
-                    state.revision += 1;
-                }
-                return waiting;
+                return self.wait_for_model_stage(&mut state, ModelStageGuard::WriteFenceChanged);
             }
             Err(_) => {
                 let mut state = self.activity.lock().unwrap();

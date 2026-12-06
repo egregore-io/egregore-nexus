@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Keep headed Claude model and effort changes queued while the current turn is open or
+  its native boundary is unverified. A blocked composer after verified idle reports that
+  nothing was sent, rather than claiming Claude rejected the model.
+
 ### Changed
 
 - Install only the matching native CLI/daemon package through exact-version npm optional
