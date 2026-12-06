@@ -420,10 +420,38 @@ async fn native_response_models_use_actual_transcript_records_and_offsets_withou
     )
     .await
     .unwrap();
-    assert!(
-        models.0.lock().unwrap()[1].1.is_empty(),
-        "persisted cursor does not replay model records"
+    assert_eq!(
+        models.0.lock().unwrap().len(),
+        1,
+        "unchanged transcript hits stat-skip without re-invoking observe_models or replaying model records"
     );
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"\"progress\"}\n").unwrap();
+    }
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        Some(models.clone()),
+    )
+    .await
+    .unwrap();
+    {
+        let calls = models.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[1].1.is_empty(),
+            "persisted cursor does not replay model records"
+        );
+        assert!(calls[1].3, "completed trailing record clears partial flag");
+    }
     std::fs::remove_file(&path).unwrap();
     forward_once_with_observations(
         store,
