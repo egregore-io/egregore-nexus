@@ -28,6 +28,20 @@ If recovery cannot establish the outcome, the request returns `peer_delivery_unc
 duplicate an already-delivered effect. Recovery does not queue messages for an offline node or
 cross a revoked, rotated, renamed or replaced peer link.
 
+## Diagnosing a flapping peer link
+
+For a short diagnostic window, set `NEXUS_PEER_LIFECYCLE_TRACE=1` on the Gateway process at
+both ends and capture its stderr privately. The default is off. Filter the JSON lines for
+`nexus.peer.` events and keep both hosts' timestamps. Connection IDs correlate a dial, an
+attachment, a verified handshake and a close within one Gateway process; they aren't shared
+across hosts or restarts. A repeated handshake can occur on the same socket. A verified
+handshake is local evidence, not proof the remote side received an acknowledgement.
+
+The trace reports the numeric WebSocket close code and, when observed by the Gateway, a
+fixed local cause such as replacement or heartbeat timeout. An unknown cause does not
+identify the initiator. The trace does not include raw close reasons, credentials, URLs,
+or message payloads. Remove the environment variable after collecting the diagnostic window.
+
 ## Per-peer agent visibility
 
 With no visibility option, every local agent is visible. Set the starting selection when

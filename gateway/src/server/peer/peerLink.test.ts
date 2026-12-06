@@ -21,7 +21,9 @@ import { Kind, Tier } from "@shared/types";
 import { collectLocalAgentSnapshots, PeerLinkError, PeerLinkManager } from "./manager";
 import { deriveLocalNodeId, deriveNodeIdFromMachineId } from "./nodeIdentity";
 import {
+  LINK_PROTOCOL_VERSION,
   PEER_NODE_UUID_REGEX,
+  PEER_PROTOCOL_VERSION,
   PEER_WS_PATH,
   decodePeerInviteCode,
   parseQualifiedRemoteAddress,
@@ -65,7 +67,7 @@ afterEach(async () => {
 
 async function createNode(
   name: string,
-  options: { allowTalkMode?: boolean } = {},
+  options: { allowTalkMode?: boolean; now?: () => number; pingIntervalMs?: number } = {},
 ): Promise<NodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
@@ -79,7 +81,8 @@ async function createNode(
     changeBus: bus,
     reconnectInitialMs: 60,
     reconnectMaxMs: 150,
-    pingIntervalMs: 5_000,
+    pingIntervalMs: options.pingIntervalMs ?? 5_000,
+    now: options.now,
     rosterDebounceMs: 15,
   });
   await manager.start();
@@ -214,6 +217,165 @@ const adminCaller = {
   sessionId: "local-operator",
   runtimeId: "local-operator",
 };
+
+describe("T-1040 opt-in peer lifecycle trace", () => {
+  const sockets: WebSocket[] = [];
+  const token = "fixture-pairing-secret-t1040";
+  const wireNode = "fixture-wire-peer";
+  const peerLabel = "fixture-stored-alias";
+  const remoteId = "a315b98b-8ba2-4aba-952b-e824183758c8";
+
+  afterEach(() => {
+    for (const socket of sockets.splice(0)) socket.terminate();
+    vi.unstubAllEnvs();
+  });
+
+  async function open(host: NodeHarness): Promise<{ socket: WebSocket; hello: () => Promise<void> }> {
+    const socket = new WebSocket(resolvePeerWsUrl(host.url), {
+      headers: {
+        authorization: `Bearer ${token}`,
+        "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
+        "x-nexus-peer-node": wireNode,
+        "x-nexus-peer-node-id": remoteId,
+      },
+      handshakeTimeout: 2_000,
+    });
+    sockets.push(socket);
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+    let pendingWelcome = 0;
+    let welcomes = 0;
+    socket.on("message", raw => {
+      if (JSON.parse(raw.toString()).t === "peer.welcome") welcomes++;
+    });
+    return {
+      socket,
+      async hello() {
+        pendingWelcome++;
+        socket.send(JSON.stringify({
+          t: "peer.hello", node: wireNode, nodeId: remoteId,
+          version: PEER_PROTOCOL_VERSION, linkProtocolVersion: LINK_PROTOCOL_VERSION,
+          ownerName: "fixture-untrusted-owner", capabilities: [],
+        }));
+        await waitFor(() => welcomes === pendingWelcome);
+      },
+    };
+  }
+
+  async function hostWithStoredLink(options?: Parameters<typeof createNode>[1]): Promise<NodeHarness> {
+    const host = await createNode("trace-host", options);
+    await insertPeerLink(host.db, {
+      node: peerLabel, wireNodeName: wireNode, remoteNodeId: remoteId,
+      direction: "inbound", mode: "owner", token,
+    });
+    return host;
+  }
+
+  it("does not log lifecycle events without the opt-in", async () => {
+    vi.stubEnv("NEXUS_PEER_LIFECYCLE_TRACE", undefined);
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const host = await hostWithStoredLink();
+      await (await open(host)).hello();
+      expect(host.manager.isPeerConnected(peerLabel)).toBe(true);
+      expect(stderr.mock.calls.flat().join("\n")).not.toContain("nexus.peer.");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("correlates a repeated hello and a replacement without leaking remote text", async () => {
+    vi.stubEnv("NEXUS_PEER_LIFECYCLE_TRACE", "1");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = () => stderr.mock.calls.map(([line]) => String(line)).filter(line => line.includes('"event":"nexus.peer.'));
+    const events = () => lines().map(line => JSON.parse(line));
+    try {
+      const host = await hostWithStoredLink();
+      const first = await open(host);
+      await first.hello();
+      await first.hello();
+      await first.hello();
+      const firstId = events().find(event => event.event === "nexus.peer.attached")?.connectionId;
+      expect(firstId).toEqual(expect.any(Number));
+      expect(events().filter(event => event.event === "nexus.peer.repeated_handshake")).toEqual([
+        expect.objectContaining({ connectionId: firstId }),
+      ]);
+
+      const next = await open(host);
+      await next.hello();
+      const nextId = events().filter(event => event.event === "nexus.peer.attached").at(-1)?.connectionId;
+      expect(nextId).toEqual(expect.any(Number));
+      expect(nextId).not.toBe(firstId);
+      expect(events().filter(event => event.event === "nexus.peer.handshake_verified").map(event => event.connectionId))
+        .toEqual([firstId, nextId]);
+      expect(events()).toContainEqual(expect.objectContaining({
+        event: "nexus.peer.replacement", connectionId: firstId, successorId: nextId,
+      }));
+      next.socket.close(1000, "fixture-close-reason-secret");
+      await waitFor(() => events().filter(event => event.event === "nexus.peer.close").length === 2);
+      expect(events()).toContainEqual(expect.objectContaining({
+        event: "nexus.peer.close", connectionId: firstId, localCause: "manager_replacement", code: 1000, wasActive: false,
+      }));
+      expect(events()).toContainEqual(expect.objectContaining({
+        event: "nexus.peer.close", connectionId: nextId, localCause: "unknown", code: 1000, wasActive: true,
+        activityAgeMs: expect.any(Number),
+      }));
+      for (const event of events()) {
+        expect(event).toMatchObject({ peer: peerLabel, direction: "inbound", generation: 1, transport: "direct" });
+      }
+      for (const secret of [token, wireNode, remoteId, "fixture-untrusted-owner", "fixture-close-reason-secret"]) {
+        expect(lines().join("\n")).not.toContain(secret);
+      }
+    } finally {
+      stderr.mockRestore();
+    }
+  }, 12_000);
+
+  it("keeps the outbound dial ID through handshake even when the diagnostic sink throws", async () => {
+    vi.stubEnv("NEXUS_PEER_LIFECYCLE_TRACE", "1");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => { throw new Error("sink down"); });
+    try {
+      const host = await createNode("trace-host");
+      const guest = await createNode("trace-guest");
+      const { token: inboundToken } = await host.manager.createInboundLink(guest.name, undefined, "owner");
+      await guest.manager.addOutboundLink(host.name, host.url, inboundToken, "owner");
+      await waitFor(() => guest.manager.isPeerConnected(host.name));
+      const outbound = stderr.mock.calls
+        .map(([line]) => String(line))
+        .filter(line => line.includes('"event":"nexus.peer.'))
+        .map(line => JSON.parse(line))
+        .filter(event => event.direction === "outbound");
+      expect(outbound.map(event => event.event)).toEqual([
+        "nexus.peer.dial", "nexus.peer.attached", "nexus.peer.handshake_verified",
+      ]);
+      expect(new Set(outbound.map(event => event.connectionId)).size).toBe(1);
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("labels an observed local heartbeat termination without logging each check", async () => {
+    vi.stubEnv("NEXUS_PEER_LIFECYCLE_TRACE", "1");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let now = Date.now();
+      const host = await hostWithStoredLink({ now: () => now, pingIntervalMs: 250 });
+      await (await open(host)).hello();
+      now += 2_000;
+      await waitFor(() => !host.manager.isPeerConnected(peerLabel));
+      const trace = stderr.mock.calls.map(([line]) => String(line))
+        .filter(line => line.includes('"event":"nexus.peer.')).map(line => JSON.parse(line));
+      expect(trace.map(event => event.event)).toEqual([
+        "nexus.peer.attached", "nexus.peer.handshake_verified", "nexus.peer.close",
+      ]);
+      expect(trace.at(-1)).toMatchObject({ code: 1006, localCause: "heartbeat_timeout", activityAgeMs: 2_000 });
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+});
 
 describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () => {
   it("parses qualified name@node addresses and resolves canonical peer WS URLs", () => {

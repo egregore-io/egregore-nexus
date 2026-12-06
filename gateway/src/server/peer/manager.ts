@@ -188,6 +188,20 @@ interface ClientStreamSubscription {
   onClose?: (reason?: string) => void;
 }
 
+type PeerLifecycleCloseCause = "heartbeat_timeout" | "manager_replacement" | "gateway_shutdown";
+
+interface PeerLifecycleTrace {
+  id: number;
+  peer: string;
+  generation: number;
+  direction: "inbound" | "outbound";
+  transport: "direct" | "relay";
+  localCloseCause?: PeerLifecycleCloseCause;
+  loggedRepeatedHandshake?: boolean;
+}
+
+let nextPeerLifecycleId = 0;
+
 interface ActivePeerConnection {
   node: string;
   wireNodeName: string;
@@ -200,6 +214,7 @@ interface ActivePeerConnection {
   handshakeComplete: boolean;
   controlChain: Promise<void>;
   lastActivityAt: number;
+  lifecycleTrace?: PeerLifecycleTrace;
   pingTimer?: ReturnType<typeof setInterval>;
   pendingRpcs: Map<string, PendingRpc>;
   outboundStreams: Map<string, ClientStreamSubscription>;
@@ -271,6 +286,7 @@ export class PeerLinkManager {
   readonly pingIntervalMs: number;
   private readonly rosterDebounceMs: number;
   private readonly now: () => number;
+  private readonly tracePeerLifecycle = process.env.NEXUS_PEER_LIFECYCLE_TRACE === "1";
 
   private readonly wss = new WebSocketServer({
     noServer: true,
@@ -366,6 +382,60 @@ export class PeerLinkManager {
     this.pingIntervalMs = Math.max(250, options.pingIntervalMs ?? 5_000);
     this.rosterDebounceMs = Math.max(10, options.rosterDebounceMs ?? 50);
     this.now = options.now ?? Date.now;
+  }
+
+  /** Start tracing only a stored outbound target or an admitted inbound link, never a claim. */
+  private newPeerLifecycleTrace(
+    peer: string,
+    generation: number,
+    direction: PeerLifecycleTrace["direction"],
+    transport: PeerLifecycleTrace["transport"],
+  ): PeerLifecycleTrace | undefined {
+    if (!this.tracePeerLifecycle || !isValidNodeName(peer)) return undefined;
+    return { id: ++nextPeerLifecycleId, peer, generation, direction, transport };
+  }
+
+  /** Opt-in Gateway stderr diagnostics. Deliberately do not accept raw frame, reason or error text. */
+  private logPeerLifecycle(
+    trace: PeerLifecycleTrace | undefined,
+    event: "dial" | "attached" | "handshake_verified" | "repeated_handshake" | "replacement" | "dial_close" | "close",
+    details: { code?: number; wasActive?: boolean; lastActivityAt?: number; successorId?: number } = {},
+  ): void {
+    if (!trace) return;
+    try {
+      // Console stderr is best-effort even if the logging sink closes. No logging failure changes
+      // the socket lifecycle, and a close without a local decision has an unknown initiator.
+      console.error(JSON.stringify({
+        event: `nexus.peer.${event}`,
+        ts: Date.now(),
+        connectionId: trace.id,
+        peer: trace.peer,
+        generation: trace.generation,
+        direction: trace.direction,
+        transport: trace.transport,
+        ...(details.code !== undefined ? { code: details.code, localCause: trace.localCloseCause ?? "unknown" } : {}),
+        ...(details.wasActive !== undefined ? { wasActive: details.wasActive } : {}),
+        ...(details.lastActivityAt !== undefined
+          ? { activityAgeMs: Math.max(0, this.now() - details.lastActivityAt) }
+          : {}),
+        ...(details.successorId !== undefined ? { successorId: details.successorId } : {}),
+      }));
+    } catch {
+      // Lifecycle tracing must not interfere with transport.
+    }
+  }
+
+  private logPeerHandshake(conn: ActivePeerConnection, repeated: boolean): void {
+    const trace = conn.lifecycleTrace;
+    if (!trace || this.active.get(conn.node) !== conn) return;
+    // One repeat marker distinguishes a duplicate hello/welcome from a fresh socket, without
+    // making peer-controlled repeated frames an unbounded log stream.
+    if (repeated) {
+      if (trace.loggedRepeatedHandshake) return;
+      trace.loggedRepeatedHandshake = true;
+    }
+    // This is local verification of a hello/welcome, not a durable status write or remote ACK.
+    this.logPeerLifecycle(trace, repeated ? "repeated_handshake" : "handshake_verified");
   }
 
   get localNodeId(): string {
@@ -633,6 +703,7 @@ export class PeerLinkManager {
     }
     for (const [node, conn] of [...this.active.entries()]) {
       this.active.delete(node);
+      if (conn.lifecycleTrace) conn.lifecycleTrace.localCloseCause ??= "gateway_shutdown";
       this.cleanupConnectionState(conn, "gateway shutdown");
       closing.push(closeWebSocketQuietly(conn.ws, 1001, "gateway shutdown"));
     }
@@ -2587,6 +2658,8 @@ export class PeerLinkManager {
     this.pendingDialSockets.add(ws);
     const owner = { generation: gen, ws };
     this.dialOwners.set(link.node, owner);
+    const lifecycleTrace = this.newPeerLifecycleTrace(link.node, gen, "outbound", isRelay ? "relay" : "direct");
+    this.logPeerLifecycle(lifecycleTrace, "dial");
     const ownsDial = () => this.dialOwners.get(link.node) === owner &&
       !this.stopped && this.isCurrentGeneration(link.node, gen);
     let attached = false;
@@ -2637,6 +2710,7 @@ export class PeerLinkManager {
         "outbound",
         undefined,
         link.wireNodeName,
+        lifecycleTrace,
       );
     };
 
@@ -2728,6 +2802,7 @@ export class PeerLinkManager {
     ws.once("close", (code, reason) => {
       consumeEarlyFrames();
       this.pendingDialSockets.delete(ws);
+      if (!attached) this.logPeerLifecycle(lifecycleTrace, "dial_close", { code });
       if (attached || !ownsDial()) return;
       this.dialOwners.delete(link.node);
       const closeDetail = reason.toString("utf8").trim();
@@ -2762,6 +2837,7 @@ export class PeerLinkManager {
     direction: "inbound" | "outbound",
     claimedRemoteNode?: string,
     wireNodeName?: string,
+    outboundTrace?: PeerLifecycleTrace,
   ): void {
     attachSocketErrorGuard(ws);
     if (!this.allowTalkMode && mode === "talk") {
@@ -2784,9 +2860,17 @@ export class PeerLinkManager {
       this.dialOwners.delete(node);
       void closeWebSocketQuietly(pendingDial.ws, 1000, "dial superseded");
     }
+    const lifecycleTrace = outboundTrace ?? this.newPeerLifecycleTrace(
+      node,
+      generation,
+      direction,
+      ws instanceof EncryptedPeerSocket ? "relay" : "direct",
+    );
     const previous = this.active.get(node);
     if (previous && previous.ws !== ws) {
       this.active.delete(node);
+      if (previous.lifecycleTrace) previous.lifecycleTrace.localCloseCause ??= "manager_replacement";
+      this.logPeerLifecycle(previous.lifecycleTrace, "replacement", { successorId: lifecycleTrace?.id });
       this.cleanupConnectionState(previous, "replaced by newer connection");
       void closeWebSocketQuietly(previous.ws, 1000, "replaced");
     }
@@ -2803,11 +2887,13 @@ export class PeerLinkManager {
       handshakeComplete: false,
       controlChain: Promise.resolve(),
       lastActivityAt: this.now(),
+      lifecycleTrace,
       pendingRpcs: new Map(),
       outboundStreams: new Map(),
       inboundStreams: new Map(),
     };
     this.active.set(node, conn);
+    this.logPeerLifecycle(lifecycleTrace, "attached");
 
     conn.pingTimer = setInterval(() => {
       const currentLabel = conn.node;
@@ -2820,6 +2906,7 @@ export class PeerLinkManager {
         return;
       }
       if (this.now() - conn.lastActivityAt > this.pingIntervalMs * 2 + 1_000) {
+        if (lifecycleTrace) lifecycleTrace.localCloseCause ??= "heartbeat_timeout";
         ws.terminate();
         return;
       }
@@ -2862,6 +2949,7 @@ export class PeerLinkManager {
     ws.once("close", (code, reason) => {
       const currentLabel = conn.node;
       const wasActive = this.active.get(currentLabel) === conn;
+      this.logPeerLifecycle(lifecycleTrace, "close", { code, wasActive, lastActivityAt: conn.lastActivityAt });
       if (wasActive) {
         this.active.delete(currentLabel);
       }
@@ -2954,7 +3042,9 @@ export class PeerLinkManager {
         if (!(await this.verifyAndPinRemoteNodeId(db, conn, frame.nodeId))) {
           return;
         }
+        const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
+        this.logPeerHandshake(conn, repeated);
         if (frame.ownerName || frame.fingerprint) {
           await setPeerLinkMetadata(db, conn.node, {
             ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
@@ -3010,7 +3100,9 @@ export class PeerLinkManager {
         if (!(await this.verifyAndPinRemoteNodeId(db, conn, frame.nodeId))) {
           return;
         }
+        const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
+        this.logPeerHandshake(conn, repeated);
         this.reconnectAttempts.delete(conn.node);
         const nextApproval = frame.approvalState ?? conn.approvalState;
         conn.approvalState = nextApproval;
