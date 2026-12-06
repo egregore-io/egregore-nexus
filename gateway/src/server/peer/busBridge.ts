@@ -633,11 +633,15 @@ export class PeerBusBridge {
     if (existing) {
       this.assertDmTargetMatchesBinding(effectiveRequest, existing, deliveryId);
       if (existing.remoteMessageId) {
+        const existingLink = existing.peerLinkId ? undefined : await getPeerLink(db, existing.peerNode);
         await this.ensureOriginDmHistory(db, {
           localMessageId: existing.localMessageId,
           deliveryId,
           remoteMessageId: existing.remoteMessageId,
           peerNode: existing.peerNode,
+          peerLinkId: existing.peerLinkId ?? existingLink?.linkId,
+          peerNodeId: existing.peerNodeId ?? existingLink?.remoteNodeId,
+          peerLinkGeneration: existing.peerLinkGeneration ?? existingLink?.generation,
           targetName: existing.targetName,
           targetAgentId: existing.targetAgentId,
           caller,
@@ -748,6 +752,13 @@ export class PeerBusBridge {
           409,
         );
       }
+      if (existing.peerLinkId && existing.peerLinkId !== peerLink.linkId) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `idempotent DM delivery ${deliveryId} was bound to link ${existing.peerLinkId}, not ${peerLink.linkId}`,
+          409,
+        );
+      }
     }
 
     const normalizedTargetName = target.remoteName.trim().toLowerCase();
@@ -779,6 +790,13 @@ export class PeerBusBridge {
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       localMessageId,
+      peerLinkId: peerLink.linkId,
+      peerNodeId: peerLink.remoteNodeId,
+      peerLinkGeneration: peerLink.generation,
+      senderAgentId: caller.agentId,
+      senderName: caller.name,
+      senderKind: caller.kind ?? Kind.Human,
+      senderLocality: caller.locality ?? Locality.Local,
       now: createdAt,
     });
     if (

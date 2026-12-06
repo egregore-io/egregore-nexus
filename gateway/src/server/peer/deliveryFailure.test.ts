@@ -10,7 +10,7 @@ import { createGatewayStore } from "@server/store/client";
 import { insertCanonicalMessage } from "@server/store/repos/messages";
 import { Kind, Locality, Tier } from "@shared/types";
 import { PeerLinkError, PeerLinkManager } from "./manager";
-import { insertPeerLink } from "./store";
+import { insertPeerLink, bindPeerDmDelivery } from "./store";
 import { DM_FAILURE_RPC, PeerDeliveryFailureReporter, failureReportId } from "./deliveryFailure";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -177,5 +177,95 @@ describe("committed peer DM receiver failure", () => {
     expect(sender.effects.size).toBe(1);
     expect(rpc.mock.calls.every((call) => JSON.stringify(call[3]) === JSON.stringify(rpc.mock.calls[0]![3]))).toBe(true);
     expect((await receiver.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(1);
+  });
+
+  it("reconciles uncertain-receipt delivery failure when remote_message_id is NULL using strict bound provenance, stays idempotent, and rejects conflicts", async () => {
+    const f = await fixture("origin");
+    await bindPeerDmDelivery(f.db, {
+      originNode: "origin",
+      deliveryId: "dm-original",
+      callerKey: "a-original-sender",
+      peerNode: "remote",
+      targetName: "receiver",
+      targetAgentId: "a-receiver",
+      localMessageId: "m-uncertain-origin",
+      peerLinkId: f.link.linkId,
+      peerNodeId: f.link.remoteNodeId,
+      peerLinkGeneration: f.link.generation,
+      senderAgentId: "a-original-sender",
+      senderName: "sender",
+      senderKind: Kind.Agent,
+      senderLocality: Locality.Local,
+      now: 1,
+    });
+    // No bus_messages row exists and remote_message_id is NULL (504 peer_delivery_uncertain path).
+    expect((await f.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+
+    // Wrong recipient, wrong generation, or wrong link must still fail closed.
+    for (const change of [{ failedRecipientAgentId: "same-name-replacement" }, { originGeneration: 2 }]) {
+      const bad = { ...report(), ...change };
+      bad.reportId = failureReportId(bad);
+      await expect(f.reporter.receive(bad, f.ctx)).rejects.toBeInstanceOf(PeerLinkError);
+    }
+    expect(f.effects.size).toBe(0);
+
+    // Valid provenance reconciles, binds remote_message_id, and notifies original sender once.
+    const first = await f.reporter.receive(report(), f.ctx);
+    expect(f.effects.size).toBe(1);
+    const { request } = f.submissions[0]!;
+    expect(request.target).toEqual({ kind: "agent", agentId: "a-original-sender" });
+    expect(JSON.parse(String(request.body))).toMatchObject({
+      localMessageId: "m-uncertain-origin",
+      remoteMessageId: report().remoteMessageId,
+      uncertainReceipt: true,
+    });
+    expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries WHERE delivery_id = 'dm-original'")).rows[0]!.remote_message_id)
+      .toBe(report().remoteMessageId);
+
+    // Replay of the exact same failure report is idempotent.
+    await f.reopen();
+    expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
+    expect(f.effects.size).toBe(1);
+
+    // Conflicting remoteMessageId after uncertain-receipt binding must fail closed (409).
+    const conflicting = { ...report(), remoteMessageId: "m-conflicting" };
+    conflicting.reportId = failureReportId(conflicting);
+    await expect(f.reporter.receive(conflicting, f.ctx)).rejects.toMatchObject({
+      code: "dm_receipt_mismatch",
+      status: 409,
+    });
+    expect(f.effects.size).toBe(1);
+  });
+
+  it("reconciles uncertain-receipt delivery failure for local operator senders without duplicate notices", async () => {
+    const f = await fixture("origin");
+    await bindPeerDmDelivery(f.db, {
+      originNode: "origin",
+      deliveryId: "dm-original",
+      callerKey: "local-operator",
+      peerNode: "remote",
+      targetName: "receiver",
+      targetAgentId: "a-receiver",
+      localMessageId: "m-uncertain-operator",
+      peerLinkId: f.link.linkId,
+      peerNodeId: f.link.remoteNodeId,
+      peerLinkGeneration: f.link.generation,
+      senderName: "operator",
+      senderKind: Kind.Human,
+      senderLocality: Locality.Local,
+      now: 1,
+    });
+
+    const first = await f.reporter.receive(report(), f.ctx);
+    expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
+    expect(f.submissions).toHaveLength(0);
+    const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
+    expect(notices.rows).toHaveLength(1);
+    expect(JSON.parse(String(notices.rows[0]!.body))).toMatchObject({
+      localMessageId: "m-uncertain-operator",
+      remoteMessageId: report().remoteMessageId,
+      operatorName: "operator",
+      uncertainReceipt: true,
+    });
   });
 });

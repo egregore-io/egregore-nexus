@@ -134,26 +134,75 @@ export class PeerDeliveryFailureReporter {
       throw new PeerLinkError("forbidden", "delivery failure link changed", 403);
     }
     const rows = await db.execute({
-      sql: `SELECT d.local_message_id, d.target_agent_id, d.caller_key, m.to_agent_id, m.from_agent_id, m.from_name, m.provenance_json
-        FROM peer_dm_deliveries d JOIN bus_messages m ON m.message_id = d.local_message_id
-        WHERE d.delivery_id = ? AND d.remote_message_id = ? AND m.kind = 'dm'`,
-      args: [report.deliveryId, report.remoteMessageId],
+      sql: `SELECT d.origin_node, d.delivery_id, d.caller_key, d.peer_node, d.target_agent_id,
+                   d.remote_message_id, d.local_message_id,
+                   d.peer_link_id, d.peer_node_id, d.peer_link_generation,
+                   d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality,
+                   m.message_id AS m_message_id, m.kind AS m_kind, m.to_agent_id AS m_to_agent_id,
+                   m.from_agent_id AS m_from_agent_id, m.from_name AS m_from_name, m.provenance_json AS m_provenance_json
+        FROM peer_dm_deliveries d LEFT JOIN bus_messages m ON m.message_id = d.local_message_id
+        WHERE d.delivery_id = ?`,
+      args: [report.deliveryId],
     });
+    let receiptMismatch = false;
     const row = rows.rows.find((r) => {
-      const peer = JSON.parse(String(r.provenance_json))?.peer;
-      return peer?.peerLinkId === link.linkId && peer?.peerNodeId === link.remoteNodeId &&
-        peer?.peerLinkGeneration === link.generation && peer?.deliveryId === report.deliveryId &&
-        peer?.remoteMessageId === report.remoteMessageId && r.target_agent_id === report.failedRecipientAgentId &&
-        r.to_agent_id === report.failedRecipientAgentId;
+      if (r.m_message_id != null) {
+        if (r.m_kind !== "dm") return false;
+        const peer = JSON.parse(String(r.m_provenance_json))?.peer;
+        const provenanceMatches =
+          peer?.peerLinkId === link.linkId &&
+          peer?.peerNodeId === link.remoteNodeId &&
+          peer?.peerLinkGeneration === link.generation &&
+          peer?.deliveryId === report.deliveryId &&
+          r.target_agent_id === report.failedRecipientAgentId &&
+          r.m_to_agent_id === report.failedRecipientAgentId;
+        if (!provenanceMatches) return false;
+        if (
+          (r.remote_message_id != null && r.remote_message_id !== report.remoteMessageId) ||
+          (peer?.remoteMessageId != null && peer.remoteMessageId !== report.remoteMessageId)
+        ) {
+          receiptMismatch = true;
+          return false;
+        }
+        return r.remote_message_id === report.remoteMessageId && peer?.remoteMessageId === report.remoteMessageId;
+      }
+      const boundProvenanceMatches =
+        r.peer_node === link.node &&
+        typeof r.peer_link_id === "string" &&
+        r.peer_link_id === link.linkId &&
+        typeof r.peer_node_id === "string" &&
+        r.peer_node_id === link.remoteNodeId &&
+        Number(r.peer_link_generation) === link.generation &&
+        r.target_agent_id === report.failedRecipientAgentId;
+      if (!boundProvenanceMatches) return false;
+      if (r.remote_message_id != null && r.remote_message_id !== report.remoteMessageId) {
+        receiptMismatch = true;
+        return false;
+      }
+      return true;
     });
+    if (!row && receiptMismatch) {
+      throw new PeerLinkError("dm_receipt_mismatch", "delivery failure remoteMessageId does not match bound receipt", 409);
+    }
     if (!row) throw new PeerLinkError("receipt_pending", "original committed DM receipt unavailable", 409);
-    const provenance = JSON.parse(String(row.provenance_json));
-    const agentId = typeof row.from_agent_id === "string" ? row.from_agent_id : undefined;
-    if (agentId && (row.caller_key !== agentId || provenance.kind !== Kind.Agent || provenance.locality !== Locality.Local)) {
+    const provenance = row.m_provenance_json ? JSON.parse(String(row.m_provenance_json)) : undefined;
+    const agentId = typeof row.m_from_agent_id === "string"
+      ? row.m_from_agent_id
+      : typeof row.sender_agent_id === "string"
+        ? row.sender_agent_id
+        : undefined;
+    const fromName = typeof row.m_from_name === "string"
+      ? row.m_from_name
+      : typeof row.sender_name === "string"
+        ? row.sender_name
+        : undefined;
+    const senderKind = provenance?.kind ?? row.sender_kind;
+    const senderLocality = provenance?.locality ?? row.sender_locality;
+    if (agentId && (row.caller_key !== agentId || senderKind !== Kind.Agent || senderLocality !== Locality.Local)) {
       throw new PeerLinkError("forbidden", "original sender is not a local agent", 403);
     }
-    const operator = !agentId && row.from_name === this.deps.localOperatorName() &&
-      provenance.kind === Kind.Human && provenance.locality === Locality.Local;
+    const operator = !agentId && fromName === this.deps.localOperatorName() &&
+      senderKind === Kind.Human && senderLocality === Locality.Local;
     if (!agentId && !operator) throw new PeerLinkError("forbidden", "original sender is not a local notification target", 403);
     const id = `peer-delivery:${link.linkId}:${report.reportId}`;
     const caller: GatewayCallerIdentity = {
@@ -165,10 +214,33 @@ export class PeerDeliveryFailureReporter {
     if (!current || current.generation !== link.generation || current.remoteNodeId !== link.remoteNodeId || current.approvalState !== "approved") {
       throw new PeerLinkError("forbidden", "delivery failure link changed", 403);
     }
+    if (row.remote_message_id == null) {
+      const bindRes = await db.execute({
+        sql: `UPDATE peer_dm_deliveries
+              SET remote_message_id = ?
+              WHERE origin_node = ? AND delivery_id = ?
+                AND (remote_message_id IS NULL OR remote_message_id = ?)`,
+        args: [
+          report.remoteMessageId,
+          String(row.origin_node),
+          String(row.delivery_id),
+          report.remoteMessageId,
+        ],
+      });
+      if (Number(bindRes.rowsAffected ?? 0) === 0) {
+        throw new PeerLinkError(
+          "dm_receipt_mismatch",
+          "delivery failure remoteMessageId does not match bound receipt",
+          409,
+        );
+      }
+    }
+    const uncertainReceipt = row.m_message_id == null;
     const body = JSON.stringify({
-        reportId: report.reportId, localMessageId: String(row.local_message_id), remoteMessageId: report.remoteMessageId,
-        failedRecipientAgentId: report.failedRecipientAgentId, attempt: report.attempt,
-        errorCode: report.errorCode, ...(agentId ? { senderAgentId: agentId } : { operatorName: this.deps.localOperatorName() }),
+      reportId: report.reportId, localMessageId: String(row.local_message_id), remoteMessageId: report.remoteMessageId,
+      failedRecipientAgentId: report.failedRecipientAgentId, attempt: report.attempt,
+      errorCode: report.errorCode, ...(agentId ? { senderAgentId: agentId } : { operatorName: this.deps.localOperatorName() }),
+      ...(uncertainReceipt ? { uncertainReceipt: true } : {}),
     });
     if (!agentId) {
       // The local operator sink is disjoint from agent name resolution, just like inbound

@@ -130,6 +130,29 @@ fn spoofed_authority_and_unstructured_provider_text_are_refused() {
         &request(),
         None
     ));
+
+    let mut uncertain = request();
+    let mut uncertain_body: Value =
+        serde_json::from_str(uncertain["body"].as_str().unwrap()).unwrap();
+    uncertain_body["uncertainReceipt"] = json!(true);
+    uncertain["body"] = json!(uncertain_body.to_string());
+    assert!(valid_request(
+        command_kinds::notification::SEND,
+        &original,
+        &uncertain,
+        Some(&key())
+    ));
+
+    let mut bad_uncertain = request();
+    let mut bad_body: Value = serde_json::from_str(bad_uncertain["body"].as_str().unwrap()).unwrap();
+    bad_body["uncertainReceipt"] = json!("true");
+    bad_uncertain["body"] = json!(bad_body.to_string());
+    assert!(!valid_request(
+        command_kinds::notification::SEND,
+        &original,
+        &bad_uncertain,
+        Some(&key())
+    ));
 }
 
 #[cfg(unix)]
