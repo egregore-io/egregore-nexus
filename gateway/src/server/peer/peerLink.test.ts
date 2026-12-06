@@ -1895,13 +1895,13 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
     }
   });
 
-  it("emits default-on structured info lifecycle logs for close, replace, and heartbeat_timeout and updates activity on WS pong", async () => {
-    vi.unstubAllEnvs();
-    const infoLogs: Array<Record<string, unknown>> = [];
+  it("updates activity on WS pong and does not emit default-on console.info lifecycle logs when NEXUS_PEER_LIFECYCLE_TRACE is unset", async () => {
+    vi.stubEnv("NEXUS_PEER_LIFECYCLE_TRACE", undefined);
+    const infoLogs: string[] = [];
     const infoSpy = vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
       const line = String(args[0] ?? "");
-      if (line.startsWith("[gateway:peer] ")) {
-        infoLogs.push(JSON.parse(line.slice("[gateway:peer] ".length)) as Record<string, unknown>);
+      if (line.includes("[gateway:peer]") || line.includes("peer.connection.")) {
+        infoLogs.push(line);
       }
     });
     const peerName = "peer-info-logs";
@@ -1951,33 +1951,21 @@ describe("Gateway two-node peer link (Slice 1: link + roster + presence)", () =>
       hostActive.ws.emit("pong", Buffer.alloc(0));
       expect(hostActive.lastActivityAt).toBe(50_600);
 
-      // Replace first connection -> emits peer.connection.replaced and peer.connection.closed.
+      // Replace first connection -> still no default-on console.info lifecycle logs.
       fakeNow += 100;
       await openPeer();
       await waitFor(() =>
-        infoLogs.some((e) => e.event === "peer.connection.replaced") &&
-        infoLogs.some((e) => e.event === "peer.connection.closed" && e.localCloseCause === "manager_replacement"),
+        (host.manager as unknown as { active: Map<string, unknown> }).active.get(peerName) !== hostActive,
       );
-      const replacedEvent = infoLogs.find((e) => e.event === "peer.connection.replaced")!;
-      expect(replacedEvent).toMatchObject({
-        level: "info",
-        node: peerName,
-        generation: 1,
-        direction: "inbound",
-        localCloseCause: "manager_replacement",
-        inFlightRpcs: 0,
-      });
-      expect(typeof replacedEvent.linkId).toBe("string");
 
-      // Advance past heartbeatIdleTimeoutMs (250 * 3 + 125 = 875ms) -> emits peer.connection.heartbeat_timeout + closed.
+      // Advance past heartbeatIdleTimeoutMs (250 * 3 + 125 = 875ms) -> closes without default-on console.info logs.
       fakeNow += 2_000;
-      await waitFor(() =>
-        infoLogs.some((e) => e.event === "peer.connection.heartbeat_timeout") &&
-        infoLogs.some((e) => e.event === "peer.connection.closed" && e.localCloseCause === "heartbeat_timeout"),
-      );
+      await waitFor(() => !host.manager.isPeerConnected(peerName));
+      expect(infoLogs).toEqual([]);
     } finally {
       for (const s of sockets) s.terminate();
       infoSpy.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 });

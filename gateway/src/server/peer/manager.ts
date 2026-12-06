@@ -215,7 +215,6 @@ let nextPeerLifecycleId = 0;
 
 interface ActivePeerConnection {
   node: string;
-  linkId?: string;
   wireNodeName: string;
   generation: number;
   mode: PeerLinkMode;
@@ -226,7 +225,6 @@ interface ActivePeerConnection {
   handshakeComplete: boolean;
   controlChain: Promise<void>;
   lastActivityAt: number;
-  localCloseCause?: PeerLifecycleCloseCause;
   lifecycleTrace?: PeerLifecycleTrace;
   pingTimer?: ReturnType<typeof setInterval>;
   livenessProbeWaiters?: Set<() => void>;
@@ -240,7 +238,6 @@ type InboundPeerAuthResult =
   | {
       ok: true;
       node: string;
-      linkId: string;
       wireNodeName: string;
       generation: number;
       mode: PeerLinkMode;
@@ -415,49 +412,6 @@ export class PeerLinkManager {
   ): PeerLifecycleTrace | undefined {
     if (!this.tracePeerLifecycle || !isValidNodeName(peer)) return undefined;
     return { id: ++nextPeerLifecycleId, peer, generation, direction, transport };
-  }
-
-  /** Default-on structured info logging for peer connection close/replace/heartbeat events. */
-  private emitPeerLifecycleInfo(
-    event:
-      | "peer.connection.replaced"
-      | "peer.connection.closed"
-      | "peer.connection.heartbeat_timeout",
-    fields: {
-      node: string;
-      linkId?: string;
-      generation: number;
-      direction: "inbound" | "outbound";
-      code?: number;
-      reason?: string;
-      localCloseCause?: string;
-      wasActive?: boolean;
-      inFlightRpcs: number;
-      lastActivityAgeMs: number;
-    },
-  ): void {
-    try {
-      const sanitizedReason = fields.reason ? sanitizePeerLogReason(fields.reason) : undefined;
-      console.info(
-        `[gateway:peer] ${JSON.stringify({
-          level: "info",
-          event,
-          ts: Date.now(),
-          node: fields.node,
-          ...(fields.linkId ? { linkId: fields.linkId } : {}),
-          generation: fields.generation,
-          direction: fields.direction,
-          ...(fields.code !== undefined ? { code: fields.code } : {}),
-          ...(sanitizedReason ? { reason: sanitizedReason } : {}),
-          ...(fields.localCloseCause ? { localCloseCause: fields.localCloseCause } : {}),
-          ...(fields.wasActive !== undefined ? { wasActive: fields.wasActive } : {}),
-          inFlightRpcs: fields.inFlightRpcs,
-          lastActivityAgeMs: fields.lastActivityAgeMs,
-        })}`,
-      );
-    } catch {
-      // Info logging must never interfere with transport.
-    }
   }
 
   /** Opt-in Gateway stderr diagnostics. Deliberately do not accept raw frame, reason or error text. */
@@ -674,21 +628,9 @@ export class PeerLinkManager {
     const { node, generation, direction } = conn;
     if (this.active.get(node) !== conn) return;
     this.active.delete(node);
-    conn.localCloseCause ??= "liveness_probe_timeout";
     if (conn.lifecycleTrace) {
       conn.lifecycleTrace.localCloseCause ??= "liveness_probe_timeout";
     }
-    const inFlightRpcs = conn.pendingRpcs.size;
-    const lastActivityAgeMs = Math.max(0, this.now() - conn.lastActivityAt);
-    this.emitPeerLifecycleInfo("peer.connection.heartbeat_timeout", {
-      node,
-      linkId: conn.linkId,
-      generation,
-      direction,
-      localCloseCause: conn.localCloseCause,
-      inFlightRpcs,
-      lastActivityAgeMs,
-    });
     this.logPeerLifecycle(conn.lifecycleTrace, "close", {
       code: 1006,
       wasActive: true,
@@ -899,7 +841,6 @@ export class PeerLinkManager {
     }
     for (const [node, conn] of [...this.active.entries()]) {
       this.active.delete(node);
-      conn.localCloseCause ??= "gateway_shutdown";
       if (conn.lifecycleTrace) conn.lifecycleTrace.localCloseCause ??= "gateway_shutdown";
       this.cleanupConnectionState(conn, "gateway shutdown");
       closing.push(closeWebSocketQuietly(conn.ws, 1001, "gateway shutdown"));
@@ -1925,8 +1866,6 @@ export class PeerLinkManager {
         "inbound",
         auth.claimedNode,
         auth.wireNodeName,
-        undefined,
-        auth.linkId,
       );
     });
   }
@@ -2094,7 +2033,6 @@ export class PeerLinkManager {
     return {
       ok: true,
       node: link.node,
-      linkId: link.linkId,
       wireNodeName: link.wireNodeName,
       generation: link.generation,
       mode: link.mode,
@@ -2824,8 +2762,6 @@ export class PeerLinkManager {
             "inbound",
             auth.claimedNode,
             auth.wireNodeName,
-            undefined,
-            auth.linkId,
           );
           if (this.active.get(auth.node)?.ws === encrypted) {
             for (const queued of framesToReplay) {
@@ -2982,7 +2918,6 @@ export class PeerLinkManager {
         undefined,
         link.wireNodeName,
         lifecycleTrace,
-        link.linkId,
       );
     };
 
@@ -3110,7 +3045,6 @@ export class PeerLinkManager {
     claimedRemoteNode?: string,
     wireNodeName?: string,
     outboundTrace?: PeerLifecycleTrace,
-    linkId?: string,
   ): void {
     attachSocketErrorGuard(ws);
     if (!this.allowTalkMode && mode === "talk") {
@@ -3141,22 +3075,11 @@ export class PeerLinkManager {
       direction,
       ws instanceof EncryptedPeerSocket ? "relay" : "direct",
     );
-    const resolvedLinkId = linkId ?? this.outboundTargets.get(node)?.linkId;
     const previous = this.active.get(node);
     if (previous && previous.ws !== ws) {
       this.active.delete(node);
-      previous.localCloseCause ??= "manager_replacement";
       if (previous.lifecycleTrace) previous.lifecycleTrace.localCloseCause ??= "manager_replacement";
       const replacedAt = this.now();
-      this.emitPeerLifecycleInfo("peer.connection.replaced", {
-        node,
-        linkId: previous.linkId ?? resolvedLinkId,
-        generation: previous.generation,
-        direction: previous.direction,
-        localCloseCause: previous.localCloseCause,
-        inFlightRpcs: previous.pendingRpcs.size,
-        lastActivityAgeMs: Math.max(0, replacedAt - previous.lastActivityAt),
-      });
       this.logPeerLifecycle(previous.lifecycleTrace, "replacement", { successorId: lifecycleTrace?.id });
       void this.recordDisconnectTimestampBestEffort(node, previous.generation, replacedAt);
       this.cleanupConnectionState(previous, "replaced by newer connection");
@@ -3165,7 +3088,6 @@ export class PeerLinkManager {
 
     const conn: ActivePeerConnection = {
       node,
-      linkId: resolvedLinkId,
       wireNodeName: wireNodeName ?? claimedRemoteNode ?? node,
       generation,
       mode,
@@ -3197,17 +3119,7 @@ export class PeerLinkManager {
       }
       const activityAgeMs = Math.max(0, this.now() - conn.lastActivityAt);
       if (activityAgeMs > this.heartbeatIdleTimeoutMs) {
-        conn.localCloseCause ??= "heartbeat_timeout";
         if (lifecycleTrace) lifecycleTrace.localCloseCause ??= "heartbeat_timeout";
-        this.emitPeerLifecycleInfo("peer.connection.heartbeat_timeout", {
-          node: currentLabel,
-          linkId: conn.linkId,
-          generation: conn.generation,
-          direction: conn.direction,
-          localCloseCause: conn.localCloseCause,
-          inFlightRpcs: conn.pendingRpcs.size,
-          lastActivityAgeMs: activityAgeMs,
-        });
         ws.terminate();
         return;
       }
@@ -3260,21 +3172,6 @@ export class PeerLinkManager {
     ws.once("close", (code, reason) => {
       const currentLabel = conn.node;
       const wasActive = this.active.get(currentLabel) === conn;
-      const inFlightRpcs = conn.pendingRpcs.size;
-      const lastActivityAgeMs = Math.max(0, this.now() - conn.lastActivityAt);
-      const closeDetail = reason.toString("utf8").trim();
-      this.emitPeerLifecycleInfo("peer.connection.closed", {
-        node: currentLabel,
-        linkId: conn.linkId,
-        generation: conn.generation,
-        direction: conn.direction,
-        code,
-        reason: closeDetail || undefined,
-        localCloseCause: conn.localCloseCause ?? "unknown",
-        wasActive,
-        inFlightRpcs,
-        lastActivityAgeMs,
-      });
       this.logPeerLifecycle(lifecycleTrace, "close", { code, wasActive, lastActivityAt: conn.lastActivityAt });
       if (wasActive) {
         this.active.delete(currentLabel);
@@ -3284,6 +3181,7 @@ export class PeerLinkManager {
       });
       if (wasActive && !this.stopped && this.isCurrentGeneration(currentLabel, generation)) {
         this.lastRosterDigestByPeer.delete(currentLabel);
+        const closeDetail = reason.toString("utf8").trim();
         const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
         const relayCloseMessage = describeRelayCloseReason(code, reason);
         if (nonReconnectable) {
@@ -4159,14 +4057,6 @@ function parseMetadataObject(raw: unknown): Record<string, unknown> {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function sanitizePeerLogReason(raw: string): string | undefined {
-  const cleaned = redactPeerText(raw)
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .trim();
-  if (!cleaned) return undefined;
-  return cleaned.length > 128 ? `${cleaned.slice(0, 125)}...` : cleaned;
 }
 
 function parseUpgradeHttpStatus(error: Error): number | undefined {
