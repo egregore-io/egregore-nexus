@@ -403,14 +403,7 @@ async fn dispatch_tool_call(
                     caller.name
                 )));
             }
-            let Some(provider) = hub.get_provider(&provider_id) else {
-                // A provider removed moments ago answers like an in-flight call it interrupted
-                // (-32004), not like a tool that never existed (-32601). T-896.
-                if hub.was_recently_removed_dynamic(&provider_id) {
-                    return Err(HubError::ProviderOffline(provider_id));
-                }
-                return Err(HubError::UnknownTool(wire_name.to_string()));
-            };
+            let provider = hub.provider_for_call(&provider_id, wire_name)?;
             if !provider.online() {
                 return Err(HubError::ProviderOffline(provider_id));
             }

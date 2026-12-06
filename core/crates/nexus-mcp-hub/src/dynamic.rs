@@ -791,6 +791,10 @@ impl DynamicProvider {
     /// The first recorded reason wins; later calls keep it.
     /// Returns `true` if this call performed the online -> offline transition.
     pub fn mark_offline(&self, reason: RegistrationEnd) -> bool {
+        #[cfg(feature = "test-support")]
+        if reason == RegistrationEnd::Unregistered {
+            test_support::before_unregister_drain(&self.id);
+        }
         let transitioned = {
             let mut lease = self.lease.lock().expect("lease lock poisoned");
             let was_offline = lease.ended.is_some();
@@ -1102,6 +1106,8 @@ pub mod test_support {
 
     /// A hook run by [`super::DynamicProvider::heartbeat`] for one provider id.
     pub type HeartbeatHook = Arc<dyn Fn() + Send + Sync>;
+    /// A hook run before the removed registration is drained, for one provider id.
+    pub type UnregisterHook = Arc<dyn Fn() + Send + Sync>;
 
     fn hooks() -> &'static Mutex<HashMap<String, HeartbeatHook>> {
         static HOOKS: OnceLock<Mutex<HashMap<String, HeartbeatHook>>> = OnceLock::new();
@@ -1125,6 +1131,34 @@ pub mod test_support {
 
     pub(crate) fn before_heartbeat_lease_lock(provider_id: &str) {
         let hook = hooks()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(provider_id).cloned());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn unregister_hooks() -> &'static Mutex<HashMap<String, UnregisterHook>> {
+        static HOOKS: OnceLock<Mutex<HashMap<String, UnregisterHook>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Hold an unregister after removal from the registry but before draining the retired provider.
+    /// `None` removes the hook.
+    pub fn set_unregister_pre_drain_hook(provider_id: &str, hook: Option<UnregisterHook>) {
+        let mut map = unregister_hooks()
+            .lock()
+            .expect("test-support hooks poisoned");
+        if let Some(hook) = hook {
+            map.insert(provider_id.to_string(), hook);
+        } else {
+            map.remove(provider_id);
+        }
+    }
+
+    pub(crate) fn before_unregister_drain(provider_id: &str) {
+        let hook = unregister_hooks()
             .lock()
             .ok()
             .and_then(|map| map.get(provider_id).cloned());

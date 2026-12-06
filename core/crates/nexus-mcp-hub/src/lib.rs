@@ -96,6 +96,8 @@ pub struct McpHub {
     /// Bounded, expiring record of dynamic provider ids removed by unregister (T-896): a fresh
     /// `tools/call` to one of their tools reports `ProviderOffline` (-32004, like an in-flight
     /// call interrupted by the removal) instead of `UnknownTool` (-32601).
+    /// Order: acquire `providers` first, then `dynamic_providers` if needed, then this lock.
+    /// Publishing or clearing a tombstone on a registry change shares the provider write guard.
     removed_dynamic: std::sync::Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
 }
 
@@ -268,6 +270,7 @@ impl McpHub {
         if guard.contains_key(&id) {
             return Err(HubError::DuplicateProvider(id));
         }
+        self.forget_removed_dynamic(&id);
         guard.insert(id, provider);
         drop(guard);
         self.sessions.notify_tools_list_changed_all();
@@ -282,11 +285,15 @@ impl McpHub {
                 .dynamic_providers
                 .write()
                 .expect("dynamic_providers lock poisoned");
-            (providers.remove(provider_id), dyn_map.remove(provider_id))
+            let removed = providers.remove(provider_id);
+            let removed_dyn = dyn_map.remove(provider_id);
+            if removed_dyn.is_some() {
+                self.remember_removed_dynamic(provider_id);
+            }
+            (removed, removed_dyn)
         };
         if let Some(d) = removed_dyn {
             d.mark_offline(RegistrationEnd::Unregistered);
-            self.remember_removed_dynamic(provider_id);
         }
         if removed.is_some() {
             self.sessions.notify_tools_list_changed_all();
@@ -300,6 +307,23 @@ impl McpHub {
             .expect("providers lock poisoned")
             .get(provider_id)
             .cloned()
+    }
+
+    /// Resolve a provider or its tombstone at the same registry snapshot. A concurrent
+    /// re-registration must not clear the tombstone between the miss and its classification.
+    pub(crate) fn provider_for_call(
+        &self,
+        provider_id: &str,
+        wire_name: &str,
+    ) -> Result<Arc<dyn McpProvider>, HubError> {
+        let providers = self.providers.read().expect("providers lock poisoned");
+        if let Some(provider) = providers.get(provider_id) {
+            return Ok(Arc::clone(provider));
+        }
+        if self.was_recently_removed_dynamic(provider_id) {
+            return Err(HubError::ProviderOffline(provider_id.to_string()));
+        }
+        Err(HubError::UnknownTool(wire_name.to_string()))
     }
 
     /// Look up a dynamically registered provider by ID.
@@ -403,11 +427,14 @@ impl McpHub {
             };
             existing.check_registration_id(registration_id)?;
             providers.remove(provider_id);
-            dyn_map.remove(provider_id)
+            let removed = dyn_map.remove(provider_id);
+            if removed.is_some() {
+                self.remember_removed_dynamic(provider_id);
+            }
+            removed
         };
         if let Some(d) = removed {
             d.mark_offline(RegistrationEnd::Unregistered);
-            self.remember_removed_dynamic(provider_id);
             self.sessions.notify_tools_list_changed_all();
         }
         Ok(())

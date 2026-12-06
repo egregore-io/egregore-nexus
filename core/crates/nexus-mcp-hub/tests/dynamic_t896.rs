@@ -8,7 +8,7 @@
 //!   (bounded tombstone), like an in-flight call the removal interrupted; never-registered stays
 //!   -32601.
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -19,13 +19,15 @@ use tower::ServiceExt;
 
 use nexus_mcp_hub::broker::{BrokerClient, StubBrokerClient};
 use nexus_mcp_hub::dynamic::{
-    DynamicProvider, RegisterDynamicProviderRequest, SubmitInvocationResultRequest,
+    test_support, DynamicProvider, RegisterDynamicProviderRequest, SubmitInvocationResultRequest,
     MAX_IN_FLIGHT_PULL_BYTES, MAX_IN_FLIGHT_PULL_INVOCATIONS,
 };
 use nexus_mcp_hub::focus::FocusStore;
 use nexus_mcp_hub::http::MCP_SESSION_HEADER;
 use nexus_mcp_hub::tokens::IssueTokenRequest;
-use nexus_mcp_hub::types::{HubError, McpProvider, ToolCallRequest, VerifiedCaller};
+use nexus_mcp_hub::types::{
+    HubError, McpProvider, ToolCallRequest, VerifiedCaller, BUILTIN_BUS_PROVIDER_ID,
+};
 use nexus_mcp_hub::vault::InMemoryVault;
 use nexus_mcp_hub::McpHub;
 
@@ -325,6 +327,7 @@ async fn register(hub: &Arc<McpHub>, provider_id: &str) -> String {
         Some(json!({
             "providerId": provider_id,
             "displayName": "Board",
+            "ifVacant": true,
             "invoke": { "transport": "pull" },
             "tools": [{ "id": "ping", "description": "Ping.", "inputSchema": { "type": "object" } }]
         })),
@@ -364,4 +367,77 @@ async fn a_just_unregistered_provider_answers_offline_not_unknown_tool() {
     assert!(!hub.was_recently_removed_dynamic("tomb_srv"));
     let resp = call_wire(&hub, &tok, &sid, "tomb_srv__missing").await;
     assert_eq!(resp["error"]["code"], -32601, "{resp}");
+}
+
+async fn replacement_while_old_provider_drains(id: &'static str, generic: bool) {
+    let hub = test_hub();
+    let token = issue_caller(&hub, "a_tomb_race");
+    let session = init_session(&hub, &token).await;
+    let registration = register(&hub, id).await;
+    let old = hub.get_dynamic_provider(id).unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let resume_rx = Mutex::new(resume_rx);
+    let deadline = Duration::from_secs(10);
+    test_support::set_unregister_pre_drain_hook(
+        id,
+        Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            resume_rx.lock().unwrap().recv_timeout(deadline).unwrap();
+        })),
+    );
+    let removal = {
+        let hub = Arc::clone(&hub);
+        let registration = registration.clone();
+        std::thread::spawn(move || {
+            if generic {
+                assert!(hub.unregister_provider(id).is_some());
+            } else {
+                hub.unregister_dynamic_provider(id, Some(&registration))
+                    .unwrap();
+            }
+        })
+    };
+    entered_rx
+        .recv_timeout(deadline)
+        .expect("unregister reached the old registration's drain");
+
+    let gap = call_wire(&hub, &token, &session, &format!("{id}__ping")).await;
+    let successor_id = register(&hub, id).await;
+    resume_tx.send(()).unwrap();
+    removal.join().unwrap();
+    test_support::set_unregister_pre_drain_hook(id, None);
+
+    assert_ne!(successor_id, registration);
+    assert!(!hub.was_recently_removed_dynamic(id), "stale tombstone");
+    assert_eq!(gap["error"]["code"], -32004, "{gap}");
+    assert!(!old.online());
+    let successor = hub.get_dynamic_provider(id).unwrap();
+    assert_eq!(successor.registration_id(), successor_id);
+    assert!(successor.online());
+}
+
+#[tokio::test]
+async fn dynamic_unregister_cannot_stamp_a_tombstone_after_reregistration() {
+    replacement_while_old_provider_drains("tomb_race_dynamic", false).await;
+}
+
+#[tokio::test]
+async fn generic_unregister_cannot_stamp_a_tombstone_after_reregistration() {
+    replacement_while_old_provider_drains("tomb_race_generic", true).await;
+}
+
+#[tokio::test]
+async fn a_non_dynamic_successor_also_clears_the_old_dynamic_tombstone() {
+    let hub = test_hub();
+    let id = BUILTIN_BUS_PROVIDER_ID;
+    let builtin = hub.unregister_provider(id).unwrap();
+    let registration = register(&hub, id).await;
+    hub.unregister_dynamic_provider(id, Some(&registration))
+        .unwrap();
+    assert!(hub.was_recently_removed_dynamic(id));
+    hub.register_provider(builtin).unwrap();
+    assert!(!hub.was_recently_removed_dynamic(id));
+    assert!(hub.unregister_provider(id).is_some());
+    assert!(!hub.was_recently_removed_dynamic(id));
 }
