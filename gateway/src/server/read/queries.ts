@@ -202,6 +202,7 @@ export interface AgentSummaryRow {
   defaultHarness?: string;
   tier?: string;
   disabled: boolean;
+  autoReply?: import("@shared/types").AutoReplyMode;
   activeRuntime?: AgentRuntimeRow;
   remote?: boolean;
   node?: string;

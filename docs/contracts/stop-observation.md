@@ -11,7 +11,7 @@ Lifecycle Stop/removal and ordinary prompt delivery retain their separate author
 | Headless ACP | A matched `session/prompt` response with `stopReason: cancelled` | Same connection and current request required; older unresolved work keeps state unknown. Local `session/cancel` enqueue is not terminal evidence. Strict delivery still rejects a cancelled prompt. |
 | Headed Claude | Structured native root interruption naming the current hook prompt and assistant message ancestry | Requires captured source identity, append floor, prefix continuity and complete typed tail; rejects sidechains, foreign/stale roots, malformed tails and ambiguous ancestry. Rendered interruption text is not evidence. |
 | Headed Antigravity | A matched root `Stop` with known `fullyIdle` | Ends the foreground turn even when `fullyIdle=false`; child liveness and reporting remain independent. Foreign, missing or ambiguous terminal records cannot end it. |
-| Codex app-server | Existing exact-owner, exact-active-turn `turn/completed` or non-retrying terminal failure | RPC interrupt acknowledgment is not terminal evidence. Stale, sibling or replaced ownership cannot end the current turn. |
+| Codex app-server | Existing exact-owner, exact-active-turn `turn/completed` or non-retrying terminal failure | RPC interrupt acknowledgment is not terminal evidence. Stale, sibling or replaced ownership cannot end the current turn. A registered pre-thread app-server reports unavailable and never falls through to PTY or ACP for observation or Stop. |
 
 ## Bounded fast path
 
@@ -38,6 +38,20 @@ then projects the existing `queue.snapshot` through its session/owner/revision f
 The usual periodic refresh remains the fallback for missed wakes or older daemons.
 Clients keep the existing queue observation acceptance rules, even when the queue cursor
 has not advanced. Neither an interrupt receipt nor the private wake directly clears a turn.
+
+## Headed Claude model selection
+
+A queued model/effort change waits for the current binding's native turn boundary
+and releases the input lane between attempts. A missing or unread native fact
+does not spend the bounded composer readiness budget. Stage and Enter still
+check authority, current terminal observation, and the human-input fences. If
+the composer cannot accept the command after verified idle, the request settles
+as not sent, not a provider refusal. Only a correlated native confirmation
+establishes a successful switch. The model state exposes a bounded pre-send
+guard code without terminal text, tool data, or credentials. An explicit Stop
+at an unproved boundary may retire an entirely unwritten selection only while
+holding the input lane. Stop during a known open turn preserves the queued
+selection, and Stop still cannot overtake a staged or partially sent switch.
 
 ## Timing diagnostics and evidence limits
 

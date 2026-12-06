@@ -9,14 +9,25 @@ use serde_json::Value;
 
 /// Fixed block size for chained checkpoint hashes over transcript prefixes.
 pub const CONTINUITY_BLOCK_SIZE: usize = 64 * 1024;
+/// Bounded edge sample size (first 4 KiB and last 4 KiB before `checked_offset`) used for O(1)
+/// continuity checks without full-file reads or double SHA-256 on the hot path.
+pub const CONTINUITY_SAMPLE_BYTES: usize = 4096;
 const CHAIN_GENESIS: [u8; 32] = [0u8; 32];
+const BLOCK_CHAIN_CHUNK_LEN: usize = 256;
 
 /// Chained SHA-256 hashes over fixed `CONTINUITY_BLOCK_SIZE` blocks plus the trailing partial
 /// block. Each full block hash commits to the previous block's hash (`SHA256(prev || block)`),
 /// allowing O(1) verification of any individual block as well as streaming full-prefix validation.
+///
+/// Completed block hashes are stored in `BLOCK_CHAIN_CHUNK_LEN`-sized `Arc` chunks (16 MiB of
+/// transcript per chunk) so `Clone` shares completed chunks (`O(chunks)` pointer copies) and
+/// block-boundary updates avoid cloning historical 16 MiB prefix chunks.
 #[derive(Clone)]
 struct BlockChainState {
-    block_chain: Vec<[u8; 32]>,
+    full_chunks: Vec<std::sync::Arc<Vec<[u8; 32]>>>,
+    tail_chunk: std::sync::Arc<Vec<[u8; 32]>>,
+    total_blocks: usize,
+    last_block_digest: [u8; 32],
     partial_len: usize,
     partial_hasher: sha2::Sha256,
     partial_digest: [u8; 32],
@@ -29,7 +40,10 @@ impl BlockChainState {
         partial_hasher.update(CHAIN_GENESIS);
         let partial_digest = partial_hasher.clone().finalize().into();
         Self {
-            block_chain: Vec::new(),
+            full_chunks: Vec::new(),
+            tail_chunk: std::sync::Arc::new(Vec::new()),
+            total_blocks: 0,
+            last_block_digest: CHAIN_GENESIS,
             partial_len: 0,
             partial_hasher,
             partial_digest,
@@ -46,7 +60,15 @@ impl BlockChainState {
             bytes = &bytes[take..];
             if self.partial_len == CONTINUITY_BLOCK_SIZE {
                 let block_digest: [u8; 32] = self.partial_hasher.clone().finalize().into();
-                self.block_chain.push(block_digest);
+                let tail = std::sync::Arc::make_mut(&mut self.tail_chunk);
+                tail.push(block_digest);
+                if tail.len() == BLOCK_CHAIN_CHUNK_LEN {
+                    let sealed =
+                        std::mem::replace(&mut self.tail_chunk, std::sync::Arc::new(Vec::new()));
+                    self.full_chunks.push(sealed);
+                }
+                self.total_blocks += 1;
+                self.last_block_digest = block_digest;
                 self.partial_hasher = sha2::Sha256::new();
                 self.partial_hasher.update(block_digest);
                 self.partial_len = 0;
@@ -55,28 +77,41 @@ impl BlockChainState {
         self.partial_digest = self.partial_hasher.clone().finalize().into();
     }
 
+    fn get_block(&self, block_index: usize) -> Option<[u8; 32]> {
+        if block_index >= self.total_blocks {
+            return None;
+        }
+        let chunk_idx = block_index / BLOCK_CHAIN_CHUNK_LEN;
+        let in_chunk = block_index % BLOCK_CHAIN_CHUNK_LEN;
+        if chunk_idx < self.full_chunks.len() {
+            self.full_chunks[chunk_idx].get(in_chunk).copied()
+        } else {
+            self.tail_chunk.get(in_chunk).copied()
+        }
+    }
+
     fn prev_chain_for(&self, block_index: usize) -> [u8; 32] {
         if block_index == 0 {
             CHAIN_GENESIS
         } else {
-            self.block_chain[block_index - 1]
+            self.get_block(block_index - 1).unwrap_or(CHAIN_GENESIS)
         }
     }
 
     fn verify_full_block(&self, file: &std::fs::File, block_index: usize, buf: &mut [u8]) -> bool {
         use sha2::Digest;
-        let Some(expected) = self.block_chain.get(block_index) else {
+        let Some(expected) = self.get_block(block_index) else {
             return false;
         };
         let offset = (block_index as u64).saturating_mul(CONTINUITY_BLOCK_SIZE as u64);
-        if read_exact_at_file(file, offset, &mut buf[..CONTINUITY_BLOCK_SIZE]).is_err() {
+        if read_exact_at_file(file, offset, &mut buf[..CONTINUITY_BLOCK_SIZE], None).is_err() {
             return false;
         }
         let mut hasher = sha2::Sha256::new();
         hasher.update(self.prev_chain_for(block_index));
         hasher.update(&buf[..CONTINUITY_BLOCK_SIZE]);
         let actual: [u8; 32] = hasher.finalize().into();
-        actual == *expected
+        actual == expected
     }
 
     fn verify_partial_block(&self, file: &std::fs::File, buf: &mut [u8]) -> bool {
@@ -84,15 +119,85 @@ impl BlockChainState {
         if self.partial_len == 0 {
             return true;
         }
-        let offset = (self.block_chain.len() as u64).saturating_mul(CONTINUITY_BLOCK_SIZE as u64);
-        if read_exact_at_file(file, offset, &mut buf[..self.partial_len]).is_err() {
+        let offset = (self.total_blocks as u64).saturating_mul(CONTINUITY_BLOCK_SIZE as u64);
+        if read_exact_at_file(file, offset, &mut buf[..self.partial_len], None).is_err() {
             return false;
         }
         let mut hasher = sha2::Sha256::new();
-        hasher.update(self.prev_chain_for(self.block_chain.len()));
+        hasher.update(self.last_block_digest);
         hasher.update(&buf[..self.partial_len]);
         let actual: [u8; 32] = hasher.finalize().into();
         actual == self.partial_digest
+    }
+}
+
+/// Deterministic per-reader/session counters for transcript file opens and payload/sample bytes
+/// read.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranscriptReadMetrics {
+    pub file_opens: u64,
+    pub bytes_read: u64,
+}
+
+impl TranscriptReadMetrics {
+    pub fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            file_opens: self.file_opens.saturating_sub(earlier.file_opens),
+            bytes_read: self.bytes_read.saturating_sub(earlier.bytes_read),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptReadCounters {
+    pub(crate) file_opens: std::sync::atomic::AtomicU64,
+    pub(crate) bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TranscriptReadCounters {
+    pub(crate) fn snapshot(&self) -> TranscriptReadMetrics {
+        use std::sync::atomic::Ordering;
+        TranscriptReadMetrics {
+            file_opens: self.file_opens.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl<R> CountingReader<R> {
+    fn new(
+        inner: R,
+        bytes_read: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        Self { inner, bytes_read }
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(counter) = &self.bytes_read {
+                counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 
@@ -106,13 +211,16 @@ pub struct ClaudeTranscriptRead {
     bytes: Vec<u8>,
     /// Cached absolute byte offset after the last complete JSON value in `bytes`.
     scanned_end: std::sync::OnceLock<u64>,
+    counters: Option<std::sync::Arc<TranscriptReadCounters>>,
 }
 
 /// Append-only continuity evidence. Retaining the handle keeps the original file resource alive;
-/// the incremental SHA-256 hasher and chained 64 KiB block hashes advance only over complete
-/// parsed records without re-hashing historical prefix bytes. Every `continues` check verifies
-/// 100% of `0..self.len` synchronously against both the chained block hashes and full-prefix
-/// SHA-256 digest before any model observation may be admitted or emitted.
+/// the incremental SHA-256 hasher, chained 64 KiB block hashes, and 4 KiB edge samples advance
+/// only over complete parsed records without re-hashing historical prefix bytes. Hot-path
+/// `continues` checks path, OS handle identity, monotonic bounds, and O(1) edge samples (or
+/// full in-memory slice when `start_offset == 0`); full-prefix chained-block + SHA-256
+/// verification remains available via `verify_full_prefix` / `verify_full_prefix_rate_limited`
+/// for off-hot-path scrubs and cold-start restoration.
 #[derive(Clone)]
 pub struct ClaudeTranscriptCheckpoint {
     path: std::path::PathBuf,
@@ -121,6 +229,49 @@ pub struct ClaudeTranscriptCheckpoint {
     digest: [u8; 32],
     hasher: sha2::Sha256,
     blocks: BlockChainState,
+    prefix_sample: Vec<u8>,
+    boundary_tail_sample: Vec<u8>,
+}
+
+/// Platform-portable file identity (`(dev, ino)` on Unix, creation timestamp fallback elsewhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptFileId {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    Fallback {
+        created: Option<std::time::SystemTime>,
+    },
+}
+
+impl TranscriptFileId {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self::Unix {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self::Fallback {
+                created: meta.created().ok(),
+            }
+        }
+    }
+
+    pub fn is_reliable(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            matches!(self, Self::Fallback { created: Some(_) })
+        }
+    }
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -128,18 +279,234 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
-fn read_exact_at_file(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn open_regular_transcript_file(
+    path: &std::path::Path,
+    counters: Option<&TranscriptReadCounters>,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if let Some(counters) = counters {
+        counters
+            .file_opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing non-regular transcript file {}", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+pub(crate) fn update_edge_samples(
+    prefix: &mut Vec<u8>,
+    boundary: &mut Vec<u8>,
+    prev_len: u64,
+    delta: &[u8],
+) {
+    if delta.is_empty() {
+        return;
+    }
+    let new_len = prev_len.saturating_add(delta.len() as u64);
+    if new_len > CONTINUITY_SAMPLE_BYTES as u64 {
+        if delta.len() >= CONTINUITY_SAMPLE_BYTES {
+            boundary.clear();
+            boundary.extend_from_slice(&delta[delta.len() - CONTINUITY_SAMPLE_BYTES..]);
+        } else if prev_len > CONTINUITY_SAMPLE_BYTES as u64 {
+            let keep = CONTINUITY_SAMPLE_BYTES - delta.len();
+            let drop = boundary.len().saturating_sub(keep);
+            boundary.drain(..drop);
+            boundary.extend_from_slice(delta);
+        } else {
+            let start = (new_len as usize) - CONTINUITY_SAMPLE_BYTES;
+            let prev_prefix_len = (prev_len as usize).min(prefix.len());
+            boundary.clear();
+            if start < prev_prefix_len {
+                boundary.extend_from_slice(&prefix[start..prev_prefix_len]);
+            }
+            boundary.extend_from_slice(delta);
+        }
+    }
+    if prefix.len() < CONTINUITY_SAMPLE_BYTES {
+        let need = CONTINUITY_SAMPLE_BYTES - prefix.len();
+        let take = need.min(delta.len());
+        prefix.extend_from_slice(&delta[..take]);
+    }
+}
+
+pub(crate) fn capture_edge_samples_from_file(
+    file: &std::fs::File,
+    offset: u64,
+    counters: Option<&TranscriptReadCounters>,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    if offset == 0 {
+        return Ok(Some((Vec::new(), Vec::new())));
+    }
+    let meta = file.metadata()?;
+    if meta.len() < offset {
+        return Ok(None);
+    }
+    let prefix_len = (offset as usize).min(CONTINUITY_SAMPLE_BYTES);
+    let mut prefix = vec![0u8; prefix_len];
+    match read_exact_at_file(file, 0, &mut prefix, counters) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let mut boundary = Vec::new();
+    if offset > CONTINUITY_SAMPLE_BYTES as u64 {
+        boundary.resize(CONTINUITY_SAMPLE_BYTES, 0);
+        let boundary_offset = offset - CONTINUITY_SAMPLE_BYTES as u64;
+        match read_exact_at_file(file, boundary_offset, &mut boundary, counters) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some((prefix, boundary)))
+}
+
+pub(crate) fn verify_edge_samples(
+    file: &std::fs::File,
+    checked_len: u64,
+    prefix: &[u8],
+    boundary: &[u8],
+    counters: Option<&TranscriptReadCounters>,
+) -> (bool, u64) {
+    if checked_len == 0 {
+        return (true, 0);
+    }
+    let Ok(meta) = file.metadata() else {
+        return (false, 0);
+    };
+    if meta.len() < checked_len {
+        return (false, 0);
+    }
+    let prefix_len = (checked_len as usize).min(CONTINUITY_SAMPLE_BYTES);
+    if prefix.len() != prefix_len {
+        return (false, 0);
+    }
+    let mut buf = [0u8; CONTINUITY_SAMPLE_BYTES];
+    let mut bytes_read = 0u64;
+    if read_exact_at_file(file, 0, &mut buf[..prefix_len], counters).is_err() {
+        return (false, 0);
+    }
+    bytes_read += prefix_len as u64;
+    if buf[..prefix_len] != *prefix {
+        return (false, bytes_read);
+    }
+    if checked_len > CONTINUITY_SAMPLE_BYTES as u64 {
+        if boundary.len() != CONTINUITY_SAMPLE_BYTES {
+            return (false, bytes_read);
+        }
+        let boundary_offset = checked_len - CONTINUITY_SAMPLE_BYTES as u64;
+        if read_exact_at_file(
+            file,
+            boundary_offset,
+            &mut buf[..CONTINUITY_SAMPLE_BYTES],
+            counters,
+        )
+        .is_err()
+        {
+            return (false, bytes_read);
+        }
+        bytes_read += CONTINUITY_SAMPLE_BYTES as u64;
+        if buf[..CONTINUITY_SAMPLE_BYTES] != *boundary {
+            return (false, bytes_read);
+        }
+    }
+    (true, bytes_read)
+}
+
+fn floor_resume_offset(bytes: &[u8], start_offset: u64, floor: u64) -> Result<usize, usize> {
+    if floor <= start_offset {
+        return Ok(0);
+    }
+    let rel = usize::try_from(floor - start_offset)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    let line_start = bytes[..rel]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    if bytes[line_start..rel].iter().all(u8::is_ascii_whitespace) {
+        return Ok(rel);
+    }
+    if let Some(nl) = bytes[rel..].iter().position(|&b| b == b'\n') {
+        Ok(rel + nl + 1)
+    } else {
+        Err(line_start)
+    }
+}
+
+fn read_exact_at_file(
+    file: &std::fs::File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+    counters: Option<&TranscriptReadCounters>,
+) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        file.read_exact_at(buf, offset)
+        while !buf.is_empty() {
+            match file.read_at(buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    if let Some(counters) = counters {
+                        counters
+                            .bytes_read
+                            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let tmp = std::mem::take(&mut buf);
+                    buf = &mut tmp[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         use std::io::{Read, Seek, SeekFrom};
         let mut cloned = file.try_clone()?;
         cloned.seek(SeekFrom::Start(offset))?;
-        cloned.read_exact(buf)
+        while !buf.is_empty() {
+            match cloned.read(buf) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    if let Some(counters) = counters {
+                        counters
+                            .bytes_read
+                            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let tmp = std::mem::take(&mut buf);
+                    buf = &mut tmp[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -162,10 +529,25 @@ impl ClaudeTranscriptRead {
     }
 
     fn scan_models_and_end(&self, floor: u64) -> (Vec<(ClaudeResponseModel, u64)>, u64) {
+        self.scan_models_and_end_mode(floor, true)
+    }
+
+    fn scan_models_and_end_mode(
+        &self,
+        floor: u64,
+        collect_models: bool,
+    ) -> (Vec<(ClaudeResponseModel, u64)>, u64) {
+        let resume = match floor_resume_offset(&self.bytes, self.start_offset, floor) {
+            Ok(idx) => idx,
+            Err(incomplete_start) => {
+                return (Vec::new(), self.start_offset + incomplete_start as u64);
+            }
+        };
         let mut models = Vec::new();
-        let mut consumed = 0usize;
-        let mut subslice_base = 0usize;
-        let mut stream = serde_json::Deserializer::from_slice(&self.bytes).into_iter::<Value>();
+        let mut consumed = resume;
+        let mut subslice_base = resume;
+        let mut stream =
+            serde_json::Deserializer::from_slice(&self.bytes[subslice_base..]).into_iter::<Value>();
         loop {
             let mut start = subslice_base + stream.byte_offset();
             while self.bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
@@ -174,12 +556,14 @@ impl ClaudeTranscriptRead {
             match stream.next() {
                 Some(Ok(value)) => {
                     consumed = subslice_base + stream.byte_offset();
-                    let abs_start = self.start_offset + start as u64;
-                    let abs_end = self.start_offset + consumed as u64;
-                    if abs_start >= floor {
-                        if let Some(mut model) = parse_response_model(&value) {
-                            model.transcript_start = Some(abs_start);
-                            models.push((model, abs_end));
+                    if collect_models {
+                        let abs_start = self.start_offset + start as u64;
+                        let abs_end = self.start_offset + consumed as u64;
+                        if abs_start >= floor {
+                            if let Some(mut model) = parse_response_model(&value) {
+                                model.transcript_start = Some(abs_start);
+                                models.push((model, abs_end));
+                            }
                         }
                     }
                 }
@@ -216,16 +600,20 @@ impl ClaudeTranscriptRead {
         Vec<(crate::native::turn_observation::ClaudeNativeTurnRecord, u64)>,
         bool,
     ) {
+        let Ok(resume) = floor_resume_offset(&self.bytes, self.start_offset, floor) else {
+            return (Vec::new(), false);
+        };
         let mut records = Vec::new();
-        let mut stream = serde_json::Deserializer::from_slice(&self.bytes).into_iter::<Value>();
+        let mut stream =
+            serde_json::Deserializer::from_slice(&self.bytes[resume..]).into_iter::<Value>();
         loop {
-            let mut start = stream.byte_offset();
+            let mut start = resume + stream.byte_offset();
             while self.bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
                 start += 1;
             }
             match stream.next() {
                 Some(Ok(value)) => {
-                    let end = self.start_offset + stream.byte_offset() as u64;
+                    let end = self.start_offset + (resume + stream.byte_offset()) as u64;
                     if self.start_offset + start as u64 >= floor {
                         if let Some(record) =
                             crate::native::turn_observation::parse_native_turn_record(&value)
@@ -247,7 +635,7 @@ impl ClaudeTranscriptRead {
     pub fn scanned_end(&self) -> u64 {
         *self
             .scanned_end
-            .get_or_init(|| self.scan_models_and_end(u64::MAX).1)
+            .get_or_init(|| self.scan_models_and_end_mode(self.start_offset, false).1)
     }
 
     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
@@ -261,33 +649,35 @@ impl ClaudeTranscriptRead {
         start_offset: u64,
         max_bytes: usize,
     ) -> std::io::Result<Self> {
+        Self::open_tail_counted(path, start_offset, max_bytes, None)
+    }
+
+    pub(crate) fn open_tail_counted(
+        path: &std::path::Path,
+        start_offset: u64,
+        max_bytes: usize,
+        counters: Option<std::sync::Arc<TranscriptReadCounters>>,
+    ) -> std::io::Result<Self> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(path)?;
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("refusing non-regular transcript file {}", path.display()),
-            ));
-        }
+        let (file, meta) = open_regular_transcript_file(path, counters.as_deref())?;
         let file_len = meta.len();
         let clamped_start = start_offset.min(file_len);
+        let mut reader = CountingReader::new(
+            file,
+            counters
+                .as_ref()
+                .map(|c| std::sync::Arc::clone(&c.bytes_read)),
+        );
         if clamped_start > 0 {
-            file.seek(SeekFrom::Start(clamped_start))?;
+            reader.seek(SeekFrom::Start(clamped_start))?;
         }
         let mut bytes = Vec::new();
         if max_bytes == usize::MAX {
-            file.read_to_end(&mut bytes)?;
+            reader.read_to_end(&mut bytes)?;
         } else if max_bytes > 0 {
-            (&mut file).take(max_bytes as u64).read_to_end(&mut bytes)?;
+            (&mut reader).take(max_bytes as u64).read_to_end(&mut bytes)?;
         }
+        let file = reader.into_inner();
         Ok(Self {
             path: path.to_owned(),
             handle: std::sync::Arc::new(same_file::Handle::from_file(file)?),
@@ -295,6 +685,7 @@ impl ClaudeTranscriptRead {
             file_len,
             bytes,
             scanned_end: std::sync::OnceLock::new(),
+            counters,
         })
     }
 
@@ -318,25 +709,53 @@ impl ClaudeTranscriptRead {
         &self.bytes
     }
 
+    pub(crate) fn as_file(&self) -> &std::fs::File {
+        self.handle.as_file()
+    }
+
     pub fn checkpoint(&self) -> ClaudeTranscriptCheckpoint {
         use sha2::Digest;
         let mut hasher = sha2::Sha256::new();
         let mut blocks = BlockChainState::new();
+        let mut prefix_sample = Vec::new();
+        let mut boundary_tail_sample = Vec::new();
+        let mut tracked_len = 0u64;
         if self.start_offset > 0 {
             let mut offset = 0u64;
             let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
             while offset < self.start_offset {
                 let want = ((self.start_offset - offset) as usize).min(CONTINUITY_BLOCK_SIZE);
-                if read_exact_at_file(self.handle.as_file(), offset, &mut buf[..want]).is_err() {
+                if read_exact_at_file(
+                    self.handle.as_file(),
+                    offset,
+                    &mut buf[..want],
+                    self.counters.as_deref(),
+                )
+                .is_err()
+                {
                     break;
                 }
-                hasher.update(&buf[..want]);
-                blocks.update(&buf[..want]);
+                let chunk = &buf[..want];
+                hasher.update(chunk);
+                blocks.update(chunk);
+                update_edge_samples(
+                    &mut prefix_sample,
+                    &mut boundary_tail_sample,
+                    tracked_len,
+                    chunk,
+                );
+                tracked_len += want as u64;
                 offset += want as u64;
             }
         }
         hasher.update(&self.bytes);
         blocks.update(&self.bytes);
+        update_edge_samples(
+            &mut prefix_sample,
+            &mut boundary_tail_sample,
+            tracked_len,
+            &self.bytes,
+        );
         let digest = hasher.clone().finalize().into();
         let total_len = self.start_offset as usize + self.bytes.len();
         ClaudeTranscriptCheckpoint {
@@ -346,6 +765,8 @@ impl ClaudeTranscriptRead {
             digest,
             hasher,
             blocks,
+            prefix_sample,
+            boundary_tail_sample,
         }
     }
 
@@ -354,17 +775,35 @@ impl ClaudeTranscriptRead {
         let clamped_end = target_end.min(self.len());
         let mut hasher = sha2::Sha256::new();
         let mut blocks = BlockChainState::new();
+        let mut prefix_sample = Vec::new();
+        let mut boundary_tail_sample = Vec::new();
+        let mut tracked_len = 0u64;
         let prefix_end = self.start_offset.min(clamped_end);
         if prefix_end > 0 {
             let mut offset = 0u64;
             let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
             while offset < prefix_end {
                 let want = ((prefix_end - offset) as usize).min(CONTINUITY_BLOCK_SIZE);
-                if read_exact_at_file(self.handle.as_file(), offset, &mut buf[..want]).is_err() {
+                if read_exact_at_file(
+                    self.handle.as_file(),
+                    offset,
+                    &mut buf[..want],
+                    self.counters.as_deref(),
+                )
+                .is_err()
+                {
                     break;
                 }
-                hasher.update(&buf[..want]);
-                blocks.update(&buf[..want]);
+                let chunk = &buf[..want];
+                hasher.update(chunk);
+                blocks.update(chunk);
+                update_edge_samples(
+                    &mut prefix_sample,
+                    &mut boundary_tail_sample,
+                    tracked_len,
+                    chunk,
+                );
+                tracked_len += want as u64;
                 offset += want as u64;
             }
         }
@@ -373,6 +812,12 @@ impl ClaudeTranscriptRead {
             let slice = &self.bytes[..tail_len.min(self.bytes.len())];
             hasher.update(slice);
             blocks.update(slice);
+            update_edge_samples(
+                &mut prefix_sample,
+                &mut boundary_tail_sample,
+                tracked_len,
+                slice,
+            );
         }
         let digest = hasher.clone().finalize().into();
         ClaudeTranscriptCheckpoint {
@@ -382,6 +827,8 @@ impl ClaudeTranscriptRead {
             digest,
             hasher,
             blocks,
+            prefix_sample,
+            boundary_tail_sample,
         }
     }
 
@@ -407,6 +854,8 @@ impl ClaudeTranscriptRead {
                     digest: previous.digest,
                     hasher: previous.hasher.clone(),
                     blocks: previous.blocks.clone(),
+                    prefix_sample: previous.prefix_sample.clone(),
+                    boundary_tail_sample: previous.boundary_tail_sample.clone(),
                 };
             }
             let delta_start = (prev_len - self.start_offset) as usize;
@@ -417,6 +866,14 @@ impl ClaudeTranscriptRead {
             let digest = hasher.clone().finalize().into();
             let mut blocks = previous.blocks.clone();
             blocks.update(delta);
+            let mut prefix_sample = previous.prefix_sample.clone();
+            let mut boundary_tail_sample = previous.boundary_tail_sample.clone();
+            update_edge_samples(
+                &mut prefix_sample,
+                &mut boundary_tail_sample,
+                prev_len,
+                delta,
+            );
             return ClaudeTranscriptCheckpoint {
                 path: self.path.clone(),
                 handle: Some(self.handle.clone()),
@@ -424,6 +881,8 @@ impl ClaudeTranscriptRead {
                 digest,
                 hasher,
                 blocks,
+                prefix_sample,
+                boundary_tail_sample,
             };
         }
         self.checkpoint_to(target_end)
@@ -432,8 +891,7 @@ impl ClaudeTranscriptRead {
     /// Fast path/handle/bounds check without reading historical prefix bytes.
     ///
     /// This is NOT sufficient to admit or emit any model or telemetry observation; callers MUST
-    /// call [`Self::continues`] (which verifies 100% of `0..previous.byte_floor()` synchronously)
-    /// before emitting anything derived from the transcript.
+    /// call [`Self::continues`] before emitting anything derived from the transcript.
     pub fn continues_metadata(&self, previous: &ClaudeTranscriptCheckpoint) -> bool {
         if self.path != previous.path {
             return false;
@@ -453,9 +911,11 @@ impl ClaudeTranscriptRead {
             && self.start_offset <= previous.len as u64
     }
 
-    /// Synchronous pre-emission full-prefix continuity check. Verifies path, OS file handle
-    /// identity, monotonic bounds, and 100% of bytes `0..previous.byte_floor()` against both
-    /// chained block hashes and full-prefix SHA-256 at ALL file sizes.
+    /// Hot-path O(1) continuity check: verifies path, OS file handle identity, monotonic bounds,
+    /// and either the in-memory `[0..previous.len]` SHA-256 (when `start_offset == 0` covers it) or
+    /// the bounded 4 KiB prefix + 4 KiB pre-offset boundary tail samples via positioned reads.
+    /// Full-prefix chained-block + SHA-256 verification stays off the hot path via
+    /// [`ClaudeTranscriptCheckpoint::verify_full_prefix_rate_limited`].
     pub fn continues(&self, previous: &ClaudeTranscriptCheckpoint) -> bool {
         if !self.continues_metadata(previous) {
             return false;
@@ -466,7 +926,14 @@ impl ClaudeTranscriptRead {
         if self.start_offset == 0 && self.bytes.len() >= previous.len {
             return sha256_bytes(&self.bytes[..previous.len]) == previous.digest;
         }
-        previous.verify_full_prefix_on_file(self.handle.as_file())
+        verify_edge_samples(
+            self.handle.as_file(),
+            previous.len as u64,
+            &previous.prefix_sample,
+            &previous.boundary_tail_sample,
+            self.counters.as_deref(),
+        )
+        .0
     }
 }
 
@@ -474,24 +941,12 @@ impl ClaudeTranscriptCheckpoint {
     pub fn capture(path: &std::path::Path) -> std::io::Result<Self> {
         use sha2::Digest;
         use std::io::Read;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        match opts.open(path) {
-            Ok(mut file) => {
-                let meta = file.metadata()?;
-                if !meta.file_type().is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("refusing non-regular transcript file {}", path.display()),
-                    ));
-                }
+        match open_regular_transcript_file(path, None) {
+            Ok((mut file, _meta)) => {
                 let mut hasher = sha2::Sha256::new();
                 let mut blocks = BlockChainState::new();
+                let mut prefix_sample = Vec::new();
+                let mut boundary_tail_sample = Vec::new();
                 let mut len = 0usize;
                 let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
                 loop {
@@ -502,6 +957,12 @@ impl ClaudeTranscriptCheckpoint {
                     let chunk = &buf[..read];
                     hasher.update(chunk);
                     blocks.update(chunk);
+                    update_edge_samples(
+                        &mut prefix_sample,
+                        &mut boundary_tail_sample,
+                        len as u64,
+                        chunk,
+                    );
                     len = len.saturating_add(read);
                 }
                 let digest = hasher.clone().finalize().into();
@@ -512,6 +973,8 @@ impl ClaudeTranscriptCheckpoint {
                     digest,
                     hasher,
                     blocks,
+                    prefix_sample,
+                    boundary_tail_sample,
                 })
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -524,10 +987,75 @@ impl ClaudeTranscriptCheckpoint {
                     digest,
                     hasher,
                     blocks: BlockChainState::new(),
+                    prefix_sample: Vec::new(),
+                    boundary_tail_sample: Vec::new(),
                 })
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Cold-start persisted checkpoint verification: stream-hash `[0..offset]` in a single
+    /// `CONTINUITY_BLOCK_SIZE` pass without allocating `offset` bytes at once, verify against
+    /// `expected_digest`, and return `Some(checkpoint)` seeded with incremental `Sha256`, chained
+    /// block hashes, and 4 KiB edge samples if it matches (`None` on truncation or mismatch).
+    pub fn capture_verified_prefix(
+        path: &std::path::Path,
+        offset: u64,
+        expected_digest: [u8; 32],
+    ) -> std::io::Result<Option<Self>> {
+        use sha2::Digest;
+        use std::io::Read;
+        let (mut file, meta) = open_regular_transcript_file(path, None)?;
+        if meta.len() < offset {
+            return Ok(None);
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut blocks = BlockChainState::new();
+        let mut prefix_sample = Vec::new();
+        let mut boundary_tail_sample = Vec::new();
+        let mut remaining = offset;
+        let mut tracked = 0u64;
+        let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
+        while remaining > 0 {
+            let want = (remaining as usize).min(CONTINUITY_BLOCK_SIZE);
+            let read = file.read(&mut buf[..want])?;
+            if read == 0 {
+                return Ok(None);
+            }
+            let chunk = &buf[..read];
+            hasher.update(chunk);
+            blocks.update(chunk);
+            update_edge_samples(
+                &mut prefix_sample,
+                &mut boundary_tail_sample,
+                tracked,
+                chunk,
+            );
+            tracked += read as u64;
+            remaining -= read as u64;
+        }
+        let digest: [u8; 32] = hasher.clone().finalize().into();
+        if digest != expected_digest {
+            return Ok(None);
+        }
+        let len = usize::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        Ok(Some(Self {
+            path: path.to_owned(),
+            handle: Some(std::sync::Arc::new(same_file::Handle::from_file(file)?)),
+            len,
+            digest,
+            hasher,
+            blocks,
+            prefix_sample,
+            boundary_tail_sample,
+        }))
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     /// Verify every byte of `0..self.len` on the retained OS file handle against both the chained
@@ -537,17 +1065,6 @@ impl ClaudeTranscriptCheckpoint {
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         self.verify_full_prefix_rate_limited(usize::MAX, std::time::Duration::ZERO, &never_cancel)
             .unwrap_or(false)
-    }
-
-    fn verify_full_prefix_on_file(&self, file: &std::fs::File) -> bool {
-        let never_cancel = std::sync::atomic::AtomicBool::new(false);
-        self.verify_full_prefix_on_file_rate_limited(
-            file,
-            usize::MAX,
-            std::time::Duration::ZERO,
-            &never_cancel,
-        )
-        .unwrap_or(false)
     }
 
     /// Rate-limited full-prefix verification over `0..self.len` on the retained OS file handle.
@@ -595,7 +1112,7 @@ impl ClaudeTranscriptCheckpoint {
         let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
         let mut step_bytes = 0usize;
 
-        for idx in 0..self.blocks.block_chain.len() {
+        for idx in 0..self.blocks.total_blocks {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }

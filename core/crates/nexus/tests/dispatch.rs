@@ -501,6 +501,7 @@ fn send_params() -> serde_json::Value {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     })
     .unwrap()
 }
@@ -591,6 +592,7 @@ async fn send_commits_before_a_cold_target_finishes_reviving() {
                         mention: vec![],
                         metadata: None,
                         idempotency_key: None,
+                        auto_reply: false,
                     })
                     .unwrap(),
                 ),
@@ -694,6 +696,7 @@ async fn registration_does_not_start_a_drain_loop_before_the_harness_is_live() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -909,6 +912,7 @@ async fn admin_method_from_agent_returns_unauthorized() {
         harness_args: Vec::new(),
         headless: false,
         backend: None,
+        auto_reply: None,
     })
     .unwrap();
     let resp = dispatch(
@@ -935,6 +939,7 @@ async fn admin_spawn_uses_appstate_launch_path_not_admin_delegate() {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     })
     .unwrap();
 
@@ -1078,6 +1083,7 @@ async fn every_admin_method_from_agent_returns_unauthorized_before_lookup() {
                 harness_args: Vec::new(),
                 headless: false,
                 backend: None,
+                auto_reply: None,
             })
             .unwrap(),
         ),
@@ -1629,6 +1635,7 @@ async fn admin_spawn_uses_daemon_launch_path_and_registers_member() {
                     harness_args: Vec::new(),
                     headless: true,
                     backend: None,
+                    auto_reply: None,
                 })
                 .unwrap(),
             ),

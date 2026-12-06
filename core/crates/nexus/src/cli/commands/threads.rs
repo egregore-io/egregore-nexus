@@ -40,6 +40,8 @@ pub enum ThreadCmd {
     Delete { name: String },
     /// List a thread's members.
     Members { name: String },
+    /// List threads (names + members); `--mine` = threads the caller belongs to.
+    List(super::discover::ThreadsArgs),
 }
 
 /// Dispatch a mutating `thread` op through the store-backed command-intent ingress. Read-only
@@ -51,6 +53,7 @@ pub async fn run_store(
     json: bool,
 ) -> ExitCode {
     match cmd {
+        ThreadCmd::List(args) => super::discover::threads(read, args, json).await,
         ThreadCmd::New { name, member, .. } => {
             let res: Result<(), _> = store
                 .command(

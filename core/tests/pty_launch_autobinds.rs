@@ -136,6 +136,7 @@ async fn launch_autobinds_pty_but_durable_dm_fails_before_raw_write() {
                 headless: false, // ignored here (launch_agent_with_program forces PTY), set for the field
                 harness_args: Vec::new(),
                 backend: None,
+                auto_reply: None,
             },
             PROJECT,
             passive_pty_program(),
@@ -198,6 +199,7 @@ async fn launch_autobinds_pty_but_durable_dm_fails_before_raw_write() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -238,6 +240,7 @@ async fn passive_pty_text_reaches_stream_events() {
                 headless: false,
                 harness_args: Vec::new(),
                 backend: None,
+                auto_reply: None,
             },
             PROJECT,
             passive_pty_program(),

@@ -9176,5 +9176,301 @@ mod model_reporting {
             assert_eq!(row(&store).await.model_report_revision, revoked_revision);
             reporting.shutdown(Duration::from_secs(1)).await.unwrap();
         }
+
+        #[derive(Default)]
+        struct CountingEvents {
+            calls: AtomicUsize,
+            notified: Notify,
+        }
+
+        #[async_trait]
+        impl EventSink for CountingEvents {
+            async fn emit(&self, _: WsEvent) {
+                panic!("model reporting must not emit compatibility events")
+            }
+
+            async fn project_runtime_binding(&self, _: &SessionId, _: &AgentId) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.notified.notify_waiters();
+            }
+        }
+
+        async fn wait_for_calls(events: &CountingEvents, target: usize, timeout: Duration) {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    let notified = events.notified.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if events.calls.load(Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("expected project_runtime_binding count not reached");
+        }
+
+        fn usage_tick(
+            base: &nexus_contracts::telemetry::TokenUsageObservation,
+            tokens: u64,
+            tick: usize,
+        ) -> nexus_contracts::telemetry::NativeTelemetryUpdate {
+            use nexus_contracts::telemetry::*;
+            let mut obs = base.clone();
+            obs.input_tokens = Some(TelemetryCounter::new(tokens).unwrap());
+            obs.reset_id = Some(TelemetryId::new(format!("usage/tick-{tick}")).unwrap());
+            NativeTelemetryUpdate::Usage {
+                native_session_id: "native/root".into(),
+                value: NativeTelemetryValue::Observed(obs),
+            }
+        }
+
+        #[tokio::test]
+        async fn rapid_telemetry_ticks_coalesce_and_flush_final_snapshot() {
+            use nexus_contracts::telemetry::*;
+            let (_dir, store, _) = fixture().await;
+            let events = Arc::new(CountingEvents::default());
+            let reporting = ModelReporting::new(store.clone(), events.clone());
+            reporting.initialize().await.unwrap();
+            let h = telemetry_reservation(&reporting, true);
+            assert!(h.bind_native_root("native/root"));
+            assert!(reporting.commit_claim(&h).await.unwrap());
+            assert!(reporting.activate(&h, "native/root"));
+            wait_for_calls(&events, 2, Duration::from_secs(2)).await;
+
+            let base_usage = telemetry_fixture().usage.observation.unwrap();
+            // First tick transitions Unknown -> Observed and projects immediately (leading edge).
+            assert!(h.observe_telemetry(usage_tick(&base_usage, 100, 0)));
+            wait_for_calls(&events, 3, Duration::from_secs(2)).await;
+
+            // 9 rapid ticks within 1s must persist immediately to SQLite, but coalesce projections.
+            for tick in 1..=9 {
+                let tokens = 100 + (tick as u64) * 100;
+                assert!(h.observe_telemetry(usage_tick(&base_usage, tokens, tick)));
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let tokens = row(&store)
+                        .await
+                        .model_report
+                        .and_then(|r| r.telemetry)
+                        .and_then(|t| t.usage.observation)
+                        .and_then(|o| o.input_tokens)
+                        .map(|c| c.get());
+                    if tokens == Some(1000) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("SQLite snapshot must reflect latest tick immediately");
+            assert_eq!(
+                events.calls.load(Ordering::SeqCst),
+                3,
+                "rapid Observed -> Observed ticks must coalesce instead of projecting immediately"
+            );
+
+            // Trailing flush fires after the 1s coalesce window with exactly one projection.
+            wait_for_calls(&events, 4, Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(events.calls.load(Ordering::SeqCst), 4);
+            let final_tokens = row(&store)
+                .await
+                .model_report
+                .unwrap()
+                .telemetry
+                .unwrap()
+                .usage
+                .observation
+                .unwrap()
+                .input_tokens
+                .unwrap()
+                .get();
+            assert_eq!(final_tokens, 1000);
+            h.revoke();
+            reporting.shutdown(Duration::from_secs(2)).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn model_switch_invalid_and_response_completion_bypass_coalesce_window() {
+            use nexus_contracts::telemetry::*;
+            let (_dir, store, _) = fixture().await;
+            let events = Arc::new(CountingEvents::default());
+            let reporting = ModelReporting::new(store.clone(), events.clone());
+            reporting.initialize().await.unwrap();
+            let h = telemetry_reservation(&reporting, true);
+            assert!(h.bind_native_root("native/root"));
+            assert!(reporting.commit_claim(&h).await.unwrap());
+            assert!(reporting.activate(&h, "native/root"));
+            wait_for_calls(&events, 2, Duration::from_secs(2)).await;
+
+            let base_usage = telemetry_fixture().usage.observation.unwrap();
+            assert!(h.observe_telemetry(usage_tick(&base_usage, 100, 0)));
+            wait_for_calls(&events, 3, Duration::from_secs(2)).await;
+
+            // Coalesced tick arms pending deadline without projecting immediately.
+            assert!(h.observe_telemetry(usage_tick(&base_usage, 200, 1)));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while row(&store)
+                    .await
+                    .model_report
+                    .and_then(|r| r.telemetry)
+                    .and_then(|t| t.usage.observation)
+                    .and_then(|o| o.input_tokens)
+                    .map(|c| c.get())
+                    != Some(200)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(events.calls.load(Ordering::SeqCst), 3);
+
+            // 1) Configured model switch bypasses the 1s coalesce window.
+            let model_update =
+                |field, model: &str, turn_id: Option<&str>, observed_at: i64| NativeModelUpdate {
+                    native_session_id: "native/root".into(),
+                    field,
+                    value: ModelEvidenceValue::Observed(ModelObservation {
+                        model_id: model.into(),
+                        provider_id: None,
+                        source: ModelObservationSource::new("fixture/source").unwrap(),
+                        observed_at,
+                        native_session_id: Some("native/root".into()),
+                        native_turn_id: turn_id.map(str::to_string),
+                        native_message_id: None,
+                        native_reported_at: None,
+                    }),
+                };
+            assert!(h.observe(model_update(
+                ModelEvidenceField::Configured,
+                "model-a",
+                None,
+                1
+            )));
+            wait_for_calls(&events, 4, Duration::from_millis(300)).await;
+            assert!(h.observe(model_update(
+                ModelEvidenceField::Configured,
+                "model-b",
+                None,
+                2
+            )));
+            wait_for_calls(&events, 5, Duration::from_millis(300)).await;
+
+            // 2) Telemetry transition into Invalid bypasses the 1s coalesce window.
+            assert!(h.observe_telemetry(NativeTelemetryUpdate::Usage {
+                native_session_id: "native/root".into(),
+                value: NativeTelemetryValue::Invalid,
+            }));
+            wait_for_calls(&events, 6, Duration::from_millis(300)).await;
+
+            // 3) Response completion (turn id change) bypasses the 1s coalesce window,
+            //    while same-turn observed_at refresh stays coalesced.
+            assert!(h.observe(model_update(
+                ModelEvidenceField::ResponseReported,
+                "model-b",
+                Some("turn-1"),
+                3,
+            )));
+            wait_for_calls(&events, 7, Duration::from_millis(300)).await;
+            assert!(h.observe(model_update(
+                ModelEvidenceField::ResponseReported,
+                "model-b",
+                Some("turn-2"),
+                4,
+            )));
+            wait_for_calls(&events, 8, Duration::from_millis(300)).await;
+
+            assert!(h.observe(model_update(
+                ModelEvidenceField::ResponseReported,
+                "model-b",
+                Some("turn-2"),
+                5,
+            )));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let observed_at =
+                        match row(&store).await.model_report.unwrap().response_reported {
+                            ModelEvidenceSlot::Observed { observation, .. } => {
+                                Some(observation.observed_at)
+                            }
+                            _ => None,
+                        };
+                    if observed_at == Some(5) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                events.calls.load(Ordering::SeqCst),
+                8,
+                "same-turn observed_at refresh must coalesce within 1s"
+            );
+
+            h.revoke();
+            reporting.shutdown(Duration::from_secs(2)).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn revoke_while_coalesce_pending_flushes_final_report() {
+            use nexus_contracts::telemetry::*;
+            let (_dir, store, _) = fixture().await;
+            let events = Arc::new(CountingEvents::default());
+            let reporting = ModelReporting::new(store.clone(), events.clone());
+            reporting.initialize().await.unwrap();
+            let h = telemetry_reservation(&reporting, true);
+            assert!(h.bind_native_root("native/root"));
+            assert!(reporting.commit_claim(&h).await.unwrap());
+            assert!(reporting.activate(&h, "native/root"));
+            wait_for_calls(&events, 2, Duration::from_secs(2)).await;
+
+            let base_usage = telemetry_fixture().usage.observation.unwrap();
+            assert!(h.observe_telemetry(usage_tick(&base_usage, 100, 0)));
+            wait_for_calls(&events, 3, Duration::from_secs(2)).await;
+
+            // Queue a coalesced telemetry update (999) and wait for DB commit without projecting.
+            assert!(h.observe_telemetry(usage_tick(&base_usage, 999, 1)));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while row(&store)
+                    .await
+                    .model_report
+                    .and_then(|r| r.telemetry)
+                    .and_then(|t| t.usage.observation)
+                    .and_then(|o| o.input_tokens)
+                    .map(|c| c.get())
+                    != Some(999)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(events.calls.load(Ordering::SeqCst), 3);
+
+            // Revoking before the 1s timer expires must flush the final report immediately.
+            assert!(reporting.revoke_committed(&h).await.unwrap());
+            assert_eq!(events.calls.load(Ordering::SeqCst), 4);
+            let final_report = row(&store).await.model_report.unwrap();
+            assert!(!final_report.observer_active);
+            assert_eq!(
+                final_report
+                    .telemetry
+                    .unwrap()
+                    .usage
+                    .observation
+                    .unwrap()
+                    .input_tokens
+                    .unwrap()
+                    .get(),
+                999
+            );
+            reporting.shutdown(Duration::from_secs(2)).await.unwrap();
+        }
     }
 }

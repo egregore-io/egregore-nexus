@@ -455,6 +455,37 @@ fn render_report(report: &GatewayStatusReport, json: bool, status_exit: bool) ->
             }
         );
         println!("log: {}", report.log_path.display());
+        if let Some(storage) = &report.storage {
+            println!(
+                "storage: db={} wal={} freelist={} auto_vacuum={}{}",
+                crate::daemon::memory::format_memory_bytes(storage.db_bytes),
+                storage
+                    .wal_bytes
+                    .map(crate::daemon::memory::format_memory_bytes)
+                    .unwrap_or_else(|| "n/a".into()),
+                storage
+                    .freelist_bytes
+                    .map(crate::daemon::memory::format_memory_bytes)
+                    .unwrap_or_else(|| "n/a".into()),
+                storage.auto_vacuum.as_deref().unwrap_or("unknown"),
+                if storage.reclaim_needs_vacuum {
+                    " (needs_vacuum)"
+                } else {
+                    ""
+                },
+            );
+        }
+        if let Some(retention) = &report.retention {
+            println!(
+                "retention: days={} max_rows={} max_bytes={} pruned={} reclaimed_pages={} last_error={}",
+                retention.retention_days,
+                retention.max_rows,
+                crate::daemon::memory::format_memory_bytes(retention.max_bytes),
+                retention.pruned_rows_total,
+                retention.reclaimed_pages_total,
+                retention.last_prune_error.as_deref().unwrap_or("none"),
+            );
+        }
     }
     if status_exit {
         ExitCode::from(report.exit_code())

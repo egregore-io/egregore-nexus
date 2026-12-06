@@ -406,7 +406,7 @@ pub struct PtySession {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn std::io::Write + Send>>>,
     child: Arc<ReapingChild>,
-    out_tx: broadcast::Sender<Vec<u8>>,
+    out_tx: Arc<Mutex<Option<broadcast::Sender<Vec<u8>>>>>,
     lossless_sinks: Arc<Mutex<Vec<mpsc::Sender<Vec<u8>>>>>,
     child_pid: Option<u32>,
 }
@@ -501,17 +501,38 @@ impl PtySession {
         // External viewers use a bounded lossy broadcast so slow attachments cannot stall the
         // PTY reader. The in-process screen model attaches through bounded lossless `mpsc` sinks
         // that backpressure the reader OS thread instead of dropping bytes.
-        let (out_tx, _) = broadcast::channel::<Vec<u8>>(4096);
+        let (tx, _) = broadcast::channel::<Vec<u8>>(4096);
+        let out_tx = Arc::new(Mutex::new(Some(tx.clone())));
         let lossless_sinks: Arc<Mutex<Vec<mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(Vec::new()));
+
+        struct CloseSessionOutputsOnExit {
+            out_tx: Arc<Mutex<Option<broadcast::Sender<Vec<u8>>>>>,
+            sinks: Arc<Mutex<Vec<mpsc::Sender<Vec<u8>>>>>,
+        }
+
+        impl Drop for CloseSessionOutputsOnExit {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.out_tx.lock() {
+                    drop(guard.take());
+                }
+                if let Ok(mut guard) = self.sinks.lock() {
+                    guard.clear();
+                }
+            }
+        }
 
         // Blocking reader on a dedicated thread → lossless sinks + broadcast. PTY reads are
         // blocking; keep them off the async runtime. Direct-child reaping is owned independently
         // by `ReapingChild`.
-        let tx = out_tx.clone();
+        let out_tx_slot = Arc::clone(&out_tx);
         let sinks = Arc::clone(&lossless_sinks);
         std::thread::spawn(move || {
             use std::io::Read;
+            let _close_outputs = CloseSessionOutputsOnExit {
+                out_tx: out_tx_slot,
+                sinks: Arc::clone(&sinks),
+            };
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
@@ -568,11 +589,25 @@ impl PtySession {
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.out_tx.subscribe()
+        if let Ok(guard) = self.out_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                return tx.subscribe();
+            }
+        }
+        let (_tx, rx) = broadcast::channel(1);
+        rx
     }
 
     /// Subscribe to the bounded lossless in-process output stream.
     pub fn subscribe_lossless(&self) -> mpsc::Receiver<Vec<u8>> {
+        let Ok(out_guard) = self.out_tx.lock() else {
+            let (_tx, rx) = mpsc::channel(1);
+            return rx;
+        };
+        if out_guard.is_none() {
+            let (_tx, rx) = mpsc::channel(1);
+            return rx;
+        }
         let (tx, rx) = mpsc::channel(LOSSLESS_CHANNEL_CAPACITY);
         if let Ok(mut sinks) = self.lossless_sinks.lock() {
             sinks.retain(|sink| !sink.is_closed());

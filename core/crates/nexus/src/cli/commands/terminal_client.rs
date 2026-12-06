@@ -17,7 +17,7 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use nexus_contracts::SessionId;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use super::terminal_viewport::{
     FocusSequenceFilter, InputActivityClassifier, LocalResizeAction, TerminalViewportState,
@@ -168,9 +168,14 @@ async fn open_terminal(session: SessionId, read_drafts: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let mut stdin = tokio::io::stdin();
+    let mut stdin = match StdinReader::spawn() {
+        Ok(stdin) => stdin,
+        Err(e) => {
+            eprintln!("error: watch terminal stdin: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let mut stdout = tokio::io::stdout();
-    let mut input = [0u8; 4096];
     let mut focus_filter = FocusSequenceFilter::new();
     let mut input_classifier = InputActivityClassifier::new();
     let mut esc_flush_deadline: Option<tokio::time::Instant> = None;
@@ -215,8 +220,8 @@ async fn open_terminal(session: SessionId, read_drafts: bool) -> ExitCode {
                     break 0;
                 }
             },
-            read = stdin.read(&mut input) => match read {
-                Ok(0) => {
+            read = stdin.recv() => match read {
+                None => {
                     let pending = focus_filter.flush_pending();
                     if !pending.is_empty() {
                         input_classifier.reset();
@@ -233,8 +238,8 @@ async fn open_terminal(session: SessionId, read_drafts: bool) -> ExitCode {
                     }
                     break 0;
                 }
-                Ok(n) => {
-                    let filtered = focus_filter.feed(&input[..n]);
+                Some(Ok(chunk)) => {
+                    let filtered = focus_filter.feed(&chunk);
                     esc_flush_deadline = focus_filter
                         .has_pending()
                         .then(|| tokio::time::Instant::now() + ESC_FLUSH_TIMEOUT);
@@ -286,7 +291,7 @@ async fn open_terminal(session: SessionId, read_drafts: bool) -> ExitCode {
                         }
                     }
                 }
-                Err(_) => break 1,
+                Some(Err(_)) => break 1,
             },
             _ = tokio::time::sleep_until(
                 esc_flush_deadline.unwrap_or_else(tokio::time::Instant::now)
@@ -342,6 +347,7 @@ async fn open_terminal(session: SessionId, read_drafts: bool) -> ExitCode {
     };
     leave_raw_mode(&raw_guard, viewport.is_alt_screen());
     drop(raw_guard);
+    drop(stdin);
     ExitCode::from(code)
 }
 
@@ -377,6 +383,176 @@ fn leave_raw_mode(guard: &console::RawModeGuard, alt_screen: bool) {
 fn drop_raw_and_eprintln(guard: &console::RawModeGuard, alt_screen: bool, message: &str) {
     leave_raw_mode(guard, alt_screen);
     eprintln!("\r\n[attach] {message}");
+}
+
+/// Cancellable OS-thread stdin pump so Tokio's `Runtime::drop` never blocks waiting on `stdin`
+/// after the daemon closes the terminal socket, and without setting `O_NONBLOCK` on `STDIN_FILENO`.
+#[cfg(unix)]
+struct StdinReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    stop_write: Option<std::os::fd::OwnedFd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl StdinReader {
+    fn set_cloexec(fd: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let raw = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn spawn() -> std::io::Result<Self> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stop_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let stop_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Self::set_cloexec(&stop_read)?;
+        Self::set_cloexec(&stop_write)?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(16);
+        let thread = std::thread::Builder::new()
+            .name("terminal-client-stdin".into())
+            .spawn(move || {
+                let mut pollfds = [
+                    libc::pollfd {
+                        fd: libc::STDIN_FILENO,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: stop_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let mut buf = [0u8; 4096];
+                loop {
+                    pollfds[0].revents = 0;
+                    pollfds[1].revents = 0;
+                    let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        let _ = tx.blocking_send(Err(err));
+                        break;
+                    }
+                    if pollfds[1].revents != 0 {
+                        break;
+                    }
+                    let revents = pollfds[0].revents;
+                    if (revents & libc::POLLIN) != 0 {
+                        let n = unsafe {
+                            libc::read(
+                                libc::STDIN_FILENO,
+                                buf.as_mut_ptr().cast::<libc::c_void>(),
+                                buf.len(),
+                            )
+                        };
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            let _ = tx.blocking_send(Err(err));
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        if tx.blocking_send(Ok(buf[..n as usize].to_vec())).is_err() {
+                            break;
+                        }
+                    } else if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        break;
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            rx,
+            stop_write: Some(stop_write),
+            thread: Some(thread),
+        })
+    }
+
+    async fn recv(&mut self) -> Option<std::io::Result<Vec<u8>>> {
+        self.rx.recv().await
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdinReader {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        self.rx.close();
+        if let Some(stop_write) = self.stop_write.take() {
+            let byte = [1u8];
+            let _ = unsafe {
+                libc::write(
+                    stop_write.as_raw_fd(),
+                    byte.as_ptr().cast::<libc::c_void>(),
+                    byte.len(),
+                )
+            };
+            drop(stop_write);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct StdinReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+}
+
+#[cfg(not(unix))]
+impl StdinReader {
+    fn spawn() -> std::io::Result<Self> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        std::thread::Builder::new()
+            .name("terminal-client-stdin".into())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { rx })
+    }
+
+    async fn recv(&mut self) -> Option<std::io::Result<Vec<u8>>> {
+        self.rx.recv().await
+    }
 }
 
 /// Unix console plumbing: Unix-domain socket, termios raw mode, `SIGWINCH`.

@@ -1074,6 +1074,7 @@ mod question_hold {
                     stamp: None,
                 },
                 created_at: 0,
+                auto_reply: false,
             })
             .await
             .unwrap();

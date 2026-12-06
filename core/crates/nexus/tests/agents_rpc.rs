@@ -143,6 +143,7 @@ async fn create_agent(state: &AppState, name: &str) -> AgentCreateResponse {
             default_harness: Some(hid("codex")),
             project: None,
             role: Some("backend".into()),
+            auto_reply: None,
         },
     )
     .await
@@ -3332,6 +3333,7 @@ async fn agent_policy_gates_mutations_but_treats_project_as_an_explicit_list_fil
             default_harness: Some(hid("codex")),
             project: None,
             role: None,
+            auto_reply: None,
         },
     )
     .await;

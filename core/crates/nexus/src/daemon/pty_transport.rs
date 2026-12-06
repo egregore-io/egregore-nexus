@@ -10,6 +10,7 @@
 //! `PtySupervisor`'s job, so [`launch`](PtyTransport::launch) returns an error here.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -435,6 +436,9 @@ async fn send_turn_observed_with_prompt_retries(
 
 struct EmitAcceptedEvent {
     pending: Mutex<Option<(Arc<dyn EventSink>, WsEvent)>>,
+    interrupt_target: Mutex<Option<(Arc<dyn EventSink>, SessionId, Option<String>)>>,
+    interrupted: AtomicBool,
+    interrupted_settled: AtomicBool,
 }
 
 struct IgnoreAcceptedEvent;
@@ -446,8 +450,25 @@ impl TurnAcceptanceObserver for IgnoreAcceptedEvent {
 
 impl EmitAcceptedEvent {
     fn new(events: Arc<dyn EventSink>, event: WsEvent) -> Self {
+        let interrupt_target = if let WsEvent::AgentUpdate {
+            session_id, data, ..
+        } = &event
+        {
+            let client_message_id = data
+                .get("clientMessageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            Some((events.clone(), session_id.clone(), client_message_id))
+        } else {
+            None
+        };
         Self {
             pending: Mutex::new(Some((events, event))),
+            interrupt_target: Mutex::new(interrupt_target),
+            interrupted: AtomicBool::new(false),
+            interrupted_settled: AtomicBool::new(false),
         }
     }
 }
@@ -455,25 +476,78 @@ impl EmitAcceptedEvent {
 #[async_trait]
 impl TurnAcceptanceObserver for EmitAcceptedEvent {
     async fn accepted(&self) {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return;
+        }
         let pending = self.pending.lock().unwrap().take();
         if let Some((events, event)) = pending {
+            if self.interrupted.load(Ordering::SeqCst) {
+                return;
+            }
             events.emit(event).await;
         }
     }
 
     async fn delivery_unknown(&self, reason: &str) {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.interrupt_target.lock().unwrap().take();
         let pending = self.pending.lock().unwrap().take();
         if let Some((events, _)) = pending {
+            if self.interrupted.load(Ordering::SeqCst) {
+                return;
+            }
             events.input_delivery_unknown(reason).await;
         }
+    }
+
+    async fn input_interrupted(&self, reason: &str, delivered: bool) -> Result<(), String> {
+        self.interrupted.store(true, Ordering::SeqCst);
+        let _ = self.pending.lock().unwrap().take();
+        if self.interrupted_settled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let target = self.interrupt_target.lock().unwrap().as_ref().cloned();
+        if let Some((events, session_id, client_message_id)) = target {
+            let mut data = serde_json::json!({
+                "status": "interrupted",
+                "reason": "interrupted",
+            });
+            if let Some(id) = client_message_id.as_deref() {
+                data["clientMessageId"] = Value::String(id.to_string());
+            }
+            events
+                .input_interrupted(
+                    WsEvent::AgentUpdate {
+                        session_id,
+                        kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                        data,
+                    },
+                    reason,
+                    delivered,
+                )
+                .await?;
+            self.interrupted_settled.store(true, Ordering::SeqCst);
+            let _ = self.interrupt_target.lock().unwrap().take();
+        } else {
+            self.interrupted_settled.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Additive evidence on the caller-bound `agent.update` user input: `"receipt": "text_only"`
     /// says the native receipt confirmed only the text left after the harness extracted attachment
     /// paths, not the attachments. Exact receipts carry no `receipt` field.
     async fn accepted_text_only(&self) {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return;
+        }
         let pending = self.pending.lock().unwrap().take();
         if let Some((events, mut event)) = pending {
+            if self.interrupted.load(Ordering::SeqCst) {
+                return;
+            }
             if let WsEvent::AgentUpdate {
                 data: Value::Object(data),
                 ..

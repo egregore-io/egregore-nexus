@@ -51,9 +51,15 @@ import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "../auth/webAuthMode";
-import { closeGatewayStore, createGatewayStore, getGatewayStore } from "../store/client";
+import {
+  closeGatewayStore,
+  createGatewayStore,
+  getGatewayStore,
+  readSqliteStorageMetrics,
+} from "../store/client";
 import { gatewayAcpContextAliasesEnabled, gatewayStoreConfig } from "../store/config";
 import { CURRENT_GATEWAY_SCHEMA_VERSION } from "../store/migrations";
+import { formatErrorForLog } from "../store/storageErrors";
 import {
   createTransportHost,
   type TransportHost,
@@ -95,15 +101,45 @@ export {
   stopGatewayProjectionService,
 };
 
+const AUTO_VACUUM_MIGRATE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+
 /** Apply the local canonical-store schema without starting REST, WS, MCP, or WebUI listeners. */
 export async function migrateHeadlessGatewayStore(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ schemaVersion: number }> {
   const db = await createGatewayStore(gatewayStoreConfig(env));
   try {
+    const migrateSetting = env.NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE?.trim().toLowerCase();
+    if (migrateSetting !== "0") {
+      const storage = await readSqliteStorageMetrics(db);
+      if (storage.autoVacuum === "none") {
+        if (
+          storage.dbBytes <= AUTO_VACUUM_MIGRATE_THRESHOLD_BYTES
+          || migrateSetting === "force"
+        ) {
+          try {
+            await db.execute("PRAGMA auto_vacuum = INCREMENTAL");
+            await db.execute("VACUUM");
+          } catch (error) {
+            const diagnostic = formatErrorForLog(error, {
+              component: "store",
+              operation: "auto_vacuum.migrate",
+              fallbackClass: "projection_error",
+            });
+            process.stderr.write(
+              `[gateway:store] auto_vacuum=INCREMENTAL migration skipped: ${diagnostic}\n`,
+            );
+          }
+        } else {
+          process.stderr.write(
+            `[gateway:store] skipping automatic auto_vacuum=INCREMENTAL migration on large database (${storage.dbBytes} bytes > ${AUTO_VACUUM_MIGRATE_THRESHOLD_BYTES}); run \`sqlite3 <gateway.db> "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"\` offline or set NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=force when disk space allows\n`,
+          );
+        }
+      }
+    }
     return { schemaVersion: CURRENT_GATEWAY_SCHEMA_VERSION };
   } finally {
-    db.close();
+    await db.closeAndJoin();
   }
 }
 
@@ -347,6 +383,7 @@ export async function createHeadlessGatewayServer(
   } catch (error) {
     unpublishPeerRelay?.();
     await lifecycle.stopPeerRelay?.(peerRelay).catch(() => undefined);
+    peerBusBridge?.stop();
     unpublishPeerBusBridge?.();
     unpublishPeerLinkManager?.();
     await lifecycle.stopPeerLinks?.(peerLinkManager).catch(() => undefined);
@@ -377,6 +414,7 @@ export async function createHeadlessGatewayServer(
   } catch (error) {
     await sockets?.shutdown().catch(() => undefined);
     unpublishPeerRelay?.();
+    peerBusBridge?.stop();
     unpublishPeerBusBridge?.();
     unpublishPeerLinkManager?.();
     unpublishTransportHost?.();
@@ -401,7 +439,7 @@ export async function createHeadlessGatewayServer(
       for (const stop of [
         () => { unpublishPeerRelay?.(); unpublishPeerRelay = undefined; },
         () => lifecycle.stopPeerRelay?.(peerRelay),
-        () => { unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
+        () => { peerBusBridge?.stop(); unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
         () => { unpublishPeerLinkManager?.(); unpublishPeerLinkManager = undefined; },
         () => lifecycle.stopPeerLinks?.(peerLinkManager),
         () => { unpublishTransportHost?.(); unpublishTransportHost = undefined; },

@@ -95,6 +95,7 @@ const ROUTES: Route[] = [
         }
         const projection = sanitizeProjectionStatus(deps.projectionStatus?.());
         const hooks = sanitizeHookStatus(deps.hookStatus?.());
+        const storageDiagnostics = sanitizeStorageDiagnostics(deps.storageStatus?.());
         return {
           status: 200,
           body: {
@@ -102,6 +103,7 @@ const ROUTES: Route[] = [
             store: deps.canonicalDb ? "gateway" : "legacy",
             ...(projection ? { projection } : {}),
             ...(hooks ? { hooks } : {}),
+            ...(storageDiagnostics ? storageDiagnostics : {}),
           },
         };
       } catch (e) {
@@ -117,15 +119,16 @@ const ROUTES: Route[] = [
     } },
   { method: "GET", pattern: "/projection/status", auth: false, projection: { read: "projection.status" }, handler: async ({ deps }) => {
       const live = sanitizeProjectionStatus(deps.projectionStatus?.());
-      if (live) return ok(live);
-      return ok({
+      const storageDiagnostics = sanitizeStorageDiagnostics(deps.storageStatus?.());
+      const base = live ?? {
         status: "ok" as const,
         lastError: null,
         since: null,
         throughSeq: null,
         daemonEpoch: null,
         consecutiveFailures: 0,
-      });
+      };
+      return ok(storageDiagnostics ? { ...base, ...storageDiagnostics } : base);
     } },
   { method: "GET", pattern: "/hooks/status", auth: false, projection: { read: "hooks.status" }, handler: async ({ deps }) => {
       const live = sanitizeHookStatus(deps.hookStatus?.());
@@ -526,6 +529,48 @@ function mapError(e: unknown): ApiResponse {
   }
   // Unknown/unexpected → 500 with a generic message (no internals, no stack).
   return fail(500, "internal error");
+}
+
+function sanitizeNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function sanitizeNullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function sanitizeAutoVacuum(value: unknown): "none" | "full" | "incremental" {
+  if (value === "incremental" || value === "full" || value === "none") {
+    return value;
+  }
+  return "none";
+}
+
+function sanitizeStorageDiagnostics(
+  raw: ReturnType<NonNullable<ApiDeps["storageStatus"]>>,
+) {
+  if (!raw || !raw.storage || !raw.retention) return undefined;
+  return {
+    storage: {
+      dbBytes: sanitizeNumber(raw.storage.dbBytes, 0),
+      freelistBytes: sanitizeNumber(raw.storage.freelistBytes, 0),
+      autoVacuum: sanitizeAutoVacuum(raw.storage.autoVacuum),
+      reclaimNeedsVacuum: Boolean(raw.storage.reclaimNeedsVacuum),
+    },
+    retention: {
+      oldestEventAt: sanitizeNullableNumber(raw.retention.oldestEventAt),
+      retentionDays: sanitizeNumber(raw.retention.retentionDays, 7),
+      maxRows: sanitizeNumber(raw.retention.maxRows, 100_000),
+      maxBytes: sanitizeNumber(raw.retention.maxBytes, 256 * 1024 * 1024),
+      lastPrunedAt: sanitizeNullableNumber(raw.retention.lastPrunedAt),
+      prunedRowsTotal: sanitizeNumber(raw.retention.prunedRowsTotal, 0),
+      reclaimedPagesTotal: sanitizeNumber(raw.retention.reclaimedPagesTotal, 0),
+      lastPruneError:
+        raw.retention.lastPruneError === null || raw.retention.lastPruneError === undefined
+          ? null
+          : sanitizeStatusErrorClass(raw.retention.lastPruneError, "projection_error"),
+    },
+  };
 }
 
 function sanitizeProjectionStatus(

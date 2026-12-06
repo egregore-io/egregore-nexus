@@ -6,7 +6,7 @@ use clap::Args;
 
 use crate::update::install_context::{detect_install_context, InstallMethod};
 use crate::update::system::execute_system_update;
-use crate::update::transaction::{UpdateErrorReport, UpdateReport, UpdateStatus};
+use crate::update::transaction::{failure_lines, UpdateErrorReport, UpdateReport, UpdateStatus};
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct UpdateArgs {
@@ -60,11 +60,8 @@ fn render_report(report: &UpdateReport, exit_code: u8, json: bool) -> ExitCode {
                 report.target_version.as_deref().unwrap_or("unknown")
             ),
             UpdateStatus::RolledBack | UpdateStatus::Failed => {
-                if let Some(error) = &report.error {
-                    eprintln!("error: {}", error.message);
-                    if let Some(command) = &error.recovery_command {
-                        eprintln!("recovery: {command}");
-                    }
+                for line in failure_lines(report) {
+                    eprintln!("{line}");
                 }
             }
         }
@@ -85,6 +82,7 @@ fn render_initial_error(code: &str, message: &str, json: bool) -> ExitCode {
                     failed_facet: None,
                     log_path: None,
                     recovery_command: None,
+                    cause: None,
                 }
             })
         );

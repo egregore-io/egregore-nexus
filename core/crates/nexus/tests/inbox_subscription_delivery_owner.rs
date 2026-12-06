@@ -156,6 +156,7 @@ async fn daemon_managed_agents_cannot_transfer_delivery_to_a_pull_subscription()
                     mention: vec![],
                     metadata: None,
                     idempotency_key: Some(format!("managed-{harness}-delivery")),
+                    auto_reply: false,
                 },
             )
             .await
@@ -254,6 +255,7 @@ async fn external_other_can_take_and_release_pull_delivery_ownership() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("daemon-owned-again".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -344,6 +346,7 @@ async fn managed_rebind_retires_the_same_sessions_external_pull_owner_before_del
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("managed-after-external-rebind".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -415,6 +418,7 @@ async fn subscription_ack_uses_stable_session_authority_across_project_drift() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("project-labels-are-not-ack-authority".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -556,6 +560,7 @@ async fn external_other_thread_member_is_pull_delivered_and_never_revived() {
                     mention: vec![],
                     metadata: None,
                     idempotency_key: Some(format!("external-controller-thread-message-{index}")),
+                    auto_reply: false,
                 },
             )
             .await

@@ -142,7 +142,9 @@ pub use daemon_ipc::{
     DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse,
     DAEMON_IPC_PROTOCOL_VERSION,
 };
-pub use enums::{AgentAccessRole, DeliveryState, Kind, Locality, Presence, Scope, Tier};
+pub use enums::{
+    AgentAccessRole, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope, Tier,
+};
 pub use events::{
     AgentUpdateKind, ChildResolution, ChildStream, DeveloperEventEnvelope, DeveloperEventKind,
     DeveloperToolCallPhase, ToolCallData, WsEvent,
@@ -152,12 +154,13 @@ pub use gateway_projection::{
     GATEWAY_PROJECTION_VERSION,
 };
 pub use harness::{HarnessId, HarnessIdError, HARNESS_ID_MAX_LEN};
-pub use hook_ports::MessageHookPort;
+pub use hook_ports::{AutoReplyHookPort, MessageHookPort};
 pub use hooks::{
-    DeliveryTiming, GatewayHookCapabilities, GatewayHookEvaluation, HookAction,
-    HookAfterReceiptRequest, HookAfterReceiptResult, HookBeforeSendRequest, HookBeforeSendResult,
-    HookEvaluationFailure, HookEvaluationRequest, HookEvaluationResponse, HookExecutedBy,
-    HookMessage, HookSender,
+    BeforeAutoReplyAction, DeliveryTiming, GatewayHookCapabilities, GatewayHookEvaluation,
+    HookAction, HookAfterReceiptRequest, HookAfterReceiptResult, HookAutoReplyOrigin,
+    HookBeforeAutoReplyRequest, HookBeforeAutoReplyResult, HookBeforeSendRequest,
+    HookBeforeSendResult, HookEvaluationFailure, HookEvaluationRequest, HookEvaluationResponse,
+    HookExecutedBy, HookMessage, HookSender,
 };
 pub use ids::{AgentId, CredentialId, MessageId, ProjectId, SessionId, ThreadId, TopicId};
 pub use message::{Message, Provenance, ProvenanceStamp, ReadRequest};
@@ -176,10 +179,12 @@ pub use notify::{
     RouteRule, NOTIFY_SIGNATURE_HEADER, NOTIFY_TIMESTAMP_HEADER,
 };
 pub use ports::{
-    AdminPort, AgentTurnExecutionPort, BusPort, BusyInputBehavior, Caller, ContractError,
-    DispatchPort, EventSink, IdentityPort, InjectError, InjectResult, InputHealth, NotifyPort,
-    OperatorAction, PortResult, PreparedBusSend, ProviderError, ProviderLimit, ProviderLimitReason,
-    RealtimePort, ResetHint, SearchPort,
+    AdminPort, AgentTurnExecutionPort, BusPort, BusTurnCompletionObserver, BusTurnOutcome,
+    BusTurnToken, BusyInputBehavior, Caller, CommittedExplicitSend, CompletedBusTurn,
+    ContractError, DispatchPort, EventSink, ExplicitSendObserver, ExplicitSendTarget, IdentityPort,
+    InjectError, InjectResult, InputHealth, NotifyPort, OperatorAction, PortResult,
+    PreparedBusSend, ProviderError, ProviderLimit, ProviderLimitReason, RealtimePort, ResetHint,
+    SearchPort,
 };
 pub use project::{Project, RegisterProjectRequest, RegisterProjectResponse};
 pub use prompt::{

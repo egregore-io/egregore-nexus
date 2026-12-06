@@ -44,6 +44,7 @@ async fn already_live_headless_agent_wake_does_not_wait_for_an_unrelated_write_l
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "release-test",
             None,

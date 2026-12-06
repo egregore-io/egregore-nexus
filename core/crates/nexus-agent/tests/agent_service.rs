@@ -109,6 +109,7 @@ fn dm(from: &str, kind: Kind, body: &str) -> BatchMessage {
         topic: None,
         body: body.into(),
         truncated: false,
+        auto_reply: false,
     }
 }
 
@@ -413,6 +414,7 @@ async fn adapter_init_failure_surfaces_errored_status_and_retains_session() {
         harness_args: Vec::new(),
         headless: false,
         backend: None,
+        auto_reply: None,
     };
     let err = agent
         .launch(req)
@@ -1099,10 +1101,12 @@ impl Adapter for FirstModelEventAdapter {
         &self,
         _prompt: String,
         accepted_event: Option<StreamEvent>,
-        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
-    ) -> Result<(), AdapterInjectError> {
+        on_turn_owned: Box<
+            dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+        >,
+    ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        on_turn_owned(rx);
+        on_turn_owned(Some(rx));
         if let Some(event) = accepted_event {
             let _ = tx.send(event);
         }
@@ -1124,7 +1128,7 @@ impl Adapter for FirstModelEventAdapter {
             .await
             .expect("release semaphore remains open")
             .forget();
-        Ok(())
+        Ok(nexus_contracts::BusTurnOutcome::Completed)
     }
 }
 

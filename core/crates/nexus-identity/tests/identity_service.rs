@@ -21,12 +21,20 @@ use nexus_store::{DaemonStore, Store};
 #[derive(Default)]
 struct RecordingSink {
     events: Mutex<Vec<WsEvent>>,
+    bindings: Mutex<Vec<(SessionId, AgentId)>>,
 }
 
 #[async_trait]
 impl EventSink for RecordingSink {
     async fn emit(&self, event: WsEvent) {
         self.events.lock().unwrap().push(event);
+    }
+
+    async fn project_runtime_binding(&self, session: &SessionId, agent: &AgentId) {
+        self.bindings
+            .lock()
+            .unwrap()
+            .push((session.clone(), agent.clone()));
     }
 }
 
@@ -2587,4 +2595,59 @@ async fn local_agent_register_and_rename_reject_at_sign() {
         .expect_err("local agent rename with @ must fail");
     assert_eq!(ren_err.code, nexus_contracts::codes::INVALID_PARAMS);
     assert!(ren_err.message.contains('@'));
+}
+
+#[tokio::test]
+async fn noop_resumed_register_skips_project_runtime_binding_until_state_changes() {
+    let (identity, store, sink) = fixture().await;
+    let registered = identity.register(req("ben", "ck1")).await.unwrap();
+    let agent_id = registered.agent_id.clone().expect("bound agent id");
+    sink.bindings.lock().unwrap().clear();
+
+    // Repeated identical online register must not call project_runtime_binding.
+    identity.register(req("ben", "ck1")).await.unwrap();
+    assert!(
+        sink.bindings.lock().unwrap().is_empty(),
+        "identical online resume must not emit project_runtime_binding"
+    );
+
+    // Repair case 1: missing session agent_id emits exactly once.
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET agent_id = NULL WHERE session_id = ?1",
+            libsql::params![registered.session_id.0.clone()],
+        )
+        .await
+        .unwrap();
+    identity.register(req("ben", "ck1")).await.unwrap();
+    assert_eq!(
+        sink.bindings.lock().unwrap().drain(..).collect::<Vec<_>>(),
+        vec![(registered.session_id.clone(), agent_id.clone())]
+    );
+
+    // Repair case 2: offline session emits exactly once.
+    Sessions::new(&store)
+        .set_presence(&registered.session_id, Presence::Offline)
+        .await
+        .unwrap();
+    identity.register(req("ben", "ck1")).await.unwrap();
+    assert_eq!(
+        sink.bindings.lock().unwrap().drain(..).collect::<Vec<_>>(),
+        vec![(registered.session_id.clone(), agent_id.clone())]
+    );
+
+    // Repair case 3: access metadata change emits once, and repeating it is a no-op again.
+    let mut access_req = req("ben", "ck1");
+    access_req.access = Some("full".into());
+    identity.register(access_req.clone()).await.unwrap();
+    assert_eq!(
+        sink.bindings.lock().unwrap().drain(..).collect::<Vec<_>>(),
+        vec![(registered.session_id.clone(), agent_id)]
+    );
+    identity.register(access_req).await.unwrap();
+    assert!(
+        sink.bindings.lock().unwrap().is_empty(),
+        "repeating the updated register request must be a no-op"
+    );
 }

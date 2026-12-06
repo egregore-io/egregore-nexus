@@ -113,6 +113,7 @@ async fn launch_claude(state: &AppState, name: &str) -> SessionId {
             headless: false, // headed: this proof drives the PTY/tmux path
             harness_args: Vec::new(),
             backend: None,
+            auto_reply: None,
         },
     )
     .await;
@@ -200,6 +201,7 @@ async fn two_live_claude_agents_dm_and_thread_over_the_pty_bus() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -243,6 +245,7 @@ async fn two_live_claude_agents_dm_and_thread_over_the_pty_bus() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;

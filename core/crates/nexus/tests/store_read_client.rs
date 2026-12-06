@@ -121,6 +121,7 @@ async fn read_client_renders_identity_roster_threads_topics_and_recall_from_stor
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -336,6 +337,7 @@ async fn read_client_fetches_full_message_body_by_id() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

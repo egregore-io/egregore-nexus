@@ -12,4 +12,6 @@ export {
   SearchMode,
   ChannelOp,
   StatusState,
+  AutoReplyMode,
+  BeforeAutoReplyAction,
 } from "./contracts.gen";

@@ -108,6 +108,7 @@ fn spawn_request(harness: HarnessId, name: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -185,6 +186,7 @@ async fn concrete_acp_adapters_deliver_unique_markers_once_without_cross_runtime
                     mention: vec![],
                     metadata: None,
                     idempotency_key: Some(format!("parity-{name}")),
+                    auto_reply: false,
                 },
             )
             .await
@@ -301,6 +303,7 @@ async fn concrete_acp_adapter_provider_and_contract_errors_never_settle_delivere
                         mention: vec![],
                         metadata: None,
                         idempotency_key: None,
+                        auto_reply: false,
                     },
                 )
                 .await

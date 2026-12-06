@@ -250,6 +250,7 @@ async fn dm_to_launched_real_adapter_agent_reaches_harness_as_session_prompt() {
         headless: false, // wire_with_registry has no PTY → ACP path regardless; explicit for clarity
         harness_args: Vec::new(),
         backend: None,
+        auto_reply: None,
     };
     let launched: nexus_contracts::SpawnResponse =
         call(&state, Some(boss.clone()), "launch", spawn).await;
@@ -272,6 +273,7 @@ async fn dm_to_launched_real_adapter_agent_reaches_harness_as_session_prompt() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -368,6 +370,7 @@ async fn boot_respawn_with_stale_resume_key_delivers_pending_dm() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;

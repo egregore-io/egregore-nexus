@@ -22,4 +22,5 @@ pub mod resume;
 pub mod statusline;
 pub mod statusline_capture;
 pub mod transcript;
+pub mod transcript_watch;
 pub mod turn_observation;

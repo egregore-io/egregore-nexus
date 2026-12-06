@@ -198,6 +198,7 @@ async fn policy_rejects_cross_group_agent_dm_before_message_write() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -292,6 +293,7 @@ async fn policy_allows_cross_group_dm_for_current_active_thread_comembers() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -377,6 +379,7 @@ async fn policy_revokes_thread_comember_dm_after_member_removal() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -460,6 +463,7 @@ async fn policy_ignores_archived_threads_for_comember_dm_allowance() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -541,6 +545,7 @@ async fn policy_keeps_authorized_thread_fanout_working() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;
@@ -622,6 +627,7 @@ async fn policy_rejects_non_member_thread_post_before_message_write() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;

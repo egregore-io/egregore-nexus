@@ -11,6 +11,8 @@ import { insertCanonicalMessage, publishCanonicalMessageKeys, type CanonicalGate
 import { Kind, Locality, type Ack, type SendRequest } from "@shared/types";
 import { PeerLinkError, type PeerLinkManager, type PeerLinkRequestContext } from "./manager";
 import { buildDelegatedPeerCaller } from "./sessionProxy";
+import { sendDmWithReceiptRecovery } from "./dmReceiptRecovery";
+import { PeerDeliveryFailureReporter } from "./deliveryFailure";
 import {
   formatQualifiedRemoteName,
   isValidNodeName,
@@ -146,6 +148,7 @@ export class PeerBusBridge {
   private readonly changeBus: GatewayChangeBus;
   private readonly localOperatorName: () => string;
   private readonly now: () => number;
+  private readonly deliveryFailures: PeerDeliveryFailureReporter;
   private readonly seenInbound = new SeenDeliveryCache();
   private readonly inFlightInbound = new Map<string, Promise<{ ok: true; messageId: string }>>();
   private readonly seenOutboundDm = new SeenDeliveryCache();
@@ -165,6 +168,10 @@ export class PeerBusBridge {
     this.changeBus = deps.changeBus ?? gatewayChangeBus;
     this.localOperatorName = deps.localOperatorName ?? resolveLocalOperatorName;
     this.now = deps.now ?? Date.now;
+    this.deliveryFailures = new PeerDeliveryFailureReporter({
+      db: this.getDb, manager: this.manager, commands: this.commands, localOperatorName: this.localOperatorName,
+      changeBus: this.changeBus,
+    });
   }
 
   get localNodeName(): string {
@@ -173,6 +180,7 @@ export class PeerBusBridge {
 
   /** Register allowlisted border RPC and `bus.deliver` hooks on the peer link manager. */
   register(): void {
+    this.deliveryFailures.start();
     this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadShare, async (params, ctx) =>
       this.handleInboundThreadShareRpc(params, ctx),
     );
@@ -195,6 +203,8 @@ export class PeerBusBridge {
       void this.syncSharedThreadsForPeer(node);
     });
   }
+
+  stop(): void { this.deliveryFailures.stop(); }
 
   /** Reconcile persisted immutable thread mappings and offline unshares on reconnect. */
   async syncSharedThreadsForPeer(node: string): Promise<void> {
@@ -623,17 +633,22 @@ export class PeerBusBridge {
     if (existing) {
       this.assertDmTargetMatchesBinding(effectiveRequest, existing, deliveryId);
       if (existing.remoteMessageId) {
+        const existingLink = existing.peerLinkId ? undefined : await getPeerLink(db, existing.peerNode);
         await this.ensureOriginDmHistory(db, {
           localMessageId: existing.localMessageId,
           deliveryId,
           remoteMessageId: existing.remoteMessageId,
           peerNode: existing.peerNode,
+          peerLinkId: existing.peerLinkId ?? existingLink?.linkId,
+          peerNodeId: existing.peerNodeId ?? existingLink?.remoteNodeId,
+          peerLinkGeneration: existing.peerLinkGeneration ?? existingLink?.generation,
           targetName: existing.targetName,
           targetAgentId: existing.targetAgentId,
           caller,
           summary: effectiveRequest.summary,
           body: effectiveRequest.body,
           createdAt: existing.createdAt,
+          autoReply: request.autoReply,
         });
         return { messageId: existing.localMessageId };
       }
@@ -737,6 +752,13 @@ export class PeerBusBridge {
           409,
         );
       }
+      if (existing.peerLinkId && existing.peerLinkId !== peerLink.linkId) {
+        throw new PeerLinkError(
+          "dm_recipient_mismatch",
+          `idempotent DM delivery ${deliveryId} was bound to link ${existing.peerLinkId}, not ${peerLink.linkId}`,
+          409,
+        );
+      }
     }
 
     const normalizedTargetName = target.remoteName.trim().toLowerCase();
@@ -768,6 +790,13 @@ export class PeerBusBridge {
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       localMessageId,
+      peerLinkId: peerLink.linkId,
+      peerNodeId: peerLink.remoteNodeId,
+      peerLinkGeneration: peerLink.generation,
+      senderAgentId: caller.agentId,
+      senderName: caller.name,
+      senderKind: caller.kind ?? Kind.Human,
+      senderLocality: caller.locality ?? Locality.Local,
       now: createdAt,
     });
     if (
@@ -795,6 +824,7 @@ export class PeerBusBridge {
         summary: effectiveRequest.summary,
         body: effectiveRequest.body,
         createdAt: bound.createdAt,
+        autoReply: request.autoReply,
       });
       return { messageId: bound.localMessageId };
     }
@@ -817,11 +847,21 @@ export class PeerBusBridge {
     const operatorBinding = isOperatorBindingMarker(pinnedTargetAgentId);
     const fromQualified = qualifySenderForOrigin(caller.name, this.manager.localNodeName);
 
-    const remoteRes = await this.manager.callRpc<{ ok?: boolean; messageId?: string }>(
-      target.node,
-      PEER_BUS_RPC_METHODS.dmSend,
-      {
+    const remoteRes = await sendDmWithReceiptRecovery<{ ok?: boolean; messageId?: string }>({
+      manager: this.manager,
+      node: target.node,
+      generation: peerLink.generation,
+      deliveryId,
+      assertCurrentLink: async () => {
+        const current = await getPeerLinkByLinkId(db, peerLink.linkId);
+        if (!current || current.node !== target.node || current.generation !== peerLink.generation ||
+            current.remoteNodeId !== peerLink.remoteNodeId || current.approvalState !== "approved") {
+          throw new PeerLinkError("link_generation_mismatch", "DM receipt recovery link changed", 409);
+        }
+      },
+      params: {
         deliveryId,
+        originGeneration: peerLink.generation,
         originNode: this.manager.localNodeName,
         via: [this.manager.localNodeName],
         to: target.remoteName,
@@ -838,8 +878,9 @@ export class PeerBusBridge {
         body: effectiveRequest.body,
         mention: effectiveRequest.mention ?? [],
         createdAt,
+        ...(request.autoReply ? { autoReply: true } : {}),
       },
-    );
+    });
     const confirmedRemoteId =
       typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
         ? remoteRes.messageId.trim()
@@ -859,12 +900,14 @@ export class PeerBusBridge {
       peerNode: target.node,
       peerLinkId: peerLink.linkId,
       peerNodeId: peerLink.remoteNodeId,
+      peerLinkGeneration: peerLink.generation,
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       caller,
       summary: effectiveRequest.summary,
       body: effectiveRequest.body,
       createdAt,
+      autoReply: request.autoReply,
     });
     this.seenOutboundDm.set(bound.localMessageId, bound.localMessageId);
     const inserted = await commitPeerDmDeliveryReceipt(db, {
@@ -1026,12 +1069,14 @@ export class PeerBusBridge {
     peerNode: string;
     peerLinkId?: string;
     peerNodeId?: string;
+    peerLinkGeneration?: number;
     targetName: string;
     targetAgentId?: string;
     caller: GatewayCallerIdentity;
     summary?: string;
     body: string;
     createdAt: number;
+    autoReply?: boolean;
   }): CanonicalGatewayMessage {
     return {
       messageId: input.localMessageId,
@@ -1053,9 +1098,11 @@ export class PeerBusBridge {
           remoteMessageId: input.remoteMessageId,
           ...(input.peerLinkId ? { peerLinkId: input.peerLinkId } : {}),
           ...(input.peerNodeId ? { peerNodeId: input.peerNodeId } : {}),
+          ...(input.peerLinkGeneration ? { peerLinkGeneration: input.peerLinkGeneration } : {}),
         },
       },
       createdAt: input.createdAt,
+      ...(input.autoReply ? { autoReply: true } : {}),
     };
   }
 
@@ -1068,12 +1115,14 @@ export class PeerBusBridge {
       peerNode: string;
       peerLinkId?: string;
       peerNodeId?: string;
+      peerLinkGeneration?: number;
       targetName: string;
       targetAgentId?: string;
       caller: GatewayCallerIdentity;
       summary?: string;
       body: string;
       createdAt: number;
+      autoReply?: boolean;
     },
   ): Promise<void> {
     const existingRow = await db.execute({
@@ -1118,6 +1167,7 @@ export class PeerBusBridge {
     summary?: string;
     body: string;
     mention?: string[];
+    autoReply?: boolean;
   }): Promise<void> {
     const cleanThread = input.threadName.trim();
     if (!cleanThread) return;
@@ -1164,7 +1214,12 @@ export class PeerBusBridge {
       );
     }
 
-    const committedPeerTargets = extractPeerTargets(parseJsonValue(committedRow.metadata_json));
+    const committedMetadata = parseJsonValue(committedRow.metadata_json);
+    const committedPeerTargets = extractPeerTargets(committedMetadata);
+    const committedAutoReply =
+      input.autoReply === true ||
+      asPlainObject(committedMetadata)?.auto_reply === true ||
+      asPlainObject(committedMetadata)?.autoReply === true;
 
     const createdAt = this.now();
     const fromName =
@@ -1290,6 +1345,7 @@ export class PeerBusBridge {
           mention: input.mention ?? [],
           createdAt,
           messageId: input.messageId,
+          ...(committedAutoReply ? { autoReply: true } : {}),
         })
         .catch((error: unknown) => {
           if (error instanceof PeerLinkError) {
@@ -1620,6 +1676,7 @@ export class PeerBusBridge {
         body: typeof params.body === "string" ? params.body : "",
         mention: stringArray(params.mention),
         remoteMessageId: optionalString(params.messageId),
+        autoReply: params.autoReply === true,
       },
       ctx,
     );
@@ -1642,6 +1699,7 @@ export class PeerBusBridge {
     return this.deliverInboundDm(
       {
         deliveryId,
+        originGeneration: optionalNumber(params.originGeneration),
         originNode,
         via,
         to: optionalString(params.to),
@@ -1655,6 +1713,7 @@ export class PeerBusBridge {
         mention: stringArray(params.mention),
         createdAt: optionalNumber(params.createdAt) ?? this.now(),
         remoteMessageId: optionalString(params.messageId),
+        autoReply: params.autoReply === true,
       },
       ctx,
     );
@@ -1696,6 +1755,7 @@ export class PeerBusBridge {
             mention: stringArray(p.mention),
             createdAt: optionalNumber(p.createdAt) ?? this.now(),
             remoteMessageId: optionalString(p.messageId),
+            autoReply: p.autoReply === true,
           },
           ctx,
         );
@@ -1825,6 +1885,7 @@ export class PeerBusBridge {
       body: string;
       mention: string[];
       remoteMessageId?: string;
+      autoReply?: boolean;
     },
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
@@ -1911,6 +1972,7 @@ export class PeerBusBridge {
           ...(input.summary !== undefined ? { summary: input.summary } : {}),
           body: input.body,
           ...(input.mention.length > 0 ? { mention: input.mention } : {}),
+          ...(input.autoReply ? { autoReply: true } : {}),
           metadata: {
             peer: {
               originNode,
@@ -1944,6 +2006,7 @@ export class PeerBusBridge {
   private async deliverInboundDm(
     input: {
       deliveryId: string;
+      originGeneration?: number;
       originNode: string;
       via: string[];
       to?: string;
@@ -1957,6 +2020,7 @@ export class PeerBusBridge {
       mention: string[];
       createdAt: number;
       remoteMessageId?: string;
+      autoReply?: boolean;
     },
     ctx: PeerLinkRequestContext,
   ): Promise<{ ok: true; messageId: string; duplicate?: boolean }> {
@@ -2061,10 +2125,13 @@ export class PeerBusBridge {
               ...(input.summary !== undefined ? { summary: input.summary } : {}),
               body: input.body,
               ...(input.mention.length > 0 ? { mention: input.mention } : {}),
+              ...(input.autoReply ? { autoReply: true } : {}),
               metadata: {
                 peer: {
                   originNode,
                   originLinkId: link.linkId,
+                  originLinkGeneration: link.generation,
+                  ...(input.originGeneration ? { originGeneration: input.originGeneration } : {}),
                   ...(link.remoteNodeId ? { originNodeId: link.remoteNodeId } : {}),
                   via,
                   deliveryId: input.deliveryId,
@@ -2085,10 +2152,19 @@ export class PeerBusBridge {
           return { ok: true, messageId: ack.messageId };
         } catch (error) {
           // Exact agent target NEVER falls back to operator/human DM on not-found!
-          if (isNotFoundError(error)) {
+          if ((error instanceof GatewayError && [404, -32003].includes(error.code)) ||
+              (error instanceof PeerLinkError && error.status === 404)) {
             throw new PeerLinkError("dm_target_not_found", "recipient not found", 404);
           }
-          throw error;
+          // These durable command refusals precede message acceptance. Do not expose raw
+          // provider details; internal/timeout errors remain ambiguous, never "not delivered".
+          if (error instanceof GatewayError) {
+            if (error.code === 400 || error.code === -32602) throw new PeerLinkError("dm_invalid_request", "DM request refused", 400);
+            if ([401, 403, -32001, -32015].includes(error.code)) throw new PeerLinkError("dm_forbidden", "DM request forbidden", 403);
+            if (error.code === -32007) throw new PeerLinkError("dm_hook_rejected", "DM rejected before acceptance", 409);
+          }
+          if (error instanceof PeerLinkError) throw error;
+          throw new PeerLinkError("peer_delivery_uncertain", "DM acceptance receipt unavailable; retry only with the original idempotency key", 504, { deliveryId: input.deliveryId });
         }
       }
 
@@ -2118,6 +2194,7 @@ export class PeerBusBridge {
             },
           },
           createdAt: input.createdAt,
+          ...(input.autoReply ? { autoReply: true } : {}),
         },
         this.changeBus,
       );

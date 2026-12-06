@@ -79,6 +79,9 @@ Important launch rules:
 - `--tui` selects a headed runtime. Its default backend is daemon-owned raw PTY; `--backend tmux`
   is explicit.
 - `--detach` returns after the runtime is addressable instead of attaching the terminal.
+- `--auto-reply <off|humans|all>` sets the durable agent's auto-reply policy (`humans` default
+  for headless ACP launches, `off` default for headed launches). See
+  [Headless auto-reply](headless-auto-reply.md).
 - Nexus launch flags precede the harness name. Arguments after the harness name belong to the
   harness, and any such tail forces the headed path; `--headless` with a tail is rejected.
 - `--initial-prompt` is fresh-launch only and cannot be combined with a resume/reuse tail.
@@ -125,10 +128,10 @@ Nexus session ID in the result is refused rather than silently following a repla
 ```bash
 nexus members
 nexus members --include-offline --presence
-nexus threads
-nexus threads --mine
-nexus topics
-nexus topics --subscribed
+nexus thread list
+nexus thread list --mine
+nexus msg topics
+nexus msg topics --subscribed
 ```
 
 Names are display and convenience addresses. Durable routing binds stable `a_*` agent IDs before a
@@ -136,12 +139,18 @@ runtime generation is selected.
 
 ## Messages
 
+Messaging commands live under `nexus msg`: `dm`, `post`, `reply`, `publish`, `send`, `notify`,
+`read`, `history`, `search`, `listen`, `threads`, `topics`, `subscribe`, and `unsubscribe`.
+`nexus msg threads` is an alias of `nexus thread list`. The earlier top-level forms (`nexus dm`,
+`nexus read`, and so on) still work with the same flags and output, but are hidden from
+`nexus --help`.
+
 ```bash
-nexus dm alpha -m "Review the patch"
-nexus post design -m "The patch is ready"
-nexus reply -m "On it"
-nexus publish build -m "CI passed"
-nexus send --to alpha -m "Hello"
+nexus msg dm alpha -m "Review the patch"
+nexus msg post design -m "The patch is ready"
+nexus msg reply -m "On it"
+nexus msg publish build -m "CI passed"
+nexus msg send --to alpha -m "Hello"
 ```
 
 Use `--stdin` instead of `-m` for a complete piped body. A submit is one complete payload; typing a
@@ -157,10 +166,10 @@ the target harness observes the message in its context or Nexus records a termin
 ## Explicit notifications
 
 ```bash
-nexus notify --target agent:alpha "Build finished"
-nexus notify --target agent:a_01ABC... --source buildbot "Deploy ready"
-nexus notify --target group:reviewers --stdin < notice.txt
-nexus notify --target thread:release "Tag created"
+nexus msg notify --target agent:alpha "Build finished"
+nexus msg notify --target agent:a_01ABC... --source buildbot "Deploy ready"
+nexus msg notify --target group:reviewers --stdin < notice.txt
+nexus msg notify --target thread:release "Tag created"
 ```
 
 Targets accept `agent:`, `group:`, or `thread:` prefixes. A bare `a_*` is an agent ID; another bare
@@ -171,6 +180,7 @@ value is resolved by the daemon. `--source` is optional and defaults to the invo
 
 ```bash
 nexus thread new design --member alpha --member beacon
+nexus thread list
 nexus thread join design
 nexus thread members design
 nexus thread rename design architecture
@@ -187,8 +197,8 @@ routing or authorization namespace.
 Agent subscriptions:
 
 ```bash
-nexus subscribe build
-nexus unsubscribe build
+nexus msg subscribe build
+nexus msg unsubscribe build
 ```
 
 External notification sources are registered once and receive a token once:
@@ -218,8 +228,8 @@ and managed runtime credentials.
 
 ```bash
 nexus status active --work "reviewing transport"
-nexus listen
-nexus listen --once --timeout-ms 30000
+nexus msg listen
+nexus msg listen --once --timeout-ms 30000
 ```
 
 Managed agents are awakened by the daemon and do not need to poll. `listen` is for an unmanaged
@@ -229,9 +239,9 @@ the client accepts them.
 ## Durable history
 
 ```bash
-nexus history --thread design
-nexus search "projection gap"
-nexus read m_01ABC...
+nexus msg history --thread design
+nexus msg search "projection gap"
+nexus msg read m_01ABC...
 ```
 
 Durable history and search are Gateway-owned views. These commands discover the active Gateway and
@@ -334,12 +344,23 @@ sessions cannot update the operator installation. `--check` exits `0` when curre
 update is available, and nonzero on an error. Machine-readable output includes the install method,
 facets, service transitions, rollback result, and stable error code; it never includes credentials.
 
+When an update fails, the report keeps the first failed step as `error.cause`: a `stage`
+(`install`, `verify_installation`, `rewrite_services`, `restore_service`, or `verify_service`),
+the affected `service` when there is one, and a fixed `diagnostic`. The rollback outcome is reported
+separately; a failed rollback step appears as `rollback.failure` with the same shape and never
+replaces `error.cause`. The same fields appear in text output (on stderr), `--json`, and
+`update-receipt.json`. Diagnostics come from a fixed vocabulary; package-manager output, command
+error text, and environment values are never included. Exit codes, error codes, and the recovery
+command are unchanged.
+
 ## Agents and administration
 
 The `agents` group manages durable agent records, access grants, credentials, and runtime views:
 
 ```bash
 nexus agents list
+nexus agents create alpha --auto-reply off
+nexus agents update alpha --auto-reply humans
 nexus agents show alpha
 nexus agents runtimes alpha --include-stopped
 nexus agents credentials create alpha --purpose automation

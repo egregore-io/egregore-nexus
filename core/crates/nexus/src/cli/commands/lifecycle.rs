@@ -6,8 +6,9 @@ use std::process::ExitCode;
 
 use clap::Args;
 use nexus_contracts::{
-    codes, AgentId, ContractError, HarnessId, Kind, RegisterRequest, RegisterResponse,
-    RenameRequest, RenameResponse, SpawnIdentityPolicy, SpawnRequest, SpawnResponse, Tier, Whoami,
+    codes, AgentId, AutoReplyMode, ContractError, HarnessId, Kind, RegisterRequest,
+    RegisterResponse, RenameRequest, RenameResponse, SpawnIdentityPolicy, SpawnRequest,
+    SpawnResponse, Tier, Whoami,
 };
 use nexus_harness_core::HarnessIdentity;
 
@@ -217,6 +218,9 @@ pub struct LaunchArgs {
     /// `pty` (accepted as a backward-compatible alias for `mux`).
     #[arg(long, default_value = "mux", value_parser = ["mux", "pty"])]
     pub backend: String,
+    /// Per-agent auto-reply setting (`off`|`humans`|`all`; defaults to `humans` headless, `off` headed).
+    #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
+    pub auto_reply: Option<AutoReplyMode>,
 }
 
 /// `nexus register` — bind an ALREADY-RUNNING harness process to the bus (register-once;
@@ -415,6 +419,7 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         harness_args: resolved.harness_args,
         headless: matches!(mode, Mode::Headless),
         backend: Some(a.backend.clone()),
+        auto_reply: a.auto_reply,
     };
     let session_id = match store
         .command::<_, SpawnResponse>(nexus_store::command_kinds::harness::LAUNCH, &spawn_req)
@@ -879,6 +884,7 @@ pub fn build_spawn_request(
         harness_args,
         headless: matches!(mode, Mode::Headless),
         backend: None,
+        auto_reply: None,
     }
 }
 

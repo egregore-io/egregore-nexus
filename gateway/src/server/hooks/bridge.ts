@@ -1,11 +1,12 @@
 import {
+  BeforeAutoReplyAction,
   HookAction,
   type GatewayHookCapabilities,
   type HookEvaluationRequest,
   type HookEvaluationResponse,
 } from "@shared/types";
 
-import { createBeforeSendAdapter } from "./eventAdapter";
+import { createBeforeAutoReplyAdapter, createBeforeSendAdapter } from "./eventAdapter";
 import type { HookEngine } from "./engine";
 
 export interface GatewayHookConnection {
@@ -26,7 +27,7 @@ export function registerGatewayHookBridge(options: GatewayHookBridgeOptions): ()
     {
       protocolVersion: 1,
       generation: options.generation(),
-      events: ["before_send"],
+      events: ["before_send", "before_auto_reply"],
     },
     async (request) => evaluate(options.engine, request),
   );
@@ -36,25 +37,49 @@ async function evaluate(
   engine: HookEngine,
   request: HookEvaluationRequest,
 ): Promise<HookEvaluationResponse> {
-  if (request.event !== "before_send") {
-    throw new Error(`unsupported hook event ${request.event}`);
+  if (request.event === "before_send") {
+    const outcome = await engine.run(
+      createBeforeSendAdapter(),
+      request.request.message,
+      {
+        evaluationId: request.request.evaluationId,
+        messageId: request.request.evaluationId,
+      },
+    );
+    return {
+      event: "before_send",
+      result: {
+        evaluationId: request.request.evaluationId,
+        action: outcome.action === "reject" ? HookAction.Reject : HookAction.Continue,
+        message: outcome.message,
+        ...(outcome.timing ? { timing: outcome.timing } : {}),
+        executedBy: [...outcome.executedBy],
+      },
+    };
   }
-  const outcome = await engine.run(
-    createBeforeSendAdapter(),
-    request.request.message,
-    {
-      evaluationId: request.request.evaluationId,
-      messageId: request.request.evaluationId,
-    },
-  );
-  return {
-    event: "before_send",
-    result: {
-      evaluationId: request.request.evaluationId,
-      action: outcome.action === "reject" ? HookAction.Reject : HookAction.Continue,
-      message: outcome.message,
-      ...(outcome.timing ? { timing: outcome.timing } : {}),
-      executedBy: [...outcome.executedBy],
-    },
-  };
+  if (request.event === "before_auto_reply") {
+    const outcome = await engine.run(
+      createBeforeAutoReplyAdapter(),
+      request.request,
+      {
+        evaluationId: request.request.evaluationId,
+        messageId: request.request.evaluationId,
+      },
+    );
+    return {
+      event: "before_auto_reply",
+      result: {
+        evaluationId: request.request.evaluationId,
+        action:
+          outcome.action === "veto"
+            ? BeforeAutoReplyAction.Veto
+            : outcome.action === "rewrite"
+              ? BeforeAutoReplyAction.Rewrite
+              : BeforeAutoReplyAction.Allow,
+        ...(outcome.text !== undefined ? { text: outcome.text } : {}),
+        executedBy: [...outcome.executedBy],
+      },
+    };
+  }
+  throw new Error(`unsupported hook event ${request.event}`);
 }

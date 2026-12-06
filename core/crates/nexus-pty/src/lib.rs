@@ -346,6 +346,12 @@ pub trait TurnAcceptanceObserver: Send + Sync {
     /// Record a missing receipt without emitting an acceptance event.
     async fn delivery_unknown(&self, _reason: &str) {}
 
+    /// Record an interrupted prompt whose un-replied text was cleared from the composer before
+    /// reply.
+    async fn input_interrupted(&self, _reason: &str, _delivered: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Accepted on a weaker receipt: the native echo matched the submitted text only after the
     /// harness extracted attachment paths from it and normalized what remained. The attachments
     /// themselves are unconfirmed. Defaults to [`accepted`](Self::accepted); observers that
@@ -1022,6 +1028,11 @@ pub trait TerminalBackend: Send + Sync {
     fn delivery_stuck_reason(&self) -> Option<String> {
         None
     }
+
+    /// Check whether the underlying terminal process or transport is still alive.
+    fn check_input_health(&self) -> InputHealth {
+        InputHealth::Healthy
+    }
 }
 
 /// Raw-PTY delivery: write `text` as a single bracketed-paste block followed by a carriage return.
@@ -1080,6 +1091,10 @@ impl TerminalBackend for PtySession {
 
     fn current_size(&self) -> Option<(u16, u16)> {
         self.winsize().map(|size| (size.cols, size.rows))
+    }
+
+    fn check_input_health(&self) -> InputHealth {
+        PtySession::check_input_health(self)
     }
 }
 

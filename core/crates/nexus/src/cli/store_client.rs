@@ -234,7 +234,8 @@ impl StoreClient {
     /// Cross-node `name@node` DMs cross the local Gateway REST border so delivery is
     /// synchronously acknowledged or refused by the remote peer without local false ACKs.
     pub async fn message_post_send(&self, req: &SendRequest) -> Result<Ack, ContractError> {
-        self.message_post_send_idempotent(req, None).await
+        self.message_post_send_idempotent(req, req.idempotency_key.clone())
+            .await
     }
 
     /// Submit a Message Post [`SendRequest`] with a caller-provided idempotency key.
@@ -250,6 +251,7 @@ impl StoreClient {
         idempotency_key: Option<String>,
     ) -> Result<Ack, ContractError> {
         validate_send_request(req)?;
+        let idempotency_key = idempotency_key.or_else(|| req.idempotency_key.clone());
         if let StoreClientBackend::Daemon(home) = &self.backend {
             if is_remote_dm_target(&req.to) {
                 return self

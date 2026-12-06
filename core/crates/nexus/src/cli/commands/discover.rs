@@ -71,7 +71,7 @@ pub async fn members(client: &ReadClient, a: MembersArgs, json: bool) -> ExitCod
     })
 }
 
-/// `nexus threads` — names + members; `--mine` = threads the caller belongs to.
+/// `nexus thread list` — names + members; `--mine` = threads the caller belongs to.
 #[derive(Args, Debug)]
 pub struct ThreadsArgs {
     #[arg(long)]
@@ -96,7 +96,7 @@ pub async fn threads(client: &ReadClient, _a: ThreadsArgs, json: bool) -> ExitCo
     })
 }
 
-/// `nexus topics` — topics incl. the Pub feed.
+/// `nexus msg topics` — topics incl. the Pub feed.
 #[derive(Args, Debug)]
 pub struct TopicsArgs {
     #[arg(long)]

@@ -2796,11 +2796,13 @@ impl AcpEngine {
         &self,
         prompt: String,
         accepted_event: Option<StreamEvent>,
-        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
-    ) -> Result<(), AdapterInjectError> {
+        on_turn_owned: Box<
+            dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+        >,
+    ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
         self.inject_turn(prompt, accepted_event, false, Some(on_turn_owned))
             .await
-            .map(|_| ())
+            .map(|(_, outcome)| outcome)
     }
 
     /// Strict direct-observed response, with this turn's existing buffer moved out before unlock.
@@ -2809,7 +2811,9 @@ impl AcpEngine {
         &self,
         prompt: String,
     ) -> Result<Vec<StreamEvent>, AdapterInjectError> {
-        self.inject_turn(prompt, None, true, None).await
+        self.inject_turn(prompt, None, true, None)
+            .await
+            .map(|(events, _)| events)
     }
 
     async fn inject_turn(
@@ -2818,16 +2822,16 @@ impl AcpEngine {
         accepted_event: Option<StreamEvent>,
         strict: bool,
         owned_live_relay: Option<
-            Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+            Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
         >,
-    ) -> Result<Vec<StreamEvent>, AdapterInjectError> {
+    ) -> Result<(Vec<StreamEvent>, nexus_contracts::BusTurnOutcome), AdapterInjectError> {
         // Prompt turns are serialized independently of the connection handle. Cancellation must
         // be able to acquire/clone `conn` while this turn is awaiting its response. Strict
         // operator prompts take the lock ahead of bus turns that have not sent their prompt.
         let _turn = self.lock_turn(strict).await;
         let _live_relay_guard = owned_live_relay.map(|on_turn_owned| {
             let (token, rx) = self.updates.install_live_owned();
-            on_turn_owned(rx);
+            on_turn_owned(Some(rx));
             LiveRelayGuard {
                 updates: Arc::clone(&self.updates),
                 token,
@@ -3122,7 +3126,11 @@ impl AcpEngine {
                             "ACP turn-end received (StopReason); reply stream complete"
                         );
                         (
-                            Ok(()),
+                            Ok(if response.stop_reason == StopReason::Cancelled {
+                                nexus_contracts::BusTurnOutcome::Cancelled
+                            } else {
+                                nexus_contracts::BusTurnOutcome::Completed
+                            }),
                             "turn/completed",
                             serde_json::json!({
                                 "nativeSessionId": acp_session.as_ref(),
@@ -3172,7 +3180,7 @@ impl AcpEngine {
                      idle after streaming the reply)"
                 );
                 (
-                    Ok(()),
+                    Ok(nexus_contracts::BusTurnOutcome::Completed),
                     "turn/completed",
                     serde_json::json!({
                         "nativeSessionId": acp_session.as_ref(),
@@ -3191,7 +3199,7 @@ impl AcpEngine {
                     "ACP replacement handoff completed after causal model output"
                 );
                 (
-                    Ok(()),
+                    Ok(nexus_contracts::BusTurnOutcome::Cancelled),
                     "turn/completed",
                     serde_json::json!({
                         "nativeSessionId": acp_session.as_ref(),
@@ -3221,7 +3229,7 @@ impl AcpEngine {
                         "ACP session/cancel accepted; releasing the old local turn for replacement"
                     );
                     (
-                        Ok(()),
+                        Ok(nexus_contracts::BusTurnOutcome::Cancelled),
                         "turn/completed",
                         serde_json::json!({
                             "nativeSessionId": acp_session.as_ref(),
@@ -3235,12 +3243,13 @@ impl AcpEngine {
         if let Some(recorder) = lifecycle_recorder.as_ref() {
             recorder.record(acp_session.as_ref(), turn_event, turn_payload);
         }
-        result.map(|()| {
-            if strict {
+        result.map(|outcome| {
+            let events = if strict {
                 self.updates.take()
             } else {
                 Vec::new()
-            }
+            };
+            (events, outcome)
         })
     }
 

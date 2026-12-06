@@ -3229,6 +3229,7 @@ async fn busy_presence_agent_is_not_held_offline_on_dm_and_still_holds_truly_off
                     stamp: None,
                 },
                 created_at: 100,
+                auto_reply: false,
             })
             .await
             .unwrap();
@@ -3395,6 +3396,7 @@ async fn status_busy_rpc_followed_by_dm_send_rpc_injects_within_two_seconds() {
                     mention: Vec::new(),
                     metadata: None,
                     idempotency_key: None,
+                    auto_reply: false,
                 })
                 .unwrap(),
             ),
@@ -3530,6 +3532,7 @@ async fn pty_already_live_ensure_harness_live_resets_offline_hold_to_wakeable() 
                 stamp: None,
             },
             created_at: 200,
+            auto_reply: false,
         })
         .await
         .unwrap();
@@ -3683,6 +3686,7 @@ async fn pty_already_live_stale_row_after_completed_pause_preserves_paused_and_n
                 stamp: None,
             },
             created_at: 300,
+            auto_reply: false,
         })
         .await
         .unwrap();
@@ -3888,6 +3892,7 @@ async fn pty_already_live_raced_against_stop_does_not_overwrite_offline_or_wake(
                 stamp: None,
             },
             created_at: 400,
+            auto_reply: false,
         })
         .await
         .unwrap();

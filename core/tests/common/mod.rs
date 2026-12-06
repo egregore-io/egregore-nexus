@@ -254,6 +254,7 @@ pub fn spawn(kind: HarnessId, name: &str, project: &str) -> SpawnRequest {
         headless: false,
         harness_args: Vec::new(),
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -273,6 +274,7 @@ pub fn spawn_no_project(kind: HarnessId, name: &str) -> SpawnRequest {
         headless: false,
         harness_args: Vec::new(),
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -290,6 +292,7 @@ pub fn spawn_no_name(kind: HarnessId, project: &str) -> SpawnRequest {
         headless: false,
         harness_args: Vec::new(),
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -311,6 +314,7 @@ pub fn dm(name: &str, body: &str) -> SendRequest {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     }
 }
 

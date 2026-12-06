@@ -2588,6 +2588,7 @@ async fn command_row_for_acceptance(
         || is_gateway_transport_external_principal(&kind, &evidence)
         || is_gateway_local_bus_bridge_principal(&kind, &evidence)
         || is_gateway_delegated_peer_principal(&kind, &evidence)
+        || super::peer_delivery_failure::valid_request(&kind, &evidence, &params, idempotency_key.as_deref())
     {
         return Ok((
             command_row(Some(evidence), command_id, kind, params, idempotency_key),

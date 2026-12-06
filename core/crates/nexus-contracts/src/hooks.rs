@@ -6,7 +6,8 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::ids::AgentId;
+use crate::enums::{Kind, Scope};
+use crate::ids::{AgentId, MessageId, SessionId, ThreadId};
 use crate::send::{Ack, SendTarget};
 
 /// Public delivery timing selected by a `before_send` hook pipeline.
@@ -154,6 +155,64 @@ pub struct GatewayHookCapabilities {
     pub events: Vec<String>,
 }
 
+/// Distinct origin conversation that triggered a daemon auto-reply evaluation.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HookAutoReplyOrigin {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+}
+
+/// Terminal pipeline decision for `before_auto_reply`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BeforeAutoReplyAction {
+    #[default]
+    Allow,
+    Veto,
+    Rewrite,
+}
+
+/// Correlated request from the daemon before an automatic reply is sent (`T-954`).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HookBeforeAutoReplyRequest {
+    pub evaluation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    pub session_id: SessionId,
+    pub origin: HookAutoReplyOrigin,
+    pub scope: Scope,
+    pub target: SendTarget,
+    pub draft_text: String,
+    #[serde(default)]
+    pub triggering_message_ids: Vec<MessageId>,
+}
+
+/// Final Gateway result for one `before_auto_reply` evaluation.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HookBeforeAutoReplyResult {
+    pub evaluation_id: String,
+    #[serde(default)]
+    pub action: BeforeAutoReplyAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub executed_by: Vec<HookExecutedBy>,
+}
+
 /// Event-specific payload carried by one correlated daemon-to-Gateway evaluation.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -161,6 +220,7 @@ pub struct GatewayHookCapabilities {
 pub enum HookEvaluationRequest {
     BeforeSend(HookBeforeSendRequest),
     AfterReceipt(HookAfterReceiptRequest),
+    BeforeAutoReply(HookBeforeAutoReplyRequest),
 }
 
 impl HookEvaluationRequest {
@@ -168,6 +228,7 @@ impl HookEvaluationRequest {
         match self {
             Self::BeforeSend(_) => "before_send",
             Self::AfterReceipt(_) => "after_receipt",
+            Self::BeforeAutoReply(_) => "before_auto_reply",
         }
     }
 }
@@ -179,6 +240,7 @@ impl HookEvaluationRequest {
 pub enum HookEvaluationResponse {
     BeforeSend(HookBeforeSendResult),
     AfterReceipt(HookAfterReceiptResult),
+    BeforeAutoReply(HookBeforeAutoReplyResult),
 }
 
 /// One daemon request on the private correlated hook lane.

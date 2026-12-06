@@ -738,10 +738,11 @@ where
     };
     let (hook_provider, mut hook_requests) = hook_capabilities
         .filter(|capabilities| {
-            capabilities
-                .events
-                .iter()
-                .any(|event| event == "before_send" || event == "after_receipt")
+            capabilities.events.iter().any(|event| {
+                event == "before_send"
+                    || event == "after_receipt"
+                    || event == "before_auto_reply"
+            })
         })
         .map(|capabilities| publisher.hook_bridge.connect(capabilities))
         .map_or((None, None), |(provider, requests)| {

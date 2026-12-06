@@ -166,6 +166,7 @@ async fn full_acp_stream_relays_as_ordered_tagged_agent_updates() {
         headless: false, // wire_with_registry has no PTY → ACP path regardless; explicit for clarity
         harness_args: Vec::new(),
         backend: None,
+        auto_reply: None,
     };
     let launched: nexus_contracts::SpawnResponse =
         call(&state, Some(boss.clone()), "launch", spawn).await;
@@ -187,6 +188,7 @@ async fn full_acp_stream_relays_as_ordered_tagged_agent_updates() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await;

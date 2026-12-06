@@ -632,6 +632,7 @@ async fn routing_repositories_resolve_identity_without_cross_database_sql() {
             stamp: None,
         },
         created_at: 100,
+        auto_reply: false,
     };
     Messages::new(&store)
         .insert(&message)

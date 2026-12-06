@@ -1,0 +1,323 @@
+//! Model-reporting, catalog-cache, and native turn-ancestry state for `claude_native_forwarder`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use nexus_harness_claude::native::{
+    model_catalog::{ClaudeProbeContext, ModelCatalog},
+    model_reporting::{CapturedClaudeResponseSource, ClaudeTranscriptCheckpoint},
+    transcript::ClaudeHookRecord,
+    turn_observation::{ClaudeNativeTurnRecord, ClaudeNativeTurnRecordKind},
+};
+use serde_json::Value;
+
+use super::claude_native_forwarder::ClaudeTurnCompletion;
+
+const MODEL_CATALOG_RETRY_BASE: Duration = Duration::from_secs(10);
+const MODEL_CATALOG_RETRY_MAX: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+pub(super) struct ModelCatalogCache {
+    pub(super) cached: Option<ModelCatalog>,
+    pub(super) consecutive_failures: u32,
+    pub(super) retry_not_before: Option<Instant>,
+    pub(super) retry_base: Duration,
+    pub(super) retry_max: Duration,
+}
+
+impl Default for ModelCatalogCache {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            consecutive_failures: 0,
+            retry_not_before: None,
+            retry_base: MODEL_CATALOG_RETRY_BASE,
+            retry_max: MODEL_CATALOG_RETRY_MAX,
+        }
+    }
+}
+
+impl ModelCatalogCache {
+    pub(super) fn record_failure(&mut self, now: Instant) {
+        let shift = self.consecutive_failures.min(31);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let delay = self.retry_base.saturating_mul(factor).min(self.retry_max);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.retry_not_before = Some(now + delay);
+    }
+}
+
+/// Active model + effort decoded from one exact `statusline.json` snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatuslineActiveModel {
+    pub native_session_id: String,
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub effort: Option<String>,
+    pub observed_at: i64,
+}
+
+/// Only one hook-open prompt's post-admission root ancestry. Capacity exhaustion fails closed;
+/// no node eviction can turn an old native message into a fresh interruption witness.
+#[derive(Default)]
+pub(super) struct ClaudeTurnAncestry {
+    pub(super) prompt_id: Option<String>,
+    pub(super) nodes: HashMap<String, ClaudeTurnAncestor>,
+    pub(super) bytes: usize,
+    pub(super) exhausted: bool,
+}
+
+pub(super) struct ClaudeTurnAncestor {
+    pub(super) at_ms: u64,
+    pub(super) message_id: Option<String>,
+}
+
+impl ClaudeTurnAncestry {
+    pub(super) fn insert(&mut self, record: &ClaudeNativeTurnRecord, message_id: Option<&str>) {
+        if self.nodes.contains_key(&record.record_id) {
+            self.exhausted = true;
+            return;
+        }
+        let bytes = record.record_id.len() + message_id.map_or(0, str::len);
+        if self.nodes.len() >= 4096 || bytes > 262_144usize.saturating_sub(self.bytes) {
+            self.exhausted = true;
+            return;
+        }
+        self.bytes += bytes;
+        self.nodes.insert(
+            record.record_id.clone(),
+            ClaudeTurnAncestor {
+                at_ms: record.at_ms,
+                message_id: message_id.map(str::to_owned),
+            },
+        );
+    }
+}
+
+pub(super) struct TurnAncestryView<'a> {
+    pub(super) valid_owner: bool,
+    pub(super) resume_seed_unconfirmed: bool,
+    pub(super) native_session: Option<&'a str>,
+    pub(super) open: &'a mut Option<ClaudeHookRecord>,
+    pub(super) unknown: &'a mut bool,
+    pub(super) ambiguous: &'a mut bool,
+    pub(super) revision: &'a mut u64,
+    pub(super) transcript_turn: &'a mut ClaudeTurnAncestry,
+    pub(super) transcript_input_at_ms: &'a mut Option<u64>,
+}
+
+/// Called only after exact-source continuity has been checked. Native text never creates a
+/// terminal boundary; only a structured harness record matching current hook+message ancestry can.
+pub(super) fn observe_native_turn_records(
+    view: TurnAncestryView<'_>,
+    records: &[(ClaudeNativeTurnRecord, u64)],
+    terminal_tail_complete: bool,
+    observation_owner: uuid::Uuid,
+) -> Vec<ClaudeHookRecord> {
+    let mut ended = Vec::new();
+    for (record, _) in records {
+        if !view.valid_owner
+            || view.resume_seed_unconfirmed
+            || view.native_session != Some(record.native_session_id.as_str())
+        {
+            continue;
+        }
+        if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
+            if view
+                .transcript_input_at_ms
+                .is_some_and(|at| record.at_ms < at)
+            {
+                continue;
+            }
+            *view.transcript_input_at_ms = Some(record.at_ms);
+        }
+        let Some(open) = view.open.as_ref() else {
+            if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
+                // A new native input can precede its submit hook. An older interruption must
+                // not leave a verified-idle projection across that newly accepted prompt.
+                *view.unknown = true;
+                *view.revision = view.revision.saturating_add(1);
+            }
+            continue;
+        };
+        let Some(prompt_id) = open.prompt_id.as_deref() else {
+            continue;
+        };
+        match &record.kind {
+            ClaudeNativeTurnRecordKind::Input {
+                prompt_id: input_prompt,
+            } => {
+                if input_prompt != prompt_id {
+                    // The native input is ahead of hook ingestion. Drop old ancestry rather
+                    // than letting its later interruption close work accepted for a new prompt.
+                    *view.transcript_turn = ClaudeTurnAncestry {
+                        exhausted: view.transcript_turn.exhausted,
+                        ..Default::default()
+                    };
+                    *view.unknown = true;
+                    continue;
+                }
+                if view.transcript_turn.prompt_id.as_deref() != Some(prompt_id) {
+                    *view.transcript_turn = ClaudeTurnAncestry {
+                        prompt_id: Some(prompt_id.to_owned()),
+                        exhausted: view.transcript_turn.exhausted,
+                        ..Default::default()
+                    };
+                } else if !view.transcript_turn.nodes.contains_key(&record.record_id) {
+                    // Two distinct native roots for one prompt ID are ambiguous, not a reset.
+                    view.transcript_turn.exhausted = true;
+                }
+                view.transcript_turn.insert(record, None);
+            }
+            ClaudeNativeTurnRecordKind::Assistant { .. }
+            | ClaudeNativeTurnRecordKind::Link
+            | ClaudeNativeTurnRecordKind::Interrupted { .. } => {
+                let ancestry = &mut *view.transcript_turn;
+                if ancestry.exhausted || ancestry.prompt_id.as_deref() != Some(prompt_id) {
+                    continue;
+                }
+                if ancestry.nodes.contains_key(&record.record_id) {
+                    ancestry.exhausted = true;
+                    continue;
+                }
+                let Some(parent) = record
+                    .parent_record_id
+                    .as_ref()
+                    .and_then(|parent| ancestry.nodes.get(parent))
+                else {
+                    continue;
+                };
+                if record.at_ms < parent.at_ms {
+                    continue;
+                }
+                match &record.kind {
+                    ClaudeNativeTurnRecordKind::Interrupted {
+                        prompt_id: interrupted_prompt,
+                        message_id,
+                    } if terminal_tail_complete
+                        && interrupted_prompt == prompt_id
+                        && parent.message_id.as_ref() == Some(message_id)
+                        && open.hook_at_ms.is_some_and(|at| record.at_ms >= at) =>
+                    {
+                        ended.push(open.clone());
+                        *view.open = None;
+                        *view.unknown = false;
+                        *view.ambiguous = false;
+                        *view.transcript_turn = ClaudeTurnAncestry::default();
+                        *view.revision = view.revision.saturating_add(1);
+                        tracing::info!(target: "nexus::stop_timing",
+                            phase="stop.claude_native_interruption", at_ms=nexus_common::now(),
+                            native_at_ms=record.at_ms, observation_owner=%observation_owner,
+                            observation_revision=*view.revision,
+                            "matched structured native interruption ended current foreground turn");
+                    }
+                    ClaudeNativeTurnRecordKind::Assistant { message_id } => {
+                        ancestry.insert(record, Some(message_id))
+                    }
+                    ClaudeNativeTurnRecordKind::Link => ancestry.insert(record, None),
+                    _ => {}
+                }
+            }
+        }
+    }
+    ended
+}
+
+pub(super) enum ModelSourceState {
+    Legacy,
+    Pending,
+    Ready,
+    Unavailable(String),
+}
+
+pub(crate) enum ClaudeModelSource {
+    Ready(CapturedClaudeResponseSource),
+    Pending {
+        hook_path: PathBuf,
+        after_offset: u64,
+        root: Option<String>,
+        stored: Option<(String, PathBuf)>,
+        allow_resume_rotation: bool,
+    },
+}
+
+pub(super) struct ClaudeModelReporter {
+    pub(super) reporting: nexus_agent::adapter::NativeModelReporting,
+    pub(super) source: Option<ClaudeTranscriptCheckpoint>,
+    pub(super) pending: Option<ClaudeModelSource>,
+    pub(super) offset: u64,
+    pub(super) messages: HashSet<String>,
+    pub(super) message_bytes: usize,
+    pub(super) usage_messages: HashSet<String>,
+    pub(super) usage_message_bytes: usize,
+    pub(super) last_statusline: Option<(i64, Value)>,
+}
+
+impl Drop for ClaudeModelReporter {
+    fn drop(&mut self) {
+        self.reporting.sink().revoke();
+    }
+}
+
+impl ClaudeTurnCompletion {
+    pub(crate) fn set_probe_context(&self, ctx: ClaudeProbeContext) {
+        *self.probe_context.lock().unwrap() = ctx;
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn seed_model_catalog(&self, catalog: Option<ModelCatalog>) {
+        let mut cache = self
+            .model_catalog
+            .try_lock()
+            .expect("seed_model_catalog must not race with an active catalog probe");
+        match catalog {
+            Some(catalog) => {
+                cache.cached = Some(catalog);
+                cache.consecutive_failures = 0;
+                cache.retry_not_before = None;
+            }
+            None => {
+                cache.cached = None;
+                cache.record_failure(Instant::now());
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn set_model_catalog_retry_backoff(&self, base: Duration, max: Duration) {
+        let mut cache = self
+            .model_catalog
+            .try_lock()
+            .expect("set_model_catalog_retry_backoff must not race with an active catalog probe");
+        cache.retry_base = base;
+        cache.retry_max = max;
+    }
+
+    pub(crate) async fn discover_model_catalog(&self) -> Option<ModelCatalog> {
+        let mut cache = self.model_catalog.lock().await;
+        if let Some(catalog) = cache.cached.as_ref() {
+            return Some(catalog.clone());
+        }
+        let now = Instant::now();
+        if cache
+            .retry_not_before
+            .is_some_and(|not_before| now < not_before)
+        {
+            return None;
+        }
+        let ctx = self.probe_context.lock().unwrap().clone();
+        match nexus_harness_claude::native::model_catalog::discover(&ctx).await {
+            Some(catalog) => {
+                cache.cached = Some(catalog.clone());
+                cache.consecutive_failures = 0;
+                cache.retry_not_before = None;
+                Some(catalog)
+            }
+            None => {
+                cache.record_failure(Instant::now());
+                None
+            }
+        }
+    }
+}

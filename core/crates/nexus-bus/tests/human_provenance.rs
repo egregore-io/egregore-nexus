@@ -173,6 +173,7 @@ async fn human_thread_post_stores_human_provenance_kind() {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         },
     )
     .await
@@ -196,6 +197,7 @@ async fn human_thread_post_stores_human_provenance_kind() {
             mention: vec![],
             metadata: None,
             idempotency_key: Some("cached-human-kind".into()),
+            auto_reply: false,
         },
     )
     .await

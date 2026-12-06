@@ -60,6 +60,82 @@ pub enum ServiceAction {
     KeptStopped,
 }
 
+/// Transaction step that failed. Forward and rollback failures share this vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStage {
+    /// The package manager installed the exact version (forward or rollback).
+    Install,
+    /// The installed replacement binary was verified against the exact version.
+    VerifyInstallation,
+    /// Supervised service definitions were rewritten for the installed binary.
+    RewriteServices,
+    /// A previously running service was restarted.
+    RestoreService,
+    /// A restarted service was health-checked.
+    VerifyService,
+}
+
+impl fmt::Display for UpdateStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Install => "install",
+            Self::VerifyInstallation => "verify_installation",
+            Self::RewriteServices => "rewrite_services",
+            Self::RestoreService => "restore_service",
+            Self::VerifyService => "verify_service",
+        })
+    }
+}
+
+/// Typed, credential-safe description of one failed step.
+///
+/// The diagnostic is chosen from a fixed vocabulary keyed by stage and service. Port error text
+/// can carry package-manager output, URLs, or environment values, so it is never retained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFailure {
+    pub stage: UpdateStage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceFacet>,
+    pub diagnostic: String,
+}
+
+impl UpdateFailure {
+    pub fn new(stage: UpdateStage, service: Option<ServiceFacet>) -> Self {
+        let service_name = service.map_or_else(|| "a service".to_owned(), |s| s.to_string());
+        let diagnostic = match stage {
+            UpdateStage::Install => {
+                "the package manager did not install the requested version".to_owned()
+            }
+            UpdateStage::VerifyInstallation => {
+                "the installed binary could not be verified as the requested version".to_owned()
+            }
+            UpdateStage::RewriteServices => {
+                "service definitions could not be rewritten for the installed binary".to_owned()
+            }
+            UpdateStage::RestoreService => format!("{service_name} could not be restarted"),
+            UpdateStage::VerifyService => {
+                format!("{service_name} did not report healthy after restart")
+            }
+        };
+        Self {
+            stage,
+            service,
+            diagnostic,
+        }
+    }
+}
+
+impl fmt::Display for UpdateFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.service {
+            Some(service) => write!(formatter, "{} ({service}): {}", self.stage, self.diagnostic),
+            None => write!(formatter, "{}: {}", self.stage, self.diagnostic),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceTransition {
@@ -76,6 +152,9 @@ pub struct RollbackReport {
     pub succeeded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// First failed rollback step. Never replaces the forward cause in `UpdateErrorReport`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<UpdateFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +168,9 @@ pub struct UpdateErrorReport {
     pub log_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_command: Option<String>,
+    /// First forward failure, kept whether or not rollback succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<UpdateFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -189,6 +271,9 @@ pub async fn execute_transaction<P: UpdatePort>(
             "INSTALL_FAILED",
             Some(port.recovery_command(&current)),
         );
+        if let Some(error) = result.report.error.as_mut() {
+            error.cause = Some(UpdateFailure::new(UpdateStage::Install, None));
+        }
         settle_receipt(port, &mut result);
         return result;
     }
@@ -200,9 +285,7 @@ pub async fn execute_transaction<P: UpdatePort>(
             result.report.services = services;
             result
         }
-        Err(failed_facet) => {
-            rollback(context, port, &snapshot, &current, &target, failed_facet).await
-        }
+        Err(cause) => rollback(context, port, &snapshot, &current, &target, cause).await,
     };
     settle_receipt(port, &mut result);
     result
@@ -212,16 +295,18 @@ async fn apply_and_restore<P: UpdatePort>(
     port: &mut P,
     snapshot: &ServiceSnapshot,
     version: &str,
-) -> Result<Vec<ServiceTransition>, Option<ServiceFacet>> {
-    port.verify_installation(version).map_err(|_| None)?;
-    port.rewrite_services().map_err(|_| None)?;
+) -> Result<Vec<ServiceTransition>, UpdateFailure> {
+    port.verify_installation(version)
+        .map_err(|_| UpdateFailure::new(UpdateStage::VerifyInstallation, None))?;
+    port.rewrite_services()
+        .map_err(|_| UpdateFailure::new(UpdateStage::RewriteServices, None))?;
     restore_snapshot(port, snapshot).await
 }
 
 async fn restore_snapshot<P: UpdatePort>(
     port: &mut P,
     snapshot: &ServiceSnapshot,
-) -> Result<Vec<ServiceTransition>, Option<ServiceFacet>> {
+) -> Result<Vec<ServiceTransition>, UpdateFailure> {
     let mut transitions = Vec::new();
     for service in [
         ServiceFacet::Daemon,
@@ -239,10 +324,10 @@ async fn restore_snapshot<P: UpdatePort>(
         }
         port.restore_service(service)
             .await
-            .map_err(|_| Some(service))?;
+            .map_err(|_| UpdateFailure::new(UpdateStage::RestoreService, Some(service)))?;
         port.verify_service(service)
             .await
-            .map_err(|_| Some(service))?;
+            .map_err(|_| UpdateFailure::new(UpdateStage::VerifyService, Some(service)))?;
         transitions.push(ServiceTransition {
             service,
             was_running: true,
@@ -259,13 +344,11 @@ async fn rollback<P: UpdatePort>(
     snapshot: &ServiceSnapshot,
     current: &str,
     target: &str,
-    failed_facet: Option<ServiceFacet>,
+    cause: UpdateFailure,
 ) -> UpdateOutcome {
     let recovery = port.recovery_command(current);
-    let rollback_succeeded = port.rollback_exact(current).is_ok()
-        && port.verify_installation(current).is_ok()
-        && port.rewrite_services().is_ok()
-        && restore_snapshot(port, snapshot).await.is_ok();
+    let rollback_failure = restore_previous(port, snapshot, current).await.err();
+    let rollback_succeeded = rollback_failure.is_none();
     let mut result = outcome(
         context,
         current,
@@ -281,6 +364,7 @@ async fn rollback<P: UpdatePort>(
         attempted: true,
         succeeded: rollback_succeeded,
         version: Some(current.into()),
+        failure: rollback_failure,
     };
     result.report.error = Some(UpdateErrorReport {
         code: if rollback_succeeded {
@@ -295,11 +379,58 @@ async fn rollback<P: UpdatePort>(
             "the update and automatic rollback failed; run the recovery command"
         }
         .into(),
-        failed_facet,
+        failed_facet: cause.service,
         log_path: None,
         recovery_command: Some(recovery),
+        cause: Some(cause),
     });
     result
+}
+
+/// Reinstall and restore the previous version, stopping at the first failed step.
+async fn restore_previous<P: UpdatePort>(
+    port: &mut P,
+    snapshot: &ServiceSnapshot,
+    current: &str,
+) -> Result<(), UpdateFailure> {
+    port.rollback_exact(current)
+        .map_err(|_| UpdateFailure::new(UpdateStage::Install, None))?;
+    port.verify_installation(current)
+        .map_err(|_| UpdateFailure::new(UpdateStage::VerifyInstallation, None))?;
+    port.rewrite_services()
+        .map_err(|_| UpdateFailure::new(UpdateStage::RewriteServices, None))?;
+    restore_snapshot(port, snapshot).await.map(|_| ())
+}
+
+/// Human-readable failure lines for operator stderr: message, first cause, rollback outcome,
+/// and recovery command. Built only from typed report fields.
+pub fn failure_lines(report: &UpdateReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(error) = &report.error else {
+        return lines;
+    };
+    lines.push(format!("error: {}", error.message));
+    if let Some(cause) = &error.cause {
+        lines.push(format!("cause: {cause}"));
+    }
+    if report.rollback.attempted {
+        let version = report
+            .rollback
+            .version
+            .as_deref()
+            .unwrap_or("the previous version");
+        lines.push(
+            match (&report.rollback.failure, report.rollback.succeeded) {
+                (_, true) => format!("rollback: succeeded; restored {version}"),
+                (Some(failure), false) => format!("rollback: failed at {failure}"),
+                (None, false) => "rollback: failed".to_owned(),
+            },
+        );
+    }
+    if let Some(command) = &error.recovery_command {
+        lines.push(format!("recovery: {command}"));
+    }
+    lines
 }
 
 fn outcome(
@@ -340,6 +471,7 @@ fn failed_outcome(
         failed_facet: None,
         log_path: None,
         recovery_command,
+        cause: None,
     });
     result
 }
@@ -356,6 +488,7 @@ fn settle_receipt<P: UpdatePort>(port: &mut P, result: &mut UpdateOutcome) {
             failed_facet: None,
             log_path: None,
             recovery_command: None,
+            cause: None,
         });
     }
 }

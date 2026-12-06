@@ -1968,3 +1968,193 @@ async fn cancelling_optional_readback_keeps_the_next_prompt_behind_the_accepted_
     done.unwrap();
     assert_eq!(tracker.active_turn_id("root").as_deref(), Some("next-turn"));
 }
+
+async fn bind_native_settings(
+    bus: &CodexAppServerTransport,
+    session: &SessionId,
+) -> (CodexViewerReadiness, mpsc::UnboundedReceiver<Request>) {
+    let (mut client, wire) = mock_connection_readback(true).await;
+    Arc::get_mut(&mut client).unwrap().native_settings = true;
+    bus.bind(session.clone(), client, "root".into());
+    (bus.capture_viewer_readiness(session).unwrap(), wire)
+}
+
+fn complete_settings_observation(owner: &CodexViewerReadiness) -> Value {
+    owner.with_switch_state(|state| state.facts()).unwrap()
+}
+
+async fn settings_write(wire: &mut mpsc::UnboundedReceiver<Request>) -> Request {
+    let req = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(req.method, "thread/settings/update");
+    assert_eq!(
+        req.params,
+        json!({"threadId":"root","model":"b","effort":"high"})
+    );
+    req
+}
+
+async fn observe_configured_settings(wire: &mut mpsc::UnboundedReceiver<Request>, thread: &str) {
+    let readback = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(readback.method, "thread/read");
+    assert_eq!(
+        readback.params,
+        json!({"threadId":"root","includeTurns":false})
+    );
+    readback
+        .respond
+        .send(vec![json!({"result":{"thread":{
+            "id":thread, "status":{"type":"idle"}, "model":"b", "reasoningEffort":"high"
+        }}})])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn direct_settings_verified_idle_and_busy_apply_without_a_turn_start() {
+    for busy in [false, true] {
+        let bus = CodexAppServerTransport::new();
+        let session = SessionId("direct-settings".into());
+        let (owner, mut wire) = bind_native_settings(&bus, &session).await;
+        let tracker = &owner.binding.tracker;
+        tracker.observe_active_turn("root", "held");
+        if !busy {
+            tracker.observe_terminal_turn("root", "held");
+        }
+        let reply = queue(
+            &bus,
+            &session,
+            &mut wire,
+            json!({"modelId":"b","effort":"high"}),
+        )
+        .await
+        .unwrap();
+        let id = reply["modelSwitch"]["requested"]["requestId"].clone();
+        if busy {
+            tracker.observe_terminal_turn("root", "different-old-turn");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), wire.recv())
+                    .await
+                    .is_err()
+            );
+            assert!(complete_settings_observation(&owner)["notSent"].is_null());
+            assert!(complete_settings_observation(&owner)["sent"].is_null());
+            tracker.observe_terminal_turn("root", "held");
+        }
+        settings_write(&mut wire)
+            .await
+            .respond
+            .send(vec![json!({"result":{}})])
+            .unwrap();
+        observe_configured_settings(&mut wire, "root").await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while complete_settings_observation(&owner)["confirmed"]["requestId"] != id {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let confirmed = complete_settings_observation(&owner)["confirmed"].clone();
+        assert_eq!(confirmed["modelId"], "b");
+        assert_eq!(confirmed["effort"], "high");
+        assert!(confirmed["nativeTurnId"].is_null());
+        assert!(wire.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn direct_settings_unchanged_busy_rechecks_revoked_authority_without_sending() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let bus = CodexAppServerTransport::new();
+    let session = SessionId("settings-revoked".into());
+    let (owner, mut wire) = bind_native_settings(&bus, &session).await;
+    owner.binding.tracker.observe_active_turn("root", "held");
+    let authorized = Arc::new(AtomicBool::new(true));
+    let acl = authorized.clone();
+    let (result, ()) = tokio::join!(
+        bus.queue_model_switch(
+            &session,
+            json!({"sessionId":session.0,"modelId":"b","effort":"high"}),
+            Arc::new(move || acl.load(Ordering::SeqCst).then_some(()).ok_or("revoked")),
+        ),
+        catalog_page(&mut wire, None, vec![row("b")], None),
+    );
+    assert!(result.is_ok());
+    authorized.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while complete_settings_observation(&owner)["notSent"]["reason"] != "revoked" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    owner.binding.tracker.observe_terminal_turn("root", "held");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), wire.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn direct_settings_method_not_found_or_wrong_readback_never_fall_back_to_a_turn() {
+    for unsupported in [false, true] {
+        let bus = CodexAppServerTransport::new();
+        let session = SessionId("settings-no-fallback".into());
+        let (owner, mut wire) = bind_native_settings(&bus, &session).await;
+        owner.binding.tracker.observe_active_turn("root", "before");
+        owner
+            .binding
+            .tracker
+            .observe_terminal_turn("root", "before");
+        queue(
+            &bus,
+            &session,
+            &mut wire,
+            json!({"modelId":"b","effort":"high"}),
+        )
+        .await
+        .unwrap();
+        let write = settings_write(&mut wire).await;
+        if unsupported {
+            write
+                .respond
+                .send(vec![
+                    json!({"error":{"code":-32601,"message":"not supported"}}),
+                ])
+                .unwrap();
+        } else {
+            write.respond.send(vec![json!({"result":{}})]).unwrap();
+            observe_configured_settings(&mut wire, "different-root").await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let facts = complete_settings_observation(&owner);
+                assert!(facts["confirmed"].is_null());
+                if facts["rejected"]["reason"] == "native_thread_settings_unsupported"
+                    || facts["unconfirmed"]["reason"] == "settings_readback_unconfirmed"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            owner
+                .with_switch_state(|state| state.settings_unsupported)
+                .unwrap(),
+            unsupported
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), wire.recv())
+                .await
+                .is_err()
+        );
+    }
+}

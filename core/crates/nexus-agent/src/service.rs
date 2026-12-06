@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use nexus_common::{render_injected_turn_for, RuntimeProcessIds};
 use nexus_contracts::model_report::ModelObservationSink;
 use nexus_contracts::{
-    AgentTurnExecutionPort, AgentUpdateKind, ContractError, EventSink, IdentityPort, InjectError,
+    AgentTurnExecutionPort, AgentUpdateKind, BusTurnCompletionObserver, BusTurnOutcome,
+    BusTurnToken, CompletedBusTurn, ContractError, EventSink, IdentityPort, InjectError,
     InjectResult, NexusBatch, Presence, RemoveRequest, RemoveResponse, SessionId, SpawnRequest,
     SpawnResponse, SteerCapability, SteerDelivery, SteerResponse, WsEvent,
 };
@@ -244,6 +245,7 @@ pub struct Agent {
     native_authentication: crate::adapter::engine::AcpNativeAuthPolicy,
     agent_memory: Option<Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>>,
     acp_host: Arc<OnceLock<Arc<dyn crate::acp_host::AcpHostFactory>>>,
+    bus_turn_observer: Arc<OnceLock<Arc<dyn BusTurnCompletionObserver>>>,
 }
 
 impl Agent {
@@ -317,7 +319,19 @@ impl Agent {
             native_authentication: Default::default(),
             agent_memory: None,
             acp_host: Arc::new(OnceLock::new()),
+            bus_turn_observer: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Install a daemon observer called when a bus-triggered headless turn completes cleanly.
+    pub fn set_bus_turn_observer(&self, observer: Arc<dyn BusTurnCompletionObserver>) -> bool {
+        self.bus_turn_observer.set(observer).is_ok()
+    }
+
+    /// Builder variant of [`Agent::set_bus_turn_observer`].
+    pub fn with_bus_turn_observer(self, observer: Arc<dyn BusTurnCompletionObserver>) -> Self {
+        let _ = self.set_bus_turn_observer(observer);
+        self
     }
 
     /// Late composition shares the same slot across all service clones. Existing native
@@ -1107,6 +1121,7 @@ impl Agent {
         prompt: String,
         source: InjectSource,
         accepted_event: Option<StreamEvent>,
+        bus_batch: Option<&NexusBatch>,
     ) -> InjectResult<()> {
         let (adapter, projection_tail) =
             self.adapter_and_projection_for(recipient).map_err(|e| {
@@ -1117,11 +1132,46 @@ impl Agent {
                 );
                 InjectError::Contract(to_contract(e))
             })?;
+        let started_at_ms = nexus_common::now();
+        let turn_token = BusTurnToken::next();
+        struct AbortTurnObserverGuard {
+            observer: Option<Arc<dyn BusTurnCompletionObserver>>,
+            session_id: SessionId,
+            turn_token: BusTurnToken,
+        }
+        impl AbortTurnObserverGuard {
+            fn disarm(&mut self) {
+                self.observer = None;
+            }
+        }
+        impl Drop for AbortTurnObserverGuard {
+            fn drop(&mut self) {
+                if let Some(observer) = self.observer.take() {
+                    observer.on_bus_turn_aborted(&self.session_id, self.turn_token);
+                }
+            }
+        }
+        let mut observer_guard = AbortTurnObserverGuard {
+            observer: None,
+            session_id: recipient.clone(),
+            turn_token,
+        };
+        let mut bus_turn_activation = None;
+        if source == InjectSource::Bus {
+            if let (Some(batch), Some(observer)) = (bus_batch, self.bus_turn_observer.get()) {
+                observer
+                    .on_bus_turn_started(turn_token, recipient, batch)
+                    .await;
+                observer_guard.observer = Some(observer.clone());
+                bus_turn_activation = Some((observer.clone(), turn_token));
+            }
+        }
         let active_turn = self.active_turns.begin(recipient);
         if source == InjectSource::Bus
             && accepted_event.is_some()
             && adapter.settles_bus_at_first_model_event()
         {
+            observer_guard.disarm();
             return settle_bus_at_first_model_event(
                 adapter,
                 self.events.clone(),
@@ -1130,11 +1180,15 @@ impl Agent {
                 accepted_event,
                 projection_tail,
                 active_turn,
+                bus_batch.cloned(),
+                self.bus_turn_observer.clone(),
+                turn_token,
+                bus_turn_activation,
+                started_at_ms,
             )
             .await;
         }
-        let _active_turn = active_turn;
-        relay_turn(
+        let (result, outcome, final_text) = relay_turn(
             adapter,
             self.events.clone(),
             recipient.clone(),
@@ -1143,8 +1197,31 @@ impl Agent {
             accepted_event,
             projection_tail,
             None,
+            bus_turn_activation,
         )
-        .await
+        .await;
+        drop(active_turn);
+        if source == InjectSource::Bus {
+            if let (Some(batch), Some(observer)) = (bus_batch, self.bus_turn_observer.get()) {
+                observer
+                    .on_bus_turn_completed(CompletedBusTurn {
+                        turn_token,
+                        session_id: recipient.clone(),
+                        batch: batch.clone(),
+                        final_text,
+                        outcome: if result.is_ok() {
+                            outcome
+                        } else {
+                            BusTurnOutcome::Failed
+                        },
+                        started_at_ms,
+                        completed_at_ms: nexus_common::now(),
+                    })
+                    .await;
+            }
+        }
+        observer_guard.disarm();
+        result
     }
 }
 
@@ -1153,6 +1230,7 @@ impl Agent {
 /// lock, the live relay and the session's active-turn mark until it ends, so the next input still
 /// waits for this turn's boundary. A turn that ends before any model event settles with its own
 /// outcome; dropping this future before the receipt cancels the turn exactly as before.
+#[allow(clippy::too_many_arguments)]
 async fn settle_bus_at_first_model_event<G: Send + 'static>(
     adapter: Arc<dyn Adapter>,
     events: Arc<dyn EventSink>,
@@ -1161,46 +1239,117 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
     accepted_event: Option<StreamEvent>,
     projection_tail: Arc<ProjectionTail>,
     active_turn: G,
+    bus_batch: Option<NexusBatch>,
+    bus_turn_observer: Arc<OnceLock<Arc<dyn BusTurnCompletionObserver>>>,
+    turn_token: BusTurnToken,
+    bus_turn_activation: Option<(Arc<dyn BusTurnCompletionObserver>, BusTurnToken)>,
+    started_at_ms: i64,
 ) -> InjectResult<()> {
-    struct AbortUnlessSettled(Option<tokio::task::AbortHandle>);
+    struct AbortUnlessSettled {
+        handle: Option<tokio::task::AbortHandle>,
+        observer: Option<Arc<dyn BusTurnCompletionObserver>>,
+        session_id: SessionId,
+        turn_token: BusTurnToken,
+    }
     impl Drop for AbortUnlessSettled {
         fn drop(&mut self) {
-            if let Some(handle) = self.0.take() {
+            if let Some(handle) = self.handle.take() {
                 handle.abort();
+                if let Some(observer) = self.observer.take() {
+                    observer.on_bus_turn_aborted(&self.session_id, self.turn_token);
+                }
             }
         }
     }
+    struct AbortTokenOnDrop {
+        observer: Option<Arc<dyn BusTurnCompletionObserver>>,
+        session_id: SessionId,
+        turn_token: BusTurnToken,
+    }
+    impl AbortTokenOnDrop {
+        fn disarm(&mut self) {
+            self.observer = None;
+        }
+    }
+    impl Drop for AbortTokenOnDrop {
+        fn drop(&mut self) {
+            if let Some(observer) = self.observer.take() {
+                observer.on_bus_turn_aborted(&self.session_id, self.turn_token);
+            }
+        }
+    }
+    let has_bus_batch = bus_batch.is_some();
     let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
     let session = recipient.clone();
     let mut turn = tokio::spawn(async move {
-        let _active_turn = active_turn;
-        let result = relay_turn(
+        let (result, outcome, final_text) = relay_turn(
             adapter,
             events,
-            recipient,
+            recipient.clone(),
             prompt,
             InjectSource::Bus,
             accepted_event,
             projection_tail,
             Some(receipt_tx),
+            bus_turn_activation,
         )
         .await;
-        result
+        drop(active_turn);
+        let completed = bus_batch.map(|batch| CompletedBusTurn {
+            turn_token,
+            session_id: recipient,
+            batch,
+            final_text,
+            outcome: if result.is_ok() {
+                outcome
+            } else {
+                BusTurnOutcome::Failed
+            },
+            started_at_ms,
+            completed_at_ms: nexus_common::now(),
+        });
+        (result, completed)
     });
-    let mut guard = AbortUnlessSettled(Some(turn.abort_handle()));
+    let mut guard = AbortUnlessSettled {
+        handle: Some(turn.abort_handle()),
+        observer: has_bus_batch
+            .then(|| bus_turn_observer.get().cloned())
+            .flatten(),
+        session_id: session.clone(),
+        turn_token,
+    };
     let receipt = tokio::select! {
         biased;
         result = &mut turn => Some(result),
         Ok(()) = receipt_rx => None,
     };
-    guard.0 = None;
+    guard.handle = None;
     match receipt {
-        Some(result) => result.unwrap_or_else(|error| {
-            Err(InjectError::Contract(ContractError {
-                code: -32004,
-                message: format!("ACP turn task failed: {error}"),
-            }))
-        }),
+        Some(joined) => match joined {
+            Ok((result, completed)) => {
+                if let (Some(completed), Some(observer)) = (completed, bus_turn_observer.get()) {
+                    let mut completion_abort = AbortTokenOnDrop {
+                        observer: Some(observer.clone()),
+                        session_id: session.clone(),
+                        turn_token,
+                    };
+                    observer.on_bus_turn_completed(completed).await;
+                    completion_abort.disarm();
+                }
+                result
+            }
+            Err(error) => {
+                if has_bus_batch {
+                    if let Some(observer) = bus_turn_observer.get() {
+                        observer.on_bus_turn_aborted(&session, turn_token);
+                    }
+                }
+                Err(InjectError::Contract(ContractError {
+                    code: -32004,
+                    message: format!("ACP turn task failed: {error}"),
+                }))
+            }
+        },
         None => {
             tracing::info!(
                 target: "nexus_agent::inject",
@@ -1209,19 +1358,52 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
             );
             tokio::spawn(async move {
                 match turn.await {
-                    Ok(Err(error)) => tracing::warn!(
-                        target: "nexus_agent::inject",
-                        session = %session,
-                        error = %error,
-                        "ACP turn ended with an error after its bus input was delivered"
-                    ),
-                    Err(error) if !error.is_cancelled() => tracing::warn!(
-                        target: "nexus_agent::inject",
-                        session = %session,
-                        error = %error,
-                        "ACP turn task failed after its bus input was delivered"
-                    ),
-                    _ => {}
+                    Ok((Ok(()), Some(completed))) => {
+                        if let Some(observer) = bus_turn_observer.get() {
+                            let mut completion_abort = AbortTokenOnDrop {
+                                observer: Some(observer.clone()),
+                                session_id: session.clone(),
+                                turn_token,
+                            };
+                            observer.on_bus_turn_completed(completed).await;
+                            completion_abort.disarm();
+                        }
+                    }
+                    Ok((Ok(()), None)) => {}
+                    Ok((Err(error), completed)) => {
+                        tracing::warn!(
+                            target: "nexus_agent::inject",
+                            session = %session,
+                            error = %error,
+                            "ACP turn ended with an error after its bus input was delivered"
+                        );
+                        if let (Some(completed), Some(observer)) =
+                            (completed, bus_turn_observer.get())
+                        {
+                            let mut completion_abort = AbortTokenOnDrop {
+                                observer: Some(observer.clone()),
+                                session_id: session.clone(),
+                                turn_token,
+                            };
+                            observer.on_bus_turn_completed(completed).await;
+                            completion_abort.disarm();
+                        }
+                    }
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            tracing::warn!(
+                                target: "nexus_agent::inject",
+                                session = %session,
+                                error = %error,
+                                "ACP turn task failed after its bus input was delivered"
+                            );
+                        }
+                        if has_bus_batch {
+                            if let Some(observer) = bus_turn_observer.get() {
+                                observer.on_bus_turn_aborted(&session, turn_token);
+                            }
+                        }
+                    }
                 }
             });
             Ok(())
@@ -1260,6 +1442,23 @@ enum InjectSource {
 /// `source` gates the `user_input` synthetic echo: only [`InjectSource::DirectDrive`] emits it.
 /// Bus deliveries suppress the echo at this layer so `<nexus-batch>` traffic is not double-rendered:
 /// the observed daemon path passes the single session-visible bus-input projection into the adapter.
+fn observe_turn_text(captured: &Mutex<String>, ev: &StreamEvent) {
+    match ev.kind {
+        AgentUpdateKind::Text => {
+            if let Some(text) = ev.data.get("text").and_then(serde_json::Value::as_str) {
+                captured.lock().unwrap().push_str(text);
+            }
+        }
+        AgentUpdateKind::ToolCall => {
+            // Only keep final assistant prose after tool execution; if the turn ends on a tool
+            // call without follow-up prose, captured text stays empty and auto-reply is suppressed.
+            captured.lock().unwrap().clear();
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn relay_turn(
     adapter: Arc<dyn Adapter>,
     events: Arc<dyn EventSink>,
@@ -1269,7 +1468,8 @@ async fn relay_turn(
     accepted_event: Option<StreamEvent>,
     projection_tail: Arc<ProjectionTail>,
     model_event_receipt: Option<tokio::sync::oneshot::Sender<()>>,
-) -> InjectResult<()> {
+    bus_turn_activation: Option<(Arc<dyn BusTurnCompletionObserver>, BusTurnToken)>,
+) -> (InjectResult<()>, BusTurnOutcome, String) {
     tracing::info!(
         target: "nexus_agent::inject",
         session = %recipient, prompt_len = prompt.len(),
@@ -1294,6 +1494,7 @@ async fn relay_turn(
         Arc::new(Mutex::new(None));
     let drain_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::new(Mutex::new(None));
     let _abort_drain = AbortDrainOnDrop(Arc::clone(&drain_abort));
+    let captured_text = Arc::new(Mutex::new(String::new()));
     let direct_prompt_for_live = (source == InjectSource::DirectDrive).then(|| {
         (
             prompt.clone(),
@@ -1301,13 +1502,22 @@ async fn relay_turn(
         )
     });
     let direct_prompt_id_for_fallback = direct_prompt_for_live.as_ref().map(|(_, id)| id.clone());
-    let on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send> = {
+    let on_turn_owned: Box<
+        dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+    > = {
         let drain_slot = Arc::clone(&drain_slot);
         let drain_abort = Arc::clone(&drain_abort);
         let events = events.clone();
         let sid = recipient.clone();
         let projection_tail = Arc::clone(&projection_tail);
-        Box::new(move |mut rx| {
+        let captured_text = Arc::clone(&captured_text);
+        Box::new(move |maybe_rx| {
+            if let Some((observer, token)) = bus_turn_activation {
+                observer.on_bus_turn_activated(&sid, token);
+            }
+            let Some(mut rx) = maybe_rx else {
+                return;
+            };
             let mut slot = projection_tail.reserve();
             let handle = tokio::spawn(async move {
                 slot.wait_for_predecessor().await;
@@ -1334,6 +1544,7 @@ async fn relay_turn(
                             | AgentUpdateKind::ToolCall
                             | AgentUpdateKind::Plan
                     );
+                    observe_turn_text(&captured_text, &ev);
                     events
                         .emit(WsEvent::AgentUpdate {
                             session_id: sid.clone(),
@@ -1359,16 +1570,21 @@ async fn relay_turn(
         .await;
 
     let drain = drain_slot.lock().unwrap().take();
-    let (_proj_done_guard, result): (Option<ProjectionSlotGuard>, InjectResult<()>) = match drain {
+    let (_proj_done_guard, result, outcome): (
+        Option<ProjectionSlotGuard>,
+        InjectResult<()>,
+        BusTurnOutcome,
+    ) = match drain {
         // Live path: keep `_abort_drain` armed across `handle.await` so aborting the caller while
         // the service sink is held still aborts the drain task instead of leaking orphan output.
         Some(handle) => {
             let slot = handle.await.ok();
             *drain_abort.lock().unwrap() = None;
-            (
-                slot,
-                inject_res.map_err(|e| e.into_inject_error(&recipient)),
-            )
+            let (res, outcome) = match inject_res {
+                Ok(outcome) => (Ok(()), outcome),
+                Err(e) => (Err(e.into_inject_error(&recipient)), BusTurnOutcome::Failed),
+            };
+            (slot, res, outcome)
         }
         // Fallback (mock / no live engine): reserve FIFO projection slot now, wait predecessor,
         // emit DirectDrive `user_input`, then drain the whole buffer at turn-end.
@@ -1389,8 +1605,8 @@ async fn relay_turn(
                     })
                     .await;
             }
-            let res = match inject_res {
-                Ok(()) => {
+            let (res, outcome) = match inject_res {
+                Ok(outcome) => {
                     let drained = adapter
                         .stream_updates()
                         .await
@@ -1398,6 +1614,7 @@ async fn relay_turn(
                     match drained {
                         Ok(events_vec) => {
                             for ev in events_vec {
+                                observe_turn_text(&captured_text, &ev);
                                 events
                                     .emit(WsEvent::AgentUpdate {
                                         session_id: recipient.clone(),
@@ -1406,14 +1623,14 @@ async fn relay_turn(
                                     })
                                     .await;
                             }
-                            Ok(())
+                            (Ok(()), outcome)
                         }
-                        Err(e) => Err(e),
+                        Err(e) => (Err(e), BusTurnOutcome::Failed),
                     }
                 }
-                Err(e) => Err(e.into_inject_error(&recipient)),
+                Err(e) => (Err(e.into_inject_error(&recipient)), BusTurnOutcome::Failed),
             };
-            (Some(slot), res)
+            (Some(slot), res, outcome)
         }
     };
 
@@ -1429,7 +1646,8 @@ async fn relay_turn(
             data: serde_json::json!({}),
         })
         .await;
-    result
+    let final_text = std::mem::take(&mut *captured_text.lock().unwrap());
+    (result, outcome, final_text)
 }
 
 fn stream_event_from_observed_update(event: WsEvent) -> Result<StreamEvent, ContractError> {
@@ -1525,6 +1743,7 @@ impl AgentTurnExecutionPort for Agent {
             render_injected_turn_for(batch, &recipient.0),
             InjectSource::Bus,
             None,
+            Some(batch),
         )
         .await
         .map_err(ContractError::from)
@@ -1543,6 +1762,7 @@ impl AgentTurnExecutionPort for Agent {
             render_injected_turn_for(batch, &recipient.0),
             InjectSource::Bus,
             Some(accepted_event),
+            Some(batch),
         )
         .await
     }
@@ -1592,6 +1812,7 @@ impl AgentTurnExecutionPort for Agent {
                 InjectSource::DirectDrive,
                 None,
                 projection_tail,
+                None,
                 None,
             )
             .await;
@@ -2079,9 +2300,15 @@ impl AgentTurnExecutionPort for Agent {
         // Keep the durable redirect command in `started` until the replacement turn completes.
         // `AcpEngine` serializes this prompt behind the cancelled turn while allowing the cancel
         // notification to use the same connection concurrently.
-        self.inject_and_relay(recipient, text, InjectSource::Bus, Some(accepted_event))
-            .await
-            .map_err(ContractError::from)?;
+        self.inject_and_relay(
+            recipient,
+            text,
+            InjectSource::Bus,
+            Some(accepted_event),
+            None,
+        )
+        .await
+        .map_err(ContractError::from)?;
         Ok(SteerResponse {
             session_id: None,
             accepted: true,

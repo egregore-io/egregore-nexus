@@ -312,6 +312,7 @@ pub async fn dispatch_with_idempotency(
                 mention: vec![],
                 metadata: None,
                 idempotency_key: idempotency_key.map(str::to_string),
+                auto_reply: false,
             };
             let ack: Ack = send_message_post(store_client, &req, idempotency_key).await?;
             Ok(serde_json::to_value(ack).map_err(serde_err)?)
@@ -326,6 +327,7 @@ pub async fn dispatch_with_idempotency(
                 mention: get_strvec("mention"),
                 metadata: None,
                 idempotency_key: idempotency_key.map(str::to_string),
+                auto_reply: false,
             };
             let ack: Ack = send_message_post(store_client, &req, idempotency_key).await?;
             Ok(serde_json::to_value(ack).map_err(serde_err)?)
@@ -338,6 +340,7 @@ pub async fn dispatch_with_idempotency(
                 mention: get_strvec("mention"),
                 metadata: None,
                 idempotency_key: idempotency_key.map(str::to_string),
+                auto_reply: false,
             };
             let ack: Ack = send_message_post(store_client, &req, idempotency_key).await?;
             Ok(serde_json::to_value(ack).map_err(serde_err)?)
@@ -352,6 +355,7 @@ pub async fn dispatch_with_idempotency(
                 mention: vec![],
                 metadata: None,
                 idempotency_key: idempotency_key.map(str::to_string),
+                auto_reply: false,
             };
             let ack: Ack = send_message_post(store_client, &req, idempotency_key).await?;
             Ok(serde_json::to_value(ack).map_err(serde_err)?)

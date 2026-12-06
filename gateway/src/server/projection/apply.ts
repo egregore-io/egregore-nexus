@@ -1,4 +1,5 @@
 import type { Client, Transaction } from "@libsql/client";
+import { enqueuePeerDeliveryFailure, wakePeerDeliveryFailures } from "../peer/deliveryFailure";
 import { parseRuntimeModelReport, readStoredModelReport } from "./modelReport";
 import { parseRuntimeSupervisionChange, parseRuntimeSupervisionReport, readStoredSupervisionReport } from "./supervisionReport";
 
@@ -60,19 +61,34 @@ export async function applyCanonicalProjection(
     "daemon",
     event,
     async (tx, context) => {
-      if (context.epochChanged) {
-        await tx.execute({
-          sql: `UPDATE runtime_descriptors
-                SET status = 'stopped', updated_at = ?
-                WHERE lower(status) NOT IN ('stopped', 'offline')`,
-          args: [event.occurredAt],
-        });
-      }
-      await materialize(tx, event, recordAfterCommitObligation);
-    },
-    options,
-  );
+        if (context.epochChanged) {
+          await tx.execute({
+            sql: `UPDATE runtime_descriptors
+                  SET status = 'stopped', updated_at = ?
+                  WHERE lower(status) NOT IN ('stopped', 'offline')`,
+            args: [event.occurredAt],
+          });
+        }
+        if (context.alreadyAppliedStable) return;
+        if (
+          context.replayedFromPriorEpoch
+          && event.kind === "delivery.settled"
+          && (await isAlreadyAppliedStableCanonicalEvent(tx, event))
+        ) {
+          return;
+        }
+        await materialize(tx, event, recordAfterCommitObligation);
+      },
+      {
+        ...options,
+        isAlreadyAppliedStableEvent: async (tx) =>
+          options?.isAlreadyAppliedStableEvent
+            ? options.isAlreadyAppliedStableEvent(tx)
+            : isAlreadyAppliedStableCanonicalEvent(tx, event),
+      },
+    );
   if (result === "applied" && event.kind === "message.accepted") notifyTransportOutbox();
+  if (result === "applied" && event.kind === "delivery.settled") wakePeerDeliveryFailures();
   return result;
 }
 
@@ -364,6 +380,10 @@ async function materialize(
     case "message.accepted": {
       const provenance = objectPayload(payload.provenance ?? {});
       if (payload.project !== undefined) provenance.project = payload.project;
+      const metadata = objectOrEmpty(payload.metadata);
+      if (payload.autoReply === true && metadata.auto_reply === undefined) {
+        metadata.auto_reply = true;
+      }
       const inserted = await tx.execute({
         sql: `INSERT OR IGNORE INTO bus_messages
               (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
@@ -382,7 +402,7 @@ async function materialize(
           optionalString(payload.summary),
           requiredString(payload, "body"),
           JSON.stringify(provenance),
-          JSON.stringify(objectOrEmpty(payload.metadata)),
+          JSON.stringify(metadata),
           JSON.stringify(stringArray(payload.mention)),
           optionalNumber(payload.createdAt) ?? event.occurredAt,
         ],
@@ -413,25 +433,24 @@ async function materialize(
       await tx.execute({
         sql: `INSERT INTO delivery_outcomes
               (message_id, recipient_agent_id, recipient_session_id, state, error_json,
-               attempted_at, settled_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+               attempted_at, settled_at, last_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(message_id, recipient_agent_id) DO UPDATE SET
                 recipient_session_id = excluded.recipient_session_id,
                 state = excluded.state, error_json = excluded.error_json,
-                attempted_at = excluded.attempted_at, settled_at = excluded.settled_at`,
+                attempted_at = excluded.attempted_at, settled_at = excluded.settled_at,
+                last_event_id = excluded.last_event_id`,
         args: [
           messageId,
           recipientAgentId,
           recipientSessionId,
           requiredString(payload, "state"),
-          JSON.stringify({
-            code: optionalString(payload.errorCode),
-            reason: optionalString(payload.errorReason),
-            details: payload.errorDetails,
-          }),
+          deliveryErrorJson(payload),
           event.occurredAt,
-          optionalNumber(payload.deliveredAt) ?? optionalNumber(payload.failedAt) ?? event.occurredAt,
+          deliverySettledAt(payload, event.occurredAt),
+          event.eventId,
         ],
       });
+      await enqueuePeerDeliveryFailure(tx, payload, event.occurredAt);
       return;
     }
     case "notification.emitted": {
@@ -518,6 +537,149 @@ function optionalNumber(value: unknown): number | null {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function deliveryErrorJson(payload: Record<string, unknown>): string {
+  return JSON.stringify({
+    code: optionalString(payload.errorCode),
+    reason: optionalString(payload.errorReason),
+    details: payload.errorDetails,
+  });
+}
+
+function deliverySettledAt(payload: Record<string, unknown>, occurredAt: number): number {
+  return (
+    optionalNumber(payload.ackedAt)
+    ?? optionalNumber(payload.deliveredAt)
+    ?? optionalNumber(payload.failedAt)
+    ?? occurredAt
+  );
+}
+
+function deliveryStatePhaseRank(state: string): number | null {
+  switch (state) {
+    case "pending":
+      return 0;
+    case "injecting":
+      return 1;
+    case "failed":
+    case "dead_letter":
+      return 2;
+    case "delivered":
+      return 3;
+    case "acked":
+      return 4;
+    default:
+      return null;
+  }
+}
+
+function parseDeliveryAttemptIdentity(
+  eventId: string,
+): { inFlightId: string; attemptCount: number } | null {
+  const match = /^delivery:(.+):(\d+):([^:]+)$/.exec(eventId);
+  if (!match) return null;
+  const attemptCount = Number(match[2]);
+  if (!Number.isSafeInteger(attemptCount) || attemptCount < 0) return null;
+  return { inFlightId: match[1]!, attemptCount };
+}
+
+async function isAlreadyAppliedStableCanonicalEvent(
+  tx: Transaction,
+  event: CanonicalProjectionEvent,
+): Promise<boolean> {
+  if (!isPlainObject(event.payload)) return false;
+  const payload = event.payload;
+  if (event.kind === "message.accepted") {
+    const messageId = optionalString(payload.messageId);
+    if (!messageId) return false;
+    const existing = await tx.execute({
+      sql: "SELECT 1 FROM bus_messages WHERE message_id = ? LIMIT 1",
+      args: [messageId],
+    });
+    return existing.rows.length > 0;
+  }
+  if (event.kind === "notification.emitted") {
+    const messageId = optionalString(payload.messageId);
+    if (!messageId) return false;
+    const existing = await tx.execute({
+      sql: "SELECT 1 FROM notifications WHERE notification_id = ? LIMIT 1",
+      args: [messageId],
+    });
+    return existing.rows.length > 0;
+  }
+  if (event.kind === "delivery.settled") {
+    const messageId = optionalString(payload.messageId);
+    const recipientSessionId = optionalString(payload.recipientSessionId);
+    const recipientAgentId = optionalString(payload.recipientAgentId)
+      ?? (recipientSessionId ? `session:${recipientSessionId}` : null);
+    const state = optionalString(payload.state);
+    if (!messageId || !recipientAgentId || !state) return false;
+    const eventSettledAt = deliverySettledAt(payload, event.occurredAt);
+    const incomingErrorJson = deliveryErrorJson(payload);
+    const existing = await tx.execute({
+      sql: `SELECT state, settled_at, error_json, last_event_id
+            FROM delivery_outcomes
+            WHERE message_id = ? AND recipient_agent_id = ?
+            LIMIT 1`,
+      args: [messageId, recipientAgentId],
+    });
+    const row = existing.rows[0];
+    if (!row) return false;
+    const existingLastEventId =
+      row.last_event_id === null || row.last_event_id === undefined
+        ? null
+        : String(row.last_event_id);
+    if (existingLastEventId !== null && existingLastEventId === event.eventId) {
+      return true;
+    }
+    const existingSettledAt =
+      row.settled_at === null || row.settled_at === undefined ? null : Number(row.settled_at);
+    if (existingSettledAt !== null && Number.isFinite(existingSettledAt)) {
+      if (existingSettledAt > eventSettledAt) {
+        return true;
+      }
+      if (existingSettledAt < eventSettledAt) {
+        return false;
+      }
+      if (existingLastEventId !== null) {
+        const existingIdentity = parseDeliveryAttemptIdentity(existingLastEventId);
+        const incomingIdentity = parseDeliveryAttemptIdentity(event.eventId);
+        if (
+          existingIdentity
+          && incomingIdentity
+          && existingIdentity.inFlightId === incomingIdentity.inFlightId
+        ) {
+          if (incomingIdentity.attemptCount < existingIdentity.attemptCount) {
+            return true;
+          }
+          if (incomingIdentity.attemptCount > existingIdentity.attemptCount) {
+            return false;
+          }
+          const existingPhase = deliveryStatePhaseRank(String(row.state));
+          const incomingPhase = deliveryStatePhaseRank(state);
+          if (existingPhase !== null && incomingPhase !== null) {
+            if (incomingPhase > existingPhase) {
+              return false;
+            }
+            if (incomingPhase < existingPhase) {
+              return true;
+            }
+          }
+        }
+      } else {
+        if (String(row.state) === "delivered" && state === "acked") {
+          return false;
+        }
+        if (String(row.state) === "acked" && state === "delivered") {
+          return true;
+        }
+      }
+      return String(row.state) === state && String(row.error_json ?? "") === incomingErrorJson;
+    }
+    return false;
+  }
+  return false;
 }
 
 function optionalNonNegativeInteger(value: unknown): number | null {

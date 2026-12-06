@@ -13,9 +13,10 @@ use tokio::task::JoinHandle;
 use nexus_common::HookGatewayMode;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::{
-    codes, AgentTurnExecutionPort, ContractError, EventSink, HookAction, HookBeforeSendRequest,
-    HookBeforeSendResult, HookEvaluationRequest, HookEvaluationResponse, InputHealth,
-    MessageHookPort, PortResult,
+    codes, AgentTurnExecutionPort, AutoReplyHookPort, BeforeAutoReplyAction, ContractError,
+    EventSink, HookAction, HookBeforeAutoReplyRequest, HookBeforeAutoReplyResult,
+    HookBeforeSendRequest, HookBeforeSendResult, HookEvaluationRequest, HookEvaluationResponse,
+    InputHealth, MessageHookPort, PortResult,
 };
 use nexus_dispatch::{AgentRegistry, Bell, EventLoop, LoopDeps};
 use nexus_store::types::NativeThreadBindingRow;
@@ -58,6 +59,20 @@ impl GatewayMessageHookPort {
             }),
         }
     }
+
+    fn auto_reply_unavailable_or_bypass(
+        &self,
+        request: HookBeforeAutoReplyRequest,
+        reason: &str,
+    ) -> PortResult<HookBeforeAutoReplyResult> {
+        match self.mode {
+            HookGatewayMode::Optional => Ok(passthrough_auto_reply_result(request)),
+            HookGatewayMode::Required => Err(ContractError {
+                code: codes::HOOK_GATEWAY_UNAVAILABLE,
+                message: reason.into(),
+            }),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -75,7 +90,10 @@ impl MessageHookPort for GatewayMessageHookPort {
             .await
         {
             Ok(HookEvaluationResponse::BeforeSend(result)) => Ok(result),
-            Ok(HookEvaluationResponse::AfterReceipt(_)) => Err(ContractError {
+            Ok(
+                HookEvaluationResponse::AfterReceipt(_)
+                | HookEvaluationResponse::BeforeAutoReply(_),
+            ) => Err(ContractError {
                 code: codes::INTERNAL_ERROR,
                 message: "Gateway returned the wrong hook event result".into(),
             }),
@@ -91,6 +109,76 @@ impl MessageHookPort for GatewayMessageHookPort {
                 message: format!("Gateway hook evaluation failed: {}", error.message),
             }),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl AutoReplyHookPort for GatewayMessageHookPort {
+    async fn before_auto_reply(
+        &self,
+        request: HookBeforeAutoReplyRequest,
+    ) -> PortResult<HookBeforeAutoReplyResult> {
+        let Some(bridge) = &self.bridge else {
+            return self
+                .auto_reply_unavailable_or_bypass(request, "hook-capable Gateway is unavailable");
+        };
+        let retained = request.clone();
+        match bridge
+            .evaluate(
+                HookEvaluationRequest::BeforeAutoReply(request),
+                self.timeout,
+            )
+            .await
+        {
+            Ok(HookEvaluationResponse::BeforeAutoReply(result)) => Ok(result),
+            Ok(HookEvaluationResponse::BeforeSend(_) | HookEvaluationResponse::AfterReceipt(_)) => {
+                Err(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "Gateway returned the wrong hook event result".into(),
+                })
+            }
+            // In Optional mode, absence of a connected provider or absence of `before_auto_reply`
+            // capability means no auto-reply policy hook is active. In Required mode, both fail
+            // closed.
+            Err(GatewayHookBridgeError::Unavailable) => self
+                .auto_reply_unavailable_or_bypass(retained, "hook-capable Gateway is unavailable"),
+            Err(GatewayHookBridgeError::UnsupportedEvent(event)) => self
+                .auto_reply_unavailable_or_bypass(
+                    retained,
+                    &format!("Gateway hook provider does not support {event}"),
+                ),
+            // Once a hook-capable provider advertises `before_auto_reply`, an attempted evaluation
+            // that stalls, disconnects, or overflows backpressure MUST fail closed even in Optional
+            // mode so a veto/rewrite cannot be bypassed.
+            Err(GatewayHookBridgeError::Backpressure) => Err(ContractError {
+                code: codes::HOOK_GATEWAY_UNAVAILABLE,
+                message: "Gateway auto-reply hook evaluation hit backpressure".into(),
+            }),
+            Err(GatewayHookBridgeError::Disconnected) => Err(ContractError {
+                code: codes::HOOK_GATEWAY_UNAVAILABLE,
+                message: "Gateway auto-reply hook provider disconnected before decision".into(),
+            }),
+            Err(GatewayHookBridgeError::TimedOut) => Err(ContractError {
+                code: codes::HOOK_GATEWAY_UNAVAILABLE,
+                message: "Gateway auto-reply hook evaluation timed out".into(),
+            }),
+            Err(GatewayHookBridgeError::Remote(error)) => Err(ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: format!(
+                    "Gateway auto-reply hook evaluation failed: {}",
+                    error.message
+                ),
+            }),
+        }
+    }
+}
+
+fn passthrough_auto_reply_result(request: HookBeforeAutoReplyRequest) -> HookBeforeAutoReplyResult {
+    HookBeforeAutoReplyResult {
+        evaluation_id: request.evaluation_id,
+        action: BeforeAutoReplyAction::Allow,
+        text: None,
+        executed_by: Vec::new(),
     }
 }
 
@@ -204,7 +292,6 @@ pub(crate) type UnhealthySessionTeardown =
 
 /// Number of consecutive `Unresponsive` ticks required before acting (debounces transient probes).
 const UNRESPONSIVE_STRIKE_THRESHOLD: u32 = 2;
-
 
 impl LoopWiring {
     pub(crate) fn events(&self) -> Arc<dyn EventSink> {
@@ -530,16 +617,8 @@ impl LoopWiring {
     }
 
     pub(crate) fn memory_stats(&self) -> (usize, usize) {
-        let loops = self
-            .spawned
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let forwarders = self
-            .native_forwarders
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let loops = self.spawned.lock().map(|m| m.len()).unwrap_or(0);
+        let forwarders = self.native_forwarders.lock().map(|m| m.len()).unwrap_or(0);
         (loops, forwarders)
     }
 
@@ -744,7 +823,8 @@ impl LoopWiring {
                     let operator_stopped = nexus_store::repos::DaemonState::new(&store)
                         .startup_revive_operator_stopped()
                         .await
-                        .map(|stopped| stopped.contains(&s.0, agent_id)).unwrap_or(true);
+                        .map(|stopped| stopped.contains(&s.0, agent_id))
+                        .unwrap_or(true);
 
                     if operator_stopped {
                         registry.set(s, nexus_dispatch::AgentState::Offline);

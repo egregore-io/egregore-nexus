@@ -97,6 +97,7 @@ async fn send(client: &StoreClient, target: SendTarget, body: &str) -> Ack {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

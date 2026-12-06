@@ -35,6 +35,8 @@ const TOOL_CALL_NAME_LIMIT = 1024;
 const TOOL_CALL_START = "TOOL_CALL_START";
 const TOOL_CALL_RESULT = "TOOL_CALL_RESULT";
 const DEFAULT_COMMAND_QUEUE_EVENT_POLL_MS = 100;
+const DEFAULT_COMMAND_QUEUE_OBSERVATION_POLL_MS = 1000;
+const IDLE_COMMAND_QUEUE_OBSERVATION_POLL_MS = 60_000;
 const SESSION_OUTBOUND = new WeakMap();
 
 export function handleWs(socket, request, deps = {}) {
@@ -178,7 +180,20 @@ export function handleWs(socket, request, deps = {}) {
         if (!remoteNode) commandQueue.start(boundTarget);
         subscriptions.bindSession(boundTarget.name, remoteNode);
       }
-      await pumpSseResponseToSocket(response, socket, abort.signal, subscriptions, {
+      const sseObserver = boundTarget && deps.commandQueueHub?.requestRefresh
+        ? {
+            observeAguiFrame(payload) {
+              subscriptions.observeAguiFrame(payload);
+              const turnType = turnLifecycleFrameType(payload);
+              if (turnType) {
+                deps.commandQueueHub?.requestRefresh?.(boundTarget, {
+                  turnActive: turnType === "RUN_STARTED",
+                });
+              }
+            },
+          }
+        : subscriptions;
+      await pumpSseResponseToSocket(response, socket, abort.signal, sseObserver, {
         session: Boolean(sessionLaneTargetFromRequest(request) || sessionIdFromPath(request)),
         outbound: sessionOutbound,
       });
@@ -622,6 +637,7 @@ async function handleClientFrame(
         throw new Error("steer response is missing its result");
       }
       assertResponseSession(steer.target, body.result);
+      commandQueue.observeTargetMutation(steer.target);
       sendJson(socket, { t: "steer.ack", clientMessageId, ...body.result });
     } catch (error) {
       sendJson(socket, {
@@ -663,6 +679,7 @@ async function handleClientFrame(
         throw new Error("interrupt response is missing its result");
       }
       assertResponseSession(target, body.result);
+      commandQueue.observeTargetMutation(target);
       sendJson(socket, { t: "interrupt.ack", clientMessageId, ...body.result });
     } catch (error) {
       sendJson(socket, {
@@ -924,7 +941,15 @@ class SessionCommandQueue {
     this.#unsubscribe = undefined;
   }
 
-  observeReceipt(_receipt) {}
+  observeReceipt(receipt) {
+    const target = this.#target ?? (receipt?.sessionId ? { expectedSessionId: receipt.sessionId } : undefined);
+    if (target) this.#deps.commandQueueHub?.requestRefresh?.(target);
+  }
+
+  observeTargetMutation(target) {
+    const refreshTarget = typeof target === "string" ? { name: target } : (target ?? this.#target);
+    if (refreshTarget) this.#deps.commandQueueHub?.requestRefresh?.(refreshTarget);
+  }
 
   async mutate(frame) {
     const action = {
@@ -992,6 +1017,7 @@ class SessionCommandQueue {
       }
       const result = await response.json();
       assertResponseSession(target, result);
+      this.observeTargetMutation(target);
       sendJson(this.#socket, { t: "queue.mutation.ack", action, ...result });
     } catch (error) {
       sendJson(this.#socket, {
@@ -1009,14 +1035,65 @@ export class CommandQueueHub {
   #deps;
   #subscribers = new Set();
   #groups = new Map();
+  #agentBusRefs = new Map();
   #pollMs;
   #observationMs;
+  #idleObservationMs;
+  #changeBus;
 
   constructor(deps) {
     this.#deps = deps;
     this.#pollMs = positiveInteger(deps.commandQueueEventPollMs)
       ?? DEFAULT_COMMAND_QUEUE_EVENT_POLL_MS;
-    this.#observationMs = positiveInteger(deps.commandQueueObservationPollMs) ?? 1000;
+    this.#observationMs = positiveInteger(deps.commandQueueObservationPollMs)
+      ?? DEFAULT_COMMAND_QUEUE_OBSERVATION_POLL_MS;
+    this.#idleObservationMs = deps.commandQueueIdleObservationPollMs === undefined
+      ? IDLE_COMMAND_QUEUE_OBSERVATION_POLL_MS
+      : (positiveInteger(deps.commandQueueIdleObservationPollMs) ?? 0);
+    this.#changeBus = deps.changeBus === null ? undefined : (deps.changeBus ?? gatewayChangeBus);
+  }
+
+  requestRefresh(target, options = {}) {
+    const normalized = normalizeSessionLookup(target);
+    if (!normalized) return;
+    for (const subscriber of this.#subscribers) {
+      if (subscriber.closed || subscriber.failed) continue;
+      if (!queueTargetsMatch(subscriber.target, normalized)) continue;
+      const group = this.#groups.get(subscriber.authKey);
+      this.#markSubscriberDirty(subscriber, group, options);
+      if (group?.ready) {
+        this.#scheduleGroup(subscriber.authKey, group, 0);
+      }
+    }
+  }
+
+  #markSubscriberDirty(subscriber, group, options = {}) {
+    subscriber.dirtyGeneration += 1;
+    if (typeof options.turnActive === "boolean") {
+      subscriber.turnActive = options.turnActive;
+    }
+    if (!group) return;
+    const key = sessionTargetKey(subscriber.target);
+    let entries = group.pendingRefreshes.get(key);
+    if (!entries) {
+      entries = new Set();
+      group.pendingRefreshes.set(key, entries);
+    }
+    entries.add(subscriber);
+  }
+
+  #groupHasDirtySubscriber(authKey) {
+    for (const entry of this.#subscribers) {
+      if (
+        entry.authKey === authKey
+        && !entry.closed
+        && !entry.failed
+        && entry.dirtyGeneration > entry.satisfiedGeneration
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   subscribe(request, target, handlers) {
@@ -1079,15 +1156,26 @@ export class CommandQueueHub {
       observationWakeOff: undefined,
       lastObservationWake: undefined,
       pendingObservationWake: undefined,
+      turnActive: false,
+      activeCommandIds: new Set(),
+      lastObservationRefreshAt: performance.now(),
+      dirtyGeneration: 0,
+      satisfiedGeneration: 0,
     };
     this.#subscribers.add(subscriber);
     this.#subscribeObservationWakes(subscriber);
+    this.#retainAgentBus(normalizedTarget.agentId);
     void this.#hydrate(subscriber, group, "subscribe", subscriber.hydrationGeneration);
     return () => {
+      if (subscriber.closed) return;
       subscriber.closed = true;
       subscriber.observationWakeOff?.();
       subscriber.observationWakeOff = undefined;
       this.#subscribers.delete(subscriber);
+      this.#releaseAgentBus(normalizedTarget.agentId);
+      const targetKey = sessionTargetKey(subscriber.target);
+      removeSubscriberFromPendingMap(group.pendingRefreshes, targetKey, subscriber);
+      removeSubscriberFromPendingMap(group.observationWakes, targetKey, subscriber);
       const remaining = [...this.#subscribers].filter(
         (entry) =>
         entry.authKey === authKey && !entry.closed,
@@ -1229,6 +1317,7 @@ export class CommandQueueHub {
 
   async #hydrate(subscriber, group, phase, generation) {
     const readGeneration = group.generation;
+    const readDirtyGeneration = subscriber.dirtyGeneration;
     const observationRevision = subscriber.observationFence?.revision;
     try {
       let snapshot = await this.#loadSnapshot(subscriber.request, subscriber.target);
@@ -1238,11 +1327,24 @@ export class CommandQueueHub {
         || this.#groups.get(subscriber.authKey) !== group
         || subscriber.hydrationGeneration !== generation
       ) return;
-      snapshot = this.#projectObservation(subscriber, snapshot, observationRevision,
-        group.generation === readGeneration);
-      subscriber.sessionId = stringField(snapshot?.sessionId);
-      subscriber.handlers.onSnapshot(snapshot);
-      const snapshotSeq = nonNegativeInteger(snapshot?.seq) ?? 0;
+      const freshForDirtyGen = subscriber.dirtyGeneration === readDirtyGeneration;
+      snapshot = this.#projectObservation(
+        subscriber,
+        snapshot,
+        observationRevision,
+        group.generation === readGeneration && freshForDirtyGen,
+      );
+      const deliveredSnapshot = !freshForDirtyGen && !subscriber.observationFence && !snapshot?.observation
+        ? omitLegacyActivityFields(snapshot)
+        : snapshot;
+      subscriber.sessionId = stringField(deliveredSnapshot?.sessionId);
+      if (freshForDirtyGen) {
+        subscriber.satisfiedGeneration = readDirtyGeneration;
+        updateSubscriberWorkState(subscriber, deliveredSnapshot);
+        subscriber.lastObservationRefreshAt = performance.now();
+      }
+      subscriber.handlers.onSnapshot(deliveredSnapshot);
+      const snapshotSeq = nonNegativeInteger(deliveredSnapshot?.seq) ?? 0;
       subscriber.cursor = snapshotSeq;
       subscriber.ready = true;
       if (subscriber.pendingObservationWake) {
@@ -1254,7 +1356,11 @@ export class CommandQueueHub {
         const seq = nonNegativeInteger(event?.seq);
         if (seq === undefined || seq <= subscriber.cursor) continue;
         subscriber.cursor = seq;
+        applyTransitionWorkState(subscriber, event);
         subscriber.handlers.onTransition(event);
+        if (["queued", "failed"].includes(commandQueueState(event?.state))) {
+          this.#markSubscriberDirty(subscriber, group);
+        }
       }
       subscriber.buffered = [];
       subscriber.failed = false;
@@ -1262,10 +1368,20 @@ export class CommandQueueHub {
         subscriber.degradedPhases.clear();
         subscriber.handlers.onRestored?.(subscriber.cursor);
       }
+      if (subscriber.dirtyGeneration > subscriber.satisfiedGeneration) {
+        const key = sessionTargetKey(subscriber.target);
+        let entries = group.pendingRefreshes.get(key);
+        if (!entries) {
+          entries = new Set();
+          group.pendingRefreshes.set(key, entries);
+        }
+        entries.add(subscriber);
+      }
+      const hasPendingDirty = this.#groupHasDirtySubscriber(subscriber.authKey);
       this.#reconcileGroup(
         subscriber.authKey,
         group,
-        phase === "hydrate" ? this.#pollMs : 0,
+        hasPendingDirty || phase !== "hydrate" ? 0 : this.#pollMs,
       );
     } catch (error) {
       if (
@@ -1350,6 +1466,9 @@ export class CommandQueueHub {
       !subscriber.closed && !subscriber.failed && subscriber.ready,
     );
     if (active.length === 0) return "done";
+    const startDirtyGens = new Map(
+      active.map((subscriber) => [subscriber, subscriber.dirtyGeneration]),
+    );
     const observationRevision = active[0].observationFence?.revision;
     try {
       // All entries share auth + target. Fetch once, then fan the authoritative projection out to
@@ -1361,13 +1480,28 @@ export class CommandQueueHub {
         || group.generation !== generation
         || !group.ready
       ) return "stale";
+      const live = active.filter(
+        (subscriber) => !subscriber.closed && !subscriber.failed,
+      );
+      if (live.length === 0) return "done";
+      const superseded = live.some(
+        (subscriber) => subscriber.dirtyGeneration !== startDirtyGens.get(subscriber),
+      );
+      if (superseded) {
+        // A newer invalidation arrived while this snapshot read was awaiting; leave pending
+        // generations, work state, and observationFence untouched so the immediate re-poll reads fresh state.
+        return "superseded";
+      }
       let freshObservation;
       snapshot = this.#projectObservation(active[0], snapshot, observationRevision, true,
         (observation) => { freshObservation = observation; });
       const sessionId = stringField(snapshot?.sessionId);
-      for (const subscriber of active) {
-        if (subscriber.closed) continue;
+      const now = performance.now();
+      for (const subscriber of live) {
+        subscriber.satisfiedGeneration = startDirtyGens.get(subscriber);
         subscriber.sessionId = sessionId;
+        updateSubscriberWorkState(subscriber, snapshot);
+        subscriber.lastObservationRefreshAt = now;
         subscriber.handlers.onSnapshot(snapshot);
         const wake = subscriber.lastObservationWake;
         if (observationWake && freshObservation?.state === "verifiedIdle" &&
@@ -1387,6 +1521,16 @@ export class CommandQueueHub {
           nonNegativeInteger(snapshot?.seq) ?? subscriber.cursor,
         );
       }
+      const key = sessionTargetKey(active[0].target);
+      const pending = group.pendingRefreshes.get(key);
+      if (pending) {
+        for (const subscriber of live) {
+          if (subscriber.dirtyGeneration <= subscriber.satisfiedGeneration) {
+            pending.delete(subscriber);
+          }
+        }
+        if (pending.size === 0) group.pendingRefreshes.delete(key);
+      }
       return "done";
     } catch (error) {
       if (
@@ -1394,6 +1538,13 @@ export class CommandQueueHub {
         || group.generation !== generation
         || !group.ready
       ) return "stale";
+      const superseded = active.some(
+        (subscriber) =>
+          !subscriber.closed
+          && !subscriber.failed
+          && subscriber.dirtyGeneration !== startDirtyGens.get(subscriber),
+      );
+      if (superseded) return "superseded";
       for (const subscriber of active) {
         if (!subscriber.closed) this.#queueError(subscriber, error, "refresh", false);
       }
@@ -1476,18 +1627,13 @@ export class CommandQueueHub {
           if (seq <= subscriber.cursor) continue;
           if (subscriber.ready) {
             subscriber.cursor = seq;
+            applyTransitionWorkState(subscriber, event);
             subscriber.handlers.onTransition(event);
             // Queued or failed transitions can require text or terminal recovery. The
             // transition remains the lifecycle fact; one coalesced snapshot supplies text/order
             // that intentionally do not bloat every event row.
             if (["queued", "failed"].includes(commandQueueState(event?.state))) {
-              const key = sessionTargetKey(subscriber.target);
-              let entries = group.pendingRefreshes.get(key);
-              if (!entries) {
-                entries = new Set();
-                group.pendingRefreshes.set(key, entries);
-              }
-              entries.add(subscriber);
+              this.#markSubscriberDirty(subscriber, group);
             }
           } else {
             subscriber.buffered.push(event);
@@ -1502,28 +1648,50 @@ export class CommandQueueHub {
       if (events.length === 0) group.cursor = Math.max(group.cursor, latest);
       if (group.cursor < latest) caughtUp = false;
 
-      // Native facts can change without a journal transition. Reuse the coalesced
-      // refresh lane, bounded by elapsed time even during zero-delay catch-up.
+      // Native facts can change without a journal transition when a turn or queued command is
+      // active. Idle subscribers never poll full snapshots at 1 Hz; they refresh on events,
+      // turn lifecycle transitions, bus invalidations, or a long idle safety-net backoff.
       const observationOnly = new Set();
       const now = performance.now();
-      if (now - group.lastObservationRefreshAt >= this.#observationMs) {
-        group.lastObservationRefreshAt = now;
-        for (const subscriber of this.#subscribers) {
-          if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed ||
-              !subscriber.ready || !subscriber.target.expectedSessionId) continue;
-          const key = sessionTargetKey(subscriber.target);
-          let entries = group.pendingRefreshes.get(key);
-          if (!entries) {
-            entries = new Set();
-            group.pendingRefreshes.set(key, entries);
-            observationOnly.add(key);
-          }
-          entries.add(subscriber);
+      for (const subscriber of this.#subscribers) {
+        if (
+          subscriber.authKey !== authKey
+          || subscriber.closed
+          || subscriber.failed
+          || !subscriber.ready
+          || !subscriber.target.expectedSessionId
+        ) continue;
+        const intervalMs = this.#subscriberObservationIntervalMs(subscriber);
+        if (intervalMs === undefined || now - subscriber.lastObservationRefreshAt < intervalMs) {
+          continue;
         }
+        subscriber.lastObservationRefreshAt = now;
+        const key = sessionTargetKey(subscriber.target);
+        let entries = group.pendingRefreshes.get(key);
+        if (!entries) {
+          entries = new Set();
+          group.pendingRefreshes.set(key, entries);
+          observationOnly.add(key);
+        }
+        entries.add(subscriber);
       }
       for (const [key, subscribers] of group.pendingRefreshes) {
         const result = await this.#refreshGroupSubscribers(group, generation, subscribers);
         if (result === "stale") return;
+        const stillDirty = [...subscribers].some(
+          (subscriber) =>
+            !subscriber.closed
+            && !subscriber.failed
+            && subscriber.dirtyGeneration > subscriber.satisfiedGeneration,
+        );
+        if (result === "superseded") {
+          group.wakeAfterPoll = true;
+          continue;
+        }
+        if (stillDirty) {
+          if (result === "done") group.wakeAfterPoll = true;
+          continue;
+        }
         // An observation-only failure retries at its elapsed cadence, never every
         // immediate catch-up iteration. Existing event refresh retries are unchanged.
         if (result === "done" || observationOnly.has(key)) group.pendingRefreshes.delete(key);
@@ -1548,10 +1716,113 @@ export class CommandQueueHub {
       if (this.#groups.get(authKey) === group && group.ready) {
         const delay = group.wakeAfterPoll ? 0 : caughtUp ? this.#pollMs : 0;
         group.wakeAfterPoll = false;
-    this.#scheduleGroup(authKey, group, delay);
+        this.#scheduleGroup(authKey, group, delay);
       }
     }
   }
+
+  #subscriberObservationIntervalMs(subscriber) {
+    const fencedActive = subscriber.observationFence?.fields?.observation?.state === "nativeOpen"
+      || subscriber.observationFence?.fields?.turnActive === true;
+    if (subscriber.turnActive || fencedActive || subscriber.activeCommandIds.size > 0) {
+      return this.#observationMs;
+    }
+    if (this.#idleObservationMs === 0) return undefined;
+    return Math.max(this.#observationMs, this.#idleObservationMs);
+  }
+
+  #retainAgentBus(agentId) {
+    if (!agentId || !this.#changeBus) return;
+    const existing = this.#agentBusRefs.get(agentId);
+    if (existing) {
+      existing.count += 1;
+      return;
+    }
+    const unsubscribe = this.#changeBus.subscribe(`agent-runtimes:${agentId}`, () => {
+      this.requestRefresh({ agentId });
+    });
+    this.#agentBusRefs.set(agentId, { count: 1, unsubscribe });
+  }
+
+  #releaseAgentBus(agentId) {
+    if (!agentId) return;
+    const existing = this.#agentBusRefs.get(agentId);
+    if (!existing) return;
+    existing.count -= 1;
+    if (existing.count <= 0) {
+      this.#agentBusRefs.delete(agentId);
+      existing.unsubscribe();
+    }
+  }
+}
+
+function turnLifecycleFrameType(payload) {
+  try {
+    const type = JSON.parse(payload)?.type;
+    return type === "RUN_STARTED" || type === "RUN_FINISHED" || type === "RUN_ERROR"
+      ? type
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function omitLegacyActivityFields(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return snapshot;
+  const { turnActive: _turnActive, steerCapability: _steerCapability, ...rest } = snapshot;
+  return rest;
+}
+
+function removeSubscriberFromPendingMap(pendingMap, key, subscriber) {
+  const entries = pendingMap.get(key);
+  if (!entries) return;
+  entries.delete(subscriber);
+  if (entries.size === 0) pendingMap.delete(key);
+}
+
+function updateSubscriberWorkState(subscriber, snapshot) {
+  subscriber.turnActive = snapshot?.turnActive === true
+    || snapshot?.observation?.state === "nativeOpen";
+  subscriber.activeCommandIds.clear();
+  if (!Array.isArray(snapshot?.commands)) return;
+  for (const command of snapshot.commands) {
+    const state = commandQueueState(command?.state);
+    if (
+      typeof command?.commandId === "string"
+      && (["queued", "claimed", "started"].includes(state) || command?.nativeQueued === true)
+    ) {
+      subscriber.activeCommandIds.add(command.commandId);
+    }
+  }
+}
+
+function applyTransitionWorkState(subscriber, event) {
+  const state = commandQueueState(event?.state);
+  const commandId = stringField(event?.commandId);
+  if (!commandId) return;
+  if (
+    ["queued", "claimed", "started"].includes(state)
+    || (state === "completed" && event?.nativeQueued === true)
+  ) {
+    subscriber.activeCommandIds.add(commandId);
+  } else if (["completed", "failed", "cancelled"].includes(state)) {
+    subscriber.activeCommandIds.delete(commandId);
+  }
+}
+
+function queueTargetsMatch(subscriberTarget, refreshTarget) {
+  if (subscriberTarget.expectedSessionId && refreshTarget.expectedSessionId) {
+    if (subscriberTarget.expectedSessionId !== refreshTarget.expectedSessionId) return false;
+    return !subscriberTarget.agentId || !refreshTarget.agentId
+      || subscriberTarget.agentId === refreshTarget.agentId;
+  }
+  if (subscriberTarget.agentId && refreshTarget.agentId) {
+    return subscriberTarget.agentId === refreshTarget.agentId;
+  }
+  if (subscriberTarget.name && refreshTarget.name) {
+    return subscriberTarget.name === refreshTarget.name;
+  }
+  return false;
 }
 
 function commandQueueAuthKey(request) {

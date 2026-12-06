@@ -147,6 +147,7 @@ mod provenance {
                 topic: None,
                 body: bodies[0].into(),
                 truncated: false,
+                auto_reply: false,
             }],
             threads: vec![BatchMessage {
                 id: MessageId("m_thread".into()),
@@ -157,6 +158,7 @@ mod provenance {
                 topic: None,
                 body: bodies[1].into(),
                 truncated: false,
+                auto_reply: false,
             }],
             dm_message_ids: vec![MessageId("m_dm".into())],
             thread_message_ids: vec![MessageId("m_thread".into())],
@@ -192,6 +194,7 @@ mod provenance {
                 topic: None,
                 body: "direct note".into(),
                 truncated: false,
+                auto_reply: false,
             }],
             threads: vec![BatchMessage {
                 id: MessageId("m_thread".into()),
@@ -202,6 +205,7 @@ mod provenance {
                 topic: None,
                 body: "@ellie please verify this".into(),
                 truncated: false,
+                auto_reply: false,
             }],
             dm_message_ids: vec![MessageId("m_dm".into())],
             thread_message_ids: vec![MessageId("m_thread".into())],

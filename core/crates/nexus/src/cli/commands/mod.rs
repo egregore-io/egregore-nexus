@@ -35,7 +35,9 @@ pub mod webconsole;
 
 /// clap value-parsers for the contract enums (kept out of `nexus-contracts`, which has no clap dep).
 pub mod parse {
-    use nexus_contracts::{AgentAccessRole, ChannelOp, HarnessId, Kind, StatusState, Tier};
+    use nexus_contracts::{
+        AgentAccessRole, AutoReplyMode, ChannelOp, HarnessId, Kind, StatusState, Tier,
+    };
 
     /// Parse a harness/runtime token (open set — e.g. `claude`, `codex`, `opencode`, `hermes`).
     pub fn harness(s: &str) -> Result<HarnessId, String> {
@@ -79,6 +81,12 @@ pub mod parse {
             "co_owner" | "coowner" => Ok(AgentAccessRole::CoOwner),
             other => Err(format!("unknown access role '{other}' (viewer|co_owner)")),
         }
+    }
+
+    /// Parse an auto-reply policy token (`off`|`humans`|`all`).
+    pub fn auto_reply(s: &str) -> Result<AutoReplyMode, String> {
+        AutoReplyMode::parse(s)
+            .ok_or_else(|| format!("unknown auto-reply mode '{s}' (off|humans|all)"))
     }
 
     /// Parse a channel op token (`create`|`delete`|`set-route`/`setRoute`).

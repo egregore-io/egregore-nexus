@@ -17,7 +17,63 @@ impl AppState {
         caller_project: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, ContractError> {
-        Box::pin(self.launch_agent_inner(req, caller_project, owner)).await
+        let auto_reply = req.auto_reply;
+        let response = Box::pin(self.launch_agent_inner(req, caller_project, owner)).await?;
+        if let Some(mode) = auto_reply {
+            if let Ok(Some(row)) = Sessions::new(&self.store)
+                .find_by_session_id(&response.session_id)
+                .await
+            {
+                if let Some(agent_id) = row.agent_id.as_deref() {
+                    let already_set = nexus_store::repos::Agents::new(&self.store)
+                        .find_by_id(agent_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|agent| {
+                            nexus_store::repos::parse_agent_auto_reply(
+                                agent.metadata_json.as_deref(),
+                            )
+                        })
+                        == Some(mode);
+                    if !already_set {
+                        self.persist_launch_auto_reply(agent_id, row.name.as_deref(), mode)
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    pub(crate) async fn persist_launch_auto_reply(
+        &self,
+        agent_id: &str,
+        agent_name: Option<&str>,
+        mode: nexus_contracts::AutoReplyMode,
+    ) -> Result<(), ContractError> {
+        let updated = nexus_store::repos::Metadata::new(&self.store)
+            .set_agent_auto_reply(agent_id, mode)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        self.ws
+            .project(nexus_contracts::GatewayProjectionEffect {
+                event_id: format!(
+                    "identity-metadata:{agent_id}:{}:{}",
+                    updated.revision,
+                    uuid::Uuid::new_v4().simple()
+                ),
+                occurred_at: now(),
+                kind: nexus_contracts::GatewayProjectionKind::IdentityMetadataUpdated,
+                payload: serde_json::json!({
+                    "agentId": agent_id,
+                    "name": agent_name,
+                    "metadata": updated.metadata,
+                    "revision": updated.revision,
+                }),
+            })
+            .await;
+        Ok(())
     }
 
     pub(crate) async fn resolve_existing_launch_id(

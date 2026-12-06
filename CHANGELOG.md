@@ -2,8 +2,26 @@
 
 ## Unreleased
 
+### Fixed
+
+- Keep headed Claude model and effort changes queued while the current turn is open or
+  its native boundary is unverified. A blocked composer after verified idle reports that
+  nothing was sent, rather than claiming Claude rejected the model.
+
 ### Changed
 
+- Preserve committed peer DM receipts when receiver injection later fails. Return a separate,
+  sanitized, exact-sender notification with durable report retries; never replay the original DM.
+
+- Recover linked-node DM receipts after socket replacement or an RPC timeout using the original
+  durable delivery ID. Unresolved receipts report delivery uncertainty rather than non-delivery;
+  redundant outbound dials no longer replace a healthy peer connection.
+
+- Group the messaging commands under `nexus msg`: `dm`, `post`, `reply`, `publish`, `send`,
+  `notify`, `read`, `history`, `search`, `listen`, `threads`, `topics`, `subscribe`, and
+  `unsubscribe`. Add `nexus thread list` as the canonical thread lister (`nexus msg threads` is an
+  alias). The top-level forms keep working with identical flags and output as hidden aliases.
+  Agent skills and daemon hints now name the `nexus msg` forms.
 - Install only the matching native CLI/daemon package through exact-version npm optional
   dependencies instead of downloading all five platforms. Preserve the native path used by
   existing services and the 0.2.3 updater; verify platform, version and binary digest before use.
@@ -33,6 +51,8 @@
   and change it later with `nexus link visibility <peer> <selection>`. Lists accept local
   agent names, IDs and existing Nexus admin groups; the default is all. Hidden agents are
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
+  Change an explicit list with `nexus link visibility <peer> --add <list>` and
+  `--remove <list>` (repeatable); removing while visibility is all is refused.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake
@@ -92,6 +112,10 @@
 
 ### Fixed
 
+- `nexus update` keeps the first failed step when an update fails. Text output, `--json`, and
+  `update-receipt.json` report its stage, affected service, and a fixed credential-safe diagnostic
+  as `error.cause`, and report a failed rollback step separately as `rollback.failure`. Exit codes,
+  error codes, and the recovery command are unchanged.
 - Preserve Stop-then-Delete and repeated offline cleanup using distinct untracked/uncertain
   teardown outcomes; finish shared Stop with dead viewers and guard direct shutdown detach.
 

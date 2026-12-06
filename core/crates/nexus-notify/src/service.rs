@@ -133,6 +133,7 @@ impl Notify {
             mention: Vec::new(),
             metadata: None,
             idempotency_key: notification_effect_key(idempotency_root, "pub", pub_topic()),
+            auto_reply: false,
         };
         let routed_topic_req = req.topic.as_deref().and_then(|topic| {
             (!recipients.is_empty()).then(|| SendRequest {
@@ -144,6 +145,7 @@ impl Notify {
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: notification_effect_key(idempotency_root, "topic", topic),
+                auto_reply: false,
             })
         });
         let standing_dm_reqs = if req.topic.is_none() {
@@ -419,6 +421,7 @@ impl Notify {
             summary: Some(summary.to_string()),
             provenance,
             created_at,
+            auto_reply: false,
         };
         match Messages::new(&self.store).insert(&msg).await {
             Ok(message_id) => Ok((message_id, true)),
@@ -475,6 +478,7 @@ impl Notify {
             mention: Vec::new(),
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         self.bus
             .send_with_kind(caller, dm, Kind::Notification)
@@ -622,6 +626,7 @@ fn notification_dm_request(
         mention: Vec::new(),
         metadata: None,
         idempotency_key,
+        auto_reply: false,
     }
 }
 

@@ -12,6 +12,8 @@ connects only to the Gateway.
 - [Getting started](getting-started.md) — install the facets, start services, launch a harness, and
   send a message.
 - [Architecture](architecture.md) — process, storage, delivery, and stream ownership.
+- [Headless auto-reply](headless-auto-reply.md) — default `humans` policy, opt-out (`off`/`all`),
+  multi-origin behavior, fail-closed guards, and limits.
 - [CLI reference](cli.md) — commands, flags, output, and exit behavior.
 - [REST API](rest-api.md) — Gateway endpoints, authentication, pagination, and errors.
 - [AG-UI](agui.md) — run and observation streams for agent-session presentation.

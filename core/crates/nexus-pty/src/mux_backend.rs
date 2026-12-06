@@ -1246,6 +1246,10 @@ impl TerminalBackend for MuxHarness {
             client.protocol_version()
         ))))
     }
+
+    fn check_input_health(&self) -> InputHealth {
+        MuxHarness::check_input_health(self)
+    }
 }
 
 #[async_trait]

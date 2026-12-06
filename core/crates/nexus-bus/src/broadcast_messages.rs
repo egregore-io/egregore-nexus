@@ -17,7 +17,7 @@ use nexus_common::{new_message_id, NexusError};
 use nexus_contracts::enums::{Kind, Scope};
 use nexus_contracts::ids::{MessageId, ProjectId, ThreadId, TopicId};
 use nexus_contracts::message::{Message, Provenance};
-use nexus_contracts::ports::{Caller, DispatchPort};
+use nexus_contracts::ports::{Caller, CommittedExplicitSend, DispatchPort, ExplicitSendObserver};
 use nexus_contracts::DeliveryTiming;
 use nexus_store::repos::{DeliveryObligations, NewDeliveryObligation};
 use nexus_store::Store;
@@ -63,19 +63,22 @@ pub(crate) struct WriteSpec<'a> {
 /// write lock (no caller opens an outer transaction; the sole caller is `service.rs`). The bell
 /// ring (`enqueue`) runs after commit; because the `in_flight` row already exists,
 /// `DispatchPort::enqueue`'s `INSERT OR IGNORE` is a no-op and only the bell fires.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn broadcast_messages(
-    store: &Store,
+    store: &Arc<Store>,
     realtime: &Arc<dyn DispatchPort>,
     caller: &Caller,
     spec: WriteSpec<'_>,
     summary: Option<String>,
     body: String,
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    auto_reply: bool,
     mention: Vec<String>,
     delivery_timing: DeliveryTiming,
     created_at: i64,
     idempotency_key: Option<&str>,
     sender_kind: Kind,
+    explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
 ) -> Result<(MessageId, u32), NexusError> {
     let message_id = new_message_id();
     let provenance = Provenance {
@@ -102,12 +105,21 @@ pub(crate) async fn broadcast_messages(
         summary,
         provenance,
         created_at,
+        auto_reply,
     };
 
     // ---- Single atomic unit: messages row + all in_flight rows (broadcast atomicity, §11). ----
     let provenance_json =
         serde_json::to_string(&msg.provenance).map_err(|e| NexusError::Store(e.to_string()))?;
-    let metadata_json = metadata
+    let mut effective_metadata = metadata;
+    if auto_reply {
+        let map = effective_metadata.get_or_insert_with(serde_json::Map::new);
+        map.insert(
+            nexus_store::repos::MESSAGE_AUTO_REPLY_METADATA_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    let metadata_json = effective_metadata
         .map(|value| serde_json::to_string(&value))
         .transpose()
         .map_err(|error| NexusError::Store(error.to_string()))?;
@@ -227,108 +239,161 @@ pub(crate) async fn broadcast_messages(
         &delivered,
     ))
     .map_err(|error| NexusError::Store(error.to_string()))?;
-    let write_result: Result<(), NexusError> =
-        if let Some(expected_thread_id) = spec.expected_thread_id.as_deref() {
-            let expected_name = msg.provenance.thread.clone().unwrap_or_default();
-            async {
-                let tx = store.begin_write_txn("broadcast_checked").await?;
-                let outcome: Result<(), NexusError> = async {
-                    let mut rows = tx
-                        .query(
-                            "SELECT thread_id FROM threads \
-                         WHERE thread_id = ?1 AND name = ?2 AND archived_at IS NULL",
-                            params![expected_thread_id.to_string(), expected_name.clone()],
-                        )
-                        .await?;
-                    let matched = rows
-                        .next()
-                        .await
-                        .map_err(|error| NexusError::Store(error.to_string()))?
-                        .is_some();
-                    drop(rows);
-                    if !matched {
-                        return Err(NexusError::Conflict(format!(
-                            "thread:{expected_name} expectedThreadId mismatch"
-                        )));
-                    }
-                    tx.execute(
-                        BROADCAST_INGRESS_SQL,
-                        params![
-                            msg.id.0.clone(),
-                            msg.from.clone(),
-                            scope_token(msg.scope),
-                            to_name.clone(),
-                            msg.thread.as_ref().map(|thread| thread.0.clone()),
-                            msg.topic.as_ref().map(|topic| topic.0.clone()),
-                            msg.summary.clone(),
-                            msg.body.clone(),
-                            provenance_json,
-                            msg.project.0.clone(),
-                            msg.created_at,
-                            caller.agent_id.as_ref().map(|id| id.0.clone()),
-                            to_agent_id,
-                            caller.session.0.clone(),
-                            idempotency_key.map(str::to_string),
-                            metadata_json,
-                            mention_json,
-                            delivery_timing.as_str(),
-                            recipients_json,
-                            events_json,
-                        ],
-                    )
-                    .await?;
-                    Ok(())
-                }
-                .await;
-                match outcome {
-                    Ok(()) => tx.commit().await,
-                    Err(err) => {
-                        let _ = tx.rollback(&err).await;
-                        Err(err)
-                    }
-                }
+    let write_result: Result<(), NexusError> = if let Some(expected_thread_id) =
+        spec.expected_thread_id.as_deref()
+    {
+        let expected_name = msg.provenance.thread.clone().unwrap_or_default();
+        let tx = store.begin_write_txn("broadcast_checked").await?;
+        let outcome: Result<(), NexusError> = async {
+            let mut rows = tx
+                .query(
+                    "SELECT thread_id FROM threads \
+                     WHERE thread_id = ?1 AND name = ?2 AND archived_at IS NULL",
+                    params![expected_thread_id.to_string(), expected_name.clone()],
+                )
+                .await?;
+            let matched = rows
+                .next()
+                .await
+                .map_err(|error| NexusError::Store(error.to_string()))?
+                .is_some();
+            drop(rows);
+            if !matched {
+                return Err(NexusError::Conflict(format!(
+                    "thread:{expected_name} expectedThreadId mismatch"
+                )));
             }
-            .await
-        } else {
-            store
+            tx.execute(
+                BROADCAST_INGRESS_SQL,
+                params![
+                    msg.id.0.clone(),
+                    msg.from.clone(),
+                    scope_token(msg.scope),
+                    to_name.clone(),
+                    msg.thread.as_ref().map(|thread| thread.0.clone()),
+                    msg.topic.as_ref().map(|topic| topic.0.clone()),
+                    msg.summary.clone(),
+                    msg.body.clone(),
+                    provenance_json,
+                    msg.project.0.clone(),
+                    msg.created_at,
+                    caller.agent_id.as_ref().map(|id| id.0.clone()),
+                    to_agent_id,
+                    caller.session.0.clone(),
+                    idempotency_key.map(str::to_string),
+                    metadata_json,
+                    mention_json,
+                    delivery_timing.as_str(),
+                    recipients_json,
+                    events_json,
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                let store_clone = Arc::clone(store);
+                let msg_id_for_cleanup = msg.id.0.clone();
+                let cleanup_obligations = inserted_obligations.clone();
+                // Commit + synchronous explicit-send observer notification execute in one
+                // non-cancellable task with zero `.await` points between SQLite commit and
+                // observer invocation so post-commit cancellation cannot drop the witness.
+                tokio::spawn(async move {
+                    let res = tx.commit().await;
+                    if res.is_ok() {
+                        store_clone.events().developer_event_appended().signal();
+                        if let Some((observer, committed)) = explicit_send_commit {
+                            observer.on_explicit_send(&committed);
+                        }
+                    } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
+                        let obligations = DeliveryObligations::new(&store_clone);
+                        for (agent_id, _) in &cleanup_obligations {
+                            let _ = obligations.remove(&msg_id_for_cleanup, agent_id).await;
+                        }
+                    }
+                    res
+                })
+                .await
+                .map_err(|error| {
+                    NexusError::Internal(format!("broadcast commit task failed: {error}"))
+                })?
+            }
+            Err(err) => {
+                let _ = tx.rollback(&err).await;
+                if let Some(obligations) = &obligations {
+                    for (agent_id, _) in &inserted_obligations {
+                        let _ = obligations.remove(&msg.id.0, agent_id).await;
+                    }
+                }
+                Err(err)
+            }
+        }
+    } else {
+        let store_clone = Arc::clone(store);
+        let msg_id_param = msg.id.0.clone();
+        let msg_id_for_cleanup = msg.id.0.clone();
+        let from_param = msg.from.clone();
+        let scope_param = scope_token(msg.scope);
+        let to_name_param = to_name.clone();
+        let thread_param = msg.thread.as_ref().map(|thread| thread.0.clone());
+        let topic_param = msg.topic.as_ref().map(|topic| topic.0.clone());
+        let summary_param = msg.summary.clone();
+        let body_param = msg.body.clone();
+        let project_param = msg.project.0.clone();
+        let created_at_param = msg.created_at;
+        let from_agent_param = caller.agent_id.as_ref().map(|id| id.0.clone());
+        let sender_session_param = caller.session.0.clone();
+        let idempotency_param = idempotency_key.map(str::to_string);
+        let delivery_timing_param = delivery_timing.as_str();
+        let cleanup_obligations = inserted_obligations.clone();
+        tokio::spawn(async move {
+            let res = store_clone
                 .execute_parameterized_write(
                     "broadcast",
                     BROADCAST_INGRESS_SQL,
                     params![
-                        msg.id.0.clone(),
-                        msg.from.clone(),
-                        scope_token(msg.scope),
-                        to_name.clone(),
-                        msg.thread.as_ref().map(|thread| thread.0.clone()),
-                        msg.topic.as_ref().map(|topic| topic.0.clone()),
-                        msg.summary.clone(),
-                        msg.body.clone(),
+                        msg_id_param,
+                        from_param,
+                        scope_param,
+                        to_name_param,
+                        thread_param,
+                        topic_param,
+                        summary_param,
+                        body_param,
                         provenance_json,
-                        msg.project.0.clone(),
-                        msg.created_at,
-                        caller.agent_id.as_ref().map(|id| id.0.clone()),
+                        project_param,
+                        created_at_param,
+                        from_agent_param,
                         to_agent_id,
-                        caller.session.0.clone(),
-                        idempotency_key.map(str::to_string),
+                        sender_session_param,
+                        idempotency_param,
                         metadata_json,
                         mention_json,
-                        delivery_timing.as_str(),
+                        delivery_timing_param,
                         recipients_json,
                         events_json,
                     ],
                 )
-                .await
-                .map(|_| ())
-        };
-    if let Err(error) = write_result {
-        if let Some(obligations) = &obligations {
-            for (agent_id, _) in &inserted_obligations {
-                let _ = obligations.remove(&msg.id.0, agent_id).await;
+                .await;
+            if res.is_ok() {
+                store_clone.events().developer_event_appended().signal();
+                if let Some((observer, committed)) = explicit_send_commit {
+                    observer.on_explicit_send(&committed);
+                }
+            } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
+                let obligations = DeliveryObligations::new(&store_clone);
+                for (agent_id, _) in &cleanup_obligations {
+                    let _ = obligations.remove(&msg_id_for_cleanup, agent_id).await;
+                }
             }
-        }
-        return Err(error);
-    }
-    store.events().developer_event_appended().signal();
+            res.map(|_| ())
+        })
+        .await
+        .map_err(|error| NexusError::Internal(format!("broadcast commit task failed: {error}")))?
+    };
+    write_result?;
 
     // ---- Post-release: ring each recipient's bell (durable rows already exist). ----
     let bell_results = join_all(delivered.iter().map(|recipient| {

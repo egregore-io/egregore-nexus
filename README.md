@@ -25,6 +25,10 @@ Terminal viewers use a [coherent snapshot and live-output boundary](docs/contrac
 for reconnect repainting and synchronized terminal updates.
 Explicit Stop projects [native terminal evidence](./docs/contracts/stop-observation.md)
 through the existing session-owned queue observation, independently of command acknowledgment.
+Headless ACP agents default to [`humans` auto-reply](./docs/headless-auto-reply.md) on cleanly
+completed bus turns (`--auto-reply off` opts out, `--auto-reply all` includes agents), with
+fail-closed cancellation, thread-identity pinning, duplicate suppression, and `before_auto_reply`
+hook support.
 
 ## What is Nexus
 
@@ -51,6 +55,8 @@ choices through the Gateway. A controller can queue a choice from a picker or ty
 native model error are hidden on that connection until an account update or
 reconnection; native listings alone cannot prove account entitlement. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
 `/model <id>` in the agent conversation. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
+Headed Claude keeps a model choice queued through the current turn. If the terminal
+cannot accept the change after verified idle, Nexus reports that it was not sent.
 If initial model-source capture fails, the existing presence reconciler retries attachment for the
 same live owned runtime. Only fresh native responses activate recovered model evidence.
 reconnection; native listings alone cannot prove account entitlement. After a successful
@@ -142,9 +148,9 @@ nexus launch --name writer --headless --detach claude
 nexus launch --name reviewer --headless --detach codex
 
 nexus thread new release --member writer --member reviewer
-nexus post release -m "Review the release boundary."
-nexus dm writer -m "Summarize the open risks."
-nexus notify --target thread:release "The build finished."
+nexus msg post release -m "Review the release boundary."
+nexus msg dm writer -m "Summarize the open risks."
+nexus msg notify --target thread:release "The build finished."
 ```
 
 ### 4. Wake an agent from the outside world
@@ -152,7 +158,7 @@ nexus notify --target thread:release "The build finished."
 In the agent's own session, subscribe to a topic:
 
 ```bash
-nexus subscribe builds
+nexus msg subscribe builds
 ```
 
 Then, in an operator terminal, register a source once and push an event from a local script, cron job, or webhook relay. Nexus wakes eligible managed subscribers and delivers at their harness's supported boundary:
@@ -258,6 +264,9 @@ Managed harness readiness and recovery use [silent daemon supervision](docs/runt
 
 For busy-input authority, adapter mechanisms and separate live qualification, see
 [Busy input delivery](docs/contracts/busy-input-delivery.md).
+
+Linked-node DMs recover lost receipts using their original durable delivery ID; unresolved outcomes
+are [reported as uncertain](docs/nexus-link.md#lost-dm-receipts), not as non-delivery.
 
 Linked nodes can message and reply to each other's agents without peer grants. A link created
 from your invite needs no separate approval. See [peer pairing](docs/nexus-link.md) for setup

@@ -84,6 +84,7 @@ mod admin {
             harness_args: Vec::new(),
             headless: false,
             backend: None,
+            auto_reply: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["kind"], "codex");
@@ -133,6 +134,7 @@ mod admin {
             harness_args: Vec::new(),
             headless: true,
             backend: None,
+            auto_reply: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["headless"], true);
@@ -154,6 +156,7 @@ mod admin {
             harness_args: Vec::new(),
             headless: false,
             backend: Some("pty".into()),
+            auto_reply: None,
         };
 
         let json = serde_json::to_value(&req).unwrap();
@@ -416,6 +419,7 @@ mod agents {
             default_harness: Some(HarnessId::new("codex").unwrap()),
             project: Some("default".into()),
             role: Some("backend".into()),
+            auto_reply: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["defaultHarness"], "codex");
@@ -505,6 +509,7 @@ mod agents {
             tier: Some("agent".into()),
             disabled: false,
             active_runtime: Some(runtime()),
+            auto_reply: None,
         };
         let list = AgentRuntimeListResponse {
             agent_id: AgentId("a_1".into()),
@@ -547,6 +552,7 @@ mod batch {
                     topic: None,
                     body: "take the auth refactor today?".into(),
                     truncated: false,
+                    auto_reply: false,
                 },
                 BatchMessage {
                     id: MessageId("m_02".into()),
@@ -557,6 +563,7 @@ mod batch {
                     topic: None,
                     body: "rebase before you start.".into(),
                     truncated: false,
+                    auto_reply: false,
                 },
             ],
             threads: vec![BatchMessage {
@@ -568,6 +575,7 @@ mod batch {
                 topic: None,
                 body: "migration plan ... [truncated]".into(),
                 truncated: true,
+                auto_reply: false,
             }],
             dm_message_ids: vec![MessageId("m_01".into()), MessageId("m_02".into())],
             thread_message_ids: vec![MessageId("m_03".into())],
@@ -1025,6 +1033,7 @@ mod message {
                 }),
             },
             created_at: 1_700_000_001,
+            auto_reply: false,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["id"], "m_03");
@@ -1061,6 +1070,7 @@ mod message {
                 stamp: None,
             },
             created_at: 1_700_000_000,
+            auto_reply: false,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert!(json.get("thread").is_none());
@@ -1346,6 +1356,7 @@ mod rpc {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         let req = Request {
             jsonrpc: JSONRPC_VERSION.to_string(),
@@ -1518,6 +1529,7 @@ mod send {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["to"]["verb"], "dm");
@@ -1566,6 +1578,7 @@ mod send {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
 
         let error = validate_send_request(&req).unwrap_err();
@@ -1584,6 +1597,7 @@ mod send {
             mention: vec!["dylan".into()],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["to"]["verb"], "post");
@@ -1602,6 +1616,7 @@ mod send {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         assert_eq!(
             serde_json::to_value(&pub_req).unwrap()["to"]["verb"],
@@ -1615,6 +1630,7 @@ mod send {
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         };
         let json = serde_json::to_value(&reply).unwrap();
         assert_eq!(json["to"]["verb"], "reply");

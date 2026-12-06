@@ -353,6 +353,7 @@ async fn daemon_owned_launch_persists_its_resurrection_descriptor() {
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "default",
             None,
@@ -421,6 +422,7 @@ async fn graceful_shutdown_cancels_delivery_loops_before_killing_adapters() {
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "default",
             None,
@@ -447,6 +449,7 @@ async fn graceful_shutdown_cancels_delivery_loops_before_killing_adapters() {
             stamp: None,
         },
         created_at: nexus_common::now(),
+        auto_reply: false,
     };
     nexus_store::repos::Messages::new(&store)
         .insert(&message)
@@ -567,6 +570,7 @@ async fn daemon_owned_headless_launch_persists_the_adapter_resume_key() {
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "default",
             None,
@@ -625,6 +629,7 @@ async fn daemon_owned_resume_key_updates_the_opaque_resurrection_capsule() {
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             "default",
             None,
@@ -683,6 +688,7 @@ async fn daemon_owned_headed_launch_persists_its_exact_mode_and_backend() {
                 harness_args: Vec::new(),
                 headless: false,
                 backend: Some("pty".into()),
+                auto_reply: None,
             },
             "default",
             passive_pty_program(),
@@ -1194,6 +1200,7 @@ async fn daemon_boot_replays_one_unsettled_delivery_and_auto_wakes_its_target() 
                 stamp: None,
             },
             created_at: 10,
+            auto_reply: false,
         };
         DeliveryObligations::new(&store)
             .insert(NewDeliveryObligation {
@@ -1380,6 +1387,7 @@ async fn daemon_boot_restores_minimal_thread_routing_and_wakes_the_same_agent_id
                     mention: Vec::new(),
                     metadata: None,
                     idempotency_key: Some("thread-restart-wake".into()),
+                    auto_reply: false,
                 })
                 .expect("send request json"),
             ),
@@ -1555,6 +1563,7 @@ async fn gateway_absent_delivery_uses_memory_transport_and_only_unsettled_contin
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("lightweight-send-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -1654,6 +1663,7 @@ async fn ttl_delivery_reopen_case(explicit_requeue: bool) {
         mention: Vec::new(),
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     };
     let expired = state
         .bus
@@ -1898,6 +1908,7 @@ fn external_recipient_without_runtime_capsule_expires_after_restart() {
                         mention: vec![],
                         metadata: None,
                         idempotency_key: None,
+                        auto_reply: false,
                     },
                 )
                 .await
@@ -2162,6 +2173,7 @@ fn external_ttl_recovery_preserves_owner_timing_and_rejects_invalid_capsules() {
                         stamp: None,
                     },
                     created_at: 17,
+                    auto_reply: false,
                 };
                 let payload_json = if timing == "bad" {
                     "{".into()

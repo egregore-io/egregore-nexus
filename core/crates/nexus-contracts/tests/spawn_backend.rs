@@ -16,6 +16,7 @@ fn spawn(kind: &str, backend: Option<&str>) -> SpawnRequest {
         harness_args: Vec::new(),
         headless: false,
         backend: backend.map(str::to_string),
+        auto_reply: None,
     }
 }
 

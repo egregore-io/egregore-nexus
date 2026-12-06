@@ -27,6 +27,11 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+# Test-only white-box hooks used by nexus-mcp-hub integration tests; never enabled in production builds.
+test-support = []
+
 [dev-dependencies]
+nexus-mcp-hub = { version = "=0.2.4", path = ".", features = ["test-support"] }
 tempfile = "3"
 tower = { workspace = true, features = ["util"] }

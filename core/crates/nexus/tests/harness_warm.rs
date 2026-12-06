@@ -370,6 +370,7 @@ async fn seed_stable_agent_pending_row(store: Arc<Store>, message_id: MessageId)
                 stamp: None,
             },
             created_at: nexus_common::now(),
+            auto_reply: false,
         })
         .await
         .unwrap();

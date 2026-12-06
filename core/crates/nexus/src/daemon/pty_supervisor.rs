@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -264,16 +265,24 @@ impl PtySupervisorCtrlCGuard {
     }
 }
 
+fn held_terminal_interrupt(state: nexus_contracts::TurnState) -> CtrlCOutcome {
+    let notice = if state == nexus_contracts::TurnState::VerifiedIdle {
+        "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)"
+    } else {
+        "Ctrl+C held: no verified active turn"
+    };
+    CtrlCOutcome::Held { notice: notice.into() }
+}
+
 #[async_trait]
 impl CtrlCInterruptGuard for PtySupervisorCtrlCGuard {
     async fn handle_ctrl_c(&self, session: &SessionId) -> CtrlCOutcome {
         use nexus_contracts::AgentTurnExecutionPort as _;
         // 1. Check live busy state first; idle/unknown/unavailable is always held fail-closed.
-        if self.codex.is_bound(session) {
-            if self.codex.observe_turn(session).state != nexus_contracts::TurnState::NativeOpen {
-                return CtrlCOutcome::Held {
-                    notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
-                };
+        if self.codex.claims_turn_observation(session) {
+            let state = self.codex.observe_turn(session).state;
+            if state != nexus_contracts::TurnState::NativeOpen {
+                return held_terminal_interrupt(state);
             }
             if !self.allow_interrupt_now(session) {
                 return CtrlCOutcome::Held {
@@ -291,16 +300,12 @@ impl CtrlCInterruptGuard for PtySupervisorCtrlCGuard {
         }
 
         let Ok(harness) = self.transport.harness_for(session) else {
-            return CtrlCOutcome::Held {
-                notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
-            };
+            return held_terminal_interrupt(nexus_contracts::TurnState::Unavailable);
         };
-        let busy = harness.has_observed_open_turn()
-            || harness.observe_turn().state == nexus_contracts::TurnState::NativeOpen;
+        let state = harness.observe_turn().state;
+        let busy = harness.has_observed_open_turn() || state == nexus_contracts::TurnState::NativeOpen;
         if !busy {
-            return CtrlCOutcome::Held {
-                notice: "Ctrl+C held: agent is idle (swallowed to avoid exiting agent)".into(),
-            };
+            return held_terminal_interrupt(state);
         }
         if !self.allow_interrupt_now(session) {
             return CtrlCOutcome::Held {
@@ -465,7 +470,194 @@ struct HeadedComposerProfile {
     label: &'static str,
 }
 
-trait HeadedTurnState: Send + Sync {
+use crate::daemon::interrupted_prompt::{
+    DeliveredPromptOrigin, InterruptedMatchTarget, InterruptedPromptMatch,
+};
+
+#[derive(Clone, Default)]
+struct RawRedeliveryScope {
+    active_obligation_id: Option<u64>,
+    receipt_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    paste_written: Option<Arc<AtomicBool>>,
+    enter_attempted: Option<Arc<AtomicBool>>,
+}
+
+tokio::task_local! {
+    static RAW_REDELIVERY_SCOPE: RawRedeliveryScope;
+}
+
+fn raw_active_redelivery_obligation() -> Option<u64> {
+    RAW_REDELIVERY_SCOPE
+        .try_with(|scope| scope.active_obligation_id)
+        .ok()
+        .flatten()
+}
+
+fn raw_redelivery_receipt_probe() -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+    RAW_REDELIVERY_SCOPE
+        .try_with(|scope| scope.receipt_probe.clone())
+        .ok()
+        .flatten()
+}
+
+fn mark_raw_redelivery_paste_written() {
+    let _ = RAW_REDELIVERY_SCOPE.try_with(|scope| {
+        if let Some(flag) = &scope.paste_written {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+fn mark_raw_redelivery_enter_attempted() {
+    let _ = RAW_REDELIVERY_SCOPE.try_with(|scope| {
+        if let Some(flag) = &scope.enter_attempted {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+pub(super) struct OperatorInterruptPlan<'a> {
+    owner: &'a dyn HeadedTurnState,
+    tracked_id: u64,
+    reason: &'a str,
+    already_settled: bool,
+    pub(super) write_attempted: Arc<AtomicBool>,
+    settled: bool,
+}
+
+impl<'a> OperatorInterruptPlan<'a> {
+    pub(super) fn claim(
+        owner: &'a dyn HeadedTurnState,
+        tracked_id: u64,
+        reason: &'a str,
+    ) -> Option<Self> {
+        owner
+            .claim_operator_interrupt(tracked_id)
+            .map(|already_settled| Self {
+                owner,
+                tracked_id,
+                reason,
+                already_settled,
+                write_attempted: Arc::new(AtomicBool::new(false)),
+                settled: false,
+            })
+    }
+
+    pub(super) fn mark_write_attempted(&self) {
+        self.write_attempted.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) async fn finish(mut self) {
+        self.settled = true;
+        if let Some(handle) = self
+            .owner
+            .spawn_interrupted_operator_settlement(self.tracked_id, self.reason)
+        {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for OperatorInterruptPlan<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            if !self.already_settled && self.write_attempted.load(Ordering::SeqCst) {
+                let _ = self
+                    .owner
+                    .spawn_interrupted_operator_settlement(self.tracked_id, self.reason);
+            } else {
+                self.owner.release_operator_interrupt(self.tracked_id);
+            }
+        }
+    }
+}
+
+pub(super) struct RedeliverBusPlan<'a> {
+    owner: &'a dyn HeadedTurnState,
+    pub(super) obligation_id: u64,
+    pub(super) raw_text: String,
+    pub(super) composer_cleared: bool,
+    pub(super) pending_id: Option<u64>,
+    pub(super) paste_written: Arc<AtomicBool>,
+    pub(super) enter_attempted: Arc<AtomicBool>,
+    settled: bool,
+}
+
+impl<'a> RedeliverBusPlan<'a> {
+    fn new(
+        owner: &'a dyn HeadedTurnState,
+        obligation_id: u64,
+        raw_text: String,
+        composer_cleared: bool,
+    ) -> Self {
+        Self {
+            owner,
+            obligation_id,
+            raw_text,
+            composer_cleared,
+            pending_id: None,
+            paste_written: Arc::new(AtomicBool::new(false)),
+            enter_attempted: Arc::new(AtomicBool::new(false)),
+            settled: false,
+        }
+    }
+
+    pub(super) fn mark_clear_attempted(&self) {
+        self.owner.mark_redeliver_clear_attempted(self.obligation_id);
+    }
+
+    pub(super) fn mark_composer_cleared(&mut self) {
+        self.composer_cleared = true;
+        self.owner.mark_redeliver_composer_cleared(self.obligation_id);
+    }
+
+    pub(super) fn arm_attempt(&mut self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let (pending_id, probe) = self.owner.arm_redeliver_bus_attempt(self.obligation_id)?;
+        self.pending_id = Some(pending_id);
+        Some(probe)
+    }
+
+    pub(super) fn finish_accepted(mut self) {
+        self.settled = true;
+        self.owner
+            .finish_redeliver_bus_accepted(self.obligation_id, self.pending_id);
+    }
+
+    pub(super) fn finish_queued(mut self) {
+        self.settled = true;
+        self.owner
+            .finish_redeliver_bus_queued(self.obligation_id, self.pending_id);
+    }
+
+    pub(super) fn abort(mut self, err: &str) {
+        self.settled = true;
+        self.owner.abort_redeliver_bus(
+            self.obligation_id,
+            self.pending_id,
+            self.enter_attempted.load(Ordering::SeqCst),
+            self.paste_written.load(Ordering::SeqCst),
+            false,
+            err,
+        );
+    }
+}
+
+impl Drop for RedeliverBusPlan<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.owner.abort_redeliver_bus(
+                self.obligation_id,
+                self.pending_id,
+                self.enter_attempted.load(Ordering::SeqCst),
+                self.paste_written.load(Ordering::SeqCst),
+                true,
+                "redelivery cancelled",
+            );
+        }
+    }
+}
+
+pub(super) trait HeadedTurnState: Send + Sync {
     fn raw_write_lane(&self) -> &Mutex<()>;
     fn is_current(&self) -> bool;
     fn has_open_turn(&self) -> bool;
@@ -487,6 +679,10 @@ trait HeadedTurnState: Send + Sync {
     fn operator_waiting(&self) -> bool {
         false
     }
+    /// Whether this owner supports native queue evidence for re-delivered bus prompts.
+    fn supports_native_queue_evidence(&self) -> bool {
+        false
+    }
     /// Whether exactly one unaccepted registration can account for an ID-less queue preview.
     fn has_unique_queue_prefix(&self, _written: &str, _prefix: &str) -> bool {
         false
@@ -500,9 +696,195 @@ trait HeadedTurnState: Send + Sync {
     /// Our first Enter for the paste of `written` is about to be written: from here on a receipt
     /// recorded after this moment may bind to its registration.
     fn enter_pressed(&self, _written: &str) {}
+    /// Record an unsubmitted paste synchronously under the key fence right before writing it.
+    fn record_unsubmitted_paste(&self, _written: &str, _key_seq: u64, _late_paint_possible: bool) {}
+    /// Mark that the active unsubmitted paste has painted on screen.
+    fn mark_unsubmitted_paste_painted(&self, _written: &str, _key_seq: u64) {}
+    /// Retire the record ONLY when a pre-entry host rejection proved zero bytes reached the PTY.
+    fn retire_unsubmitted_paste_pre_entry_rejected(&self, _written: &str, _key_seq: u64) {}
+    /// Retire the record ONLY if it was already observed painted and matches `(written, key_seq)`.
+    fn retire_unsubmitted_paste_if_painted_and_matches(&self, _written: &str, _key_seq: u64) {}
+    /// Retire the record on verified `Empty` ONLY if already painted or `key_seq` advanced.
+    fn retire_unsubmitted_paste_if_painted(&self, _key_seq: u64) {}
+    /// Retire the record ONLY when the exact attempt was accepted or queued.
+    fn retire_unsubmitted_paste_on_accepted(&self, _written: &str) {}
+    /// Return `(written_text, late_paint_possible)` if an unsubmitted paste owns `key_seq`,
+    /// retiring stale ownership if human keystrokes moved `key_seq`.
+    fn unsubmitted_paste_at_key_seq(&self, _key_seq: u64) -> Option<(String, bool)> {
+        None
+    }
+    /// Match readable composer text against an owned unsubmitted paste at unchanged `key_seq`.
+    fn match_unsubmitted_readable(&self, _box_text: &str, _key_seq: u64) -> Option<String> {
+        None
+    }
+    /// Match an owned collapsed paste placeholder or uncertain paste at unchanged `key_seq`.
+    fn match_unsubmitted_placeholder(&self, _key_seq: u64) -> Option<String> {
+        None
+    }
+    fn match_interrupted_readable(
+        &self,
+        _box_text: &str,
+        _key_seq: u64,
+        _active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        None
+    }
+    fn match_interrupted_placeholder(
+        &self,
+        _key_seq: u64,
+        _active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        None
+    }
+    fn claim_operator_interrupt(&self, _tracked_id: u64) -> Option<bool> {
+        None
+    }
+    fn release_operator_interrupt(&self, _tracked_id: u64) {}
+    fn retire_settled_operator_prompts_on_key_advance(&self, _key_seq: u64) {}
+    fn is_prompt_interrupted_on_stop(&self, _written: &str) -> bool {
+        false
+    }
+    fn spawn_interrupted_operator_settlement(
+        &self,
+        _tracked_id: u64,
+        _reason: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
+    fn claim_next_priority_bus_recovery(&self) -> Option<RedeliverBusPlan<'_>> {
+        None
+    }
+    fn begin_redeliver_interrupted_bus(
+        &self,
+        _target: InterruptedMatchTarget,
+    ) -> Option<RedeliverBusPlan<'_>> {
+        None
+    }
+    fn mark_redeliver_clear_attempted(&self, _obligation_id: u64) {}
+    fn mark_redeliver_composer_cleared(&self, _obligation_id: u64) {}
+    fn arm_redeliver_bus_attempt(
+        &self,
+        _obligation_id: u64,
+    ) -> Option<(u64, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        None
+    }
+    fn finish_redeliver_bus_accepted(&self, _obligation_id: u64, _pending_id: Option<u64>) {}
+    fn finish_redeliver_bus_queued(&self, _obligation_id: u64, _pending_id: Option<u64>) {}
+    fn abort_redeliver_bus(
+        &self,
+        _obligation_id: u64,
+        _pending_id: Option<u64>,
+        _enter_attempted: bool,
+        _paste_written: bool,
+        _cancelled: bool,
+        _err: &str,
+    ) {
+    }
 }
 
 impl HeadedTurnState for ClaudeTurnCompletion {
+    fn supports_native_queue_evidence(&self) -> bool {
+        true
+    }
+    fn match_interrupted_readable(
+        &self,
+        box_text: &str,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        ClaudeTurnCompletion::match_interrupted_readable(
+            self,
+            box_text,
+            key_seq,
+            active_obligation_id,
+        )
+    }
+    fn match_interrupted_placeholder(
+        &self,
+        key_seq: u64,
+        active_obligation_id: Option<u64>,
+    ) -> Option<InterruptedPromptMatch> {
+        ClaudeTurnCompletion::match_interrupted_placeholder(self, key_seq, active_obligation_id)
+    }
+    fn claim_operator_interrupt(&self, tracked_id: u64) -> Option<bool> {
+        ClaudeTurnCompletion::claim_operator_interrupt(self, tracked_id)
+    }
+    fn release_operator_interrupt(&self, tracked_id: u64) {
+        ClaudeTurnCompletion::release_operator_interrupt(self, tracked_id);
+    }
+    fn retire_settled_operator_prompts_on_key_advance(&self, key_seq: u64) {
+        ClaudeTurnCompletion::retire_settled_operator_prompts_on_key_advance(self, key_seq);
+    }
+    fn is_prompt_interrupted_on_stop(&self, written: &str) -> bool {
+        ClaudeTurnCompletion::is_prompt_interrupted_on_stop(self, written)
+    }
+    fn spawn_interrupted_operator_settlement(
+        &self,
+        tracked_id: u64,
+        reason: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        ClaudeTurnCompletion::spawn_interrupted_operator_settlement(self, tracked_id, reason)
+    }
+    fn claim_next_priority_bus_recovery(&self) -> Option<RedeliverBusPlan<'_>> {
+        let (obligation_id, raw_text, composer_cleared) =
+            ClaudeTurnCompletion::claim_next_priority_bus_recovery(self)?;
+        Some(RedeliverBusPlan::new(
+            self,
+            obligation_id,
+            raw_text,
+            composer_cleared,
+        ))
+    }
+    fn begin_redeliver_interrupted_bus(
+        &self,
+        target: InterruptedMatchTarget,
+    ) -> Option<RedeliverBusPlan<'_>> {
+        let (obligation_id, raw_text, composer_cleared) =
+            ClaudeTurnCompletion::begin_redeliver_interrupted_bus(self, target)?;
+        Some(RedeliverBusPlan::new(
+            self,
+            obligation_id,
+            raw_text,
+            composer_cleared,
+        ))
+    }
+    fn mark_redeliver_clear_attempted(&self, obligation_id: u64) {
+        ClaudeTurnCompletion::mark_redeliver_clear_attempted(self, obligation_id);
+    }
+    fn mark_redeliver_composer_cleared(&self, obligation_id: u64) {
+        ClaudeTurnCompletion::mark_redeliver_composer_cleared(self, obligation_id);
+    }
+    fn arm_redeliver_bus_attempt(
+        &self,
+        obligation_id: u64,
+    ) -> Option<(u64, Arc<dyn Fn() -> bool + Send + Sync>)> {
+        ClaudeTurnCompletion::arm_redeliver_bus_attempt(self, obligation_id)
+    }
+    fn finish_redeliver_bus_accepted(&self, obligation_id: u64, pending_id: Option<u64>) {
+        ClaudeTurnCompletion::finish_redeliver_bus_accepted(self, obligation_id, pending_id);
+    }
+    fn finish_redeliver_bus_queued(&self, obligation_id: u64, pending_id: Option<u64>) {
+        ClaudeTurnCompletion::finish_redeliver_bus_queued(self, obligation_id, pending_id);
+    }
+    fn abort_redeliver_bus(
+        &self,
+        obligation_id: u64,
+        pending_id: Option<u64>,
+        enter_attempted: bool,
+        paste_written: bool,
+        cancelled: bool,
+        err: &str,
+    ) {
+        ClaudeTurnCompletion::abort_redeliver_bus(
+            self,
+            obligation_id,
+            pending_id,
+            enter_attempted,
+            paste_written,
+            cancelled,
+            err,
+        );
+    }
     fn recovery_owner(&self) -> Option<String> {
         Some(self.owner_id().to_string())
     }
@@ -520,6 +902,58 @@ impl HeadedTurnState for ClaudeTurnCompletion {
     }
     fn enter_pressed(&self, written: &str) {
         self.release_receipts_after_enter(written);
+    }
+    fn record_unsubmitted_paste(&self, written: &str, key_seq: u64, late_paint_possible: bool) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .record(written, key_seq, late_paint_possible);
+    }
+    fn mark_unsubmitted_paste_painted(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .mark_painted(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_pre_entry_rejected(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_pre_entry_rejected(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted_and_matches(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted_and_matches(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted(&self, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted(key_seq);
+    }
+    fn retire_unsubmitted_paste_on_accepted(&self, written: &str) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_on_accepted(written);
+    }
+    fn unsubmitted_paste_at_key_seq(&self, key_seq: u64) -> Option<(String, bool)> {
+        self.unsubmitted_paste.lock().unwrap().at_key_seq(key_seq)
+    }
+    fn match_unsubmitted_readable(&self, box_text: &str, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste.lock().unwrap().match_readable(
+            box_text,
+            key_seq,
+            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text,
+        )
+    }
+    fn match_unsubmitted_placeholder(&self, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .match_placeholder(key_seq)
     }
     fn recovery_idle(&self) -> bool {
         self.bus_idle()
@@ -561,6 +995,58 @@ impl HeadedTurnState for AntigravityTurnCompletion {
     }
     fn enter_pressed(&self, written: &str) {
         self.release_receipts_after_enter(written);
+    }
+    fn record_unsubmitted_paste(&self, written: &str, key_seq: u64, late_paint_possible: bool) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .record(written, key_seq, late_paint_possible);
+    }
+    fn mark_unsubmitted_paste_painted(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .mark_painted(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_pre_entry_rejected(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_pre_entry_rejected(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted_and_matches(&self, written: &str, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted_and_matches(written, key_seq);
+    }
+    fn retire_unsubmitted_paste_if_painted(&self, key_seq: u64) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_if_painted(key_seq);
+    }
+    fn retire_unsubmitted_paste_on_accepted(&self, written: &str) {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .retire_on_accepted(written);
+    }
+    fn unsubmitted_paste_at_key_seq(&self, key_seq: u64) -> Option<(String, bool)> {
+        self.unsubmitted_paste.lock().unwrap().at_key_seq(key_seq)
+    }
+    fn match_unsubmitted_readable(&self, box_text: &str, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste.lock().unwrap().match_readable(
+            box_text,
+            key_seq,
+            nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text,
+        )
+    }
+    fn match_unsubmitted_placeholder(&self, key_seq: u64) -> Option<String> {
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .match_placeholder(key_seq)
     }
     fn recovery_idle(&self) -> bool {
         self.bus_idle()
@@ -701,7 +1187,88 @@ impl Default for BusRecoveryTiming {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_headed_raw_prompt_with_recovery(
+#[inline(never)]
+fn write_headed_raw_prompt_with_recovery<'a>(
+    input: &'a dyn HarnessInput,
+    terminal: &'a ScreenModelBackend,
+    turn_state: &'a dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    text: &'a str,
+    native_queue: bool,
+    config: HeadedDeliveryConfig,
+    pre_clear_hook: Option<&'a (dyn Fn() + Send + Sync)>,
+    bus: Option<&'a nexus_pty::bus_paste::BusTurnContext>,
+    timing: BusRecoveryTiming,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(write_headed_raw_prompt_with_recovery_inner(
+        input,
+        terminal,
+        turn_state,
+        profile,
+        text,
+        native_queue,
+        config,
+        pre_clear_hook,
+        bus,
+        timing,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_raw_redeliver_bus_plan(
+    input: &dyn HarnessInput,
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    mut plan: RedeliverBusPlan<'_>,
+    native_queue: bool,
+    config: HeadedDeliveryConfig,
+    timing: BusRecoveryTiming,
+) -> Result<(), String> {
+    let Some(receipt_probe) = plan.arm_attempt() else {
+        let err = nexus_pty::headed_delivery_uncertain_error(
+            "interrupted bus recovery obligation unavailable for redelivery",
+        );
+        plan.abort(&err);
+        return Err(err);
+    };
+    let scope = RawRedeliveryScope {
+        active_obligation_id: Some(plan.obligation_id),
+        receipt_probe: Some(receipt_probe),
+        paste_written: Some(plan.paste_written.clone()),
+        enter_attempted: Some(plan.enter_attempted.clone()),
+    };
+    let redeliver_result = Box::pin(RAW_REDELIVERY_SCOPE.scope(
+        scope,
+        write_headed_raw_prompt_with_recovery(
+            input,
+            terminal,
+            turn_state,
+            profile,
+            &plan.raw_text,
+            native_queue,
+            config,
+            None,
+            None,
+            timing,
+        ),
+    ))
+    .await;
+    match redeliver_result {
+        Ok(()) => {
+            plan.finish_accepted();
+            Ok(())
+        }
+        Err(err) => {
+            plan.abort(&err);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+async fn write_headed_raw_prompt_with_recovery_inner(
     input: &dyn HarnessInput,
     terminal: &ScreenModelBackend,
     turn_state: &dyn HeadedTurnState,
@@ -713,6 +1280,21 @@ async fn write_headed_raw_prompt_with_recovery(
     bus: Option<&nexus_pty::bus_paste::BusTurnContext>,
     timing: BusRecoveryTiming,
 ) -> Result<(), String> {
+    if raw_active_redelivery_obligation().is_none() {
+        while let Some(plan) = turn_state.claim_next_priority_bus_recovery() {
+            execute_raw_redeliver_bus_plan(
+                input,
+                terminal,
+                turn_state,
+                profile,
+                plan,
+                native_queue,
+                config,
+                timing,
+            )
+            .await?;
+        }
+    }
     let bus_owner = if let Some(context) = bus {
         let owner = turn_state
             .recovery_owner()
@@ -729,217 +1311,465 @@ async fn write_headed_raw_prompt_with_recovery(
     let mut saw_prompt = false;
     let mut saw_typing_or_draft = false;
     let mut last_uncertain_reason: Option<String> = None;
-    let mut logged_waiting = false;
-
+    let mut interrupted_cleanup_passes = 0usize;
     let (before_read_input, saved_draft) = loop {
-        if !turn_state.is_current() {
-            return Err(nexus_pty::headed_pre_entry_deferred_error(
-                "native binding was replaced before bus paste",
-            ));
-        }
-        if !input.is_alive() {
-            return Err(format!(
-                "{} exited before its input prompt rendered",
-                profile.label
-            ));
-        }
-
-        if bus.is_some() && !turn_state.recovery_idle() {
-            if Instant::now() >= ready_deadline {
+        let mut logged_waiting = false;
+        let (before_read_input, saved_draft, interrupted_match, unsubmitted_match) = loop {
+            if !turn_state.is_current() {
                 return Err(nexus_pty::headed_pre_entry_deferred_error(
-                    "native turn has not reached verified idle",
+                    "native binding was replaced before bus paste",
                 ));
             }
-            tokio::time::sleep(config.poll_interval).await;
-            continue;
-        }
+            if !input.is_alive() {
+                return Err(format!(
+                    "{} exited before its input prompt rendered",
+                    profile.label
+                ));
+            }
 
-        if !terminal.input_screen_available() {
-            return Err(nexus_pty::headed_pre_entry_deferred_error(
-                "terminal screen evidence is unavailable",
-            ));
-        }
-        let before_read = terminal.human_input_snapshot();
-        if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
-            saw_typing_or_draft = true;
-            terminal.set_waiting_delivery_notice(Some(
-                "bus message waiting: pausing while you type".into(),
-            ));
-            if Instant::now() >= ready_deadline {
-                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                    "{} held while human typing remained active for {}s",
-                    profile.label,
-                    config.prompt_ready_timeout.as_secs()
-                )));
-            }
-            tokio::time::sleep(config.poll_interval).await;
-            continue;
-        }
-
-        let (full_screen, non_dim) = terminal.draft_panes_for(profile.strategy);
-        if let Some(action) = profile.strategy.detect_operator_action(&full_screen) {
-            let notice = format!("operator action required: {action}");
-            terminal.set_waiting_delivery_notice(Some(notice));
-            tracing::warn!(
-                target: "nexus::daemon::headed_delivery",
-                label = profile.label,
-                action = action,
-                "operator action required: holding bus delivery until harness setup completes"
-            );
-            return Err(nexus_pty::headed_operator_action_deferred_error(action));
-        }
-        if let Some(dialog) = profile.strategy.blocking_dialog(&full_screen) {
-            terminal.set_waiting_delivery_notice(Some(format!(
-                "bus message waiting: {}",
-                nexus_pty::WAITING_ON_A_QUESTION
-            )));
-            return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                "{}: {dialog}",
-                nexus_pty::WAITING_ON_A_QUESTION
-            )));
-        }
-        if !native_queue && turn_state.has_open_turn() {
-            if !saw_typing_or_draft {
-                return Err("native turn is already open".into());
-            }
-            if Instant::now() >= ready_deadline {
-                return Err("native turn is already open".into());
-            }
-            tokio::time::sleep(config.poll_interval).await;
-            continue;
-        }
-        let view_ctx = headed_delivery::PrePasteViewContext {
-            terminal,
-            owner: turn_state,
-            strategy: profile.strategy,
-            label: profile.label,
-            input_fence: headed_delivery::PrePasteInputFence::HumanSnapshot {
-                before: before_read,
-                typing_quiet: config.typing_quiet_window,
-            },
-        };
-        match headed_delivery::ensure_main_conversation_view(&view_ctx, &full_screen, &non_dim)
-            .await?
-        {
-            headed_delivery::PrePasteViewOutcome::MainConversation => {}
-            headed_delivery::PrePasteViewOutcome::Retry { human_input_seen } => {
-                if human_input_seen {
-                    saw_typing_or_draft = true;
+            if bus.is_some() && !turn_state.recovery_idle() {
+                if Instant::now() >= ready_deadline {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        "native turn has not reached verified idle",
+                    ));
                 }
+                tokio::time::sleep(config.poll_interval).await;
+                continue;
+            }
+
+            if !terminal.input_screen_available() {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "terminal screen evidence is unavailable",
+                ));
+            }
+            let before_read = terminal.human_input_snapshot();
+            let key_seq = terminal.key_seq();
+            turn_state.retire_settled_operator_prompts_on_key_advance(key_seq);
+            if !is_human_input_quiet(before_read, Instant::now(), config.typing_quiet_window) {
+                saw_typing_or_draft = true;
+                terminal.set_waiting_delivery_notice(Some(
+                    "bus message waiting: pausing while you type".into(),
+                ));
                 if Instant::now() >= ready_deadline {
                     return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                        "{} held while terminal view or human input settled",
-                        profile.label
+                        "{} held while human typing remained active for {}s",
+                        profile.label,
+                        config.prompt_ready_timeout.as_secs()
                     )));
                 }
                 tokio::time::sleep(config.poll_interval).await;
                 continue;
             }
-        }
-        if profile.strategy.prompt_rendered(&full_screen) {
-            saw_prompt = true;
 
-            let draft_state = profile
-                .strategy
-                .inspect_composer_draft(&full_screen, &non_dim);
-            if terminal.human_input_snapshot().seq != before_read.seq {
-                saw_typing_or_draft = true;
-                terminal.set_waiting_delivery_notice(Some(
-                    "bus message waiting: pausing while you type".into(),
-                ));
+            let (full_screen, non_dim) = terminal.draft_panes_for(profile.strategy);
+            if let Some(action) = profile.strategy.detect_operator_action(&full_screen) {
+                let notice = format!("operator action required: {action}");
+                terminal.set_waiting_delivery_notice(Some(notice));
+                tracing::warn!(
+                    target: "nexus::daemon::headed_delivery",
+                    label = profile.label,
+                    action = action,
+                    "operator action required: holding bus delivery until harness setup completes"
+                );
+                return Err(nexus_pty::headed_operator_action_deferred_error(action));
+            }
+            if let Some(dialog) = profile.strategy.blocking_dialog(&full_screen) {
+                terminal.set_waiting_delivery_notice(Some(format!(
+                    "bus message waiting: {}",
+                    nexus_pty::WAITING_ON_A_QUESTION
+                )));
+                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "{}: {dialog}",
+                    nexus_pty::WAITING_ON_A_QUESTION
+                )));
+            }
+            if !native_queue && turn_state.has_open_turn() {
+                if !saw_typing_or_draft {
+                    return Err("native turn is already open".into());
+                }
+                if Instant::now() >= ready_deadline {
+                    return Err("native turn is already open".into());
+                }
                 tokio::time::sleep(config.poll_interval).await;
                 continue;
             }
-
-            match draft_state {
-                nexus_pty::ComposerDraftState::Empty => {
-                    if let Some(hook) = pre_clear_hook {
-                        hook();
-                    }
-                    let current = terminal.human_input_snapshot();
-                    if current.seq != before_read.seq
-                        || !is_human_input_quiet(
-                            current,
-                            Instant::now(),
-                            config.typing_quiet_window,
-                        )
-                    {
+            let view_ctx = headed_delivery::PrePasteViewContext {
+                terminal,
+                owner: turn_state,
+                strategy: profile.strategy,
+                label: profile.label,
+                input_fence: headed_delivery::PrePasteInputFence::HumanSnapshot {
+                    before: before_read,
+                    typing_quiet: config.typing_quiet_window,
+                },
+            };
+            match headed_delivery::ensure_main_conversation_view(&view_ctx, &full_screen, &non_dim)
+                .await?
+            {
+                headed_delivery::PrePasteViewOutcome::MainConversation => {}
+                headed_delivery::PrePasteViewOutcome::Retry { human_input_seen } => {
+                    if human_input_seen {
                         saw_typing_or_draft = true;
-                        terminal.set_waiting_delivery_notice(Some(
-                            "bus message waiting: pausing while you type".into(),
-                        ));
-                        tokio::time::sleep(config.poll_interval).await;
-                        continue;
                     }
-                    break (before_read, None);
-                }
-                nexus_pty::ComposerDraftState::Readable(draft) => {
-                    saw_typing_or_draft = true;
-                    if let Some(hook) = pre_clear_hook {
-                        hook();
+                    if Instant::now() >= ready_deadline {
+                        return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                            "{} held while terminal view or human input settled",
+                            profile.label
+                        )));
                     }
-                    // Pre-paste race guard: abort immediately if ANY human keystroke arrived
-                    // between reading the draft and clearing/pasting!
-                    let current = terminal.human_input_snapshot();
-                    if current.seq != before_read.seq
-                        || !is_human_input_quiet(
-                            current,
-                            Instant::now(),
-                            config.typing_quiet_window,
-                        )
-                    {
-                        terminal.set_waiting_delivery_notice(Some(
-                            "bus message waiting: pausing while you type".into(),
-                        ));
-                        tokio::time::sleep(config.poll_interval).await;
-                        continue;
-                    }
-                    break (before_read, Some(draft));
-                }
-                nexus_pty::ComposerDraftState::Uncertain(reason) => {
-                    saw_typing_or_draft = true;
-                    let notice = format!("bus message waiting: {reason}");
-                    terminal.set_waiting_delivery_notice(Some(notice));
-                    if !logged_waiting {
-                        tracing::warn!(
-                            target: "nexus::daemon::headed_delivery",
-                            reason = %reason,
-                            "holding bus message delivery: composer draft cannot be read with certainty; bus message is waiting"
-                        );
-                        logged_waiting = true;
-                    }
-                    last_uncertain_reason = Some(reason);
+                    tokio::time::sleep(config.poll_interval).await;
+                    continue;
                 }
             }
-        }
+            if profile.strategy.prompt_rendered(&full_screen) {
+                saw_prompt = true;
 
-        if Instant::now() >= ready_deadline {
-            if let Some(reason) = last_uncertain_reason {
+                let draft_state = profile
+                    .strategy
+                    .inspect_composer_draft(&full_screen, &non_dim);
+                if terminal.human_input_snapshot().seq != before_read.seq {
+                    saw_typing_or_draft = true;
+                    terminal.set_waiting_delivery_notice(Some(
+                        "bus message waiting: pausing while you type".into(),
+                    ));
+                    tokio::time::sleep(config.poll_interval).await;
+                    continue;
+                }
+
+                match draft_state {
+                    nexus_pty::ComposerDraftState::Empty => {
+                        if let Some((owned_written, late_paint_possible)) =
+                            turn_state.unsubmitted_paste_at_key_seq(key_seq)
+                        {
+                            if late_paint_possible {
+                                terminal.set_waiting_delivery_notice(Some(
+                                    "bus message waiting: checking for late paste paint".into(),
+                                ));
+                                if Instant::now() >= ready_deadline {
+                                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                                        format!(
+                                            "{} held while checking for late paste paint",
+                                            profile.label
+                                        ),
+                                    ));
+                                }
+                                tokio::time::sleep(config.poll_interval).await;
+                                continue;
+                            }
+                            turn_state.retire_unsubmitted_paste_if_painted_and_matches(
+                                &owned_written,
+                                key_seq,
+                            );
+                        }
+                        if let Some(hook) = pre_clear_hook {
+                            hook();
+                        }
+                        let current = terminal.human_input_snapshot();
+                        if current.seq != before_read.seq
+                            || !is_human_input_quiet(
+                                current,
+                                Instant::now(),
+                                config.typing_quiet_window,
+                            )
+                        {
+                            saw_typing_or_draft = true;
+                            terminal.set_waiting_delivery_notice(Some(
+                                "bus message waiting: pausing while you type".into(),
+                            ));
+                            tokio::time::sleep(config.poll_interval).await;
+                            continue;
+                        }
+                        break (before_read, None, None, None);
+                    }
+                    nexus_pty::ComposerDraftState::Readable(draft) => {
+                        let interrupted = if terminal.key_seq() == key_seq {
+                            turn_state.match_interrupted_readable(
+                                &draft,
+                                key_seq,
+                                raw_active_redelivery_obligation(),
+                            )
+                        } else {
+                            None
+                        };
+                        let unsubmitted = if interrupted.is_none() && terminal.key_seq() == key_seq
+                        {
+                            turn_state.match_unsubmitted_readable(&draft, key_seq)
+                        } else {
+                            None
+                        };
+                        if interrupted.is_none() && unsubmitted.is_none() {
+                            saw_typing_or_draft = true;
+                        }
+                        if let Some(hook) = pre_clear_hook {
+                            hook();
+                        }
+                        // Pre-paste race guard: abort immediately if ANY human keystroke arrived
+                        // between reading the draft and clearing/pasting!
+                        let current = terminal.human_input_snapshot();
+                        if current.seq != before_read.seq
+                            || terminal.key_seq() != key_seq
+                            || !is_human_input_quiet(
+                                current,
+                                Instant::now(),
+                                config.typing_quiet_window,
+                            )
+                        {
+                            terminal.set_waiting_delivery_notice(Some(
+                                "bus message waiting: pausing while you type".into(),
+                            ));
+                            tokio::time::sleep(config.poll_interval).await;
+                            continue;
+                        }
+                        if let Some(owned_written) = unsubmitted {
+                            let lines = draft.lines().count().max(1);
+                            break (
+                                before_read,
+                                None,
+                                None,
+                                Some((owned_written, lines, key_seq)),
+                            );
+                        }
+                        break (before_read, Some(draft), interrupted, None);
+                    }
+                    nexus_pty::ComposerDraftState::Uncertain(reason) => {
+                        if profile
+                            .strategy
+                            .is_sole_paste_placeholder(&full_screen, &non_dim)
+                            && terminal.key_seq() == key_seq
+                        {
+                            if let Some(matched) = turn_state.match_interrupted_placeholder(
+                                key_seq,
+                                raw_active_redelivery_obligation(),
+                            ) {
+                                let current = terminal.human_input_snapshot();
+                                if current.seq == before_read.seq
+                                    && terminal.key_seq() == key_seq
+                                    && is_human_input_quiet(
+                                        current,
+                                        Instant::now(),
+                                        config.typing_quiet_window,
+                                    )
+                                {
+                                    break (before_read, None, Some(matched), None);
+                                }
+                            }
+                        }
+                        if terminal.key_seq() == key_seq {
+                            if let Some((owned_written, _)) =
+                                turn_state.unsubmitted_paste_at_key_seq(key_seq)
+                            {
+                                let is_placeholder = profile
+                                    .strategy
+                                    .is_sole_paste_placeholder(&full_screen, &non_dim)
+                                    || profile
+                                        .strategy
+                                        .has_collapsed_paste_marker(&full_screen, &non_dim);
+                                let holds_paste = profile
+                                    .strategy
+                                    .composer_holds_paste(&full_screen, &owned_written);
+                                if is_placeholder || holds_paste {
+                                    let current = terminal.human_input_snapshot();
+                                    if current.seq == before_read.seq
+                                        && terminal.key_seq() == key_seq
+                                        && is_human_input_quiet(
+                                            current,
+                                            Instant::now(),
+                                            config.typing_quiet_window,
+                                        )
+                                    {
+                                        if let Some(owned_written) =
+                                            turn_state.match_unsubmitted_placeholder(key_seq)
+                                        {
+                                            let lines = if is_placeholder {
+                                                1
+                                            } else {
+                                                owned_written.lines().count().max(1)
+                                            };
+                                            break (
+                                                before_read,
+                                                None,
+                                                None,
+                                                Some((owned_written, lines, key_seq)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        saw_typing_or_draft = true;
+                        let notice = format!("bus message waiting: {reason}");
+                        terminal.set_waiting_delivery_notice(Some(notice));
+                        if !logged_waiting {
+                            tracing::warn!(
+                                target: "nexus::daemon::headed_delivery",
+                                reason = %reason,
+                                "holding bus message delivery: composer draft cannot be read with certainty; bus message is waiting"
+                            );
+                            logged_waiting = true;
+                        }
+                        last_uncertain_reason = Some(reason);
+                    }
+                }
+            }
+
+            if Instant::now() >= ready_deadline {
+                if let Some(reason) = last_uncertain_reason {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                        "{} composer draft cannot be read with certainty ({reason}); \
+                         holding delivery without clearing or submitting",
+                        profile.label
+                    )));
+                }
+                if !saw_prompt {
+                    if !input.is_alive() {
+                        return Err(format!(
+                            "{} exited before its input prompt rendered",
+                            profile.label
+                        ));
+                    }
+                    terminal.set_waiting_delivery_notice(Some(
+                        "bus message waiting: harness input prompt not ready yet".into(),
+                    ));
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                        "{} input prompt never rendered within {}s",
+                        profile.label,
+                        config.prompt_ready_timeout.as_secs()
+                    )));
+                }
+                return Err("native turn is already open".into());
+            }
+            tokio::time::sleep(config.poll_interval).await;
+        };
+
+        if let Some((owned_written, _lines, paste_key_seq)) = unsubmitted_match {
+            if interrupted_cleanup_passes >= 8 {
+                return Err(nexus_pty::headed_pre_entry_deferred_error(
+                    "unsubmitted paste cleanup exceeded bounded passes; holding delivery",
+                ));
+            }
+            interrupted_cleanup_passes += 1;
+            clear_headed_raw_composer_tracked(
+                terminal,
+                turn_state,
+                profile,
+                &owned_written,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config.poll_interval,
+                None,
+            )
+            .await
+            .map_err(nexus_pty::headed_pre_entry_deferred_error)?;
+            let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+            if profile.strategy.inspect_composer_draft(&full, &filtered)
+                != nexus_pty::ComposerDraftState::Empty
+            {
                 return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                    "{} composer draft cannot be read with certainty ({reason}); \
-                     holding delivery without clearing or submitting",
+                    "{} could not verify empty composer after clearing unsubmitted paste",
                     profile.label
                 )));
             }
-            if !saw_prompt {
-                if !input.is_alive() {
-                    return Err(format!(
-                        "{} exited before its input prompt rendered",
-                        profile.label
-                    ));
-                }
-                terminal.set_waiting_delivery_notice(Some(
-                    "bus message waiting: harness input prompt not ready yet".into(),
-                ));
-                return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                    "{} input prompt never rendered within {}s",
-                    profile.label,
-                    config.prompt_ready_timeout.as_secs()
-                )));
-            }
-            return Err("native turn is already open".into());
+            turn_state
+                .retire_unsubmitted_paste_if_painted_and_matches(&owned_written, paste_key_seq);
+            continue;
         }
-        tokio::time::sleep(config.poll_interval).await;
+        let Some(matched) = interrupted_match else {
+            break (before_read_input, saved_draft);
+        };
+        if interrupted_cleanup_passes >= 8 {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                "interrupted prompt cleanup exceeded bounded passes; holding delivery",
+            ));
+        }
+        interrupted_cleanup_passes += 1;
+        let clear_hint = saved_draft.as_deref().unwrap_or("[Pasted text]");
+        if let (InterruptedMatchTarget::BusRecovery(id), Some(active_id)) =
+            (matched.target, raw_active_redelivery_obligation())
+        {
+            if id == active_id {
+                let on_destructive = || turn_state.mark_redeliver_clear_attempted(id);
+                clear_headed_raw_composer_tracked(
+                    terminal,
+                    turn_state,
+                    profile,
+                    clear_hint,
+                    before_read_input.seq,
+                    before_read_input.mux_viewer_seq,
+                    config.poll_interval,
+                    Some(&on_destructive),
+                )
+                .await
+                .map_err(nexus_pty::headed_pre_entry_deferred_error)?;
+                turn_state.mark_redeliver_composer_cleared(id);
+                continue;
+            }
+        }
+        match matched.origin {
+            DeliveredPromptOrigin::Operator => {
+                let InterruptedMatchTarget::Tracked(tracked_id) = matched.target else {
+                    continue;
+                };
+                let Some(op_plan) = OperatorInterruptPlan::claim(
+                    turn_state,
+                    tracked_id,
+                    "prompt interrupted before reply",
+                ) else {
+                    continue;
+                };
+                let on_destructive = || op_plan.mark_write_attempted();
+                clear_headed_raw_composer_tracked(
+                    terminal,
+                    turn_state,
+                    profile,
+                    clear_hint,
+                    before_read_input.seq,
+                    before_read_input.mux_viewer_seq,
+                    config.poll_interval,
+                    Some(&on_destructive),
+                )
+                .await?;
+                op_plan.finish().await;
+            }
+            DeliveredPromptOrigin::Bus => {
+                let Some(mut plan) = turn_state.begin_redeliver_interrupted_bus(matched.target)
+                else {
+                    continue;
+                };
+                let on_destructive = || plan.mark_clear_attempted();
+                if let Err(err) = clear_headed_raw_composer_tracked(
+                    terminal,
+                    turn_state,
+                    profile,
+                    clear_hint,
+                    before_read_input.seq,
+                    before_read_input.mux_viewer_seq,
+                    config.poll_interval,
+                    Some(&on_destructive),
+                )
+                .await
+                {
+                    let err = if nexus_pty::parse_headed_pre_entry_deferred(&err).is_some() {
+                        err
+                    } else {
+                        nexus_pty::headed_pre_entry_deferred_error(err)
+                    };
+                    plan.abort(&err);
+                    return Err(err);
+                }
+                plan.mark_composer_cleared();
+                execute_raw_redeliver_bus_plan(
+                    input,
+                    terminal,
+                    turn_state,
+                    profile,
+                    plan,
+                    native_queue,
+                    config,
+                    timing,
+                )
+                .await?;
+            }
+        }
     };
 
     if !turn_state.is_current() {
@@ -994,8 +1824,12 @@ async fn write_headed_raw_prompt_with_recovery(
     }
 
     let saved_draft = saved_draft.or(recovered_draft);
+    let redeliver_probe = raw_redelivery_receipt_probe();
     let observed_submission = turn_state.submission_snapshot();
     let input_received = || {
+        if let Some(probe) = &redeliver_probe {
+            return probe();
+        }
         bus.map_or_else(
             || turn_state.submission_snapshot() > observed_submission,
             |context| context.was_accepted(),
@@ -1015,12 +1849,13 @@ async fn write_headed_raw_prompt_with_recovery(
     };
     let written_text = nexus_pty::bracketed_paste_text(&raw_payload);
     let paste = bracketed_paste(&raw_payload);
+    let mut staged_paste_key_seq: Option<u64> = None;
     let staged_paste = with_raw_composer_owner_fenced(
         terminal,
         turn_state,
         before_read_input.seq,
         before_read_input.mux_viewer_seq,
-        || {
+        |paste_key_seq| {
             if bus.is_some() {
                 let current = terminal.paste_view(profile.strategy);
                 if !empty_before_paste
@@ -1036,18 +1871,39 @@ async fn write_headed_raw_prompt_with_recovery(
                     ));
                 }
             }
+            if redeliver_probe.is_some() {
+                let human_seq = terminal.human_seq_probe();
+                let expected_seq = before_read_input.seq;
+                turn_state.paste_awaits_enter(
+                    &written_text,
+                    Arc::new(move || human_seq() != expected_seq),
+                );
+            }
+            turn_state.record_unsubmitted_paste(&written_text, paste_key_seq, true);
+            staged_paste_key_seq = Some(paste_key_seq);
             Ok(terminal.begin_automated_delivery_write(&paste, before_read_input.mux_viewer_seq))
         },
     );
     let write_result = match staged_paste {
         Some(Ok(pending)) => match pending.wait().await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                mark_raw_redelivery_paste_written();
+                Ok(())
+            }
             Err(
                 err @ (PtyError::HumanInputInterrupted { .. } | PtyError::FencedWriteRejected(_)),
-            ) => Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                "composer ownership changed before bus paste ({err})"
-            ))),
-            Err(err) => Err(err.to_string()),
+            ) => {
+                if let Some(seq) = staged_paste_key_seq {
+                    turn_state.retire_unsubmitted_paste_pre_entry_rejected(&written_text, seq);
+                }
+                Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                    "composer ownership changed before bus paste ({err})"
+                )))
+            }
+            Err(err) => {
+                mark_raw_redelivery_paste_written();
+                Err(err.to_string())
+            }
         },
         Some(Err(err)) => Err(err),
         None => {
@@ -1103,6 +1959,20 @@ async fn write_headed_raw_prompt_with_recovery(
             }
             return Err(error);
         }
+        let settle_deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+            if profile.strategy.inspect_composer_draft(&full, &filtered)
+                == nexus_pty::ComposerDraftState::Empty
+            {
+                turn_state.retire_unsubmitted_paste_on_accepted(&written_text);
+                break;
+            }
+            if Instant::now() >= settle_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if let Some(draft) = saved_draft {
             restore_saved_draft_safely(
                 terminal,
@@ -1126,13 +1996,20 @@ async fn write_headed_raw_prompt_with_recovery(
             terminal.save_draft_for_operator(draft);
         }
     };
+    let first_enter_recorded = AtomicBool::new(false);
     let send_enter = || async {
         let pending = with_raw_composer_owner_fenced(
             terminal,
             turn_state,
             before_read_input.seq,
             before_read_input.mux_viewer_seq,
-            || terminal.begin_automated_delivery_write(b"\r", before_read_input.mux_viewer_seq),
+            |_| {
+                if redeliver_probe.is_some() && !first_enter_recorded.swap(true, Ordering::SeqCst) {
+                    turn_state.enter_pressed(&written_text);
+                    mark_raw_redelivery_enter_attempted();
+                }
+                terminal.begin_automated_delivery_write(b"\r", before_read_input.mux_viewer_seq)
+            },
         )
         .ok_or_else(|| "composer ownership changed after bus paste".to_string())?;
         pending.wait().await.map_err(|e| e.to_string())
@@ -1153,6 +2030,7 @@ async fn write_headed_raw_prompt_with_recovery(
             .strategy
             .contains_pasted_draft(&terminal.contents(), &first_needle, &last_needle)
         {
+            turn_state.mark_unsubmitted_paste_painted(&written_text, terminal.key_seq());
             draft_seen = true;
             break;
         }
@@ -1203,6 +2081,19 @@ async fn write_headed_raw_prompt_with_recovery(
                         config,
                     )
                     .await;
+                } else {
+                    clear_unaccepted_raw_submit(
+                        terminal,
+                        turn_state,
+                        profile,
+                        &written_text,
+                        &first_needle,
+                        &last_needle,
+                        before_read_input.seq,
+                        before_read_input.mux_viewer_seq,
+                        config.poll_interval,
+                    )
+                    .await;
                 }
                 return Err(enter_err);
             }
@@ -1233,7 +2124,22 @@ async fn write_headed_raw_prompt_with_recovery(
                 }
                 if last_enter.elapsed() >= config.submit_retry {
                     if let Err(error) = send_enter().await {
-                        remember_displaced_draft();
+                        if let Some(draft) = saved_draft.as_deref() {
+                            terminal.save_draft_for_operator(draft);
+                        } else {
+                            clear_unaccepted_raw_submit(
+                                terminal,
+                                turn_state,
+                                profile,
+                                &written_text,
+                                &first_needle,
+                                &last_needle,
+                                before_read_input.seq,
+                                before_read_input.mux_viewer_seq,
+                                config.poll_interval,
+                            )
+                            .await;
+                        }
                         return Err(error);
                     }
                     last_enter = Instant::now();
@@ -1257,6 +2163,19 @@ async fn write_headed_raw_prompt_with_recovery(
                 config,
             )
             .await;
+        } else {
+            clear_unaccepted_raw_submit(
+                terminal,
+                turn_state,
+                profile,
+                &written_text,
+                &first_needle,
+                &last_needle,
+                before_read_input.seq,
+                before_read_input.mux_viewer_seq,
+                config.poll_interval,
+            )
+            .await;
         }
         return Err(format!(
             "{} did not accept the submitted turn within {}s; draft remains visible",
@@ -1267,6 +2186,20 @@ async fn write_headed_raw_prompt_with_recovery(
 
     // Gap 3 + Gap 4: strictly require verified `Empty` composer before restoring saved draft;
     // never overwrite newly typed human text, and surface an explicit notice if skipped.
+    let settle_deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        if profile.strategy.inspect_composer_draft(&full, &filtered)
+            == nexus_pty::ComposerDraftState::Empty
+        {
+            turn_state.retire_unsubmitted_paste_on_accepted(&written_text);
+            break;
+        }
+        if Instant::now() >= settle_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     if let Some(draft) = saved_draft {
         restore_saved_draft_safely(
             terminal,
@@ -1335,6 +2268,9 @@ async fn submit_owned_bus_paste(
         }
         match frame() {
             Some((current, initial_ready)) => {
+                if observed_paste.is_none() {
+                    turn_state.mark_unsubmitted_paste_painted(written, terminal.key_seq());
+                }
                 if observed_paste
                     .as_ref()
                     .is_some_and(|earlier| *earlier != current)
@@ -1371,7 +2307,7 @@ async fn submit_owned_bus_paste(
             turn_state,
             human_sequence,
             expected_mux_viewer_seq,
-            || -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
+            |_| -> Result<Option<nexus_pty::PendingAutomatedWrite>, String> {
                 if context.was_accepted() {
                     return Err("native receipt appeared before owned Enter".into());
                 }
@@ -1509,7 +2445,7 @@ async fn recover_owned_bus_paste(
         turn_state,
         human_sequence,
         expected_mux_viewer_seq,
-        || {
+        |_| {
             if context.was_accepted() {
                 return WriteResult::NotNeeded;
             }
@@ -1591,6 +2527,53 @@ async fn recover_owned_bus_paste(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn clear_unaccepted_raw_submit(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    written_bus: &str,
+    first_needle: &str,
+    last_needle: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    poll_interval: Duration,
+) {
+    if turn_state.is_current()
+        && terminal.human_input_snapshot().seq == expected_human_seq
+        && terminal.human_input_snapshot().mux_viewer_seq == expected_mux_viewer_seq
+    {
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        let visible_paste = profile
+            .strategy
+            .composer_ink_for_paste(&full, &filtered, written_bus)
+            == nexus_pty::ComposerInk::Ink
+            || profile
+                .strategy
+                .contains_pasted_draft(&full, first_needle, last_needle);
+        if visible_paste {
+            turn_state.mark_unsubmitted_paste_painted(written_bus, terminal.key_seq());
+            let _ = clear_headed_raw_composer(
+                terminal,
+                turn_state,
+                profile,
+                written_bus,
+                expected_human_seq,
+                expected_mux_viewer_seq,
+                poll_interval,
+            )
+            .await;
+        }
+        let (full, filtered) = terminal.draft_panes_for(profile.strategy);
+        if profile.strategy.inspect_composer_draft(&full, &filtered)
+            == nexus_pty::ComposerDraftState::Empty
+        {
+            turn_state
+                .retire_unsubmitted_paste_if_painted_and_matches(written_bus, terminal.key_seq());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn recover_draft_after_unaccepted_submit(
     terminal: &ScreenModelBackend,
     turn_state: &dyn HeadedTurnState,
@@ -1603,26 +2586,18 @@ async fn recover_draft_after_unaccepted_submit(
     expected_mux_viewer_seq: u64,
     config: HeadedDeliveryConfig,
 ) {
-    if turn_state.is_current()
-        && terminal.human_input_snapshot().seq == expected_human_seq
-        && terminal.human_input_snapshot().mux_viewer_seq == expected_mux_viewer_seq
-    {
-        if profile
-            .strategy
-            .contains_pasted_draft(&terminal.contents(), first_needle, last_needle)
-        {
-            let _ = clear_headed_raw_composer(
-                terminal,
-                turn_state,
-                profile,
-                written_bus,
-                expected_human_seq,
-                expected_mux_viewer_seq,
-                config.poll_interval,
-            )
-            .await;
-        }
-    }
+    clear_unaccepted_raw_submit(
+        terminal,
+        turn_state,
+        profile,
+        written_bus,
+        first_needle,
+        last_needle,
+        expected_human_seq,
+        expected_mux_viewer_seq,
+        config.poll_interval,
+    )
+    .await;
     restore_saved_draft_safely(
         terminal,
         turn_state,
@@ -1663,7 +2638,7 @@ async fn restore_saved_draft_safely(
                 turn_state,
                 expected_human_seq,
                 expected_mux_viewer_seq,
-                || terminal.begin_automated_delivery_write(&paste, expected_mux_viewer_seq),
+                |_| terminal.begin_automated_delivery_write(&paste, expected_mux_viewer_seq),
             ) {
                 if pending.wait().await.is_ok() {
                     terminal.set_waiting_delivery_notice(None);
@@ -1715,10 +2690,14 @@ fn with_raw_composer_owner_fenced<T>(
     turn_state: &dyn HeadedTurnState,
     expected_seq: u64,
     expected_mux_viewer_seq: u64,
-    action: impl FnOnce() -> T,
+    action: impl FnOnce(u64) -> T,
 ) -> Option<T> {
     let _owner = acquire_raw_write_lane(terminal, turn_state)?;
-    terminal.with_input_generation_and_mux_seq(expected_seq, expected_mux_viewer_seq, action)
+    terminal.with_input_generation_and_mux_seq_with_key_seq(
+        expected_seq,
+        expected_mux_viewer_seq,
+        action,
+    )
 }
 
 async fn clear_headed_raw_composer(
@@ -1730,18 +2709,59 @@ async fn clear_headed_raw_composer(
     expected_mux_viewer_seq: u64,
     poll_interval: Duration,
 ) -> Result<(), String> {
-    let max_steps = (draft.lines().count().max(1) * 3).max(6);
-    let clear_deadline = Instant::now() + Duration::from_secs(2);
+    clear_headed_raw_composer_tracked(
+        terminal,
+        turn_state,
+        profile,
+        draft,
+        expected_human_seq,
+        expected_mux_viewer_seq,
+        poll_interval,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn clear_headed_raw_composer_tracked(
+    terminal: &ScreenModelBackend,
+    turn_state: &dyn HeadedTurnState,
+    profile: HeadedComposerProfile,
+    draft: &str,
+    expected_human_seq: u64,
+    expected_mux_viewer_seq: u64,
+    poll_interval: Duration,
+    on_destructive_write: Option<&(dyn Fn() + Sync)>,
+) -> Result<(), String> {
+    let lines = draft.lines().count().max(1);
+    let max_steps = (lines * 4).max(12);
+    let mut stall_deadline = Instant::now() + Duration::from_secs(2);
+    let hard_deadline = Instant::now()
+        + Duration::from_secs(15)
+            .max(Duration::from_millis((lines as u64).saturating_mul(500)))
+            .min(Duration::from_secs(30));
+    let raw_progress_metrics = || {
+        let (full, _) = terminal.draft_panes_for(profile.strategy);
+        profile.strategy.composer_content_metrics(&full)
+    };
+    let mut best_metrics = raw_progress_metrics();
     let lost_owner = || {
         nexus_pty::headed_pre_entry_deferred_error("composer ownership changed before bus paste")
     };
-    let write_key = |key: &'static [u8]| async {
+    let write_key = |key: &'static [u8]| async move {
         let pending = with_raw_composer_owner_fenced(
             terminal,
             turn_state,
             expected_human_seq,
             expected_mux_viewer_seq,
-            || terminal.begin_automated_delivery_write(key, expected_mux_viewer_seq),
+            |_| {
+                if key != [0x01] {
+                    if let Some(cb) = on_destructive_write {
+                        cb();
+                    }
+                }
+                terminal.begin_automated_delivery_write(key, expected_mux_viewer_seq)
+            },
         )
         .ok_or_else(lost_owner)?;
         pending.wait().await.map_err(|err| match err {
@@ -1771,7 +2791,17 @@ async fn clear_headed_raw_composer(
         }
         write_key(&[0x15]).await?;
         write_key(&[0x7f]).await?;
-        if Instant::now() >= clear_deadline {
+        if let Some((cur_lines, cur_chars)) = raw_progress_metrics() {
+            let shrunk = best_metrics.is_none_or(|(prev_lines, prev_chars)| {
+                cur_lines < prev_lines || cur_chars < prev_chars
+            });
+            if shrunk {
+                best_metrics = Some((cur_lines, cur_chars));
+                stall_deadline = Instant::now() + Duration::from_secs(2);
+            }
+        }
+        let now = Instant::now();
+        if now >= stall_deadline || now >= hard_deadline {
             break;
         }
         tokio::time::sleep(poll_interval).await;
@@ -2038,7 +3068,11 @@ impl HarnessInput for ClaudeRawPtyInput {
     async fn interrupt_active_turn(&self) -> Result<(), String> {
         // Send Escape (0x1b) rather than raw Ctrl+C (0x03) so interrupting an active Claude turn
         // never arms or triggers Claude Code's "Press Ctrl-C again to exit" path (T-219).
-        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await
+        let pre_write_key_seq =
+            fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await?;
+        self.completion
+            .mark_interrupted_on_stop(Some(pre_write_key_seq));
+        Ok(())
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -2148,21 +3182,23 @@ fn fenced_interrupt_key(
 async fn fenced_interrupt_key_async(
     terminal: &ScreenModelBackend,
     owner: &dyn HeadedTurnState,
-) -> Result<(), String> {
-    let pending = {
+) -> Result<u64, String> {
+    let (pending, pre_write_key_seq) = {
         let _lane = owner.raw_write_lane().lock().unwrap();
         let _keys = terminal.lock_key_fence();
         if !owner.is_current() {
             return Err("native binding was replaced".into());
         }
         let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
+        let pre_write_key_seq = terminal.key_seq();
         terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
-        terminal.begin_automated_delivery_write(&[0x1b], expected_mux_viewer_seq)
+        let pending = terminal.begin_automated_delivery_write(&[0x1b], expected_mux_viewer_seq);
+        (pending, pre_write_key_seq)
     };
     pending.wait().await.map_err(|e| e.to_string())?;
     super::app::stop_observation::record_interrupt_write();
     terminal.quiet_daemon_keys_for(INTERRUPT_KEY_GAP);
-    Ok(())
+    Ok(pre_write_key_seq)
 }
 
 /// Enqueue Ctrl+B under the raw write lane and key fence while the binding is current and
@@ -2188,7 +3224,9 @@ async fn fenced_background_task_key(
 }
 
 /// No daemon key follows the interrupt key sooner than this.
-const INTERRUPT_KEY_GAP: Duration = Duration::from_millis(120);
+pub(crate) const INTERRUPT_KEY_GAP: Duration = Duration::from_millis(120);
+/// Post-Stop grace while awaiting native `.jsonl` acceptance for an in-flight operator prompt.
+const STOP_INTERRUPT_ACCEPTANCE_GRACE: Duration = Duration::from_millis(450);
 
 /// Wait out the gap after an interrupt key before a daemon key ([`INTERRUPT_KEY_GAP`]).
 async fn wait_daemon_keys_quiet(terminal: &ScreenModelBackend) {
@@ -2687,6 +3725,7 @@ impl ClaudeNativeHarness {
                             .map(|attempt| attempt.requeue);
                         tokio::spawn(finish_held_claude_operator_prompt(
                             delivery,
+                            self.completion.clone(),
                             accepted,
                             observer.clone(),
                             requeue,
@@ -2714,18 +3753,48 @@ impl ClaudeNativeHarness {
                     tokio::time::sleep(OPERATOR_QUESTION_RECHECK).await;
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    drop(lane);
+                    if operator && self.completion.is_pending_interrupted(accepted.id) {
+                        let wait = report_by
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(30));
+                        match accepted
+                            .wait_operator_accepted(wait, STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                            .await
+                        {
+                            Ok(crate::daemon::interrupted_prompt::OperatorAcceptance::Accepted) => {
+                                return Ok(ObservedAdmission::Submitted);
+                            }
+                            Ok(
+                                crate::daemon::interrupted_prompt::OperatorAcceptance::Interrupted,
+                            ) => {
+                                return self.settle_interrupted_operator_submission(accepted).await;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    return Err(error);
+                }
             };
             write.written();
+            accepted.mark_delivered_to_tui(
+                admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
+            );
             // The lane is held through the receipt (hook, transcript or native queue row).
             drop(lane);
+            use crate::daemon::interrupted_prompt::{
+                try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
+            };
             use nexus_contracts::OperatorPromptAdmission as Admission;
             return match (admission, kind) {
                 (Admission::NativeQueued, ObservedInput::Operator) => {
-                    match retain_claude_operator(accepted, observer.clone())? {
-                        Admission::NativeQueued => Ok(ObservedAdmission::Retained),
-                        Admission::Submitted => Ok(ObservedAdmission::Submitted),
-                        Admission::Written => Ok(ObservedAdmission::Written),
+                    match try_retain_operator_queued(accepted, observer.clone())? {
+                        OperatorQueueRetain::Retained => Ok(ObservedAdmission::Retained),
+                        OperatorQueueRetain::Accepted => Ok(ObservedAdmission::Submitted),
+                        OperatorQueueRetain::Interrupted(accepted) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
                     }
                 }
                 (Admission::NativeQueued, _) => {
@@ -2735,18 +3804,29 @@ impl ClaudeNativeHarness {
                 }
                 (Admission::Submitted, ObservedInput::Operator) => {
                     // The receipt is bound; let its acceptance callback finish, but never past
-                    // the report deadline: then the prompt is reported natively queued and its
-                    // bound receipt still delivers it (never settled uncertain meanwhile).
+                    // the report deadline (or past Stop + grace): then either settle immediately
+                    // as interrupted or report natively queued if the wait itself timed out.
                     let wait = report_by
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_secs(30));
-                    if accepted.wait_accepted(wait).await.is_ok() {
-                        return Ok(ObservedAdmission::Submitted);
+                    match accepted
+                        .wait_operator_accepted(wait, STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                        .await
+                    {
+                        Ok(OperatorAcceptance::Accepted) => {
+                            return Ok(ObservedAdmission::Submitted);
+                        }
+                        Ok(OperatorAcceptance::Interrupted) => {
+                            return self.settle_interrupted_operator_submission(accepted).await;
+                        }
+                        Err(_) => {}
                     }
-                    match retain_claude_operator(accepted, observer.clone()) {
-                        Ok(Admission::NativeQueued) => Ok(ObservedAdmission::Retained),
-                        Ok(Admission::Written) => Ok(ObservedAdmission::Written),
-                        Ok(Admission::Submitted) => Ok(ObservedAdmission::Submitted),
+                    match try_retain_operator_queued(accepted, observer.clone()) {
+                        Ok(OperatorQueueRetain::Retained) => Ok(ObservedAdmission::Retained),
+                        Ok(OperatorQueueRetain::Accepted) => Ok(ObservedAdmission::Submitted),
+                        Ok(OperatorQueueRetain::Interrupted(accepted)) => {
+                            self.settle_interrupted_operator_submission(accepted).await
+                        }
                         Err(error) => Err(nexus_pty::headed_delivery_uncertain_error(error)),
                     }
                 }
@@ -2796,6 +3876,9 @@ impl ClaudeNativeHarness {
             HeldDelivery::Finished(admission) => {
                 let admission = admission?;
                 write.written();
+                accepted.mark_delivered_to_tui(
+                    admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
+                );
                 settle_claude_bus_admission(admission, accepted).await.map(
                     |settled| match settled {
                         None => ObservedAdmission::Submitted,
@@ -2808,6 +3891,9 @@ impl ClaudeNativeHarness {
                 Ok(ObservedAdmission::Queued(parked.keep_until_dropped(
                     Box::pin(async move {
                         let admission = delivery.finish().await?;
+                        accepted.mark_delivered_to_tui(
+                            admission == nexus_contracts::OperatorPromptAdmission::NativeQueued,
+                        );
                         match settle_claude_bus_admission(admission, accepted).await? {
                             None => Ok(()),
                             Some(settlement) => settlement.await,
@@ -2817,30 +3903,86 @@ impl ClaudeNativeHarness {
             }
         }
     }
-}
 
-/// Settle a retained operator receipt privately if its binding or queue entry disappears.
-fn watch_operator_receipt(
-    settlement: nexus_contracts::NativeQueueSettlement,
-    observer: Arc<dyn TurnAcceptanceObserver>,
-) {
-    tokio::spawn(async move {
-        if let Err(reason) = settlement.await {
-            observer.delivery_unknown(&reason).await;
+    async fn settle_interrupted_operator_submission(
+        &self,
+        accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
+    ) -> Result<ObservedAdmission, String> {
+        let composer_cleared = if let Some(terminal) = self.input.operator_prompt_screen() {
+            if let Ok(_lane) = tokio::time::timeout(
+                Duration::from_millis(250),
+                self.completion.lock_operator_input(),
+            )
+            .await
+            {
+                headed_delivery::clear_interrupted_operator_if_visible(
+                    &headed_delivery::DeliveryTarget {
+                        input: self.input.as_ref(),
+                        terminal,
+                        owner: self.completion.as_ref(),
+                        strategy: ClaudeRawPtyInput::COMPOSER_PROFILE.strategy,
+                        append_trailing_newline: ClaudeRawPtyInput::COMPOSER_PROFILE
+                            .append_trailing_newline,
+                        label: ClaudeRawPtyInput::COMPOSER_PROFILE.label,
+                        yields_to_operator: false,
+                    },
+                    accepted.id,
+                    headed_delivery::DeliveryTiming {
+                        paste_settle: ClaudeRawPtyInput::COMPOSER_PROFILE.paste_settle,
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Some(handle) =
+            accepted.settle_in_flight_interrupted("prompt interrupted before reply", composer_cleared)
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
-    });
-}
-
-fn retain_claude_operator(
-    accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
-    observer: Arc<dyn TurnAcceptanceObserver>,
-) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
-    let settlement = accepted.queued_settlement();
-    let admission = accepted.retain_after_queue_admission()?;
-    if admission == nexus_contracts::OperatorPromptAdmission::NativeQueued {
-        watch_operator_receipt(settlement, observer);
+        Err("prompt interrupted before reply".into())
     }
-    Ok(admission)
+
+    #[inline(never)]
+    async fn interrupt_active_turn_inner(&self) -> Result<(), String> {
+        // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
+        // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
+        // safe: Escape is one key, written under the raw write lane and key fence, so it never
+        // lands between a delivery's check and its own key. A held delivery is waiting (behind a
+        // question, the operator's typing, an unreadable composer), not writing; it re-reads the
+        // composer before every key, and the operator asked for exactly this interrupt (Escape
+        // into a permission dialog cancels it, as their own Escape would). Only a model switch in
+        // progress needs the lane (its /model keys and confirmation); then Stop is refused, its
+        // repeat cooldown given back, so it can be pressed again at once. After Escape no daemon
+        // key follows within `INTERRUPT_KEY_GAP` (see `fenced_interrupt_key`).
+        let lane = self.completion.try_lock_operator_input();
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        let queued_model_first = self.completion.can_interrupt_before_queued_model();
+        // Stop never starts or awaits a queued model command before its interrupt. Refuse a
+        // staged/confirming switch at once, retaining the existing exact native-key fences.
+        let canceled_unwritten = !queued_model_first
+            && lane.is_some()
+            && self.completion.retire_unwritten_model_for_stop();
+        if !queued_model_first && !canceled_unwritten && !self.completion.model_switch_quiet() {
+            return Err(nexus_pty::headed_pre_entry_deferred_error(
+                INTERRUPT_LANE_BUSY,
+            ));
+        }
+        // Stop writes its Escape and nothing else: it never presses Enter. Queued input of ours
+        // that Escape may move back into the composer stays there for the operator (their Stop
+        // was deliberate); the orphan sweep never settles an input whose text shows there.
+        self.input.interrupt_active_turn().await?;
+        self.completion.mark_interrupted_on_stop(None);
+        tokio::time::sleep(INTERRUPT_KEY_GAP).await;
+        drop(lane);
+        Ok(())
+    }
 }
 
 fn retain_agy_operator(
@@ -2850,7 +3992,7 @@ fn retain_agy_operator(
     let settlement = accepted.queued_settlement();
     let retained = accepted.retain_after_queue_admission();
     if retained {
-        watch_operator_receipt(settlement, observer);
+        crate::daemon::interrupted_prompt::watch_operator_receipt(settlement, observer);
     }
     retained
 }
@@ -2860,24 +4002,55 @@ fn retain_agy_operator(
 /// pending when it ended with nothing submitted, and keep it bound when the outcome is unknown.
 async fn finish_held_claude_operator_prompt(
     delivery: BackgroundDelivery<nexus_contracts::OperatorPromptAdmission>,
+    completion: Arc<ClaudeTurnCompletion>,
     accepted: crate::daemon::claude_native_forwarder::ClaudeAcceptedInputRegistration,
     observer: Arc<dyn TurnAcceptanceObserver>,
     requeue: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
     marked: Instant,
 ) {
+    use crate::daemon::interrupted_prompt::{
+        try_retain_operator_queued, OperatorAcceptance, OperatorQueueRetain,
+    };
     use nexus_contracts::OperatorPromptAdmission as Admission;
     match delivery.finish().await {
         Ok(Admission::NativeQueued) => {
-            if let Err(error) = retain_claude_operator(accepted, observer.clone()) {
-                observer.delivery_unknown(&error).await;
+            accepted.mark_delivered_to_tui(true);
+            match try_retain_operator_queued(accepted, observer.clone()) {
+                Ok(OperatorQueueRetain::Retained | OperatorQueueRetain::Accepted) => {}
+                Ok(OperatorQueueRetain::Interrupted(accepted)) => {
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                }
+                Err(error) => {
+                    observer.delivery_unknown(&error).await;
+                }
             }
         }
         Ok(Admission::Submitted) => {
-            if let Err(error) = accepted.wait_accepted(Duration::from_secs(30)).await {
-                observer.delivery_unknown(&error).await;
+            accepted.mark_delivered_to_tui(false);
+            match accepted
+                .wait_operator_accepted(Duration::from_secs(30), STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                .await
+            {
+                Ok(OperatorAcceptance::Accepted) => {}
+                Ok(OperatorAcceptance::Interrupted) => {
+                    if let Some(handle) = accepted
+                        .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                    }
+                }
+                Err(error) => {
+                    observer.delivery_unknown(&error).await;
+                }
             }
         }
-        Ok(Admission::Written) => {}
+        Ok(Admission::Written) => {
+            accepted.mark_delivered_to_tui(false);
+        }
         Err(error) if operator_prompt_not_written(&error) => {
             // Nothing staged: its write mark must not keep `/model` waiting.
             accepted.abandon_prompt_write(marked);
@@ -2889,6 +4062,23 @@ async fn finish_held_claude_operator_prompt(
             drop(accepted);
         }
         Err(error) => {
+            if completion.is_pending_interrupted(accepted.id) {
+                match accepted
+                    .wait_operator_accepted(Duration::from_secs(30), STOP_INTERRUPT_ACCEPTANCE_GRACE)
+                    .await
+                {
+                    Ok(OperatorAcceptance::Accepted) => return,
+                    Ok(OperatorAcceptance::Interrupted) => {
+                        if let Some(handle) = accepted
+                            .settle_in_flight_interrupted("prompt interrupted before reply", false)
+                        {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                        }
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
             observer.delivery_unknown(&error).await;
         }
     }
@@ -2981,6 +4171,7 @@ async fn run_held_delivery<T: Send + 'static>(
         headed_delivery::DeliveryScope {
             prewrite_deadline: prewrite,
             held: Some(Arc::new(held_tx)),
+            ..Default::default()
         },
         delivery,
     );
@@ -3076,6 +4267,7 @@ impl HarnessInput for ClaudeNativeHarness {
         let write = self.completion.mark_prompt_write();
         self.input.send_bus_turn(text, &context).await?;
         write.written();
+        accepted.mark_delivered_to_tui(false);
         drop(lane);
         // Delivered on Claude's own receipt for this input (its UserPromptSubmit hook or
         // transcript record), never on turn completion: a long turn is not a failed delivery.
@@ -3319,6 +4511,7 @@ impl HarnessInput for ClaudeNativeHarness {
         let write = self.completion.mark_prompt_write();
         self.input.send_turn(text).await?;
         write.written();
+        accepted.mark_delivered_to_tui(false);
         drop(lane);
         accepted.wait(Duration::from_secs(600)).await
     }
@@ -3363,35 +4556,7 @@ impl HarnessInput for ClaudeNativeHarness {
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
-        // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
-        // safe: Escape is one key, written under the raw write lane and key fence, so it never
-        // lands between a delivery's check and its own key. A held delivery is waiting (behind a
-        // question, the operator's typing, an unreadable composer), not writing; it re-reads the
-        // composer before every key, and the operator asked for exactly this interrupt (Escape
-        // into a permission dialog cancels it, as their own Escape would). Only a model switch in
-        // progress needs the lane (its /model keys and confirmation); then Stop is refused, its
-        // repeat cooldown given back, so it can be pressed again at once. After Escape no daemon
-        // key follows within `INTERRUPT_KEY_GAP` (see `fenced_interrupt_key`).
-        let lane = self.completion.try_lock_operator_input();
-        if !self.completion.is_current() {
-            return Err("native binding was replaced".into());
-        }
-        let queued_model_first = self.completion.can_interrupt_before_queued_model();
-        // Stop never starts or awaits a queued model command before its interrupt. Refuse a
-        // staged/confirming switch at once, retaining the existing exact native-key fences.
-        if !queued_model_first && !self.completion.model_switch_quiet() {
-            return Err(nexus_pty::headed_pre_entry_deferred_error(
-                INTERRUPT_LANE_BUSY,
-            ));
-        }
-        // Stop writes its Escape and nothing else: it never presses Enter. Queued input of ours
-        // that Escape may move back into the composer stays there for the operator (their Stop
-        // was deliberate); the orphan sweep never settles an input whose text shows there.
-        self.input.interrupt_active_turn().await?;
-        tokio::time::sleep(INTERRUPT_KEY_GAP).await;
-        drop(lane);
-        Ok(())
+        Box::pin(self.interrupt_active_turn_inner()).await
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -3531,7 +4696,9 @@ impl HarnessInput for AntigravityRawPtyInput {
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), String> {
-        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref()).await
+        fenced_interrupt_key_async(&self.terminal, self.completion.as_ref())
+            .await
+            .map(|_| ())
     }
 
     async fn compact(&self) -> Result<(), String> {
@@ -6203,6 +7370,15 @@ impl PtySupervisor {
                 return false;
             };
             composer_shows_queued_text(&terminal, text)
+        }));
+        let screens = self.terminal_screens.clone();
+        let key_session = session.clone();
+        owner.set_key_seq_probe(Arc::new(move || {
+            screens
+                .lock()
+                .unwrap()
+                .get(&key_session)
+                .map_or(0, |terminal| terminal.key_seq())
         }));
         if let Some(store) = self.runtime_store.clone() {
             let persist_session = session.clone();

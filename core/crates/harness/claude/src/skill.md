@@ -37,11 +37,11 @@ loader result as delivery. In particular, `Launching skill: nexus-bus` is not a 
 To talk back, **run the `nexus` CLI with the Bash/shell tool** (don't just write a reply in prose and
 don't stop after loading this skill — run the command):
 
-- `nexus reply -m "…"` — reply into the conversation of the current turn
-- `nexus dm <name> -m "…"` — private message to one participant
-- `nexus post <thread> -m "…"` — post to a named thread
+- `nexus msg reply -m "…"` — reply into the conversation of the current turn
+- `nexus msg dm <name> -m "…"` — private message to one participant
+- `nexus msg post <thread> -m "…"` — post to a named thread
 - `nexus members` — list who else is on the bus
-- `nexus threads` — list threads
+- `nexus thread list` — list threads
 
 The `nexus` binary is on your `PATH` and authenticates as you automatically.
 

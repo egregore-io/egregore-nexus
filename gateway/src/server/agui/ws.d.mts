@@ -104,6 +104,8 @@ export interface AguiWsDeps {
   /** One gateway-wide poll cadence for the daemon-owned transition projection. */
   commandQueueEventPollMs?: number;
   commandQueueObservationPollMs?: number;
+  commandQueueIdleObservationPollMs?: number;
+  changeBus?: import("../store/changeBus").GatewayChangeBus | null;
   /** Private live native-observer wake source; production wires the shared daemon connector. */
   commandQueueObservationConnector?: import("./daemonPushRelay.mjs").DaemonPushConnector | null;
   commandQueueHub?: CommandQueueHub;
@@ -133,6 +135,11 @@ export class CommandQueueHub {
       string | { name?: string; agentId?: string; expectedSessionId?: string },
     handlers: CommandQueueHubHandlers,
   ): () => void;
+  requestRefresh?(
+    target:
+      string | { name?: string; agentId?: string; expectedSessionId?: string },
+    options?: { turnActive?: boolean },
+  ): void;
 }
 
 export function handleWs(

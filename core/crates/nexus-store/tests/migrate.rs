@@ -703,6 +703,75 @@ async fn in_flight_state_sweeps_use_partial_indexes() {
 }
 
 #[tokio::test]
+async fn command_intents_queue_indexes_apply_idempotently_to_existing_stores() {
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .conn
+        .execute_batch(
+            "DROP INDEX idx_command_intents_kind_created;
+             DROP INDEX idx_command_intent_events_command_seq;",
+        )
+        .await
+        .unwrap();
+    assert!(!object_exists(&store, "index", "idx_command_intents_kind_created").await);
+    assert!(!object_exists(&store, "index", "idx_command_intent_events_command_seq").await);
+
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+
+    assert!(object_exists(&store, "index", "idx_command_intents_kind_created").await);
+    assert!(object_exists(&store, "index", "idx_command_intent_events_command_seq").await);
+
+    let id_path = std::env::temp_dir().join(format!(
+        "nexus-migrate-queue-idx-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let daemon = nexus_store::DaemonStore::open(id_path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(object_exists(daemon.identity(), "index", "idx_command_intents_kind_created").await);
+    assert!(
+        object_exists(
+            daemon.identity(),
+            "index",
+            "idx_command_intent_events_command_seq"
+        )
+        .await
+    );
+    drop(daemon);
+
+    let raw = Store::open(id_path.to_str().unwrap()).await.unwrap();
+    raw.conn
+        .execute_batch(
+            "DROP INDEX idx_command_intents_kind_created;
+             DROP INDEX idx_command_intent_events_command_seq;",
+        )
+        .await
+        .unwrap();
+    drop(raw);
+
+    let reopened = nexus_store::DaemonStore::open(id_path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(object_exists(reopened.identity(), "index", "idx_command_intents_kind_created").await);
+    assert!(
+        object_exists(
+            reopened.identity(),
+            "index",
+            "idx_command_intent_events_command_seq"
+        )
+        .await
+    );
+    drop(reopened);
+    let _ = std::fs::remove_file(&id_path);
+}
+
+#[tokio::test]
 async fn pre_release_upgrade_ladder_is_rejected_without_mutation() {
     let store = Store::open(":memory:").await.unwrap();
     store

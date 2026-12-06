@@ -43,7 +43,7 @@ describe("Gateway hook bridge", () => {
     expect(capabilities).toEqual({
       protocolVersion: 1,
       generation: "sha256:generation",
-      events: ["before_send"],
+      events: ["before_send", "before_auto_reply"],
     });
 
     await expect(

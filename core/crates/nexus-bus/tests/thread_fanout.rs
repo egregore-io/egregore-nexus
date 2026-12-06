@@ -322,6 +322,7 @@ async fn assert_ambiguous_fossil_thread_member_fails_before_fanout(store: Arc<St
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("ambiguous-fossil-send".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -410,6 +411,7 @@ async fn assert_stable_thread_edge_never_alias_hops(store: Arc<Store>) {
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: Some("stable-no-alias-hop".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -482,6 +484,7 @@ async fn split_authority_thread_post_composes_identity_and_transport_edges() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("split-thread-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -563,6 +566,7 @@ async fn split_authority_topic_publish_composes_identity_and_transport_edges() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("split-topic-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -600,6 +604,7 @@ async fn split_authority_reply_reads_transport_with_identity_resolved_separately
             mention: vec![],
             metadata: None,
             idempotency_key: Some("split-reply-inbound".into()),
+            auto_reply: false,
         },
     )
     .await
@@ -615,6 +620,7 @@ async fn split_authority_reply_reads_transport_with_identity_resolved_separately
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("split-reply-outbound".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -702,6 +708,7 @@ async fn thread_post_fans_out_to_member_whose_runtime_is_stopped() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -781,6 +788,7 @@ async fn thread_post_batch_resolves_many_fossil_sessions_without_per_member_iden
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("batch-resolution-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -836,6 +844,7 @@ async fn thread_post_stamps_the_threads_project_not_the_callers() {
         mention: vec![],
         metadata: None,
         idempotency_key: Some("cross-project-thread-1".into()),
+        auto_reply: false,
     };
     let first = bus.send(&caller, request.clone()).await.unwrap();
     let retry = bus.send(&caller, request).await.unwrap();
@@ -850,6 +859,7 @@ async fn thread_post_stamps_the_threads_project_not_the_callers() {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     };
     let keyless_first = bus.send(&caller, keyless.clone()).await.unwrap();
     let keyless_retry = bus.send(&caller, keyless).await.unwrap();
@@ -945,6 +955,7 @@ async fn direct_dm_resolves_global_agent_when_projects_differ() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("cross-project-dm-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -1020,6 +1031,7 @@ async fn direct_dm_agent_id_reaches_an_unnamed_agent() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("unnamed-agent-dm-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -1067,6 +1079,7 @@ async fn direct_dm_agent_id_ignores_mismatched_display_name_for_routing() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("agent-id-wins-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -1117,6 +1130,7 @@ async fn positional_dm_token_prefers_an_exact_agent_id_over_a_colliding_alias() 
                 mention: vec![],
                 metadata: None,
                 idempotency_key: Some("prefixed-name-dm-1".into()),
+                auto_reply: false,
             },
         )
         .await
@@ -1155,6 +1169,7 @@ async fn direct_dm_without_name_or_agent_id_fails_before_any_write() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

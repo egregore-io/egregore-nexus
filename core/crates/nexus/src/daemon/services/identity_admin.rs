@@ -200,6 +200,13 @@ impl IdentityAdminService {
         subagents_by_runtime: &HashMap<String, Vec<RuntimeSubagentSummary>>,
         supervision_by_owner: &HashMap<(String, String), RuntimeSupervisionReport>,
     ) -> AgentSummary {
+        let active_transport = active_runtime
+            .as_ref()
+            .and_then(|rt| rt.transport.as_deref());
+        let auto_reply = Some(nexus_store::repos::resolve_agent_auto_reply(
+            row.metadata_json.as_deref(),
+            active_transport,
+        ));
         AgentSummary {
             agent_id: AgentId(row.agent_id),
             name: row.name,
@@ -208,6 +215,7 @@ impl IdentityAdminService {
             role: row.role,
             tier: Some(row.tier),
             disabled: row.disabled_at.is_some(),
+            auto_reply,
             active_runtime: active_runtime.map(|rt| {
                 Self::row_to_runtime_summary_with_subagents(
                     rt,
@@ -928,6 +936,19 @@ impl IdentityAdminService {
             })
             .await
             .map_err(|e| e.to_contract_error())?;
+        if let Some(auto_reply) = req.auto_reply {
+            let updated = Metadata::new(&self.store)
+                .set_agent_auto_reply(&row_id, auto_reply)
+                .await
+                .map_err(|e| e.to_contract_error())?;
+            self.emit_agent_metadata_updated(
+                &row_id,
+                Some(name),
+                &updated.metadata,
+                updated.revision,
+            )
+            .await;
+        }
         let row = Agents::new(&self.store)
             .find_by_id(&row_id)
             .await

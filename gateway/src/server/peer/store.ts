@@ -182,6 +182,13 @@ export interface PeerDmDeliveryRecord {
   targetAgentId?: string;
   remoteMessageId?: string;
   localMessageId: string;
+  peerLinkId?: string;
+  peerNodeId?: string;
+  peerLinkGeneration?: number;
+  senderAgentId?: string;
+  senderName?: string;
+  senderKind?: string;
+  senderLocality?: string;
   createdAt: number;
 }
 
@@ -798,6 +805,41 @@ export async function setPeerVisibility(
   }
 }
 
+/**
+ * Read-modify-write visibility inside one write transaction so concurrent changes never lose
+ * updates. `change` must be pure; if it throws, nothing is written.
+ */
+export async function updatePeerVisibility<T extends { next: PeerVisibility }>(
+  db: Client,
+  node: string,
+  change: (current: PeerVisibility) => T,
+  now = Date.now(),
+): Promise<{ link: PeerLinkRow; result: T } | null> {
+  if (!(await peerTablesExist(db))) return null;
+  const tx = await db.transaction("write");
+  try {
+    const current = await tx.execute({
+      sql: "SELECT visibility_json FROM peer_links WHERE node_name = ? LIMIT 1",
+      args: [node],
+    });
+    if (!current.rows[0]) { await tx.rollback(); return null; }
+    const before = readPeerVisibility(current.rows[0].visibility_json);
+    const result = change(before);
+    if (result.next !== before) {
+      await tx.execute({
+        sql: "UPDATE peer_links SET visibility_json = ?, updated_at = ? WHERE node_name = ?",
+        args: [JSON.stringify(normalizePeerVisibility(result.next)), now, node],
+      });
+    }
+    const link = await readPeerLinkRow(tx, node);
+    await tx.commit();
+    return link ? { link, result } : null;
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function listPeerLinks(db: Client): Promise<PeerLinkRow[]> {
   if (!(await peerTablesExist(db))) return [];
   const result = await db.execute(`${PEER_LINK_SELECT_SQL}
@@ -1270,6 +1312,28 @@ export async function setPeerLinkStatus(
   return Number(res.rowsAffected ?? 0) > 0;
 }
 
+/** Record a replacement disconnect timestamp without altering the successor connection's status. */
+export async function recordPeerLinkDisconnectedAt(
+  db: Client,
+  node: string,
+  options: { expectedGeneration?: number; now?: number } = {},
+): Promise<boolean> {
+  const ts = options.now ?? Date.now();
+  const genClause = options.expectedGeneration !== undefined ? " AND generation = ?" : "";
+  const args: Array<string | number> = [ts, ts, node];
+  if (options.expectedGeneration !== undefined) {
+    args.push(options.expectedGeneration);
+  }
+  const res = await db.execute({
+    sql: `UPDATE peer_links
+          SET last_disconnected_at = MAX(COALESCE(last_disconnected_at, 0), ?),
+              updated_at = MAX(updated_at, ?)
+          WHERE node_name = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}${genClause}`,
+    args,
+  });
+  return Number(res.rowsAffected ?? 0) > 0;
+}
+
 export async function markAllPeerLinksDisconnected(db: Client, now = Date.now()): Promise<void> {
   if (!(await peerTablesExist(db))) return;
   await db.execute({
@@ -1277,7 +1341,13 @@ export async function markAllPeerLinksDisconnected(db: Client, now = Date.now())
           SET status = 'disconnected',
               roster_synced = 0,
               roster_revision = 0,
-              last_disconnected_at = COALESCE(last_disconnected_at, ?),
+              last_disconnected_at = CASE
+                WHEN status = 'connected'
+                  OR last_disconnected_at IS NULL
+                  OR (last_connected_at IS NOT NULL AND last_disconnected_at < last_connected_at)
+                THEN ?
+                ELSE last_disconnected_at
+              END,
               updated_at = ?
           WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
             AND (status <> 'disconnected' OR roster_synced <> 0 OR roster_revision <> 0)`,
@@ -1875,7 +1945,9 @@ export async function getPeerDmDelivery(
   if (!(await peerTablesExist(db))) return undefined;
   const res = await db.execute({
     sql: `SELECT origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id,
-                 remote_message_id, local_message_id, created_at
+                 remote_message_id, local_message_id, peer_link_id, peer_node_id,
+                 peer_link_generation, sender_agent_id, sender_name, sender_kind,
+                 sender_locality, created_at
           FROM peer_dm_deliveries
           WHERE origin_node = ? AND delivery_id = ?
           LIMIT 1`,
@@ -1892,6 +1964,13 @@ export async function getPeerDmDelivery(
     targetAgentId: optionalString(row.target_agent_id),
     remoteMessageId: optionalString(row.remote_message_id),
     localMessageId: String(row.local_message_id),
+    peerLinkId: optionalString(row.peer_link_id),
+    peerNodeId: optionalString(row.peer_node_id),
+    peerLinkGeneration: optionalNumber(row.peer_link_generation),
+    senderAgentId: optionalString(row.sender_agent_id),
+    senderName: optionalString(row.sender_name),
+    senderKind: optionalString(row.sender_kind),
+    senderLocality: optionalString(row.sender_locality),
     createdAt: Number(row.created_at),
   };
 }
@@ -1910,6 +1989,13 @@ export async function bindPeerDmDelivery(
     targetName: string;
     targetAgentId?: string;
     localMessageId: string;
+    peerLinkId?: string;
+    peerNodeId?: string;
+    peerLinkGeneration?: number;
+    senderAgentId?: string;
+    senderName?: string;
+    senderKind?: string;
+    senderLocality?: string;
     now?: number;
   },
 ): Promise<PeerDmDeliveryRecord> {
@@ -1917,8 +2003,10 @@ export async function bindPeerDmDelivery(
   await db.execute({
     sql: `INSERT OR IGNORE INTO peer_dm_deliveries
           (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id,
-           remote_message_id, local_message_id, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           remote_message_id, local_message_id, peer_link_id, peer_node_id,
+           peer_link_generation, sender_agent_id, sender_name, sender_kind,
+           sender_locality, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.originNode,
       input.deliveryId,
@@ -1927,6 +2015,13 @@ export async function bindPeerDmDelivery(
       input.targetName,
       input.targetAgentId ?? null,
       input.localMessageId,
+      input.peerLinkId ?? null,
+      input.peerNodeId ?? null,
+      input.peerLinkGeneration ?? null,
+      input.senderAgentId ?? null,
+      input.senderName ?? null,
+      input.senderKind ?? null,
+      input.senderLocality ?? null,
       ts,
     ],
   });
@@ -1974,6 +2069,7 @@ export async function commitPeerDmDeliveryReceipt(
       body: string;
       provenance: Record<string, unknown>;
       createdAt: number;
+      autoReply?: boolean;
     };
   },
 ): Promise<"inserted" | "duplicate"> {
@@ -1982,8 +2078,8 @@ export async function commitPeerDmDeliveryReceipt(
     const insertRes = await tx.execute({
       sql: `INSERT OR IGNORE INTO bus_messages
             (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-             thread_id, topic, summary, body, provenance_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+             thread_id, topic, summary, body, provenance_json, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
       args: [
         input.message.messageId,
         input.message.kind,
@@ -1994,6 +2090,7 @@ export async function commitPeerDmDeliveryReceipt(
         input.message.summary ?? null,
         input.message.body,
         JSON.stringify(input.message.provenance),
+        input.message.autoReply ? JSON.stringify({ auto_reply: true }) : "{}",
         input.message.createdAt,
       ],
     });

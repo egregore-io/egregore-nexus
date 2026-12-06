@@ -422,6 +422,75 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
     expect(text503).not.toContain(fakeSql);
   });
 
+  it("exposes sanitized storage and retention diagnostics on GET /api/v1/health and /api/v1/projection/status without leaking paths or SQL", async () => {
+    const sentinel = "STORAGE_SECRET_SENTINEL_888";
+    const fakePath = "/home/private/.nexus/gateway.db";
+    const fakeSql = "PRAGMA incremental_vacuum(256)";
+    const canonicalDb = await makeCanonicalDb();
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "remote",
+      projectionStatus: () => ({
+        status: "ok",
+        lastError: null,
+        since: null,
+        throughSeq: 10,
+        daemonEpoch: "boot-1",
+        consecutiveFailures: 0,
+      }),
+      storageStatus: () => ({
+        storage: {
+          dbBytes: 128 * 1024 * 1024,
+          freelistBytes: 4 * 1024 * 1024,
+          autoVacuum: "incremental",
+          reclaimNeedsVacuum: false,
+        },
+        retention: {
+          oldestEventAt: 1_700_000_000_000,
+          retentionDays: 7,
+          maxRows: 100_000,
+          maxBytes: 256 * 1024 * 1024,
+          lastPrunedAt: 1_700_000_100_000,
+          prunedRowsTotal: 2500,
+          reclaimedPagesTotal: 512,
+          lastPruneError: `SQLITE_FULL at ${fakePath} running ${fakeSql} ${sentinel}`,
+        },
+      }),
+    });
+
+    for (const url of [
+      "http://localhost/api/v1/health",
+      "http://localhost/api/v1/projection/status",
+    ]) {
+      const res = await dispatch(new Request(url));
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toMatchObject({
+        storage: {
+          dbBytes: 128 * 1024 * 1024,
+          freelistBytes: 4 * 1024 * 1024,
+          autoVacuum: "incremental",
+          reclaimNeedsVacuum: false,
+        },
+        retention: {
+          oldestEventAt: 1_700_000_000_000,
+          retentionDays: 7,
+          maxRows: 100_000,
+          maxBytes: 256 * 1024 * 1024,
+          lastPrunedAt: 1_700_000_100_000,
+          prunedRowsTotal: 2500,
+          reclaimedPagesTotal: 512,
+          lastPruneError: "projection_error",
+        },
+      });
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(sentinel);
+      expect(text).not.toContain(fakePath);
+      expect(text).not.toContain(fakeSql);
+    }
+  });
+
   it("writes a command intent with human identity when a valid nexus_human cookie is present", async () => {
     // Seed a human session so currentHuman resolves.
     const { commands: seedCommands } = makeCommandCapture();

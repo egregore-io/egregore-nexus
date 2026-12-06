@@ -556,7 +556,7 @@ fn row_to_batch(row: &libsql::Row) -> Result<InboxSubscriptionBatchRow, NexusErr
     })
 }
 
-/// Build the deterministic subscription id used by `nexus listen`/MCP for one caller identity.
+/// Build the deterministic subscription id used by `nexus msg listen`/MCP for one caller identity.
 pub fn caller_subscription_id(project: &str, session_id: &str) -> String {
     format!("sub_inbox_{project}_{session_id}")
 }

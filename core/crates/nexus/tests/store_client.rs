@@ -243,6 +243,7 @@ fn dm_request() -> SendRequest {
         mention: vec![],
         metadata: None,
         idempotency_key: None,
+        auto_reply: false,
     }
 }
 
@@ -304,6 +305,7 @@ async fn listen_ack_activity_keeps_consumer_heartbeat_fresh() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -411,6 +413,7 @@ async fn durable_listen_subscription_replays_pending_batch_until_subscription_ac
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -555,6 +558,7 @@ async fn durable_subscription_ack_does_not_resurrect_a_terminal_delivery() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -881,6 +885,7 @@ async fn inbox_consume_reissues_after_daemon_boot_epoch_changes() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1338,6 +1343,7 @@ async fn default_harness_launch_wait_outlives_the_generic_ten_second_budget() {
                     harness_args: Vec::new(),
                     headless: true,
                     backend: None,
+                    auto_reply: None,
                 },
             )
             .await

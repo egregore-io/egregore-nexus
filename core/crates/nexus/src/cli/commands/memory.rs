@@ -13,7 +13,7 @@ use nexus_contracts::{
 use crate::cli::read_client::ReadClient;
 use crate::cli::render::finish_with;
 
-/// `nexus search <query> [--semantic|--fts|--hybrid] [--limit N] [--thread T] [--with <name>]`.
+/// `nexus msg search <query> [--semantic|--fts|--hybrid] [--limit N] [--thread T] [--with <name>]`.
 #[derive(Args, Debug)]
 pub struct SearchArgs {
     pub query: String,
@@ -60,7 +60,7 @@ pub async fn search(client: &ReadClient, a: SearchArgs, json: bool) -> ExitCode 
     })
 }
 
-/// `nexus history [--thread T] [--with <name>] [--topic T] [--limit N] [--before TS]`.
+/// `nexus msg history [--thread T] [--with <name>] [--topic T] [--limit N] [--before TS]`.
 #[derive(Args, Debug)]
 pub struct HistoryArgs {
     #[arg(long)]
@@ -96,7 +96,7 @@ pub async fn history(client: &ReadClient, a: HistoryArgs, json: bool) -> ExitCod
     })
 }
 
-/// `nexus read <message-id>`.
+/// `nexus msg read <message-id>`.
 #[derive(Args, Debug)]
 pub struct ReadArgs {
     /// Message id to expand, for example the id printed in a truncated drain hint.

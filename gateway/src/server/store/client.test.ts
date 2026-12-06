@@ -10,7 +10,13 @@ import { createClient, LibsqlBatchError, type Client, type InArgs, type InStatem
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
-import { closeGatewayStore, createGatewayStore, getGatewayStore } from "./client";
+import {
+  closeGatewayStore,
+  createGatewayStore,
+  getGatewayStore,
+  readSqliteStorageMetrics,
+  runIncrementalVacuumBatch,
+} from "./client";
 import { GatewayStoreConfigError } from "./config";
 import { CURRENT_GATEWAY_SCHEMA_VERSION } from "./migrations";
 
@@ -639,6 +645,63 @@ describe("Gateway canonical store client", () => {
     } finally {
       reader.close();
       rawClient?.close();
+    }
+  });
+
+  it("configures auto_vacuum=INCREMENTAL on fresh databases and reclaims freelist pages in bounded batches", async () => {
+    const url = await temporaryStoreUrl();
+    const db = await createGatewayStore({ url });
+    try {
+      const initial = await readSqliteStorageMetrics(db);
+      expect(initial.autoVacuum).toBe("incremental");
+      expect(initial.autoVacuumCode).toBe(2);
+      expect(initial.pageSize).toBeGreaterThan(0);
+      expect(initial.dbBytes).toBe(initial.pageCount * initial.pageSize);
+
+      // Seed enough payload rows to grow page_count, then delete them to populate freelist.
+      const tx = await db.transaction("write");
+      for (let i = 0; i < 40; i += 1) {
+        await tx.execute({
+          sql: `INSERT INTO projection_events
+                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'e1', ?, 'message.accepted', ?, ?)`,
+          args: [`ev-${i}`, i + 1, 1000 + i, "x".repeat(4000)],
+        });
+      }
+      await tx.commit();
+      await db.execute("DELETE FROM projection_events");
+
+      const beforeVacuum = await readSqliteStorageMetrics(db);
+      expect(beforeVacuum.freelistCount).toBeGreaterThan(0);
+
+      const batch = await runIncrementalVacuumBatch(db, 4);
+      expect(batch.ran).toBe(true);
+      expect(batch.reclaimedPages).toBeGreaterThan(0);
+      expect(batch.reclaimedPages).toBeLessThanOrEqual(4);
+
+      const afterVacuum = await readSqliteStorageMetrics(db);
+      expect(afterVacuum.freelistCount).toBeLessThan(beforeVacuum.freelistCount);
+      expect(afterVacuum.pageCount).toBeLessThan(beforeVacuum.pageCount);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("skips incremental vacuum cleanly when auto_vacuum is none", async () => {
+    const url = await temporaryStoreUrl();
+    const raw = createClient({ url });
+    try {
+      await raw.execute("CREATE TABLE legacy (id INTEGER PRIMARY KEY, body TEXT)");
+      await raw.execute("INSERT INTO legacy (body) VALUES (?)", ["x".repeat(8000)]);
+      await raw.execute("DELETE FROM legacy");
+      const metrics = await readSqliteStorageMetrics(raw);
+      expect(metrics.autoVacuum).toBe("none");
+      expect(await runIncrementalVacuumBatch(raw, 16)).toEqual({
+        ran: false,
+        reclaimedPages: 0,
+      });
+    } finally {
+      raw.close();
     }
   });
 });

@@ -91,6 +91,8 @@ use test_timings::{
     QUEUED_SETTLEMENT_RECHECK, RETAINED_QUEUE_ORPHAN_GRACE, RETAINED_QUEUE_UNKNOWN_TURN_GRACE,
 };
 
+use crate::daemon::unsubmitted_paste::UnsubmittedPasteTracker;
+
 /// Binding-owned native activity, prompt-acceptance, and model-reporting state for headed
 /// Antigravity runtimes.
 pub struct AntigravityTurnCompletion {
@@ -130,6 +132,7 @@ pub struct AntigravityTurnCompletion {
     /// Optional daemon setup-screen monitor kick triggered on `SessionStart`.
     setup_kick: Mutex<Option<Arc<tokio::sync::Notify>>>,
     subagents: Mutex<Option<AntigravitySubagentTracker>>,
+    pub(super) unsubmitted_paste: Mutex<UnsubmittedPasteTracker>,
 }
 
 #[derive(Clone)]
@@ -520,6 +523,7 @@ impl AntigravityTurnCompletion {
             bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
             setup_kick: Mutex::new(None),
             subagents: Mutex::new(None),
+            unsubmitted_paste: Mutex::new(UnsubmittedPasteTracker::default()),
         }
     }
 

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::enums::{AgentAccessRole, Presence};
+use crate::enums::{AgentAccessRole, AutoReplyMode, Presence};
 use crate::harness::HarnessId;
 use crate::ids::{AgentId, CredentialId, SessionId};
 use crate::model_report::RuntimeModelReport;
@@ -28,6 +28,9 @@ pub struct AgentCreateRequest {
     /// Operator-facing label; not used for authorization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Optional per-agent auto-reply setting (`off` | `humans` | `all`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reply: Option<AutoReplyMode>,
 }
 
 /// Agent creation result.
@@ -59,6 +62,9 @@ pub struct AgentSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
     pub disabled: bool,
+    /// Effective auto-reply policy (`off` | `humans` | `all`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reply: Option<AutoReplyMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_runtime: Option<AgentRuntimeSummary>,
 }

@@ -2181,7 +2181,7 @@ async fn mixed_ctrl_c_frame_revokes_headed_cleanup_and_saves_draft() {
     let writer = backend.attach().writer;
     let ctrl_c_impl = Arc::new(CountingCtrlC(AtomicUsize::new(0)));
     let ctrl_c_guard: Arc<dyn CtrlCInterruptGuard> = ctrl_c_impl.clone();
-    let binding_active = Arc::new(AtomicBool::new(true));
+    let (_binding_tx, binding_active) = tokio::sync::watch::channel(true);
     let (notice_tx, _notice_rx) = tokio::sync::mpsc::channel(8);
     let session = nexus_contracts::SessionId("s-mixed-ctrlc".into());
 
@@ -2848,6 +2848,7 @@ async fn prewrite_deadline_bounds_the_wait_for_a_writable_composer() {
         super::super::headed_delivery::DeliveryScope {
             prewrite_deadline: Some(Instant::now() + Duration::from_millis(300)),
             held: None,
+            ..Default::default()
         },
         deliver(&rig, "lens prompt", timing),
     )
@@ -2915,6 +2916,7 @@ async fn unreadable_composer_before_enter_is_waited_out_then_delivered() {
         super::super::headed_delivery::DeliveryScope {
             prewrite_deadline: None,
             held: Some(Arc::new(held_tx)),
+            ..Default::default()
         },
         deliver(&rig, "through a redraw", fast()),
     )
@@ -2989,6 +2991,7 @@ fn held_scope() -> (
         super::super::headed_delivery::DeliveryScope {
             prewrite_deadline: None,
             held: Some(Arc::new(held_tx)),
+            ..Default::default()
         },
         held_rx,
     )

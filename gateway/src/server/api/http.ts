@@ -219,6 +219,25 @@ export interface ApiDeps {
     daemonEpoch: string | null;
     consecutiveFailures: number;
   } | undefined;
+  /** Read-only cached storage and retention diagnostics for the Gateway store. */
+  storageStatus?: () => {
+    storage: {
+      dbBytes: number;
+      freelistBytes: number;
+      autoVacuum: "none" | "full" | "incremental";
+      reclaimNeedsVacuum: boolean;
+    };
+    retention: {
+      oldestEventAt: number | null;
+      retentionDays: number;
+      maxRows: number;
+      maxBytes: number;
+      lastPrunedAt: number | null;
+      prunedRowsTotal: number;
+      reclaimedPagesTotal: number;
+      lastPruneError: string | null;
+    };
+  } | undefined;
   /** Live process-local transport host registry; absent means no configured host. */
   transportStates?: () => readonly TransportCapabilityProvider[];
   /** Live process-local peer link manager for two-node Gateway links. */

@@ -129,8 +129,25 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     target_agent_id TEXT,
     remote_message_id TEXT,
     local_message_id TEXT NOT NULL,
+    peer_link_id TEXT,
+    peer_node_id TEXT,
+    peer_link_generation INTEGER,
+    sender_agent_id TEXT,
+    sender_name TEXT,
+    sender_kind TEXT,
+    sender_locality TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (origin_node, delivery_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_delivery_failures (
+    report_id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    report_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS peer_grants (
     node_name TEXT NOT NULL,
@@ -355,6 +372,7 @@ const INITIAL_SCHEMA: InStatement[] = [
     error_json TEXT,
     attempted_at INTEGER,
     settled_at INTEGER,
+    last_event_id TEXT,
     PRIMARY KEY(message_id, recipient_agent_id)
   )`,
   `CREATE TABLE IF NOT EXISTS notifications (
@@ -461,6 +479,43 @@ const PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA: InStatement[] = [
     ON projection_after_commit_obligations(state, created_at, seq, event_id)`,
 ];
 
+const PROJECTION_EPOCH_WATERMARKS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS projection_epoch_watermarks (
+    source TEXT NOT NULL,
+    daemon_epoch TEXT NOT NULL,
+    max_seq INTEGER NOT NULL,
+    retired_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source, daemon_epoch)
+  )`,
+];
+
+const PROJECTION_EVENTS_STATS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS projection_events_stats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    row_count INTEGER NOT NULL CHECK (row_count >= 0)
+  )`,
+];
+
+const PROJECTION_EVENTS_STATS_TRIGGERS: InStatement[] = [
+  `CREATE TRIGGER IF NOT EXISTS trg_projection_events_stats_insert
+   AFTER INSERT ON projection_events
+   BEGIN
+     INSERT INTO projection_events_stats (id, row_count)
+     VALUES (1, 1)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = projection_events_stats.row_count + 1;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_projection_events_stats_delete
+   AFTER DELETE ON projection_events
+   BEGIN
+     INSERT INTO projection_events_stats (id, row_count)
+     VALUES (1, 0)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = MAX(0, projection_events_stats.row_count - 1);
+   END`,
+];
+
 const AGENT_METADATA_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS agent_metadata (
     agent_id      TEXT PRIMARY KEY,
@@ -533,6 +588,8 @@ const MCP_ACL_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [s
 /** Tables created additively after the versioned ladder (never required by its validators). */
 const ADDITIVE_TABLES = new Set([
   "projection_after_commit_obligations",
+  "projection_epoch_watermarks",
+  "projection_events_stats",
   "agent_metadata",
   "mcp_acl",
   "mcp_acl_audit",
@@ -737,6 +794,8 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...MCP_ACL_SCHEMA,
         ...PROJECTION_QUARANTINE_SCHEMA,
         ...PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA,
+        ...PROJECTION_EPOCH_WATERMARKS_SCHEMA,
+        ...PROJECTION_EVENTS_STATS_SCHEMA,
         ...HOOK_AUDIT_SCHEMA,
         ...MESSAGE_HOOK_PROJECTION_SCHEMA,
         ...BEARER_AUTHORITY_UPGRADE_SCHEMA,
@@ -766,10 +825,14 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   }
 
   await ensureProjectionAfterCommitObligationsTable(db);
+  await ensureProjectionEpochWatermarksTable(db);
+  await ensureProjectionEventsRetentionIndex(db);
+  await ensureProjectionEventsStatsTable(db);
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
   await validateRequiredObjects(db);
+  await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
   await ensureHumanSessionLocalityColumn(db);
   await validateModelReportColumns(db);
@@ -1212,6 +1275,19 @@ async function validateProcessingColumns(db: Pick<Client, "execute">): Promise<v
   }
 }
 
+/**
+ * Idempotent additive index enabling O(log N) `MIN(occurred_at)` probes and
+ * cursor-ordered bounded retention pruning on `projection_events`.
+ */
+export async function ensureProjectionEventsRetentionIndex(
+  db: Pick<Client, "execute">,
+): Promise<void> {
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_projection_events_occurred_at
+     ON projection_events(occurred_at, daemon_epoch, seq)`,
+  );
+}
+
 async function ensureProjectionAfterCommitObligationsTable(db: Client): Promise<void> {
   for (const statement of PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA) {
     await db.execute(statement);
@@ -1251,6 +1327,121 @@ async function ensureProjectionAfterCommitObligationsTable(db: Client): Promise<
         `invalid projection after-commit schema column projection_after_commit_obligations.${name}`,
       );
     }
+  }
+}
+
+async function ensureProjectionEpochWatermarksTable(db: Client): Promise<void> {
+  for (const statement of PROJECTION_EPOCH_WATERMARKS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const info = await db.execute("PRAGMA table_info(projection_epoch_watermarks)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["source", "TEXT", true, true],
+    ["daemon_epoch", "TEXT", true, true],
+    ["max_seq", "INTEGER", true, false],
+    ["retired_at", "INTEGER", false, false],
+    ["updated_at", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || Number(row.pk) > 0),
+    );
+    if (!found) {
+      throw new Error(
+        `invalid projection epoch watermarks schema column projection_epoch_watermarks.${name}`,
+      );
+    }
+  }
+  // Seed legacy stores that already hold cursor / prior-epoch projection state before
+  // `projection_epoch_watermarks` existed. Guarded on an empty watermarks table and uses a
+  // recursive index skip-scan over `UNIQUE(daemon_epoch, seq)` (O(distinct_epochs * log N))
+  // so multi-gigabyte legacy databases never perform a full-table scan at startup.
+  const existingWatermarks = await db.execute(
+    "SELECT 1 FROM projection_epoch_watermarks LIMIT 1",
+  );
+  if (existingWatermarks.rows.length === 0) {
+    await db.execute(
+      `WITH RECURSIVE epochs(e) AS (
+         SELECT MIN(daemon_epoch) FROM projection_events
+         UNION ALL
+         SELECT (SELECT MIN(daemon_epoch) FROM projection_events WHERE daemon_epoch > e)
+         FROM epochs WHERE e IS NOT NULL
+       )
+       INSERT OR IGNORE INTO projection_epoch_watermarks
+         (source, daemon_epoch, max_seq, retired_at, updated_at)
+       SELECT 'daemon', epochs.e,
+              COALESCE((SELECT MAX(seq) FROM projection_events WHERE daemon_epoch = epochs.e), 0),
+              pc.updated_at, pc.updated_at
+       FROM epochs
+       INNER JOIN projection_cursors AS pc ON pc.source = 'daemon'
+       WHERE epochs.e IS NOT NULL AND epochs.e != pc.daemon_epoch`,
+    );
+    await db.execute(
+      `INSERT OR IGNORE INTO projection_epoch_watermarks
+         (source, daemon_epoch, max_seq, retired_at, updated_at)
+       SELECT source, daemon_epoch, through_seq, NULL, updated_at
+       FROM projection_cursors`,
+    );
+  }
+}
+
+async function ensureProjectionEventsStatsTable(db: Client): Promise<void> {
+  for (const statement of PROJECTION_EVENTS_STATS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const info = await db.execute("PRAGMA table_info(projection_events_stats)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["id", "INTEGER", false, true],
+    ["row_count", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(
+        `invalid projection events stats schema column projection_events_stats.${name}`,
+      );
+    }
+  }
+  const [statsRow, insertTriggerExists, deleteTriggerExists] = await Promise.all([
+    db.execute("SELECT 1 FROM projection_events_stats WHERE id = 1 LIMIT 1"),
+    objectExists(db, "trigger", "trg_projection_events_stats_insert"),
+    objectExists(db, "trigger", "trg_projection_events_stats_delete"),
+  ]);
+  if (statsRow.rows.length > 0 && insertTriggerExists && deleteTriggerExists) {
+    return;
+  }
+  // Atomically seed row_count from projection_events and activate both triggers in one
+  // serialized write transaction so concurrent inserts/deletes cannot skew the count.
+  await db.batch(
+    [
+      `INSERT OR REPLACE INTO projection_events_stats (id, row_count)
+       SELECT 1, COUNT(*) FROM projection_events`,
+      ...PROJECTION_EVENTS_STATS_TRIGGERS,
+    ],
+    "write",
+  );
+}
+
+async function ensureDeliveryOutcomesLastEventIdColumn(db: Client): Promise<void> {
+  if (!(await columnExists(db, "delivery_outcomes", "last_event_id"))) {
+    await db.execute("ALTER TABLE delivery_outcomes ADD COLUMN last_event_id TEXT");
+  }
+  const info = await db.execute("PRAGMA table_info(delivery_outcomes)");
+  const column = info.rows.find(
+    (row) => row.name === "last_event_id" && row.type === "TEXT" && row.notnull === 0,
+  );
+  if (!column) {
+    throw new Error("invalid delivery outcomes schema column delivery_outcomes.last_event_id");
   }
 }
 
@@ -1304,6 +1495,13 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_invites", "owner_name", "TEXT"],
     ["peer_invites", "protocol_version", "INTEGER DEFAULT 1"],
     ["peer_invites", "visibility_json", `TEXT DEFAULT '{"mode":"all","agentIds":[]}'`],
+    ["peer_dm_deliveries", "peer_link_id", "TEXT"],
+    ["peer_dm_deliveries", "peer_node_id", "TEXT"],
+    ["peer_dm_deliveries", "peer_link_generation", "INTEGER"],
+    ["peer_dm_deliveries", "sender_agent_id", "TEXT"],
+    ["peer_dm_deliveries", "sender_name", "TEXT"],
+    ["peer_dm_deliveries", "sender_kind", "TEXT"],
+    ["peer_dm_deliveries", "sender_locality", "TEXT"],
   ];
   for (const [table, column, ddl] of additiveColumns) {
     if (!(await columnExists(db, table, column))) {
@@ -1374,6 +1572,13 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
         "target_agent_id",
         "remote_message_id",
         "local_message_id",
+        "peer_link_id",
+        "peer_node_id",
+        "peer_link_generation",
+        "sender_agent_id",
+        "sender_name",
+        "sender_kind",
+        "sender_locality",
         "created_at",
       ],
     ],

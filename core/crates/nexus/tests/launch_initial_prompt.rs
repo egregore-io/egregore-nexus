@@ -150,6 +150,7 @@ fn launch_request(name: &str, initial_prompt: Option<&str>) -> SpawnRequest {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -234,6 +235,7 @@ async fn fresh_launch_initial_prompt_blocks_thread_drain_until_accepted() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

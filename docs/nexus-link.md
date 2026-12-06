@@ -16,6 +16,56 @@ renewal message; remove them and create a new invite after updating both nodes. 
 cannot establish a new link. Later releases retain compatibility with this same minimum
 protocol; the application release number is not an exact-match pairing requirement.
 
+## Lost DM receipts
+
+If a peer socket is replaced or a DM RPC times out after transmission, the Gateway makes a bounded
+receipt-recovery attempt with the original delivery ID and exact recipient on the same approved
+link generation. The receiver's durable idempotency fence returns the original receipt without
+delivering a second message. Other peer RPCs are not automatically replayed.
+
+If recovery cannot establish the outcome, the request returns `peer_delivery_uncertain` (504), not
+"not delivered". A retry must use the original idempotency key; a new key is a new message and may
+duplicate an already-delivered effect. Recovery does not queue messages for an offline node or
+cross a revoked, rotated, renamed or replaced peer link.
+
+## Diagnosing a flapping peer link
+
+For a short diagnostic window, set `NEXUS_PEER_LIFECYCLE_TRACE=1` on the Gateway process at
+both ends and capture its stderr privately. The default is off. Filter the JSON lines for
+`nexus.peer.` events and keep both hosts' timestamps. Connection IDs correlate a dial, an
+attachment, a verified handshake and a close within one Gateway process; they aren't shared
+across hosts or restarts. A repeated handshake can occur on the same socket. A verified
+handshake is local evidence, not proof the remote side received an acknowledgement.
+
+The trace reports the numeric WebSocket close code and, when observed by the Gateway, a
+fixed local cause such as replacement or heartbeat timeout. An unknown cause does not
+identify the initiator. The trace does not include raw close reasons, credentials, URLs,
+or message payloads. Remove the environment variable after collecting the diagnostic window.
+## Receiver failures after a committed DM
+
+A peer DM's `messageId` acknowledges durable acceptance, not completion of a model turn. If the
+receiver later records a terminal injection failure, the original receipt remains valid. Nodes
+supporting failure reports send a separate `peer.delivery.failure` notification to the original
+sender's immutable agent ID, or to the explicit local operator mail sink. A same-name replacement
+does not receive an old agent's notice.
+
+The notification body is bounded JSON with `localMessageId`, `remoteMessageId`,
+`failedRecipientAgentId`, `reportId`, `attempt`, and the fixed code `receiver_delivery_failed`.
+It describes that attempt, not the current outcome of a later retry. Provider error text and
+credentials are never included. A failure notice does not automatically resend the DM.
+
+Reports are committed with the receiver's delivery projection and retried by their original
+report ID after disconnection, a lost report ACK or Gateway restart. They require the exact
+approved link generation and the sender's original durable receipt; absent or legacy identity
+proofs are not reconstructed from names. Admission refuses revoked/replaced link generations.
+Both Gateways need this feature; unsupported peers cannot return these notices. This path covers
+peer DMs only, not shared-thread or IM delivery failures.
+
+The outbox admits at most 4096 pending reports and retains at most 4096 completed/superseded
+records. Admission failure backpressures projection acknowledgements instead of dropping a
+failure. Each background pass sends at most 16 reports, with a three-second RPC timeout per report.
+None of this changes the original DM acceptance response.
+
 ## Per-peer agent visibility
 
 With no visibility option, every local agent is visible. Set the starting selection when
@@ -39,6 +89,23 @@ through `nexus admin group`. Commas, semicolons, pipes and whitespace delimit se
 are resolved to agent IDs when the selection is saved; group names retain their current Core
 membership when a roster or DM is checked. Unknown selectors refuse rather than exposing all.
 The bounded first implementation accepts 512 selectors, including at most 32 groups.
+
+To change an explicit list without retyping it, use `--add` and `--remove`. Both take the same
+selectors, can be repeated, and cannot be combined with a full replacement value:
+
+```bash
+nexus link visibility milan --add BEACON --add existing-team
+nexus link visibility milan --remove a_existing_agent
+nexus link visibility milan --add BEACON --remove old-team
+```
+
+The Gateway applies the change in one transaction, so concurrent changes are not lost. Adding to
+`none` starts a list, and removing the last entry sets `none`. Adding while visibility is `all`
+changes nothing. Removing while it is `all` is refused, because the setting cannot express "all
+except" and a fixed list would stop new agents being shared; set an explicit list first. Added
+groups must exist; removals may name agents or groups that no longer exist, and selectors that
+are not in the list are reported as unchanged. A selector in both `--add` and `--remove` is an
+error. If a removed agent is still in a listed group, the output warns that it stays visible.
 
 Your selection filters only the agents your node exports to that peer; it does not change the
 other node's selection. Hidden agents are omitted from that peer's roster and incoming DMs to

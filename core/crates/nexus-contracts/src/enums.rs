@@ -77,3 +77,40 @@ pub enum DeliveryState {
     Delivered,
     Acked,
 }
+
+/// Per-agent automatic reply policy applied on bus-triggered turn completion (`T-954`).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoReplyMode {
+    Off,
+    Humans,
+    All,
+}
+
+impl AutoReplyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Humans => "humans",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "humans" => Some(Self::Humans),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub const fn default_for_headless(headless: bool) -> Self {
+        if headless {
+            Self::Humans
+        } else {
+            Self::Off
+        }
+    }
+}

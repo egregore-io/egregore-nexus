@@ -19,7 +19,7 @@ pub struct BatchCounts {
 }
 
 /// One message in a drop = one `<nexus …>` element. `truncated` marks a preview-capped body
-/// (the agent fetches the full body with the MCP `read` tool, or CLI `nexus read <id>`).
+/// (the agent fetches the full body with the MCP `read` tool, or CLI `nexus msg read <id>`).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +38,9 @@ pub struct BatchMessage {
     pub body: String,
     /// True when the body was truncated to the preview budget.
     pub truncated: bool,
+    /// True when the message was emitted by the daemon auto-reply engine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reply: bool,
 }
 
 /// `consume` (drain-once) request — the held-receive window for one drain.

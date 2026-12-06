@@ -539,6 +539,7 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -769,6 +770,7 @@ async fn pending_model_source_defers_immediately_on_theme_picker_without_poisoni
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1390,6 +1392,7 @@ async fn codex_account_updated_does_not_clear_setup_hold_until_genuine_readiness
                 mention: Vec::new(),
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await
@@ -1681,6 +1684,7 @@ async fn codex_accepted_turn_clears_needs_setup_only_for_same_current_binding_di
             topic: None,
             body: "ping".into(),
             truncated: false,
+            auto_reply: false,
         }],
         threads: Vec::new(),
         dm_message_ids: vec![MessageId("m_codex_unauth".into())],

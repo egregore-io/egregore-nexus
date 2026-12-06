@@ -290,6 +290,25 @@ async fn retired_terminal_viewer_cannot_interrupt_replacement_harness() {
     let new_ep = reg
         .bind_with_ctrl_c_guard(session.clone(), new_term.clone(), guard)
         .unwrap();
+    // T-1007: binding a replacement socket retires old_ep and deterministically closes stale_viewer.
+    let stale_eof = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_terminal_frame(&mut stale_viewer).await {
+                Ok(_) => {}
+                Err(err) => return err,
+            }
+        }
+    })
+    .await
+    .expect("retired viewer socket must close after replacement bind");
+    assert!(
+        matches!(
+            stale_eof.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "expected clean EOF/reset on retired viewer socket, got {stale_eof:?}"
+    );
+
     let mut current_viewer = UnixStream::connect(&new_ep.path).await.unwrap();
     write_terminal_frame(
         &mut current_viewer,
@@ -313,27 +332,36 @@ async fn retired_terminal_viewer_cannot_interrupt_replacement_harness() {
     })
     .await
     .expect("fresh viewer Ctrl+C should interrupt replacement harness");
+    assert_eq!(old_interrupts.load(Ordering::SeqCst), 0);
+    assert_eq!(new_interrupts.load(Ordering::SeqCst), 1);
 
     // Wait past the production 2s cooldown so cooldown alone cannot mask cross-generation leakage.
     tokio::time::sleep(Duration::from_millis(2100)).await;
 
-    // Retired viewer sends text + Ctrl+C: ordinary text goes only to old_term, Ctrl+C is held
-    // and MUST NEVER reach the replacement harness.
-    write_terminal_frame(
+    // Attempting to send text + Ctrl+C on the retired viewer socket either fails on the closed
+    // stream or (if buffered before FIN/RST) delivers zero bytes and zero interrupts to either
+    // terminal.
+    if let Err(err) = write_terminal_frame(
         &mut stale_viewer,
         TerminalFrame::Input(b"stale\x03end".to_vec()),
     )
     .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while old_term.written().len() < 8 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("old terminal should still receive non-Ctrl+C bytes");
+    {
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+            "unexpected error writing to retired viewer socket: {err:?}"
+        );
+    } else {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let old_bytes = old_term.written();
+    let new_bytes = new_term.written();
     let replacement_calls = new_interrupts.load(Ordering::SeqCst);
     let old_calls = old_interrupts.load(Ordering::SeqCst);
 
@@ -342,7 +370,15 @@ async fn retired_terminal_viewer_cannot_interrupt_replacement_harness() {
     drop(current_viewer);
     reg.unbind(&session);
 
-    assert_eq!(old_bytes, b"staleend");
+    assert!(
+        old_bytes.is_empty(),
+        "retired viewer must deliver zero bytes to old_term after closure: {old_bytes:?}"
+    );
+    assert_eq!(
+        new_bytes,
+        vec![0x1b],
+        "new_term must receive only the replacement viewer's safe Escape interrupt: {new_bytes:?}"
+    );
     assert_eq!(old_calls, 0, "retired harness must not be interrupted");
     assert_eq!(
         replacement_calls, 1,

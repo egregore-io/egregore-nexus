@@ -1850,6 +1850,7 @@ async fn emit_sender_delivery_notices(
                 stamp: None,
             },
             created_at: nexus_common::now(),
+            auto_reply: false,
         };
         let to_agent_id = sender_row.as_ref().and_then(|row| row.agent_id.as_deref());
         if let Err(error) = messages

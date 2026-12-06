@@ -14,7 +14,14 @@ import {
   type CanonicalGatewayMessage,
   type MessagePageOptions,
 } from "../store/repos/messages";
-import { Kind, Scope, type Message, type Provenance, type RuntimeSubagentSummary } from "@shared/types";
+import {
+  AutoReplyMode,
+  Kind,
+  Scope,
+  type Message,
+  type Provenance,
+  type RuntimeSubagentSummary,
+} from "@shared/types";
 import { EntityKindError, parseEntityKind } from "@server/identity/entityKind";
 import type {
   AgentAccessGrantRow,
@@ -45,6 +52,7 @@ export interface CanonicalHistoryRow {
   when: number;
   summary?: string;
   body: string;
+  autoReply?: boolean;
   cursor: { createdAt: number; rowid: 0; opaque: string };
 }
 
@@ -283,6 +291,13 @@ export async function canonicalAgentShow(
   if (identity) {
     const runtimeRows = await canonicalAgentRuntimesFor(db, id, options);
     const runtimes = runtimeRows?.runtimes ?? [];
+    const activeRuntime = runtimes.find((runtime) => runtime.active);
+    const effectiveTransport = activeRuntime?.transport ?? runtimes[0]?.transport;
+    const explicitAutoReply = parseAutoReplyMode(
+      identity.metadata.auto_reply ?? identity.metadata.autoReply,
+    );
+    const autoReply =
+      explicitAutoReply ?? (effectiveTransport === "acp" ? AutoReplyMode.Humans : AutoReplyMode.Off);
     return {
       agent: {
         agentId: identity.agentId,
@@ -290,7 +305,8 @@ export async function canonicalAgentShow(
         defaultHarness: optionalString(identity.metadata.defaultHarness) ?? runtimes[0]?.harness,
         tier: identity.tier,
         disabled: identity.metadata.disabledAt !== undefined && identity.metadata.disabledAt !== null,
-        activeRuntime: runtimes.find((runtime) => runtime.active),
+        autoReply,
+        activeRuntime,
       },
       runtimes,
     };
@@ -877,6 +893,9 @@ export async function canonicalHistory(
     topic?: string;
     limit: number;
     before?: number;
+    beforeId?: string;
+    since?: number;
+    until?: number;
   },
 ): Promise<CanonicalHistoryRow[]> {
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
@@ -898,24 +917,42 @@ export async function canonicalHistory(
   } else {
     filters.push("kind != 'dm'");
   }
+  if (options.since !== undefined) {
+    filters.push("created_at >= ?");
+    args.push(options.since);
+  }
+  if (options.until !== undefined) {
+    filters.push("created_at <= ?");
+    args.push(options.until);
+  }
   if (options.before !== undefined) {
-    filters.push("created_at < ?");
-    args.push(options.before);
+    if (options.beforeId) {
+      filters.push("(created_at < ? OR (created_at = ? AND message_id < ?))");
+      args.push(options.before, options.before, options.beforeId);
+    } else {
+      filters.push("created_at < ?");
+      args.push(options.before);
+    }
   }
   const result = await db.execute({
-    sql: `SELECT message_id, from_name, from_agent_id, created_at, summary, body
+    sql: `SELECT message_id, from_name, from_agent_id, created_at, summary, body, metadata_json
           FROM bus_messages WHERE ${filters.join(" AND ")}
           ORDER BY created_at DESC, message_id DESC LIMIT ?`,
     args: [...args, limit],
   });
-  return result.rows.reverse().map((row) => ({
-    messageId: String(row.message_id),
-    from: optionalString(row.from_name) ?? optionalString(row.from_agent_id) ?? "unknown",
-    when: Number(row.created_at),
-    summary: optionalString(row.summary),
-    body: String(row.body),
-    cursor: { createdAt: Number(row.created_at), rowid: 0, opaque: "" },
-  }));
+  return result.rows.reverse().map((row) => {
+    const metadata = parseObject(row.metadata_json);
+    const autoReply = metadata.auto_reply === true || metadata.autoReply === true;
+    return {
+      messageId: String(row.message_id),
+      from: optionalString(row.from_name) ?? optionalString(row.from_agent_id) ?? "unknown",
+      when: Number(row.created_at),
+      summary: optionalString(row.summary),
+      body: String(row.body),
+      ...(autoReply ? { autoReply: true } : {}),
+      cursor: { createdAt: Number(row.created_at), rowid: 0, opaque: "" },
+    };
+  });
 }
 
 export async function canonicalSearch(
@@ -994,6 +1031,8 @@ export async function canonicalMessageById(
     return null;
   }
   const raw = parseObject(row.provenance_json);
+  const metadata = parseObject(row.metadata_json);
+  const autoReply = metadata.auto_reply === true || metadata.autoReply === true;
   const from = optionalString(row.from_name) ?? optionalString(row.from_agent_id) ?? "unknown";
   const entityKind = parseEntityKind(raw.kind ?? Kind.Agent, raw.locality);
   const provenance: Provenance = {
@@ -1016,6 +1055,7 @@ export async function canonicalMessageById(
     summary: optionalString(row.summary),
     provenance,
     createdAt: Number(row.created_at),
+    ...(autoReply ? { autoReply: true } : {}),
   };
 }
 
@@ -1072,6 +1112,7 @@ function mapHistory(page: {
       when: message.createdAt,
       summary: message.summary,
       body: message.body,
+      ...(message.autoReply ? { autoReply: true } : {}),
       cursor: {
         createdAt: message.createdAt,
         rowid: 0,
@@ -1206,6 +1247,20 @@ function canonicalRuntimeTransport(mode: unknown, backend: unknown): string | un
     return "pty";
   }
   return value;
+}
+
+function parseAutoReplyMode(value: unknown): AutoReplyMode | undefined {
+  if (typeof value !== "string") return undefined;
+  switch (value.trim().toLowerCase()) {
+    case "off":
+      return AutoReplyMode.Off;
+    case "humans":
+      return AutoReplyMode.Humans;
+    case "all":
+      return AutoReplyMode.All;
+    default:
+      return undefined;
+  }
 }
 
 function isStamp(value: unknown): value is Provenance["stamp"] & object {

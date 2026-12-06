@@ -273,6 +273,7 @@ async fn held_inbox_consume_does_not_starve_message_post_send() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .unwrap(),
             2,
@@ -353,6 +354,7 @@ async fn held_inbox_subscription_next_does_not_starve_message_post_send() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .unwrap(),
             2,
@@ -522,6 +524,7 @@ async fn expired_claimed_control_command_does_not_block_later_message_post_send(
             mention: vec![],
             metadata: None,
             idempotency_key: None,
+            auto_reply: false,
         })
         .unwrap(),
         2,
@@ -612,6 +615,7 @@ async fn held_harness_prompt_does_not_starve_message_post_send() {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             })
             .unwrap(),
             2,

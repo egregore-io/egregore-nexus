@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 
 mod acp_host;
 mod adoption;
+mod auto_reply;
 mod delivery_recovery;
 mod initial_launch;
 mod launch_lifecycle;
@@ -330,6 +331,8 @@ pub struct AppState {
     setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Sessions currently surfaced as `not_responding` due to `'delivery stuck'`.
     delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
+    /// Optional per-state override for prompt execution budget (used by integration tests).
+    pub(crate) prompt_execution_timeout: Option<std::time::Duration>,
     /// The concrete agent service (present only on the [`AppState::wire`] path). The daemon's launch
     /// orchestration calls [`nexus_agent::Agent::open_session_for`] on it to bind the adapter under a
     /// daemon-chosen session id. `None` on the mock-port [`AppState::new`] seam → launch falls back
@@ -351,6 +354,8 @@ pub struct AppState {
     /// Late-bound slot forwarding the attached hook decision broker into the headed ACP bridge.
     headed_acp_requests:
         Option<Arc<std::sync::OnceLock<Arc<dyn super::headed_acp::HeadedRequestPort>>>>,
+    /// Daemon auto-reply engine triggered on bus-turn completion (`T-954`).
+    auto_reply: Option<Arc<crate::daemon::auto_reply::AutoReplyEngine>>,
     /// Live operator-configurable per-agent / per-harness memory limits and launch env (`T-661`).
     pub(crate) agent_memory: Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>,
 }
@@ -467,11 +472,13 @@ impl AppState {
             setup_monitor_kick: Arc::new(tokio::sync::Notify::new()),
             setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
             delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
+            prompt_execution_timeout: None,
             agent_concrete: None,
             pty: None,
             hook_decisions: None,
             shared_hook_decisions: Arc::new(std::sync::OnceLock::new()),
             headed_acp_requests: None,
+            auto_reply: None,
             agent_memory: Arc::new(std::sync::RwLock::new(Config::default().agent_memory)),
         }
     }
@@ -1215,7 +1222,7 @@ impl AppState {
             realtime.clone(),
             identity.clone(),
             events.clone(),
-            message_hooks,
+            message_hooks.clone(),
         ));
         let bus: Arc<dyn BusPort> = bus_svc.clone();
 
@@ -1253,6 +1260,7 @@ impl AppState {
             subagents,
         );
         state.boot_readiness = BootReadiness::pending();
+        state.wire_auto_reply(&bus_svc, agent_concrete.as_ref(), message_hooks);
         state.presence = state
             .presence
             .with_model_reporting(state.model_reporting.clone());
@@ -1666,16 +1674,6 @@ impl AppState {
         req: MetadataSetRequest,
     ) -> Result<MetadataResponse, RpcError> {
         self.identity_admin.set_entity_metadata(caller, req).await
-    }
-
-    #[doc(hidden)]
-    pub fn with_nexus_home(mut self, nexus_home: impl Into<String>) -> Self {
-        self.nexus_home = nexus_home.into();
-        self
-    }
-
-    pub fn nexus_home_path(&self) -> &std::path::Path {
-        std::path::Path::new(&self.nexus_home)
     }
 
     /// Snapshot the current agent memory settings as the normalized wire response.

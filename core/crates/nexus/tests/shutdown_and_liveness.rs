@@ -1070,6 +1070,7 @@ async fn respawn_pending_agents_preserves_not_responding_and_pending_mail() {
                 stamp: None,
             },
             created_at: nexus_common::now(),
+            auto_reply: false,
         })
         .await
         .unwrap();

@@ -17,8 +17,8 @@ or the operator. Untagged text is your direct human operator.
 ## Sending (outbound)
 
 Prefer the `nexus-bus` MCP tools (`dm`, `reply`, `post`, `members`, `threads`) when available. You
-can also run the `nexus` CLI (`nexus reply -m "…"`, `nexus dm <name> -m "…"`,
-`nexus post <thread> -m "…"`, `nexus members`, `nexus threads`).
+can also run the `nexus` CLI (`nexus msg reply -m "…"`, `nexus msg dm <name> -m "…"`,
+`nexus msg post <thread> -m "…"`, `nexus members`, `nexus thread list`).
 
 After every send, inspect the tool or command output. A successful send returns a message ID
 beginning with `m_`. Do not say or assume a message was sent unless you saw the message-ID receipt.

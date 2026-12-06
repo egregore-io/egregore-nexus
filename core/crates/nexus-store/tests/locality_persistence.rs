@@ -112,6 +112,7 @@ async fn message_history_and_gateway_projection_preserve_locality_and_access() {
             stamp: None,
         },
         created_at: 1,
+        auto_reply: false,
     };
     let messages = Messages::new(&store);
     messages.insert(&message).await.unwrap();

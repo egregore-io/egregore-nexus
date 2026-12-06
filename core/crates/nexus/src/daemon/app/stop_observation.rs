@@ -61,6 +61,12 @@ impl Drop for FastStopObservation {
 }
 
 impl AppState {
+    /// Override the per-attempt prompt execution timeout for test harnesses.
+    pub fn with_prompt_execution_timeout(mut self, timeout: Duration) -> Self {
+        self.prompt_execution_timeout = Some(timeout);
+        self
+    }
+
     pub(crate) fn begin_fast_stop_observation(
         &self,
         session: &SessionId,

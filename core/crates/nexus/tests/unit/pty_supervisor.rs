@@ -19,6 +19,10 @@ mod claude_bus_queue;
 mod delivery;
 #[path = "harnesses.rs"]
 mod harnesses;
+#[path = "interrupted_prompt.rs"]
+mod interrupted_prompt;
+#[path = "paste_pileup.rs"]
+mod paste_pileup;
 
 #[cfg(unix)]
 #[path = "opencode_revival.rs"]
@@ -886,14 +890,13 @@ fn observe_models_above_256k_rejects_interior_rewrite_before_first_sink_emission
     let records = tail.response_models_after(floor);
     assert_eq!(records.len(), 1);
     owner.observe_models(&path, &records, Some(&tail), true);
-
     assert!(
-        sink.updates.lock().unwrap().is_empty(),
-        "sink.observe must NOT be called before full-prefix verification passes"
+        !owner.verify_model_source_full_prefix(),
+        "full-prefix verification must detect interior rewrite and revoke model reporting fail-closed"
     );
     assert!(
         sink.closed.load(Ordering::SeqCst),
-        "sink must be revoked fail-closed on first observe_models call"
+        "sink must be revoked fail-closed once full-prefix verification detects interior rewrite"
     );
     assert!(!owner.has_live_model_reporting());
 }
@@ -989,10 +992,9 @@ fn observe_models_post_floor_partial_record_never_checkpointed_and_rejects_rewri
         let records2 = poll2.response_models_after(initial_floor);
         assert_eq!(records2.len(), 1);
         owner.observe_models(&path, &records2, Some(&poll2), true);
-
         assert!(
-            sink.updates.lock().unwrap().is_empty(),
-            "mutated transcript must emit ZERO model updates when partial row completes"
+            !owner.verify_model_source_full_prefix(),
+            "mutated interior transcript must fail full-prefix verification and revoke when partial row completes"
         );
         assert!(sink.closed.load(Ordering::SeqCst));
         assert!(!owner.has_live_model_reporting());
@@ -13099,6 +13101,7 @@ async fn submit_via_raw_input(
         headed_delivery::DeliveryScope {
             prewrite_deadline: Some(Instant::now() + prewrite_budget),
             held: None,
+            ..Default::default()
         },
         async move {
             match lane {

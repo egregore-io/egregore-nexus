@@ -197,6 +197,7 @@ impl PromptAttempt {
 enum PromptAttemptOutcome {
     Completed(Value),
     AcceptedByTransport(Value),
+    Interrupted,
     BusyDeferred { setup_hold: bool },
     Rejected(ContractError),
     DeferredForShutdown,
@@ -348,9 +349,10 @@ fn route_request_for_prompt_attempt_boxed<'a>(
     caller: Option<Caller>,
     request: Request,
     attempt: Option<&'a PromptAttempt>,
+    sender_kind: Option<nexus_contracts::Kind>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nexus_contracts::Response> + Send + 'a>> {
-    Box::pin(routing::route_request_for_prompt_attempt(
-        state, caller, request, attempt,
+    Box::pin(routing::route_request_with_sender_kind(
+        state, caller, request, attempt, sender_kind,
     ))
 }
 
@@ -988,6 +990,9 @@ async fn complete_claimed_row(
                 )
                 .await?
             }
+            PromptAttemptOutcome::Interrupted => {
+                return Ok(ClaimedRowDisposition::Continue);
+            }
             PromptAttemptOutcome::BusyDeferred { setup_hold } => {
                 disposition = ClaimedRowDisposition::ExitActor;
                 // Apply bounded backoff BEFORE returning the row to `pending` so the prompt
@@ -1202,10 +1207,11 @@ async fn execute_rpc(
     {
         clamp_inbox_consume_timeout(&mut params);
     }
-    let caller = if command_requires_caller(row.kind.as_str()) {
-        Some(resolve_command_caller(state, &row).await?)
+    let (caller, sender_kind) = if command_requires_caller(row.kind.as_str()) {
+        let (caller, kind) = resolve_command_caller_with_kind(state, &row).await?;
+        (Some(caller), kind)
     } else {
-        None
+        (None, None)
     };
     if row.kind == command_kinds::notification::SEND {
         let caller = caller.as_ref().ok_or_else(|| ContractError {
@@ -1274,6 +1280,7 @@ async fn execute_rpc(
             params: Some(params),
         },
         attempt,
+        sender_kind,
     )
     .await;
     if let Some(error) = response.error {
@@ -1547,7 +1554,9 @@ async fn execute_prompt_attempt(
     let budget = if is_steer {
         HARNESS_STEER_EXECUTION_TIMEOUT
     } else {
-        HARNESS_PROMPT_EXECUTION_TIMEOUT
+        state
+            .prompt_execution_timeout
+            .unwrap_or(HARNESS_PROMPT_EXECUTION_TIMEOUT)
     };
     let allows_acceptance =
         row.kind == command_kinds::harness::PROMPT && !state.captured_native_input_enabled();
@@ -1586,6 +1595,15 @@ async fn execute_prompt_attempt(
             if attempt.0.shutdown_rejected.load(Ordering::Acquire) {
                 timing.finish_and_log("shutdown_deferred");
                 return (PromptAttemptOutcome::DeferredForShutdown, None);
+            }
+            if attempt
+                .tracked_delivery()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                return (
+                    PromptAttemptOutcome::Interrupted,
+                    attempt.tracked_delivery(),
+                );
             }
             if attempt.0.busy_deferred.load(Ordering::Acquire) && attempt.close_before_entry() {
                 timing.finish_and_log("busy_deferred");
@@ -1642,6 +1660,15 @@ async fn execute_prompt_attempt(
         }
         Ok(Err(error)) => {
             attempt.close_before_entry();
+            if attempt
+                .tracked_delivery()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                return (
+                    PromptAttemptOutcome::Interrupted,
+                    attempt.tracked_delivery(),
+                );
+            }
             timing.finish_and_log("error");
             tracing::warn!(%command_id, %error, "prompt execution task failed; delivery outcome remains unknown");
             attempt
@@ -1650,6 +1677,15 @@ async fn execute_prompt_attempt(
         }
         Err(_) => {
             attempt.close_before_entry();
+            if attempt
+                .tracked_delivery()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                return (
+                    PromptAttemptOutcome::Interrupted,
+                    attempt.tracked_delivery(),
+                );
+            }
             timing.finish_and_log("timeout");
             tracing::warn!(%command_id, "prompt report deadline elapsed; detached preflight is fenced and delivery outcome remains unknown");
             attempt.unresolved("prompt receipt deadline elapsed").await
@@ -1869,85 +1905,134 @@ fn command_requires_caller(kind: &str) -> bool {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn resolve_command_caller(
     state: &AppState,
     row: &CommandIntentRow,
 ) -> Result<Caller, ContractError> {
+    resolve_command_caller_with_kind(state, row)
+        .await
+        .map(|(caller, _)| caller)
+}
+
+async fn resolve_command_caller_with_kind(
+    state: &AppState,
+    row: &CommandIntentRow,
+) -> Result<(Caller, Option<Kind>), ContractError> {
+    if is_gateway_peer_delivery_notification(row) {
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(row.caller_session_id.clone().expect("validated peer notification")),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Trusted,
+                access: Some("peer-delivery".into()),
+                principal_id: row.caller_principal_id.clone(),
+            },
+            Some(Kind::Notification),
+        ));
+    }
     if is_local_operator(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: nexus_contracts::SessionId(
-                row.caller_session_id
-                    .clone()
-                    .unwrap_or_else(|| LOCAL_OPERATOR_SESSION_ID.to_string()),
-            ),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: nexus_contracts::Tier::Admin,
-            locality: Default::default(),
-            access: None,
-            principal_id: None,
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: nexus_contracts::SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .unwrap_or_else(|| LOCAL_OPERATOR_SESSION_ID.to_string()),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: nexus_contracts::Tier::Admin,
+                locality: Default::default(),
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::Human),
+        ));
     }
 
     if is_verified_source_push(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId(format!("source:{}", row.caller_name)),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Default::default(),
-            access: None,
-            principal_id: None,
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(format!("source:{}", row.caller_name)),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Default::default(),
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::Notification),
+        ));
     }
 
     if is_gateway_transport_external_principal(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId(
-                row.caller_session_id
-                    .clone()
-                    .expect("verified transport caller has a session id"),
-            ),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Locality::External,
-            access: Some("guest".into()),
-            principal_id: row.caller_principal_id.clone(),
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .expect("verified transport caller has a session id"),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::External,
+                access: Some("guest".into()),
+                principal_id: row.caller_principal_id.clone(),
+            },
+            Some(Kind::Human),
+        ));
     }
 
     if is_gateway_delegated_peer_principal(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId(
-                row.caller_session_id
-                    .clone()
-                    .expect("verified peer caller has a session id"),
-            ),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Locality::Trusted,
-            access: Some("peer".into()),
-            principal_id: row.caller_principal_id.clone(),
-        });
+        let (_, kind) = row
+            .caller_kind
+            .as_deref()
+            .and_then(entity_kind::parse)
+            .ok_or_else(|| {
+                unauthorized_command_caller(
+                    "delegated peer command caller requires a verified entity kind",
+                )
+            })?;
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .expect("verified peer caller has a session id"),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Trusted,
+                access: Some("peer".into()),
+                principal_id: row.caller_principal_id.clone(),
+            },
+            Some(kind),
+        ));
     }
 
     if is_gateway_local_bus_bridge_principal(row) {
-        return Ok(Caller {
-            agent_id: None,
-            session: SessionId("local-bus-cli".into()),
-            name: row.caller_name.clone(),
-            project: row.project.clone(),
-            tier: Tier::Agent,
-            locality: Locality::Local,
-            access: None,
-            principal_id: None,
-        });
+        return Ok((
+            Caller {
+                agent_id: None,
+                session: SessionId("local-bus-cli".into()),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::Agent,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::Human),
+        ));
     }
 
     // A human command accepted under the previous daemon boot owns the exact caller snapshot
@@ -1955,7 +2040,7 @@ async fn resolve_command_caller(
     // session before the new worker drains that command; the new registration must not replace
     // or invalidate the already-accepted authority.
     if let Some(caller) = resolve_restart_validated_human_caller(state, row).await? {
-        return Ok(caller);
+        return Ok((caller, Some(Kind::Human)));
     }
 
     let sessions = Sessions::new(&state.store);
@@ -2045,7 +2130,7 @@ async fn resolve_command_caller(
             .await;
     }
 
-    Ok(caller)
+    Ok((caller, None))
 }
 
 async fn resolve_restart_validated_human_caller(
@@ -2127,6 +2212,36 @@ fn is_verified_source_push(row: &CommandIntentRow) -> bool {
             == Some(entity_kind::dotted(Locality::Local, Kind::Notification).as_str())
         && row.caller_tier.as_deref() == Some("agent")
         && row.caller_client_key.is_none()
+}
+
+fn is_gateway_peer_delivery_notification(row: &CommandIntentRow) -> bool {
+    if row.caller_kind.as_deref()
+        != Some(entity_kind::dotted(Locality::Trusted, Kind::Notification).as_str())
+        || row.caller_tier.as_deref() != Some("agent")
+    {
+        return false;
+    }
+    let caller = nexus_contracts::DaemonIpcCaller {
+        name: Some(row.caller_name.clone()),
+        project: row.project.clone(),
+        session_id: row.caller_session_id.clone(),
+        runtime_id: row.caller_runtime_id.clone(),
+        agent_id: row.caller_agent_id.clone(),
+        client_key: row.caller_client_key.clone(),
+        principal_id: row.caller_principal_id.clone(),
+        kind: Kind::Notification,
+        locality: Locality::Trusted,
+        access: Some("peer-delivery".into()),
+        tier: Tier::Agent,
+    };
+    serde_json::from_str(&row.request_json).is_ok_and(|params| {
+        super::peer_delivery_failure::valid_request(
+            &row.kind,
+            &caller,
+            &params,
+            row.idempotency_key.as_deref(),
+        )
+    })
 }
 
 fn is_gateway_transport_external_principal(row: &CommandIntentRow) -> bool {

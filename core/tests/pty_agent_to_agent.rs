@@ -149,6 +149,7 @@ impl PtyTestDaemon {
                 mention: vec![],
                 metadata: None,
                 idempotency_key: None,
+                auto_reply: false,
             },
         )
         .await

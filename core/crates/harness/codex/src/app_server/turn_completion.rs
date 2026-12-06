@@ -57,7 +57,8 @@ impl InputKey {
     }
 }
 
-/// One `event_msg` `user_message` entry read from Codex's rollout `.jsonl`.
+/// One user-message entry (`user_message` or `item_completed` `UserMessage`) read from Codex's
+/// rollout `.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RolloutUserMessageRow {
     pub id: Option<String>,
@@ -66,6 +67,8 @@ pub(super) struct RolloutUserMessageRow {
     pub timestamp: Option<RowTimestamp>,
     pub end_offset: u64,
     pub file_id: Option<String>,
+    pub(super) turn_id: Option<String>,
+    pub(super) thread_id: Option<String>,
 }
 
 impl RolloutUserMessageRow {
@@ -244,6 +247,10 @@ struct PendingAcceptedUserInputEcho {
     rollout_file_id: Option<String>,
     registered_at_ns: i128,
     rollout_confirmed: bool,
+    /// Explicit native `(turn_id, row_identity)` pairs observed on fresh matching rollout rows
+    /// while this entry was still unbound (before RPC response). None of these credit delivery,
+    /// fence the row, or consume the queued `accepted_event` until binding reconciles `turn_id`.
+    preconfirmed_turn_rows: Vec<(String, String)>,
     notification_suppressed: bool,
 }
 
@@ -587,7 +594,9 @@ impl CodexTurnTracker {
             return Err(CodexRpcError::Closed);
         }
         if inner.active_turn_ids.get(thread).map(String::as_str) != Some(turn) {
-            return Err(CodexRpcError::NotAdmitted("native turn is no longer active"));
+            return Err(CodexRpcError::NotAdmitted(
+                "native turn is no longer active",
+            ));
         }
         submit()
     }
@@ -651,6 +660,61 @@ impl CodexTurnTracker {
         let selected = inner.model_switch.admit_start(params, active, submit)?;
         inner.queued_start_unsettled = true;
         Ok(selected)
+    }
+
+    pub(super) fn admit_settings_update(
+        &self,
+        thread: &str,
+        id: u64,
+        submit: &mut dyn FnMut(&Value) -> Result<(), CodexRpcError>,
+    ) -> Result<(), CodexRpcError> {
+        let mut inner = self.published_state(thread).ok_or(CodexRpcError::Closed)?;
+        if inner.retiring {
+            return Err(CodexRpcError::Closed);
+        }
+        if inner.queued_start_unsettled
+            || inner.active_turn_ids.contains_key(thread)
+            || !inner.idle_threads.contains(thread)
+        {
+            return Err(CodexRpcError::NotAdmitted(
+                super::transport::SETTINGS_WAIT_IDLE,
+            ));
+        }
+        inner.model_switch.admit_settings(id, thread, submit)
+    }
+
+    pub(super) fn confirm_settings_update(
+        &self,
+        thread: &str,
+        id: u64,
+        fence: u64,
+        result: &Value,
+    ) -> bool {
+        let Some((observation, effort)) =
+            super::model_reporting::decode_configured_readback(result, thread)
+        else {
+            return false;
+        };
+        let Some(mut inner) = self.published_state(thread) else {
+            return false;
+        };
+        if inner.retiring
+            || !inner
+                .model_switch
+                .confirm_settings(id, fence, &observation, effort.as_deref())
+        {
+            return false;
+        }
+        if let Some(reporting) = inner.model_reporting.as_ref() {
+            reporting
+                .sink()
+                .observe(nexus_contracts::model_report::NativeModelUpdate {
+                    native_session_id: thread.into(),
+                    field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                    value: nexus_contracts::model_report::ModelEvidenceValue::Observed(observation),
+                });
+        }
+        true
     }
 
     pub(super) fn capture_configured_readback(
@@ -1269,6 +1333,7 @@ impl CodexTurnTracker {
                     rollout_file_id,
                     registered_at_ns,
                     rollout_confirmed: false,
+                    preconfirmed_turn_rows: Vec::new(),
                     notification_suppressed: false,
                 });
             (id, inner.rollout_wake.clone())
@@ -1287,7 +1352,8 @@ impl CodexTurnTracker {
         queued: &QueuedAcceptedEvent,
         turn_id: Option<&str>,
     ) -> bool {
-        let Some(mut accepted) = self.take_accepted_event(&queued.thread_id, Some(queued.id)) else {
+        let Some(mut accepted) = self.take_accepted_event(&queued.thread_id, Some(queued.id))
+        else {
             return false;
         };
         ensure_accepted_user_input_id(&mut accepted.event);
@@ -1538,6 +1604,74 @@ impl CodexTurnTracker {
         take_pending_echo(&mut self.lock(thread_id), thread_id, id)
     }
 
+    fn bind_queued_user_input_echo_inner(
+        &self,
+        queued: &QueuedAcceptedUserInputEcho,
+        turn_id: &str,
+    ) -> Option<Option<(InputReceiptKind, String, bool)>> {
+        let mut inner = self.lock(&queued.thread_id);
+        let pending = take_pending_echo(&mut inner, &queued.thread_id, Some(queued.id))?;
+        let mut rollout_confirmed = pending.rollout_confirmed;
+        let mut emit_accepted_event = false;
+        if !rollout_confirmed {
+            let entry_is_bus = pending.receipt_kind.is_bus();
+            let matching_row_identity = {
+                let fence = inner.rollout_row_fences.get(&queued.thread_id);
+                pending
+                    .preconfirmed_turn_rows
+                    .iter()
+                    .find(|(row_turn, row_identity)| {
+                        row_turn == turn_id
+                            && !fence.is_some_and(|f| {
+                                if entry_is_bus {
+                                    f.is_bus_consumed(row_identity)
+                                } else {
+                                    f.is_exact_consumed(row_identity)
+                                }
+                            })
+                    })
+                    .map(|(_, row_identity)| row_identity.clone())
+            };
+            if let Some(row_identity) = matching_row_identity {
+                rollout_confirmed = true;
+                emit_accepted_event = true;
+                let fence = inner
+                    .rollout_row_fences
+                    .entry(queued.thread_id.clone())
+                    .or_default();
+                if entry_is_bus {
+                    fence.record_bus(row_identity);
+                } else {
+                    fence.record_exact(row_identity);
+                }
+            }
+        }
+        let preconfirmed = rollout_confirmed.then(|| {
+            (
+                pending.receipt_kind.clone(),
+                pending.text.clone(),
+                emit_accepted_event,
+            )
+        });
+        if !(rollout_confirmed && pending.notification_suppressed) {
+            bind_accepted_echo_entry(
+                &mut inner,
+                &queued.thread_id,
+                AcceptedUserInputEcho {
+                    turn_id: turn_id.to_string(),
+                    text: pending.text,
+                    receipt_kind: pending.receipt_kind,
+                    rollout_after_offset: pending.rollout_after_offset,
+                    rollout_file_id: pending.rollout_file_id,
+                    registered_at_ns: pending.registered_at_ns,
+                    rollout_confirmed,
+                    notification_suppressed: pending.notification_suppressed,
+                },
+            );
+        }
+        Some(preconfirmed)
+    }
+
     /// Record the queued direct-prompt echo marker once a `turn/start` response returns a turn id.
     ///
     /// If the notification forwarder won the race and already claimed the marker, this is a no-op.
@@ -1549,34 +1683,41 @@ impl CodexTurnTracker {
         queued: &QueuedAcceptedUserInputEcho,
         turn_id: &str,
     ) -> bool {
-        let preconfirmed = {
-            let mut inner = self.lock(&queued.thread_id);
-            let Some(pending) = take_pending_echo(&mut inner, &queued.thread_id, Some(queued.id))
-            else {
-                return false;
-            };
-            let preconfirmed = pending
-                .rollout_confirmed
-                .then(|| (pending.receipt_kind.clone(), pending.text.clone()));
-            if !(pending.rollout_confirmed && pending.notification_suppressed) {
-                bind_accepted_echo_entry(
-                    &mut inner,
-                    &queued.thread_id,
-                    AcceptedUserInputEcho {
-                        turn_id: turn_id.to_string(),
-                        text: pending.text,
-                        receipt_kind: pending.receipt_kind,
-                        rollout_after_offset: pending.rollout_after_offset,
-                        rollout_file_id: pending.rollout_file_id,
-                        registered_at_ns: pending.registered_at_ns,
-                        rollout_confirmed: pending.rollout_confirmed,
-                        notification_suppressed: pending.notification_suppressed,
-                    },
-                );
-            }
-            preconfirmed
+        let Some(preconfirmed) = self.bind_queued_user_input_echo_inner(queued, turn_id) else {
+            return false;
         };
-        if let Some((receipt_kind, text)) = preconfirmed {
+        if let Some((receipt_kind, text, _)) = preconfirmed {
+            self.observe_accepted_user_input_echo_with_kind(
+                &queued.thread_id,
+                turn_id,
+                &receipt_kind,
+                &text,
+            );
+        }
+        true
+    }
+
+    /// Bind a queued echo marker to the RPC-returned `turn_id`, emitting any deferred native
+    /// accepted event before crediting delivery if an explicit-turn rollout row arrived
+    /// pre-response and matches `turn_id`.
+    pub async fn bind_accepted_user_input_echo_for_queued(
+        &self,
+        queued: &QueuedAcceptedUserInputEcho,
+        turn_id: &str,
+    ) -> bool {
+        let Some(preconfirmed) = self.bind_queued_user_input_echo_inner(queued, turn_id) else {
+            return false;
+        };
+        if let Some((receipt_kind, text, emit_accepted_event)) = preconfirmed {
+            if emit_accepted_event {
+                self.emit_native_user_input_accepted_event_with_kind(
+                    &queued.thread_id,
+                    turn_id,
+                    &receipt_kind,
+                    &text,
+                )
+                .await;
+            }
             self.observe_accepted_user_input_echo_with_kind(
                 &queued.thread_id,
                 turn_id,
@@ -1623,6 +1764,8 @@ impl CodexTurnTracker {
                 timestamp: None,
                 end_offset,
                 file_id: file_id.map(str::to_owned),
+                turn_id: None,
+                thread_id: None,
             },
         )
         .into_iter()
@@ -1635,6 +1778,13 @@ impl CodexTurnTracker {
         thread_id: &str,
         row: &RolloutUserMessageRow,
     ) -> Vec<(Option<String>, InputReceiptKind, String)> {
+        if row
+            .thread_id
+            .as_deref()
+            .is_some_and(|row_tid| row_tid != thread_id)
+        {
+            return Vec::new();
+        }
         let row_identity = row.row_identity();
         let mut inner = self.lock(thread_id);
         let (exact_consumed_before, bus_consumed_before) = {
@@ -1657,8 +1807,13 @@ impl CodexTurnTracker {
                 } else {
                     exact_consumed_before || exact_claimed
                 };
+                let turn_matches = row
+                    .turn_id
+                    .as_deref()
+                    .is_none_or(|row_turn| row_turn == queue[idx].turn_id);
                 let matches = !queue[idx].rollout_confirmed
                     && !blocked_by_fence
+                    && turn_matches
                     && row_is_fresh_for_pending(
                         queue[idx].rollout_file_id.as_deref(),
                         queue[idx].rollout_after_offset,
@@ -1716,13 +1871,34 @@ impl CodexTurnTracker {
                     )
                     && matches_input_with_kind(&pending.receipt_kind, &pending.text, &row.text);
                 if matches {
-                    pending.rollout_confirmed = true;
-                    if entry_is_bus {
-                        bus_claimed = true;
+                    if let Some(row_turn) = row.turn_id.as_deref() {
+                        // Explicit-turn rollout row arrived before RPC response: retain native
+                        // turn evidence for reconciliation when the returned `turn_id` is bound,
+                        // without crediting delivery, fencing, or consuming `accepted_event` yet.
+                        let already_recorded = pending
+                            .preconfirmed_turn_rows
+                            .iter()
+                            .any(|(t, id)| t == row_turn && id == &row_identity);
+                        if !already_recorded
+                            && pending.preconfirmed_turn_rows.len() < ACCEPTED_ECHO_LIMIT
+                        {
+                            pending
+                                .preconfirmed_turn_rows
+                                .push((row_turn.to_string(), row_identity.clone()));
+                        }
                     } else {
-                        exact_claimed = true;
+                        pending.rollout_confirmed = true;
+                        if entry_is_bus {
+                            bus_claimed = true;
+                        } else {
+                            exact_claimed = true;
+                        }
+                        confirmed.push((
+                            None,
+                            pending.receipt_kind.clone(),
+                            pending.text.clone(),
+                        ));
                     }
-                    confirmed.push((None, pending.receipt_kind.clone(), pending.text.clone()));
                 }
             }
         }

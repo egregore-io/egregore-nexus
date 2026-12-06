@@ -78,6 +78,7 @@ fn spawn_request() -> SpawnRequest {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     }
 }
 

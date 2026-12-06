@@ -66,3 +66,42 @@ async fn terminal_backend_exposes_raw_pty_bytes_both_directions() {
     assert!(got, "terminal attach must read raw PTY output");
     crate::TerminalBackend::resize(&session, 100, 30).unwrap();
 }
+
+#[tokio::test]
+async fn raw_pty_session_closes_output_broadcast_when_child_exits() {
+    let size = PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.args(["-c", "exit 0"]);
+    let session = PtySession::spawn(cmd, size).unwrap();
+    let mut rx = session.subscribe();
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        closed,
+        "PtySession broadcast receiver must close when child exits even while PtySession is held"
+    );
+    assert!(
+        matches!(
+            session.subscribe().try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ),
+        "subsequent subscribe() after exit must also return an already-closed receiver"
+    );
+    drop(session);
+}

@@ -192,6 +192,23 @@ export async function createGatewayStore(
   const db = open(config);
   try {
     await db.execute("PRAGMA busy_timeout = 5000");
+    const autoVacuumCode = readPragmaInt(await db.execute("PRAGMA auto_vacuum"), "auto_vacuum");
+    if (autoVacuumCode === 0) {
+      const schemaCount = readPragmaInt(
+        await db.execute("SELECT COUNT(*) AS count FROM sqlite_master"),
+        "count",
+      );
+      if (schemaCount === 0) {
+        await db.execute("PRAGMA auto_vacuum = INCREMENTAL");
+        const updatedAutoVacuum = readPragmaInt(
+          await db.execute("PRAGMA auto_vacuum"),
+          "auto_vacuum",
+        );
+        if (updatedAutoVacuum === 0) {
+          await db.execute("VACUUM");
+        }
+      }
+    }
     await db.execute("PRAGMA journal_mode = WAL");
     await db.execute("PRAGMA synchronous = NORMAL");
     await migrateGatewayStore(db);
@@ -201,6 +218,91 @@ export async function createGatewayStore(
     if (db instanceof ThreadClient) await db.exited;
     throw error;
   }
+}
+
+export type SqliteAutoVacuumMode = "none" | "full" | "incremental";
+
+export interface SqliteStorageMetrics {
+  pageCount: number;
+  pageSize: number;
+  freelistCount: number;
+  dbBytes: number;
+  freelistBytes: number;
+  autoVacuumCode: number;
+  autoVacuum: SqliteAutoVacuumMode;
+}
+
+export function autoVacuumModeFromCode(code: number): SqliteAutoVacuumMode {
+  if (code === 2) return "incremental";
+  if (code === 1) return "full";
+  return "none";
+}
+
+function readPragmaInt(result: ResultSet, column: string): number {
+  const row = result.rows[0];
+  if (!row) return 0;
+  const raw = (row as Record<string, unknown>)[column] ?? row[0];
+  const value = Number(raw ?? 0);
+  return Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * Read SQLite header storage metrics in O(1) via PRAGMAs without scanning any
+ * B-tree tables.
+ */
+export async function readSqliteStorageMetrics(
+  db: Pick<Client, "execute">,
+): Promise<SqliteStorageMetrics> {
+  const [pageCountRes, pageSizeRes, freelistRes, autoVacuumRes] = await Promise.all([
+    db.execute("PRAGMA page_count"),
+    db.execute("PRAGMA page_size"),
+    db.execute("PRAGMA freelist_count"),
+    db.execute("PRAGMA auto_vacuum"),
+  ]);
+  const pageCount = Math.max(0, readPragmaInt(pageCountRes, "page_count"));
+  const pageSize = Math.max(0, readPragmaInt(pageSizeRes, "page_size"));
+  const freelistCount = Math.max(0, readPragmaInt(freelistRes, "freelist_count"));
+  const autoVacuumCode = readPragmaInt(autoVacuumRes, "auto_vacuum");
+  return {
+    pageCount,
+    pageSize,
+    freelistCount,
+    dbBytes: pageCount * pageSize,
+    freelistBytes: freelistCount * pageSize,
+    autoVacuumCode,
+    autoVacuum: autoVacuumModeFromCode(autoVacuumCode),
+  };
+}
+
+/**
+ * Reclaim up to `pages` freelist pages when `auto_vacuum = INCREMENTAL` (`2`).
+ * Must be executed outside any active transaction (autocommit).
+ */
+export async function runIncrementalVacuumBatch(
+  db: Pick<Client, "execute">,
+  pages: number,
+): Promise<{ ran: boolean; reclaimedPages: number }> {
+  const boundedPages = Math.max(1, Math.floor(pages));
+  const autoVacuumCode = readPragmaInt(await db.execute("PRAGMA auto_vacuum"), "auto_vacuum");
+  if (autoVacuumCode !== 2) {
+    return { ran: false, reclaimedPages: 0 };
+  }
+  const beforeFreelist = Math.max(
+    0,
+    readPragmaInt(await db.execute("PRAGMA freelist_count"), "freelist_count"),
+  );
+  if (beforeFreelist === 0) {
+    return { ran: false, reclaimedPages: 0 };
+  }
+  await db.execute(`PRAGMA incremental_vacuum(${boundedPages})`);
+  const afterFreelist = Math.max(
+    0,
+    readPragmaInt(await db.execute("PRAGMA freelist_count"), "freelist_count"),
+  );
+  return {
+    ran: true,
+    reclaimedPages: Math.max(0, beforeFreelist - afterFreelist),
+  };
 }
 
 /** Return the sole process-wide Gateway database client. */

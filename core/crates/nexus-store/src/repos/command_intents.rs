@@ -216,6 +216,37 @@ impl<'a> CommandIntents<'a> {
         Ok(updated == 1)
     }
 
+    /// Mark an operator prompt interrupted after its un-replied text was cleared from a headed
+    /// composer before reply. Transitions the `command_intents` row to `'cancelled'`, stores the
+    /// structured interrupted `result_json` / `error_json`, and bumps `revision` so
+    /// `trg_command_intent_queue_update` emits a `cancelled` transition to `sessionQueue`.
+    pub async fn mark_prompt_interrupted(
+        &self,
+        command_id: &str,
+        attempts: i64,
+        result_json: &str,
+        error_json: &str,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        let updated = self
+            .store
+            .execute_identity_parameterized_write(
+                "mark_prompt_interrupted",
+                "UPDATE command_intents SET status = 'cancelled', result_json = ?3, \
+             error_json = ?4, completed_at = COALESCE(completed_at, ?5), \
+             lease_until = NULL, revision = revision + 1 \
+             WHERE command_id = ?1 AND attempts = ?2 \
+               AND kind IN ('harness.prompt', 'harness.steer') \
+               AND status IN ('claimed', 'done')",
+                params![command_id, attempts, result_json, error_json, now],
+            )
+            .await?;
+        if updated > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(updated == 1)
+    }
+
     /// Settle one attempt without permitting a late callback to overwrite a newer/terminal row.
     pub async fn settle_prompt_claim(
         &self,
@@ -1712,6 +1743,60 @@ impl<'a> CommandIntents<'a> {
                    AND completed_at <= ?1 AND {PROMPT_TERMINAL_REAP_SAFE}"
                 ),
                 params![cutoff_timestamp],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(reaped)
+    }
+
+    /// Delete terminal `inbox.subscription_next` rows older than `cutoff_timestamp`, bounded to at
+    /// most `limit` rows per sweep so maintenance never stalls the identity write lane.
+    pub async fn reap_terminal_subscription_next_older_than(
+        &self,
+        cutoff_timestamp: i64,
+        limit: i64,
+    ) -> Result<u64, NexusError> {
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let tx = self
+            .store
+            .begin_identity_write_txn("command_intents_reap_subscription_next")
+            .await?;
+        tx.execute(
+            "DELETE FROM command_intent_events WHERE command_id IN ( \
+               SELECT command_id FROM command_intents \
+               WHERE kind = ?1 \
+                 AND status IN ('done', 'error', 'cancelled') \
+                 AND completed_at IS NOT NULL \
+                 AND completed_at <= ?2 \
+               ORDER BY completed_at ASC \
+               LIMIT ?3 \
+             )",
+            params![
+                crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
+                cutoff_timestamp,
+                limit
+            ],
+        )
+        .await?;
+        let reaped = tx
+            .execute(
+                "DELETE FROM command_intents \
+                 WHERE command_id IN ( \
+                   SELECT command_id FROM command_intents \
+                   WHERE kind = ?1 \
+                     AND status IN ('done', 'error', 'cancelled') \
+                     AND completed_at IS NOT NULL \
+                     AND completed_at <= ?2 \
+                   ORDER BY completed_at ASC \
+                   LIMIT ?3 \
+                 )",
+                params![
+                    crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
+                    cutoff_timestamp,
+                    limit
+                ],
             )
             .await?;
         tx.commit().await?;

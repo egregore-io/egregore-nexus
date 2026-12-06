@@ -221,6 +221,7 @@ async fn launch_identity_without_name_stages_stable_id_only() {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     };
 
     let identity = state
@@ -457,6 +458,7 @@ async fn first_failed_bootstrap_revive_keeps_delivery_pending() {
             stamp: None,
         },
         created_at: now(),
+        auto_reply: false,
     };
     Messages::new(&store).insert(&message).await.unwrap();
     Inbox::new(&store)
@@ -541,6 +543,7 @@ async fn third_failed_bootstrap_revive_moves_delivery_to_dlq() {
             stamp: None,
         },
         created_at: now(),
+        auto_reply: false,
     };
     Messages::new(&store).insert(&message).await.unwrap();
     Inbox::new(&store)
@@ -609,6 +612,7 @@ async fn respawn_pending_agents_preserves_dead_recipient_failure_in_dlq() {
             stamp: None,
         },
         created_at: now(),
+        auto_reply: false,
     };
     nexus_store::repos::Messages::new(&store)
         .insert(&message)

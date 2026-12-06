@@ -233,17 +233,21 @@ impl TerminalBackend for Atomicbackend {
     }
 }
 
-async fn client_case(
-    backend: Arc<dyn TerminalBackend>,
-) -> (UnixStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+struct Handle {
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    _binding_tx: watch::Sender<bool>,
+}
+
+async fn client_case(backend: Arc<dyn TerminalBackend>) -> (UnixStream, Handle) {
     let (mut client, server) = UnixStream::pair().unwrap();
+    let (binding_tx, binding_active) = watch::channel(true);
     let task = tokio::spawn(handle_terminal_client(
         server,
         SessionId("s_t944".into()),
         "fixture-token".into(),
         backend,
         Arc::new(HoldCtrlCGuard),
-        Arc::new(AtomicBool::new(true)),
+        binding_active,
     ));
     write_terminal_frame(&mut client, TerminalFrame::Auth("fixture-token".into()))
         .await
@@ -254,7 +258,13 @@ async fn client_case(
             session_id: "s_t944".into()
         }
     );
-    (client, task)
+    (
+        client,
+        Handle {
+            task,
+            _binding_tx: binding_tx,
+        },
+    )
 }
 
 async fn frame_case(client: &mut UnixStream) -> TerminalFrame {
@@ -264,9 +274,9 @@ async fn frame_case(client: &mut UnixStream) -> TerminalFrame {
         .unwrap()
 }
 
-async fn close_case(client: UnixStream, task: tokio::task::JoinHandle<std::io::Result<()>>) {
+async fn close_case(client: UnixStream, handle: Handle) {
     drop(client);
-    tokio::time::timeout(Duration::from_secs(2), task)
+    tokio::time::timeout(Duration::from_secs(2), handle.task)
         .await
         .expect("disconnected terminal task must exit")
         .unwrap()
@@ -279,7 +289,7 @@ async fn atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
         raw: Rawbackend::new(),
         state: Mutex::new(b"seed\r\n".to_vec()),
     });
-    let (mut client, task) = client_case(backend.clone()).await;
+    let (mut client, handle) = client_case(backend.clone()).await;
     assert_eq!(
         frame_case(&mut client).await,
         TerminalFrame::Resize { cols: 80, rows: 24 }
@@ -296,7 +306,7 @@ async fn atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
         panic!("later output must retain the same live reader");
     };
     observed.extend(bytes);
-    close_case(client, task).await;
+    close_case(client, handle).await;
     assert_eq!(
         observed, b"seed\r\nraced-once\r\nafter-boundary\r\n",
         "one seed plus its exact live suffix must contain every byte exactly once"
@@ -306,7 +316,7 @@ async fn atomic_seed_does_not_duplicate_or_discard_racing_bytes() {
 #[tokio::test]
 async fn raw_backend_without_snapshot_keeps_its_live_stream() {
     let backend = Rawbackend::new();
-    let (mut client, task) = client_case(backend.clone()).await;
+    let (mut client, handle) = client_case(backend.clone()).await;
     // Hello precedes the backend attachment. Raw-only backends have no seed frame to fence
     // that cut, so wait on the actual subscription rather than racing the task scheduler.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -321,7 +331,7 @@ async fn raw_backend_without_snapshot_keeps_its_live_stream() {
         frame_case(&mut client).await,
         TerminalFrame::Output(b"raw-live-only".to_vec())
     );
-    close_case(client, task).await;
+    close_case(client, handle).await;
 }
 
 struct Unsupportedsnapshotbackend(Arc<Rawbackend>);
@@ -464,4 +474,210 @@ async fn lagged_viewer_errors_and_closes_without_forwarding_a_raw_continuation()
         "no raw continuation may follow the terminal error"
     );
     close_case(client, task).await;
+}
+
+#[tokio::test]
+async fn handle_terminal_client_closes_socket_when_screen_model_exits() {
+    let pty = PtySession::spawn(
+        {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "printf ready; IFS= read -r _; printf bye; exit 0"]);
+            cmd
+        },
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let backend = ScreenModelBackend::wrap(Arc::new(pty.clone()));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !backend.contents().contains("ready") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("screen model never saw ready output");
+
+    let (mut client, handle) = client_case(backend.clone()).await;
+    assert_eq!(
+        frame_case(&mut client).await,
+        TerminalFrame::Resize { cols: 80, rows: 24 }
+    );
+    let TerminalFrame::Output(seed) = frame_case(&mut client).await else {
+        panic!("expected initial snapshot output");
+    };
+    assert!(String::from_utf8_lossy(&seed).contains("ready"));
+
+    write_terminal_frame(&mut client, TerminalFrame::Input(b"go\n".to_vec()))
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    let eof = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match read_terminal_frame(&mut client).await {
+                Ok(TerminalFrame::Output(bytes)) => seen.extend_from_slice(&bytes),
+                Ok(_) => {}
+                Err(err) => return err,
+            }
+        }
+    })
+    .await
+    .expect("terminal socket did not close after screen model exit");
+    assert!(
+        matches!(
+            eof.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "expected clean socket EOF, got {eof:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&seen).contains("bye"),
+        "final output before exit must flush to client: {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    tokio::time::timeout(Duration::from_secs(2), handle.task)
+        .await
+        .expect("handle_terminal_client task must exit")
+        .unwrap()
+        .unwrap();
+    let _ = pty.kill();
+}
+
+#[tokio::test]
+async fn unbind_terminates_connected_terminal_client() {
+    let dir = std::env::temp_dir().join(format!("nexus-t1007-unbind-test-{}", std::process::id()));
+    let dir_str = dir.to_string_lossy().to_string();
+    let _env = crate::cli::ambient::TestEnvGuard::new(&[(
+        "NEXUS_TERMINAL_MANIFEST_DIR",
+        Some(dir_str.as_str()),
+    )]);
+
+    let pty = PtySession::spawn(
+        {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "sleep 30"]);
+            cmd
+        },
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let backend = ScreenModelBackend::wrap(Arc::new(pty.clone()));
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId("s_t1007_unbind".to_string());
+    let endpoint = registry.bind(session.clone(), backend.clone()).unwrap();
+
+    let mut client = connect_and_drain_initial(&endpoint, &session).await;
+
+    // Unbind while client is connected and idle (no 0x03 sent): socket must close immediately.
+    registry.unbind(&session);
+
+    let eof = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_terminal_frame(&mut client).await {
+                Ok(_) => {}
+                Err(err) => return err,
+            }
+        }
+    })
+    .await
+    .expect("unbind must terminate connected terminal client within 2s");
+    assert!(matches!(
+        eof.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+    ));
+
+    let _ = pty.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn forward_attached_input_swallows_ctrl_c_when_binding_is_retired() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingWriter(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl nexus_pty::TerminalWriter for RecordingWriter {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    struct RetiredBackend {
+        output: broadcast::Sender<Vec<u8>>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl TerminalBackend for RetiredBackend {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.output.subscribe(),
+                writer: Arc::new(RecordingWriter(self.writes.clone())),
+            }
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NeverCalledCtrlCGuard(AtomicUsize);
+    #[async_trait::async_trait]
+    impl CtrlCInterruptGuard for NeverCalledCtrlCGuard {
+        async fn handle_ctrl_c(&self, _session: &SessionId) -> CtrlCOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            CtrlCOutcome::Interrupted
+        }
+    }
+
+    let (output, _keepalive) = broadcast::channel(8);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn TerminalBackend> = Arc::new(RetiredBackend {
+        output,
+        writes: writes.clone(),
+    });
+    let writer = backend.attach().writer;
+    let guard_impl = Arc::new(NeverCalledCtrlCGuard(AtomicUsize::new(0)));
+    let ctrl_c_guard: Arc<dyn CtrlCInterruptGuard> = guard_impl.clone();
+    let (_binding_tx, binding_active) = watch::channel(false);
+    let (notice_tx, mut notice_rx) = mpsc::channel(8);
+    let session = SessionId("s_t1007_retired_forward".into());
+
+    forward_attached_input(
+        b"ab\x03cd".to_vec(),
+        &session,
+        &backend,
+        &writer,
+        &ctrl_c_guard,
+        &binding_active,
+        &notice_tx,
+        Duration::from_secs(1),
+    )
+    .await;
+
+    assert_eq!(
+        guard_impl.0.load(Ordering::SeqCst),
+        0,
+        "retired binding must swallow 0x03 without invoking CtrlCInterruptGuard"
+    );
+    let notice = notice_rx
+        .try_recv()
+        .expect("expected retired-binding held OSC notice");
+    let notice_text = String::from_utf8_lossy(&notice);
+    assert!(
+        notice_text.contains("terminal binding retired (swallowed)"),
+        "unexpected notice: {notice_text}"
+    );
+    let written = writes.lock().unwrap().clone();
+    assert!(
+        !written.iter().flatten().any(|&b| b == 0x03),
+        "raw 0x03 must never reach PTY writer: {written:?}"
+    );
+    assert_eq!(written, vec![b"ab".to_vec(), b"cd".to_vec()]);
 }

@@ -352,6 +352,8 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         timestamp: parse_rfc3339_timestamp(&older_ts_raw),
         end_offset: 256,
         file_id: Some("rotated-file".into()),
+        turn_id: None,
+        thread_id: None,
     };
     assert!(tracker
         .take_rollout_user_message_row("fake-thread", &older_row)
@@ -366,6 +368,8 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         timestamp: Some(RowTimestamp::from_unix_ns(same_sec * 1_000_000_000, false)),
         end_offset: 320,
         file_id: Some("rotated-file".into()),
+        turn_id: None,
+        thread_id: None,
     };
     assert!(tracker
         .take_rollout_user_message_row("fake-thread", &coarse_row)
@@ -379,6 +383,8 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         timestamp: None,
         end_offset: 384,
         file_id: Some("rotated-file".into()),
+        turn_id: None,
+        thread_id: None,
     };
     assert!(tracker
         .take_rollout_user_message_row("fake-thread", &no_ts_row)
@@ -394,6 +400,8 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         timestamp: parse_rfc3339_timestamp(&fresh_raw),
         end_offset: 448,
         file_id: Some("rotated-file".into()),
+        turn_id: None,
+        thread_id: None,
     };
     assert_eq!(
         tracker.take_rollout_user_message_row("fake-thread", &fresh_row),
@@ -427,6 +435,8 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         timestamp: parse_rfc3339_timestamp(&fresh_raw_2),
         end_offset: 256,
         file_id: Some("rotated-file-2".into()),
+        turn_id: None,
+        thread_id: None,
     };
     assert_eq!(
         tracker.take_rollout_user_message_row("fake-thread", &fresh_row_2),
@@ -527,6 +537,8 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         timestamp: parse_rfc3339_timestamp(&older_raw),
         end_offset: before_offset + 64,
         file_id: Some(same_fid.clone()),
+        turn_id: None,
+        thread_id: None,
     };
     assert!(tracker
         .take_rollout_user_message_row("same-thread", &stale_row)
@@ -541,6 +553,8 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         timestamp: Some(RowTimestamp::from_unix_ns(prev_sec * 1_000_000_000, false)),
         end_offset: before_offset + 96,
         file_id: Some(same_fid.clone()),
+        turn_id: None,
+        thread_id: None,
     };
     assert!(tracker
         .take_rollout_user_message_row("same-thread", &prev_coarse_row)
@@ -554,6 +568,8 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         timestamp: Some(RowTimestamp::from_unix_ns(same_sec * 1_000_000_000, false)),
         end_offset: before_offset + 128,
         file_id: Some(same_fid.clone()),
+        turn_id: None,
+        thread_id: None,
     };
     assert_eq!(
         tracker.take_rollout_user_message_row("same-thread", &coarse_row),
@@ -575,6 +591,8 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         timestamp: parse_rfc3339_timestamp(&fresh_raw),
         end_offset: before_offset + 192,
         file_id: Some(same_fid.clone()),
+        turn_id: None,
+        thread_id: None,
     };
     assert_eq!(
         tracker.take_rollout_user_message_row("same-thread", &fresh_row),
@@ -595,6 +613,8 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         timestamp: None,
         end_offset: before_offset + 256,
         file_id: Some(same_fid),
+        turn_id: None,
+        thread_id: None,
     };
     assert_eq!(
         tracker.take_rollout_user_message_row("same-thread", &timeless_row),
@@ -604,5 +624,591 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
             "same-timeless".into()
         )]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollout_user_message_row_parses_idle_and_busy_steer_shapes() {
+    use crate::app_server::forwarder::rollout_user_message_row;
+
+    // Idle `turn/start` legacy `user_message` shape.
+    let idle_line = serde_json::json!({
+        "timestamp": "2026-11-26T15:40:56.860Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": "idle start prompt",
+            "thread_id": "thread-idle",
+            "turn_id": "turn-idle"
+        }
+    })
+    .to_string();
+    let idle_row = rollout_user_message_row(idle_line.as_bytes(), 120, Some("fid-1".into()))
+        .expect("idle user_message parses");
+    assert_eq!(idle_row.text, "idle start prompt");
+    assert_eq!(idle_row.turn_id.as_deref(), Some("turn-idle"));
+    assert_eq!(idle_row.thread_id.as_deref(), Some("thread-idle"));
+    assert_eq!(
+        idle_row.raw_timestamp.as_deref(),
+        Some("2026-11-26T15:40:56.860Z")
+    );
+
+    // Busy `turn/steer` `item_completed` + `UserMessage` shape (matches real Codex rollout).
+    let steer_body = "<nexus-batch dms=\"1\" thread=\"0\" total=\"1\" receiver=\"s_test\">\n  <nexus from=\"quartz\" kind=\"agent\" scope=\"dm\" id=\"m_t1062\">hello</nexus>\n</nexus-batch>";
+    let steer_line = serde_json::json!({
+        "timestamp": "2026-11-26T15:41:43.348Z",
+        "ordinal": 70,
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "01a21884-50a6-72f3-a83e-fa6289d95554",
+            "turn_id": "01a21884-5176-7a03-9244-7f5ee13ec66a",
+            "item": {
+                "type": "UserMessage",
+                "id": "01a21885-1034-7622-a5f4-3833ed0c2e74",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": steer_body,
+                        "text_elements": []
+                    }
+                ]
+            },
+            "started_at_ms": 1795707703347_u64,
+            "completed_at_ms": 1795707703348_u64
+        }
+    })
+    .to_string();
+    let steer_row = rollout_user_message_row(steer_line.as_bytes(), 400, Some("fid-1".into()))
+        .expect("busy item_completed UserMessage parses");
+    assert_eq!(steer_row.text, steer_body);
+    assert_eq!(
+        steer_row.id.as_deref(),
+        Some("01a21885-1034-7622-a5f4-3833ed0c2e74")
+    );
+    assert_eq!(
+        steer_row.turn_id.as_deref(),
+        Some("01a21884-5176-7a03-9244-7f5ee13ec66a")
+    );
+    assert_eq!(
+        steer_row.thread_id.as_deref(),
+        Some("01a21884-50a6-72f3-a83e-fa6289d95554")
+    );
+
+    // Lowercase `userMessage` and `input_text` content parts also parse cleanly.
+    let input_text_line = serde_json::json!({
+        "timestamp": "2026-11-26T15:41:44.000Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "threadId": "thread-camel",
+            "turnId": "turn-camel",
+            "item": {
+                "type": "userMessage",
+                "id": "um-camel",
+                "content": [{"type": "input_text", "text": "camel input"}]
+            }
+        }
+    })
+    .to_string();
+    let input_text_row =
+        rollout_user_message_row(input_text_line.as_bytes(), 500, Some("fid-1".into()))
+            .expect("camelCase userMessage + input_text parses");
+    assert_eq!(input_text_row.text, "camel input");
+    assert_eq!(input_text_row.turn_id.as_deref(), Some("turn-camel"));
+    assert_eq!(input_text_row.thread_id.as_deref(), Some("thread-camel"));
+
+    // Negative controls: non-UserMessage items, empty content, and non-event_msg rows are ignored.
+    for bad in [
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": "t",
+                "turn_id": "u",
+                "item": {"type": "AgentMessage", "id": "am1", "text": "ignored"}
+            }
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": "t",
+                "turn_id": "u",
+                "item": {"type": "Reasoning", "id": "r1", "text": "ignored"}
+            }
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": "t",
+                "turn_id": "u",
+                "item": {"type": "UserMessage", "id": "u1", "content": []}
+            }
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": "t",
+                "turn_id": "u",
+                "item": {"type": "UserMessage", "id": "u2", "content": [{"type": "text", "text": ""}]}
+            }
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "item_completed",
+                "item": {"type": "UserMessage", "id": "u3", "content": [{"type": "text", "text": "ignored"}]}
+            }
+        }),
+    ] {
+        let raw = bad.to_string();
+        assert_eq!(
+            rollout_user_message_row(raw.as_bytes(), 600, Some("fid-1".into())),
+            None,
+            "unexpectedly matched negative row: {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn take_rollout_user_message_row_enforces_ids_and_duplicate_turn_safety() {
+    use crate::app_server::forwarder::rollout_user_message_row;
+    use nexus_common::input_receipt::InputReceiptKind;
+    use nexus_common::time::format_rfc3339_ns;
+
+    let tracker = CodexTurnTracker::default();
+    let thread_id = "thread-t1062";
+    let dir = std::env::temp_dir().join(format!("nexus-codex-unit-t1062-{}", std::process::id()));
+    let sessions = dir.join("codex-home").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join("rollout-thread-t1062.jsonl");
+    std::fs::write(
+        &rollout,
+        serde_json::json!({"type": "session_meta", "payload": {"id": thread_id}}).to_string()
+            + "\n",
+    )
+    .unwrap();
+    let meta = std::fs::symlink_metadata(&rollout).unwrap();
+    let before_offset = meta.len();
+    let file_id = crate::app_server::bridge::rollout_file_identity(&meta);
+    tracker.set_rollout_source(thread_id, Some(sessions), Some(rollout));
+
+    // Register two identical-text prompts on t1 and t2 to test cross-turn and duplicate safety.
+    let q1 = tracker.queue_accepted_user_input_echo(thread_id, "same-prompt".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q1, "t1");
+    let q2 = tracker.queue_accepted_user_input_echo(thread_id, "same-prompt".into());
+    tracker.record_accepted_user_input_echo_for_queued(&q2, "t2");
+
+    let ts_ns = nexus_common::time::now_ns() + 50_000;
+    let ts_raw = format_rfc3339_ns(ts_ns);
+
+    // 1. Legacy `user_message` confirms t1.
+    let idle_line = serde_json::json!({
+        "timestamp": ts_raw,
+        "type": "event_msg",
+        "payload": {"type": "user_message", "message": "same-prompt"}
+    })
+    .to_string();
+    let idle_row =
+        rollout_user_message_row(idle_line.as_bytes(), before_offset + 64, Some(file_id.clone()))
+            .unwrap();
+    assert_eq!(
+        tracker.take_rollout_user_message_row(thread_id, &idle_row),
+        vec![(
+            Some("t1".into()),
+            InputReceiptKind::exact_prompt(),
+            "same-prompt".into()
+        )]
+    );
+
+    // 2. If Codex also writes `item_completed UserMessage` for `t1`, it must NOT settle `t2`.
+    let same_turn_item_line = serde_json::json!({
+        "timestamp": format_rfc3339_ns(ts_ns + 1_000),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": thread_id,
+            "turn_id": "t1",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-t1",
+                "content": [{"type": "text", "text": "same-prompt"}]
+            }
+        }
+    })
+    .to_string();
+    let same_turn_item_row = rollout_user_message_row(
+        same_turn_item_line.as_bytes(),
+        before_offset + 128,
+        Some(file_id.clone()),
+    )
+    .unwrap();
+    assert!(
+        tracker
+            .take_rollout_user_message_row(thread_id, &same_turn_item_row)
+            .is_empty(),
+        "t1 item_completed must never consume pending t2"
+    );
+
+    // 3. Mismatched thread_id fails closed even when text and turn_id match t2.
+    let wrong_thread_line = serde_json::json!({
+        "timestamp": format_rfc3339_ns(ts_ns + 2_000),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": "foreign-thread",
+            "turn_id": "t2",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-foreign",
+                "content": [{"type": "text", "text": "same-prompt"}]
+            }
+        }
+    })
+    .to_string();
+    let wrong_thread_row = rollout_user_message_row(
+        wrong_thread_line.as_bytes(),
+        before_offset + 192,
+        Some(file_id.clone()),
+    )
+    .unwrap();
+    assert!(tracker
+        .take_rollout_user_message_row(thread_id, &wrong_thread_row)
+        .is_empty());
+
+    // 4. Matching thread_id + turn_id settles t2 cleanly.
+    let t2_line = serde_json::json!({
+        "timestamp": format_rfc3339_ns(ts_ns + 3_000),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": thread_id,
+            "turn_id": "t2",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-t2",
+                "content": [{"type": "text", "text": "same-prompt"}]
+            }
+        }
+    })
+    .to_string();
+    let t2_row = rollout_user_message_row(
+        t2_line.as_bytes(),
+        before_offset + 256,
+        Some(file_id.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        tracker.take_rollout_user_message_row(thread_id, &t2_row),
+        vec![(
+            Some("t2".into()),
+            InputReceiptKind::exact_prompt(),
+            "same-prompt".into()
+        )]
+    );
+
+    // 5. Unbound queue (e.g. turn/steer before RPC returns turn_id): explicit-turn rows defer
+    // delivery and accepted_event credit until binding reconciles the RPC-returned turn_id.
+    let bus_dm = "<nexus id=\"m_unbound\">steer dm</nexus>".to_string();
+    let bus_kind = InputReceiptKind::bus_from_envelope(&bus_dm);
+    let q_bus = tracker.queue_bus_accepted_user_input_echo(thread_id, bus_dm.clone());
+    let bus_line = serde_json::json!({
+        "timestamp": format_rfc3339_ns(nexus_common::time::now_ns() + 50_000),
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": thread_id,
+            "turn_id": "t2",
+            "item": {
+                "type": "UserMessage",
+                "id": "um-bus",
+                "content": [{"type": "text", "text": bus_dm}]
+            }
+        }
+    })
+    .to_string();
+    let bus_row =
+        rollout_user_message_row(bus_line.as_bytes(), before_offset + 320, Some(file_id)).unwrap();
+    assert!(
+        tracker
+            .take_rollout_user_message_row(thread_id, &bus_row)
+            .is_empty(),
+        "pre-response explicit-turn row must wait for turn_id reconciliation before crediting"
+    );
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_bus, "t2")
+            .await
+    );
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t2",
+            &bus_kind,
+            &bus_dm,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("bus steer receipt settles immediately once reconciled to matching t2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitting_accepted_event()
+{
+    use crate::app_server::forwarder::rollout_user_message_row;
+    use async_trait::async_trait;
+    use nexus_common::time::format_rfc3339_ns;
+    use nexus_contracts::ids::SessionId;
+
+    #[derive(Default)]
+    struct TestSink(tokio::sync::Mutex<Vec<WsEvent>>);
+
+    #[async_trait]
+    impl EventSink for TestSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().await.push(event);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t1062-r1-{}-{}",
+        std::process::id(),
+        nexus_common::time::now_ns()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rollout_path = dir.join("rollout.jsonl");
+    std::fs::write(&rollout_path, "{\"type\":\"session_meta\"}\n").unwrap();
+    let meta = std::fs::symlink_metadata(&rollout_path).unwrap();
+    let before_offset = meta.len();
+    let file_id = crate::app_server::bridge::rollout_file_identity(&meta);
+
+    let tracker = CodexTurnTracker::default();
+    let thread_id = "thr-t1062-r1";
+    tracker.set_rollout_source(thread_id, None, Some(rollout_path.clone()));
+
+    let make_event = |label: &str| WsEvent::AgentUpdate {
+        session_id: SessionId("s-t1062-r1".into()),
+        kind: AgentUpdateKind::UserInput,
+        data: serde_json::json!({ "text": label }),
+    };
+    let make_item_row = |turn_id: &str, id: &str, text: &str, offset: u64, delta_ns: i128| {
+        let line = serde_json::json!({
+            "timestamp": format_rfc3339_ns(nexus_common::time::now_ns() + delta_ns),
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "item": {
+                    "type": "UserMessage",
+                    "id": id,
+                    "content": [{"type": "text", "text": text}]
+                }
+            }
+        })
+        .to_string();
+        rollout_user_message_row(line.as_bytes(), offset, Some(file_id.clone())).unwrap()
+    };
+
+    // 1. Pre-response wrong-turn negative control: explicit `t-other` row arrives while
+    // pending is unbound, then RPC returns `t1`. Must NOT credit `t1` and must NOT consume
+    // `accepted_event`; later `t1` row must still emit `accepted_event` and confirm `t1`.
+    let sink_neg = Arc::new(TestSink::default());
+    let text_neg = "shared-prompt-neg".to_string();
+    let kind_neg = InputReceiptKind::exact_prompt();
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        thread_id,
+        sink_neg.clone(),
+        make_event("neg-accepted"),
+        &kind_neg,
+        &text_neg,
+    );
+    let q_neg = tracker.queue_accepted_user_input_echo_with_kind(
+        thread_id,
+        text_neg.clone(),
+        kind_neg.clone(),
+    );
+    let wrong_turn_row = make_item_row("t-other", "um-neg-wrong", &text_neg, before_offset + 64, 50_000);
+    assert!(
+        tracker
+            .take_rollout_user_message_row(thread_id, &wrong_turn_row)
+            .is_empty(),
+        "unbound explicit-turn row must not immediately emit or credit"
+    );
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_neg, "t1")
+            .await
+    );
+    assert!(
+        sink_neg.0.lock().await.is_empty(),
+        "mismatched pre-response turn must not emit/consume accepted_event"
+    );
+    assert!(
+        tracker
+            .wait_for_accepted_user_input_echo_with_kind(
+                thread_id,
+                "t1",
+                &kind_neg,
+                &text_neg,
+                Duration::from_millis(40),
+            )
+            .await
+            .is_err(),
+        "mismatched pre-response turn must leave t1 unconfirmed"
+    );
+
+    // Real `t1` row arrives after binding -> confirms `t1` and still emits queued `accepted_event`.
+    let right_turn_row = make_item_row("t1", "um-neg-right", &text_neg, before_offset + 128, 60_000);
+    assert_eq!(
+        tracker.take_rollout_user_message_row(thread_id, &right_turn_row),
+        vec![(Some("t1".into()), kind_neg.clone(), text_neg.clone())]
+    );
+    assert!(
+        tracker
+            .emit_native_user_input_accepted_event_with_kind(thread_id, "t1", &kind_neg, &text_neg)
+            .await
+    );
+    assert_eq!(sink_neg.0.lock().await.len(), 1);
+    tracker.observe_accepted_user_input_echo_with_kind(thread_id, "t1", &kind_neg, &text_neg);
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t1",
+            &kind_neg,
+            &text_neg,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("matching t1 row settles delivery after wrong-turn mismatch");
+
+    // 2. Pre-response matching-turn positive control (even after an earlier wrong-turn row):
+    // binding to `t2` reconciles the retained `t2` row, emits `accepted_event`, and confirms `t2`.
+    let sink_pos = Arc::new(TestSink::default());
+    let text_pos = "<nexus id=\"m_pre_match\">matched pre-response</nexus>".to_string();
+    let kind_pos = InputReceiptKind::bus_from_envelope(&text_pos);
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        thread_id,
+        sink_pos.clone(),
+        make_event("pos-accepted"),
+        &kind_pos,
+        &text_pos,
+    );
+    let q_pos = tracker.queue_accepted_user_input_echo_with_kind(
+        thread_id,
+        text_pos.clone(),
+        kind_pos.clone(),
+    );
+    let pre_wrong = make_item_row("t-stale", "um-pos-stale", &text_pos, before_offset + 192, 70_000);
+    let pre_match = make_item_row("t2", "um-pos-match", &text_pos, before_offset + 256, 80_000);
+    assert!(tracker.take_rollout_user_message_row(thread_id, &pre_wrong).is_empty());
+    assert!(tracker.take_rollout_user_message_row(thread_id, &pre_match).is_empty());
+    assert!(sink_pos.0.lock().await.is_empty());
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_pos, "t2")
+            .await
+    );
+    assert_eq!(
+        sink_pos.0.lock().await.len(),
+        1,
+        "reconciling matching pre-response row must emit deferred accepted_event"
+    );
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t2",
+            &kind_pos,
+            &text_pos,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("matching pre-response row must credit t2 on bind");
+
+    // 3. Single pre-response exact-prompt row cannot double-confirm two unbound prompts.
+    let dup_text = "dup-exact-prompt".to_string();
+    let tracker_dup = CodexTurnTracker::default();
+    tracker_dup.set_rollout_source(thread_id, None, Some(rollout_path.clone()));
+    let d1 = tracker_dup.queue_accepted_user_input_echo(thread_id, dup_text.clone());
+    let d2 = tracker_dup.queue_accepted_user_input_echo(thread_id, dup_text.clone());
+    let d_row = make_item_row("t-dup", "um-dup-row", &dup_text, before_offset + 384, 95_000);
+    assert!(tracker_dup.take_rollout_user_message_row(thread_id, &d_row).is_empty());
+    assert!(tracker_dup.bind_accepted_user_input_echo_for_queued(&d1, "t-dup").await);
+    // After d1 binds and fences `um-dup-row`, d2 bound to `t-dup` stays unconfirmed (`has_pending_rollout_receipt` remains true).
+    assert!(tracker_dup.bind_accepted_user_input_echo_for_queued(&d2, "t-dup").await);
+    assert!(
+        tracker_dup.has_pending_rollout_receipt(thread_id),
+        "second unbound prompt must not reuse a row already fenced by the first reconciled prompt"
+    );
+
+    // 4. Legacy `user_message` (no turn_id) pre-response control preserved without double-emitting.
+    let sink_legacy = Arc::new(TestSink::default());
+    let text_legacy = "legacy-pre-response".to_string();
+    let kind_legacy = InputReceiptKind::exact_prompt();
+    tracker.queue_accepted_event_on_native_user_input_with_kind(
+        thread_id,
+        sink_legacy.clone(),
+        make_event("legacy-accepted"),
+        &kind_legacy,
+        &text_legacy,
+    );
+    let q_legacy = tracker.queue_accepted_user_input_echo_with_kind(
+        thread_id,
+        text_legacy.clone(),
+        kind_legacy.clone(),
+    );
+    let legacy_line = serde_json::json!({
+        "timestamp": format_rfc3339_ns(nexus_common::time::now_ns() + 100_000),
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": text_legacy
+        }
+    })
+    .to_string();
+    let legacy_row =
+        rollout_user_message_row(legacy_line.as_bytes(), before_offset + 448, Some(file_id))
+            .unwrap();
+    assert_eq!(
+        tracker.take_rollout_user_message_row(thread_id, &legacy_row),
+        vec![(None, kind_legacy.clone(), text_legacy.clone())]
+    );
+    assert!(
+        tracker
+            .emit_native_user_input_accepted_event_with_kind(
+                thread_id,
+                "",
+                &kind_legacy,
+                &text_legacy
+            )
+            .await
+    );
+    assert_eq!(sink_legacy.0.lock().await.len(), 1);
+    assert!(
+        tracker
+            .bind_accepted_user_input_echo_for_queued(&q_legacy, "t-legacy")
+            .await
+    );
+    assert_eq!(
+        sink_legacy.0.lock().await.len(),
+        1,
+        "legacy pre-confirmed row must not double-emit accepted_event on bind"
+    );
+    tracker
+        .wait_for_accepted_user_input_echo_with_kind(
+            thread_id,
+            "t-legacy",
+            &kind_legacy,
+            &text_legacy,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("legacy user_message pre-response confirmation stays intact");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

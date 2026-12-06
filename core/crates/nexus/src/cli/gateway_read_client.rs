@@ -68,6 +68,17 @@ struct GatewayHistoryEntry {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GatewayHistoryWindowEntry {
+    #[serde(default)]
+    pub(crate) message_id: Option<String>,
+    pub(crate) from: String,
+    pub(crate) when: i64,
+    #[serde(default)]
+    pub(crate) auto_reply: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct GatewayErrorEnvelope {
     error: GatewayErrorBody,
 }
@@ -95,6 +106,7 @@ impl GatewayHttpError {
     pub(crate) fn into_contract_error(self) -> ContractError {
         let code = match self.status {
             Some(StatusCode::NOT_FOUND) => codes::NOT_FOUND,
+            Some(StatusCode::CONFLICT) => codes::CONFLICT,
             Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => codes::UNAUTHORIZED,
             Some(StatusCode::BAD_REQUEST) => codes::INVALID_PARAMS,
             _ => codes::INTERNAL_ERROR,
@@ -211,6 +223,32 @@ impl GatewayReadClient {
         Ok(history_response(entries))
     }
 
+    /// Bounded DM history window as the authenticated caller, preserving `messageId` and
+    /// `autoReply` markers for lossless keyset pagination and duplicate suppression.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn history_window_as(
+        &self,
+        auth: &GatewayLocalAuth,
+        with: &str,
+        since: i64,
+        until: i64,
+        limit: u32,
+        before: Option<i64>,
+        before_id: Option<&str>,
+    ) -> Result<Vec<GatewayHistoryWindowEntry>, ContractError> {
+        let headers = self.local_auth_headers(auth)?;
+        let mut query = vec![
+            ("with", with.to_string()),
+            ("since", since.to_string()),
+            ("until", until.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        push_opt(&mut query, "before", before.map(|value| value.to_string()));
+        push_opt(&mut query, "beforeId", before_id.map(str::to_string));
+        self.request_json_with_headers(Method::GET, "/api/v1/history", &query, None, &headers, true)
+            .await
+    }
+
     pub(crate) async fn message(&self, caller: &str, id: &str) -> Result<Message, ContractError> {
         self.get(
             &format!("/api/v1/messages/{}", encode_component(id)),
@@ -280,11 +318,30 @@ impl GatewayReadClient {
         idempotency_key: Option<&str>,
         auth: &GatewayLocalAuth,
     ) -> Result<Ack, ContractError> {
+        self.send_message_with_expected_thread_id(req, None, idempotency_key, auth)
+            .await
+    }
+
+    pub(crate) async fn send_message_with_expected_thread_id(
+        &self,
+        req: &SendRequest,
+        expected_thread_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        auth: &GatewayLocalAuth,
+    ) -> Result<Ack, ContractError> {
         let mut headers = self.local_auth_headers(auth)?;
-        let body = serde_json::to_value(req).map_err(|error| ContractError {
+        let mut body = serde_json::to_value(req).map_err(|error| ContractError {
             code: codes::INVALID_PARAMS,
             message: format!("cannot encode send request: {error}"),
         })?;
+        if let Some(thread_id) = expected_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "expectedThreadId".to_string(),
+                    serde_json::Value::String(thread_id.to_string()),
+                );
+            }
+        }
         if let Some(key) = idempotency_key
             .or(req.idempotency_key.as_deref())
             .map(str::trim)

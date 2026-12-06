@@ -5,6 +5,127 @@ export interface GatewayStoreConfig {
   url: string;
 }
 
+export interface GatewayProjectionRetentionConfig {
+  retentionDays: number;
+  retentionMs: number;
+  maxRows: number;
+  maxBytes: number;
+  pruneIntervalMs: number;
+  pruneBatchSize: number;
+  pruneBatchYieldMs: number;
+  pruneMaxBatchesPerPass: number;
+  vacuumBatchPages: number;
+  vacuumMaxBatchesPerPass: number;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MIB = 1024 * 1024;
+export const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
+const DEFAULT_RETENTION_DAYS = 7;
+const DEFAULT_MAX_ROWS = 100_000;
+const DEFAULT_MAX_MB = 256;
+const DEFAULT_PRUNE_INTERVAL_MS = 300_000;
+const DEFAULT_PRUNE_BATCH_SIZE = 500;
+const DEFAULT_PRUNE_BATCH_YIELD_MS = 25;
+const DEFAULT_PRUNE_MAX_BATCHES_PER_PASS = 20;
+const DEFAULT_VACUUM_BATCH_PAGES = 256;
+const DEFAULT_VACUUM_MAX_BATCHES_PER_PASS = 16;
+
+export function validateBoundedTimerDelayMs(
+  name: string,
+  value: number,
+  options: { allowZero?: boolean } = {},
+): number {
+  const min = options.allowZero ? 0 : 1;
+  if (!Number.isSafeInteger(value) || value < min || value > MAX_NODE_TIMER_DELAY_MS) {
+    throw new GatewayStoreConfigError(
+      `${name} must be an integer between ${min} and ${MAX_NODE_TIMER_DELAY_MS}`,
+    );
+  }
+  return value;
+}
+
+function parsePositiveIntEnv(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: number,
+): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new GatewayStoreConfigError(`${name} must be a positive integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new GatewayStoreConfigError(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+/**
+ * Resolve bounded retention and incremental space-reclamation parameters for
+ * `projection_events` in the Gateway canonical store.
+ */
+export function gatewayProjectionRetentionConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): GatewayProjectionRetentionConfig {
+  const retentionDays = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS",
+    DEFAULT_RETENTION_DAYS,
+  );
+  const derivedRetentionMs = retentionDays * MS_PER_DAY;
+  if (!Number.isSafeInteger(derivedRetentionMs)) {
+    throw new GatewayStoreConfigError(
+      "NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS exceeds maximum safe millisecond range",
+    );
+  }
+  const retentionMsOverride = env.NEXUS_GATEWAY_PROJECTION_RETENTION_MS?.trim();
+  const retentionMs = retentionMsOverride
+    ? parsePositiveIntEnv(
+        env,
+        "NEXUS_GATEWAY_PROJECTION_RETENTION_MS",
+        derivedRetentionMs,
+      )
+    : derivedRetentionMs;
+  const maxRows = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_MAX_ROWS",
+    DEFAULT_MAX_ROWS,
+  );
+  const maxMb = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_MAX_MB",
+    DEFAULT_MAX_MB,
+  );
+  const maxBytes = maxMb * MIB;
+  if (!Number.isSafeInteger(maxBytes)) {
+    throw new GatewayStoreConfigError(
+      "NEXUS_GATEWAY_PROJECTION_MAX_MB exceeds maximum safe byte range",
+    );
+  }
+  const pruneIntervalMs = validateBoundedTimerDelayMs(
+    "NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS",
+    parsePositiveIntEnv(
+      env,
+      "NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS",
+      DEFAULT_PRUNE_INTERVAL_MS,
+    ),
+  );
+  return {
+    retentionDays,
+    retentionMs,
+    maxRows,
+    maxBytes,
+    pruneIntervalMs,
+    pruneBatchSize: DEFAULT_PRUNE_BATCH_SIZE,
+    pruneBatchYieldMs: DEFAULT_PRUNE_BATCH_YIELD_MS,
+    pruneMaxBatchesPerPass: DEFAULT_PRUNE_MAX_BATCHES_PER_PASS,
+    vacuumBatchPages: DEFAULT_VACUUM_BATCH_PAGES,
+    vacuumMaxBatchesPerPass: DEFAULT_VACUUM_MAX_BATCHES_PER_PASS,
+  };
+}
+
 export type ParsedLocalGatewayStoreUrl =
   | { kind: "memory" }
   | { kind: "file"; path: string };

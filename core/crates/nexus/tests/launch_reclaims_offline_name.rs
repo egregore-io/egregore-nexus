@@ -345,6 +345,7 @@ fn spawn_request() -> SpawnRequest {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -361,6 +362,7 @@ fn id_launch_request(agent_id: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         headless: true,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -434,6 +436,7 @@ fn codex_resume_request(name: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         headless: false,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -450,6 +453,7 @@ fn codex_resume_request_without_name() -> SpawnRequest {
         harness_args: Vec::new(),
         headless: false,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -466,6 +470,7 @@ fn claude_resume_request(name: &str) -> SpawnRequest {
         harness_args: vec!["--resume".into(), CLAUDE_NATIVE_SESSION.into()],
         headless: false,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -482,6 +487,7 @@ fn opencode_resume_request(name: &str) -> SpawnRequest {
         harness_args: vec!["--session".into(), OPENCODE_NATIVE_SESSION.into()],
         headless: false,
         backend: None,
+        auto_reply: None,
     }
 }
 
@@ -615,6 +621,7 @@ async fn explicit_launch_rejects_cross_project_name_collision() {
                 harness_args: Vec::new(),
                 headless: true,
                 backend: None,
+                auto_reply: None,
             },
             PROJECT,
             None,
@@ -1220,6 +1227,7 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
         harness_args: Vec::new(),
         headless: false,
         backend: Some("pty".into()),
+        auto_reply: None,
     };
 
     let response = state
@@ -2054,6 +2062,7 @@ async fn flag_resume_launch_for_dead_headed_hermes_does_not_revive_in_place() {
         harness_args: stored_tail,
         headless: false,
         backend: None,
+        auto_reply: None,
     };
 
     let response = state.launch_agent(request, PROJECT, None).await.unwrap();
