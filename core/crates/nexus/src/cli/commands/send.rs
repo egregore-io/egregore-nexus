@@ -48,6 +48,25 @@ pub fn read_body_from_reader(
     Ok(body)
 }
 
+/// Validate an optional CLI `--idempotency-key`, rejecting empty or whitespace-only values
+/// while preserving non-empty keys verbatim.
+pub fn normalize_idempotency_key(
+    raw: Option<String>,
+) -> Result<Option<String>, ContractError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            if value.trim().is_empty() {
+                return Err(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: "idempotency key must not be empty".into(),
+                });
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
 /// Issue one send and render its durable message id. Recipient expansion is daemon-owned and is
 /// deliberately not part of the public acknowledgement envelope.
 async fn do_send(client: &StoreClient, req: SendRequest, json: bool) -> ExitCode {
@@ -66,6 +85,9 @@ pub struct DmArgs {
     pub stdin: bool,
     #[arg(long)]
     pub summary: Option<String>,
+    /// Stable retry key scoped to the invoking identity.
+    #[arg(long = "idempotency-key")]
+    pub idempotency_key: Option<String>,
 }
 /// Private 2-party DM.
 pub async fn dm(client: &StoreClient, a: DmArgs, json: bool) -> ExitCode {
@@ -79,6 +101,10 @@ pub async fn dm_with_reader(
     json: bool,
     reader: impl Read,
 ) -> ExitCode {
+    let idempotency_key = match normalize_idempotency_key(a.idempotency_key) {
+        Ok(key) => key,
+        Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
+    };
     let body = match read_body_from_reader(a.message, a.stdin, reader) {
         Ok(body) => body,
         Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
@@ -91,7 +117,7 @@ pub async fn dm_with_reader(
             body,
             mention: vec![],
             metadata: None,
-            idempotency_key: None,
+            idempotency_key,
             auto_reply: false,
         },
         json,
@@ -112,6 +138,9 @@ pub struct PostArgs {
     pub mention: Vec<String>,
     #[arg(long)]
     pub summary: Option<String>,
+    /// Stable retry key scoped to the invoking identity.
+    #[arg(long = "idempotency-key")]
+    pub idempotency_key: Option<String>,
 }
 /// Post to a named thread (fan-out to members).
 pub async fn post(client: &StoreClient, a: PostArgs, json: bool) -> ExitCode {
@@ -125,6 +154,10 @@ pub async fn post_with_reader(
     json: bool,
     reader: impl Read,
 ) -> ExitCode {
+    let idempotency_key = match normalize_idempotency_key(a.idempotency_key) {
+        Ok(key) => key,
+        Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
+    };
     let body = match read_body_from_reader(a.message, a.stdin, reader) {
         Ok(body) => body,
         Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
@@ -137,7 +170,7 @@ pub async fn post_with_reader(
             body,
             mention: a.mention,
             metadata: None,
-            idempotency_key: None,
+            idempotency_key,
             auto_reply: false,
         },
         json,
@@ -157,6 +190,9 @@ pub struct ReplyArgs {
     pub mention: Vec<String>,
     #[arg(long)]
     pub summary: Option<String>,
+    /// Stable retry key scoped to the invoking identity.
+    #[arg(long = "idempotency-key")]
+    pub idempotency_key: Option<String>,
 }
 /// Build the context-aware reply request (no target — the daemon resolves the caller's last inbound
 /// scope, the `<nexus>` the turn arrived with).
@@ -187,16 +223,17 @@ pub async fn reply_with_reader(
     json: bool,
     reader: impl Read,
 ) -> ExitCode {
+    let idempotency_key = match normalize_idempotency_key(a.idempotency_key) {
+        Ok(key) => key,
+        Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
+    };
     let body = match read_body_from_reader(a.message, a.stdin, reader) {
         Ok(body) => body,
         Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
     };
-    do_send(
-        client,
-        build_reply_request(body, a.mention, a.summary),
-        json,
-    )
-    .await
+    let mut req = build_reply_request(body, a.mention, a.summary);
+    req.idempotency_key = idempotency_key;
+    do_send(client, req, json).await
 }
 
 /// `nexus msg publish <topic> (-m <msg> | --stdin)`.
@@ -210,6 +247,9 @@ pub struct PublishArgs {
     pub stdin: bool,
     #[arg(long)]
     pub summary: Option<String>,
+    /// Stable retry key scoped to the invoking identity.
+    #[arg(long = "idempotency-key")]
+    pub idempotency_key: Option<String>,
 }
 /// Publish to a topic (pub/sub fan-out).
 pub async fn publish(client: &StoreClient, a: PublishArgs, json: bool) -> ExitCode {
@@ -223,6 +263,10 @@ pub async fn publish_with_reader(
     json: bool,
     reader: impl Read,
 ) -> ExitCode {
+    let idempotency_key = match normalize_idempotency_key(a.idempotency_key) {
+        Ok(key) => key,
+        Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
+    };
     let body = match read_body_from_reader(a.message, a.stdin, reader) {
         Ok(body) => body,
         Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
@@ -235,7 +279,7 @@ pub async fn publish_with_reader(
             body,
             mention: vec![],
             metadata: None,
-            idempotency_key: None,
+            idempotency_key,
             auto_reply: false,
         },
         json,
@@ -260,6 +304,9 @@ pub struct SendArgs {
     pub summary: Option<String>,
     #[arg(long)]
     pub mention: Vec<String>,
+    /// Stable retry key scoped to the invoking identity.
+    #[arg(long = "idempotency-key")]
+    pub idempotency_key: Option<String>,
 }
 /// Generic send (`--to` resolved DM-vs-thread by the daemon).
 pub async fn send(client: &StoreClient, a: SendArgs, json: bool) -> ExitCode {
@@ -273,6 +320,10 @@ pub async fn send_with_reader(
     json: bool,
     reader: impl Read,
 ) -> ExitCode {
+    let idempotency_key = match normalize_idempotency_key(a.idempotency_key) {
+        Ok(key) => key,
+        Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
+    };
     let body = match read_body_from_reader(a.message, a.stdin, reader) {
         Ok(body) => body,
         Err(e) => return finish_with::<Ack>(Err(e), json, |_| String::new()),
@@ -285,10 +336,131 @@ pub async fn send_with_reader(
             body,
             mention: a.mention,
             metadata: None,
-            idempotency_key: None,
+            idempotency_key,
             auto_reply: false,
         },
         json,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command, MsgCmd};
+    use clap::Parser;
+
+    #[test]
+    fn normalize_idempotency_key_preserves_verbatim_and_rejects_blank() {
+        assert_eq!(normalize_idempotency_key(None).unwrap(), None);
+        assert_eq!(
+            normalize_idempotency_key(Some("req-123".into())).unwrap(),
+            Some("req-123".into())
+        );
+        assert_eq!(
+            normalize_idempotency_key(Some("  exact-key  ".into())).unwrap(),
+            Some("  exact-key  ".into())
+        );
+        for blank in ["", "   ", "\t\n"] {
+            let err = normalize_idempotency_key(Some(blank.into())).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+            assert!(err.message.contains("idempotency key"));
+        }
+    }
+
+    #[test]
+    fn cli_parses_idempotency_key_across_send_subcommands() {
+        let cli = Cli::try_parse_from([
+            "nexus",
+            "dm",
+            "earl@desk",
+            "-m",
+            "hello",
+            "--idempotency-key",
+            "dm-key-1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Dm(args) => assert_eq!(args.idempotency_key.as_deref(), Some("dm-key-1")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_omitted = Cli::try_parse_from(["nexus", "dm", "earl@desk", "-m", "hello"]).unwrap();
+        match cli_omitted.command {
+            Command::Dm(args) => assert_eq!(args.idempotency_key, None),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let msg_reply = Cli::try_parse_from([
+            "nexus",
+            "msg",
+            "reply",
+            "-m",
+            "ack",
+            "--idempotency-key",
+            "reply-key-1",
+        ])
+        .unwrap();
+        match msg_reply.command {
+            Command::Msg(MsgCmd::Reply(args)) => {
+                assert_eq!(args.idempotency_key.as_deref(), Some("reply-key-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let msg_post = Cli::try_parse_from([
+            "nexus",
+            "msg",
+            "post",
+            "ops",
+            "-m",
+            "status",
+            "--idempotency-key",
+            "post-key-1",
+        ])
+        .unwrap();
+        match msg_post.command {
+            Command::Msg(MsgCmd::Post(args)) => {
+                assert_eq!(args.idempotency_key.as_deref(), Some("post-key-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let msg_publish = Cli::try_parse_from([
+            "nexus",
+            "msg",
+            "publish",
+            "alerts",
+            "-m",
+            "done",
+            "--idempotency-key",
+            "pub-key-1",
+        ])
+        .unwrap();
+        match msg_publish.command {
+            Command::Msg(MsgCmd::Publish(args)) => {
+                assert_eq!(args.idempotency_key.as_deref(), Some("pub-key-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let msg_send = Cli::try_parse_from([
+            "nexus",
+            "msg",
+            "send",
+            "--to",
+            "earl@desk",
+            "-m",
+            "hi",
+            "--idempotency-key",
+            "send-key-1",
+        ])
+        .unwrap();
+        match msg_send.command {
+            Command::Msg(MsgCmd::Send(args)) => {
+                assert_eq!(args.idempotency_key.as_deref(), Some("send-key-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

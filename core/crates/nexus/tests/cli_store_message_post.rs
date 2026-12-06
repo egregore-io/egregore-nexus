@@ -202,6 +202,7 @@ async fn cli_dm_submits_message_post_send_through_store_ingress() {
                     message: Some("hello".into()),
                     stdin: false,
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
             )
@@ -232,6 +233,7 @@ async fn cli_post_reply_publish_and_generic_send_preserve_request_shapes() {
                     stdin: false,
                     mention: vec!["ben".into()],
                     summary: Some("s".into()),
+                    idempotency_key: None,
                 },
                 true,
             )
@@ -251,6 +253,7 @@ async fn cli_post_reply_publish_and_generic_send_preserve_request_shapes() {
                     stdin: false,
                     mention: vec![],
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
             )
@@ -270,6 +273,7 @@ async fn cli_post_reply_publish_and_generic_send_preserve_request_shapes() {
                     message: Some("green".into()),
                     stdin: false,
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
             )
@@ -290,6 +294,7 @@ async fn cli_post_reply_publish_and_generic_send_preserve_request_shapes() {
                     stdin: false,
                     summary: None,
                     mention: vec!["ada".into()],
+                    idempotency_key: None,
                 },
                 true,
             )
@@ -640,6 +645,7 @@ async fn cli_send_commands_stdin_preserve_shell_sensitive_body_verbatim() {
                     message: None,
                     stdin: true,
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
                 Cursor::new(body),
@@ -662,6 +668,7 @@ async fn cli_send_commands_stdin_preserve_shell_sensitive_body_verbatim() {
                     stdin: true,
                     mention: vec![],
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
                 Cursor::new(body),
@@ -683,6 +690,7 @@ async fn cli_send_commands_stdin_preserve_shell_sensitive_body_verbatim() {
                     stdin: true,
                     mention: vec![],
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
                 Cursor::new(body),
@@ -704,6 +712,7 @@ async fn cli_send_commands_stdin_preserve_shell_sensitive_body_verbatim() {
                     message: None,
                     stdin: true,
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
                 Cursor::new(body),
@@ -726,6 +735,7 @@ async fn cli_send_commands_stdin_preserve_shell_sensitive_body_verbatim() {
                     stdin: true,
                     summary: None,
                     mention: vec![],
+                    idempotency_key: None,
                 },
                 true,
                 Cursor::new(body),
@@ -756,6 +766,7 @@ async fn cli_send_commands_reject_empty_or_whitespace_bodies_before_enqueue() {
                 message: None,
                 stdin: true,
                 summary: None,
+                idempotency_key: None,
             },
             true,
             Cursor::new(""),
@@ -772,6 +783,7 @@ async fn cli_send_commands_reject_empty_or_whitespace_bodies_before_enqueue() {
                 stdin: true,
                 mention: vec![],
                 summary: None,
+                idempotency_key: None,
             },
             true,
             Cursor::new(" \n\t "),
@@ -787,6 +799,7 @@ async fn cli_send_commands_reject_empty_or_whitespace_bodies_before_enqueue() {
                 stdin: false,
                 mention: vec![],
                 summary: None,
+                idempotency_key: None,
             },
             true,
             Cursor::new("ignored"),
@@ -832,6 +845,7 @@ async fn cli_message_post_contract_errors_exit_nonzero() {
                     message: Some("?".into()),
                     stdin: false,
                     summary: None,
+                    idempotency_key: None,
                 },
                 true,
             )
@@ -853,4 +867,92 @@ async fn cli_message_post_contract_errors_exit_nonzero() {
         .unwrap();
 
     assert_ne!(task.await.unwrap(), ExitCode::SUCCESS);
+}
+
+#[tokio::test]
+async fn cli_send_idempotency_key_propagates_and_rejects_blank() {
+    let store = migrated_store().await;
+    let cli = client(store.clone());
+
+    assert_ne!(
+        send::dm_with_reader(
+            &cli,
+            DmArgs {
+                name: "ben".into(),
+                message: Some("hello".into()),
+                stdin: false,
+                summary: None,
+                idempotency_key: Some("   \t ".into()),
+            },
+            true,
+            Cursor::new(""),
+        )
+        .await,
+        ExitCode::SUCCESS
+    );
+    assert_eq!(command_count(&store).await, 0);
+
+    let dm_task = tokio::spawn({
+        let cli = cli.clone();
+        async move {
+            send::dm(
+                &cli,
+                DmArgs {
+                    name: "ben".into(),
+                    message: Some("hello".into()),
+                    stdin: false,
+                    summary: None,
+                    idempotency_key: Some("cli-dm-key-1".into()),
+                },
+                true,
+            )
+            .await
+        }
+    });
+    complete_next(store.clone(), 1, None).await;
+    assert_eq!(dm_task.await.unwrap(), ExitCode::SUCCESS);
+
+    let req = request_at(&store, 1).await;
+    assert_eq!(req.idempotency_key.as_deref(), Some("cli-dm-key-1"));
+    let row = wait_for_nth_command(&store, 1).await;
+    assert_eq!(row.idempotency_key.as_deref(), Some("cli-dm-key-1"));
+
+    // Repeating with the same idempotency key hits the completed row without inserting a second command.
+    assert_eq!(
+        send::dm(
+            &cli,
+            DmArgs {
+                name: "ben".into(),
+                message: Some("hello".into()),
+                stdin: false,
+                summary: None,
+                idempotency_key: Some("cli-dm-key-1".into()),
+            },
+            true,
+        )
+        .await,
+        ExitCode::SUCCESS
+    );
+    assert_eq!(command_count(&store).await, 1);
+
+    let omitted_task = tokio::spawn({
+        let cli = cli.clone();
+        async move {
+            send::dm(
+                &cli,
+                DmArgs {
+                    name: "ben".into(),
+                    message: Some("second".into()),
+                    stdin: false,
+                    summary: None,
+                    idempotency_key: None,
+                },
+                true,
+            )
+            .await
+        }
+    });
+    complete_next(store.clone(), 2, None).await;
+    assert_eq!(omitted_task.await.unwrap(), ExitCode::SUCCESS);
+    assert_eq!(request_at(&store, 2).await.idempotency_key, None);
 }
