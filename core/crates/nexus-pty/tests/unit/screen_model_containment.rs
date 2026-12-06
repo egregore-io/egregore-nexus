@@ -13,6 +13,8 @@ mod screen_model_containment {
         resizes: Mutex<Vec<(u16, u16)>>,
         lag_on_attach: AtomicBool,
         native_viewport: AtomicBool,
+        fail_resize: AtomicBool,
+        resize_attempts: AtomicUsize,
     }
 
     struct TestWriter(Arc<Mutex<Vec<Vec<u8>>>>);
@@ -38,6 +40,10 @@ mod screen_model_containment {
         }
 
         fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+            self.resize_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_resize.load(Ordering::SeqCst) {
+                return Err("fixture resize refused".into());
+            }
             *self.size.lock().unwrap() = (cols, rows);
             self.resizes.lock().unwrap().push((cols, rows));
             Ok(())
@@ -66,21 +72,71 @@ mod screen_model_containment {
         )
     }
 
-    fn fixture_with(
-        lag_on_attach: bool,
-        witness: RepaintWitness,
-    ) -> (Arc<TestBackend>, Arc<ScreenModelBackend>) {
+    fn test_backend(lag_on_attach: bool) -> Arc<TestBackend> {
         let (outputs, _) = broadcast::channel(32);
-        let backend = Arc::new(TestBackend {
+        Arc::new(TestBackend {
             outputs,
             writes: Arc::new(Mutex::new(Vec::new())),
             size: Mutex::new((80, 24)),
             resizes: Mutex::new(Vec::new()),
             lag_on_attach: AtomicBool::new(lag_on_attach),
             native_viewport: AtomicBool::new(false),
-        });
+            fail_resize: AtomicBool::new(false),
+            resize_attempts: AtomicUsize::new(0),
+        })
+    }
+
+    fn fixture_with(
+        lag_on_attach: bool,
+        witness: RepaintWitness,
+    ) -> (Arc<TestBackend>, Arc<ScreenModelBackend>) {
+        let backend = test_backend(lag_on_attach);
         let model = ScreenModelBackend::wrap_with_witness(backend.clone(), witness);
         (backend, model)
+    }
+
+    /// The model's reader thread held at its loop top, so a test can fault the
+    /// parser and queue output before recovery runs (T-1072).
+    fn paused_fixture() -> (
+        Arc<TestBackend>,
+        Arc<ScreenModelBackend>,
+        Arc<crate::screen_model::ReaderPauseGate>,
+    ) {
+        let backend = test_backend(false);
+        let gate = Arc::new(crate::screen_model::ReaderPauseGate::new());
+        let model = ScreenModelBackend::wrap_with_reader_gate_for_test(
+            backend.clone(),
+            RepaintWitness::FullWidthComposer(TuiSubmitStrategy::Claude),
+            gate.clone(),
+        );
+        gate.pause();
+        let reached = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), gate.wait_until_paused()).await
+            });
+        assert!(
+            reached.is_ok(),
+            "screen model reader reaches the pause gate"
+        );
+        (backend, model, gate)
+    }
+
+    /// A bounded receive: a viewer that never gets its bytes fails the test
+    /// instead of hanging the build slot (T-1072).
+    fn recv_within(rx: &mut broadcast::Receiver<Vec<u8>>, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match rx.try_recv() {
+                Ok(bytes) => return Some(bytes),
+                Err(broadcast::error::TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
     }
 
     fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -144,7 +200,10 @@ mod screen_model_containment {
         assert!(model.snapshot().is_none());
         let mut viewers = model.attach().reader;
         backend.outputs.send(b"\x1b[?2004h".to_vec()).unwrap();
-        assert_eq!(viewers.blocking_recv().unwrap(), b"\x1b[?2004h");
+        assert_eq!(
+            recv_within(&mut viewers, Duration::from_secs(2)).as_deref(),
+            Some(&b"\x1b[?2004h"[..])
+        );
         backend.outputs.send(b"\x1b[6n".to_vec()).unwrap();
 
         other.outputs.send(b"other session".to_vec()).unwrap();
@@ -182,6 +241,61 @@ mod screen_model_containment {
                 .map(|snapshot| (snapshot.cols, snapshot.rows)),
             Some((cols, rows))
         );
+    }
+
+    // T-1072: t503 hung because viewer output was lost while the parser was
+    // quarantined, and the test waited for it with no timeout. Both loss paths
+    // are pinned here deterministically with the reader pause gate.
+    #[test]
+    fn t1072_output_queued_before_a_repaint_still_reaches_viewers() {
+        let (backend, model, gate) = paused_fixture();
+        let mut viewers = model.attach().reader;
+        let fault: Option<()> = model.with_parsers(|_| panic!("simulated parser failure"));
+        assert!(fault.is_none());
+        // Queued while the reader is held: recovery's resubscribe used to drop it.
+        backend.outputs.send(b"\x1b[?2004h".to_vec()).unwrap();
+        gate.resume();
+        assert_eq!(
+            recv_within(&mut viewers, Duration::from_secs(2)).as_deref(),
+            Some(&b"\x1b[?2004h"[..])
+        );
+        assert!(wait_for(Duration::from_secs(2), || {
+            backend.resizes.lock().unwrap().last() == Some(&(79, 24))
+        }));
+        assert_unavailable(&model);
+        assert!(backend.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn t1072_output_while_no_parser_exists_still_reaches_viewers_unanswered() {
+        let (backend, model, gate) = paused_fixture();
+        let mut viewers = model.attach().reader;
+        // The repaint request fails, so recovery leaves no parser until its retry.
+        backend.fail_resize.store(true, Ordering::SeqCst);
+        let fault: Option<()> = model.with_parsers(|_| panic!("simulated parser failure"));
+        assert!(fault.is_none());
+        gate.resume();
+        assert!(wait_for(Duration::from_secs(2), || {
+            backend.resize_attempts.load(Ordering::SeqCst) >= 1
+        }));
+        assert!(
+            model.with_parsers(|_| ()).is_none(),
+            "no parser while recovery waits"
+        );
+
+        backend.outputs.send(b"\x1b[?2004h".to_vec()).unwrap();
+        assert_eq!(
+            recv_within(&mut viewers, Duration::from_secs(2)).as_deref(),
+            Some(&b"\x1b[?2004h"[..])
+        );
+        // A query passes to viewers like any output, and the model answers nothing.
+        backend.outputs.send(b"\x1b[6n".to_vec()).unwrap();
+        assert_eq!(
+            recv_within(&mut viewers, Duration::from_secs(2)).as_deref(),
+            Some(&b"\x1b[6n"[..])
+        );
+        assert!(backend.writes.lock().unwrap().is_empty());
+        assert_unavailable(&model);
     }
 
     #[test]

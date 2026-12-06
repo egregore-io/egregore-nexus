@@ -527,13 +527,13 @@ impl ScreenModelBackend {
             target_cols + 1
         };
         if self.nudged_width.swap(false, Ordering::AcqRel) {
-            if let Some(ep) = reader.resubscribe(self.inner.as_ref()) {
+            if let Some(ep) = reader.resubscribe(self.inner.as_ref(), &self.viewer_output) {
                 *self.consumer_epoch.lock().unwrap() = Some(ep);
             }
             let _ = self.inner.resize(target_cols, target_rows);
             std::thread::sleep(RESIZE_NUDGE);
         }
-        if let Some(ep) = reader.resubscribe(self.inner.as_ref()) {
+        if let Some(ep) = reader.resubscribe(self.inner.as_ref(), &self.viewer_output) {
             *self.consumer_epoch.lock().unwrap() = Some(ep);
         }
         self.inner.resize(nudge_cols, target_rows)?;
@@ -569,7 +569,7 @@ impl ScreenModelBackend {
             return Ok(false);
         }
         *self.parsers.lock().unwrap() = None;
-        if let Some(ep) = reader.resubscribe(self.inner.as_ref()) {
+        if let Some(ep) = reader.resubscribe(self.inner.as_ref(), &self.viewer_output) {
             *self.consumer_epoch.lock().unwrap() = Some(ep);
         }
         self.inner.resize(expected_cols, expected_rows)?;
@@ -644,13 +644,13 @@ impl ScreenModelBackend {
         let (cols, rows) = *size;
         *self.parsers.lock().unwrap() = None;
         let nudge_cols = if cols > 2 { cols - 1 } else { cols + 1 };
-        if let Some(ep) = reader.resubscribe(self.inner.as_ref()) {
+        if let Some(ep) = reader.resubscribe(self.inner.as_ref(), &self.viewer_output) {
             *self.consumer_epoch.lock().unwrap() = Some(ep);
         }
         self.inner.resize(nudge_cols, rows)?;
         self.nudged_width.store(true, Ordering::Release);
         std::thread::sleep(RESIZE_NUDGE);
-        if let Some(ep) = reader.resubscribe(self.inner.as_ref()) {
+        if let Some(ep) = reader.resubscribe(self.inner.as_ref(), &self.viewer_output) {
             *self.consumer_epoch.lock().unwrap() = Some(ep);
         }
         self.inner.resize(cols, rows)?;
@@ -1120,7 +1120,28 @@ impl ScreenReader {
         }
     }
 
-    fn resubscribe(&mut self, inner: &dyn TerminalBackend) -> Option<Arc<LosslessConsumerEpoch>> {
+    /// Start reading afresh for a repaint. Output already queued is stale for the
+    /// parser, but attached viewers still own it (mode changes such as bracketed
+    /// paste), so it is handed to `viewers` before the old reader is dropped. An
+    /// epoch reader is re-seeded instead, and the seed repaints the viewers.
+    fn resubscribe(
+        &mut self,
+        inner: &dyn TerminalBackend,
+        viewers: &broadcast::Sender<Vec<u8>>,
+    ) -> Option<Arc<LosslessConsumerEpoch>> {
+        // Only what is queued now: a producer refilling the old reader must not
+        // keep the repaint waiting, and is released when the reader is dropped.
+        let queued = match self {
+            Self::Epoch(_) => 0,
+            Self::Lossless(rx) => rx.len(),
+            Self::Broadcast(rx) => rx.len(),
+        };
+        for _ in 0..queued {
+            let TryRecvOutcome::Chunk(ScreenChunk::Legacy(bytes)) = self.try_recv() else {
+                break;
+            };
+            let _ = viewers.send(bytes);
+        }
         match self {
             Self::Epoch(_) | Self::Lossless(_) => {
                 let (next, epoch) = Self::open(inner);
@@ -1397,6 +1418,13 @@ async fn read_screen(
                         }
                     })
                     .is_some();
+                // T-1072: with the parser quarantined or being rebuilt the output
+                // is not parsed (and never answered), but attached viewers still
+                // get it. Dropping it lost live mode changes for every viewer
+                // during a repaint recovery.
+                if !processed {
+                    let _ = model.viewer_output.send(bytes);
+                }
                 if let Some(error) = trailing_error {
                     if handle_reader_error(
                         &model,
