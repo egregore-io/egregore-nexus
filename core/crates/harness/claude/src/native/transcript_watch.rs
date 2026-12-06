@@ -33,6 +33,8 @@ mod imp {
         | libc::IN_DELETE_SELF
         | libc::IN_MOVE_SELF;
 
+    const MAX_BATCHED_EVENTS: usize = 512;
+
     #[repr(C, align(8))]
     struct AlignedEventBuf([u8; 4096]);
 
@@ -114,8 +116,7 @@ mod imp {
             } else {
                 return;
             }
-            if let Some(ref async_fd) = self.fd {
-                let raw_fd = async_fd.get_ref().as_raw_fd();
+            if let Some(raw_fd) = self.fd.as_ref().map(|fd| fd.get_ref().as_raw_fd()) {
                 let old_file_wd = self.targets[index].file_wd.take();
                 let old_parent_wd = self.targets[index].parent_wd.take();
                 if let Some(wd) = old_file_wd {
@@ -178,10 +179,9 @@ mod imp {
         }
 
         fn rearm_all_file_wds(&mut self) {
-            let Some(ref async_fd) = self.fd else {
+            let Some(raw_fd) = self.fd.as_ref().map(|fd| fd.get_ref().as_raw_fd()) else {
                 return;
             };
-            let raw_fd = async_fd.get_ref().as_raw_fd();
             let mut removed = Vec::new();
             for target in &mut self.targets {
                 if let Some(wd) = target.file_wd.take() {
@@ -198,12 +198,12 @@ mod imp {
             self.ensure_armed();
         }
 
-        fn process_event(&mut self, event: &libc::inotify_event, name: &[u8]) -> (bool, bool) {
-            if event.mask & libc::IN_Q_OVERFLOW != 0 {
+        fn process_event(&mut self, wd: i32, mask: u32, name: &[u8]) -> (bool, bool) {
+            if mask & libc::IN_Q_OVERFLOW != 0 {
                 return (true, true);
             }
-            if event.mask & libc::IN_IGNORED != 0 {
-                let matched = self.clear_wd(event.wd);
+            if mask & libc::IN_IGNORED != 0 {
+                let matched = self.clear_wd(wd);
                 return (matched, true);
             }
             let mut relevant = false;
@@ -211,39 +211,38 @@ mod imp {
             let mut rearm_file_indices = Vec::new();
             let mut rearm_parent_indices = Vec::new();
             for (idx, target) in self.targets.iter().enumerate() {
-                if target.file_wd == Some(event.wd) {
+                if target.file_wd == Some(wd) {
                     relevant = true;
-                    if event.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+                    if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
                         needs_rearm = true;
                         rearm_file_indices.push(idx);
                     }
-                } else if target.parent_wd == Some(event.wd) {
-                    if event.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+                } else if target.parent_wd == Some(wd) {
+                    if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
                         relevant = true;
                         needs_rearm = true;
                         rearm_parent_indices.push(idx);
                     } else if !target.file_name.is_empty() && name == target.file_name.as_slice() {
                         relevant = true;
-                        if event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+                        if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
                             needs_rearm = true;
                             rearm_file_indices.push(idx);
                         }
                     }
                 }
             }
-            if let Some(ref async_fd) = self.fd {
-                let raw_fd = async_fd.get_ref().as_raw_fd();
+            if let Some(raw_fd) = self.fd.as_ref().map(|fd| fd.get_ref().as_raw_fd()) {
                 for idx in rearm_file_indices {
-                    if let Some(wd) = self.targets[idx].file_wd.take() {
-                        if !self.wd_still_used(wd) {
-                            rm_watch(raw_fd, wd);
+                    if let Some(old_wd) = self.targets[idx].file_wd.take() {
+                        if !self.wd_still_used(old_wd) {
+                            rm_watch(raw_fd, old_wd);
                         }
                     }
                 }
                 for idx in rearm_parent_indices {
-                    if let Some(wd) = self.targets[idx].parent_wd.take() {
-                        if !self.wd_still_used(wd) {
-                            rm_watch(raw_fd, wd);
+                    if let Some(old_wd) = self.targets[idx].parent_wd.take() {
+                        if !self.wd_still_used(old_wd) {
+                            rm_watch(raw_fd, old_wd);
                         }
                     }
                 }
@@ -270,11 +269,13 @@ mod imp {
                     return;
                 };
                 let raw_fd = guard.get_inner().as_raw_fd();
-                let mut relevant = false;
-                let mut needs_rearm = false;
+                let mut events: Vec<(i32, u32, Vec<u8>)> = Vec::new();
                 let mut overflow = false;
                 let mut failed = false;
                 loop {
+                    if events.len() >= MAX_BATCHED_EVENTS {
+                        break;
+                    }
                     // SAFETY: `raw_fd` is valid and `buf.0` provides `buf.0.len()` writable bytes.
                     let n = unsafe {
                         libc::read(
@@ -323,9 +324,7 @@ mod imp {
                         if event.mask & libc::IN_Q_OVERFLOW != 0 {
                             overflow = true;
                         }
-                        let (ev_rel, ev_rearm) = self.process_event(&event, name);
-                        relevant |= ev_rel;
-                        needs_rearm |= ev_rearm;
+                        events.push((event.wd, event.mask, name.to_vec()));
                         offset += total;
                     }
                 }
@@ -334,6 +333,13 @@ mod imp {
                     self.fd = None;
                     std::future::pending::<()>().await;
                     return;
+                }
+                let mut relevant = false;
+                let mut needs_rearm = false;
+                for (wd, mask, name) in events {
+                    let (ev_rel, ev_rearm) = self.process_event(wd, mask, &name);
+                    relevant |= ev_rel;
+                    needs_rearm |= ev_rearm;
                 }
                 if overflow {
                     self.rearm_all_file_wds();

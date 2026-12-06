@@ -13,15 +13,21 @@ pub const CONTINUITY_BLOCK_SIZE: usize = 64 * 1024;
 /// continuity checks without full-file reads or double SHA-256 on the hot path.
 pub const CONTINUITY_SAMPLE_BYTES: usize = 4096;
 const CHAIN_GENESIS: [u8; 32] = [0u8; 32];
-const MAX_TAIL_CACHE_ENTRIES: usize = 256;
-const MAX_RESCAN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const BLOCK_CHAIN_CHUNK_LEN: usize = 256;
 
 /// Chained SHA-256 hashes over fixed `CONTINUITY_BLOCK_SIZE` blocks plus the trailing partial
 /// block. Each full block hash commits to the previous block's hash (`SHA256(prev || block)`),
 /// allowing O(1) verification of any individual block as well as streaming full-prefix validation.
+///
+/// Completed block hashes are stored in `BLOCK_CHAIN_CHUNK_LEN`-sized `Arc` chunks (16 MiB of
+/// transcript per chunk) so within-block appends are O(1) zero-copy on `Clone` and block-boundary
+/// updates never clone the historical prefix hash vector.
 #[derive(Clone)]
 struct BlockChainState {
-    block_chain: Vec<[u8; 32]>,
+    full_chunks: Vec<std::sync::Arc<Vec<[u8; 32]>>>,
+    tail_chunk: std::sync::Arc<Vec<[u8; 32]>>,
+    total_blocks: usize,
+    last_block_digest: [u8; 32],
     partial_len: usize,
     partial_hasher: sha2::Sha256,
     partial_digest: [u8; 32],
@@ -34,7 +40,10 @@ impl BlockChainState {
         partial_hasher.update(CHAIN_GENESIS);
         let partial_digest = partial_hasher.clone().finalize().into();
         Self {
-            block_chain: Vec::new(),
+            full_chunks: Vec::new(),
+            tail_chunk: std::sync::Arc::new(Vec::new()),
+            total_blocks: 0,
+            last_block_digest: CHAIN_GENESIS,
             partial_len: 0,
             partial_hasher,
             partial_digest,
@@ -51,7 +60,15 @@ impl BlockChainState {
             bytes = &bytes[take..];
             if self.partial_len == CONTINUITY_BLOCK_SIZE {
                 let block_digest: [u8; 32] = self.partial_hasher.clone().finalize().into();
-                self.block_chain.push(block_digest);
+                let tail = std::sync::Arc::make_mut(&mut self.tail_chunk);
+                tail.push(block_digest);
+                if tail.len() == BLOCK_CHAIN_CHUNK_LEN {
+                    let sealed =
+                        std::mem::replace(&mut self.tail_chunk, std::sync::Arc::new(Vec::new()));
+                    self.full_chunks.push(sealed);
+                }
+                self.total_blocks += 1;
+                self.last_block_digest = block_digest;
                 self.partial_hasher = sha2::Sha256::new();
                 self.partial_hasher.update(block_digest);
                 self.partial_len = 0;
@@ -60,17 +77,30 @@ impl BlockChainState {
         self.partial_digest = self.partial_hasher.clone().finalize().into();
     }
 
+    fn get_block(&self, block_index: usize) -> Option<[u8; 32]> {
+        if block_index >= self.total_blocks {
+            return None;
+        }
+        let chunk_idx = block_index / BLOCK_CHAIN_CHUNK_LEN;
+        let in_chunk = block_index % BLOCK_CHAIN_CHUNK_LEN;
+        if chunk_idx < self.full_chunks.len() {
+            self.full_chunks[chunk_idx].get(in_chunk).copied()
+        } else {
+            self.tail_chunk.get(in_chunk).copied()
+        }
+    }
+
     fn prev_chain_for(&self, block_index: usize) -> [u8; 32] {
         if block_index == 0 {
             CHAIN_GENESIS
         } else {
-            self.block_chain[block_index - 1]
+            self.get_block(block_index - 1).unwrap_or(CHAIN_GENESIS)
         }
     }
 
     fn verify_full_block(&self, file: &std::fs::File, block_index: usize, buf: &mut [u8]) -> bool {
         use sha2::Digest;
-        let Some(expected) = self.block_chain.get(block_index) else {
+        let Some(expected) = self.get_block(block_index) else {
             return false;
         };
         let offset = (block_index as u64).saturating_mul(CONTINUITY_BLOCK_SIZE as u64);
@@ -81,7 +111,7 @@ impl BlockChainState {
         hasher.update(self.prev_chain_for(block_index));
         hasher.update(&buf[..CONTINUITY_BLOCK_SIZE]);
         let actual: [u8; 32] = hasher.finalize().into();
-        actual == *expected
+        actual == expected
     }
 
     fn verify_partial_block(&self, file: &std::fs::File, buf: &mut [u8]) -> bool {
@@ -89,12 +119,12 @@ impl BlockChainState {
         if self.partial_len == 0 {
             return true;
         }
-        let offset = (self.block_chain.len() as u64).saturating_mul(CONTINUITY_BLOCK_SIZE as u64);
+        let offset = (self.total_blocks as u64).saturating_mul(CONTINUITY_BLOCK_SIZE as u64);
         if read_exact_at_file(file, offset, &mut buf[..self.partial_len]).is_err() {
             return false;
         }
         let mut hasher = sha2::Sha256::new();
-        hasher.update(self.prev_chain_for(self.block_chain.len()));
+        hasher.update(self.last_block_digest);
         hasher.update(&buf[..self.partial_len]);
         let actual: [u8; 32] = hasher.finalize().into();
         actual == self.partial_digest
@@ -235,6 +265,37 @@ pub(crate) fn update_edge_samples(
     }
 }
 
+pub(crate) fn capture_edge_samples_from_file(
+    file: &std::fs::File,
+    offset: u64,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    if offset == 0 {
+        return Ok(Some((Vec::new(), Vec::new())));
+    }
+    let meta = file.metadata()?;
+    if meta.len() < offset {
+        return Ok(None);
+    }
+    let prefix_len = (offset as usize).min(CONTINUITY_SAMPLE_BYTES);
+    let mut prefix = vec![0u8; prefix_len];
+    match read_exact_at_file(file, 0, &mut prefix) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let mut boundary = Vec::new();
+    if offset > CONTINUITY_SAMPLE_BYTES as u64 {
+        boundary.resize(CONTINUITY_SAMPLE_BYTES, 0);
+        let boundary_offset = offset - CONTINUITY_SAMPLE_BYTES as u64;
+        match read_exact_at_file(file, boundary_offset, &mut boundary) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some((prefix, boundary)))
+}
+
 pub(crate) fn verify_edge_samples(
     file: &std::fs::File,
     checked_len: u64,
@@ -298,37 +359,6 @@ fn floor_resume_offset(bytes: &[u8], start_offset: u64, floor: u64) -> Result<us
     } else {
         Err(line_start)
     }
-}
-
-fn read_chunked_up_to(
-    file: &mut std::fs::File,
-    max_bytes: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    use std::io::Read;
-    if max_bytes == 0 {
-        let mut probe = [0u8; 1];
-        let mut cloned = file.try_clone()?;
-        let more = cloned.read(&mut probe)? > 0;
-        return Ok((Vec::new(), !more));
-    }
-    let mut out = Vec::new();
-    let mut chunk = [0u8; CONTINUITY_BLOCK_SIZE];
-    let mut saw_eof = false;
-    while out.len() < max_bytes {
-        let want = (max_bytes - out.len()).min(chunk.len());
-        let n = file.read(&mut chunk[..want])?;
-        if n == 0 {
-            saw_eof = true;
-            break;
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    if !saw_eof && out.len() >= max_bytes {
-        let mut probe = [0u8; 1];
-        let n = file.read(&mut probe)?;
-        saw_eof = n == 0;
-    }
-    Ok((out, saw_eof))
 }
 
 fn read_exact_at_file(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
@@ -485,14 +515,19 @@ impl ClaudeTranscriptRead {
         start_offset: u64,
         max_bytes: usize,
     ) -> std::io::Result<Self> {
-        use std::io::{Seek, SeekFrom};
+        use std::io::{Read, Seek, SeekFrom};
         let (mut file, meta) = open_regular_transcript_file(path)?;
         let file_len = meta.len();
         let clamped_start = start_offset.min(file_len);
         if clamped_start > 0 {
             file.seek(SeekFrom::Start(clamped_start))?;
         }
-        let (bytes, _) = read_chunked_up_to(&mut file, max_bytes)?;
+        let mut bytes = Vec::new();
+        if max_bytes == usize::MAX {
+            file.read_to_end(&mut bytes)?;
+        } else if max_bytes > 0 {
+            (&mut file).take(max_bytes as u64).read_to_end(&mut bytes)?;
+        }
         Ok(Self {
             path: path.to_owned(),
             handle: std::sync::Arc::new(same_file::Handle::from_file(file)?),
@@ -501,15 +536,6 @@ impl ClaudeTranscriptRead {
             bytes,
             scanned_end: std::sync::OnceLock::new(),
         })
-    }
-
-    /// Incremental stat+seek read driven by a persistent [`ClaudeTranscriptTailCache`].
-    pub fn open_incremental(
-        cache: &mut ClaudeTranscriptTailCache,
-        path: &std::path::Path,
-        max_bytes: usize,
-    ) -> std::io::Result<ClaudeIncrementalRead> {
-        cache.read_incremental(path, max_bytes)
     }
 
     pub fn len(&self) -> u64 {
@@ -530,6 +556,10 @@ impl ClaudeTranscriptRead {
 
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(crate) fn as_file(&self) -> &std::fs::File {
+        self.handle.as_file()
     }
 
     pub fn checkpoint(&self) -> ClaudeTranscriptCheckpoint {
@@ -916,7 +946,7 @@ impl ClaudeTranscriptCheckpoint {
         let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
         let mut step_bytes = 0usize;
 
-        for idx in 0..self.blocks.block_chain.len() {
+        for idx in 0..self.blocks.total_blocks {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -962,533 +992,6 @@ impl ClaudeTranscriptCheckpoint {
     pub fn byte_floor(&self) -> u64 {
         self.len as u64
     }
-}
-
-/// Telemetry counters from one [`ClaudeTranscriptTailCache::read_incremental`] poll.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ClaudeTranscriptReadStats {
-    pub bytes_read: u64,
-    pub bytes_hashed: u64,
-    pub bytes_parsed: u64,
-    pub stat_skipped: bool,
-    pub continuity_ok: bool,
-    pub full_rescan: bool,
-}
-
-/// Result of one [`ClaudeTranscriptTailCache::read_incremental`] poll.
-pub struct ClaudeIncrementalRead {
-    pub read: Option<ClaudeTranscriptRead>,
-    pub checked_offset: u64,
-    pub file_len: u64,
-    pub continues: bool,
-    pub complete: bool,
-    pub stats: ClaudeTranscriptReadStats,
-}
-
-/// Per-path incremental tail state tracking file identity, `checked_offset`, `modified`,
-/// bounded 4 KiB edge samples, and an incremental `Sha256` + `BlockChainState` up to
-/// `checked_offset`.
-#[derive(Clone)]
-pub struct ClaudeTranscriptCursor {
-    path: std::path::PathBuf,
-    file_id: TranscriptFileId,
-    checked_offset: u64,
-    observed_file_len: u64,
-    modified: Option<std::time::SystemTime>,
-    last_read_saw_eof: bool,
-    prefix_sample: Vec<u8>,
-    boundary_tail_sample: Vec<u8>,
-    hasher: sha2::Sha256,
-    blocks: BlockChainState,
-    digest: [u8; 32],
-    handle: std::sync::Arc<same_file::Handle>,
-}
-
-impl ClaudeTranscriptCursor {
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    pub fn file_id(&self) -> TranscriptFileId {
-        self.file_id
-    }
-
-    pub fn checked_offset(&self) -> u64 {
-        self.checked_offset
-    }
-
-    pub fn observed_file_len(&self) -> u64 {
-        self.observed_file_len
-    }
-
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
-    }
-
-    /// Materialize a [`ClaudeTranscriptCheckpoint`] in O(1) by cloning the incremental hasher
-    /// and edge samples without re-reading any file bytes.
-    pub fn to_checkpoint(&self) -> ClaudeTranscriptCheckpoint {
-        ClaudeTranscriptCheckpoint {
-            path: self.path.clone(),
-            handle: Some(self.handle.clone()),
-            len: self.checked_offset as usize,
-            digest: self.digest,
-            hasher: self.hasher.clone(),
-            blocks: self.blocks.clone(),
-            prefix_sample: self.prefix_sample.clone(),
-            boundary_tail_sample: self.boundary_tail_sample.clone(),
-        }
-    }
-}
-
-/// Bounded per-path cache enabling O(0) `stat`-skip when idle, O(1) edge-sample continuity +
-/// seek+delta parsing on append, and bounded streaming rescan on replacement/truncation/rewrite.
-#[derive(Default)]
-pub struct ClaudeTranscriptTailCache {
-    entries: std::collections::HashMap<std::path::PathBuf, ClaudeTranscriptCursor>,
-    order: std::collections::VecDeque<std::path::PathBuf>,
-}
-
-impl ClaudeTranscriptTailCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn invalidate(&mut self, path: &std::path::Path) {
-        self.entries.remove(path);
-        self.order.retain(|candidate| candidate != path);
-    }
-
-    pub fn cursor_for(&self, path: &std::path::Path) -> Option<&ClaudeTranscriptCursor> {
-        self.entries.get(path)
-    }
-
-    pub fn checkpoint_for(&self, path: &std::path::Path) -> Option<ClaudeTranscriptCheckpoint> {
-        self.entries
-            .get(path)
-            .map(ClaudeTranscriptCursor::to_checkpoint)
-    }
-
-    fn insert_cursor(&mut self, cursor: ClaudeTranscriptCursor) {
-        let path = cursor.path.clone();
-        if !self.entries.contains_key(&path) {
-            self.order.push_back(path.clone());
-        }
-        self.entries.insert(path, cursor);
-        while self.entries.len() > MAX_TAIL_CACHE_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-    }
-
-    /// Seed the incremental tail cache from a persisted `(offset, expected_digest)` checkpoint
-    /// after daemon restart using a single bounded 64 KiB streaming pass over `[0..offset]`.
-    /// Returns `Ok(false)` if the file was truncated or its prefix digest disagrees.
-    pub fn seed_from_persisted(
-        &mut self,
-        path: &std::path::Path,
-        offset: u64,
-        expected_digest: [u8; 32],
-    ) -> std::io::Result<bool> {
-        let Some(cp) =
-            ClaudeTranscriptCheckpoint::capture_verified_prefix(path, offset, expected_digest)?
-        else {
-            self.invalidate(path);
-            return Ok(false);
-        };
-        let Some(handle) = cp.handle else {
-            return Ok(false);
-        };
-        let meta = handle.as_file().metadata()?;
-        let file_len = meta.len();
-        let cursor = ClaudeTranscriptCursor {
-            path: path.to_owned(),
-            file_id: TranscriptFileId::from_metadata(&meta),
-            checked_offset: offset,
-            observed_file_len: file_len,
-            modified: meta.modified().ok(),
-            last_read_saw_eof: offset >= file_len,
-            prefix_sample: cp.prefix_sample,
-            boundary_tail_sample: cp.boundary_tail_sample,
-            hasher: cp.hasher,
-            blocks: cp.blocks,
-            digest: cp.digest,
-            handle,
-        };
-        self.insert_cursor(cursor);
-        Ok(true)
-    }
-
-    /// Perform one incremental stat+seek poll on `path`, reading at most `max_bytes` of new data.
-    pub fn read_incremental(
-        &mut self,
-        path: &std::path::Path,
-        max_bytes: usize,
-    ) -> std::io::Result<ClaudeIncrementalRead> {
-        use sha2::Digest;
-        use std::io::{Seek, SeekFrom};
-
-        if let Some(prev) = self.entries.get(path).cloned() {
-            let stat_meta = std::fs::symlink_metadata(path)?;
-            if !stat_meta.file_type().is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing non-regular transcript file {}", path.display()),
-                ));
-            }
-            let stat_id = TranscriptFileId::from_metadata(&stat_meta);
-            let stat_len = stat_meta.len();
-            let stat_mod = stat_meta.modified().ok();
-            if stat_id.is_reliable()
-                && stat_id == prev.file_id
-                && stat_len == prev.observed_file_len
-                && stat_mod.is_some()
-                && stat_mod == prev.modified
-                && (prev.checked_offset == stat_len || prev.last_read_saw_eof)
-            {
-                return Ok(ClaudeIncrementalRead {
-                    read: None,
-                    checked_offset: prev.checked_offset,
-                    file_len: stat_len,
-                    continues: true,
-                    complete: prev.checked_offset >= stat_len,
-                    stats: ClaudeTranscriptReadStats {
-                        stat_skipped: true,
-                        continuity_ok: true,
-                        ..Default::default()
-                    },
-                });
-            }
-
-            let (mut file, fmeta) = open_regular_transcript_file(path)?;
-            let actual_id = TranscriptFileId::from_metadata(&fmeta);
-            let actual_len = fmeta.len();
-            let actual_mod = fmeta.modified().ok();
-            let same_file = if actual_id.is_reliable() && prev.file_id.is_reliable() {
-                actual_id == prev.file_id
-            } else {
-                let opened_handle = same_file::Handle::from_file(file.try_clone()?)?;
-                opened_handle == *prev.handle
-            };
-            if !same_file || actual_len < prev.checked_offset {
-                let (read, cursor, stats) = rescan_streaming_from_zero(
-                    &mut file, path, &fmeta, actual_id, max_bytes, false,
-                )?;
-                let checked_offset = cursor.checked_offset;
-                self.insert_cursor(cursor);
-                return Ok(ClaudeIncrementalRead {
-                    read: Some(read),
-                    checked_offset,
-                    file_len: actual_len,
-                    continues: false,
-                    complete: checked_offset >= actual_len,
-                    stats,
-                });
-            }
-
-            let (edges_ok, edge_bytes) = verify_edge_samples(
-                &file,
-                prev.checked_offset,
-                &prev.prefix_sample,
-                &prev.boundary_tail_sample,
-            );
-            if !edges_ok {
-                file.seek(SeekFrom::Start(0))?;
-                let (read, cursor, mut stats) = rescan_streaming_from_zero(
-                    &mut file, path, &fmeta, actual_id, max_bytes, false,
-                )?;
-                stats.bytes_read = stats.bytes_read.saturating_add(edge_bytes);
-                let checked_offset = cursor.checked_offset;
-                self.insert_cursor(cursor);
-                return Ok(ClaudeIncrementalRead {
-                    read: Some(read),
-                    checked_offset,
-                    file_len: actual_len,
-                    continues: false,
-                    complete: checked_offset >= actual_len,
-                    stats,
-                });
-            }
-
-            if actual_len == prev.checked_offset {
-                let mut updated = prev;
-                updated.observed_file_len = actual_len;
-                updated.modified = actual_mod;
-                updated.last_read_saw_eof = true;
-                self.insert_cursor(updated);
-                return Ok(ClaudeIncrementalRead {
-                    read: None,
-                    checked_offset: prev.checked_offset,
-                    file_len: actual_len,
-                    continues: true,
-                    complete: true,
-                    stats: ClaudeTranscriptReadStats {
-                        bytes_read: edge_bytes,
-                        continuity_ok: true,
-                        ..Default::default()
-                    },
-                });
-            }
-
-            if prev.checked_offset > 0 {
-                file.seek(SeekFrom::Start(prev.checked_offset))?;
-            }
-            let (bytes, saw_eof) = read_chunked_up_to(&mut file, max_bytes)?;
-            let bytes_read = edge_bytes.saturating_add(bytes.len() as u64);
-            let bytes_parsed = bytes.len() as u64;
-            let read = ClaudeTranscriptRead {
-                path: path.to_owned(),
-                handle: std::sync::Arc::new(same_file::Handle::from_file(file)?),
-                start_offset: prev.checked_offset,
-                file_len: actual_len,
-                bytes,
-                scanned_end: std::sync::OnceLock::new(),
-            };
-            let new_checked = read.scanned_end().min(read.len());
-            let mut updated = prev;
-            let mut bytes_hashed = 0u64;
-            if new_checked > updated.checked_offset {
-                let delta_len = (new_checked - updated.checked_offset) as usize;
-                let delta = &read.bytes[..delta_len];
-                updated.hasher.update(delta);
-                updated.blocks.update(delta);
-                updated.digest = updated.hasher.clone().finalize().into();
-                update_edge_samples(
-                    &mut updated.prefix_sample,
-                    &mut updated.boundary_tail_sample,
-                    updated.checked_offset,
-                    delta,
-                );
-                updated.checked_offset = new_checked;
-                bytes_hashed = delta_len as u64;
-            }
-            updated.observed_file_len = actual_len;
-            updated.modified = actual_mod;
-            updated.last_read_saw_eof = saw_eof;
-            updated.handle = read.handle.clone();
-            let checked_offset = updated.checked_offset;
-            self.insert_cursor(updated);
-            return Ok(ClaudeIncrementalRead {
-                read: Some(read),
-                checked_offset,
-                file_len: actual_len,
-                continues: true,
-                complete: checked_offset >= actual_len,
-                stats: ClaudeTranscriptReadStats {
-                    bytes_read,
-                    bytes_hashed,
-                    bytes_parsed,
-                    stat_skipped: false,
-                    continuity_ok: true,
-                    full_rescan: false,
-                },
-            });
-        }
-
-        let (mut file, fmeta) = open_regular_transcript_file(path)?;
-        let actual_id = TranscriptFileId::from_metadata(&fmeta);
-        let actual_len = fmeta.len();
-        let (read, cursor, stats) =
-            rescan_streaming_from_zero(&mut file, path, &fmeta, actual_id, max_bytes, true)?;
-        let checked_offset = cursor.checked_offset;
-        self.insert_cursor(cursor);
-        Ok(ClaudeIncrementalRead {
-            read: Some(read),
-            checked_offset,
-            file_len: actual_len,
-            continues: true,
-            complete: checked_offset >= actual_len,
-            stats,
-        })
-    }
-}
-
-fn scan_complete_json_len(slice: &[u8]) -> usize {
-    let mut consumed = 0usize;
-    let mut subslice_base = 0usize;
-    let mut stream = serde_json::Deserializer::from_slice(slice).into_iter::<Value>();
-    loop {
-        match stream.next() {
-            Some(Ok(_)) => {
-                consumed = subslice_base + stream.byte_offset();
-            }
-            Some(Err(err)) if err.is_eof() => break,
-            Some(Err(_)) => {
-                if let Some(nl) = slice[consumed..].iter().position(|&b| b == b'\n') {
-                    consumed += nl + 1;
-                    subslice_base = consumed;
-                    stream = serde_json::Deserializer::from_slice(&slice[subslice_base..])
-                        .into_iter::<Value>();
-                } else {
-                    break;
-                }
-            }
-            None => {
-                while consumed < slice.len() && slice[consumed].is_ascii_whitespace() {
-                    consumed += 1;
-                }
-                break;
-            }
-        }
-    }
-    consumed
-}
-
-fn rescan_streaming_from_zero(
-    file: &mut std::fs::File,
-    path: &std::path::Path,
-    meta: &std::fs::Metadata,
-    file_id: TranscriptFileId,
-    max_bytes: usize,
-    initial_open: bool,
-) -> std::io::Result<(
-    ClaudeTranscriptRead,
-    ClaudeTranscriptCursor,
-    ClaudeTranscriptReadStats,
-)> {
-    use sha2::Digest;
-    use std::io::Read;
-
-    let file_len = meta.len();
-    let modified = meta.modified().ok();
-    if max_bytes < usize::MAX {
-        let (bytes, saw_eof) = read_chunked_up_to(file, max_bytes)?;
-        let bytes_read = bytes.len() as u64;
-        let read = ClaudeTranscriptRead {
-            path: path.to_owned(),
-            handle: std::sync::Arc::new(same_file::Handle::from_file(file.try_clone()?)?),
-            start_offset: 0,
-            file_len,
-            bytes,
-            scanned_end: std::sync::OnceLock::new(),
-        };
-        let checked_offset = read.scanned_end().min(read.len());
-        let committed = &read.bytes[..checked_offset as usize];
-        let mut hasher = sha2::Sha256::new();
-        let mut blocks = BlockChainState::new();
-        let mut prefix_sample = Vec::new();
-        let mut boundary_tail_sample = Vec::new();
-        hasher.update(committed);
-        blocks.update(committed);
-        update_edge_samples(&mut prefix_sample, &mut boundary_tail_sample, 0, committed);
-        let digest = hasher.clone().finalize().into();
-        let cursor = ClaudeTranscriptCursor {
-            path: path.to_owned(),
-            file_id,
-            checked_offset,
-            observed_file_len: file_len,
-            modified,
-            last_read_saw_eof: saw_eof,
-            prefix_sample,
-            boundary_tail_sample,
-            hasher,
-            blocks,
-            digest,
-            handle: read.handle.clone(),
-        };
-        let stats = ClaudeTranscriptReadStats {
-            bytes_read,
-            bytes_hashed: checked_offset,
-            bytes_parsed: bytes_read,
-            stat_skipped: false,
-            continuity_ok: initial_open,
-            full_rescan: !initial_open,
-        };
-        return Ok((read, cursor, stats));
-    }
-
-    let mut chunk = [0u8; CONTINUITY_BLOCK_SIZE];
-    let mut pending = Vec::new();
-    let mut all_bytes = (file_len <= MAX_RESCAN_BUFFER_BYTES as u64).then(Vec::new);
-    let mut hasher = sha2::Sha256::new();
-    let mut blocks = BlockChainState::new();
-    let mut prefix_sample = Vec::new();
-    let mut boundary_tail_sample = Vec::new();
-    let mut checked_offset = 0u64;
-    let mut bytes_read = 0u64;
-    let mut bytes_parsed = 0u64;
-    let mut at_eof = false;
-    loop {
-        let n = file.read(&mut chunk)?;
-        at_eof = n == 0;
-        if n > 0 {
-            bytes_read = bytes_read.saturating_add(n as u64);
-            if let Some(ref mut buf) = all_bytes {
-                if buf.len().saturating_add(n) <= MAX_RESCAN_BUFFER_BYTES {
-                    buf.extend_from_slice(&chunk[..n]);
-                } else {
-                    all_bytes = None;
-                }
-            }
-            pending.extend_from_slice(&chunk[..n]);
-        }
-        let scan_end = if at_eof {
-            pending.len()
-        } else if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
-            last_nl + 1
-        } else {
-            0
-        };
-        if scan_end > 0 {
-            bytes_parsed = bytes_parsed.saturating_add(scan_end as u64);
-            let consumed = scan_complete_json_len(&pending[..scan_end]);
-            if consumed > 0 {
-                let committed = &pending[..consumed];
-                hasher.update(committed);
-                blocks.update(committed);
-                update_edge_samples(
-                    &mut prefix_sample,
-                    &mut boundary_tail_sample,
-                    checked_offset,
-                    committed,
-                );
-                checked_offset = checked_offset.saturating_add(consumed as u64);
-                pending.drain(..consumed);
-            }
-        }
-        if at_eof || pending.len() > MAX_RESCAN_BUFFER_BYTES {
-            break;
-        }
-    }
-    let digest = hasher.clone().finalize().into();
-    let handle = std::sync::Arc::new(same_file::Handle::from_file(file.try_clone()?)?);
-    let (start_offset, read_bytes) = match all_bytes {
-        Some(buf) => (0, buf),
-        None => (checked_offset, pending),
-    };
-    let read = ClaudeTranscriptRead {
-        path: path.to_owned(),
-        handle: handle.clone(),
-        start_offset,
-        file_len,
-        bytes: read_bytes,
-        scanned_end: std::sync::OnceLock::new(),
-    };
-    let cursor = ClaudeTranscriptCursor {
-        path: path.to_owned(),
-        file_id,
-        checked_offset,
-        observed_file_len: file_len,
-        modified,
-        last_read_saw_eof: at_eof,
-        prefix_sample,
-        boundary_tail_sample,
-        hasher,
-        blocks,
-        digest,
-        handle,
-    };
-    let stats = ClaudeTranscriptReadStats {
-        bytes_read,
-        bytes_hashed: checked_offset,
-        bytes_parsed,
-        stat_skipped: false,
-        continuity_ok: initial_open,
-        full_rescan: !initial_open,
-    };
-    Ok((read, cursor, stats))
 }
 
 /// Native source selected before prompt submission. Callers cannot synthesize its root or

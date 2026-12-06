@@ -1,20 +1,47 @@
-//! Unit & integration tests for Claude transcript incremental stat+seek tailing,
-//! O(1) edge-sample continuity verification, cold-start persisted checkpoint seeding,
+//! Production-path unit & integration tests for Claude transcript incremental stat+seek tailing,
+//! O(1) edge-sample continuity verification, resumed nonzero display-floor anchoring,
 //! floor-bounded model parsing, and Linux inotify `TranscriptFileWatcher`.
 
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-use nexus_harness_claude::native::model_reporting::{
-    ClaudeTranscriptCheckpoint, ClaudeTranscriptRead, ClaudeTranscriptTailCache,
-    CONTINUITY_SAMPLE_BYTES,
+use async_trait::async_trait;
+use nexus_contracts::events::WsEvent;
+use nexus_contracts::ports::EventSink;
+use nexus_contracts::{AgentUpdateKind, SessionId};
+use nexus_harness_claude::native::bridge::{write_launch_settings, ClaudeNativeBridgePaths};
+use nexus_harness_claude::native::forwarder::{
+    file_identity, forward_once, forward_once_with_observations, read_transcript_records_bounded,
+    ClaudeHookObservationSink,
 };
+use nexus_harness_claude::native::model_reporting::{
+    ClaudeResponseModel, ClaudeTranscriptCheckpoint, ClaudeTranscriptRead, CONTINUITY_SAMPLE_BYTES,
+};
+use nexus_harness_claude::native::transcript::ClaudeHookRecord;
 use nexus_harness_claude::native::transcript_watch::TranscriptFileWatcher;
+use nexus_harness_claude::storage::{
+    ClaudeRuntimeInitialCursors, ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo,
+};
+use nexus_store::Store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+#[cfg(target_os = "linux")]
+static MEASURE: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+fn rchar() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").expect("/proc/self/io");
+    io.lines()
+        .find_map(|line| line.strip_prefix("rchar:"))
+        .map(|value| value.trim().parse().unwrap())
+        .expect("rchar")
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -29,7 +56,7 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn assistant_line(id: &str, model: &str, pad_len: usize) -> String {
+fn assistant_line(id: &str, model: &str, text: &str, pad_len: usize) -> String {
     let mut row = json!({
         "type": "assistant",
         "isSidechain": false,
@@ -40,7 +67,7 @@ fn assistant_line(id: &str, model: &str, pad_len: usize) -> String {
             "role": "assistant",
             "id": id,
             "model": model,
-            "content": [{"type": "text", "text": "hello"}],
+            "content": [{"type": "text", "text": text}],
             "stop_reason": "end_turn"
         }
     });
@@ -64,428 +91,994 @@ fn user_line(id: &str, pad_len: usize) -> String {
     format!("{row}\n")
 }
 
+fn make_large_prefix(count: usize) -> String {
+    let mut s = String::new();
+    for i in 0..count {
+        s.push_str(&user_line(&format!("u-{i}"), 900));
+    }
+    assert!(s.len() > 2 * CONTINUITY_SAMPLE_BYTES);
+    s
+}
+
 fn sha256_of(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-#[test]
-fn stat_skip_reads_zero_bytes_when_file_is_unchanged() {
+#[derive(Clone, Default)]
+struct CaptureSink {
+    events: Arc<Mutex<Vec<WsEvent>>>,
+}
+
+#[async_trait]
+impl EventSink for CaptureSink {
+    async fn emit(&self, event: WsEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl CaptureSink {
+    fn take_texts(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|event| match event {
+                WsEvent::AgentUpdate {
+                    kind: AgentUpdateKind::Text,
+                    data,
+                    ..
+                } => Some(data["text"].as_str().unwrap_or_default().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn take_all(&self) -> Vec<WsEvent> {
+        self.events.lock().unwrap().drain(..).collect()
+    }
+}
+
+struct ModelOwner {
+    floor: Mutex<u64>,
+    checkpoint: Mutex<Option<ClaudeTranscriptCheckpoint>>,
+    revoked: AtomicBool,
+    seen: Mutex<Vec<String>>,
+    observe_calls: AtomicUsize,
+}
+
+impl ModelOwner {
+    fn capture(path: &Path) -> Arc<Self> {
+        let checkpoint = ClaudeTranscriptCheckpoint::capture(path).unwrap();
+        Arc::new(Self {
+            floor: Mutex::new(checkpoint.byte_floor()),
+            checkpoint: Mutex::new(Some(checkpoint)),
+            revoked: AtomicBool::new(false),
+            seen: Mutex::new(Vec::new()),
+            observe_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn digest(&self) -> Option<[u8; 32]> {
+        self.checkpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|cp| cp.digest())
+    }
+
+    fn checkpoint_clone(&self) -> Option<ClaudeTranscriptCheckpoint> {
+        self.checkpoint.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ClaudeHookObservationSink for ModelOwner {
+    fn observe_hooks(&self, _: &[ClaudeHookRecord], _: Option<u64>, _: bool) {}
+
+    fn model_byte_floor(&self, path: &Path) -> Option<u64> {
+        let checkpoint = self.checkpoint.lock().unwrap();
+        checkpoint
+            .as_ref()
+            .filter(|cp| cp.matches_path(path))
+            .map(|_| *self.floor.lock().unwrap())
+    }
+
+    fn observe_models(
+        &self,
+        _: &Path,
+        records: &[(ClaudeResponseModel, u64)],
+        source: Option<&ClaudeTranscriptRead>,
+        _: bool,
+    ) {
+        self.observe_calls.fetch_add(1, Ordering::SeqCst);
+        let mut checkpoint = self.checkpoint.lock().unwrap();
+        let Some(previous) = checkpoint.as_ref() else {
+            return;
+        };
+        let Some(source) = source else {
+            if !previous.is_missing() {
+                self.revoked.store(true, Ordering::SeqCst);
+                *checkpoint = None;
+            }
+            return;
+        };
+        let mut floor = self.floor.lock().unwrap();
+        let has_new_candidates = records.iter().any(|(_, offset)| *offset > *floor);
+        let ok = if has_new_candidates {
+            source.continues(previous)
+        } else {
+            source.continues_metadata(previous)
+        };
+        if !ok {
+            self.revoked.store(true, Ordering::SeqCst);
+            *checkpoint = None;
+            return;
+        }
+        for (record, offset) in records {
+            if *offset > *floor {
+                *floor = *offset;
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(record.native_message_id.clone());
+            }
+        }
+        if source.start_offset() <= *floor {
+            let scanned_end = source.scanned_end().min(source.len());
+            if scanned_end > *floor {
+                *floor = scanned_end;
+            }
+        }
+        *checkpoint = Some(source.checkpoint_continuing(previous));
+    }
+}
+
+async fn setup_forwarder(
+    label: &str,
+) -> (
+    Arc<Store>,
+    SessionId,
+    ClaudeNativeBridgePaths,
+    CaptureSink,
+    PathBuf,
+) {
+    let dir = temp_dir(label);
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId(format!("s_{label}"));
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    write_launch_settings(&paths, label, "default", "/usr/bin/nexus").unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    let launch_cwd = dir.join("cwd");
+    std::fs::create_dir_all(&launch_cwd).unwrap();
+    let launch = ClaudeRuntimeLaunch {
+        runtime_id: session.clone(),
+        bridge_dir: paths.bridge_dir.clone(),
+        claude_session_id: Some("native".to_string()),
+        launch_cwd,
+        transcript_path: Some(transcript),
+        bridge_pid: None,
+        hook_pids_json: None,
+    };
+    ClaudeRuntimeStateRepo::new(&store)
+        .upsert_launch(launch)
+        .await
+        .unwrap();
+    (store, session, paths, CaptureSink::default(), dir)
+}
+
+#[tokio::test]
+async fn stat_skip_unchanged_poll_returns_unchanged_and_reads_zero_bytes() {
     let dir = temp_dir("stat-skip");
     let path = dir.join("transcript.jsonl");
     let initial = format!(
         "{}{}",
         user_line("u1", 200),
-        assistant_line("m1", "claude-sonnet-4-5", 200)
+        assistant_line("m1", "claude-sonnet-4-5", "HELLO_STAT", 200)
     );
     std::fs::write(&path, &initial).unwrap();
 
-    let mut cache = ClaudeTranscriptTailCache::new();
-    let first = cache.read_incremental(&path, 262_144).unwrap();
-    assert!(first.continues);
-    assert!(first.complete);
-    assert!(!first.stats.stat_skipped);
-    assert_eq!(first.checked_offset, initial.len() as u64);
-
-    let second = cache.read_incremental(&path, 262_144).unwrap();
-    assert!(second.read.is_none());
-    assert!(second.continues);
-    assert!(second.complete);
-    assert!(second.stats.stat_skipped);
-    assert_eq!(second.stats.bytes_read, 0);
-    assert_eq!(second.stats.bytes_hashed, 0);
-    assert_eq!(second.stats.bytes_parsed, 0);
-    assert_eq!(second.checked_offset, initial.len() as u64);
-
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn append_only_growth_reads_and_hashes_only_delta_with_exact_sha256() {
-    let dir = temp_dir("append-growth");
-    let path = dir.join("transcript.jsonl");
-
-    // > 16 KiB initial file so both prefix and pre-offset boundary tail samples are exercised.
-    let mut initial = String::new();
-    for i in 0..20 {
-        initial.push_str(&user_line(&format!("u-{i}"), 900));
-    }
-    assert!(initial.len() > 2 * CONTINUITY_SAMPLE_BYTES);
-    std::fs::write(&path, &initial).unwrap();
-
-    let mut cache = ClaudeTranscriptTailCache::new();
-    let first = cache.read_incremental(&path, 262_144).unwrap();
-    assert_eq!(first.checked_offset, initial.len() as u64);
-    assert_eq!(
-        cache.checkpoint_for(&path).unwrap().digest(),
-        sha256_of(initial.as_bytes())
-    );
-
-    let appended = format!(
-        "{}{}",
-        user_line("u-new", 40),
-        assistant_line("m-new", "claude-opus-4-6", 40)
-    );
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap();
-    file.write_all(appended.as_bytes()).unwrap();
-    drop(file);
-
-    let second = cache.read_incremental(&path, 262_144).unwrap();
-    assert!(second.continues);
-    assert!(second.complete);
-    assert!(!second.stats.stat_skipped);
-    assert!(!second.stats.full_rescan);
-    assert_eq!(
-        second.stats.bytes_hashed,
-        appended.len() as u64,
-        "only newly committed delta bytes should be hashed"
-    );
-    assert_eq!(
-        second.stats.bytes_parsed,
-        appended.len() as u64,
-        "only newly appended bytes should be parsed"
-    );
-    assert!(
-        second.stats.bytes_read <= (2 * CONTINUITY_SAMPLE_BYTES + appended.len()) as u64,
-        "read {} bytes, expected O(1) edge samples + delta",
-        second.stats.bytes_read
-    );
-
-    let read = second.read.expect("growth poll returns delta read");
-    assert_eq!(read.start_offset(), initial.len() as u64);
-    let models = read.response_models_after(initial.len() as u64);
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].0.native_message_id, "m-new");
-
-    let full_bytes = std::fs::read(&path).unwrap();
-    assert_eq!(
-        cache.checkpoint_for(&path).unwrap().digest(),
-        sha256_of(&full_bytes),
-        "incremental checkpoint SHA-256 must match full-file SHA-256 bit-for-bit"
-    );
-
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn partial_trailing_json_line_split_across_polls_never_advances_or_duplicates() {
-    let dir = temp_dir("partial-line");
-    let path = dir.join("transcript.jsonl");
-    let initial = format!("{}{}", user_line("u0", 5000), user_line("u1", 5000));
-    std::fs::write(&path, &initial).unwrap();
-
-    let mut cache = ClaudeTranscriptTailCache::new();
-    let p1 = cache.read_incremental(&path, 262_144).unwrap();
-    assert_eq!(p1.checked_offset, initial.len() as u64);
-
-    let full_line = assistant_line("m-partial", "claude-opus-4-6", 50);
-    let split = full_line.find("\"content\"").unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap();
-    file.write_all(&full_line.as_bytes()[..split]).unwrap();
-    drop(file);
-
-    // Poll while trailing line is incomplete: checked_offset and SHA-256 must stay at initial.len().
-    let p2 = cache.read_incremental(&path, 262_144).unwrap();
-    assert!(p2.continues);
-    assert!(!p2.complete);
-    assert_eq!(p2.checked_offset, initial.len() as u64);
-    assert_eq!(p2.stats.bytes_hashed, 0);
-    assert_eq!(
-        cache.checkpoint_for(&path).unwrap().digest(),
-        sha256_of(initial.as_bytes())
-    );
-
-    // Idle poll while incomplete line sits untouched at EOF: stat-skip avoids re-reading/re-parsing.
-    let p3 = cache.read_incremental(&path, 262_144).unwrap();
-    assert!(p3.stats.stat_skipped);
-    assert_eq!(p3.stats.bytes_read, 0);
-    assert_eq!(p3.checked_offset, initial.len() as u64);
-
-    // Complete the partial line on disk.
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap();
-    file.write_all(&full_line.as_bytes()[split..]).unwrap();
-    drop(file);
-
-    let p4 = cache.read_incremental(&path, 262_144).unwrap();
-    assert!(p4.continues);
-    assert!(p4.complete);
-    assert!(!p4.stats.stat_skipped);
-    assert_eq!(p4.checked_offset, (initial.len() + full_line.len()) as u64);
-    let read = p4.read.unwrap();
-    let models = read.response_models_after(initial.len() as u64);
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].0.native_message_id, "m-partial");
-
-    let expected_all = format!("{initial}{full_line}");
-    assert_eq!(
-        cache.checkpoint_for(&path).unwrap().digest(),
-        sha256_of(expected_all.as_bytes())
-    );
-
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn continuity_breaks_detected_on_truncation_replacement_prefix_and_boundary_tail_overwrite() {
-    let dir = temp_dir("continuity-breaks");
-
-    let make_large = || {
-        let mut s = String::new();
-        for i in 0..20 {
-            s.push_str(&user_line(&format!("row-{i}"), 900));
-        }
-        s
-    };
-
-    // 1. Truncation (len < checked_offset)
-    {
-        let path = dir.join("truncate.jsonl");
-        let orig = make_large();
-        std::fs::write(&path, &orig).unwrap();
-        let mut cache = ClaudeTranscriptTailCache::new();
-        assert!(cache.read_incremental(&path, 262_144).unwrap().continues);
-
-        let shorter = user_line("short", 10);
-        std::fs::write(&path, &shorter).unwrap();
-        let res = cache.read_incremental(&path, 262_144).unwrap();
-        assert!(!res.continues, "truncation must report !continues");
-        assert!(res.stats.full_rescan);
-        assert_eq!(res.checked_offset, shorter.len() as u64);
-        assert_eq!(
-            cache.checkpoint_for(&path).unwrap().digest(),
-            sha256_of(shorter.as_bytes())
-        );
-    }
-
-    // 2. Atomic rename replacement (new inode, larger length)
-    {
-        let path = dir.join("replace.jsonl");
-        let tmp = dir.join("replace.tmp");
-        let orig = make_large();
-        std::fs::write(&path, &orig).unwrap();
-        let mut cache = ClaudeTranscriptTailCache::new();
-        assert!(cache.read_incremental(&path, 262_144).unwrap().continues);
-
-        let mut replacement = orig.clone();
-        replacement.push_str(&user_line("extra", 20));
-        std::fs::write(&tmp, &replacement).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
-
-        let res = cache.read_incremental(&path, 262_144).unwrap();
-        assert!(
-            !res.continues,
-            "atomic rename replacement must report !continues even with identical/longer bytes"
-        );
-        assert!(res.stats.full_rescan);
-    }
-
-    // 3. In-place prefix overwrite (same inode, larger length, mutated byte at offset 0..4096)
-    {
-        let path = dir.join("prefix_overwrite.jsonl");
-        let mut orig = make_large().into_bytes();
-        std::fs::write(&path, &orig).unwrap();
-        let mut cache = ClaudeTranscriptTailCache::new();
-        assert!(cache.read_incremental(&path, 262_144).unwrap().continues);
-
-        orig[128] = if orig[128] == b'u' { b'v' } else { b'u' };
-        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.seek(SeekFrom::Start(0)).unwrap();
-        f.write_all(&orig[..256]).unwrap();
-        f.seek(SeekFrom::End(0)).unwrap();
-        f.write_all(user_line("tail", 10).as_bytes()).unwrap();
-        drop(f);
-
-        let res = cache.read_incremental(&path, 262_144).unwrap();
-        assert!(
-            !res.continues,
-            "in-place prefix overwrite on same inode must report !continues"
-        );
-        assert!(res.stats.full_rescan);
-    }
-
-    // 4. In-place boundary-tail overwrite right before checked_offset (same inode, appended)
-    {
-        let path = dir.join("tail_overwrite.jsonl");
-        let orig = make_large().into_bytes();
-        std::fs::write(&path, &orig).unwrap();
-        let mut cache = ClaudeTranscriptTailCache::new();
-        let first = cache.read_incremental(&path, 262_144).unwrap();
-        assert!(first.continues);
-        let checked = first.checked_offset;
-
-        let mutate_at = checked - 64;
-        let replacement_byte = if orig[mutate_at as usize] == b'u' {
-            b'v'
-        } else {
-            b'u'
-        };
-        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.seek(SeekFrom::Start(mutate_at)).unwrap();
-        f.write_all(&[replacement_byte]).unwrap();
-        f.seek(SeekFrom::End(0)).unwrap();
-        f.write_all(user_line("tail", 10).as_bytes()).unwrap();
-        drop(f);
-
-        let res = cache.read_incremental(&path, 262_144).unwrap();
-        assert!(
-            !res.continues,
-            "in-place boundary-tail overwrite on same inode must report !continues"
-        );
-        assert!(res.stats.full_rescan);
-    }
-
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn cold_start_persisted_checkpoint_verification_seeds_incremental_cache_and_rejects_mismatch() {
-    let dir = temp_dir("cold-start-seed");
-    let path = dir.join("transcript.jsonl");
-
-    // > 150 KiB (spans multiple 64 KiB CONTINUITY_BLOCK_SIZE chunks)
-    let mut initial = String::new();
-    for i in 0..160 {
-        initial.push_str(&user_line(&format!("u-{i}"), 950));
-    }
-    assert!(initial.len() > 150 * 1024);
-    std::fs::write(&path, &initial).unwrap();
-
-    let persisted_offset = initial.len() as u64;
-    let persisted_digest = sha256_of(initial.as_bytes());
-    let mut wrong_digest = persisted_digest;
-    wrong_digest[0] ^= 0xFF;
-
-    let mut restarted_cache = ClaudeTranscriptTailCache::new();
-    assert!(
-        !restarted_cache
-            .seed_from_persisted(&path, persisted_offset, wrong_digest)
-            .unwrap(),
-        "mismatched persisted SHA-256 must be rejected"
-    );
-    assert!(ClaudeTranscriptCheckpoint::capture_verified_prefix(
+    // Direct production reader control: second unchanged poll returns `unchanged: true`,
+    // `source: None`, and performs zero `read()` bytes.
+    let probe_session = SessionId("s_stat_skip_probe".to_string());
+    let first = read_transcript_records_bounded(
+        &probe_session,
         &path,
-        persisted_offset,
-        wrong_digest
+        0,
+        None,
+        Some(0),
+        true,
+        262_144,
+        256,
     )
-    .unwrap()
-    .is_none());
+    .unwrap();
+    assert!(!first.unchanged);
+    assert!(!first.reset);
+    assert!(first.source.is_some());
+    assert_eq!(first.cursor, initial.len() as i64);
+    assert!(first.complete);
 
-    assert!(
-        restarted_cache
-            .seed_from_persisted(&path, persisted_offset, persisted_digest)
-            .unwrap(),
-        "matching persisted SHA-256 must seed incremental cache"
-    );
+    #[cfg(target_os = "linux")]
+    let (second, read_delta) = {
+        let _guard = MEASURE.lock().unwrap();
+        let before = rchar();
+        let second = read_transcript_records_bounded(
+            &probe_session,
+            &path,
+            first.cursor,
+            first.file_id.as_deref(),
+            Some(initial.len() as u64),
+            true,
+            262_144,
+            256,
+        )
+        .unwrap();
+        let after = rchar();
+        (second, after.saturating_sub(before))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let second = read_transcript_records_bounded(
+        &probe_session,
+        &path,
+        first.cursor,
+        first.file_id.as_deref(),
+        Some(initial.len() as u64),
+        true,
+        262_144,
+        256,
+    )
+    .unwrap();
+
+    assert!(second.unchanged);
+    assert!(second.source.is_none());
+    assert!(!second.reset);
+    assert!(second.values.is_empty());
+    assert!(second.complete);
+    assert_eq!(second.cursor, initial.len() as i64);
+    #[cfg(target_os = "linux")]
+    assert_eq!(read_delta, 0, "unchanged stat-skip poll must read 0 bytes");
+
+    // End-to-end forwarder control: idle poll does not invoke `observe_models` or emit events.
+    let (store, session, paths, sink, fdir) = setup_forwarder("stat-skip-fwd").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, &initial).unwrap();
+    let owner = ModelOwner::capture(&transcript);
+
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sink.take_texts(), vec!["HELLO_STAT"]);
+    let calls_after_first = owner.observe_calls.load(Ordering::SeqCst);
+
+    forward_once_with_observations(
+        store,
+        session,
+        paths,
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(sink.take_all().is_empty());
     assert_eq!(
-        restarted_cache.checkpoint_for(&path).unwrap().digest(),
-        persisted_digest
+        owner.observe_calls.load(Ordering::SeqCst),
+        calls_after_first,
+        "unchanged poll must stat-skip without invoking observe_models"
     );
 
-    // Steady-state idle tick after cold-start seed skips completely.
-    let idle = restarted_cache.read_incremental(&path, 262_144).unwrap();
-    assert!(idle.stats.stat_skipped);
-    assert_eq!(idle.stats.bytes_read, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(fdir).unwrap();
+}
 
-    // Append after restart reads only O(1) edge samples + appended bytes (never 150 KiB).
-    let appended = assistant_line("post-restart", "claude-opus-4-6", 30);
+#[tokio::test]
+async fn append_only_growth_parses_delta_with_exact_sha256_and_floor_filtered_models() {
+    let (store, session, paths, sink, dir) = setup_forwarder("append-growth").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+
+    // > 160 KiB initial file (spans multiple 64 KiB chained blocks + both 4 KiB edge samples)
+    // including an older assistant row and an `api-request` snapshot before the floor.
+    let mut initial = make_large_prefix(160);
+    initial.push_str(&assistant_line(
+        "old-pre-floor",
+        "claude-haiku-4-5",
+        "OLD_REPLY",
+        10,
+    ));
+    initial.push_str(&format!(
+        "{}\n",
+        json!({"type": "api-request-blob", "sessionId": "native", "hash": "snap-1"})
+    ));
+    assert!(initial.len() > 150 * 1024);
+    std::fs::write(&transcript, &initial).unwrap();
+
+    let floor = initial.len() as u64;
+    let owner = ModelOwner::capture(&transcript);
+    assert_eq!(owner.digest(), Some(sha256_of(initial.as_bytes())));
+
+    // Sync forwarder up to `initial` (emitting the initial row).
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sink.take_texts(), vec!["OLD_REPLY"]);
+    assert!(owner.seen.lock().unwrap().is_empty());
+
+    // Append new records (including an `api-request` snapshot that must be ignored by model parsing).
+    let appended = format!(
+        "{}{}{}",
+        user_line("u-new", 40),
+        json!({"type": "api-request-blob", "sessionId": "native", "hash": "snap-2"}).to_string()
+            + "\n",
+        assistant_line("m-new", "claude-opus-4-6", "DELTA_REPLY", 40)
+    );
     let mut f = std::fs::OpenOptions::new()
         .append(true)
-        .open(&path)
+        .open(&transcript)
         .unwrap();
     f.write_all(appended.as_bytes()).unwrap();
     drop(f);
 
-    let after = restarted_cache.read_incremental(&path, 262_144).unwrap();
-    assert!(after.continues);
-    assert!(after.stats.bytes_read <= (2 * CONTINUITY_SAMPLE_BYTES + appended.len()) as u64);
+    // Direct bounded-tail control verifies O(1) read size, `response_models_after(floor)`,
+    // and exact delta `checkpoint_continuing` SHA-256.
+    let cp_before = owner.checkpoint_clone().unwrap();
+    let tail_read = ClaudeTranscriptRead::open_tail(&transcript, floor, 262_144).unwrap();
+    assert_eq!(tail_read.start_offset(), floor);
+    assert!(tail_read.continues(&cp_before));
+    let tail_models = tail_read.response_models_after(floor);
+    assert_eq!(tail_models.len(), 1);
+    assert_eq!(tail_models[0].0.native_message_id, "m-new");
+    let full_bytes = std::fs::read(&transcript).unwrap();
+    let expected_sha = sha256_of(&full_bytes);
+    let direct_cp = tail_read.checkpoint_continuing(&cp_before);
+    assert_eq!(direct_cp.digest(), expected_sha);
+    assert!(direct_cp.verify_full_prefix());
+
+    // Real forwarder pass processes only the appended delta and updates `ModelOwner`'s checkpoint
+    // to the bit-for-bit exact full-file SHA-256.
+    forward_once_with_observations(
+        store,
+        session,
+        paths,
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(sink.take_texts(), vec!["DELTA_REPLY"]);
+    assert_eq!(*owner.seen.lock().unwrap(), vec!["m-new"]);
+    assert_eq!(owner.digest(), Some(expected_sha));
+    assert!(owner.checkpoint_clone().unwrap().verify_full_prefix());
+
+    // Mid-line floor ignores the split record and parses only subsequent complete records.
+    let mut second_append = appended.clone();
+    second_append.push_str(&assistant_line(
+        "m-after-mid",
+        "claude-sonnet-4-5",
+        "AFTER_MID",
+        10,
+    ));
+    let tail2_path = dir.join("mid_floor.jsonl");
+    std::fs::write(&tail2_path, format!("{initial}{second_append}")).unwrap();
+    let mid_read = ClaudeTranscriptRead::open_tail(&tail2_path, floor, 262_144).unwrap();
+    let m_new_pos = second_append.find("m-new").unwrap() as u64;
+    let after_mid = mid_read.response_models_after(floor + m_new_pos);
+    let ids: Vec<&str> = after_mid
+        .iter()
+        .map(|(m, _)| m.native_message_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["m-after-mid"]);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn partial_trailing_json_line_split_across_forwarder_polls_never_drops_or_duplicates() {
+    let (store, session, paths, sink, dir) = setup_forwarder("partial-line").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    let initial = make_large_prefix(12);
+    std::fs::write(&transcript, &initial).unwrap();
+
+    let owner = ModelOwner::capture(&transcript);
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(sink.take_all().is_empty());
+
+    // Direct reader probe session mirrors the same cursors to observe `unchanged` on idle poll.
+    let probe_session = SessionId("s_partial_probe".to_string());
+    let p_init = read_transcript_records_bounded(
+        &probe_session,
+        &transcript,
+        0,
+        None,
+        Some(initial.len() as u64),
+        true,
+        262_144,
+        256,
+    )
+    .unwrap();
+    assert_eq!(p_init.cursor, initial.len() as i64);
+
+    // Write incomplete trailing JSON line (split before `"content"`).
+    let full_line = assistant_line("m-partial", "claude-opus-4-6", "PARTIAL_OK", 50);
+    let split = full_line.find("\"content\"").unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    f.write_all(&full_line.as_bytes()[..split]).unwrap();
+    drop(f);
+
+    // Poll while partial line is incomplete: no emission, no cursor/checkpoint advance.
+    let p_partial = read_transcript_records_bounded(
+        &probe_session,
+        &transcript,
+        p_init.cursor,
+        p_init.file_id.as_deref(),
+        Some(initial.len() as u64),
+        true,
+        262_144,
+        256,
+    )
+    .unwrap();
+    assert!(!p_partial.unchanged);
+    assert_eq!(p_partial.cursor, initial.len() as i64);
+    assert!(!p_partial.display_complete);
+
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(sink.take_all().is_empty());
+    assert!(owner.seen.lock().unwrap().is_empty());
+    assert_eq!(owner.digest(), Some(sha256_of(initial.as_bytes())));
+    let state = ClaudeRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.transcript_cursor, initial.len() as i64);
+
+    // Idle poll while partial line sits untouched at EOF: stat-skip avoids spinning.
+    let p_idle = read_transcript_records_bounded(
+        &probe_session,
+        &transcript,
+        p_partial.cursor,
+        p_partial.file_id.as_deref(),
+        Some(initial.len() as u64),
+        true,
+        262_144,
+        256,
+    )
+    .unwrap();
+    assert!(p_idle.unchanged);
+    assert!(p_idle.source.is_none());
+
+    let calls_before_idle = owner.observe_calls.load(Ordering::SeqCst);
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        restarted_cache.checkpoint_for(&path).unwrap().digest(),
-        sha256_of(format!("{initial}{appended}").as_bytes())
+        owner.observe_calls.load(Ordering::SeqCst),
+        calls_before_idle
     );
+    assert!(sink.take_all().is_empty());
+
+    // Complete the trailing JSON line and poll once more.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    f.write_all(&full_line.as_bytes()[split..]).unwrap();
+    drop(f);
+
+    forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths,
+        Arc::new(sink.clone()),
+        None,
+        Some(owner.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sink.take_texts(), vec!["PARTIAL_OK"]);
+    assert_eq!(*owner.seen.lock().unwrap(), vec!["m-partial"]);
+    let expected_all = format!("{initial}{full_line}");
+    assert_eq!(owner.digest(), Some(sha256_of(expected_all.as_bytes())));
+    let final_state = ClaudeRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_state.transcript_cursor, expected_all.len() as i64);
 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn response_models_after_floor_parses_only_records_at_or_after_floor() {
-    let dir = temp_dir("floor-parse");
-    let path = dir.join("transcript.jsonl");
-
-    // Prefix contains malformed JSON + an old assistant record + api-request snapshot records.
-    let old = format!(
-        "{{broken-json-before-floor\n{}{}",
-        assistant_line("old-model", "claude-haiku-4-5", 10),
-        json!({"type": "api-request-blob", "sessionId": "native", "hash": "h1"})
-    );
-    let mut prefix = old;
-    prefix.push('\n');
-    let floor = prefix.len() as u64;
-
-    let fresh1 = assistant_line("fresh-1", "claude-opus-4-6", 10);
-    let fresh2 = assistant_line("fresh-2", "claude-sonnet-4-5", 10);
-    std::fs::write(&path, format!("{prefix}{fresh1}{fresh2}")).unwrap();
-
-    let read = ClaudeTranscriptRead::open(&path).unwrap();
-    let models = read.response_models_after(floor);
-    let ids: Vec<&str> = models
-        .iter()
-        .map(|(m, _)| m.native_message_id.as_str())
-        .collect();
-    assert_eq!(ids, vec!["fresh-1", "fresh-2"]);
-
-    // Mid-line floor (pointing inside fresh1) must skip fresh1 and return only fresh2.
-    let mid_line_floor = floor + 10;
-    let after_mid = read.response_models_after(mid_line_floor);
-    let mid_ids: Vec<&str> = after_mid
-        .iter()
-        .map(|(m, _)| m.native_message_id.as_str())
-        .collect();
-    assert_eq!(mid_ids, vec!["fresh-2"]);
-
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn unbounded_rescan_streams_large_file_with_exact_sha256_and_ignores_api_request() {
-    let dir = temp_dir("large-rescan");
-    let path = dir.join("transcript.jsonl");
-
-    // > 4.5 MiB (> MAX_RESCAN_BUFFER_BYTES) so rescan exercises the 64 KiB streaming path.
-    let line = format!(
-        "{}{}",
-        json!({"type": "api-request-blob", "sessionId": "native", "padding": "b".repeat(2000)}),
-        "\n"
-    );
-    let mut all = Vec::with_capacity(5 * 1024 * 1024);
+#[tokio::test]
+async fn shrink_and_atomic_rename_replacement_reset_without_replay_and_revoke_model_owner() {
+    // 1. Shrink (truncation)
     {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
-        while all.len() < 5 * 1024 * 1024 {
-            out.write_all(line.as_bytes()).unwrap();
-            all.extend_from_slice(line.as_bytes());
-        }
-        let tail = assistant_line("tail-after-blobs", "claude-opus-4-6", 10);
-        out.write_all(tail.as_bytes()).unwrap();
-        all.extend_from_slice(tail.as_bytes());
-        out.flush().unwrap();
+        let (store, session, paths, sink, dir) = setup_forwarder("shrink-reset").await;
+        let transcript = paths.bridge_dir.join("transcript.jsonl");
+        let orig = format!(
+            "{}{}",
+            make_large_prefix(12),
+            assistant_line("m-orig", "claude-sonnet-4-5", "ORIG_REPLY", 20)
+        );
+        std::fs::write(&transcript, &orig).unwrap();
+
+        let owner = ModelOwner::capture(&transcript);
+        forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+            None,
+            Some(owner.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.take_texts(), vec!["ORIG_REPLY"]);
+        assert!(!owner.revoked.load(Ordering::SeqCst));
+
+        let repo = ClaudeRuntimeStateRepo::new(&store);
+        let before_state = repo.find_by_runtime_id(&session).await.unwrap().unwrap();
+        assert_eq!(before_state.transcript_cursor, orig.len() as i64);
+
+        // Truncate to shorter content containing an older assistant row that must NOT replay.
+        let truncated = assistant_line("m-trunc-old", "claude-haiku-4-5", "NO_REPLAY_TRUNC", 10);
+        std::fs::write(&transcript, &truncated).unwrap();
+
+        let probe_session = SessionId("s_shrink_probe".to_string());
+        let direct_reset = read_transcript_records_bounded(
+            &probe_session,
+            &transcript,
+            before_state.transcript_cursor,
+            before_state.transcript_file_id.as_deref(),
+            Some(orig.len() as u64),
+            true,
+            262_144,
+            256,
+        )
+        .unwrap();
+        assert!(direct_reset.reset);
+        assert!(direct_reset.values.is_empty());
+        assert_eq!(direct_reset.cursor, truncated.len() as i64);
+
+        forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+            None,
+            Some(owner.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sink.take_all().is_empty(),
+            "truncation reset must not replay historical rows"
+        );
+        assert!(
+            owner.revoked.load(Ordering::SeqCst),
+            "truncation must revoke stale model checkpoint"
+        );
+        assert!(owner.checkpoint_clone().is_none());
+
+        // Subsequent append after reset tails cleanly.
+        let post_shrink = assistant_line("m-post-shrink", "claude-opus-4-6", "POST_SHRINK_OK", 10);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        f.write_all(post_shrink.as_bytes()).unwrap();
+        drop(f);
+
+        forward_once_with_observations(store, session, paths, Arc::new(sink.clone()), None, None)
+            .await
+            .unwrap();
+        assert_eq!(sink.take_texts(), vec!["POST_SHRINK_OK"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    let mut cache = ClaudeTranscriptTailCache::new();
-    let res = cache.read_incremental(&path, usize::MAX).unwrap();
-    assert!(res.continues);
-    assert!(res.complete);
-    assert_eq!(res.checked_offset, all.len() as u64);
-    assert_eq!(
-        cache.checkpoint_for(&path).unwrap().digest(),
-        sha256_of(&all)
-    );
+    // 2. Atomic-rename replacement (new inode, strictly longer length)
+    {
+        let (store, session, paths, sink, dir) = setup_forwarder("rename-reset").await;
+        let transcript = paths.bridge_dir.join("transcript.jsonl");
+        let tmp = paths.bridge_dir.join("transcript.jsonl.tmp");
+        let orig = make_large_prefix(12);
+        std::fs::write(&transcript, &orig).unwrap();
+
+        let owner = ModelOwner::capture(&transcript);
+        forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+            None,
+            Some(owner.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(sink.take_all().is_empty());
+
+        let repo = ClaudeRuntimeStateRepo::new(&store);
+        let before_state = repo.find_by_runtime_id(&session).await.unwrap().unwrap();
+
+        let replacement = format!(
+            "{}{}",
+            orig,
+            assistant_line(
+                "m-replaced-hist",
+                "claude-sonnet-4-5",
+                "NO_REPLAY_REPLACE",
+                20
+            )
+        );
+        std::fs::write(&tmp, &replacement).unwrap();
+        std::fs::rename(&tmp, &transcript).unwrap();
+
+        let probe_session = SessionId("s_rename_probe".to_string());
+        let direct_reset = read_transcript_records_bounded(
+            &probe_session,
+            &transcript,
+            before_state.transcript_cursor,
+            before_state.transcript_file_id.as_deref(),
+            Some(orig.len() as u64),
+            true,
+            262_144,
+            256,
+        )
+        .unwrap();
+        assert!(direct_reset.reset);
+        assert!(direct_reset.values.is_empty());
+        assert_eq!(direct_reset.cursor, replacement.len() as i64);
+
+        forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+            None,
+            Some(owner.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sink.take_all().is_empty(),
+            "atomic replacement reset must not replay old or replaced rows"
+        );
+        assert!(
+            owner.revoked.load(Ordering::SeqCst),
+            "atomic rename replacement must revoke stale model checkpoint"
+        );
+
+        let post_replace =
+            assistant_line("m-post-replace", "claude-opus-4-6", "POST_REPLACE_OK", 10);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        f.write_all(post_replace.as_bytes()).unwrap();
+        drop(f);
+
+        forward_once_with_observations(store, session, paths, Arc::new(sink.clone()), None, None)
+            .await
+            .unwrap();
+        assert_eq!(sink.take_texts(), vec!["POST_REPLACE_OK"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resumed_nonzero_display_floor_seeds_edge_anchor_and_detects_head_and_tail_rewrites() {
+    for mode in ["head_rewrite", "boundary_tail_rewrite"] {
+        let dir = temp_dir(&format!("r3-nonzero-{mode}"));
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let session = SessionId(format!("s_r3_{mode}"));
+        let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+        write_launch_settings(&paths, mode, "default", "/usr/bin/nexus").unwrap();
+        let transcript = paths.bridge_dir.join("transcript.jsonl");
+        let launch_cwd = dir.join("cwd");
+        std::fs::create_dir_all(&launch_cwd).unwrap();
+
+        let mut initial = make_large_prefix(12);
+        initial.push_str(&assistant_line(
+            "m-hist",
+            "claude-sonnet-4-5",
+            "HISTORICAL_NEVER_REPLAY",
+            20,
+        ));
+        std::fs::write(&transcript, &initial).unwrap();
+        let initial_eof = initial.len() as u64;
+        let live_fid = file_identity(&std::fs::symlink_metadata(&transcript).unwrap());
+
+        ClaudeRuntimeStateRepo::new(&store)
+            .upsert_launch_with_initial_cursors(
+                ClaudeRuntimeLaunch {
+                    runtime_id: session.clone(),
+                    bridge_dir: paths.bridge_dir.clone(),
+                    claude_session_id: Some("native".to_string()),
+                    launch_cwd,
+                    transcript_path: Some(transcript.clone()),
+                    bridge_pid: None,
+                    hook_pids_json: None,
+                },
+                ClaudeRuntimeInitialCursors {
+                    hook_cursor: 0,
+                    hook_file_id: None,
+                    transcript_cursor: initial_eof as i64,
+                    transcript_file_id: Some(live_fid.clone()),
+                    message_delta_cursor: 0,
+                    message_delta_file_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let sink = CaptureSink::default();
+
+        // Resumed forwarder poll at nonzero EOF (`effective_start == initial_eof > 0`) seeds
+        // `edge_anchor` cleanly and emits nothing.
+        let probe_session = SessionId(format!("s_r3_probe_{mode}"));
+        let p1 = read_transcript_records_bounded(
+            &probe_session,
+            &transcript,
+            initial_eof as i64,
+            Some(&live_fid),
+            None,
+            false,
+            262_144,
+            256,
+        )
+        .unwrap();
+        assert!(p1.unchanged);
+        assert!(!p1.reset);
+        assert!(p1.source.is_none());
+
+        forward_once(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(sink.take_all().is_empty());
+
+        // Second unchanged poll at nonzero EOF stat-skips with zero reads.
+        #[cfg(target_os = "linux")]
+        let (p2, read_delta) = {
+            let _guard = MEASURE.lock().unwrap();
+            let before = rchar();
+            let p2 = read_transcript_records_bounded(
+                &probe_session,
+                &transcript,
+                initial_eof as i64,
+                Some(&live_fid),
+                None,
+                false,
+                262_144,
+                256,
+            )
+            .unwrap();
+            let after = rchar();
+            (p2, after.saturating_sub(before))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let p2 = read_transcript_records_bounded(
+            &probe_session,
+            &transcript,
+            initial_eof as i64,
+            Some(&live_fid),
+            None,
+            false,
+            262_144,
+            256,
+        )
+        .unwrap();
+        assert!(p2.unchanged);
+        assert!(p2.source.is_none());
+        #[cfg(target_os = "linux")]
+        assert_eq!(read_delta, 0);
+
+        forward_once(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(sink.take_all().is_empty());
+
+        // Perform same-inode rewrite (head offset 0..4096 or boundary-tail right before floor) + append.
+        let mutate_at = match mode {
+            "head_rewrite" => 128usize,
+            "boundary_tail_rewrite" => (initial_eof as usize) - 64,
+            _ => unreachable!(),
+        };
+        let orig_byte = initial.as_bytes()[mutate_at];
+        let flipped = if orig_byte == b'u' { b'v' } else { b'u' };
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&transcript)
+            .unwrap();
+        f.seek(SeekFrom::Start(mutate_at as u64)).unwrap();
+        f.write_all(&[flipped]).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let after_rewrite =
+            assistant_line("m-after-rw", "claude-opus-4-6", "AFTER_REWRITE_ROW", 10);
+        f.write_all(after_rewrite.as_bytes()).unwrap();
+        drop(f);
+
+        // Both direct reader and full forwarder synchronously detect the rewrite via the seeded
+        // `edge_anchor`, return `reset: true`, and replay zero historical rows.
+        let p3 = read_transcript_records_bounded(
+            &probe_session,
+            &transcript,
+            initial_eof as i64,
+            Some(&live_fid),
+            None,
+            false,
+            262_144,
+            256,
+        )
+        .unwrap();
+        assert!(
+            p3.reset,
+            "{mode}: seeded edge_anchor must trigger reset: true"
+        );
+        assert!(p3.values.is_empty());
+        assert_eq!(p3.cursor, (initial.len() + after_rewrite.len()) as i64);
+
+        forward_once(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sink.take_all().is_empty(),
+            "{mode}: reset pass must not replay historical or tampered rows"
+        );
+        let reset_state = ClaudeRuntimeStateRepo::new(&store)
+            .find_by_runtime_id(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reset_state.transcript_cursor,
+            (initial.len() + after_rewrite.len()) as i64
+        );
+
+        // Clean post-reset tailing emits only newly appended rows.
+        let clean_post = assistant_line("m-clean", "claude-opus-4-6", "POST_RESET_CLEAN", 10);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        f.write_all(clean_post.as_bytes()).unwrap();
+        drop(f);
+
+        forward_once(store, session, paths, Arc::new(sink.clone()))
+            .await
+            .unwrap();
+        assert_eq!(sink.take_texts(), vec!["POST_RESET_CLEAN"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Also cover resumed nonzero floor when new bytes are already appended before the first poll:
+    // `display_needs_read` seeds `edge_anchor` from the exact opened `ClaudeTranscriptRead` handle.
+    let dir = temp_dir("r3-nonzero-with-pending-delta");
+    let path = dir.join("transcript.jsonl");
+    let initial = make_large_prefix(12);
+    let floor = initial.len() as u64;
+    let delta = assistant_line("m-resumed-delta", "claude-opus-4-6", "RESUMED_DELTA", 10);
+    std::fs::write(&path, format!("{initial}{delta}")).unwrap();
+    let fid = file_identity(&std::fs::symlink_metadata(&path).unwrap());
+
+    let probe = SessionId("s_r3_delta_probe".to_string());
+    let first = read_transcript_records_bounded(
+        &probe,
+        &path,
+        floor as i64,
+        Some(&fid),
+        None,
+        false,
+        262_144,
+        256,
+    )
+    .unwrap();
+    assert!(!first.reset);
+    assert!(!first.unchanged);
+    assert_eq!(first.values.len(), 1);
+    assert_eq!(first.cursor, (initial.len() + delta.len()) as i64);
+
+    let unchanged = read_transcript_records_bounded(
+        &probe,
+        &path,
+        first.cursor,
+        first.file_id.as_deref(),
+        None,
+        false,
+        262_144,
+        256,
+    )
+    .unwrap();
+    assert!(unchanged.unchanged);
+    assert!(unchanged.source.is_none());
+
+    // Mutate head on same inode + append -> seeded edge_anchor detects it synchronously.
+    let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(128)).unwrap();
+    let byte = if initial.as_bytes()[128] == b'u' {
+        b'v'
+    } else {
+        b'u'
+    };
+    f.write_all(&[byte]).unwrap();
+    f.seek(SeekFrom::End(0)).unwrap();
+    f.write_all(assistant_line("m-after", "claude-opus-4-6", "AFTER", 10).as_bytes())
+        .unwrap();
+    drop(f);
+
+    let detected = read_transcript_records_bounded(
+        &probe,
+        &path,
+        first.cursor,
+        first.file_id.as_deref(),
+        None,
+        false,
+        262_144,
+        256,
+    )
+    .unwrap();
+    assert!(detected.reset);
+    assert!(detected.values.is_empty());
 
     std::fs::remove_dir_all(dir).unwrap();
 }
