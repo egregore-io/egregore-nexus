@@ -4803,4 +4803,760 @@ describe("AG-UI ACP lane bridge integration", () => {
       source.close();
     }
   });
+
+  it("does not poll full queue snapshots at 1 Hz for idle unchanged subscribers", async () => {
+    const { CommandQueueHub } = await loadWs();
+    vi.useFakeTimers();
+    let snapshotReads = 0;
+    let eventPolls = 0;
+    const snapshots: unknown[] = [];
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          eventPolls += 1;
+          return Response.json({ events: [], latestSeq: 5, nextSeq: 5, gap: false });
+        }
+        snapshotReads += 1;
+        return Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive: false,
+          steerCapability: "none",
+          seq: 5,
+          revision: 5,
+          commands: [],
+          observation: {
+            sessionId: "s_otto",
+            state: "verifiedIdle",
+            owner: "daemon",
+            revision: 1,
+            steerCapability: "none",
+          },
+        });
+      },
+    });
+    const off = hub.subscribe(
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      { name: "otto", agentId: "a_otto", expectedSessionId: "s_otto" },
+      {
+        onSnapshot: (snapshot) => snapshots.push(snapshot),
+        onTransition: vi.fn(),
+        onError: vi.fn(),
+      },
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+
+      // Advance 10 full seconds with no activity: 0 redundant snapshot reads!
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(eventPolls).toBeGreaterThanOrEqual(50);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes immediately on queue mutations, turn lifecycle events, runtime bus invalidations, and new attachments", async () => {
+    const { CommandQueueHub, handleWs } = await loadWs();
+    const changeBus = new GatewayChangeBus();
+    let snapshotReads = 0;
+    let currentCommands: Array<Record<string, unknown>> = [];
+    let currentTurnActive = false;
+    let currentObsState = "verifiedIdle";
+    let obsRevision = 1;
+    const fetchHandler = vi.fn(async (request: Request) => {
+      const url = new URL(request.url);
+      if (request.method === "PATCH") {
+        currentCommands = [];
+        return Response.json({
+          sessionId: "s_otto",
+          clientMutationId: "mut_1",
+          commandId: "cmd_1",
+          state: "cancelled",
+          steerCapability: "native_steer",
+          revision: 2,
+          seq: 2,
+        });
+      }
+      if (url.searchParams.has("eventsAfter")) {
+        return Response.json({ events: [], latestSeq: 1, nextSeq: 1, gap: false });
+      }
+      snapshotReads += 1;
+      obsRevision += 1;
+      return Response.json({
+        target: "otto",
+        sessionId: "s_otto",
+        turnActive: currentTurnActive,
+        steerCapability: "native_steer",
+        seq: 1,
+        revision: 1,
+        commands: currentCommands,
+        observation: {
+          sessionId: "s_otto",
+          state: currentObsState,
+          owner: "daemon",
+          revision: obsRevision,
+          steerCapability: "native_steer",
+        },
+      });
+    });
+
+    const hub = new CommandQueueHub({
+      fetchHandler,
+      changeBus,
+      commandQueueEventPollMs: 60_000,
+      commandQueueObservationPollMs: 60_000,
+    });
+    const socket = new FakeSocket();
+    const source = controlledTextStream();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      {
+        observe: async () =>
+          boundSessionResponse(source.stream, {
+            name: "otto",
+            agentId: "a_otto",
+            sessionId: "s_otto",
+          }),
+        fetchHandler,
+        commandQueueHub: hub,
+      },
+    );
+
+    try {
+      const queueSnapshots = () =>
+        socket.sent
+          .map((raw) => JSON.parse(raw))
+          .filter((frame) => frame.t === "queue.snapshot");
+
+      // 1. Initial attach delivers initial snapshot.
+      await vi.waitFor(() => expect(queueSnapshots()).toHaveLength(1));
+      expect(snapshotReads).toBe(1);
+
+      // 2. Turn lifecycle RUN_STARTED triggers immediate refresh.
+      currentTurnActive = true;
+      currentObsState = "nativeOpen";
+      source.enqueue('data: {"type":"RUN_STARTED","runId":"r1"}\n\n');
+      await vi.waitFor(() => expect(queueSnapshots()).toHaveLength(2));
+      expect(queueSnapshots().at(-1)?.turnActive).toBe(true);
+
+      // 3. Turn lifecycle RUN_FINISHED triggers immediate refresh back to idle.
+      currentTurnActive = false;
+      currentObsState = "verifiedIdle";
+      currentCommands = [{ commandId: "cmd_1", state: "queued", revision: 1, seq: 1 }];
+      source.enqueue('data: {"type":"RUN_FINISHED","runId":"r1"}\n\n');
+      await vi.waitFor(() => expect(queueSnapshots()).toHaveLength(3));
+      expect(queueSnapshots().at(-1)?.turnActive).toBe(false);
+
+      // 4. Queue mutation triggers immediate refresh.
+      socket.emit("message", JSON.stringify({
+        t: "queue.cancel",
+        agentId: "a_otto",
+        expectedSessionId: "s_otto",
+        clientMutationId: "mut_1",
+        commandId: "cmd_1",
+        expectedRevision: 1,
+      }));
+      await vi.waitFor(() => expect(queueSnapshots()).toHaveLength(4));
+      expect(queueSnapshots().at(-1)?.commands).toEqual([]);
+
+      // 5. Runtime changeBus invalidation triggers immediate refresh.
+      currentTurnActive = true;
+      currentObsState = "nativeOpen";
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.waitFor(() => expect(queueSnapshots()).toHaveLength(5));
+      expect(queueSnapshots().at(-1)?.observation?.state).toBe("nativeOpen");
+
+      // 6. Second subscriber attaching to the same lane gets hydrated immediately.
+      const secondSnapshots: unknown[] = [];
+      const offSecond = hub.subscribe(
+        new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+        { name: "otto", agentId: "a_otto", expectedSessionId: "s_otto" },
+        {
+          onSnapshot: (snapshot) => secondSnapshots.push(snapshot),
+          onTransition: vi.fn(),
+          onError: vi.fn(),
+        },
+      );
+      await vi.waitFor(() => expect(secondSnapshots).toHaveLength(1));
+      offSecond();
+    } finally {
+      source.close();
+      control.close();
+      await control.closed;
+    }
+  });
+
+  it("keeps SSE RUN_STARTED wake pending across a held old idle refresh read and clears neither cadence nor wake", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub, handleWs } = await loadWs();
+    const changeBus = new GatewayChangeBus();
+    let snapshotReads = 0;
+    let releaseHeldRead!: (response: Response) => void;
+    let obsState = "verifiedIdle";
+    let turnActive = false;
+    let obsRevision = 1;
+    let holdNextRead = false;
+
+    const makeSnapshotResponse = () =>
+      Response.json({
+        target: "otto",
+        sessionId: "s_otto",
+        turnActive,
+        steerCapability: "native_steer",
+        seq: 1,
+        revision: 1,
+        commands: [],
+        observation: {
+          sessionId: "s_otto",
+          state: obsState,
+          owner: "daemon",
+          revision: obsRevision,
+          steerCapability: "native_steer",
+        },
+      });
+
+    const fetchHandler = vi.fn(async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.searchParams.has("eventsAfter")) {
+        return Response.json({ events: [], latestSeq: 1, nextSeq: 1, gap: false });
+      }
+      snapshotReads += 1;
+      if (holdNextRead) {
+        holdNextRead = false;
+        return new Promise<Response>((resolve) => {
+          releaseHeldRead = resolve;
+        });
+      }
+      return makeSnapshotResponse();
+    });
+
+    const hub = new CommandQueueHub({
+      fetchHandler,
+      changeBus,
+      commandQueueEventPollMs: 250,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 60_000,
+      commandQueueObservationConnector: null,
+    });
+    const socket = new FakeSocket();
+    const source = controlledTextStream();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      {
+        observe: async () =>
+          boundSessionResponse(source.stream, {
+            name: "otto",
+            agentId: "a_otto",
+            sessionId: "s_otto",
+          }),
+        fetchHandler,
+        commandQueueHub: hub,
+      },
+    );
+
+    const queueSnapshots = () =>
+      socket.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((frame) => frame.t === "queue.snapshot");
+
+    try {
+      // 1. Initial hydrate completes as verifiedIdle.
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(queueSnapshots()).toHaveLength(1);
+      expect(queueSnapshots()[0]).toMatchObject({
+        turnActive: false,
+        observation: { state: "verifiedIdle", revision: 1 },
+      });
+
+      // 2. Advance 60s so the idle safety-net observation poll starts a read and hold it.
+      holdNextRead = true;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(snapshotReads).toBe(2);
+      expect(typeof releaseHeldRead).toBe("function");
+
+      // 3. Inject SSE RUN_STARTED while the old idle read is still held, and advance server state.
+      obsState = "nativeOpen";
+      turnActive = true;
+      obsRevision = 2;
+      source.enqueue('data: {"type":"RUN_STARTED","runId":"r1"}\n\n');
+      await vi.advanceTimersByTimeAsync(1);
+
+      // 4. Release the old idle snapshot; it must NOT consume the wake, clear cadence, or emit stale idle.
+      releaseHeldRead(
+        Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive: false,
+          steerCapability: "native_steer",
+          seq: 1,
+          revision: 1,
+          commands: [],
+          observation: {
+            sessionId: "s_otto",
+            state: "verifiedIdle",
+            owner: "daemon",
+            revision: 1,
+            steerCapability: "native_steer",
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(5);
+
+      // 5. The post-wake snapshot read must have fired immediately (not waited 60s).
+      expect(snapshotReads).toBe(3);
+      expect(queueSnapshots()).toHaveLength(2);
+      expect(queueSnapshots().at(-1)).toMatchObject({
+        turnActive: true,
+        observation: { state: "nativeOpen", revision: 2 },
+      });
+
+      // 6. Active cadence (1s) must remain intact after the immediate refresh.
+      obsRevision = 3;
+      await vi.advanceTimersByTimeAsync(1_300);
+      expect(snapshotReads).toBe(4);
+      expect(queueSnapshots().at(-1)?.observation?.revision).toBe(3);
+    } finally {
+      source.close();
+      control.close();
+      await control.closed;
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps runtime bus invalidation pending across a held old idle read even with idle safety poll disabled", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    const changeBus = new GatewayChangeBus();
+    let snapshotReads = 0;
+    let releaseHeldRead!: (response: Response) => void;
+    let holdNextRead = false;
+    let commands: Array<Record<string, unknown>> = [];
+    let obsRevision = 1;
+
+    const hub = new CommandQueueHub({
+      changeBus,
+      commandQueueEventPollMs: 60_000,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        if (new URL(request.url).searchParams.has("eventsAfter")) {
+          return Response.json({ events: [], latestSeq: 1, nextSeq: 1, gap: false });
+        }
+        snapshotReads += 1;
+        if (holdNextRead) {
+          holdNextRead = false;
+          return new Promise<Response>((resolve) => {
+            releaseHeldRead = resolve;
+          });
+        }
+        return Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive: false,
+          steerCapability: "native_steer",
+          seq: 1,
+          revision: 1,
+          commands,
+          observation: {
+            sessionId: "s_otto",
+            state: "verifiedIdle",
+            owner: "daemon",
+            revision: obsRevision,
+            steerCapability: "native_steer",
+          },
+        });
+      },
+    });
+
+    const snapshots: Array<Record<string, unknown>> = [];
+    const off = hub.subscribe(
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      { name: "otto", agentId: "a_otto", expectedSessionId: "s_otto" },
+      {
+        onSnapshot: (snapshot) => snapshots.push(snapshot as Record<string, unknown>),
+        onTransition: vi.fn(),
+        onError: vi.fn(),
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+
+      // Start an idle refresh via runtime bus invalidation and hold read #2.
+      holdNextRead = true;
+      changeBus.publish("agent-runtimes:a_otto");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(snapshotReads).toBe(2);
+
+      // Inject a second runtime bus invalidation (without turnActive: true) while read #2 is held.
+      commands = [{ commandId: "cmd_new", state: "queued", revision: 2, seq: 2 }];
+      obsRevision = 2;
+      changeBus.publish("agent-runtimes:a_otto");
+
+      // Release held old idle read #2.
+      releaseHeldRead(
+        Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive: false,
+          steerCapability: "native_steer",
+          seq: 1,
+          revision: 1,
+          commands: [],
+          observation: {
+            sessionId: "s_otto",
+            state: "verifiedIdle",
+            owner: "daemon",
+            revision: 1,
+            steerCapability: "native_steer",
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(5);
+
+      // Read #3 must fire immediately even with idle safety poll disabled (0).
+      expect(snapshotReads).toBe(3);
+      expect(snapshots).toHaveLength(2);
+      expect(snapshots.at(-1)).toMatchObject({
+        commands: [{ commandId: "cmd_new" }],
+        observation: { state: "verifiedIdle", revision: 2 },
+      });
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains SSE and runtime bus invalidations that arrive while initial hydration is held", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub, handleWs } = await loadWs();
+
+    // Case A: Held initial hydrate + SSE RUN_STARTED mid-read (idle safety poll disabled).
+    {
+      const changeBus = new GatewayChangeBus();
+      let snapshotReads = 0;
+      let releaseInitial!: (response: Response) => void;
+      let obsState = "verifiedIdle";
+      let turnActive = false;
+      let obsRevision = 1;
+
+      const fetchHandler = vi.fn(async (request: Request) => {
+        if (new URL(request.url).searchParams.has("eventsAfter")) {
+          return Response.json({ events: [], latestSeq: 1, nextSeq: 1, gap: false });
+        }
+        snapshotReads += 1;
+        if (snapshotReads === 1) {
+          return new Promise<Response>((resolve) => {
+            releaseInitial = resolve;
+          });
+        }
+        return Response.json({
+          target: "otto",
+          sessionId: "s_otto",
+          turnActive,
+          steerCapability: "native_steer",
+          seq: 1,
+          revision: 1,
+          commands: [],
+          observation: {
+            sessionId: "s_otto",
+            state: obsState,
+            owner: "daemon",
+            revision: obsRevision,
+            steerCapability: "native_steer",
+          },
+        });
+      });
+
+      const hub = new CommandQueueHub({
+        fetchHandler,
+        changeBus,
+        commandQueueEventPollMs: 60_000,
+        commandQueueObservationPollMs: 1_000,
+        commandQueueIdleObservationPollMs: 0,
+        commandQueueObservationConnector: null,
+      });
+      const socket = new FakeSocket();
+      const source = controlledTextStream();
+      const control = handleWs(
+        socket,
+        new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+        {
+          observe: async () =>
+            boundSessionResponse(source.stream, {
+              name: "otto",
+              agentId: "a_otto",
+              sessionId: "s_otto",
+            }),
+          fetchHandler,
+          commandQueueHub: hub,
+        },
+      );
+
+      const queueSnapshots = () =>
+        socket.sent
+          .map((raw) => JSON.parse(raw))
+          .filter((frame) => frame.t === "queue.snapshot");
+
+      try {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(snapshotReads).toBe(1);
+        expect(typeof releaseInitial).toBe("function");
+
+        // Inject SSE RUN_STARTED while initial hydrate (!ready) is held.
+        obsState = "nativeOpen";
+        turnActive = true;
+        obsRevision = 2;
+        source.enqueue('data: {"type":"RUN_STARTED","runId":"r1"}\n\n');
+        await vi.advanceTimersByTimeAsync(1);
+
+        // Release the held pre-wake idle initial hydrate snapshot.
+        releaseInitial(
+          Response.json({
+            target: "otto",
+            sessionId: "s_otto",
+            turnActive: false,
+            steerCapability: "native_steer",
+            seq: 1,
+            revision: 1,
+            commands: [],
+            observation: {
+              sessionId: "s_otto",
+              state: "verifiedIdle",
+              owner: "daemon",
+              revision: 1,
+              steerCapability: "native_steer",
+            },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(5);
+
+        // Must immediately run read #2 (not 60s), never publish stale verifiedIdle, and finish nativeOpen.
+        expect(snapshotReads).toBe(2);
+        expect(queueSnapshots().some((s) => s.observation?.state === "verifiedIdle")).toBe(false);
+        expect(queueSnapshots().at(-1)).toMatchObject({
+          turnActive: true,
+          observation: { state: "nativeOpen", revision: 2 },
+        });
+      } finally {
+        source.close();
+        control.close();
+        await control.closed;
+      }
+    }
+
+    // Case B: Held initial hydrate + runtime bus invalidation (no turnActive hint) with idle safety poll disabled.
+    {
+      const changeBus = new GatewayChangeBus();
+      let snapshotReads = 0;
+      let releaseInitial!: (response: Response) => void;
+
+      const hub = new CommandQueueHub({
+        changeBus,
+        commandQueueEventPollMs: 60_000,
+        commandQueueObservationPollMs: 1_000,
+        commandQueueIdleObservationPollMs: 0,
+        commandQueueObservationConnector: null,
+        fetchHandler: async (request: Request) => {
+          if (new URL(request.url).searchParams.has("eventsAfter")) {
+            return Response.json({ events: [], latestSeq: 1, nextSeq: 1, gap: false });
+          }
+          snapshotReads += 1;
+          if (snapshotReads === 1) {
+            return new Promise<Response>((resolve) => {
+              releaseInitial = resolve;
+            });
+          }
+          return Response.json({
+            target: "otto",
+            sessionId: "s_otto",
+            turnActive: false,
+            steerCapability: "native_steer",
+            seq: 2,
+            revision: 2,
+            commands: [{ commandId: "cmd_post_bus", state: "queued", revision: 1, seq: 2 }],
+            observation: {
+              sessionId: "s_otto",
+              state: "verifiedIdle",
+              owner: "daemon",
+              revision: 2,
+              steerCapability: "native_steer",
+            },
+          });
+        },
+      });
+
+      const snapshots: Array<Record<string, unknown>> = [];
+      const off = hub.subscribe(
+        new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+        { name: "otto", agentId: "a_otto", expectedSessionId: "s_otto" },
+        {
+          onSnapshot: (snapshot) => snapshots.push(snapshot as Record<string, unknown>),
+          onTransition: vi.fn(),
+          onError: vi.fn(),
+        },
+      );
+
+      try {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(snapshotReads).toBe(1);
+
+        changeBus.publish("agent-runtimes:a_otto");
+
+        releaseInitial(
+          Response.json({
+            target: "otto",
+            sessionId: "s_otto",
+            turnActive: false,
+            steerCapability: "native_steer",
+            seq: 1,
+            revision: 1,
+            commands: [],
+            observation: {
+              sessionId: "s_otto",
+              state: "verifiedIdle",
+              owner: "daemon",
+              revision: 1,
+              steerCapability: "native_steer",
+            },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(5);
+
+        expect(snapshotReads).toBe(2);
+        expect(snapshots.at(-1)).toMatchObject({
+          commands: [{ commandId: "cmd_post_bus" }],
+          observation: { state: "verifiedIdle", revision: 2 },
+        });
+      } finally {
+        off();
+      }
+    }
+
+    vi.useRealTimers();
+  });
+
+  it("backs off idle subscribers to 60s, keeps active cadence fast, and never fabricates native proof from SSE hints", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub, handleWs } = await loadWs();
+    const changeBus = new GatewayChangeBus();
+    let snapshotReads = 0;
+    let obsState = "verifiedIdle";
+    let turnActive = false;
+    let obsRevision = 1;
+    let failSnapshots = false;
+
+    const fetchHandler = vi.fn(async (request: Request) => {
+      if (new URL(request.url).searchParams.has("eventsAfter")) {
+        return Response.json({ events: [], latestSeq: 1, nextSeq: 1, gap: false });
+      }
+      snapshotReads += 1;
+      if (failSnapshots) {
+        return new Response("unavailable", { status: 503 });
+      }
+      return Response.json({
+        target: "otto",
+        sessionId: "s_otto",
+        turnActive,
+        steerCapability: "native_steer",
+        seq: 1,
+        revision: 1,
+        commands: [],
+        observation: {
+          sessionId: "s_otto",
+          state: obsState,
+          owner: "daemon",
+          revision: obsRevision,
+          steerCapability: "native_steer",
+        },
+      });
+    });
+
+    const hub = new CommandQueueHub({
+      fetchHandler,
+      changeBus,
+      commandQueueEventPollMs: 250,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 60_000,
+      commandQueueObservationConnector: null,
+    });
+    const socket = new FakeSocket();
+    const source = controlledTextStream();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=otto&agentId=a_otto"),
+      {
+        observe: async () =>
+          boundSessionResponse(source.stream, {
+            name: "otto",
+            agentId: "a_otto",
+            sessionId: "s_otto",
+          }),
+        fetchHandler,
+        commandQueueHub: hub,
+      },
+    );
+
+    const queueSnapshots = () =>
+      socket.sent
+        .map((raw) => JSON.parse(raw))
+        .filter((frame) => frame.t === "queue.snapshot");
+
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(queueSnapshots().at(-1)).toMatchObject({
+        turnActive: false,
+        observation: { state: "verifiedIdle", revision: 1 },
+      });
+
+      // Idle subscriber backs off to 60s: 59s produces 0 extra snapshot reads, 60s fires 1.
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(snapshotReads).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(2);
+
+      // SSE RUN_STARTED while snapshot endpoint returns 503 must NOT fabricate nativeOpen / turnActive proof.
+      failSnapshots = true;
+      source.enqueue('data: {"type":"RUN_STARTED","runId":"r1"}\n\n');
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(3);
+      expect(queueSnapshots().at(-1)).toMatchObject({
+        turnActive: false,
+        observation: { state: "verifiedIdle", revision: 1 },
+      });
+
+      // Once a real snapshot returns nativeOpen, active cadence polls every 1s.
+      failSnapshots = false;
+      obsState = "nativeOpen";
+      turnActive = true;
+      obsRevision = 2;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(queueSnapshots().at(-1)).toMatchObject({
+        turnActive: true,
+        observation: { state: "nativeOpen", revision: 2 },
+      });
+      const activeBaseline = snapshotReads;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(snapshotReads).toBe(activeBaseline + 3);
+    } finally {
+      source.close();
+      control.close();
+      await control.closed;
+      vi.useRealTimers();
+    }
+  });
 });
