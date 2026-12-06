@@ -486,10 +486,20 @@ describe("Gateway projection service", () => {
     await service.start();
 
     // Seq 1: canonical commits, afterReceipt throws once -> must NOT ACK until retry finishes receipt + wakes.
-    onFrame?.(messageFrame(1));
+    onFrame?.(messageFrame(1, {
+      payload: {
+        messageId: "m_1",
+        scope: "dm",
+        fromName: "ada",
+        toName: "ben",
+        body: "body 1",
+      },
+    }));
     await waitFor(() => acked.includes(1));
     expect(receipts).toEqual(["message:m_1"]);
-    expect(wakes).toContain("runtime-snapshots");
+    expect(wakes).toContain("dm-name:ada");
+    expect(wakes).toContain("dm-name:ben");
+    expect(wakes).not.toContain("runtime-snapshots");
     expect(service.status().status).toBe("ok");
 
     // Seq 2: afterReceipt succeeds, then ACK fails once -> retry ACKs without re-running afterReceipt (once-only).
@@ -831,12 +841,22 @@ describe("Gateway projection service", () => {
     }));
 
     await service.start();
-    onFrame?.(messageFrame(1));
+    onFrame?.(messageFrame(1, {
+      payload: {
+        messageId: "m_1",
+        scope: "dm",
+        fromName: "ada",
+        toName: "ben",
+        body: "body 1",
+      },
+    }));
     await waitFor(() => acked.includes(1));
 
     expect(acked).toEqual([1]);
     expect(receipts).toEqual(["message:m_1"]);
-    expect(wakes).toContain("runtime-snapshots");
+    expect(wakes).toContain("dm-name:ada");
+    expect(wakes).toContain("dm-name:ben");
+    expect(wakes).not.toContain("runtime-snapshots");
     expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
       { message_id: "m_1" },
     ]);
@@ -891,7 +911,7 @@ describe("Gateway projection service", () => {
 
       await waitFor(() => acked.length === 3);
       expect(acked).toEqual([1, 2, 3]);
-      expect(wakes).toContain("runtime-snapshots");
+      expect(wakes).not.toContain("runtime-snapshots");
       expect(wakes).toContain("dm-name:ada");
       expect(wakes).toContain("dm-name:ben");
       // Status MUST remain visibly degraded (never falsely claiming "ok") when a non-transient afterCommit failed!
@@ -993,7 +1013,9 @@ describe("Gateway projection service", () => {
       expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
         { message_id: "m_1" },
       ]);
-      expect(wakes).toContain("runtime-snapshots");
+      expect(wakes).toContain("dm-name:sender");
+      expect(wakes).toContain("dm-name:recipient");
+      expect(wakes).not.toContain("runtime-snapshots");
       expect(acked).toEqual([]);
       expect(service.status().status).toBe("degraded");
       expect(service.status().lastError).toBe("sqlite_busy");
@@ -1464,5 +1486,223 @@ describe("Gateway projection service", () => {
     expect(wakes).toContain("runtime:r_ada");
     expect(wakes).toContain("agent-runtimes:a_ada");
     await service.close();
+  });
+
+  it("emits runtime-snapshots only for runtime/identity kinds or cross-epoch transitions, never same-epoch chat/thread/topic events", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: Array<{ daemonEpoch: string; throughSeq: number }> = [];
+    const wakes: string[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never));
+    await service.start();
+
+    // Seed initial epoch with a thread.declared + same-epoch message.accepted + topic.declared.
+    onFrame?.({
+      t: "projection",
+      event: {
+        eventId: "th-1",
+        daemonEpoch: "boot-1",
+        seq: 1,
+        occurredAt: 100,
+        kind: "thread.declared",
+        version: 1,
+        payload: { threadId: "t_1", name: "general" },
+      },
+    });
+    onFrame?.({
+      t: "projection",
+      event: {
+        eventId: "msg-1",
+        daemonEpoch: "boot-1",
+        seq: 2,
+        occurredAt: 110,
+        kind: "message.accepted",
+        version: 1,
+        payload: {
+          messageId: "m_1",
+          scope: "thread",
+          threadId: "t_1",
+          threadName: "general",
+          fromName: "ada",
+          body: "hello",
+        },
+      },
+    });
+    onFrame?.({
+      t: "projection",
+      event: {
+        eventId: "top-1",
+        daemonEpoch: "boot-1",
+        seq: 3,
+        occurredAt: 120,
+        kind: "topic.declared",
+        version: 1,
+        payload: { topic: "builds" },
+      },
+    });
+    await waitFor(() => acked.length === 3);
+    expect(wakes).toContain("thread:t_1");
+    expect(wakes).toContain("thread-name:general");
+    expect(wakes).not.toContain("runtime-snapshots");
+
+    // Same-epoch runtime/identity events MUST emit runtime-snapshots.
+    wakes.length = 0;
+    onFrame?.({
+      t: "projection",
+      event: {
+        eventId: "id-1",
+        daemonEpoch: "boot-1",
+        seq: 4,
+        occurredAt: 130,
+        kind: "identity.upserted",
+        version: 1,
+        payload: { agentId: "a_ada", name: "ada" },
+      },
+    });
+    await waitFor(() => acked.length === 4);
+    expect(wakes).toContain("runtime-snapshots");
+
+    // Cross-epoch message.accepted (boot-1 -> boot-2) MUST emit runtime-snapshots.
+    wakes.length = 0;
+    onFrame?.({
+      t: "projection",
+      event: {
+        eventId: "msg-cross-epoch",
+        daemonEpoch: "boot-2",
+        seq: 1,
+        occurredAt: 200,
+        kind: "message.accepted",
+        version: 1,
+        payload: {
+          messageId: "m_cross",
+          scope: "dm",
+          fromName: "ada",
+          toName: "ben",
+          body: "after restart",
+        },
+      },
+    });
+    await waitFor(() => acked.length === 5);
+    expect(wakes).toContain("runtime-snapshots");
+    expect(wakes).toContain("dm-name:ada");
+
+    await service.close();
+  });
+
+  it("runs bounded retention, incremental vacuum, and timer cleanup without degrading live projection", async () => {
+    const db = await testDb();
+    const nowMs = 10_000_000;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: () => () => undefined,
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }, undefined, {
+      now: () => nowMs,
+      enableRetention: true,
+      startupPruneDelayMs: 60_000,
+      retention: {
+        retentionDays: 1,
+        retentionMs: 1_000,
+        maxRows: 100,
+        maxBytes: 256 * 1024 * 1024,
+        pruneIntervalMs: 60_000,
+        pruneBatchSize: 2,
+        pruneBatchYieldMs: 1,
+        pruneMaxBatchesPerPass: 5,
+        vacuumBatchPages: 16,
+        vacuumMaxBatchesPerPass: 4,
+      },
+      vacuumMinFreelistPages: 1,
+    }));
+
+    // Seed 4 expired events + 1 cursor head (seq=5).
+    for (let seq = 1; seq <= 5; seq += 1) {
+      await db.execute({
+        sql: `INSERT INTO projection_events
+              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+              VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?)`,
+        args: [`ev-${seq}`, seq, seq < 5 ? 1_000 + seq : nowMs - 10, "p".repeat(1000)],
+      });
+    }
+    await db.execute(
+      `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
+       VALUES ('daemon', 'boot-1', 5, 9999999)`,
+    );
+
+    await service.start();
+    await service.runRetentionPass();
+
+    const remaining = (await db.execute("SELECT event_id FROM projection_events")).rows;
+    expect(remaining).toMatchObject([{ event_id: "ev-5" }]);
+    const storageStatus = service.storageStatus();
+    expect(storageStatus.retention.prunedRowsTotal).toBe(4);
+    expect(storageStatus.retention.lastPrunedAt).toBe(nowMs);
+    expect(storageStatus.retention.lastPruneError).toBeNull();
+    expect(storageStatus.retention.oldestEventAt).toBe(nowMs - 10);
+    expect(service.status().status).toBe("ok");
+
+    await service.close();
+  });
+
+  it("records sanitized lastPruneError without degrading live projection status and cancels retention timers on close()", async () => {
+    const db = await testDb();
+    vi.useFakeTimers();
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: () => () => undefined,
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }, undefined, {
+      enableRetention: true,
+      startupPruneDelayMs: 5_000,
+      retention: {
+        pruneIntervalMs: 300_000,
+      },
+    }));
+
+    await service.start();
+    // Both startupPruneTimer and pruneTimer should be active, and both must cancel on close().
+    expect(vi.getTimerCount()).toBe(2);
+    await service.close();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Faulty DB write during explicit retention pass records sanitized error class only.
+    const brokenService = trackService(new GatewayProjectionService({
+      ...db,
+      execute: db.execute.bind(db),
+      transaction: async () => {
+        throw Object.assign(
+          new Error("SQLITE_FULL at /secret/path/gateway.db running DELETE FROM projection_events"),
+          { code: "SQLITE_FULL" },
+        );
+      },
+    } as unknown as Client, {
+      ready: Promise.resolve(),
+      subscribeProjections: () => () => undefined,
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }));
+    await brokenService.runRetentionPass();
+    expect(brokenService.status().status).toBe("ok");
+    expect(brokenService.storageStatus().retention.lastPruneError).toBe("sqlite_full");
+    const serialized = JSON.stringify(brokenService.storageStatus());
+    expect(serialized).not.toContain("/secret/path");
+    expect(serialized).not.toContain("DELETE FROM");
+    await brokenService.close();
   });
 });

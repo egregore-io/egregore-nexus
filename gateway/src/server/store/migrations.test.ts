@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   CURRENT_GATEWAY_SCHEMA_NAME,
   CURRENT_GATEWAY_SCHEMA_VERSION,
+  ensureProjectionEventsRetentionIndex,
   migrateGatewayStore,
 } from "./migrations";
 import { GATEWAY_CANONICAL_TABLES } from "./schema";
@@ -621,6 +622,30 @@ describe("Gateway v0.1.0 store baseline", () => {
       );
       expect(linkIdIdx.rows).toHaveLength(1);
       expect(await tableExists(db, "peer_retired_labels")).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("creates idx_projection_events_occurred_at idempotently without perturbing schema version", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      const cols = (await db.execute("PRAGMA index_info(idx_projection_events_occurred_at)")).rows
+        .map((row) => String(row.name));
+      expect(cols).toEqual(["occurred_at", "daemon_epoch", "seq"]);
+
+      await db.execute("DROP INDEX idx_projection_events_occurred_at");
+      await ensureProjectionEventsRetentionIndex(db);
+      await ensureProjectionEventsRetentionIndex(db);
+
+      const idx = await db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_projection_events_occurred_at'",
+      );
+      expect(idx.rows).toHaveLength(1);
+      expect((await db.execute("SELECT version, name FROM gateway_schema_migrations")).rows).toEqual([
+        { version: CURRENT_GATEWAY_SCHEMA_VERSION, name: CURRENT_GATEWAY_SCHEMA_NAME },
+      ]);
     } finally {
       db.close();
     }

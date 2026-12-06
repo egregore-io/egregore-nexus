@@ -1387,6 +1387,8 @@ pub struct DaemonStatus {
     pub transport_pairs: Vec<TransportPairStatus>,
     pub startup_revive: Option<nexus_contracts::StartupReviveStatus>,
     pub memory: Option<crate::daemon::memory::DaemonMemoryReport>,
+    pub gateway_storage: Option<crate::gateway_lifecycle::GatewayStorageDiagnostics>,
+    pub gateway_retention: Option<crate::gateway_lifecycle::GatewayRetentionDiagnostics>,
     pub store_error: Option<String>,
 }
 
@@ -1454,6 +1456,12 @@ async fn collect_status() -> DaemonStatus {
     let pid = read_pid(&paths.pid_file).ok().flatten();
     let running = pid.is_some_and(process_alive);
     let gateway = gateway_status(&paths.gateway_file);
+    let (gateway_storage, gateway_retention) = match &gateway {
+        GatewayStatus::Live { url: Some(url), .. } => {
+            crate::gateway_lifecycle::probe_gateway_health_storage(&paths.home, url)
+        }
+        _ => crate::gateway_lifecycle::read_offline_gateway_storage(&paths.home),
+    };
     let (
         snapshot_node_id,
         lane_depths,
@@ -1484,6 +1492,8 @@ async fn collect_status() -> DaemonStatus {
         transport_pairs,
         startup_revive,
         memory,
+        gateway_storage,
+        gateway_retention,
         store_error,
     }
 }
@@ -1635,6 +1645,37 @@ fn print_status(status: &DaemonStatus) {
         }
     );
     println!("gateway: {}", gateway_label(&status.gateway));
+    if let Some(storage) = &status.gateway_storage {
+        println!(
+            "gateway_storage: db={} wal={} freelist={} auto_vacuum={}{}",
+            crate::daemon::memory::format_memory_bytes(storage.db_bytes),
+            storage
+                .wal_bytes
+                .map(crate::daemon::memory::format_memory_bytes)
+                .unwrap_or_else(|| "n/a".into()),
+            storage
+                .freelist_bytes
+                .map(crate::daemon::memory::format_memory_bytes)
+                .unwrap_or_else(|| "n/a".into()),
+            storage.auto_vacuum.as_deref().unwrap_or("unknown"),
+            if storage.reclaim_needs_vacuum {
+                " (needs_vacuum)"
+            } else {
+                ""
+            },
+        );
+    }
+    if let Some(retention) = &status.gateway_retention {
+        println!(
+            "gateway_retention: days={} max_rows={} max_bytes={} pruned={} reclaimed_pages={} last_error={}",
+            retention.retention_days,
+            retention.max_rows,
+            crate::daemon::memory::format_memory_bytes(retention.max_bytes),
+            retention.pruned_rows_total,
+            retention.reclaimed_pages_total,
+            retention.last_prune_error.as_deref().unwrap_or("none"),
+        );
+    }
     if let Some(error) = &status.store_error {
         println!("store: degraded ({error})");
     }
@@ -1732,6 +1773,41 @@ fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
     {
         findings.push(format!(
             "startup revive degraded ({reason}); resolve storage issue and restart daemon"
+        ));
+    }
+    if let Some(storage) = &status.gateway_storage {
+        if (storage.auto_vacuum.as_deref() == Some("none") && storage.db_bytes > 0)
+            || storage.reclaim_needs_vacuum
+        {
+            findings.push(
+                "gateway database auto_vacuum is 'none'; run one-time offline VACUUM or set NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=force when disk space allows".into(),
+            );
+        }
+        if let Some(freelist_bytes) = storage.freelist_bytes {
+            if freelist_bytes > 64 * 1024 * 1024 {
+                findings.push(format!(
+                    "gateway database freelist is {} (> 64 MiB); incremental vacuum or offline VACUUM recommended",
+                    crate::daemon::memory::format_memory_bytes(freelist_bytes)
+                ));
+            }
+        }
+        if let Some(retention) = &status.gateway_retention {
+            if storage.db_bytes > retention.max_bytes {
+                findings.push(format!(
+                    "gateway database size {} exceeds retention max_bytes {}; check gateway retention pruning",
+                    crate::daemon::memory::format_memory_bytes(storage.db_bytes),
+                    crate::daemon::memory::format_memory_bytes(retention.max_bytes),
+                ));
+            }
+        }
+    }
+    if let Some(err) = status
+        .gateway_retention
+        .as_ref()
+        .and_then(|r| r.last_prune_error.as_deref())
+    {
+        findings.push(format!(
+            "gateway projection retention last prune error: {err}"
         ));
     }
     for bin in ["node", "tmux", "codex", "opencode", "claude"] {

@@ -766,6 +766,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   }
 
   await ensureProjectionAfterCommitObligationsTable(db);
+  await ensureProjectionEventsRetentionIndex(db);
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
@@ -1210,6 +1211,19 @@ async function validateProcessingColumns(db: Pick<Client, "execute">): Promise<v
     }
     if (!unique) throw new Error(`invalid processing schema identity ${table}.${identity}`);
   }
+}
+
+/**
+ * Idempotent additive index enabling O(log N) `MIN(occurred_at)` probes and
+ * cursor-ordered bounded retention pruning on `projection_events`.
+ */
+export async function ensureProjectionEventsRetentionIndex(
+  db: Pick<Client, "execute">,
+): Promise<void> {
+  await db.execute(
+    `CREATE INDEX IF NOT EXISTS idx_projection_events_occurred_at
+     ON projection_events(occurred_at, daemon_epoch, seq)`,
+  );
 }
 
 async function ensureProjectionAfterCommitObligationsTable(db: Client): Promise<void> {

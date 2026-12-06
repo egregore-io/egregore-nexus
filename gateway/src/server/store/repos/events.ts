@@ -33,6 +33,8 @@ export interface ProjectionApplyContext {
 export interface ApplyProjectionEventOptions {
   /** Invoked on the new-insert branch immediately before `tx.commit()` (never on duplicate replays). */
   onBeforeNewCommit?: () => void;
+  /** Invoked with the resolved epoch/replay context before `tx.commit()`. */
+  onContext?: (context: ProjectionApplyContext) => void;
 }
 
 export async function applyProjectionEvent(
@@ -70,6 +72,7 @@ export async function applyProjectionEvent(
         await project?.(tx, { epochChanged, replayedFromPriorEpoch });
       }
       await advanceProjectionCursor(tx, source, event);
+      options?.onContext?.({ epochChanged, replayedFromPriorEpoch });
       await tx.commit();
       return "duplicate";
     }
@@ -77,6 +80,7 @@ export async function applyProjectionEvent(
     await insertProjectionEvent(tx, event);
     await project?.(tx, { epochChanged, replayedFromPriorEpoch: false });
     await advanceProjectionCursor(tx, source, event);
+    options?.onContext?.({ epochChanged, replayedFromPriorEpoch: false });
     options?.onBeforeNewCommit?.();
     await tx.commit();
     return "applied";
@@ -142,6 +146,171 @@ export async function getProjectionCursor(
     daemonEpoch: String(row.daemon_epoch),
     throughSeq: Number(row.through_seq),
   };
+}
+
+export interface ProjectionEventsMetrics {
+  oldestOccurredAt: number | null;
+  exceedsMaxRows: boolean;
+}
+
+/**
+ * Read lightweight `projection_events` metrics in bounded time:
+ * - `MIN(occurred_at)` via `idx_projection_events_occurred_at` (O(log N))
+ * - `LIMIT 1 OFFSET maxRows` (O(maxRows) bounded, never scanning an 8 GB table)
+ */
+export async function getProjectionEventsMetrics(
+  db: Pick<Client, "execute">,
+  maxRows?: number,
+): Promise<ProjectionEventsMetrics> {
+  const oldestResult = await db.execute(
+    "SELECT MIN(occurred_at) AS oldest_occurred_at FROM projection_events",
+  );
+  const rawOldest = oldestResult.rows[0]?.oldest_occurred_at;
+  const oldestOccurredAt =
+    rawOldest === null || rawOldest === undefined ? null : Number(rawOldest);
+
+  let exceedsMaxRows = false;
+  if (maxRows !== undefined) {
+    const boundedMaxRows = Math.max(0, Math.floor(maxRows));
+    const excessResult = await db.execute({
+      sql: "SELECT 1 FROM projection_events LIMIT 1 OFFSET ?",
+      args: [boundedMaxRows],
+    });
+    exceedsMaxRows = excessResult.rows.length > 0;
+  }
+
+  return {
+    oldestOccurredAt:
+      oldestOccurredAt !== null && Number.isFinite(oldestOccurredAt)
+        ? oldestOccurredAt
+        : null,
+    exceedsMaxRows,
+  };
+}
+
+export interface PruneProjectionEventsBatchOptions {
+  cutoffMs: number;
+  maxRows: number;
+  batchSize: number;
+  forceExcessCount?: number;
+}
+
+export interface PruneProjectionEventsBatchResult {
+  deleted: number;
+  hasMore: boolean;
+}
+
+const ELIGIBLE_PROJECTION_EVENT_GUARD = `
+  (pc.daemon_epoch IS NULL OR pe.daemon_epoch != pc.daemon_epoch OR pe.seq < pc.through_seq)
+  AND NOT EXISTS (
+    SELECT 1 FROM projection_after_commit_obligations AS o
+    WHERE o.event_id = pe.event_id
+  )
+`;
+
+/**
+ * Delete at most `batchSize` eligible `projection_events` rows in oldest-first order,
+ * preserving the active `daemon` cursor head and any unsettled post-commit obligations.
+ */
+export async function pruneProjectionEventsBatch(
+  db: Client,
+  options: PruneProjectionEventsBatchOptions,
+): Promise<PruneProjectionEventsBatchResult> {
+  const batchSize = Math.max(1, Math.floor(options.batchSize));
+  const maxRows = Math.max(0, Math.floor(options.maxRows));
+  const forceExcessCount = Math.max(0, Math.floor(options.forceExcessCount ?? 0));
+
+  const tx = await db.transaction("write");
+  try {
+    const ageDelete = await tx.execute({
+      sql: `DELETE FROM projection_events
+            WHERE rowid IN (
+              SELECT pe.rowid
+              FROM projection_events AS pe
+              LEFT JOIN projection_cursors AS pc ON pc.source = 'daemon'
+              WHERE pe.occurred_at < ?
+                AND ${ELIGIBLE_PROJECTION_EVENT_GUARD}
+              ORDER BY pe.occurred_at ASC, pe.rowid ASC
+              LIMIT ?
+            )`,
+      args: [options.cutoffMs, batchSize],
+    });
+    const ageDeleted = ageDelete.rowsAffected;
+
+    const remainingBudget = batchSize - ageDeleted;
+    let excessDeleted = 0;
+    if (remainingBudget > 0) {
+      const excessProbe = await tx.execute({
+        sql: "SELECT 1 FROM projection_events LIMIT ? OFFSET ?",
+        args: [remainingBudget, maxRows],
+      });
+      const rowExcess = excessProbe.rows.length;
+      const targetExcess = Math.min(
+        remainingBudget,
+        Math.max(rowExcess, forceExcessCount),
+      );
+      if (targetExcess > 0) {
+        const excessDelete = await tx.execute({
+          sql: `DELETE FROM projection_events
+                WHERE rowid IN (
+                  SELECT pe.rowid
+                  FROM projection_events AS pe
+                  LEFT JOIN projection_cursors AS pc ON pc.source = 'daemon'
+                  WHERE ${ELIGIBLE_PROJECTION_EVENT_GUARD}
+                  ORDER BY pe.occurred_at ASC, pe.rowid ASC
+                  LIMIT ?
+                )`,
+          args: [targetExcess],
+        });
+        excessDeleted = excessDelete.rowsAffected;
+      }
+    }
+
+    const deleted = ageDeleted + excessDeleted;
+    let hasMore = false;
+    if (deleted > 0 && deleted >= batchSize) {
+      const moreAge = await tx.execute({
+        sql: `SELECT 1
+              FROM projection_events AS pe
+              LEFT JOIN projection_cursors AS pc ON pc.source = 'daemon'
+              WHERE pe.occurred_at < ?
+                AND ${ELIGIBLE_PROJECTION_EVENT_GUARD}
+              LIMIT 1`,
+        args: [options.cutoffMs],
+      });
+      if (moreAge.rows.length > 0) {
+        hasMore = true;
+      } else {
+        const stillExceedsMaxRows =
+          (
+            await tx.execute({
+              sql: "SELECT 1 FROM projection_events LIMIT 1 OFFSET ?",
+              args: [maxRows],
+            })
+          ).rows.length > 0;
+        if (stillExceedsMaxRows || forceExcessCount > excessDeleted) {
+          const moreEligible = await tx.execute(
+            `SELECT 1
+             FROM projection_events AS pe
+             LEFT JOIN projection_cursors AS pc ON pc.source = 'daemon'
+             WHERE ${ELIGIBLE_PROJECTION_EVENT_GUARD}
+             LIMIT 1`,
+          );
+          hasMore = moreEligible.rows.length > 0;
+        }
+      }
+    }
+
+    await tx.commit();
+    return { deleted, hasMore };
+  } catch (error) {
+    try {
+      await tx.rollback();
+    } catch {
+      // Preserve the primary prune error.
+    }
+    throw error;
+  }
 }
 
 /** Record an explicit observability gap without pretending it was projected. */

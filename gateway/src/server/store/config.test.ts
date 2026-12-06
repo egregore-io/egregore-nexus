@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   GatewayStoreConfigError,
   gatewayAcpContextAliasesEnabled,
+  gatewayProjectionRetentionConfig,
   gatewayStoreConfig,
   parseLocalGatewayStoreUrl,
 } from "./config";
@@ -124,6 +125,53 @@ describe("Gateway canonical store configuration", () => {
   ])("fails closed on malformed or unsupported local URL %s", (url) => {
     expect(() => parseLocalGatewayStoreUrl(url)).toThrow(GatewayStoreConfigError);
     expect(() => gatewayStoreConfig({ NEXUS_GATEWAY_DB: url }, "/home/test")).toThrow(
+      GatewayStoreConfigError,
+    );
+  });
+});
+
+describe("Gateway projection retention configuration", () => {
+  it("provides validated bounded defaults", () => {
+    expect(gatewayProjectionRetentionConfig({})).toEqual({
+      retentionDays: 7,
+      retentionMs: 7 * 24 * 60 * 60 * 1000,
+      maxRows: 100_000,
+      maxBytes: 256 * 1024 * 1024,
+      pruneIntervalMs: 300_000,
+      pruneBatchSize: 500,
+      pruneBatchYieldMs: 25,
+      pruneMaxBatchesPerPass: 20,
+      vacuumBatchPages: 256,
+      vacuumMaxBatchesPerPass: 16,
+    });
+  });
+
+  it("supports explicit env overrides including NEXUS_GATEWAY_PROJECTION_RETENTION_MS", () => {
+    expect(
+      gatewayProjectionRetentionConfig({
+        NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS: "14",
+        NEXUS_GATEWAY_PROJECTION_RETENTION_MS: "5000",
+        NEXUS_GATEWAY_PROJECTION_MAX_ROWS: "2500",
+        NEXUS_GATEWAY_PROJECTION_MAX_MB: "64",
+        NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS: "15000",
+      }),
+    ).toMatchObject({
+      retentionDays: 14,
+      retentionMs: 5000,
+      maxRows: 2500,
+      maxBytes: 64 * 1024 * 1024,
+      pruneIntervalMs: 15000,
+    });
+  });
+
+  it.each([
+    ["NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS", "0"],
+    ["NEXUS_GATEWAY_PROJECTION_RETENTION_MS", "-1"],
+    ["NEXUS_GATEWAY_PROJECTION_MAX_ROWS", "1.5"],
+    ["NEXUS_GATEWAY_PROJECTION_MAX_MB", "abc"],
+    ["NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS", "0"],
+  ])("rejects invalid %s=%s", (key, value) => {
+    expect(() => gatewayProjectionRetentionConfig({ [key]: value })).toThrow(
       GatewayStoreConfigError,
     );
   });

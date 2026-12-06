@@ -138,6 +138,33 @@ struct GatewayErrorBody<'a> {
     hint: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayStorageDiagnostics {
+    pub db_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freelist_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_vacuum: Option<String>,
+    #[serde(default)]
+    pub reclaim_needs_vacuum: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayRetentionDiagnostics {
+    pub oldest_event_at: Option<i64>,
+    pub retention_days: u64,
+    pub max_rows: u64,
+    pub max_bytes: u64,
+    pub last_pruned_at: Option<i64>,
+    pub pruned_rows_total: u64,
+    pub reclaimed_pages_total: u64,
+    pub last_prune_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatusReport {
@@ -145,6 +172,10 @@ pub struct GatewayStatusReport {
     pub daemon_running: bool,
     pub runtime: GatewayRuntimeStatus,
     pub log_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<GatewayStorageDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<GatewayRetentionDiagnostics>,
 }
 
 impl GatewayStatusReport {
@@ -432,8 +463,8 @@ pub async fn restart_gateway(force: bool) -> Result<GatewayStatusReport, Gateway
 pub fn gateway_status() -> Result<GatewayStatusReport, GatewayLifecycleError> {
     let backend = SystemGatewayBackend::new();
     backend.resolve()?;
-    let runtime = backend.status();
-    Ok(report(&backend, runtime))
+    let (runtime, probe) = runtime_status_with_probe(&backend.paths);
+    Ok(report_with_probe(&backend, runtime, probe))
 }
 
 pub fn gateway_logs(lines: usize, follow: bool) -> Result<(), GatewayLifecycleError> {
@@ -448,42 +479,80 @@ pub fn gateway_logs(lines: usize, follow: bool) -> Result<(), GatewayLifecycleEr
 }
 
 fn report(backend: &SystemGatewayBackend, runtime: GatewayRuntimeStatus) -> GatewayStatusReport {
+    let probe = match &runtime {
+        GatewayRuntimeStatus::Live { url, .. } => probe_health(url),
+        _ => None,
+    };
+    report_with_probe(backend, runtime, probe)
+}
+
+fn report_with_probe(
+    backend: &SystemGatewayBackend,
+    runtime: GatewayRuntimeStatus,
+    probe: Option<GatewayHealthProbe>,
+) -> GatewayStatusReport {
+    let (storage, retention) = match &runtime {
+        GatewayRuntimeStatus::Live { .. } => merge_gateway_storage(&backend.paths.home, probe),
+        _ => read_offline_gateway_storage(&backend.paths.home),
+    };
     GatewayStatusReport {
         installed: true,
         daemon_running: lifecycle::dependency_running(),
         runtime,
         log_path: backend.paths.log.clone(),
+        storage,
+        retention,
     }
 }
 
 fn runtime_status(paths: &GatewayPaths) -> GatewayRuntimeStatus {
+    runtime_status_with_probe(paths).0
+}
+
+fn runtime_status_with_probe(
+    paths: &GatewayPaths,
+) -> (GatewayRuntimeStatus, Option<GatewayHealthProbe>) {
     let discovery = match read_discovery(&paths.discovery) {
         Ok(discovery) => discovery,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return GatewayRuntimeStatus::Down,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (GatewayRuntimeStatus::Down, None);
+        }
         Err(error) => {
-            return GatewayRuntimeStatus::Degraded {
-                reason: format!("invalid discovery: {error}"),
-            }
+            return (
+                GatewayRuntimeStatus::Degraded {
+                    reason: format!("invalid discovery: {error}"),
+                },
+                None,
+            );
         }
     };
     if !process_alive(discovery.pid) {
-        return GatewayRuntimeStatus::Stale {
-            pid: Some(discovery.pid),
-            url: Some(discovery.url),
-        };
+        return (
+            GatewayRuntimeStatus::Stale {
+                pid: Some(discovery.pid),
+                url: Some(discovery.url),
+            },
+            None,
+        );
     }
-    if health_ok(&discovery.url) {
-        GatewayRuntimeStatus::Live {
-            pid: discovery.pid,
-            url: discovery.url,
-        }
+    if let Some(probe) = probe_health(&discovery.url) {
+        (
+            GatewayRuntimeStatus::Live {
+                pid: discovery.pid,
+                url: discovery.url,
+            },
+            Some(probe),
+        )
     } else {
-        GatewayRuntimeStatus::Degraded {
-            reason: format!(
-                "gateway pid {} is alive but {} is unhealthy",
-                discovery.pid, discovery.url
-            ),
-        }
+        (
+            GatewayRuntimeStatus::Degraded {
+                reason: format!(
+                    "gateway pid {} is alive but {} is unhealthy",
+                    discovery.pid, discovery.url
+                ),
+            },
+            None,
+        )
     }
 }
 
@@ -526,22 +595,107 @@ fn run_gateway_store_migration(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GatewayHealthProbe {
+    storage: Option<GatewayStorageDiagnostics>,
+    retention: Option<GatewayRetentionDiagnostics>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayHealthPayload {
+    #[serde(default)]
+    storage: Option<GatewayStorageDiagnostics>,
+    #[serde(default)]
+    retention: Option<GatewayRetentionDiagnostics>,
+}
+
+pub(crate) fn read_offline_gateway_storage(
+    home: &Path,
+) -> (
+    Option<GatewayStorageDiagnostics>,
+    Option<GatewayRetentionDiagnostics>,
+) {
+    let (db_bytes, wal_bytes) = read_gateway_db_file_sizes(home);
+    let storage = db_bytes.map(|db_bytes| GatewayStorageDiagnostics {
+        db_bytes,
+        wal_bytes,
+        freelist_bytes: None,
+        auto_vacuum: None,
+        reclaim_needs_vacuum: false,
+    });
+    (storage, None)
+}
+
+pub(crate) fn probe_gateway_health_storage(
+    home: &Path,
+    base_url: &str,
+) -> (
+    Option<GatewayStorageDiagnostics>,
+    Option<GatewayRetentionDiagnostics>,
+) {
+    merge_gateway_storage(home, probe_health(base_url))
+}
+
+fn merge_gateway_storage(
+    home: &Path,
+    probe: Option<GatewayHealthProbe>,
+) -> (
+    Option<GatewayStorageDiagnostics>,
+    Option<GatewayRetentionDiagnostics>,
+) {
+    let (db_file_bytes, wal_bytes) = read_gateway_db_file_sizes(home);
+    match probe {
+        Some(GatewayHealthProbe {
+            storage: Some(mut storage),
+            retention,
+        }) => {
+            if storage.wal_bytes.is_none() {
+                storage.wal_bytes = wal_bytes;
+            }
+            (Some(storage), retention)
+        }
+        Some(GatewayHealthProbe {
+            storage: None,
+            retention,
+        }) => {
+            let storage = db_file_bytes.map(|db_bytes| GatewayStorageDiagnostics {
+                db_bytes,
+                wal_bytes,
+                freelist_bytes: None,
+                auto_vacuum: None,
+                reclaim_needs_vacuum: false,
+            });
+            (storage, retention)
+        }
+        None => read_offline_gateway_storage(home),
+    }
+}
+
+fn read_gateway_db_file_sizes(home: &Path) -> (Option<u64>, Option<u64>) {
+    let db_bytes = fs::metadata(home.join("gateway.db")).ok().map(|m| m.len());
+    let wal_bytes = fs::metadata(home.join("gateway.db-wal"))
+        .ok()
+        .map(|m| m.len());
+    (db_bytes, wal_bytes)
+}
+
+#[allow(dead_code)]
 fn health_ok(base_url: &str) -> bool {
-    let Some(authority) = base_url.strip_prefix("http://") else {
-        return false;
-    };
+    probe_health(base_url).is_some()
+}
+
+fn probe_health(base_url: &str) -> Option<GatewayHealthProbe> {
+    const HEALTH_RESPONSE_LIMIT: usize = 16 * 1024;
+    let authority = base_url.strip_prefix("http://")?;
     let authority = authority.split('/').next().unwrap_or(authority);
     let address = if authority.starts_with("localhost:") {
         authority.replacen("localhost", "127.0.0.1", 1)
     } else {
         authority.to_string()
     };
-    let Ok(address) = address.parse::<SocketAddr>() else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
-        return false;
-    };
+    let address = address.parse::<SocketAddr>().ok()?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
     // Gateway status is an operator diagnostic, not a request-path latency metric. Under the
     // deliberately constrained twelve-harness gate, Node can remain healthy while its event loop
     // is unavailable for longer than the former 750 ms probe. Keep the check bounded, but use the
@@ -552,14 +706,143 @@ fn health_ok(base_url: &str) -> bool {
     let request =
         format!("GET /api/v1/health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
-        return false;
+        return None;
     }
-    let mut response = [0_u8; 128];
-    let Ok(read) = stream.read(&mut response) else {
-        return false;
+
+    let mut response = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut status_ok = false;
+
+    loop {
+        if response.len() >= HEALTH_RESPONSE_LIMIT {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = HEALTH_RESPONSE_LIMIT - response.len();
+                response.extend_from_slice(&chunk[..n.min(remaining)]);
+                if header_end.is_none() {
+                    if let Some(pos) = find_header_end(&response) {
+                        header_end = Some(pos);
+                        let headers = String::from_utf8_lossy(&response[..pos]);
+                        status_ok = headers.starts_with("HTTP/1.1 200")
+                            || headers.starts_with("HTTP/1.0 200");
+                        if !status_ok {
+                            return None;
+                        }
+                        content_length = parse_content_length(&headers);
+                        is_chunked = headers_indicate_chunked(&headers);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if is_chunked {
+                        if decode_chunked_body(&response[end..]).is_some() {
+                            break;
+                        }
+                    } else if let Some(len) = content_length {
+                        if response.len() >= end.saturating_add(len) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let Some(end) = header_end else {
+        let head = String::from_utf8_lossy(&response);
+        if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+            return Some(GatewayHealthProbe {
+                storage: None,
+                retention: None,
+            });
+        }
+        return None;
     };
-    let head = String::from_utf8_lossy(&response[..read]);
-    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    if !status_ok {
+        return None;
+    }
+
+    let raw_body = &response[end..];
+    let decoded_chunked;
+    let body = if is_chunked {
+        match decode_chunked_body(raw_body) {
+            Some(decoded) => {
+                decoded_chunked = decoded;
+                decoded_chunked.as_slice()
+            }
+            None => raw_body,
+        }
+    } else if let Some(len) = content_length {
+        &raw_body[..raw_body.len().min(len)]
+    } else {
+        raw_body
+    };
+
+    let payload = serde_json::from_slice::<GatewayHealthPayload>(body).ok();
+    Some(GatewayHealthProbe {
+        storage: payload.as_ref().and_then(|p| p.storage.clone()),
+        retention: payload.and_then(|p| p.retention),
+    })
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|idx| idx + 4)
+}
+
+fn parse_content_length(headers: &str) -> Option<usize> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn headers_indicate_chunked(headers: &str) -> bool {
+    headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let rel_end = raw[pos..].windows(2).position(|window| window == b"\r\n")?;
+        let line = std::str::from_utf8(&raw[pos..pos + rel_end]).ok()?;
+        let size_hex = line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += rel_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        let Some(needed) = size.checked_add(2) else {
+            return None;
+        };
+        if raw.len().saturating_sub(pos) < needed {
+            return None;
+        }
+        let Some(chunk_end) = pos.checked_add(size) else {
+            return None;
+        };
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = chunk_end + 2;
+    }
+    None
 }
 
 fn process_alive(pid: u32) -> bool {

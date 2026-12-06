@@ -63,8 +63,16 @@ export interface GatewayProjectionConsumerDiagnostics {
   lastSkipped: ProjectionSkippedFailure | null;
 }
 
+export interface ProjectionAfterCommitContext {
+  epochChanged: boolean;
+}
+
 export interface GatewayProjectionConsumerOptions {
-  afterCommit?: (event: CanonicalProjectionEvent, result: "applied" | "duplicate") => Promise<void>;
+  afterCommit?: (
+    event: CanonicalProjectionEvent,
+    result: "applied" | "duplicate",
+    context: ProjectionAfterCommitContext,
+  ) => Promise<void>;
   now?: () => number;
   /**
    * Deprecated: transient afterCommit storage failures are never dropped or ACKed away;
@@ -178,6 +186,7 @@ export class GatewayProjectionConsumer {
   private readonly now: () => number;
   private readonly maxAckRetries: number;
   private readonly pendingAfterCommit = new Map<string, "durable" | "memory">();
+  private readonly pendingEpochChanges = new Set<string>();
   private readonly ackFailures = new Map<string, number>();
   private skippedAfterCommit = 0;
   private skippedAck = 0;
@@ -281,13 +290,15 @@ export class GatewayProjectionConsumer {
 
   private async executeDurableObligation(obligation: AfterCommitObligationRecord): Promise<void> {
     const event = obligation.event;
+    const epochChanged = this.pendingEpochChanges.has(obligation.eventId);
     if (event.kind === "message.accepted") {
       notifyTransportOutbox();
     }
     try {
-      await this.options.afterCommit?.(event, "applied");
+      await this.options.afterCommit?.(event, "applied", { epochChanged });
       await settleAfterCommitObligation(this.db, obligation.eventId);
       this.pendingAfterCommit.delete(obligation.eventId);
+      this.pendingEpochChanges.delete(obligation.eventId);
     } catch (error) {
       if (isTransientStorageError(error)) {
         const errorClass = sanitizeStatusErrorClass(error, "projection_error");
@@ -303,6 +314,7 @@ export class GatewayProjectionConsumer {
       );
       await this.safeRecordObligationFailure(obligation.eventId, "failed", errorClass);
       this.pendingAfterCommit.delete(obligation.eventId);
+      this.pendingEpochChanges.delete(obligation.eventId);
     }
   }
 
@@ -354,7 +366,9 @@ export class GatewayProjectionConsumer {
       await this.quarantine(event, "malformed projection envelope");
       return { outcome: "quarantined" };
     }
-    if (this.precommitted.delete(event)) return this.settleEvent(event, "applied");
+    if (this.precommitted.delete(event)) {
+      return this.settleEvent(event, "applied", { epochChanged: false });
+    }
     const cursor = await getProjectionCursor(this.db, "daemon");
     const expected = cursor?.daemonEpoch === event.daemonEpoch
       ? cursor.throughSeq + 1
@@ -372,11 +386,15 @@ export class GatewayProjectionConsumer {
 
     let result: "applied" | "duplicate";
     let attemptedNewCommit = false;
+    let epochChanged = false;
     try {
       result = await applyCanonicalProjection(this.db, event, {
         recordAfterCommitObligation: true,
         onBeforeNewCommit: () => {
           attemptedNewCommit = true;
+        },
+        onContext: (context) => {
+          epochChanged = context.epochChanged;
         },
       });
     } catch (error) {
@@ -390,6 +408,9 @@ export class GatewayProjectionConsumer {
             event.eventId,
             event.kind === "message.accepted" ? "durable" : "memory",
           );
+          if (epochChanged) {
+            this.pendingEpochChanges.add(event.eventId);
+          }
         }
         throw error;
       }
@@ -404,10 +425,14 @@ export class GatewayProjectionConsumer {
       };
     }
 
-    return this.settleEvent(event, result);
+    return this.settleEvent(event, result, { epochChanged });
   }
 
-  private async settleEvent(event: CanonicalProjectionEvent, result: "applied" | "duplicate"): Promise<ProjectionFrameOutcome> {
+  private async settleEvent(
+    event: CanonicalProjectionEvent,
+    result: "applied" | "duplicate",
+    context: ProjectionAfterCommitContext = { epochChanged: false },
+  ): Promise<ProjectionFrameOutcome> {
     // Track unfinished post-commit work durably in SQLite (and in-memory for non-message events)
     // so retries AND clean service replacements complete afterCommit before settlement, while
     // preserving once-only duplicate suppression once settled (e.g. lost-ACK retries).
@@ -431,15 +456,23 @@ export class GatewayProjectionConsumer {
     }
     const effectiveResult: "applied" | "duplicate" =
       retryingUnfinishedAfterCommit ? "applied" : result;
+    const effectiveEpochChanged =
+      context.epochChanged || this.pendingEpochChanges.has(event.eventId);
+    if (effectiveEpochChanged && effectiveResult === "applied") {
+      this.pendingEpochChanges.add(event.eventId);
+    }
     let afterCommitSkipped = false;
     let afterCommitErrorClass: SafeStatusErrorClass | undefined;
     try {
-      await this.options.afterCommit?.(event, effectiveResult);
+      await this.options.afterCommit?.(event, effectiveResult, {
+        epochChanged: effectiveEpochChanged,
+      });
       if (effectiveResult === "applied") {
         if (event.kind === "message.accepted") {
           await settleAfterCommitObligation(this.db, event.eventId);
         }
         this.pendingAfterCommit.delete(event.eventId);
+        this.pendingEpochChanges.delete(event.eventId);
       }
     } catch (error) {
       if (isTransientStorageError(error)) {
@@ -468,6 +501,7 @@ export class GatewayProjectionConsumer {
         await this.safeRecordObligationFailure(event.eventId, "failed", afterCommitErrorClass);
       }
       this.pendingAfterCommit.delete(event.eventId);
+      this.pendingEpochChanges.delete(event.eventId);
     }
 
     const ackResult = await this.ackWithBoundedRetry(event);

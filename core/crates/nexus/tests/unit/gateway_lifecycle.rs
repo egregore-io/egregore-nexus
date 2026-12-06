@@ -691,6 +691,186 @@ fn persist_allow_talk_links_preserves_original_config_byte_identically_on_replac
     );
 }
 
+#[test]
+fn gateway_health_probe_parses_storage_and_retention_diagnostics() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("gateway.db-wal"), vec![0_u8; 4096]).unwrap();
+
+    let payload = r#"{
+        "status":"ok",
+        "store":"gateway",
+        "storage":{
+            "dbBytes":1048576,
+            "freelistBytes":65536,
+            "autoVacuum":"incremental",
+            "reclaimNeedsVacuum":false
+        },
+        "retention":{
+            "oldestEventAt":1700000000000,
+            "retentionDays":7,
+            "maxRows":100000,
+            "maxBytes":268435456,
+            "lastPrunedAt":1700000100000,
+            "prunedRowsTotal":500,
+            "reclaimedPagesTotal":16,
+            "lastPruneError":null
+        }
+    }"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 256];
+        let _ = stream.read(&mut request);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let (storage, retention) =
+        probe_gateway_health_storage(temp.path(), &format!("http://{address}"));
+    server.join().unwrap();
+
+    assert_eq!(
+        storage,
+        Some(GatewayStorageDiagnostics {
+            db_bytes: 1_048_576,
+            wal_bytes: Some(4096),
+            freelist_bytes: Some(65_536),
+            auto_vacuum: Some("incremental".into()),
+            reclaim_needs_vacuum: false,
+        })
+    );
+    assert_eq!(
+        retention,
+        Some(GatewayRetentionDiagnostics {
+            oldest_event_at: Some(1_700_000_000_000),
+            retention_days: 7,
+            max_rows: 100_000,
+            max_bytes: 268_435_456,
+            last_pruned_at: Some(1_700_000_100_000),
+            pruned_rows_total: 500,
+            reclaimed_pages_total: 16,
+            last_prune_error: None,
+        })
+    );
+}
+
+#[test]
+fn gateway_health_probe_decodes_chunked_response() {
+    let temp = TempDir::new().unwrap();
+    let payload = r#"{"status":"ok","storage":{"dbBytes":8192,"freelistBytes":0,"autoVacuum":"none","reclaimNeedsVacuum":true},"retention":{"oldestEventAt":null,"retentionDays":7,"maxRows":100000,"maxBytes":268435456,"lastPrunedAt":null,"prunedRowsTotal":0,"reclaimedPagesTotal":0,"lastPruneError":"sqlite_full"}}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 256];
+        let _ = stream.read(&mut request);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            payload.len(),
+            payload
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let (storage, retention) =
+        probe_gateway_health_storage(temp.path(), &format!("http://{address}"));
+    server.join().unwrap();
+
+    assert_eq!(
+        storage,
+        Some(GatewayStorageDiagnostics {
+            db_bytes: 8192,
+            wal_bytes: None,
+            freelist_bytes: Some(0),
+            auto_vacuum: Some("none".into()),
+            reclaim_needs_vacuum: true,
+        })
+    );
+    assert_eq!(
+        retention
+            .as_ref()
+            .and_then(|r| r.last_prune_error.as_deref()),
+        Some("sqlite_full")
+    );
+}
+
+#[test]
+fn offline_gateway_storage_reads_db_and_wal_metadata_and_json_report_is_additive() {
+    let temp = TempDir::new().unwrap();
+    assert_eq!(read_offline_gateway_storage(temp.path()), (None, None));
+
+    fs::write(temp.path().join("gateway.db"), vec![0_u8; 1234]).unwrap();
+    fs::write(temp.path().join("gateway.db-wal"), vec![0_u8; 567]).unwrap();
+
+    let (storage, retention) = read_offline_gateway_storage(temp.path());
+    assert!(retention.is_none());
+    assert_eq!(
+        storage,
+        Some(GatewayStorageDiagnostics {
+            db_bytes: 1234,
+            wal_bytes: Some(567),
+            freelist_bytes: None,
+            auto_vacuum: None,
+            reclaim_needs_vacuum: false,
+        })
+    );
+
+    let without_storage = GatewayStatusReport {
+        installed: true,
+        daemon_running: true,
+        runtime: GatewayRuntimeStatus::Down,
+        log_path: temp.path().join("gateway.log"),
+        storage: None,
+        retention: None,
+    };
+    let json_without = serde_json::to_value(&without_storage).unwrap();
+    assert!(json_without.get("storage").is_none());
+    assert!(json_without.get("retention").is_none());
+
+    let with_storage = GatewayStatusReport {
+        storage,
+        ..without_storage
+    };
+    let json_with = serde_json::to_value(&with_storage).unwrap();
+    assert_eq!(json_with["storage"]["dbBytes"], 1234);
+    assert_eq!(json_with["storage"]["walBytes"], 567);
+}
+
+#[test]
+fn gateway_health_probe_handles_overflowing_content_length_and_chunk_size_without_panicking() {
+    assert_eq!(decode_chunked_body(b"ffffffffffffffff\r\n"), None);
+    assert_eq!(
+        decode_chunked_body(b"5\r\nhello\r\nffffffffffffffff\r\n"),
+        None
+    );
+
+    let temp = TempDir::new().unwrap();
+    for raw_response in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff\r\n",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 256];
+            let _ = stream.read(&mut request);
+            stream.write_all(raw_response.as_bytes()).unwrap();
+        });
+
+        let (storage, retention) =
+            probe_gateway_health_storage(temp.path(), &format!("http://{address}"));
+        server.join().unwrap();
+
+        assert_eq!((storage, retention), (None, None));
+    }
+}
+
 #[cfg(unix)]
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;

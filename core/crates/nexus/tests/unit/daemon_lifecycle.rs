@@ -116,6 +116,8 @@ fn status_exit_codes_are_scriptable() {
         transport_pairs: Vec::new(),
         startup_revive: None,
         memory: None,
+        gateway_storage: None,
+        gateway_retention: None,
         store_error: None,
     };
     assert_eq!(base.exit_code(), ExitCode::SUCCESS);
@@ -585,4 +587,89 @@ fn retired_owner_allows_exactly_one_replacement_start() {
     fixture.restart(false).unwrap();
     assert_eq!(fixture.stops.get(), 1);
     assert_eq!(fixture.starts.get(), 1);
+}
+
+#[test]
+fn doctor_findings_flags_gateway_storage_and_retention_issues() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = DaemonPaths {
+        home: home.path().to_path_buf(),
+        pid_file: home.path().join("daemon.pid"),
+        lock_file: home.path().join("daemon.lock"),
+        log_file: home.path().join("daemon.log"),
+        gateway_file: home.path().join("gateway.json"),
+        shutdown_attribution_file: home.path().join("shutdown.json"),
+    };
+    let healthy = DaemonStatus {
+        paths,
+        node_id: None,
+        supervisor: "self (no crash restart)".into(),
+        running: true,
+        pid: Some(1),
+        uptime_hint: None,
+        restart_pending: false,
+        binary_current: None,
+        binary_running: None,
+        gateway: GatewayStatus::Missing,
+        lane_depths: Vec::new(),
+        wedged_intents: 0,
+        dead_letters: DeadLetterStatus {
+            count: 0,
+            oldest_age_hint: None,
+        },
+        transport_pairs: Vec::new(),
+        startup_revive: None,
+        memory: None,
+        gateway_storage: Some(crate::gateway_lifecycle::GatewayStorageDiagnostics {
+            db_bytes: 8 * 1024 * 1024,
+            wal_bytes: Some(0),
+            freelist_bytes: Some(1024),
+            auto_vacuum: Some("incremental".into()),
+            reclaim_needs_vacuum: false,
+        }),
+        gateway_retention: Some(crate::gateway_lifecycle::GatewayRetentionDiagnostics {
+            oldest_event_at: Some(1_700_000_000_000),
+            retention_days: 7,
+            max_rows: 100_000,
+            max_bytes: 256 * 1024 * 1024,
+            last_pruned_at: Some(1_700_000_100_000),
+            pruned_rows_total: 10,
+            reclaimed_pages_total: 2,
+            last_prune_error: None,
+        }),
+        store_error: None,
+    };
+
+    let healthy_findings = doctor_findings(&healthy);
+    assert!(
+        !healthy_findings.iter().any(|f| f.contains("gateway")),
+        "healthy gateway storage should emit no gateway findings: {healthy_findings:?}"
+    );
+
+    let mut unhealthy = healthy;
+    unhealthy.gateway_storage = Some(crate::gateway_lifecycle::GatewayStorageDiagnostics {
+        db_bytes: 512 * 1024 * 1024,
+        wal_bytes: Some(1024),
+        freelist_bytes: Some(128 * 1024 * 1024),
+        auto_vacuum: Some("none".into()),
+        reclaim_needs_vacuum: true,
+    });
+    unhealthy.gateway_retention = Some(crate::gateway_lifecycle::GatewayRetentionDiagnostics {
+        oldest_event_at: Some(1_700_000_000_000),
+        retention_days: 7,
+        max_rows: 100_000,
+        max_bytes: 256 * 1024 * 1024,
+        last_pruned_at: Some(1_700_000_100_000),
+        pruned_rows_total: 0,
+        reclaimed_pages_total: 0,
+        last_prune_error: Some("sqlite_full".into()),
+    });
+
+    let findings = doctor_findings(&unhealthy);
+    assert!(findings.iter().any(|f| f.contains("auto_vacuum is 'none'")));
+    assert!(findings.iter().any(|f| f.contains("freelist is")));
+    assert!(findings
+        .iter()
+        .any(|f| f.contains("exceeds retention max_bytes")));
+    assert!(findings.iter().any(|f| f.contains("sqlite_full")));
 }

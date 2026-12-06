@@ -270,6 +270,41 @@ describe("headless gateway", () => {
     }
   });
 
+  it("upgrades small existing auto_vacuum=none stores to INCREMENTAL during migrateHeadlessGatewayStore unless opted out", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-gateway-vacuum-"));
+    const path = join(dir, "gateway.db");
+    try {
+      // Simulate an existing pre-retention store created with auto_vacuum = 0 (NONE).
+      const raw = createClient({ url: `file:${path}` });
+      await raw.execute("PRAGMA journal_mode = WAL");
+      const { migrateGatewayStore } = await import("../store/migrations");
+      await migrateGatewayStore(raw);
+      expect(Number((await raw.execute("PRAGMA auto_vacuum")).rows[0]?.auto_vacuum)).toBe(0);
+      raw.close();
+
+      // Opt-out via NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE=0 preserves auto_vacuum = 0.
+      await migrateHeadlessGatewayStore({
+        ...process.env,
+        NEXUS_GATEWAY_DB: `file:${path}`,
+        NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE: "0",
+      });
+      const checkOptOut = createClient({ url: `file:${path}` });
+      expect(Number((await checkOptOut.execute("PRAGMA auto_vacuum")).rows[0]?.auto_vacuum)).toBe(0);
+      checkOptOut.close();
+
+      // Normal small DB (<= 64 MiB) upgrades one-time to auto_vacuum = 2 (INCREMENTAL).
+      await migrateHeadlessGatewayStore({
+        ...process.env,
+        NEXUS_GATEWAY_DB: `file:${path}`,
+      });
+      const checkUpgraded = createClient({ url: `file:${path}` });
+      expect(Number((await checkUpgraded.execute("PRAGMA auto_vacuum")).rows[0]?.auto_vacuum)).toBe(2);
+      checkUpgraded.close();
+    } finally {
+      await removeTempPath(dir, { recursive: true });
+    }
+  });
+
   it("streams the first observe frame before the upstream response closes", async () => {
     const deps = dispatchers();
     let closeUpstream: (() => void) | undefined;

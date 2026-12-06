@@ -5,6 +5,97 @@ export interface GatewayStoreConfig {
   url: string;
 }
 
+export interface GatewayProjectionRetentionConfig {
+  retentionDays: number;
+  retentionMs: number;
+  maxRows: number;
+  maxBytes: number;
+  pruneIntervalMs: number;
+  pruneBatchSize: number;
+  pruneBatchYieldMs: number;
+  pruneMaxBatchesPerPass: number;
+  vacuumBatchPages: number;
+  vacuumMaxBatchesPerPass: number;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MIB = 1024 * 1024;
+const DEFAULT_RETENTION_DAYS = 7;
+const DEFAULT_MAX_ROWS = 100_000;
+const DEFAULT_MAX_MB = 256;
+const DEFAULT_PRUNE_INTERVAL_MS = 300_000;
+const DEFAULT_PRUNE_BATCH_SIZE = 500;
+const DEFAULT_PRUNE_BATCH_YIELD_MS = 25;
+const DEFAULT_PRUNE_MAX_BATCHES_PER_PASS = 20;
+const DEFAULT_VACUUM_BATCH_PAGES = 256;
+const DEFAULT_VACUUM_MAX_BATCHES_PER_PASS = 16;
+
+function parsePositiveIntEnv(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: number,
+): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new GatewayStoreConfigError(`${name} must be a positive integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new GatewayStoreConfigError(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+/**
+ * Resolve bounded retention and incremental space-reclamation parameters for
+ * `projection_events` in the Gateway canonical store.
+ */
+export function gatewayProjectionRetentionConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): GatewayProjectionRetentionConfig {
+  const retentionDays = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_RETENTION_DAYS",
+    DEFAULT_RETENTION_DAYS,
+  );
+  const retentionMsOverride = env.NEXUS_GATEWAY_PROJECTION_RETENTION_MS?.trim();
+  const retentionMs = retentionMsOverride
+    ? parsePositiveIntEnv(
+        env,
+        "NEXUS_GATEWAY_PROJECTION_RETENTION_MS",
+        retentionDays * MS_PER_DAY,
+      )
+    : retentionDays * MS_PER_DAY;
+  const maxRows = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_MAX_ROWS",
+    DEFAULT_MAX_ROWS,
+  );
+  const maxMb = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_MAX_MB",
+    DEFAULT_MAX_MB,
+  );
+  const pruneIntervalMs = parsePositiveIntEnv(
+    env,
+    "NEXUS_GATEWAY_PROJECTION_PRUNE_INTERVAL_MS",
+    DEFAULT_PRUNE_INTERVAL_MS,
+  );
+  return {
+    retentionDays,
+    retentionMs,
+    maxRows,
+    maxBytes: maxMb * MIB,
+    pruneIntervalMs,
+    pruneBatchSize: DEFAULT_PRUNE_BATCH_SIZE,
+    pruneBatchYieldMs: DEFAULT_PRUNE_BATCH_YIELD_MS,
+    pruneMaxBatchesPerPass: DEFAULT_PRUNE_MAX_BATCHES_PER_PASS,
+    vacuumBatchPages: DEFAULT_VACUUM_BATCH_PAGES,
+    vacuumMaxBatchesPerPass: DEFAULT_VACUUM_MAX_BATCHES_PER_PASS,
+  };
+}
+
 export type ParsedLocalGatewayStoreUrl =
   | { kind: "memory" }
   | { kind: "file"; path: string };

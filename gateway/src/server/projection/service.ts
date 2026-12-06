@@ -4,9 +4,22 @@ import {
   sharedDaemonPushConnector,
   type DaemonPushConnection,
 } from "../agui/daemonPushRelay.mjs";
-import { getGatewayStore } from "../store/client";
+import {
+  getGatewayStore,
+  readSqliteStorageMetrics,
+  runIncrementalVacuumBatch,
+  type SqliteAutoVacuumMode,
+} from "../store/client";
+import {
+  gatewayProjectionRetentionConfig,
+  type GatewayProjectionRetentionConfig,
+} from "../store/config";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
-import { getProjectionCursor } from "../store/repos/events";
+import {
+  getProjectionCursor,
+  getProjectionEventsMetrics,
+  pruneProjectionEventsBatch,
+} from "../store/repos/events";
 import {
   formatErrorForLog,
   sanitizeStatusErrorClass,
@@ -37,6 +50,42 @@ const DEFAULT_RETRY_MAX_DELAY_MS = 15_000;
 const DEFAULT_MAX_PENDING_FRAMES = 256;
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
 const DAEMON_ENDPOINT_RETRY_MS = 250;
+const DEFAULT_STARTUP_PRUNE_DELAY_MS = 5_000;
+const DEFAULT_VACUUM_MIN_FREELIST_PAGES = 64;
+const AUTO_VACUUM_SAFE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+
+const RUNTIME_SNAPSHOT_EVENT_KINDS: ReadonlySet<CanonicalProjectionEvent["kind"]> = new Set([
+  "identity.upserted",
+  "identity.removed",
+  "runtime.upserted",
+  "runtime.stopped",
+  "presence.changed",
+  "runtime.subagents.changed",
+  "runtime.supervision.changed",
+]);
+
+export interface GatewayStorageDiagnostics {
+  dbBytes: number;
+  freelistBytes: number;
+  autoVacuum: SqliteAutoVacuumMode;
+  reclaimNeedsVacuum: boolean;
+}
+
+export interface GatewayRetentionDiagnostics {
+  oldestEventAt: number | null;
+  retentionDays: number;
+  maxRows: number;
+  maxBytes: number;
+  lastPrunedAt: number | null;
+  prunedRowsTotal: number;
+  reclaimedPagesTotal: number;
+  lastPruneError: string | null;
+}
+
+export interface GatewayProjectionStorageStatus {
+  storage: GatewayStorageDiagnostics;
+  retention: GatewayRetentionDiagnostics;
+}
 
 export interface GatewayProjectionStatus {
   status: "ok" | "degraded";
@@ -100,6 +149,14 @@ export interface GatewayProjectionServiceOptions {
    * Default: 60000. Set to 0 to run startup reconciliation only.
    */
   reconcileIntervalMs?: number;
+  /** Enable automatic startup and periodic retention/vacuum maintenance. */
+  enableRetention?: boolean;
+  /** Retention and incremental vacuum configuration overrides. */
+  retention?: Partial<GatewayProjectionRetentionConfig>;
+  /** Delay before initial startup retention pass in ms. Default: 5000. */
+  startupPruneDelayMs?: number;
+  /** Minimum freelist pages required before incremental_vacuum runs. Default: 64. */
+  vacuumMinFreelistPages?: number;
 }
 
 /** One projection subscription for the Gateway process, independent of browsers and requests. */
@@ -112,6 +169,10 @@ export class GatewayProjectionService {
   private retryTimer?: ReturnType<typeof setTimeout>;
   private reconcileTimer?: ReturnType<typeof setInterval>;
   private reconcileRunning?: Promise<ReconcileDurableAgentsResult>;
+  private startupPruneTimer?: ReturnType<typeof setTimeout>;
+  private pruneTimer?: ReturnType<typeof setInterval>;
+  private pruneRunning?: Promise<void>;
+  private readonly yieldResolvers = new Set<() => void>();
   private closed = false;
   private needsResync = false;
   private hasPendingDurableObligations = false;
@@ -128,6 +189,17 @@ export class GatewayProjectionService {
   private readonly maxPendingFrames: number;
   private readonly fetchDurableAgentIds?: () => Promise<Iterable<string>>;
   private readonly reconcileIntervalMs: number;
+  private readonly retentionEnabled: boolean;
+  private readonly retentionConfig: GatewayProjectionRetentionConfig;
+  private readonly startupPruneDelayMs: number;
+  private readonly vacuumMinFreelistPages: number;
+  private readonly storageMetrics: GatewayStorageDiagnostics = {
+    dbBytes: 0,
+    freelistBytes: 0,
+    autoVacuum: "none",
+    reclaimNeedsVacuum: false,
+  };
+  private readonly retentionMetrics: GatewayRetentionDiagnostics;
   private readonly state: GatewayProjectionStatus = {
     status: "ok",
     lastError: null,
@@ -153,17 +225,46 @@ export class GatewayProjectionService {
     this.hotCache = options.hotCache;
     this.fetchDurableAgentIds = options.fetchDurableAgentIds;
     this.reconcileIntervalMs = Math.max(0, options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
+    const defaultRetention = gatewayProjectionRetentionConfig();
+    this.retentionConfig = {
+      ...defaultRetention,
+      ...options.retention,
+    };
+    this.retentionEnabled =
+      options.enableRetention ??
+      (options.retention !== undefined || options.startupPruneDelayMs !== undefined);
+    this.startupPruneDelayMs = Math.max(
+      0,
+      options.startupPruneDelayMs ?? DEFAULT_STARTUP_PRUNE_DELAY_MS,
+    );
+    this.vacuumMinFreelistPages = Math.max(
+      1,
+      options.vacuumMinFreelistPages ?? DEFAULT_VACUUM_MIN_FREELIST_PAGES,
+    );
+    this.retentionMetrics = {
+      oldestEventAt: null,
+      retentionDays: this.retentionConfig.retentionDays,
+      maxRows: this.retentionConfig.maxRows,
+      maxBytes: this.retentionConfig.maxBytes,
+      lastPrunedAt: null,
+      prunedRowsTotal: 0,
+      reclaimedPagesTotal: 0,
+      lastPruneError: null,
+    };
     this.consumer = new GatewayProjectionConsumer(db, {
       ack: (ack) => Promise.resolve(connection.ackProjection(ack)),
     }, {
-      afterCommit: async (event, result) => {
+      afterCommit: async (event, result, context) => {
         if (result !== "applied") return;
         try {
           if (event.kind === "message.accepted") await options.afterReceipt?.(event);
         } finally {
-          // Any committed event may cross a daemon epoch and mark runtime descriptors stopped.
-          // Always publish canonical reread wake-ups even if afterReceipt throws so Lens/UI never starves.
-          changeBus.publish("runtime-snapshots");
+          // Only runtime/identity state changes or cross-epoch events (which mark prior-epoch
+          // runtimes stopped) invalidate runtime-snapshots. Always publish scoped reread wake-ups
+          // even if afterReceipt throws so Lens/UI never starves.
+          if (RUNTIME_SNAPSHOT_EVENT_KINDS.has(event.kind) || context.epochChanged) {
+            changeBus.publish("runtime-snapshots");
+          }
           // A pre-commit fleet wake can reread the old roster. Reconcile mounted
           // clients only after the durable canonical deletion is visible.
           if (event.kind === "identity.removed") changeBus.publish("fleet-roster");
@@ -183,6 +284,13 @@ export class GatewayProjectionService {
 
   status(): GatewayProjectionStatus {
     return { ...this.state };
+  }
+
+  storageStatus(): GatewayProjectionStorageStatus {
+    return {
+      storage: { ...this.storageMetrics },
+      retention: { ...this.retentionMetrics },
+    };
   }
 
   diagnostics(): GatewayProjectionDiagnostics {
@@ -212,6 +320,8 @@ export class GatewayProjectionService {
       // Initial cursor read is informational; live frames will surface storage faults truthfully.
     }
     await this.hydrateDurableObligations();
+    if (this.closed) return;
+    await this.refreshStorageMetrics().catch(() => undefined);
     if (this.closed) return;
     if (this.hotCache && !this.hotCache.isClosed) {
       this.hotCacheConsumer = new HotCacheConsumerRunner({
@@ -280,6 +390,160 @@ export class GatewayProjectionService {
         this.reconcileTimer.unref?.();
       }
     }
+    if (!this.closed && this.retentionEnabled) {
+      this.startupPruneTimer = setTimeout(() => {
+        this.startupPruneTimer = undefined;
+        if (!this.closed) {
+          void this.runRetentionPass();
+        }
+      }, this.startupPruneDelayMs);
+      this.startupPruneTimer.unref?.();
+      if (this.retentionConfig.pruneIntervalMs > 0) {
+        this.pruneTimer = setInterval(() => {
+          if (!this.closed) {
+            void this.runRetentionPass();
+          }
+        }, this.retentionConfig.pruneIntervalMs);
+        this.pruneTimer.unref?.();
+      }
+    }
+  }
+
+  /** Run one bounded retention + incremental vacuum pass (serialized, non-blocking). */
+  runRetentionPass(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.pruneRunning) return this.pruneRunning;
+    const run = this.executeRetentionPass().finally(() => {
+      if (this.pruneRunning === run) {
+        this.pruneRunning = undefined;
+      }
+    });
+    this.pruneRunning = run;
+    return run;
+  }
+
+  private async executeRetentionPass(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const config = this.retentionConfig;
+      let totalDeleted = 0;
+      let totalReclaimedPages = 0;
+      let storage = await readSqliteStorageMetrics(this.db);
+
+      // If dbBytes exceeds maxBytes solely due to reclaimable freelist pages, reclaim
+      // freelist pages first before deleting live events by size.
+      if (
+        !this.closed
+        && storage.dbBytes > config.maxBytes
+        && storage.autoVacuum === "incremental"
+        && storage.freelistCount >= this.vacuumMinFreelistPages
+        && storage.dbBytes - storage.freelistBytes <= config.maxBytes
+      ) {
+        const preReclaim = await this.runVacuumBatches();
+        totalReclaimedPages += preReclaim;
+        storage = await readSqliteStorageMetrics(this.db);
+      }
+
+      for (let batch = 0; batch < config.pruneMaxBatchesPerPass; batch += 1) {
+        if (this.closed) return;
+        const cutoffMs = this.now() - config.retentionMs;
+        const forceExcessCount =
+          storage.dbBytes > config.maxBytes ? config.pruneBatchSize : 0;
+        const { deleted, hasMore } = await pruneProjectionEventsBatch(this.db, {
+          cutoffMs,
+          maxRows: config.maxRows,
+          batchSize: config.pruneBatchSize,
+          forceExcessCount,
+        });
+        totalDeleted += deleted;
+        if (deleted === 0 || !hasMore) break;
+        if (batch + 1 < config.pruneMaxBatchesPerPass && config.pruneBatchYieldMs > 0) {
+          await this.sleepYield(config.pruneBatchYieldMs);
+        }
+        if (this.closed) return;
+        storage = await readSqliteStorageMetrics(this.db);
+      }
+
+      if (!this.closed) {
+        totalReclaimedPages += await this.runVacuumBatches();
+      }
+
+      if (!this.closed && (totalDeleted > 0 || totalReclaimedPages > 0)) {
+        await this.db.execute("PRAGMA wal_checkpoint(PASSIVE)");
+      }
+
+      if (!this.closed) {
+        await this.refreshStorageMetrics();
+        this.retentionMetrics.lastPrunedAt = this.now();
+        this.retentionMetrics.prunedRowsTotal += totalDeleted;
+        this.retentionMetrics.reclaimedPagesTotal += totalReclaimedPages;
+        this.retentionMetrics.lastPruneError = null;
+      }
+    } catch (error) {
+      const errorClass = sanitizeStatusErrorClass(error, "projection_error");
+      this.retentionMetrics.lastPruneError = errorClass;
+      const diagnostic = formatErrorForLog(error, {
+        component: "projection",
+        operation: "retention",
+        fallbackClass: "projection_error",
+      });
+      process.stderr.write(`[gateway:projection] retention error: ${diagnostic}\n`);
+    }
+  }
+
+  private async runVacuumBatches(): Promise<number> {
+    const config = this.retentionConfig;
+    let storage = await readSqliteStorageMetrics(this.db);
+    if (
+      storage.autoVacuum !== "incremental"
+      || storage.freelistCount < this.vacuumMinFreelistPages
+    ) {
+      return 0;
+    }
+    let reclaimedTotal = 0;
+    for (let batch = 0; batch < config.vacuumMaxBatchesPerPass; batch += 1) {
+      if (this.closed) break;
+      const { ran, reclaimedPages } = await runIncrementalVacuumBatch(
+        this.db,
+        config.vacuumBatchPages,
+      );
+      reclaimedTotal += reclaimedPages;
+      if (!ran || reclaimedPages === 0) break;
+      storage = await readSqliteStorageMetrics(this.db);
+      if (storage.freelistCount < this.vacuumMinFreelistPages) break;
+      if (batch + 1 < config.vacuumMaxBatchesPerPass && config.pruneBatchYieldMs > 0) {
+        await this.sleepYield(config.pruneBatchYieldMs);
+      }
+    }
+    return reclaimedTotal;
+  }
+
+  private async refreshStorageMetrics(): Promise<void> {
+    const [storage, events] = await Promise.all([
+      readSqliteStorageMetrics(this.db),
+      getProjectionEventsMetrics(this.db),
+    ]);
+    this.storageMetrics.dbBytes = storage.dbBytes;
+    this.storageMetrics.freelistBytes = storage.freelistBytes;
+    this.storageMetrics.autoVacuum = storage.autoVacuum;
+    this.storageMetrics.reclaimNeedsVacuum =
+      storage.autoVacuum === "none"
+      && (storage.dbBytes > AUTO_VACUUM_SAFE_THRESHOLD_BYTES || storage.freelistBytes > 0);
+    this.retentionMetrics.oldestEventAt = events.oldestOccurredAt;
+  }
+
+  private sleepYield(ms: number): Promise<void> {
+    if (this.closed || ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.yieldResolvers.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref?.();
+      this.yieldResolvers.add(done);
+    });
   }
 
   /** Reconcile projected identities against the daemon's authoritative durable agents. */
@@ -561,13 +825,24 @@ export class GatewayProjectionService {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = undefined;
     }
+    if (this.startupPruneTimer) {
+      clearTimeout(this.startupPruneTimer);
+      this.startupPruneTimer = undefined;
+    }
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = undefined;
+    }
+    for (const resolveYield of [...this.yieldResolvers]) {
+      resolveYield();
+    }
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     if (this.hotCacheConsumer) {
       await this.hotCacheConsumer.stop().catch(() => undefined);
       this.hotCacheConsumer = undefined;
     }
-    await Promise.allSettled([this.pumping, this.reconcileRunning]);
+    await Promise.allSettled([this.pumping, this.reconcileRunning, this.pruneRunning]);
   }
 }
 
@@ -635,6 +910,11 @@ export function gatewayProjectionStatus(): GatewayProjectionStatus | undefined {
   return activeService?.status();
 }
 
+/** Read-only cached storage and retention diagnostics for the process-local Gateway store. */
+export function gatewayStorageStatus(): GatewayProjectionStorageStatus | undefined {
+  return activeService?.storageStatus();
+}
+
 /** Trigger an immediate best-effort member reconciliation on the active process service. */
 export async function reconcileGatewayProjectionMembers(): Promise<void> {
   await activeService?.reconcileMembersNow();
@@ -698,6 +978,8 @@ async function startProcessService(
     gatewayChangeBus,
     {
       fetchDurableAgentIds: () => fetchDaemonDurableAgentIds(),
+      enableRetention: true,
+      retention: gatewayProjectionRetentionConfig(),
       ...options,
       ...(hotCache ? { hotCache } : {}),
     },

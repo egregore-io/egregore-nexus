@@ -49,7 +49,9 @@ import { createConversationStore } from "@server/conversation/store";
 import { getGatewayStore } from "@server/store/client";
 import {
   gatewayProjectionStatus,
+  gatewayStorageStatus,
   type GatewayProjectionStatus,
+  type GatewayProjectionStorageStatus,
 } from "@server/projection/service";
 import {
   createCommandIngressSender,
@@ -286,6 +288,8 @@ export interface DispatchDeps {
   } | undefined;
   /** Process-local read-only projection consumer status; resolved per request. */
   projectionStatus?: () => GatewayProjectionStatus | undefined;
+  /** Process-local cached storage and retention diagnostics; resolved per request. */
+  storageStatus?: () => GatewayProjectionStorageStatus | undefined;
   /** Process-local live transport host states; resolved for each capability request. */
   transportStates?: typeof gatewayTransportStates;
   /** Process-local peer link manager for `/api/v1/links` and remote session/bus routing. */
@@ -365,6 +369,7 @@ const realDispatchDeps: DispatchDeps = {
   hookDiagnostics: gatewayHookDiagnostics,
   hookStatus: gatewayHookServiceStatus,
   projectionStatus: gatewayProjectionStatus,
+  storageStatus: gatewayStorageStatus,
   transportStates: gatewayTransportStates,
   peerLinks: gatewayPeerLinkManager,
   peerBus: gatewayPeerBusBridge,
@@ -1177,6 +1182,7 @@ export function makeDispatch(deps: DispatchDeps) {
       hookDecisions: deps.hookDecisions ?? getSharedHookDecisionsClient(),
       hookStatus: deps.hookStatus,
       projectionStatus: deps.projectionStatus,
+      storageStatus: deps.storageStatus,
       sendNowAvailable: isLocalOperatorWebAuthMode(mode) ? deps.sendNowAvailable : undefined,
       fetchRuntimeSubagents: deps.fetchRuntimeSubagents,
       transportStates: deps.transportStates,
