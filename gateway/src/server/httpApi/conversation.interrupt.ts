@@ -10,8 +10,8 @@ import {
 } from "@server/command/ingress";
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
-import { currentHuman } from "@server/identity/human";
-import { parseCookies } from "@server/http/cookies";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import { deviceScopeFailureResponse } from "@server/devices/auth";
 import { Tier, type InterruptResponse } from "@shared/types";
 import {
   exactSessionError,
@@ -20,7 +20,6 @@ import {
 import {
   isLocalOperatorCaller,
   localOperatorCaller,
-  isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
 import { canonicalSessionRuntimeId } from "@server/read/canonical";
@@ -45,6 +44,7 @@ function json(body: unknown, status = 200, extraHeaders: Record<string, string> 
 
 export interface ConversationInterruptDeps {
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
   getWriteDb?: () => Promise<Client>;
   commandIngress?: CommandIngressOptions;
   canonicalDb?: () => Client | Promise<Client>;
@@ -120,14 +120,22 @@ export async function handleConversationInterruptPost(
     identity = deps.peerAuth.caller;
   } else {
     const mode = webAuthModeFromEnv(deps.env ?? process.env);
-    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
     const getWriteDb = deps.getWriteDb ?? getConversationStore;
-    const cookieIdentity = token
-      ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-      : null;
-    identity = cookieIdentity
-      ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    const resolvedIdentity = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        now: deps.now,
+        db: getWriteDb,
+        canonicalDb: deps.canonicalDb,
+      },
+      { rejectInvalidExplicit: false, requireIdentity: true },
+    );
+    if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
+    identity = resolvedIdentity.caller ?? null;
     if (!identity) return json({ error: "not logged in" }, 401);
+    const scopeDenied = deviceScopeFailureResponse(identity, "operate");
+    if (scopeDenied) return scopeDenied;
 
     const hasRemoteHint =
       body.node !== undefined ||

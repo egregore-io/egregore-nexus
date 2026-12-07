@@ -569,6 +569,35 @@ describe("Gateway v0.1.0 store baseline", () => {
     }
   });
 
+  it("creates and validates owner device and default-off remote_access_policy tables on fresh and existing v12 stores", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      for (const table of [
+        "owner_devices",
+        "device_enrollments",
+        "device_grants",
+        "device_challenges",
+        "device_sessions",
+        "access_audit",
+        "remote_access_policy",
+      ]) {
+        expect(await tableExists(db, table)).toBe(true);
+      }
+      const policy = (await db.execute("SELECT enabled, carrier_mode, policy_revision FROM remote_access_policy WHERE id = 1")).rows[0];
+      expect(policy).toMatchObject({ enabled: 0, carrier_mode: "none", policy_revision: 1 });
+
+      await db.execute("DROP TABLE remote_access_policy");
+      await migrateGatewayStore(db);
+      expect(await tableExists(db, "remote_access_policy")).toBe(true);
+
+      await db.execute("ALTER TABLE owner_devices DROP COLUMN key_epoch");
+      await expect(migrateGatewayStore(db)).rejects.toThrow("owner_devices.key_epoch");
+    } finally {
+      db.close();
+    }
+  });
+
   it("enforces partial unique index on peer_links.remote_node_id across fresh and legacy stores", async () => {
     const db = createClient({ url: ":memory:" });
     try {

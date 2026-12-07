@@ -119,6 +119,130 @@ export function validateRequestedDeviceScopes(raw: unknown): DeviceScope[] {
   return ALLOWED_DEVICE_SCOPES.filter((scope) => seen.has(scope));
 }
 
+export const REMOTE_ACCESS_CARRIER_MODES = ["none", "direct", "proxy", "relay"] as const;
+export type RemoteAccessCarrierMode = (typeof REMOTE_ACCESS_CARRIER_MODES)[number];
+
+function validateOptionalEndpointUrl(
+  raw: string | null | undefined,
+  allowedProtocols: readonly string[],
+  field: string,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new DeviceStoreError(400, "invalid_remote_access_url", `${field} must be a valid URL`);
+  }
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new DeviceStoreError(
+      400,
+      "invalid_remote_access_url",
+      `${field} must use one of ${allowedProtocols.join(", ")}`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new DeviceStoreError(
+      400,
+      "invalid_remote_access_url",
+      `${field} cannot contain embedded credentials`,
+    );
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+export async function updateRemoteAccessPolicy(
+  db: Client,
+  params: {
+    enabled: boolean;
+    carrierMode?: RemoteAccessCarrierMode;
+    publicUrl?: string | null;
+    relayUrl?: string | null;
+    actorId?: string;
+    now?: number;
+  },
+): Promise<RemoteAccessPolicyState> {
+  const now = params.now ?? Date.now();
+  if (params.carrierMode !== undefined && !REMOTE_ACCESS_CARRIER_MODES.includes(params.carrierMode)) {
+    throw new DeviceStoreError(400, "invalid_carrier_mode", "invalid carrierMode");
+  }
+
+  const tx = await db.transaction("write");
+  let committed = false;
+  let nextState: RemoteAccessPolicyState | undefined;
+  try {
+    const current = await readRemoteAccessPolicy(tx);
+    const nextCarrier = params.carrierMode ?? (params.enabled ? (current.carrierMode === "none" ? "direct" : current.carrierMode) : current.carrierMode);
+    const nextPublicUrl =
+      params.publicUrl !== undefined
+        ? validateOptionalEndpointUrl(params.publicUrl, ["http:", "https:"], "publicUrl")
+        : current.publicUrl;
+    const nextRelayUrl =
+      params.relayUrl !== undefined
+        ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
+        : current.relayUrl;
+    // Turning enabled: false MUST increment policy_revision so all active device sessions are invalidated.
+    const nextRevision = !params.enabled
+      ? current.policyRevision + 1
+      : current.policyRevision;
+
+    await tx.execute({
+      sql: `INSERT INTO remote_access_policy
+              (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              enabled = excluded.enabled,
+              carrier_mode = excluded.carrier_mode,
+              public_url = excluded.public_url,
+              relay_url = excluded.relay_url,
+              policy_revision = excluded.policy_revision,
+              updated_at = excluded.updated_at`,
+      args: [
+        params.enabled ? 1 : 0,
+        nextCarrier,
+        nextPublicUrl,
+        nextRelayUrl,
+        nextRevision,
+        now,
+      ],
+    });
+
+    if (!params.enabled) {
+      await tx.execute({
+        sql: `UPDATE device_sessions
+              SET revoked_at = COALESCE(revoked_at, ?)
+              WHERE revoked_at IS NULL`,
+        args: [now],
+      });
+    }
+
+    await recordAccessAudit(tx, {
+      occurredAt: now,
+      eventType: params.enabled ? "remote_access.enabled" : "remote_access.disabled",
+      actorKind: "local_admin",
+      actorId: params.actorId ?? "local-operator",
+      outcome: "ok",
+      reason: `carrier=${nextCarrier};rev=${nextRevision}`,
+    });
+
+    await tx.commit();
+    committed = true;
+    nextState = {
+      enabled: params.enabled,
+      carrierMode: nextCarrier,
+      publicUrl: nextPublicUrl,
+      relayUrl: nextRelayUrl,
+      policyRevision: nextRevision,
+      updatedAt: now,
+    };
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+  return nextState!;
+}
+
 export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promise<RemoteAccessPolicyState> {
   try {
     const exists = await db.execute({

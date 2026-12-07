@@ -13,16 +13,14 @@ import {
 } from "@server/command/ingress";
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
-import { currentHuman } from "@server/identity/human";
-import { parseCookies } from "@server/http/cookies";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import { deviceScopeFailureResponse } from "@server/devices/auth";
 import type { SteerResponse } from "@shared/types";
 import {
   exactSessionError,
   exactSessionResultError,
 } from "@server/command/sessionQueue";
 import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
 import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
@@ -51,7 +49,9 @@ function getWriteDbLazy(): Promise<Client> {
 
 export interface ConversationSteerDeps {
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
   getWriteDb?: () => Promise<Client>;
+  canonicalDb?: () => Client | Promise<Client>;
   commandIngress?: CommandIngressOptions;
 }
 
@@ -108,14 +108,22 @@ export async function handleConversationSteerPost(
   };
 
   const mode = webAuthModeFromEnv(deps.env ?? process.env);
-  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
   const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
-  const cookieIdentity = token
-    ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-    : null;
-  const identity =
-    cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+  const resolvedIdentity = await resolveGatewayCaller(
+    request,
+    {
+      authMode: mode,
+      now: deps.now,
+      db: getWriteDb,
+      canonicalDb: deps.canonicalDb,
+    },
+    { rejectInvalidExplicit: false, requireIdentity: true },
+  );
+  if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
+  const identity = resolvedIdentity.caller;
   if (!identity) return json({ error: "not logged in" }, 401);
+  const scopeDenied = deviceScopeFailureResponse(identity, "operate");
+  if (scopeDenied) return scopeDenied;
 
   try {
     const result = await submitCommandIntent<SteerResponse>(

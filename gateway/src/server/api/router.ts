@@ -314,6 +314,8 @@ const EDGE_ROUTES: ProjectedRoute[] = [
   { method: "POST", pattern: "/device-auth/challenge", auth: false, projection: { credential: "deviceAuth.challenge" } },
   { method: "POST", pattern: "/device-auth/verify", auth: false, projection: { credential: "deviceAuth.verify" } },
   { method: "POST", pattern: "/device-auth/logout", auth: false, projection: { credential: "deviceAuth.logout" } },
+  { method: "GET", pattern: "/admin/settings/remote-access", projection: { read: "local.settings.remoteAccess.get" } },
+  { method: "PUT", pattern: "/admin/settings/remote-access", projection: { command: "local.settings.remoteAccess.set" } },
 ];
 
 /** Project the registered REST routes into the public capabilities/openapi contract. */

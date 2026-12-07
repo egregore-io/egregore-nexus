@@ -13,9 +13,11 @@ import {
 } from "@server/daemon/ipc";
 import { currentHuman } from "@server/identity/human";
 import { principalIdForHumanUserId } from "@server/store/repos/principals";
-import type { GatewayCallerIdentity } from "@server/api/http";
+import type { DevicePrincipalScope, GatewayCallerIdentity } from "@server/api/http";
 import { parseEntityKind } from "@server/identity/entityKind";
 import { parseCookies } from "@server/http/cookies";
+import { isDirectLoopbackRequest, resolveGatewayCaller } from "@server/auth/requestIdentity";
+import { deviceScopeFailureResponse, extractDeviceTokenFromRequest } from "@server/devices/auth";
 import {
   localOperatorCaller,
   isLocalOperatorWebAuthMode,
@@ -188,8 +190,28 @@ function json(body: unknown, status = 200): Response {
 export async function authorizedProject(
   request: Request,
   deps: ConversationQueueDeps,
+  requiredDeviceScope: DevicePrincipalScope = "operate",
 ): Promise<{ project: string; requester: DaemonIpcCaller } | Response> {
   const mode = webAuthModeFromEnv(deps.env ?? process.env);
+  const deviceCred = extractDeviceTokenFromRequest(request);
+  if (deviceCred.hasExplicitDeviceCredential) {
+    const resolved = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        db: deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy,
+        now: deps.now,
+      },
+      { rejectInvalidExplicit: true, requireIdentity: true },
+    );
+    if ("rejection" in resolved) return resolved.rejection;
+    const caller = resolved.caller;
+    if (!caller) return json({ error: "not logged in" }, 401);
+    const scopeDenied = deviceScopeFailureResponse(caller, requiredDeviceScope);
+    if (scopeDenied) return scopeDenied;
+    return { project: caller.project, requester: queueRequester(caller) };
+  }
+
   const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
   const identityDb = token
     ? await (deps.getIdentityDb ?? getIdentityDbLazy)()
@@ -219,7 +241,9 @@ export async function authorizedProject(
   }
   const identity =
     cookieIdentity ??
-    (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    (isDirectLoopbackRequest(request) && isLocalOperatorWebAuthMode(mode)
+      ? localOperatorCaller()
+      : null);
   if (!identity) return json({ error: "not logged in" }, 401);
   return { project: identity.project, requester: queueRequester(identity) };
 }
@@ -836,7 +860,7 @@ export async function handleConversationQueueGet(
   ) {
     return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
   }
-  const auth = await authorizedProject(request, deps);
+  const auth = await authorizedProject(request, deps, "read");
   if (isResponse(auth)) return auth;
   const clientMessageId = url.searchParams.get("clientMessageId");
   if (clientMessageId !== null) {
@@ -987,7 +1011,7 @@ export async function handleConversationQueuePost(
       ? { expectedSessionId: body.expectedSessionId }
       : {}),
   };
-  const auth = await authorizedProject(request, deps);
+  const auth = await authorizedProject(request, deps, "read");
   if (isResponse(auth)) return auth;
   const now = (deps.now ?? Date.now)();
   if (!deps.getWriteDb) {

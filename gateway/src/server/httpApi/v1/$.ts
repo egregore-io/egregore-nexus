@@ -145,8 +145,10 @@ import {
   handleDeviceRoutes,
   isDeviceAdminRoute,
   isDeviceAuthRoute,
+  isRemoteAccessSettingsRoute,
 } from "@server/devices/routes";
-import type { DeviceSessionHub } from "@server/devices/sessionHub";
+import { bindDeviceSseStream, checkDevicePrincipalApiRoute } from "@server/devices/auth";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import type { RemoteAccessPolicyState } from "@server/devices/store";
 import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
 
@@ -473,10 +475,12 @@ export function makeDispatch(deps: DispatchDeps) {
       const identity = publicHealth ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
         rejectInvalidExplicit:
           isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
-          || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path),
+          || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
+          || isRemoteAccessSettingsRoute(apiReq.path),
         requireIdentity:
           !isBearerRefreshRoute(apiReq)
           && !isDeviceAuthRoute(apiReq.path)
+          && !(isLocalOperatorWebAuthMode(mode) && isLocalLinkAdminPath(apiReq.path))
           && requiresHumanLogin(apiReq.method, apiReq.path),
         allowLocalIpc: isLocalIpcBusRoute(apiReq),
       });
@@ -496,6 +500,18 @@ export function makeDispatch(deps: DispatchDeps) {
         isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps),
       });
       if (deviceRoute) return deviceRoute;
+
+      const deviceGate = checkDevicePrincipalApiRoute(
+        apiReq.caller,
+        apiReq.method,
+        apiReq.path,
+      );
+      if (deviceGate) {
+        return json(
+          { error: { code: deviceGate.code, message: deviceGate.message } },
+          deviceGate.status,
+        );
+      }
 
       const policy = routePolicyFor(apiReq);
       if (policy.tier && !principalMeetsTier(apiReq.caller, policy.tier)) {
@@ -1175,7 +1191,12 @@ export function makeDispatch(deps: DispatchDeps) {
         { name: target.owner.name, agentId: target.owner.agentId },
         apiReq.caller,
       ).catch(() => {});
-      return withAgentSessionBinding(handleSessionEvents(request, target.sessionId, deps.sessionEvents), target, observedRuntimeId);
+      const boundRequest = bindDeviceSseStream(
+        request,
+        apiReq.caller,
+        deps.deviceSessionHub ?? sharedDeviceSessionHub,
+      );
+      return withAgentSessionBinding(handleSessionEvents(boundRequest, target.sessionId, deps.sessionEvents), target, observedRuntimeId);
     }
 
     if (peerAuth) {
@@ -1194,7 +1215,12 @@ export function makeDispatch(deps: DispatchDeps) {
       if (!apiReq.caller) {
         return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
       }
-      return handleMemberEvents(request, {
+      const boundRequest = bindDeviceSseStream(
+        request,
+        apiReq.caller,
+        deps.deviceSessionHub ?? sharedDeviceSessionHub,
+      );
+      return handleMemberEvents(boundRequest, {
         changeBus: deps.changeBus,
         heartbeatIntervalMs: deps.memberEventsHeartbeatMs,
         debounceMs: deps.memberEventsDebounceMs,
@@ -1387,6 +1413,18 @@ function isRelayAdminRoute(apiReq: ApiRequest): boolean {
   return path === "/api/v1/relay" || path.startsWith("/api/v1/relay/");
 }
 
+function isLocalLinkAdminPath(rawPath: string): boolean {
+  const path = rawPath.replace(/\/+$/, "") || "/";
+  return (
+    path === "/api/v1/links" ||
+    path.startsWith("/api/v1/links/") ||
+    path === "/api/v1/relay" ||
+    path.startsWith("/api/v1/relay/") ||
+    isDeviceAdminRoute(path) ||
+    isRemoteAccessSettingsRoute(path)
+  );
+}
+
 async function bearerDeps(deps: DispatchDeps) {
   return {
     db: await deps.db(),
@@ -1409,6 +1447,7 @@ function isLocalLinkAdminRequest(
   deps: Pick<DispatchDeps, "remoteAddress" | "requireLocalSocket">,
 ): boolean {
   if (!caller) return false;
+  if (caller.credentialFacet === "device" || caller.devicePrincipal) return false;
   if (caller.kind !== Kind.Human || caller.tier !== Tier.Admin) return false;
   if (caller.locality !== Locality.Local) return false;
   if (caller.agentId) return false;

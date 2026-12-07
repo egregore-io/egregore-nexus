@@ -427,6 +427,17 @@ export const getWhoami: Handler = async ({ req }) => {
     entityKind: dottedEntityKind(locality, kind),
     ...(caller.access ? { access: caller.access } : {}),
     ...(caller.principalId ? { principalId: caller.principalId } : {}),
+    ...(caller.devicePrincipal
+      ? {
+          devicePrincipal: {
+            deviceId: caller.devicePrincipal.deviceId,
+            sessionId: caller.devicePrincipal.sessionId,
+            keyEpoch: caller.devicePrincipal.keyEpoch,
+            policyRevision: caller.devicePrincipal.policyRevision,
+            scopes: [...caller.devicePrincipal.scopes],
+          },
+        }
+      : {}),
     tier: caller.tier ?? Tier.Agent,
     project: caller.project,
     presence: "online",

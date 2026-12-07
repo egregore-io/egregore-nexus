@@ -661,6 +661,15 @@ const DEVICE_ACCESS_SCHEMA: InStatement[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_access_audit_device
     ON access_audit(device_id, id)`,
+  `CREATE TABLE IF NOT EXISTS remote_access_policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    carrier_mode TEXT NOT NULL DEFAULT 'none' CHECK (carrier_mode IN ('none','direct','proxy','relay')),
+    public_url TEXT,
+    relay_url TEXT,
+    policy_revision INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  )`,
 ];
 
 const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string, boolean, boolean]>]> = [
@@ -731,6 +740,15 @@ const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<reado
     ["outcome", "TEXT", true, false],
     ["reason", "TEXT", false, false],
   ]],
+  ["remote_access_policy", [
+    ["id", "INTEGER", false, true],
+    ["enabled", "INTEGER", true, false],
+    ["carrier_mode", "TEXT", true, false],
+    ["public_url", "TEXT", false, false],
+    ["relay_url", "TEXT", false, false],
+    ["policy_revision", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ]],
 ];
 
 const ADDITIVE_TABLES = new Set([
@@ -747,6 +765,7 @@ const ADDITIVE_TABLES = new Set([
   "device_challenges",
   "device_sessions",
   "access_audit",
+  "remote_access_policy",
 ]);
 
 function isAdditiveTable(table: string): boolean {
@@ -1824,6 +1843,12 @@ async function ensureDeviceAccessTables(db: Client): Promise<void> {
       if (!found) throw new Error(`invalid device access schema column ${table}.${name}`);
     }
   }
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO remote_access_policy
+            (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+          VALUES (1, 0, 'none', NULL, NULL, 1, 0)`,
+    args: [],
+  });
 }
 
 async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {

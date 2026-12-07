@@ -22,8 +22,10 @@ import {
   logoutDeviceSession,
   readRemoteAccessPolicy,
   refuseDeviceEnrollment,
+  REMOTE_ACCESS_CARRIER_MODES,
   revokeDevice,
   updateDeviceGrants,
+  updateRemoteAccessPolicy,
   verifyDeviceAuthChallenge,
   type RemoteAccessPolicyState,
 } from "./store";
@@ -57,6 +59,15 @@ const updateGrantsSchema = z
 const revokeDeviceSchema = z
   .object({
     reason: z.string().max(240).optional(),
+  })
+  .strict();
+
+const updateRemoteAccessSchema = z
+  .object({
+    enabled: z.boolean(),
+    carrierMode: z.enum(REMOTE_ACCESS_CARRIER_MODES).optional(),
+    publicUrl: z.string().nullable().optional(),
+    relayUrl: z.string().nullable().optional(),
   })
   .strict();
 
@@ -131,6 +142,11 @@ export function isDeviceAdminRoute(path: string): boolean {
   return clean === "/api/v1/devices" || clean.startsWith("/api/v1/devices/");
 }
 
+export function isRemoteAccessSettingsRoute(path: string): boolean {
+  const clean = path.replace(/\/+$/, "") || "/";
+  return clean === "/api/v1/admin/settings/remote-access";
+}
+
 export function extractDeviceSessionToken(request: Request): string | undefined {
   const bearer = bearerFromAuthorization(request.headers.get("authorization"));
   if (bearer && bearer.startsWith("nx_dev_")) return bearer;
@@ -167,6 +183,25 @@ export async function handleDeviceRoutes(
     }
   }
 
+  if (isRemoteAccessSettingsRoute(path)) {
+    if (!deps.isLocalAdmin(request, caller)) {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "remote access settings require a local human admin or local operator",
+          },
+        },
+        403,
+      );
+    }
+    try {
+      return await dispatchRemoteAccessSettings(method, apiReq.body, caller, deps);
+    } catch (error) {
+      return deviceErrorResponse(error);
+    }
+  }
+
   if (isDeviceAuthRoute(path)) {
     try {
       return await dispatchRemoteDeviceAuth(request, path, method, apiReq.body, deps);
@@ -176,6 +211,55 @@ export async function handleDeviceRoutes(
   }
 
   return null;
+}
+
+async function dispatchRemoteAccessSettings(
+  method: string,
+  rawBody: unknown,
+  caller: GatewayCallerIdentity | undefined,
+  deps: DeviceRoutesDeps,
+): Promise<Response> {
+  const db = await deps.db();
+  const now = (deps.now ?? Date.now)();
+  const actorId = caller?.principalId ?? caller?.sessionId ?? caller?.name ?? "local-operator";
+  const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
+  const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
+
+  if (method === "GET") {
+    const policy = await readRemoteAccessPolicy(db);
+    return json({
+      ...policy,
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      signingFingerprint: signing.fingerprint,
+    });
+  }
+
+  if (method === "PUT") {
+    const body = parseZod(rawBody ?? {}, updateRemoteAccessSchema);
+    const updated = await updateRemoteAccessPolicy(db, {
+      enabled: body.enabled,
+      carrierMode: body.carrierMode,
+      publicUrl: body.publicUrl,
+      relayUrl: body.relayUrl,
+      actorId,
+      now,
+    });
+    if (!updated.enabled) {
+      hub.closeAllRemoteDevices("remote_access_disabled");
+    }
+    return json({
+      ...updated,
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      signingFingerprint: signing.fingerprint,
+    });
+  }
+
+  return json(
+    { error: { code: "method_not_allowed", message: `method ${method} not allowed on /api/v1/admin/settings/remote-access` } },
+    405,
+  );
 }
 
 async function dispatchLocalDeviceAdmin(

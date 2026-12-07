@@ -112,6 +112,12 @@ export interface AguiWsDeps {
   hookDecisions?: import("../hookDecisionsClient.mjs").HookDecisionsClient | null;
   peerLinkManager?: import("../peer/manager").PeerLinkManager;
   peerRelay?: import("../peer/relay").PeerRelay;
+  deviceSessionHub?: import("../devices/sessionHub").DeviceSessionHub;
+  deviceDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
+  now?: () => number;
+  resolveDevicePrincipal?: (
+    request: Request,
+  ) => Promise<import("../devices/auth").DeviceCallerResolution>;
 }
 
 export interface CommandQueueHubHandlers {

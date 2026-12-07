@@ -33,7 +33,13 @@ import {
   observeRawStream,
   streamStoreFileExists,
 } from "@server/agui/streamStoreRelay";
-import { currentHuman } from "@server/identity/human";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import {
+  bindDeviceSseStream,
+  deviceScopeFailureResponse,
+  extractDeviceTokenFromRequest,
+} from "@server/devices/auth";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { COMMAND_KINDS, submitCommandIntent } from "@server/command/ingress";
@@ -47,8 +53,6 @@ import {
 import { getGatewayStore } from "@server/store/client";
 import { handleSessionEvents } from "@server/stream/sessionEvents";
 import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
 import type { PeerLinkManager } from "@server/peer/manager";
@@ -71,8 +75,16 @@ export interface AguiObserveDeps {
   submitCommand?: WarmCommand;
   /** Gateway-owned canonical identity/runtime projection used in split-authority mode. */
   canonicalDb?: () => Promise<Client> | Client;
+  /** Optional write DB getter for tests. */
+  getWriteDb?: () => Promise<Client>;
   /** Process-local peer link manager for proxying remote agent sessions. */
   peerLinks?: () => PeerLinkManager | undefined;
+  /** Optional device teardown hub for remote-device SSE streams. */
+  deviceSessionHub?: DeviceSessionHub;
+  /** Optional env override for auth mode resolution. */
+  env?: NodeJS.ProcessEnv;
+  /** Optional clock override for deterministic tests. */
+  now?: () => number;
 }
 
 function getWriteDbLazy(): Promise<Client> {
@@ -105,38 +117,27 @@ function agentDirectoryErrorResponse(error: unknown): Response {
   });
 }
 
-/** Read the `nexus_human` cookie value off a request, or undefined. */
-function humanCookie(request: Request): string | undefined {
-  const header = request.headers.get("cookie");
-  if (!header) return undefined;
-  for (const part of header.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq === -1) continue;
-    if (part.slice(0, eq).trim() === "nexus_human") return part.slice(eq + 1).trim();
-  }
-  return undefined;
-}
-
-/**
- * Resolve the watching operator's own name from the `nexus_human` cookie. This
- * is the `selfName` the Message Post lane uses to render the watcher's own
- * committed posts as `role:"user"` (so they reconcile with the optimistic echo
- * instead of duplicating as an attributed "assistant" bubble). Best-effort:
- * any failure (no cookie, unknown token, DB error) yields undefined.
- */
 async function identityFromRequest(
   request: Request,
-): Promise<GatewayCallerIdentity | null> {
-  const mode = webAuthModeFromEnv(process.env);
-  const token = humanCookie(request);
-  if (!token) return isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null;
-  try {
-    const identity = await currentHuman(token, { db: await getWriteDbLazy() });
-    return ( identity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null)
-    );
-  } catch {
-    return isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null;
-  }
+  deps: AguiObserveDeps,
+): Promise<{ caller: GatewayCallerIdentity | null } | { rejection: Response }> {
+  const mode = webAuthModeFromEnv(deps.env ?? process.env);
+  const deviceCred = extractDeviceTokenFromRequest(request);
+  const resolved = await resolveGatewayCaller(
+    request,
+    {
+      authMode: mode,
+      now: deps.now,
+      db: deps.getWriteDb ?? getWriteDbLazy,
+      canonicalDb: deps.canonicalDb,
+    },
+    {
+      rejectInvalidExplicit: deviceCred.hasExplicitDeviceCredential,
+      requireIdentity: false,
+    },
+  );
+  if ("rejection" in resolved) return { rejection: resolved.rejection };
+  return { caller: resolved.caller ?? null };
 }
 
 function agentCommandTarget(name: string, agentId?: string): { name: string; agentId?: string } {
@@ -189,6 +190,17 @@ export function canObserveAgentSession(
   identity: GatewayCallerIdentity,
   grants: AgentAccessGrantRow[] = [],
 ): boolean {
+  if (identity.devicePrincipal) {
+    if (!identity.devicePrincipal.scopes.has("read")) return false;
+    if (!agent || (!agent.ownerAgentId && !agent.ownerName)) return true;
+    if (
+      agent.ownerName === identity.name ||
+      agent.ownerSessionId === "local-operator" ||
+      agent.ownerAgentId === "local:default:local-operator"
+    ) {
+      return true;
+    }
+  }
   if (!agent || (!agent.ownerAgentId && !agent.ownerName)) return true;
   if (agent.ownerAgentId) {
     if (agent.ownerAgentId === identity.agentId) return true;
@@ -233,13 +245,28 @@ export async function observeScoped(
   deps: AguiObserveDeps = {},
 ): Promise<Response> {
   const url = new URL(request.url);
-  const identity = await identityFromRequest(request);
+  const identityResult = await identityFromRequest(request, deps);
+  if ("rejection" in identityResult) return identityResult.rejection;
+  const identity = identityResult.caller;
   if (!identity) {
     return new Response(JSON.stringify({ error: "not logged in" }), {
       status: 401,
       headers: { "content-type": "application/json" },
     });
   }
+  const readDenied = deviceScopeFailureResponse(identity, "read");
+  if (readDenied) return readDenied;
+  if (identity.devicePrincipal && url.searchParams.get("lane") === "raw") {
+    return new Response(
+      JSON.stringify({ error: { code: "forbidden", message: "raw terminal stream is not permitted for owner devices" } }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    );
+  }
+  const boundRequest = bindDeviceSseStream(
+    request,
+    identity,
+    deps.deviceSessionHub ?? sharedDeviceSessionHub,
+  );
 
   // --- ?session=<name>: dedicated agent-session endpoint (Lane B only, added T8). ---
   // Read BEFORE ?dm= so the new dedicated path takes priority over the shared one.
@@ -442,9 +469,9 @@ export async function observeScoped(
       eventsUrl.searchParams.delete("lane");
       eventsUrl.searchParams.delete("historyTurns");
       const response = handleSessionEvents(new Request(eventsUrl, {
-        method: request.method,
-        headers: request.headers,
-        signal: request.signal,
+        method: boundRequest.method,
+        headers: boundRequest.headers,
+        signal: boundRequest.signal,
       }), sessionId);
       const resolvedRuntimeId =
         canonicalReadDb && canonicalTarget
@@ -496,7 +523,7 @@ export async function observeScoped(
           afterCursor: fallbackAfterCursor,
         });
 
-    return handleAgentSession(request, {
+    return handleAgentSession(boundRequest, {
       sessionName: canonicalName,
       initialEvents: snapshot.events,
       createRelay,
@@ -510,7 +537,7 @@ export async function observeScoped(
   // Pass the watcher's own name so their committed posts render as `role:"user"`
   // (reconciled with the optimistic echo) rather than a duplicate "agent" bubble.
   return handleObserve(
-    request,
+    boundRequest,
     { selfName: identity.name, project: identity.project },
   ); // dm/thread/topic
 }
