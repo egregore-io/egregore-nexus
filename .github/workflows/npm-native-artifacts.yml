@@ -46,6 +46,17 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: gateway/pnpm-lock.yaml
+      - name: Validate workflow dispatch input combination
+        shell: bash
+        env:
+          INCLUDE_MACOS: ${{ inputs.include_macos }}
+          RUN_MACOS_SMOKE: ${{ inputs.run_macos_smoke }}
+          REUSE_NATIVE_RUN_ID: ${{ inputs.reuse_native_run_id }}
+        run: |
+          if [ "$RUN_MACOS_SMOKE" = "true" ] && [ "$INCLUDE_MACOS" != "true" ] && [ -z "$REUSE_NATIVE_RUN_ID" ]; then
+            echo "run_macos_smoke=true requires include_macos=true or a non-empty reuse_native_run_id so darwin tarballs are present." >&2
+            exit 1
+          fi
       - name: Run Linux-only release preflight before any Mac or Windows runner starts
         shell: bash
         run: scripts/nexus-release-preflight --with-gateway
@@ -349,13 +360,19 @@ jobs:
           fi
       - name: Smoke complete umbrella install from the assembled registry
         shell: bash
+        env:
+          FULL_RELEASE_PACKET: ${{ inputs.include_macos || (inputs.reuse_native_run_id || '') != '' }}
         run: |
           set -euo pipefail
           VERSION=$(tr -d '\n' < VERSION)
           private=$(mktemp -d "$RUNNER_TEMP/nexus-npm.XXXXXXXX")
           registry_pid=
           trap 'if [ -n "$registry_pid" ]; then kill "$registry_pid" 2>/dev/null || true; fi; rm -rf "$private"' EXIT
-          node scripts/nexus-macos-update-fixture-registry.mjs "$private/registry.port" dist/npm/*.tgz &
+          registry_args=()
+          if [ "$FULL_RELEASE_PACKET" != "true" ]; then
+            registry_args+=(--allow-partial-native)
+          fi
+          node scripts/nexus-macos-update-fixture-registry.mjs "${registry_args[@]}" "$private/registry.port" dist/npm/*.tgz &
           registry_pid=$!
           for attempt in {1..80}; do
             if [[ -s "$private/registry.port" ]]; then break; fi
@@ -393,7 +410,7 @@ jobs:
   macos-candidate-install:
     name: Mac candidate install and runtime (${{ matrix.arch }})
     needs: npm-tarballs
-    if: ${{ !cancelled() && needs.npm-tarballs.result == 'success' && (inputs.include_macos || inputs.run_macos_smoke) }}
+    if: ${{ !cancelled() && needs.npm-tarballs.result == 'success' && (inputs.include_macos || (inputs.run_macos_smoke && (inputs.reuse_native_run_id || '') != '')) }}
     strategy:
       fail-fast: false
       matrix:
