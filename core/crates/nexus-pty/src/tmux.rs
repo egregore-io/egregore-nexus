@@ -49,7 +49,7 @@ pub enum TuiSubmitStrategy {
 impl TuiSubmitStrategy {
     pub(crate) fn mode_hint_row(self, screen: &MuxScreen) -> Option<u16> {
         match self {
-            Self::Claude => None,
+            Self::Claude => claude_suggestion_hint_row(screen),
             Self::Antigravity => agy_mode_hint_row(screen),
         }
     }
@@ -1481,10 +1481,140 @@ fn is_empty_dim_or_queue_hint(
                 full_pane,
                 full.prompt_idx,
                 full.end_idx,
-            )
+            ) || is_claude_footer_witnessed_dim_suggestion(full_pane, full, &full_draft)
         }
         _ => is_agy_footer_witnessed_mode_hint(full_pane, full, &full_draft),
     }
+}
+
+/// Whether `line` (below Claude's composer closing border) is genuine Claude Code footer chrome
+/// (permission/mode bar, shortcut hint, or send/accept prompt-suggestion hint).
+fn claude_footer_line_matches(raw_line: &str) -> bool {
+    if is_never_draft_footer_line(raw_line) {
+        return true;
+    }
+    let normalized = raw_line.replace('\u{a0}', " ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("shift+tab to cycle")
+        || lower.contains("? for shortcuts")
+        || lower.contains("bypass permissions")
+        || lower.contains("accept edits")
+        || lower.contains("plan mode")
+        || lower.contains("esc to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("tab to accept")
+        || lower.contains("↵ send")
+        || trimmed.starts_with("⏵⏵ ")
+        || trimmed.starts_with("⏸ ")
+}
+
+/// Claude Code renders its shortcut/mode footer within the rows immediately below the composer's
+/// closing `─` rule (occasionally with a 1-row statusline above or below it).
+fn claude_footer_witnessed_in_lines(lines: &[&str], end_idx: usize) -> bool {
+    let Some(last_non_empty) = lines.iter().rposition(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let start = end_idx + 1;
+    if start > last_non_empty {
+        return false;
+    }
+    let limit = (start + 4).min(last_non_empty + 1);
+    for &line in &lines[start..limit] {
+        if is_agy_pure_rule_border(line) {
+            break;
+        }
+        if claude_footer_line_matches(line) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Claude Code 2.1.x renders dynamic contextual prompt suggestions in `SGR 2` (dim) inside an
+/// empty composer (`value.length === 0`). Real user-typed or pasted drafts are never painted
+/// wholly dim. Require a closed, non-overflowed composer backed by Claude's footer chrome so bare
+/// synthetic dim fixtures still fail closed while genuine contextual suggestions classify as Empty.
+fn is_claude_footer_witnessed_dim_suggestion(
+    full_pane: &str,
+    full: &LocatedComposerRegion,
+    full_draft: &str,
+) -> bool {
+    if !full.closed || full.overflowed || full_draft.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = full_pane.lines().collect();
+    claude_footer_witnessed_in_lines(&lines, full.end_idx)
+}
+
+/// When Claude Code's terminal is focused (`terminalFocus === true`), its placeholder/suggestion
+/// renderer paints the first character inverted (`SGR 7`) under the block cursor and all remaining
+/// characters dim (`SGR 2`): `invert(s[0]) + dim(s[1..])`. Mask that hint row only when:
+/// - the composer is closed between `─` borders with a genuine Claude footer witness below it,
+/// - cell `(prompt_row, 2)` is an inverted non-whitespace char,
+/// - every other non-whitespace cell in `prompt_row..bottom` is `SGR 2` dim, and
+/// - at least one `SGR 2` dim non-whitespace cell follows the cursor (so a real 1-char human draft
+///   under an inverted cursor is NEVER masked).
+fn claude_suggestion_hint_row(screen: &MuxScreen) -> Option<u16> {
+    let (cols, rows) = screen.size();
+    if cols < 4 || rows < 3 {
+        return None;
+    }
+    let row_texts: Vec<String> = (0..rows).map(|r| screen.row_text(r)).collect();
+    let row_refs: Vec<&str> = row_texts.iter().map(String::as_str).collect();
+    let last_non_empty = row_refs.iter().rposition(|line| !line.trim().is_empty())?;
+    let bottom = (0..=last_non_empty)
+        .rev()
+        .find(|&r| is_agy_pure_rule_border(row_refs[r]))?;
+    if !claude_footer_witnessed_in_lines(&row_refs, bottom) {
+        return None;
+    }
+    // Walk up from `bottom` to find the closing composer's `❯ ` prompt row directly below its top
+    // horizontal rule.
+    let mut top = None;
+    let mut prompt_row = None;
+    for r in (0..bottom).rev() {
+        if is_agy_pure_rule_border(row_refs[r]) {
+            top = Some(r);
+            break;
+        }
+        let line = row_refs[r];
+        if line.starts_with("❯ ") || line.starts_with("❯\u{a0}") {
+            prompt_row = Some(r);
+        }
+    }
+    let (top, prompt_row) = (top?, prompt_row?);
+    if prompt_row != top + 1 {
+        return None;
+    }
+    let pr = prompt_row as u16;
+    let bot = bottom as u16;
+    if !screen.cell_is_inverse(pr, 2)
+        || !screen
+            .cell_char(pr, 2)
+            .is_some_and(|ch| !ch.is_whitespace())
+    {
+        return None;
+    }
+    let mut saw_dim = false;
+    for r in pr..bot {
+        let start_col = if r == pr { 3 } else { 0 };
+        for col in start_col..cols {
+            if screen
+                .cell_char(r, col)
+                .is_some_and(|ch| !ch.is_whitespace())
+            {
+                if !screen.cell_is_dim(r, col) {
+                    return None;
+                }
+                saw_dim = true;
+            }
+        }
+    }
+    saw_dim.then_some(pr)
 }
 
 fn is_known_dim_placeholder(strategy: TuiSubmitStrategy, full_draft: &str) -> bool {

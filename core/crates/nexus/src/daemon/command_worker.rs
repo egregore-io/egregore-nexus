@@ -510,7 +510,16 @@ async fn run_worker_loop(state: AppState, lane: WorkerLane) {
                     }
                 }
             }
-            Ok(false) => wait_for_command_intent_or_poll(&state, idle_epoch).await,
+            Ok(false) => {
+                if matches!(lane, WorkerLane::HarnessCompact) {
+                    let poll_timeout = state
+                        .next_compact_retry_hold_remaining()
+                        .map_or(POLL_INTERVAL, |remaining| POLL_INTERVAL.min(remaining));
+                    wait_for_command_intent_or_poll_with(&state, idle_epoch, poll_timeout).await;
+                } else {
+                    wait_for_command_intent_or_poll(&state, idle_epoch).await;
+                }
+            }
             Err(err) => {
                 tracing::warn!(error = %err, ?lane, "command worker tick failed");
                 wait_for_command_intent_or_poll(&state, idle_epoch).await;
@@ -843,8 +852,17 @@ async fn claim_next_for_lane(
                 .await?
         }
         WorkerLane::HarnessCompact => {
-            repo.claim_next_ready_harness_command(now(), LEASE_MS, command_kinds::harness::COMPACT)
-                .await?
+            if state.command_worker_is_shutting_down() {
+                return Ok(None);
+            }
+            let held = state.compact_retry_held_sessions();
+            repo.claim_next_ready_harness_command_excluding(
+                now(),
+                HARNESS_PROMPT_LEASE_MS,
+                command_kinds::harness::COMPACT,
+                &held,
+            )
+            .await?
         }
         WorkerLane::HarnessLaunch => {
             repo.claim_next_matching_kind_set(
@@ -1064,6 +1082,7 @@ async fn complete_claimed_row(
             return Ok(ClaimedRowDisposition::Continue);
         }
     }
+    let row_for_defer = row.clone();
     match execute_rpc_boxed(state, row, None).await {
         Ok(result) => {
             if let Some(claimed_at) = claimed_at {
@@ -1080,6 +1099,44 @@ async fn complete_claimed_row(
             } else {
                 repo.mark_done(&command_id, &json_string(&result)?, now())
                     .await?;
+            }
+        }
+        Err(error)
+            if row_for_defer.kind == command_kinds::harness::COMPACT
+                && message_known_not_admitted(&error.message) =>
+        {
+            let setup_hold =
+                nexus_pty::parse_headed_operator_action_deferred(&error.message).is_some();
+            let backoff = if setup_hold {
+                setup_hold_backoff(&row_for_defer)
+            } else {
+                busy_deferred_backoff(&row_for_defer)
+            };
+            let not_before = std::time::Instant::now() + backoff;
+            match repo.resolve_target_session(&row_for_defer).await {
+                Ok(Some(session)) => state.hold_compact_retry(session.session_id.0, not_before),
+                Ok(None) => {}
+                Err(resolve_err) => {
+                    tracing::warn!(
+                        command_id = %command_id,
+                        error = %resolve_err,
+                        setup_hold,
+                        "deferred compact could not resolve target session for backoff"
+                    );
+                }
+            }
+            if setup_hold {
+                state.kick_setup_monitor();
+            }
+            if !repo
+                .defer_compact_claim_known_not_accepted(&row_for_defer, now())
+                .await?
+            {
+                tracing::warn!(
+                    command_id = %command_id,
+                    attempts = row_for_defer.attempts,
+                    "skipped compact deferral; exact unexpired claim no longer current"
+                );
             }
         }
         Err(error) => {
@@ -1152,7 +1209,7 @@ async fn lane_has_unsettled_commands(
         .await?
         .into_iter()
         .any(|depth| {
-            let pending = if matches!(lane, WorkerLane::HarnessSteer)
+            let pending = if matches!(lane, WorkerLane::HarnessSteer | WorkerLane::HarnessCompact)
                 && state.command_worker_is_shutting_down()
             {
                 0
@@ -1808,10 +1865,14 @@ fn busy_deferred_backoff(row: &CommandIntentRow) -> Duration {
     (BUSY_DEFERRED_BACKOFF_BASE * 2u32.pow(doublings)).min(BUSY_DEFERRED_BACKOFF_MAX)
 }
 
-/// A harness error that proves the prompt was not admitted: retry it, never settle uncertain.
+/// A harness error that proves the prompt or compact was not admitted: retry it, never settle uncertain.
+fn message_known_not_admitted(message: &str) -> bool {
+    nexus_pty::parse_headed_pre_entry_deferred(message).is_some()
+        || nexus_pty::parse_headed_operator_action_deferred(message).is_some()
+}
+
 fn prompt_known_not_admitted(error: &ContractError) -> bool {
-    nexus_pty::parse_headed_pre_entry_deferred(&error.message).is_some()
-        || nexus_pty::parse_headed_operator_action_deferred(&error.message).is_some()
+    message_known_not_admitted(&error.message)
 }
 
 fn clamp_inbox_consume_timeout(params: &mut Value) {

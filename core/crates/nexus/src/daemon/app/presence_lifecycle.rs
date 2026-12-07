@@ -845,6 +845,7 @@ impl AppState {
             setup_monitor_kick: self.setup_monitor_kick.clone(),
             setup_screen_active: self.setup_screen_active.clone(),
             prompt_retry_not_before: self.prompt_retry_not_before.clone(),
+            compact_retry_not_before: self.compact_retry_not_before.clone(),
             bell: self.loop_wiring.as_ref().map(|w| w.bell.clone()),
             registry: self.loop_wiring.as_ref().map(|w| w.registry.clone()),
             pty: self
@@ -892,6 +893,7 @@ struct SetupWakeContext {
     setup_monitor_kick: Arc<tokio::sync::Notify>,
     setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    compact_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     bell: Option<Bell>,
     registry: Option<AgentRegistry>,
     pty: std::sync::Weak<PtySupervisor>,
@@ -947,6 +949,7 @@ impl SetupWakeContext {
         }
 
         crate::daemon::app::clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
+        crate::daemon::app::clear_prompt_retry_hold_in(&self.compact_retry_not_before, session);
         self.store.notify_command_intent_inserted();
 
         if let Some(registry) = &self.registry {

@@ -301,6 +301,10 @@ pub struct AppState {
     /// before the instant (so the retried one still goes first). The row itself is pending at
     /// once, so a daemon restart (which forgets this map) retries it at once, never strands it.
     pub(crate) prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Deferred `harness.compact` commands waiting out bounded per-session retry backoff after
+    /// pre-entry deferral (e.g. human draft or transient dialog). Pending durably in SQLite so a
+    /// restart retries cleanly without stranding.
+    pub(crate) compact_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// One structured harness replacement per durable runtime. Boot adoption and the first queued
     /// delivery can request the same revive concurrently; overlapping relaunches would replace
     /// each other's bridge/terminal pair.
@@ -461,6 +465,7 @@ impl AppState {
             loop_wiring: None,
             pending_respawn_backoff: Arc::new(Mutex::new(HashMap::new())),
             prompt_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
+            compact_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
@@ -927,10 +932,43 @@ impl AppState {
         }
     }
 
-    /// Clear any pending Lens prompt retry backoff hold for `session` so a held prompt can be
-    /// claimed immediately (for example as soon as a setup screen clears).
+    /// Clear any pending Lens prompt or compact retry backoff hold for `session` so a held
+    /// command can be claimed immediately (for example as soon as a setup screen clears).
     pub fn clear_prompt_retry_hold(&self, session: &SessionId) {
         clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
+        clear_prompt_retry_hold_in(&self.compact_retry_not_before, session);
+    }
+
+    /// A retried `harness.compact` command for `session` is claimed no sooner than `until`.
+    pub(crate) fn hold_compact_retry(&self, session: String, until: std::time::Instant) {
+        let mut held = self.compact_retry_not_before.lock().unwrap();
+        let at = held.entry(session).or_insert(until);
+        if *at < until {
+            *at = until;
+        }
+    }
+
+    /// Sessions whose retried `harness.compact` command is still within its backoff window.
+    pub(crate) fn compact_retry_held_sessions(&self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut held = self.compact_retry_not_before.lock().unwrap();
+        held.retain(|_, until| *until > now);
+        held.keys().cloned().collect()
+    }
+
+    /// Remaining duration until the earliest pending `harness.compact` retry backoff expires.
+    pub(crate) fn next_compact_retry_hold_remaining(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let mut held = self.compact_retry_not_before.lock().unwrap();
+        if held.is_empty() {
+            return None;
+        }
+        let earliest = held
+            .values()
+            .min()
+            .map(|until| until.saturating_duration_since(now));
+        held.retain(|_, until| *until > now);
+        earliest
     }
 
     /// Wake the proactive setup-screen monitor immediately (e.g. after boot/adopt, headed launch

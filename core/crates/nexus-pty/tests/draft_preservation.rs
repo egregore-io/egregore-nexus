@@ -1402,3 +1402,173 @@ fn t665_fu2_composer_ink_for_paste_preserves_owned_multiline_residuals() {
         );
     }
 }
+
+#[test]
+fn t1089_claude_dim_contextual_suggestion_is_empty_without_clobbering_real_draft() {
+    let rule = "─".repeat(80);
+    let bypass_footer = "⏵⏵ bypass permissions on (shift+tab to cycle)";
+    let shortcuts_footer = "? for shortcuts";
+    let statusline_and_footer = "Opus 5.5 · 14% ctx\r\n⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    // 1. Unfocused Claude Code contextual dim prompt suggestion (SGR 2) with Claude footer chrome
+    //    must classify as Empty / ComposerInk::Empty so /compact and bus delivery proceed without stalling.
+    for (suggestion, footer) in [
+        ("check paul's review and package T-1087", bypass_footer),
+        ("yes, go ahead and commit the hotfix", shortcuts_footer),
+        ("now run the targeted regression tests   ↵ send", statusline_and_footer),
+    ] {
+        let frame = format!(
+            "\x1b[2J\x1b[Hprevious turn finished\r\n{rule}\r\n❯ \x1b[2m{suggestion}\x1b[22m\r\n{rule}\r\n{footer}\r\n"
+        );
+        let (full, filtered) = nexus_pty::screen_model::captured_draft_panes(
+            frame.as_bytes(),
+            80,
+            24,
+            Some(TuiSubmitStrategy::Claude),
+        );
+        assert_eq!(
+            TuiSubmitStrategy::Claude.inspect_composer_draft(&full, &filtered),
+            ComposerDraftState::Empty,
+            "unfocused Claude dim suggestion {suggestion:?} must classify as Empty"
+        );
+        assert_eq!(
+            TuiSubmitStrategy::Claude.composer_ink(&full, &filtered),
+            nexus_pty::ComposerInk::Empty,
+            "unfocused Claude dim suggestion {suggestion:?} must report ComposerInk::Empty"
+        );
+    }
+
+    // 2. Focused Claude Code contextual prompt suggestion (`invert(s[0]) + dim(s[1..])` from
+    //    Claude Code's `Rr` renderer) must ALSO classify as Empty / ComposerInk::Empty.
+    let focused_frame = format!(
+        "\x1b[2J\x1b[Hprevious turn finished\r\n{rule}\r\n❯ \x1b[7mc\x1b[27m\x1b[2mheck paul's review and package T-1087\x1b[22m\r\n{rule}\r\n{bypass_footer}\r\n"
+    );
+    let (focused_full, focused_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        focused_frame.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&focused_full, &focused_filtered),
+        ComposerDraftState::Empty,
+        "focused Claude inverse-first-char + dim-rest suggestion must classify as Empty"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.composer_ink(&focused_full, &focused_filtered),
+        nexus_pty::ComposerInk::Empty
+    );
+
+    // 3. Ink-wrapped multi-row Claude contextual suggestion (focused & unfocused) inside a closed composer.
+    let narrow_rule = "─".repeat(48);
+    let wrapped_unfocused = format!(
+        "\x1b[2J\x1b[Hdone\r\n{narrow_rule}\r\n❯ \x1b[2mcheck paul's review and package\x1b[22m\r\n  \x1b[2mthe daemon hotfix next\x1b[22m\r\n{narrow_rule}\r\n{bypass_footer}\r\n"
+    );
+    let (wu_full, wu_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        wrapped_unfocused.as_bytes(),
+        48,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&wu_full, &wu_filtered),
+        ComposerDraftState::Empty,
+        "Ink-wrapped unfocused dim suggestion must classify as Empty"
+    );
+    let wrapped_focused = format!(
+        "\x1b[2J\x1b[Hdone\r\n{narrow_rule}\r\n❯ \x1b[7mc\x1b[27m\x1b[2mheck paul's review and package\x1b[22m\r\n  \x1b[2mthe daemon hotfix next\x1b[22m\r\n{narrow_rule}\r\n{bypass_footer}\r\n"
+    );
+    let (wf_full, wf_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        wrapped_focused.as_bytes(),
+        48,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&wf_full, &wf_filtered),
+        ComposerDraftState::Empty,
+        "Ink-wrapped focused inverse+dim suggestion must classify as Empty"
+    );
+
+    // 4. Negative controls: NEVER clobber a real human draft (normal, 1-char inverted, multi-char
+    //    inverted, collapsed paste, or bare dim-only text without Claude footer chrome).
+    let real_draft_frame = format!(
+        "\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ wait don't compact yet\r\n{rule}\r\n{bypass_footer}\r\n"
+    );
+    let (rd_full, rd_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        real_draft_frame.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&rd_full, &rd_filtered),
+        ComposerDraftState::Readable("wait don't compact yet".into())
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.composer_ink(&rd_full, &rd_filtered),
+        nexus_pty::ComposerInk::Ink
+    );
+
+    let one_char_inv_draft = format!(
+        "\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ \x1b[7mw\x1b[27m\r\n{rule}\r\n{bypass_footer}\r\n"
+    );
+    let (c1_full, c1_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        one_char_inv_draft.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&c1_full, &c1_filtered),
+        ComposerDraftState::Readable("w".into()),
+        "1-char human draft under inverse cursor without dim suffix must stay Readable"
+    );
+
+    let multi_char_inv_draft = format!(
+        "\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ \x1b[7mw\x1b[27mait\r\n{rule}\r\n{bypass_footer}\r\n"
+    );
+    let (cm_full, cm_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        multi_char_inv_draft.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&cm_full, &cm_filtered),
+        ComposerDraftState::Readable("wait".into()),
+        "human draft with inverse cursor at col 0 must stay Readable"
+    );
+
+    let dim_pasted_marker = format!(
+        "\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ \x1b[2m[Pasted text #1 +5 lines]\x1b[22m\r\n{rule}\r\n{bypass_footer}\r\n"
+    );
+    let (dp_full, dp_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        dim_pasted_marker.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert!(matches!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&dp_full, &dp_filtered),
+        ComposerDraftState::Uncertain(_)
+    ));
+
+    let bare_no_footer_dim = format!(
+        "\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ \x1b[2mleftover dim text\x1b[22m\r\n{rule}\r\n"
+    );
+    let (bf_full, bf_filtered) = nexus_pty::screen_model::captured_draft_panes(
+        bare_no_footer_dim.as_bytes(),
+        80,
+        24,
+        Some(TuiSubmitStrategy::Claude),
+    );
+    assert!(matches!(
+        TuiSubmitStrategy::Claude.inspect_composer_draft(&bf_full, &bf_filtered),
+        ComposerDraftState::Uncertain(_)
+    ));
+    assert_eq!(
+        TuiSubmitStrategy::Claude.composer_ink(&bf_full, &bf_filtered),
+        nexus_pty::ComposerInk::Unclear
+    );
+}

@@ -150,6 +150,25 @@ impl<'a> CommandIntents<'a> {
         Ok(updated == 1)
     }
 
+    /// Put a `harness.compact` claim back to `pending` when pre-entry deferral proves nothing was
+    /// written to the harness composer (e.g. human draft or transient dialog). Exact CAS on the
+    /// unexpired active claim preserves queue order and never overwrites a settled or reclaimed row.
+    pub async fn defer_compact_claim_known_not_accepted(
+        &self,
+        claim: &CommandIntentRow,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        let updated = self.store.identity_conn().execute(
+            "UPDATE command_intents SET status = 'pending', claimed_at = NULL, started_at = NULL, \
+             lease_until = NULL, revision = revision + 1 \
+             WHERE command_id = ?1 AND claimed_at = ?2 AND attempts = ?3 \
+               AND status = 'claimed' AND started_at IS NOT NULL \
+               AND kind = 'harness.compact' AND lease_until = ?4 AND lease_until > ?5",
+            params![claim.command_id.as_str(), claim.claimed_at, claim.attempts, claim.lease_until, now],
+        ).await.map_err(store_err)?;
+        Ok(updated == 1)
+    }
+
     /// Put a prompt attempt that was reported natively queued (or settled delivery outcome
     /// unknown) back to pending once the harness proves nothing was submitted: its delivery kept
     /// running in the background and ended with its paste taken back. Only this exact claim, and
@@ -866,8 +885,26 @@ impl<'a> CommandIntents<'a> {
         lease_ms: i64,
         kind: &str,
     ) -> Result<Option<CommandIntentRow>, NexusError> {
+        self.claim_next_ready_harness_command_excluding(now, lease_ms, kind, &[])
+            .await
+    }
+
+    /// Claim the oldest pending/expired command of `kind` whose target session is not blocked on an
+    /// initial prompt and not listed in `excluded_sessions` (e.g. per-session retry backoff).
+    pub async fn claim_next_ready_harness_command_excluding(
+        &self,
+        now: i64,
+        lease_ms: i64,
+        kind: &str,
+        excluded_sessions: &[String],
+    ) -> Result<Option<CommandIntentRow>, NexusError> {
         for candidate in self.claim_candidates(now, kind).await? {
             let target = self.resolve_target_session(&candidate).await?;
+            if let Some(session) = target.as_ref() {
+                if excluded_sessions.iter().any(|s| s == &session.session_id.0) {
+                    continue;
+                }
+            }
             if self
                 .has_pending_initial_prompt(&candidate, target.as_ref())
                 .await?
@@ -965,13 +1002,25 @@ impl<'a> CommandIntents<'a> {
         claimed
     }
 
-    async fn resolve_target_session(
+    pub async fn resolve_target_session(
         &self,
         command: &CommandIntentRow,
     ) -> Result<Option<SessionRow>, NexusError> {
         let request: serde_json::Value =
             serde_json::from_str(&command.request_json).map_err(store_msg)?;
         let sessions = Sessions::new(self.store);
+        if let Some(expected_sid) = request
+            .get("expectedSessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(session) = sessions
+                .find_by_session_id(&nexus_contracts::SessionId(expected_sid.to_string()))
+                .await?
+            {
+                return Ok(Some(session));
+            }
+        }
         if let Some(agent_id) = request.get("agentId").and_then(serde_json::Value::as_str) {
             if let Some(session) = sessions.active_runtime_session_for_agent(agent_id).await? {
                 return Ok(Some(session));

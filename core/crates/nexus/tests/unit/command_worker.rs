@@ -58,6 +58,7 @@ struct ExactDispatchSpy {
     probes: AtomicUsize,
     prompt_error: Option<ContractError>,
     steer_error: Option<ContractError>,
+    compact_results: Mutex<std::collections::VecDeque<PortResult<()>>>,
 }
 
 #[async_trait::async_trait]
@@ -113,6 +114,9 @@ impl AgentTurnExecutionPort for ExactDispatchSpy {
             .lock()
             .unwrap()
             .push(("compact".into(), recipient.clone()));
+        if let Some(result) = self.compact_results.lock().unwrap().pop_front() {
+            return result;
+        }
         Ok(())
     }
 }
@@ -5190,6 +5194,113 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
             .native_queued,
         Some(true)
     );
+}
+
+#[tokio::test]
+async fn t1089_harness_compact_retries_headed_pre_entry_deferred_and_fails_on_terminal_error() {
+    let exec = Arc::new(ExactDispatchSpy::default());
+    exec.compact_results
+        .lock()
+        .unwrap()
+        .push_back(Err(ContractError {
+            code: -32004,
+            message: nexus_pty::headed_pre_entry_deferred_error(
+                "human draft active in headed raw PTY composer",
+            ),
+        }));
+    exec.compact_results.lock().unwrap().push_back(Ok(()));
+
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_t1089_compact"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_t1089").await;
+
+    let repo = CommandIntents::new(&state.store);
+    let mut deferred_cmd = prompt_intent(
+        "cmd_t1089_compact_retry",
+        &operator,
+        "operator",
+        "ck_t1089_compact",
+        "",
+        1,
+    );
+    deferred_cmd.kind = command_kinds::harness::COMPACT.into();
+    deferred_cmd.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": "s_t1089",
+        "name": "exact target",
+    })
+    .to_string();
+    repo.insert_pending(deferred_cmd).await.unwrap();
+
+    // Attempt 1 hits headed_pre_entry_deferred: must NOT settle as error; returns to pending
+    // with a per-session backoff hold.
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
+    let after_first = repo.get("cmd_t1089_compact_retry").await.unwrap().unwrap();
+    assert_eq!(
+        after_first.status, "pending",
+        "headed_pre_entry_deferred must return harness.compact to pending, not error: {after_first:?}"
+    );
+    assert_eq!(after_first.attempts, 1);
+    assert!(after_first.error_json.is_none());
+    assert!(
+        state
+            .compact_retry_held_sessions()
+            .iter()
+            .any(|s| s == "s_t1089"),
+        "deferred harness.compact must apply per-session retry backoff"
+    );
+
+    // While within backoff window, HarnessCompact lane must not spin-claim the held session.
+    assert!(!process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
+
+    // Once backoff clears (e.g. composer clears / boundary ready), retry succeeds cleanly.
+    state.clear_prompt_retry_hold(&SessionId("s_t1089".into()));
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
+    let after_second = repo.get("cmd_t1089_compact_retry").await.unwrap().unwrap();
+    assert_eq!(after_second.status, "done", "{after_second:?}");
+    assert_eq!(after_second.attempts, 2);
+
+    // Non-deferred terminal error must still settle as error immediately without retrying.
+    exec.compact_results
+        .lock()
+        .unwrap()
+        .push_back(Err(ContractError {
+            code: -32004,
+            message: "headed raw PTY exited before its input prompt rendered".into(),
+        }));
+    let mut terminal_cmd = prompt_intent(
+        "cmd_t1089_compact_terminal",
+        &operator,
+        "operator",
+        "ck_t1089_compact",
+        "",
+        2,
+    );
+    terminal_cmd.kind = command_kinds::harness::COMPACT.into();
+    terminal_cmd.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": "s_t1089",
+        "name": "exact target",
+    })
+    .to_string();
+    repo.insert_pending(terminal_cmd).await.unwrap();
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
+    let terminal_row = repo.get("cmd_t1089_compact_terminal").await.unwrap().unwrap();
+    assert_eq!(terminal_row.status, "error", "{terminal_row:?}");
+    assert_eq!(terminal_row.attempts, 1);
 }
 
 #[path = "stop_observation.rs"]
