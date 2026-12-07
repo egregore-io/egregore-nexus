@@ -2050,7 +2050,7 @@ fn wait_pid_down(pid: u32, timeout: Duration) -> bool {
     false
 }
 
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }

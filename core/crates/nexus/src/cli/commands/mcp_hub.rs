@@ -52,6 +52,41 @@ pub enum McpHubCmd {
     Run(McpHubRunArgs),
     /// Inspect MCP Hub configuration, vault backend, and default focus settings.
     Doctor(McpHubDoctorArgs),
+    /// Install and start an independent MCP Hub background service on a fixed loopback port.
+    Install(McpHubInstallArgs),
+    /// Stop and remove the installed MCP Hub background service.
+    Uninstall,
+    /// Start the installed MCP Hub background service.
+    Start(McpHubServiceHomeArgs),
+    /// Stop the installed MCP Hub background service.
+    Stop,
+    /// Restart the installed MCP Hub background service on its saved fixed port.
+    Restart(McpHubServiceHomeArgs),
+    /// Show MCP Hub background service registration and runtime health.
+    Status(McpHubServiceHomeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct McpHubInstallArgs {
+    /// Fixed non-zero loopback TCP address to bind (`127.0.0.1:4102` by default; port 0 rejected).
+    #[arg(long, default_value = DEFAULT_HUB_BIND)]
+    pub bind: String,
+    /// Nexus home directory for daemon IPC, Gateway discovery, and hub state (defaults to `$NEXUS_HOME`).
+    #[arg(long)]
+    pub nexus_home: Option<PathBuf>,
+    /// Explicit `nexus` binary path to execute in the service definition (defaults to current executable).
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+    /// Disable automatic registration of the lazy shared Playwright browser pool.
+    #[arg(long)]
+    pub no_playwright: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct McpHubServiceHomeArgs {
+    /// Nexus home directory to inspect for `mcp-hub/hub.json` (defaults to `$NEXUS_HOME`).
+    #[arg(long)]
+    pub nexus_home: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -359,7 +394,115 @@ pub async fn run(args: McpHubArgs, json_mode: bool) -> ExitCode {
     })) {
         McpHubCmd::Run(run_args) => run_server(run_args).await,
         McpHubCmd::Doctor(doc_args) => run_doctor(doc_args, json_mode),
+        McpHubCmd::Install(install_args) => run_install(install_args, json_mode).await,
+        McpHubCmd::Uninstall => run_uninstall(json_mode),
+        McpHubCmd::Start(home_args) => run_service_start(home_args, false, json_mode).await,
+        McpHubCmd::Stop => run_service_stop(json_mode),
+        McpHubCmd::Restart(home_args) => run_service_start(home_args, true, json_mode).await,
+        McpHubCmd::Status(home_args) => run_service_status(home_args, json_mode),
     }
+}
+
+fn render_service_error(err: &str, json_mode: bool) -> ExitCode {
+    if json_mode {
+        println!("{}", json!({ "ok": false, "error": err }));
+    } else {
+        eprintln!("error: {err}");
+    }
+    ExitCode::from(1)
+}
+
+fn render_service_status(
+    st: &crate::mcp_hub_service::McpHubServiceStatus,
+    json_mode: bool,
+) -> ExitCode {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(st).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!("nexus mcp-hub service");
+        println!("  installed: {}", st.installed);
+        println!("  running: {}", st.running);
+        println!("  ready: {}", st.ready);
+        if let Some(pid) = st.pid {
+            println!("  pid: {pid}");
+        }
+        if let Some(ref bind) = st.bind_addr {
+            println!("  bind_addr: {bind}");
+        }
+        if let Some(ref url) = st.mcp_url {
+            println!("  mcp_url: {url}");
+        }
+        if let Some(ref mode) = st.broker_mode {
+            println!("  broker_mode: {mode}");
+        }
+        println!("  definition: {}", st.definition_path.display());
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run_install(args: McpHubInstallArgs, json_mode: bool) -> ExitCode {
+    let opts = crate::mcp_hub_service::McpHubServiceInstallOptions {
+        bind: args.bind,
+        nexus_home: args.nexus_home,
+        binary: args.binary,
+        no_playwright: args.no_playwright,
+    };
+    match crate::mcp_hub_service::install(opts).await {
+        Ok(st) => render_service_status(&st, json_mode),
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+fn run_uninstall(json_mode: bool) -> ExitCode {
+    match crate::mcp_hub_service::uninstall() {
+        Ok(()) => {
+            if json_mode {
+                println!("{}", json!({ "installed": false }));
+            } else {
+                println!("Nexus MCP Hub service removed");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+async fn run_service_start(
+    args: McpHubServiceHomeArgs,
+    restart: bool,
+    json_mode: bool,
+) -> ExitCode {
+    let res = if restart {
+        crate::mcp_hub_service::restart(args.nexus_home.as_deref()).await
+    } else {
+        crate::mcp_hub_service::start(args.nexus_home.as_deref()).await
+    };
+    match res {
+        Ok(st) => render_service_status(&st, json_mode),
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+fn run_service_stop(json_mode: bool) -> ExitCode {
+    match crate::mcp_hub_service::stop() {
+        Ok(()) => {
+            if json_mode {
+                println!("{}", json!({ "service": "stopped", "installed": true }));
+            } else {
+                println!("Nexus MCP Hub service stopped");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+fn run_service_status(args: McpHubServiceHomeArgs, json_mode: bool) -> ExitCode {
+    let st = crate::mcp_hub_service::status(args.nexus_home.as_deref());
+    render_service_status(&st, json_mode)
 }
 
 fn install_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {

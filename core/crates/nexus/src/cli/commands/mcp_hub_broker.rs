@@ -33,6 +33,13 @@ use crate::daemon::daemon_ipc::call_daemon_ipc;
 
 const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_INBOX_IPC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bounded pre-connect-only backoff when `daemon-ipc-endpoint.json` is momentarily absent or
+/// refusing connections while `nexus-daemon` restarts. Never retried after connecting or writing.
+const DAEMON_RESTART_PRECONNECT_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
 
 /// Live [`BrokerClient`] routing `nexus_bus` tool calls over Nexus daemon IPC and Gateway REST
 /// (for owner-link remote DMs, shared-thread posts, and replies via [`StoreClient`], plus
@@ -82,6 +89,33 @@ impl LiveBrokerClient {
         })
     }
 
+    /// Invoke `call_daemon_ipc`, retrying ONLY pre-connect errors (`NotFound` / `ConnectionRefused`)
+    /// so brief `nexus-daemon` restarts do not drop in-flight queries or pre-connect commands.
+    async fn call_daemon_ipc_preconnect_resilient(
+        &self,
+        request: DaemonIpcRequest,
+        timeout: Duration,
+    ) -> Result<nexus_contracts::DaemonIpcResponse, HubError> {
+        let mut delay_idx = 0;
+        loop {
+            match call_daemon_ipc(&self.nexus_home, request.clone(), timeout).await {
+                Ok(resp) => return Ok(resp),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) && delay_idx < DAEMON_RESTART_PRECONNECT_BACKOFFS.len() =>
+                {
+                    tokio::time::sleep(DAEMON_RESTART_PRECONNECT_BACKOFFS[delay_idx]).await;
+                    delay_idx += 1;
+                }
+                Err(err) => {
+                    return Err(HubError::Upstream(format!("daemon IPC error: {err}")));
+                }
+            }
+        }
+    }
+
     async fn daemon_command<Req, Res>(
         &self,
         caller: &VerifiedCaller,
@@ -97,24 +131,23 @@ impl LiveBrokerClient {
         let ipc_caller = self.ipc_caller(caller)?;
         let params = serde_json::to_value(req).map_err(json_ser_err)?;
         let command_id = new_command_id(kind);
-        let response = call_daemon_ipc(
-            &self.nexus_home,
-            DaemonIpcRequest {
-                version: DAEMON_IPC_PROTOCOL_VERSION,
-                token: String::new(),
-                request_id: command_id.clone(),
-                caller: Some(ipc_caller),
-                call: DaemonIpcCall::Command {
-                    command_id,
-                    kind: kind.to_string(),
-                    params,
-                    idempotency_key,
+        let response = self
+            .call_daemon_ipc_preconnect_resilient(
+                DaemonIpcRequest {
+                    version: DAEMON_IPC_PROTOCOL_VERSION,
+                    token: String::new(),
+                    request_id: command_id.clone(),
+                    caller: Some(ipc_caller),
+                    call: DaemonIpcCall::Command {
+                        command_id,
+                        kind: kind.to_string(),
+                        params,
+                        idempotency_key,
+                    },
                 },
-            },
-            timeout,
-        )
-        .await
-        .map_err(|err| HubError::Upstream(format!("daemon IPC error: {err}")))?;
+                timeout,
+            )
+            .await?;
         if let Some(error) = response.error {
             return Err(map_contract_error(ContractError {
                 code: error.code,
@@ -138,22 +171,21 @@ impl LiveBrokerClient {
         let ipc_caller = self.ipc_caller(caller)?;
         let params = serde_json::to_value(params).map_err(json_ser_err)?;
         let request_id = format!("query-{}", Uuid::new_v4());
-        let response = call_daemon_ipc(
-            &self.nexus_home,
-            DaemonIpcRequest {
-                version: DAEMON_IPC_PROTOCOL_VERSION,
-                token: String::new(),
-                request_id,
-                caller: Some(ipc_caller),
-                call: DaemonIpcCall::Query {
-                    method: method.to_string(),
-                    params,
+        let response = self
+            .call_daemon_ipc_preconnect_resilient(
+                DaemonIpcRequest {
+                    version: DAEMON_IPC_PROTOCOL_VERSION,
+                    token: String::new(),
+                    request_id,
+                    caller: Some(ipc_caller),
+                    call: DaemonIpcCall::Query {
+                        method: method.to_string(),
+                        params,
+                    },
                 },
-            },
-            self.timeout,
-        )
-        .await
-        .map_err(|err| HubError::Upstream(format!("daemon IPC error: {err}")))?;
+                self.timeout,
+            )
+            .await?;
         if let Some(error) = response.error {
             return Err(map_contract_error(ContractError {
                 code: error.code,

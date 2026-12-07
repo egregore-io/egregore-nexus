@@ -22,6 +22,7 @@ pub mod harness_registry;
 pub mod initial_prompt;
 pub(crate) mod lifecycle_process;
 pub(crate) mod local_operator;
+pub mod mcp_hub_service;
 pub mod names;
 pub mod spawn_spec;
 pub mod service_upgrade;
