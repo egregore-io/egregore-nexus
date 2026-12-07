@@ -1664,6 +1664,136 @@ export interface LeaveThreadRequest {
 	name: string;
 }
 
+/** Effect of an explicit Nexus-owned per-agent MCP access rule (`allow` or `deny`). */
+export enum McpGrantEffect {
+	Allow = "allow",
+	Deny = "deny",
+}
+
+/** One audit record for a Nexus-owned MCP grant mutation. */
+export interface McpGrantAuditEntry {
+	revision: number;
+	at: number;
+	actor: string;
+	op: string;
+	agentId: string;
+	agentName?: string;
+	target?: string;
+	effect?: McpGrantEffect;
+	removedCount?: number;
+	note?: string;
+}
+
+/** `nexus mcp-hub audit [--limit <n>]`. */
+export interface McpGrantAuditRequest {
+	limit?: number;
+}
+
+/** Response for `mcp_hub.audit`. */
+export interface McpGrantAuditResponse {
+	revision: number;
+	entries: McpGrantAuditEntry[];
+}
+
+/** Effective decision for one tool under a provider. */
+export interface McpGrantEffectiveTool {
+	toolId: string;
+	wireName: string;
+	allowed: boolean;
+	effect: McpGrantEffect;
+	reason: string;
+	matchedTarget?: string;
+	isOverride: boolean;
+}
+
+/** Effective decision summary for one provider. */
+export interface McpGrantEffectiveProvider {
+	providerId: string;
+	displayName: string;
+	online: boolean;
+	allowed: boolean;
+	effect: McpGrantEffect;
+	reason: string;
+	matchedTarget?: string;
+	isOverride: boolean;
+	tools: McpGrantEffectiveTool[];
+}
+
+/** `nexus mcp-hub effective <agent>` — explain effective provider/tool access for one agent. */
+export interface McpGrantEffectiveRequest {
+	agent: string;
+}
+
+/** One persisted Nexus-owned MCP access rule. */
+export interface McpGrantEntry {
+	agentId: string;
+	agentName?: string;
+	target: string;
+	effect: McpGrantEffect;
+	updatedAt: number;
+	updatedBy: string;
+	note?: string;
+}
+
+/** Response for `mcp_hub.effective`. */
+export interface McpGrantEffectiveResponse {
+	revision: number;
+	agentId: string;
+	agentName?: string;
+	origin: string;
+	defaultPolicy: string;
+	overrides: McpGrantEntry[];
+	providers: McpGrantEffectiveProvider[];
+}
+
+/** `nexus mcp-hub list [<agent>] [--provider <provider>]`. */
+export interface McpGrantListRequest {
+	agent?: string;
+	provider?: string;
+}
+
+/** Response for `mcp_hub.list`. */
+export interface McpGrantListResponse {
+	revision: number;
+	defaultPolicy: string;
+	updatedAt?: number;
+	grants: McpGrantEntry[];
+}
+
+/** Response for `mcp_hub.grant` / `mcp_hub.revoke`. */
+export interface McpGrantMutationResponse {
+	revision: number;
+	entry: McpGrantEntry;
+	changed: boolean;
+}
+
+/** `nexus mcp-hub reset <agent> [<target>]` — clear explicit per-agent MCP override(s). */
+export interface McpGrantResetRequest {
+	/** Durable `a_*` agent id or unique agent name. */
+	agent: string;
+	/** Optional single target (`*`, `<provider>`, or `<provider>/<tool>`). Omit to reset all. */
+	target?: string;
+	expectedRevision?: number;
+}
+
+/** Response for `mcp_hub.reset`. */
+export interface McpGrantResetResponse {
+	revision: number;
+	agentId: string;
+	agentName?: string;
+	removedCount: number;
+}
+
+/** `nexus mcp-hub grant|revoke <agent> <target>` — set an explicit per-agent MCP grant or deny. */
+export interface McpGrantSetRequest {
+	/** Durable `a_*` agent id or unique agent name (resolved to immutable `agent_id` by daemon). */
+	agent: string;
+	/** Target: `*`, `<provider>`, or `<provider>/<tool>` (`<provider>__<tool>` also accepted). */
+	target: string;
+	note?: string;
+	expectedRevision?: number;
+}
+
 /** `nexus members` request. */
 export interface MemberListRequest {
 	/**

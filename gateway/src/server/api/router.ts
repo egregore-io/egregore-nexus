@@ -276,6 +276,14 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/mcp/acl/preview", projection: { read: "gateway.mcp.acl.preview" }, handler: h.postMcpAclPreview },
   { method: "GET", pattern: "/mcp/acl/audit", projection: { read: "gateway.mcp.acl.audit" }, handler: h.getMcpAclAudit },
   { method: "GET", pattern: "/mcp/acl/denials", projection: { read: "gateway.mcp.acl.denials" }, handler: h.getMcpAclDenials },
+
+  // ── Nexus-owned MCP Hub grants (local human operators only; Nexus daemon owns policy) ──
+  { method: "GET", pattern: "/mcp/grants", projection: { command: COMMAND_KINDS.mcpHubList }, handler: h.getMcpGrants },
+  { method: "POST", pattern: "/mcp/grants/grant", projection: { command: COMMAND_KINDS.mcpHubGrant }, handler: h.postMcpGrant },
+  { method: "POST", pattern: "/mcp/grants/revoke", projection: { command: COMMAND_KINDS.mcpHubRevoke }, handler: h.postMcpRevoke },
+  { method: "POST", pattern: "/mcp/grants/reset", projection: { command: COMMAND_KINDS.mcpHubReset }, handler: h.postMcpGrantReset },
+  { method: "GET", pattern: "/mcp/grants/effective", projection: { command: COMMAND_KINDS.mcpHubEffective }, handler: h.getMcpGrantEffective },
+  { method: "GET", pattern: "/mcp/grants/audit", projection: { command: COMMAND_KINDS.mcpHubAudit }, handler: h.getMcpGrantAudit },
 ];
 
 // Edge-owned credential and stream routes are handled in the TanStack catch-all before the

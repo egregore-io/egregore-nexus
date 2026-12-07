@@ -109,6 +109,8 @@ import {
   peerRelayMemberCreateSchema,
   mcpAclPutSchema,
   mcpAclPreviewSchema,
+  mcpGrantResetSchema,
+  mcpGrantSetSchema,
   MCP_ACL_AGENT_ID_PATTERN,
   MCP_ACL_PRINCIPAL_ID_PATTERN,
   mcpAclResourceKind,
@@ -3048,4 +3050,98 @@ export const postMcpAclPreview: Handler = async (ctx) => {
     },
     truncated,
   });
+};
+
+// ── Nexus-owned MCP Hub grants (`/mcp/grants`, T-921) ────────────────────────
+// Thin local-human-operator-only pass-through to Nexus daemon; Gateway and Lens
+// hold zero grant storage or evaluation logic.
+
+export const getMcpGrants: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const agent = ctx.req.query.agent?.trim();
+  const provider = ctx.req.query.provider?.trim();
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubList,
+      {
+        ...(agent ? { agent } : {}),
+        ...(provider ? { provider } : {}),
+      },
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpGrant: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantSetSchema);
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubGrant,
+      body,
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpRevoke: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantSetSchema);
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubRevoke,
+      body,
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpGrantReset: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantResetSchema);
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubReset,
+      body,
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const getMcpGrantEffective: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const agent = ctx.req.query.agent?.trim();
+  if (!agent) return fail(400, "agent query parameter is required");
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubEffective,
+      { agent },
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const getMcpGrantAudit: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  let limit: number | undefined;
+  if (ctx.req.query.limit !== undefined) {
+    const raw = ctx.req.query.limit;
+    if (!/^[0-9]{1,3}$/.test(raw) || Number(raw) < 1 || Number(raw) > 200) {
+      return fail(400, "limit must be an integer from 1 to 200");
+    }
+    limit = Number(raw);
+  }
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubAudit,
+      { ...(limit !== undefined ? { limit } : {}) },
+      ctx.req.caller,
+    ),
+  );
 };

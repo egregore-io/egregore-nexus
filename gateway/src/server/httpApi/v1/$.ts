@@ -1482,9 +1482,14 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   if (method === "GET" && path === "/api/v1/members/events") {
     return { scope: "message:read", tier: Tier.Agent };
   }
-  if (path === "/api/v1/mcp/acl" || path.startsWith("/api/v1/mcp/acl/")) {
-    // MCP ACL read/edit/explain/preview/audit/denials: local operators only (a remote Admin
-    // must not edit the ACL to authorize itself). Must precede the provider catch-all below.
+  if (
+    path === "/api/v1/mcp/acl"
+    || path.startsWith("/api/v1/mcp/acl/")
+    || path === "/api/v1/mcp/grants"
+    || path.startsWith("/api/v1/mcp/grants/")
+  ) {
+    // MCP ACL and Nexus-owned MCP grant routes: local operators only (a remote Admin
+    // must not edit policy to authorize itself). Must precede the provider catch-all below.
     return { scope: "admin:*", tier: Tier.Admin, localOnly: true };
   }
   if (path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) {

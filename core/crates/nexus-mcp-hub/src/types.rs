@@ -264,6 +264,8 @@ pub enum HubError {
     ProviderOwned(String),
     #[error("stale registration: {0}")]
     StaleRegistration(String),
+    #[error("revision conflict: {0}")]
+    Conflict(String),
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
     #[error("permission denied: {0}")]
@@ -301,6 +303,7 @@ impl HubError {
             HubError::Timeout(_) => -32005,
             HubError::DuplicateProvider(_)
             | HubError::StaleRegistration(_)
+            | HubError::Conflict(_)
             | HubError::ToolNameCollision(_)
             | HubError::Upstream(_)
             | HubError::Vault(_)
@@ -332,6 +335,7 @@ impl HubError {
             HubError::RegistrationReplaced(_) | HubError::StaleRegistration(_) => {
                 "registration_replaced"
             }
+            HubError::Conflict(_) => "revision_conflict",
             HubError::InvalidArguments(_) => "invalid_arguments",
             HubError::PermissionDenied(_) => "permission_denied",
             HubError::SessionNotFound(_) => "session_not_found",

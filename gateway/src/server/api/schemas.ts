@@ -1067,3 +1067,24 @@ export const mcpAclPreviewSchema = z
   });
 
 export type McpAclDocumentBody = z.infer<typeof mcpAclDocumentSchema>;
+
+// ── Nexus-owned MCP Hub grants (`/mcp/grants`, T-921) ─────────────────────────
+
+/** POST /mcp/grants/grant or /mcp/grants/revoke — thin pass-through to Nexus daemon. */
+export const mcpGrantSetSchema = z
+  .object({
+    agent: z.string().trim().min(1).max(128),
+    target: z.string().trim().min(1).max(160),
+    note: z.string().max(256).optional(),
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+/** POST /mcp/grants/reset — thin pass-through to Nexus daemon. */
+export const mcpGrantResetSchema = z
+  .object({
+    agent: z.string().trim().min(1).max(128),
+    target: z.string().trim().min(1).max(160).optional(),
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
