@@ -1224,28 +1224,26 @@ impl AppState {
         // Native publication ends the expensive launch/readiness phase. Keep the
         // same-agent fence during idle stability, but let other agents launch.
         drop(permit);
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(self.startup_revive.crash_loop_window_ms);
-        let mut tick = tokio::time::interval(Duration::from_millis(50));
-        let stable = loop {
-            tokio::select! {
-                biased;
-                _ = sd.cancelled() => break false,
-                _ = cancel.cancelled() => break false,
-                _ = tokio::time::sleep_until(deadline) => break true,
-                _ = tick.tick() => {
-                    if !self.startup_revive.is_owner(rid, attempt_id) { break false; }
-                    if !self.is_runtime_alive_for_revive(&row) {
-                        self.startup_revive.mark_failed(rid, attempt_id);
-                        break false;
-                    }
-                },
-            }
-        };
+        let stable = self
+            .watch_revive_stability_and_readiness(rid, attempt_id, &row, &sd, &cancel)
+            .await;
         if cancel.is_cancelled() || sd.is_cancelled() {
             return AttemptStep::Done;
         }
-        if !stable {
+        if let Err(failure_reason) = stable {
+            let exit_code = self
+                .pty
+                .as_ref()
+                .and_then(|sup| sup.last_exit_code(&row.session_id));
+            tracing::warn!(
+                target: "nexus::revive",
+                runtime_id = rid,
+                agent_id = aid,
+                attempts,
+                reason = failure_reason,
+                exit_code = ?exit_code,
+                "startup_revive attempt failed stability/readiness watch"
+            );
             let Some(lease) = self.lock_cand(aid, rid).await else {
                 return AttemptStep::Done;
             };
@@ -1259,9 +1257,9 @@ impl AppState {
             if owns {
                 self.teardown_harness_row(&row).await;
             }
-            return AttemptStep::Retry(attempts, "crash_loop", cancel);
+            return AttemptStep::Retry(attempts, failure_reason, cancel);
         }
-        let Some(_lease) = self.lock_cand(aid, rid).await else {
+        let Some(lease) = self.lock_cand(aid, rid).await else {
             return AttemptStep::Done;
         };
         let eligible = !sd.is_cancelled()
@@ -1269,6 +1267,26 @@ impl AppState {
             && self.startup_revive.is_owner(rid, attempt_id)
             && self.is_agent_revive_eligible(aid).await.unwrap_or(false)
             && !self.is_runtime_replaced(aid, rid).await.unwrap_or(true);
+        if eligible && matches!(revive_route(row.transport.as_deref()), ReviveRoute::Pty) {
+            if let Err(error) = self
+                .activate_revived_pty_online(&row.session_id, &row.project, row.paused)
+                .await
+            {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    runtime_id = rid,
+                    %error,
+                    "failed to activate Online presence for startup-revived PTY runtime"
+                );
+                self.startup_revive.mark_failed(rid, attempt_id);
+                if let Some(w) = &self.loop_wiring {
+                    w.teardown_session_transports(&row.session_id);
+                }
+                drop(lease);
+                self.teardown_harness_row(&row).await;
+                return AttemptStep::Retry(attempts, "bind_failed", cancel);
+            }
+        }
         let result = self
             .ds()
             .mutate_startup_revive_checked_tx("startup_revive_respawned", now(), |plan, stopped| {
@@ -1302,6 +1320,58 @@ impl AppState {
         AttemptStep::Done
     }
 
+    /// Two-phase post-publish stability and bounded input-readiness watch for a startup-revived
+    /// runtime. Checks exact process liveness on every tick (`crash_loop` on process exit) and
+    /// gates readiness (`readiness_timeout` if still unresponsive past the bounded window).
+    async fn watch_revive_stability_and_readiness(
+        &self,
+        rid: &str,
+        attempt_id: u64,
+        row: &SessionRow,
+        sd: &CancellationToken,
+        cancel: &CancellationToken,
+    ) -> Result<(), &'static str> {
+        let started = tokio::time::Instant::now();
+        let stability_deadline =
+            started + Duration::from_millis(self.startup_revive.crash_loop_window_ms);
+        let readiness_budget_ms = self
+            .startup_revive
+            .crash_loop_window_ms
+            .max(self.startup_revive.attempt_timeout_ms.min(30_000));
+        let readiness_deadline = started + Duration::from_millis(readiness_budget_ms);
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                biased;
+                _ = sd.cancelled() => return Err("cancelled"),
+                _ = cancel.cancelled() => return Err("cancelled"),
+                _ = tick.tick() => {
+                    if !self.startup_revive.is_owner(rid, attempt_id) {
+                        return Err("cancelled");
+                    }
+                    if !self.is_runtime_alive_for_revive(row) {
+                        self.startup_revive.mark_failed(rid, attempt_id);
+                        return Err("crash_loop");
+                    }
+                    let now_inst = tokio::time::Instant::now();
+                    if now_inst >= stability_deadline {
+                        if self.is_runtime_ready_for_input(row) {
+                            return Ok(());
+                        }
+                        if now_inst >= readiness_deadline {
+                            self.startup_revive.mark_failed(rid, attempt_id);
+                            return Err("readiness_timeout");
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Exact child/transport liveness check during startup revival.
+    ///
+    /// For headed PTY runtimes this checks actual process liveness (`is_harness_alive`), never
+    /// conflating an initializing/not-yet-drawn TUI screen with process death.
     fn is_runtime_alive_for_revive(&self, row: &SessionRow) -> bool {
         let sid = &row.session_id;
         match revive_route(row.transport.as_deref()) {
@@ -1313,10 +1383,19 @@ impl AppState {
             ReviveRoute::OpenCodePlugin => self.pty.as_ref().is_some_and(|s| {
                 s.has_opencode_plugin(sid) && s.transport().is_harness_alive(sid) == Some(true)
             }),
+            ReviveRoute::Pty => self.agent.is_harness_alive(sid) == Some(true),
+        }
+    }
+
+    /// Bounded input-readiness check gated after process stability before publishing `Online`.
+    fn is_runtime_ready_for_input(&self, row: &SessionRow) -> bool {
+        let sid = &row.session_id;
+        match revive_route(row.transport.as_deref()) {
             ReviveRoute::Pty => matches!(
                 self.agent.check_harness_input_health(sid),
-                Some(nexus_contracts::InputHealth::Healthy)
+                Some(nexus_contracts::InputHealth::Healthy) | None
             ),
+            _ => self.is_runtime_alive_for_revive(row),
         }
     }
 
@@ -1633,5 +1712,286 @@ impl AppState {
     #[doc(hidden)]
     pub fn retained_startup_revive_task_count_for_test(&self) -> usize {
         self.startup_revive.inner.lock().unwrap().tasks.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use nexus_agent::AdapterRegistry;
+    use nexus_common::Config;
+    use nexus_contracts::enums::Presence;
+    use nexus_pty::{HarnessInput, InputHealth};
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+    };
+    use nexus_store::DaemonStore;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    struct ControllablePtyInput {
+        alive: Arc<AtomicBool>,
+        health: Arc<Mutex<InputHealth>>,
+    }
+
+    #[async_trait]
+    impl HarnessInput for ControllablePtyInput {
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn check_input_health(&self) -> InputHealth {
+            self.health.lock().unwrap().clone()
+        }
+    }
+
+    async fn setup_headed_pty_state(
+        sid: &str,
+        crash_loop_window_ms: u64,
+        attempt_timeout_ms: u64,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<nexus_store::Store>,
+        SessionRow,
+        Arc<AtomicBool>,
+        Arc<Mutex<InputHealth>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DaemonStore::open(dir.path().join("revive.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let aid = format!("a_{sid}");
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: aid.clone(),
+                project: "proj".into(),
+                name: Some(format!("agent-{sid}")),
+                default_harness: Some("antigravity".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.into(),
+                agent_id: aid.clone(),
+                harness: "antigravity".into(),
+                transport: Some("pty".into()),
+                cwd: Some("/tmp".into()),
+                presence: Some("offline".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                kind: "agent".into(),
+                name: Some(format!("agent-{sid}")),
+                project: "proj".into(),
+                client_key: Some(format!("ck_{sid}")),
+                agent: Some("antigravity".into()),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: Some(format!("native_{sid}")),
+                cwd: Some("/tmp".into()),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&SessionId(sid.into()), &aid)
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&SessionId(sid.into()), Presence::Offline)
+            .await
+            .unwrap();
+        let row = Sessions::new(&store)
+            .find_by_session_id(&SessionId(sid.into()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cfg = Config {
+            revive_on_startup: false,
+            revive_crash_loop_window_ms: crash_loop_window_ms,
+            revive_attempt_timeout_ms: attempt_timeout_ms,
+            ..Config::default()
+        };
+        let state = AppState::wire_pty_with_registry(
+            store.clone(),
+            &cfg,
+            AdapterRegistry::new(),
+        );
+        let alive = Arc::new(AtomicBool::new(true));
+        let health = Arc::new(Mutex::new(InputHealth::Unresponsive(
+            "terminal screen model is unavailable for input".into(),
+        )));
+        let input = Arc::new(ControllablePtyInput {
+            alive: alive.clone(),
+            health: health.clone(),
+        });
+        state
+            .pty
+            .as_ref()
+            .expect("pty supervisor")
+            .transport()
+            .bind(SessionId(sid.into()), input);
+        (dir, state, store, row, alive, health)
+    }
+
+    #[tokio::test]
+    async fn pty_watch_separates_liveness_from_input_readiness_and_defers_online() {
+        let (_dir, state, store, row, _alive, health) =
+            setup_headed_pty_state("s_ready_phase", 80, 2_000).await;
+        let sid = row.session_id.clone();
+        let sup = state.pty.as_ref().unwrap().clone();
+
+        // Deferred coordinator publication keeps presence offline while screen initializes.
+        state
+            .attach_pty_session_machinery_with_online_mode(
+                &sup,
+                &sid,
+                &row.project,
+                row.agent.as_deref(),
+                row.paused,
+                true,
+            )
+            .await
+            .unwrap();
+        let before_ready = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before_ready.presence.as_deref(),
+            Some("offline"),
+            "headed PTY must not publish Online while input screen is still initializing"
+        );
+
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) = state.startup_revive.alloc(
+            "boot_test",
+            &sid.0,
+            row.agent_id.as_deref().unwrap_or(""),
+            1,
+            1,
+            cancel.clone(),
+        );
+        let watch_state = state.clone();
+        let watch_row = row.clone();
+        let watch_sid = sid.0.clone();
+        let watch = tokio::spawn(async move {
+            watch_state
+                .watch_revive_stability_and_readiness(&watch_sid, attempt_id, &watch_row, &sd, &cancel)
+                .await
+        });
+
+        // Wait well past the 50 ms tick and 80 ms crash-loop window while Unresponsive:
+        // a live process with an initializing screen must NOT be killed as crash_loop.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(
+            !watch.is_finished(),
+            "live headed PTY with Unresponsive screen must wait for bounded readiness, not die at 50 ms"
+        );
+
+        // Once the screen model becomes Healthy, readiness completes promptly.
+        *health.lock().unwrap() = InputHealth::Healthy;
+        let outcome = tokio::time::timeout(Duration::from_secs(2), watch)
+            .await
+            .expect("watch should finish once Healthy")
+            .unwrap();
+        assert_eq!(outcome, Ok(()));
+
+        // Now activate Online strictly after readiness succeeds.
+        state
+            .activate_revived_pty_online(&sid, &row.project, row.paused)
+            .await
+            .unwrap();
+        let after_ready = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_ready.presence.as_deref(),
+            Some("online"),
+            "headed PTY must become Online once input readiness succeeds"
+        );
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pty_watch_times_out_as_readiness_timeout_when_alive_but_unresponsive() {
+        let (_dir, state, _store, row, _alive, _health) =
+            setup_headed_pty_state("s_ready_timeout", 60, 220).await;
+        let sid = row.session_id.0.clone();
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) = state.startup_revive.alloc(
+            "boot_test",
+            &sid,
+            row.agent_id.as_deref().unwrap_or(""),
+            1,
+            1,
+            cancel.clone(),
+        );
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.watch_revive_stability_and_readiness(&sid, attempt_id, &row, &sd, &cancel),
+        )
+        .await
+        .expect("bounded readiness timeout must complete")
+        .unwrap_err();
+        assert_eq!(
+            outcome, "readiness_timeout",
+            "live PTY stuck Unresponsive past readiness window must report readiness_timeout"
+        );
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pty_watch_fails_fast_as_crash_loop_when_process_exits() {
+        let (_dir, state, _store, row, alive, health) =
+            setup_headed_pty_state("s_crash_fast", 2_000, 5_000).await;
+        alive.store(false, Ordering::SeqCst);
+        *health.lock().unwrap() = InputHealth::Dead;
+        let sid = row.session_id.0.clone();
+        let sd = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let (attempt_id, _refundable) = state.startup_revive.alloc(
+            "boot_test",
+            &sid,
+            row.agent_id.as_deref().unwrap_or(""),
+            1,
+            1,
+            cancel.clone(),
+        );
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(500),
+            state.watch_revive_stability_and_readiness(&sid, attempt_id, &row, &sd, &cancel),
+        )
+        .await
+        .expect("exited PTY must fail fast without waiting for crash_loop_window_ms")
+        .unwrap_err();
+        assert_eq!(outcome, "crash_loop");
+        state.shutdown_startup_revive_coordinator().await;
+        state.teardown_owned_transports_for_shutdown().await;
     }
 }

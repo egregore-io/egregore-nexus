@@ -338,6 +338,10 @@ pub trait PtyBackend: Send + Sync {
     fn is_alive(&self) -> Option<bool> {
         None
     }
+    /// Last child process exit code reported by the backend, if an exit event was observed.
+    fn last_exit_code(&self) -> Option<Option<i32>> {
+        None
+    }
     /// Non-destructive detach for daemon shutdown: closes only the daemon's client connection
     /// while `mux-host` and the agent child stay alive for boot adoption.
     fn detach_for_shutdown(&self) -> bool {
@@ -428,6 +432,10 @@ impl PtyBackend for MuxPtyBackend {
 
     fn is_alive(&self) -> Option<bool> {
         Some(self.harness.is_alive())
+    }
+
+    fn last_exit_code(&self) -> Option<Option<i32>> {
+        self.harness.last_exit_code()
     }
 
     fn detach_for_shutdown(&self) -> bool {
@@ -7428,6 +7436,15 @@ impl PtySupervisor {
             .unwrap()
             .get(id)
             .map(|backend| backend.output())
+    }
+
+    /// Last child exit code observed from the PTY backend for `id`, if exited.
+    pub fn last_exit_code(&self, id: &SessionId) -> Option<Option<i32>> {
+        self.pty_backends
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|backend| backend.last_exit_code())
     }
 
     /// Local terminal socket endpoint for a PTY-backed runtime, if that runtime exposes one.

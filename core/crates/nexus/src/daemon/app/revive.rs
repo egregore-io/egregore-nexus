@@ -674,7 +674,26 @@ impl AppState {
         harness: Option<&str>,
         paused: bool,
     ) -> Result<(), ContractError> {
-        self.mark_rebound_agent_live(session).await?;
+        self.attach_pty_session_machinery_with_online_mode(
+            supervisor, session, project, harness, paused, false,
+        )
+        .await
+    }
+
+    /// Attach stream/forwarder/monitor machinery for a headed PTY runtime, optionally deferring
+    /// `Online` presence and dispatch-loop activation until startup readiness is confirmed.
+    pub(super) async fn attach_pty_session_machinery_with_online_mode(
+        &self,
+        supervisor: &Arc<PtySupervisor>,
+        session: &SessionId,
+        project: &str,
+        harness: Option<&str>,
+        paused: bool,
+        defer_online: bool,
+    ) -> Result<(), ContractError> {
+        if !defer_online {
+            self.mark_rebound_agent_live(session).await?;
+        }
         if let Some(w) = &self.loop_wiring {
             self.spawn_raw_stream_writer_for_terminal(session).await;
             match headed_runtime_from_agent_token(harness) {
@@ -708,6 +727,38 @@ impl AppState {
                     );
                 }
             }
+            if !defer_online {
+                let transition = w.store.lock_presence_transition().await;
+                w.registry.set(
+                    session,
+                    if paused {
+                        nexus_dispatch::AgentState::Paused
+                    } else {
+                        nexus_dispatch::AgentState::Idle
+                    },
+                );
+                w.spawn_loop_under_transition(session, project, &transition);
+                w.ring(session);
+            }
+        }
+        if !defer_online {
+            let _ = self
+                .append_agent_lifecycle_for_session(session, "resume")
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Complete the deferred `Online` presence + dispatch-loop activation for a startup-revived
+    /// headed PTY runtime strictly after liveness stability and input readiness succeed.
+    pub(super) async fn activate_revived_pty_online(
+        &self,
+        session: &SessionId,
+        project: &str,
+        paused: bool,
+    ) -> Result<(), ContractError> {
+        self.mark_rebound_agent_live(session).await?;
+        if let Some(w) = &self.loop_wiring {
             let transition = w.store.lock_presence_transition().await;
             w.registry.set(
                 session,
