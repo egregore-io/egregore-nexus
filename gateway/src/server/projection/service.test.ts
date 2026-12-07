@@ -1490,6 +1490,55 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
+  it("publishes fleet-roster changeBus wakes for identity.upserted, runtime.upserted, presence.changed, and runtime.stopped", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const wakes: string[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never));
+    await service.start();
+
+    const cases: Array<{ seq: number; kind: "identity.upserted" | "runtime.upserted" | "presence.changed" | "runtime.stopped"; payload: Record<string, unknown> }> = [
+      { seq: 1, kind: "identity.upserted", payload: { agentId: "a_fleet", name: "fleet-ada" } },
+      { seq: 2, kind: "runtime.upserted", payload: { runtimeId: "r_fleet", sessionId: "r_fleet", agentId: "a_fleet", harness: "claude", presence: "online", active: true } },
+      { seq: 3, kind: "presence.changed", payload: { runtimeId: "r_fleet", agentId: "a_fleet", presence: "busy" } },
+      { seq: 4, kind: "runtime.stopped", payload: { runtimeId: "r_fleet", agentId: "a_fleet" } },
+    ];
+    for (const item of cases) {
+      wakes.length = 0;
+      onFrame?.({
+        t: "projection",
+        event: {
+          eventId: `fleet-${item.seq}`,
+          daemonEpoch: "boot-1",
+          seq: item.seq,
+          occurredAt: 100 + item.seq,
+          kind: item.kind,
+          version: 1,
+          payload: item.payload,
+        },
+      });
+      await waitFor(() => acked.includes(item.seq));
+      expect(wakes).toContain("runtime-snapshots");
+      expect(wakes).toContain("fleet-roster");
+    }
+    await service.close();
+  });
+
   it("emits runtime-snapshots only for runtime/identity kinds or cross-epoch transitions, never same-epoch chat/thread/topic events", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;

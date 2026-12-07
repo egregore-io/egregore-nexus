@@ -7,11 +7,15 @@
 //! `agents` carries durable identity and `agent_runtimes` carries the current process/session
 //! representing that identity.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 
-use nexus_common::{hash_runtime_credential, now, Config, NexusError};
+use nexus_common::{hash_runtime_credential, new_binding_id, now, Config, NexusError};
 use nexus_contracts::admin::AssignProjectResponse;
 use nexus_contracts::admin::AssignRoleResponse;
 use nexus_contracts::admin::{
@@ -21,6 +25,7 @@ use nexus_contracts::enums::{Kind, Locality, Presence};
 use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort, PortResult};
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind};
 use nexus_contracts::register::{
     HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary, RegisterRequest,
     RegisterResponse, RenameRequest, RenameResponse, StatusRequest, StatusResponse, StatusState,
@@ -34,8 +39,9 @@ use nexus_store::repos::sessions::{
     CapturedStagedSession, SelectedStagedSessionCleanup, SelectedStagedSessionStamp,
 };
 use nexus_store::repos::{
-    AgentCredentials, AgentRef, AgentRuntimes, Agents, DeveloperEvents, IdentitySessions, NewAgent,
-    NewAgentRuntime, NewDeveloperEvent, Sessions, AGENT_LIFECYCLE_TOPIC,
+    AgentAccessGrants, AgentCredentials, AgentRef, AgentRuntimes, Agents, DeveloperEvents,
+    IdentitySessions, NewAgent, NewAgentRuntime, NewDeveloperEvent, Sessions,
+    AGENT_LIFECYCLE_TOPIC,
 };
 use nexus_store::types::{AgentRow, SessionRow};
 use nexus_store::Store;
@@ -323,6 +329,41 @@ fn startup_directive() -> String {
         .unwrap_or_else(|| STARTUP_DIRECTIVE.to_string())
 }
 
+type IdentitySyncRegistry = Arc<Mutex<HashMap<String, Weak<AgentIdentitySyncState>>>>;
+
+#[derive(Default)]
+struct AgentIdentitySyncState {
+    mutation_lock: tokio::sync::Mutex<()>,
+    publish_lock: tokio::sync::Mutex<()>,
+    version: AtomicU64,
+}
+
+struct AgentIdentitySyncHandle {
+    agent_id: String,
+    state: Arc<AgentIdentitySyncState>,
+    registry: IdentitySyncRegistry,
+}
+
+impl AgentIdentitySyncHandle {
+    fn state(&self) -> &AgentIdentitySyncState {
+        &self.state
+    }
+}
+
+impl Drop for AgentIdentitySyncHandle {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock() {
+            if Arc::strong_count(&self.state) == 1
+                && map
+                    .get(&self.agent_id)
+                    .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.state)))
+            {
+                map.remove(&self.agent_id);
+            }
+        }
+    }
+}
+
 /// The identity service. Holds the shared store (sole writer) and a broadcast [`EventSink`] used to
 /// emit `agent.spawned` on first register and `agent.status` on presence/pause changes.
 pub struct Identity {
@@ -330,6 +371,7 @@ pub struct Identity {
     events: Arc<dyn EventSink>,
     heartbeat_ttl_ms: i64,
     runtime_activation: Option<Arc<dyn RuntimeActivation>>,
+    identity_sync: IdentitySyncRegistry,
 }
 
 struct PreparedAgentRegistration {
@@ -346,6 +388,7 @@ impl Identity {
             events,
             heartbeat_ttl_ms: config.heartbeat_ttl_ms,
             runtime_activation: None,
+            identity_sync: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -362,6 +405,36 @@ impl Identity {
             runtime_activation: Some(runtime_activation),
             ..Self::new(store, events, config)
         }
+    }
+
+    fn agent_identity_sync_state(&self, agent_id: &str) -> AgentIdentitySyncHandle {
+        let mut map = self
+            .identity_sync
+            .lock()
+            .expect("identity_sync registry poisoned");
+        map.retain(|_, weak| weak.strong_count() > 0);
+        let state = if let Some(existing) = map.get(agent_id).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(AgentIdentitySyncState::default());
+            map.insert(agent_id.to_string(), Arc::downgrade(&created));
+            created
+        };
+        AgentIdentitySyncHandle {
+            agent_id: agent_id.to_string(),
+            state,
+            registry: self.identity_sync.clone(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn active_identity_lock_count_for_test(&self) -> usize {
+        let mut map = self
+            .identity_sync
+            .lock()
+            .expect("identity_sync registry poisoned");
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.len()
     }
 
     async fn activate_registration_runtime(
@@ -1106,6 +1179,265 @@ impl Identity {
             Some(row) => Ok(Some(row)),
             None => sessions.find_by_agent_id(agent_id).await,
         }
+    }
+
+    async fn project_identity_upserted_best_effort<F, Fut>(
+        &self,
+        agent_id: &str,
+        expected_version: u64,
+        sync_handle: &AgentIdentitySyncHandle,
+        mut before_emit: F,
+    ) where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        const MAX_REREAD_ATTEMPTS: usize = 8;
+        for _attempt in 0..MAX_REREAD_ATTEMPTS {
+            if sync_handle.state().version.load(Ordering::SeqCst) != expected_version {
+                return;
+            }
+            let agent = match Agents::new(&self.store).find_by_id(agent_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::gateway_projection",
+                        agent_id,
+                        %error,
+                        "failed to reload renamed identity projection payload"
+                    );
+                    return;
+                }
+            };
+            let access_grants = match AgentAccessGrants::new(&self.store)
+                .list_for_agent(agent_id)
+                .await
+            {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "principalProject": row.principal_project,
+                            "principalName": row.principal_name,
+                            "principalSessionId": row.principal_session_id,
+                            "principalAgentId": row.principal_agent_id,
+                            "role": row.role,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::gateway_projection",
+                        agent_id,
+                        %error,
+                        "failed to load renamed identity access grants"
+                    );
+                    return;
+                }
+            };
+            let agent_metadata = agent
+                .metadata_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .filter(|value| value.is_object())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let payload = serde_json::json!({
+                "agentId": agent.agent_id,
+                "name": agent.name,
+                "kind": "local.agent",
+                "project": agent.project,
+                "defaultHarness": agent.default_harness,
+                "role": agent.role,
+                "tier": agent.tier,
+                "owner": agent.owner_name,
+                "ownerProject": agent.owner_project,
+                "ownerSessionId": agent.owner_session_id,
+                "ownerAgentId": agent.owner_agent_id,
+                "accessGrants": access_grants,
+                "disabledAt": agent.disabled_at,
+                "createdAt": agent.created_at,
+                "agentMetadata": agent_metadata,
+                "metadataRevision": agent.metadata_revision,
+            });
+
+            before_emit().await;
+
+            let _publish_guard = sync_handle.state().publish_lock.lock().await;
+            if sync_handle.state().version.load(Ordering::SeqCst) != expected_version {
+                return;
+            }
+            let current_agent = match Agents::new(&self.store).find_by_id(agent_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "nexus::gateway_projection",
+                        agent_id,
+                        %error,
+                        "failed to verify renamed identity before projection emission"
+                    );
+                    return;
+                }
+            };
+            if current_agent != agent {
+                continue;
+            }
+            self.events
+                .project(GatewayProjectionEffect {
+                    event_id: format!("identity:{agent_id}:{}", new_binding_id()),
+                    occurred_at: now(),
+                    kind: GatewayProjectionKind::IdentityUpserted,
+                    payload,
+                })
+                .await;
+            return;
+        }
+    }
+
+    async fn admin_rename_inner<F1, Fut1, F2, Fut2>(
+        &self,
+        req: AdminRenameRequest,
+        before_reload: F1,
+        before_emit: F2,
+    ) -> Result<AdminRenameResponse, NexusError>
+    where
+        F1: FnOnce() -> Fut1,
+        Fut1: Future<Output = ()>,
+        F2: FnMut() -> Fut2,
+        Fut2: Future<Output = ()>,
+    {
+        let source = req.source.trim();
+        let new_name = req.target.trim().to_string();
+        if source.is_empty() {
+            return Err(NexusError::Invalid(
+                "source must not be empty (usage: nexus admin rename <source> <new-name>)".into(),
+            ));
+        }
+        if new_name.is_empty() {
+            return Err(NexusError::Invalid(
+                "target name must not be empty (usage: nexus admin rename <source> <new-name>)"
+                    .into(),
+            ));
+        }
+        if new_name.contains('@') {
+            return Err(NexusError::Invalid(
+                "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
+            ));
+        }
+
+        let (resolved_row, resolved_agent) = self.resolve_admin_rename_source(source).await?;
+        let agent_id = AgentId(resolved_agent.agent_id.clone());
+        let sync_handle = self.agent_identity_sync_state(&agent_id.0);
+
+        let (previous, session_id, committed_version) = {
+            let _mutation_guard = sync_handle.state().mutation_lock.lock().await;
+            let agent = Agents::new(&self.store)
+                .find_by_id(&agent_id.0)
+                .await?
+                .ok_or_else(|| NexusError::NotFound(format!("agent id {}", agent_id.0)))?;
+            let row = if source.starts_with("s_") {
+                let sid = resolved_row
+                    .as_ref()
+                    .map(|row| row.session_id.clone())
+                    .unwrap_or_else(|| SessionId(source.to_string()));
+                let row = Sessions::new(&self.store)
+                    .find_by_session_id(&sid)
+                    .await?
+                    .ok_or_else(|| NexusError::NotFound(format!("session id {source}")))?;
+                Some(row)
+            } else {
+                self.session_for_agent_id(&agent.agent_id).await?
+            };
+            if !source.starts_with("a_")
+                && !source.starts_with("s_")
+                && agent.name.as_deref() != Some(source)
+                && row.as_ref().and_then(|row| row.name.as_deref()) != Some(source)
+            {
+                return Err(NexusError::NotFound(source.to_string()));
+            }
+            let session_id = row.as_ref().map(|row| row.session_id.clone());
+            let previous = agent
+                .name
+                .clone()
+                .or_else(|| row.as_ref().and_then(|row| row.name.clone()));
+            if previous.as_deref() == Some(new_name.as_str()) {
+                return Ok(AdminRenameResponse {
+                    agent_id,
+                    session_id,
+                    name: new_name,
+                    previous,
+                });
+            }
+
+            self.ensure_rename_target_available(&new_name, session_id.as_ref(), Some(&agent_id))
+                .await?;
+            self.rename_identity_refs(
+                session_id.as_ref(),
+                &agent.project,
+                previous.as_deref(),
+                &new_name,
+                Some(&agent_id),
+                None,
+            )
+            .await?;
+            let committed_version = sync_handle.state().version.fetch_add(1, Ordering::SeqCst) + 1;
+            self.append_admin_rename_lifecycle_best_effort(
+                row.as_ref(),
+                &new_name,
+                serde_json::json!({
+                    "oldName": previous.clone(),
+                    "previous": previous.clone(),
+                    "newName": new_name.clone(),
+                }),
+            )
+            .await;
+            (previous, session_id, committed_version)
+        };
+
+        if let Some(session_id) = session_id.as_ref() {
+            let _publish_guard = sync_handle.state().publish_lock.lock().await;
+            if sync_handle.state().version.load(Ordering::SeqCst) == committed_version {
+                if let Ok(Some(current_agent)) = Agents::new(&self.store).find_by_id(&agent_id.0).await {
+                    self.events
+                        .emit(WsEvent::AgentSpawned {
+                            session_id: SessionId(session_id.0.clone()),
+                            name: current_agent.name.or_else(|| Some(new_name.clone())),
+                            agent_id: Some(agent_id.0.clone()),
+                        })
+                        .await;
+                }
+            }
+        } else {
+            before_reload().await;
+            self.project_identity_upserted_best_effort(
+                &agent_id.0,
+                committed_version,
+                &sync_handle,
+                before_emit,
+            )
+            .await;
+        }
+
+        Ok(AdminRenameResponse {
+            agent_id,
+            session_id,
+            name: new_name,
+            previous,
+        })
+    }
+
+    #[doc(hidden)]
+    pub async fn admin_rename_with_hooks(
+        &self,
+        _caller: &Caller,
+        req: AdminRenameRequest,
+        before_reload: impl FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send,
+        before_emit: impl FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send,
+    ) -> PortResult<AdminRenameResponse> {
+        to_port(
+            self.admin_rename_inner(req, before_reload, before_emit)
+                .await,
+        )
     }
 
     /// Resolve an admin-facing token once, with immutable ids taking precedence over mutable
@@ -2098,7 +2430,7 @@ impl IdentityPort for Identity {
             let repo = Sessions::new(&self.store);
 
             // The caller renames ITSELF — locate by the caller's bound session id.
-            let row = repo
+            let initial_row = repo
                 .find_by_session_id(&caller.session)
                 .await?
                 .ok_or_else(|| NexusError::NotFound(caller.name.clone()))?;
@@ -2107,66 +2439,104 @@ impl IdentityPort for Identity {
             if new_name.is_empty() {
                 return Err(NexusError::Invalid("name must not be empty".into()));
             }
-            if row.is_agent() && row.entity_kind()?.0 == Locality::Local && new_name.contains('@') {
+            if initial_row.is_agent()
+                && initial_row.entity_kind()?.0 == Locality::Local
+                && new_name.contains('@')
+            {
                 return Err(NexusError::Invalid(
                     "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
                 ));
             }
-            // Staged (unnamed) callers may claim their FIRST name themselves, as long as the
-            // name is free. `previous = None` is the self-service
-            // first-naming path; the availability guard below is the only gate.
-            let previous = row.name.clone();
-            if previous.as_deref() == Some(new_name.as_str()) {
-                return Ok(RenameResponse {
-                    name: new_name,
-                    previous,
-                });
-            }
-
+            let initial_previous = initial_row.name.clone();
             let agent_id = match caller.agent_id.clone() {
                 Some(id) => Some(id),
-                None => match row.agent_id.as_deref() {
+                None => match initial_row.agent_id.as_deref() {
                     Some(id) => Some(AgentId(id.to_string())),
-                    None => match previous.as_deref() {
+                    None => match initial_previous.as_deref() {
                         Some(previous) => self.agent_id_for_name(previous).await?,
                         None => None,
                     },
                 },
             };
-            self.ensure_rename_target_available(
-                &new_name,
-                Some(&row.session_id),
-                agent_id.as_ref(),
-            )
-            .await?;
-            self.rename_identity_refs(
-                Some(&row.session_id),
-                &row.project,
-                previous.as_deref(),
-                &new_name,
-                agent_id.as_ref(),
-                None,
-            )
-            .await?;
-            self.append_agent_lifecycle_with_data_best_effort(
-                &row,
-                &new_name,
-                "rename",
-                serde_json::json!({
-                    "oldName": previous.clone(),
-                    "newName": new_name.clone(),
-                }),
-            )
-            .await;
+            let sync_handle = agent_id
+                .as_ref()
+                .map(|id| self.agent_identity_sync_state(&id.0));
+
+            let (row, previous, committed_version) = {
+                let _mutation_guard = match sync_handle.as_ref() {
+                    Some(handle) => Some(handle.state().mutation_lock.lock().await),
+                    None => None,
+                };
+                let row = repo
+                    .find_by_session_id(&caller.session)
+                    .await?
+                    .ok_or_else(|| NexusError::NotFound(caller.name.clone()))?;
+                // Staged (unnamed) callers may claim their FIRST name themselves, as long as the
+                // name is free. `previous = None` is the self-service
+                // first-naming path; the availability guard below is the only gate.
+                let previous = row.name.clone();
+                if previous.as_deref() == Some(new_name.as_str()) {
+                    return Ok(RenameResponse {
+                        name: new_name,
+                        previous,
+                    });
+                }
+                self.ensure_rename_target_available(
+                    &new_name,
+                    Some(&row.session_id),
+                    agent_id.as_ref(),
+                )
+                .await?;
+                self.rename_identity_refs(
+                    Some(&row.session_id),
+                    &row.project,
+                    previous.as_deref(),
+                    &new_name,
+                    agent_id.as_ref(),
+                    None,
+                )
+                .await?;
+                let committed_version = sync_handle
+                    .as_ref()
+                    .map(|handle| handle.state().version.fetch_add(1, Ordering::SeqCst) + 1);
+                self.append_agent_lifecycle_with_data_best_effort(
+                    &row,
+                    &new_name,
+                    "rename",
+                    serde_json::json!({
+                        "oldName": previous.clone(),
+                        "newName": new_name.clone(),
+                    }),
+                )
+                .await;
+                (row, previous, committed_version)
+            };
 
             // Resync the roster everywhere (same event the UI reconciles names on at register).
-            self.events
-                .emit(WsEvent::AgentSpawned {
-                    session_id: SessionId(row.session_id.0.clone()),
-                    name: Some(new_name.clone()),
-                    agent_id: agent_id.as_ref().map(|id| id.0.clone()),
-                })
-                .await;
+            if let (Some(handle), Some(id)) = (sync_handle.as_ref(), agent_id.as_ref()) {
+                let _publish_guard = handle.state().publish_lock.lock().await;
+                if Some(handle.state().version.load(Ordering::SeqCst)) == committed_version {
+                    if let Ok(Some(current_agent)) =
+                        Agents::new(&self.store).find_by_id(&id.0).await
+                    {
+                        self.events
+                            .emit(WsEvent::AgentSpawned {
+                                session_id: SessionId(row.session_id.0.clone()),
+                                name: current_agent.name.or_else(|| Some(new_name.clone())),
+                                agent_id: Some(id.0.clone()),
+                            })
+                            .await;
+                    }
+                }
+            } else {
+                self.events
+                    .emit(WsEvent::AgentSpawned {
+                        session_id: SessionId(row.session_id.0.clone()),
+                        name: Some(new_name.clone()),
+                        agent_id: agent_id.as_ref().map(|id| id.0.clone()),
+                    })
+                    .await;
+            }
 
             Ok(RenameResponse {
                 name: new_name,
@@ -2182,84 +2552,10 @@ impl IdentityPort for Identity {
         _caller: &Caller,
         req: AdminRenameRequest,
     ) -> PortResult<AdminRenameResponse> {
-        let result: Result<AdminRenameResponse, NexusError> = async {
-            let source = req.source.trim();
-            let new_name = req.target.trim().to_string();
-            if source.is_empty() {
-                return Err(NexusError::Invalid(
-                    "source must not be empty (usage: nexus admin rename <source> <new-name>)"
-                        .into(),
-                ));
-            }
-            if new_name.is_empty() {
-                return Err(NexusError::Invalid(
-                    "target name must not be empty (usage: nexus admin rename <source> <new-name>)"
-                        .into(),
-                ));
-            }
-            if new_name.contains('@') {
-                return Err(NexusError::Invalid(
-                    "local agent name must not contain '@' (`name@node` is reserved for linked remote agents)".into(),
-                ));
-            }
-
-            let (row, agent) = self.resolve_admin_rename_source(source).await?;
-            let agent_id = AgentId(agent.agent_id.clone());
-            let session_id = row.as_ref().map(|row| row.session_id.clone());
-            let previous = agent
-                .name
-                .clone()
-                .or_else(|| row.as_ref().and_then(|row| row.name.clone()));
-            if previous.as_deref() == Some(new_name.as_str()) {
-                return Ok(AdminRenameResponse {
-                    agent_id,
-                    session_id,
-                    name: new_name,
-                    previous,
-                });
-            }
-
-            self.ensure_rename_target_available(&new_name, session_id.as_ref(), Some(&agent_id))
-                .await?;
-            self.rename_identity_refs(
-                session_id.as_ref(),
-                &agent.project,
-                previous.as_deref(),
-                &new_name,
-                Some(&agent_id),
-                None,
-            )
-            .await?;
-            self.append_admin_rename_lifecycle_best_effort(
-                row.as_ref(),
-                &new_name,
-                serde_json::json!({
-                    "oldName": previous.clone(),
-                    "previous": previous.clone(),
-                    "newName": new_name.clone(),
-                }),
-            )
-            .await;
-
-            if let Some(session_id) = session_id.as_ref() {
-                self.events
-                    .emit(WsEvent::AgentSpawned {
-                        session_id: SessionId(session_id.0.clone()),
-                        name: Some(new_name.clone()),
-                        agent_id: Some(agent_id.0.clone()),
-                    })
-                    .await;
-            }
-
-            Ok(AdminRenameResponse {
-                agent_id,
-                session_id,
-                name: new_name,
-                previous,
-            })
-        }
-        .await;
-        to_port(result)
+        to_port(
+            self.admin_rename_inner(req, || std::future::ready(()), || std::future::ready(()))
+                .await,
+        )
     }
 
     async fn admin_assign(

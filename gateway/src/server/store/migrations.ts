@@ -835,6 +835,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
   await ensureHumanSessionLocalityColumn(db);
+  await ensureRuntimeDescriptorStartedAtColumn(db);
   await validateModelReportColumns(db);
   await validateProcessingColumns(db);
   await validateHotCacheColumns(db);
@@ -1679,6 +1680,19 @@ async function ensureHumanSessionLocalityColumn(db: Client): Promise<void> {
   );
   if (!column) {
     throw new Error("invalid human session schema column human_session.session_locality");
+  }
+}
+
+async function ensureRuntimeDescriptorStartedAtColumn(db: Client): Promise<void> {
+  if (!(await columnExists(db, "runtime_descriptors", "started_at"))) {
+    await db.execute("ALTER TABLE runtime_descriptors ADD COLUMN started_at INTEGER");
+  }
+  const info = await db.execute("PRAGMA table_info(runtime_descriptors)");
+  const column = info.rows.find(
+    (row) => row.name === "started_at" && row.type === "INTEGER" && row.notnull === 0,
+  );
+  if (!column) {
+    throw new Error("invalid runtime descriptors schema column runtime_descriptors.started_at");
   }
 }
 

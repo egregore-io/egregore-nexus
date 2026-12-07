@@ -2296,13 +2296,19 @@ class DeveloperEventSubscriptions {
     };
     this.#topics.set(topic, state);
     sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
-    const unsubscribeRoster = gatewayChangeBus.subscribe("fleet-roster", () => {
+    const sendRosterResync = (reason) => {
       if (!state.active || this.#closed) return;
       // Invalidation only: retain the daemon cursor, never invent a fleet position.
       this.#sendEvent(state, {
         kind: "agent_lifecycle", topic, lifecycle: "resync", sessionId: FLEET_SESSION_KEY,
-        seq: state.cursor, ts: Date.now(), data: { reason: "identity_removed", source: "members" },
+        seq: state.cursor, ts: Date.now(), data: { reason, source: "members" },
       });
+    };
+    const unsubscribeIdentityRemoved = gatewayChangeBus.subscribe("identity-removed", () => {
+      sendRosterResync("identity_removed");
+    });
+    const unsubscribePeerRoster = gatewayChangeBus.subscribe("peer-roster", () => {
+      sendRosterResync("peer_roster");
     });
     const unsubscribeDaemon = this.#daemonFleetSource.subscribe(topic, afterSeq, {
       onEvent: (event) => {
@@ -2331,7 +2337,7 @@ class DeveloperEventSubscriptions {
         // reconnect loop re-subscribes with its cursor, so nothing to do here.
       },
     });
-    state.daemonUnsubscribe = () => { unsubscribeRoster(); unsubscribeDaemon(); };
+    state.daemonUnsubscribe = () => { unsubscribeIdentityRemoved(); unsubscribePeerRoster(); unsubscribeDaemon(); };
   }
 
   #sendEvent(state, event) {

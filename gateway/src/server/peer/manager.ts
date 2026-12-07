@@ -3940,6 +3940,7 @@ export class PeerLinkManager {
   private notifyRosterChanged(): void {
     this.changeBus.publish("runtime-snapshots");
     this.changeBus.publish("fleet-roster");
+    this.changeBus.publish("peer-roster");
     this.changeBus.publish("runtimes");
     this.changeBus.publish("peer-links");
   }
@@ -3965,6 +3966,51 @@ export class PeerLinkManager {
   }
 }
 
+async function loadProjectedRuntimeStartTimes(db: Client): Promise<Map<string, number>> {
+  const startedAtBySession = new Map<string, { value: number; explicit: boolean }>();
+  try {
+    const events = await db.execute(
+      `SELECT occurred_at, payload_json
+       FROM projection_events
+       WHERE kind = 'runtime.upserted'
+       ORDER BY occurred_at ASC, seq ASC`,
+    );
+    for (const row of events.rows) {
+      if (typeof row.payload_json !== "string" || !row.payload_json) continue;
+      let payload: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(row.payload_json) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        payload = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const runtimeId = optionalString(payload.runtimeId);
+      const sessionId = optionalString(payload.sessionId) ?? runtimeId;
+      if (!sessionId) continue;
+      const explicitStartedAt =
+        typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
+          ? payload.startedAt
+          : undefined;
+      const prev = startedAtBySession.get(sessionId);
+      if (explicitStartedAt !== undefined) {
+        if (!prev || !prev.explicit) {
+          startedAtBySession.set(sessionId, { value: explicitStartedAt, explicit: true });
+        }
+      } else if (!prev) {
+        startedAtBySession.set(sessionId, { value: Number(row.occurred_at ?? 0), explicit: false });
+      }
+    }
+  } catch {
+    // Minimal test databases without projection_events fall back to runtime updatedAt.
+  }
+  const resolved = new Map<string, number>();
+  for (const [sessionId, entry] of startedAtBySession) {
+    resolved.set(sessionId, entry.value);
+  }
+  return resolved;
+}
+
 /**
  * Snapshot ONLY local agents owned by this node's Gateway store (`identities` +
  * `runtime_descriptors`). Never exports projected remote agents from `peer_remote_agents`,
@@ -3975,7 +4021,7 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
   const result = await db.execute(`
     SELECT i.agent_id, i.name, i.tier, i.metadata_json, i.updated_at AS identity_updated_at,
            r.runtime_id, r.session_id, r.harness, r.mode, r.backend, r.cwd,
-           r.status, r.updated_at AS runtime_updated_at,
+           r.status, r.started_at AS runtime_started_at, r.updated_at AS runtime_updated_at,
            r.model_report_revision, r.model_report_json
     FROM identities i
     LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
@@ -3983,6 +4029,7 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
       r.updated_at DESC
   `);
+  let projectedStartTimes: Map<string, number> | undefined;
   const seen = new Set<string>();
   const agents: PeerAgentSnapshot[] = [];
   for (const row of result.rows) {
@@ -4002,11 +4049,27 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
     const transport = mode === "headed" && (rawBackend === "mux" || rawBackend === "tmux")
       ? "pty"
       : rawBackend;
-    const hasRuntime = optionalString(row.runtime_id) !== undefined || optionalString(row.session_id) !== undefined;
+    const sessionId = optionalString(row.session_id) ?? optionalString(row.runtime_id);
+    const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
+    const hasRuntime = runtimeId !== undefined || sessionId !== undefined;
     const rawStatus = optionalString(row.status);
     const presence = normalizeLocalPresence(rawStatus);
     const active = hasRuntime && rawStatus !== undefined && rawStatus.toLowerCase() !== "stopped";
     const updatedAt = Number(row.runtime_updated_at ?? row.identity_updated_at ?? 0);
+
+    const rawRuntimeStartedAt =
+      row.runtime_started_at === null || row.runtime_started_at === undefined
+        ? undefined
+        : Number(row.runtime_started_at);
+    let startedAt =
+      rawRuntimeStartedAt !== undefined && Number.isFinite(rawRuntimeStartedAt) && rawRuntimeStartedAt > 0
+        ? rawRuntimeStartedAt
+        : undefined;
+    if (startedAt === undefined && sessionId !== undefined) {
+      projectedStartTimes ??= await loadProjectedRuntimeStartTimes(db);
+      startedAt = projectedStartTimes.get(sessionId);
+    }
+    startedAt ??= updatedAt;
 
     let modelReport: unknown = undefined;
     let modelReportRevision: number | undefined = undefined;
@@ -4029,8 +4092,8 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
     agents.push({
       agentId,
       name,
-      sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id),
-      runtimeId: optionalString(row.runtime_id) ?? optionalString(row.session_id),
+      sessionId,
+      runtimeId,
       harness,
       mode,
       transport,
@@ -4042,7 +4105,7 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       ...(modelReport !== undefined && modelReportRevision !== undefined
         ? { modelReportRevision, modelReport }
         : {}),
-      startedAt: updatedAt,
+      startedAt,
       ...(active
         ? { lastHeartbeat: updatedAt }
         : hasRuntime
