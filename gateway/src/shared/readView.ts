@@ -58,11 +58,101 @@ export interface ProjectRow {
   createdAt?: number;
 }
 
+export type DeviceScope = "read" | "message" | "operate";
+
+export interface DevicePrincipalSummary {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  scopes: DeviceScope[];
+}
+
+export interface OwnerDeviceRecordDto {
+  deviceId: string;
+  label: string;
+  deviceKind: "phone" | "browser" | "desktop";
+  authKind: "ed25519" | "webauthn_es256";
+  publicKeySpkiB64: string;
+  publicKeyFingerprint: string;
+  credentialId: string | null;
+  keyEpoch: number;
+  status: "active" | "revoked";
+  scopes: DeviceScope[];
+  createdAt: number;
+  approvedAt: number;
+  lastSeenAt: number | null;
+  revokedAt: number | null;
+  revokedReason: string | null;
+}
+
+export interface DeviceEnrollmentRecordDto {
+  enrollmentId: string;
+  confirmationCode: string;
+  label: string | null;
+  deviceKind: "phone" | "browser" | "desktop" | null;
+  authKind: "ed25519" | "webauthn_es256" | null;
+  publicKeyFingerprint: string | null;
+  credentialId: string | null;
+  status: "issued" | "claimed" | "approved" | "refused" | "expired";
+  expiresAt: number;
+  createdAt: number;
+  claimedAt: number | null;
+  resolvedAt: number | null;
+  approvedDeviceId: string | null;
+}
+
+export interface RemoteAccessPolicyDto {
+  enabled: boolean;
+  carrierMode: "none" | "direct" | "proxy" | "relay";
+  publicUrl: string | null;
+  relayUrl: string | null;
+  policyRevision: number;
+  updatedAt: number;
+  nodeId?: string;
+  keyEpoch?: number;
+  signingFingerprint?: string;
+}
+
+export interface DevicesOverviewDto {
+  nodeId: string;
+  keyEpoch: number;
+  signingFingerprint: string;
+  publicKeySpkiB64: string;
+  remoteAccess: RemoteAccessPolicyDto;
+  devices: OwnerDeviceRecordDto[];
+  enrollments: DeviceEnrollmentRecordDto[];
+}
+
+export interface IssuedEnrollmentDto {
+  enrollmentId: string;
+  pairingCode: string;
+  confirmationCode: string;
+  expiresAt: number;
+  createdAt: number;
+  qrPayload: {
+    version: number;
+    nodeId: string;
+    keyEpoch: number;
+    signingFingerprint: string;
+    publicKeySpkiB64: string;
+    enrollmentId: string;
+    pairingCode: string;
+    confirmationCode: string;
+    expiresAt: number;
+    publicUrl: string | null;
+    nodeSignature: string;
+  };
+}
+
 export interface WhoamiRow {
   agentId?: string;
   name: string;
   sessionId: string;
   kind: string;
+  locality?: string;
+  entityKind?: string;
+  devicePrincipal?: DevicePrincipalSummary;
   tier: string;
   presence: string;
 }

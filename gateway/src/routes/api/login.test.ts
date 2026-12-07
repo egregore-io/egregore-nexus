@@ -1,4 +1,8 @@
 // TDD for POST /api/login.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 
@@ -30,6 +34,18 @@ function makeCommandMock(): CommandIntentSender {
 import { makeLoginHandler, makeGetLoginHandler } from "./login";
 import { currentHuman, registerHuman } from "@server/identity/human";
 import { runWithSocketLocality } from "@server/auth/requestIdentity";
+import { migrateGatewayStore } from "@server/store/migrations";
+import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { canonicalDeviceAuthPayload, canonicalEnrollmentProofPayload, sha256Hex } from "@server/devices/crypto";
+import {
+  approveDeviceEnrollment,
+  claimDeviceEnrollment,
+  issueDeviceAuthChallenge,
+  issueDeviceEnrollment,
+  revokeDevice,
+  updateRemoteAccessPolicy,
+  verifyDeviceAuthChallenge,
+} from "@server/devices/store";
 
 describe("POST /api/login", () => {
   let db: Client;
@@ -519,7 +535,219 @@ describe("GET /api/login — session check", () => {
       name: localOperatorCaller().name,
       project: "default",
       mode: "local",
+      principalType: "human",
+      directLoopback: false,
     });
+  });
+
+  it("reports directLoopback=true only for direct non-forwarded loopback requests and false behind proxy headers", async () => {
+    const handler = makeGetLoginHandler({ db: async () => db, authMode: "local" });
+    const directRes = await runWithSocketLocality(
+      { remoteAddress: "127.0.0.1", forwarded: false },
+      () => handler(new Request("http://127.0.0.1:4100/api/login")),
+    );
+    expect(directRes.status).toBe(200);
+    expect(await directRes.json()).toMatchObject({
+      principalType: "human",
+      directLoopback: true,
+    });
+
+    const proxiedRes = await runWithSocketLocality(
+      { remoteAddress: "127.0.0.1", forwarded: true },
+      () =>
+        handler(
+          new Request("http://127.0.0.1:4100/api/login", {
+            headers: { "x-forwarded-proto": "https" },
+          }),
+        ),
+    );
+    expect(proxiedRes.status).toBe(200);
+    expect(await proxiedRes.json()).toMatchObject({
+      principalType: "human",
+      directLoopback: false,
+    });
+
+    const unauthRemote = makeGetLoginHandler({
+      db: async () => db,
+      authMode: "remote-human",
+      remoteAddress: "203.0.113.99",
+    });
+    const unauthRes = await unauthRemote(new Request("https://node.egregorelabs.io/api/login"));
+    expect(unauthRes.status).toBe(401);
+    expect(await unauthRes.json()).toEqual({
+      error: "not logged in",
+      directLoopback: false,
+    });
+  });
+
+  it("authenticates active device sessions on GET /api/login and rejects revoked, disabled, or conflicting sessions", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "nexus-login-device-"));
+    const canonicalDb = createClient({ url: pathToFileURL(join(tmpDir, "gateway.db")).href });
+    try {
+      await migrateGatewayStore(canonicalDb);
+      const now = 1_700_000_000_000;
+      await updateRemoteAccessPolicy(canonicalDb, {
+        enabled: true,
+        carrierMode: "direct",
+        now,
+      });
+
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const publicKeySpkiB64 = (
+        publicKey.export({ format: "der", type: "spki" }) as Buffer
+      ).toString("base64");
+      const fingerprint = sha256Hex(Buffer.from(publicKeySpkiB64, "base64"));
+      const nodeId = "node-test-login-1";
+      const keyEpoch = 1;
+
+      const issued = await issueDeviceEnrollment(canonicalDb, { now });
+      const enrollPayload = canonicalEnrollmentProofPayload({
+        nodeId,
+        enrollmentCode: issued.pairingCode,
+        publicKeyFingerprint: fingerprint,
+      });
+      await claimDeviceEnrollment(canonicalDb, {
+        pairingCode: issued.pairingCode,
+        label: "Remote Chrome",
+        deviceKind: "browser",
+        authKind: "ed25519",
+        publicKeySpkiB64,
+        nodeId,
+        proofSignatureB64: cryptoSign(null, enrollPayload, privateKey).toString("base64url"),
+        allowedOrigins: ["https://node.egregorelabs.io"],
+        now,
+      });
+      const approved = await approveDeviceEnrollment(canonicalDb, {
+        enrollmentId: issued.enrollmentId,
+        confirmationCode: issued.confirmationCode,
+        keyEpoch,
+        now,
+      });
+
+      const ch = await issueDeviceAuthChallenge(canonicalDb, {
+        deviceId: approved.device.deviceId,
+        nodeId,
+        keyEpoch,
+        now,
+      });
+      const authPayload = canonicalDeviceAuthPayload({
+        nodeId,
+        deviceId: approved.device.deviceId,
+        keyEpoch,
+        challengeB64: ch.challengeB64,
+      });
+      const session = await verifyDeviceAuthChallenge(canonicalDb, {
+        deviceId: approved.device.deviceId,
+        challengeId: ch.challengeId,
+        nodeId,
+        expectedNodeKeyEpoch: keyEpoch,
+        keyEpoch,
+        signatureB64: cryptoSign(null, authPayload, privateKey).toString("base64url"),
+        allowedOrigins: ["https://node.egregorelabs.io"],
+        now,
+      });
+
+      let seq = 0;
+      const { cookieToken: humanCookie } = await registerHuman(
+        { name: "earl", password: "pw" },
+        { db, commands, genId: () => `id_conflict_${++seq}`, now: () => now },
+      );
+
+      const handler = makeGetLoginHandler({
+        db: async () => db,
+        canonicalDb: () => canonicalDb,
+        authMode: "local-operator",
+        now: () => now + 1000,
+      });
+
+      // Active device session succeeds with principalType: "device" and devicePrincipal summary.
+      const activeRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: true },
+        () =>
+          handler(
+            new Request("https://node.egregorelabs.io/api/login", {
+              headers: {
+                cookie: `nexus_device_session=${session.token}`,
+                "x-forwarded-proto": "https",
+              },
+            }),
+          ),
+      );
+      expect(activeRes.status).toBe(200);
+      expect(await activeRes.json()).toEqual({
+        name: "Remote Chrome",
+        project: "default",
+        principalType: "device",
+        directLoopback: false,
+        devicePrincipal: {
+          deviceId: approved.device.deviceId,
+          sessionId: session.sessionId,
+          keyEpoch,
+          policyRevision: session.policyRevision,
+          scopes: ["read"],
+        },
+      });
+
+      // Conflicting nexus_human + nexus_device_session cookies fail closed with 401.
+      const conflictRes = await handler(
+        new Request("https://node.egregorelabs.io/api/login", {
+          headers: {
+            cookie: `nexus_human=${humanCookie}; nexus_device_session=${session.token}`,
+          },
+        }),
+      );
+      expect(conflictRes.status).toBe(401);
+      expect(await conflictRes.json()).toEqual({
+        error: "conflicting credentials",
+        directLoopback: false,
+      });
+
+      // Disabling remote access rejects with 403 remote_access_disabled (never falls back to local-operator).
+      await updateRemoteAccessPolicy(canonicalDb, {
+        enabled: false,
+        now: now + 2000,
+      });
+      const disabledRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          handler(
+            new Request("http://127.0.0.1:4100/api/login", {
+              headers: { cookie: `nexus_device_session=${session.token}` },
+            }),
+          ),
+      );
+      expect(disabledRes.status).toBe(403);
+      expect(await disabledRes.json()).toEqual({
+        error: "remote access is disabled on this node",
+        code: "remote_access_disabled",
+        directLoopback: true,
+      });
+
+      // Re-enable remote access, then revoke the device -> 401 device_revoked.
+      await updateRemoteAccessPolicy(canonicalDb, {
+        enabled: true,
+        now: now + 3000,
+      });
+      await revokeDevice(canonicalDb, {
+        deviceId: approved.device.deviceId,
+        reason: "lost_laptop",
+        now: now + 4000,
+      });
+      const revokedRes = await handler(
+        new Request("https://node.egregorelabs.io/api/login", {
+          headers: { cookie: `nexus_device_session=${session.token}` },
+        }),
+      );
+      expect(revokedRes.status).toBe(401);
+      expect(await revokedRes.json()).toEqual({
+        error: "device session revoked or expired",
+        code: "device_revoked",
+        directLoopback: false,
+      });
+    } finally {
+      canonicalDb.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("resolves a human login as a Principal with facet, tier, and scopes", async () => {

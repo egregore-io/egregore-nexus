@@ -27,9 +27,13 @@ import {
 import {
   currentSocketLocality,
   hasForwardedProxyHeaders,
+  isLoopbackRequestUrl,
   isLoopbackSocketAddress,
   type SocketLocalityContext,
 } from "@server/auth/requestIdentity";
+import { extractDeviceTokenFromRequest } from "@server/devices/auth";
+import { resolveActiveDeviceSession } from "@server/devices/store";
+import { getGatewayStore } from "@server/store/client";
 
 // ── DI types ─────────────────────────────────────────────────────────────────
 
@@ -52,8 +56,12 @@ export interface LoginHandlerDeps {
 
 export interface GetLoginHandlerDeps {
   db: () => Promise<Client>;
+  canonicalDb?: () => Promise<Client> | Client;
   authMode?: WebAuthMode;
   env?: WebAuthEnv;
+  remoteAddress?: string | null;
+  now?: () => number;
+  remoteAccessEnabled?: () => Promise<boolean> | boolean;
 }
 
 // ── Response helper ───────────────────────────────────────────────────────────
@@ -79,6 +87,7 @@ function isDirectLoopback(
   deps: Pick<LoginHandlerDeps, "remoteAddress">,
 ): boolean {
   if (hasForwardedProxyHeaders(request.headers)) return false;
+  if (!isLoopbackRequestUrl(request.url)) return false;
   const socketCtx = resolveSocketLocality(deps);
   if (!socketCtx || socketCtx.forwarded) return false;
   return isLoopbackSocketAddress(socketCtx.remoteAddress);
@@ -210,18 +219,106 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
 export function makeGetLoginHandler(deps: GetLoginHandlerDeps) {
   return async function handleGet(request: Request): Promise<Response> {
     const mode = deps.authMode ?? webAuthModeFromEnv(deps.env ?? process.env);
-    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-    const identity = token
-      ? await currentHuman(token, { db: await deps.db() }).catch(() => null)
+    const directLoopback = isDirectLoopback(request, deps);
+    const humanToken = parseCookies(request.headers.get("cookie")).get("nexus_human");
+    const deviceCred = extractDeviceTokenFromRequest(request);
+
+    if (deviceCred.hasExplicitDeviceCredential) {
+      if (humanToken) {
+        return json({ error: "conflicting credentials", directLoopback }, 401);
+      }
+      if (deps.remoteAccessEnabled !== undefined) {
+        const enabled = await Promise.resolve(deps.remoteAccessEnabled());
+        if (!enabled) {
+          return json(
+            {
+              error: "remote access is disabled on this node",
+              code: "remote_access_disabled",
+              directLoopback,
+            },
+            403,
+          );
+        }
+      }
+      if (!deviceCred.token) {
+        return json(
+          {
+            error: "device session revoked or expired",
+            code: "device_revoked",
+            directLoopback,
+          },
+          401,
+        );
+      }
+      const storeDb = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+      const resolved = await resolveActiveDeviceSession(storeDb, {
+        token: deviceCred.token,
+        now: deps.now?.(),
+        enforceRemoteAccessEnabled: deps.remoteAccessEnabled === undefined,
+      }).catch(() => ({ ok: false as const, reason: "invalid_session" as const }));
+
+      if (!resolved.ok) {
+        if (resolved.reason === "remote_access_disabled") {
+          return json(
+            {
+              error: "remote access is disabled on this node",
+              code: "remote_access_disabled",
+              directLoopback,
+            },
+            403,
+          );
+        }
+        return json(
+          {
+            error: "device session revoked or expired",
+            code: "device_revoked",
+            directLoopback,
+          },
+          401,
+        );
+      }
+
+      return json({
+        name: resolved.session.label,
+        project: "default",
+        principalType: "device",
+        directLoopback,
+        devicePrincipal: {
+          deviceId: resolved.session.deviceId,
+          sessionId: resolved.session.sessionId,
+          keyEpoch: resolved.session.keyEpoch,
+          policyRevision: resolved.session.policyRevision,
+          scopes: resolved.session.scopes,
+        },
+      });
+    }
+
+    const identity = humanToken
+      ? await currentHuman(humanToken, { db: await deps.db() }).catch(() => null)
       : null;
 
     if (!identity && isLocalOperatorWebAuthMode(mode)) {
       const local = localOperatorCaller();
-      return json({ name: local.name, project: local.project, mode });
+      return json({
+        name: local.name,
+        project: local.project,
+        mode,
+        principalType: "human",
+        directLoopback,
+      });
     }
-    if (!identity) return json({ error: "not logged in" }, 401);
+    if (!identity) {
+      return json({ error: "not logged in", directLoopback }, 401);
+    }
 
-    return json({ name: identity.name, project: identity.project });
+    return json({
+      name: identity.name,
+      project: identity.project,
+      principalType: "human",
+      directLoopback,
+    });
   };
 }
 
@@ -251,7 +348,10 @@ const realHandler = makeLoginHandler({
   now: () => Date.now(),
 });
 
-const realGetHandler = makeGetLoginHandler({ db: () => getDbLazy() });
+const realGetHandler = makeGetLoginHandler({
+  db: () => getDbLazy(),
+  canonicalDb: () => getGatewayStore(),
+});
 
 /** Dispatches the login edge for both TanStack Start and the API-only Gateway. */
 export async function handleLoginRequest(request: Request): Promise<Response> {

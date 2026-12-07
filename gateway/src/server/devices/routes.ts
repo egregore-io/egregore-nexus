@@ -15,6 +15,7 @@ import {
   approveDeviceEnrollment,
   claimDeviceEnrollment,
   DeviceStoreError,
+  getDeviceEnrollmentStatus,
   issueDeviceAuthChallenge,
   issueDeviceEnrollment,
   listDeviceEnrollments,
@@ -109,6 +110,13 @@ const verifySchema = z
   })
   .strict();
 
+const enrollStatusSchema = z
+  .object({
+    enrollmentId: z.string().min(1),
+    publicKeyFingerprint: z.string().min(1),
+  })
+  .strict();
+
 export interface DeviceRoutesDeps {
   db: () => Promise<Client> | Client;
   now?: () => number;
@@ -124,9 +132,14 @@ export interface DeviceRoutesDeps {
 
 export function isDeviceAuthPublicRoute(method: string, path: string): boolean {
   const clean = path.replace(/\/+$/, "") || "/";
-  if (method.toUpperCase() !== "POST") return false;
+  const upper = method.toUpperCase();
+  if (upper === "GET") {
+    return clean === "/api/v1/device-auth/info";
+  }
+  if (upper !== "POST") return false;
   return (
     clean === "/api/v1/device-auth/enroll/claim" ||
+    clean === "/api/v1/device-auth/enroll/status" ||
     clean === "/api/v1/device-auth/challenge" ||
     clean === "/api/v1/device-auth/verify"
   );
@@ -391,6 +404,16 @@ async function dispatchRemoteDeviceAuth(
   const enabled = deps.remoteAccessEnabled
     ? await Promise.resolve(deps.remoteAccessEnabled())
     : policy.enabled;
+  const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
+
+  if (path === "/api/v1/device-auth/info" && method === "GET") {
+    return json({
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      remoteAccessEnabled: enabled,
+    });
+  }
+
   if (!enabled) {
     return json(
       {
@@ -404,7 +427,6 @@ async function dispatchRemoteDeviceAuth(
   }
 
   const now = (deps.now ?? Date.now)();
-  const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
   const allowedOrigins = resolveAllowedWebAuthnOrigins(request, policy, deps);
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
 
@@ -424,6 +446,18 @@ async function dispatchRemoteDeviceAuth(
       now,
     });
     return json(result, 202);
+  }
+
+  if (path === "/api/v1/device-auth/enroll/status" && method === "POST") {
+    const body = parseZod(rawBody ?? {}, enrollStatusSchema);
+    const result = await getDeviceEnrollmentStatus(db, {
+      enrollmentId: body.enrollmentId,
+      publicKeyFingerprint: body.publicKeyFingerprint,
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      now,
+    });
+    return json(result, 200);
   }
 
   if (path === "/api/v1/device-auth/challenge" && method === "POST") {
@@ -450,7 +484,7 @@ async function dispatchRemoteDeviceAuth(
       allowedOrigins,
       now,
     });
-    const isHttps = new URL(request.url).protocol === "https:";
+    const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
     const cookie = `${DEVICE_SESSION_COOKIE}=${result.token}; HttpOnly; SameSite=Lax; Path=/${isHttps ? "; Secure" : ""}`;
     return new Response(JSON.stringify(result), {
       status: 200,
@@ -473,16 +507,28 @@ async function dispatchRemoteDeviceAuth(
     if (result.deviceId && result.sessionId) {
       hub.closeSession(result.deviceId, result.sessionId, "device_logout");
     }
+    const isHttps = new URL(request.url).protocol === "https:" || isForwardedHttps(request.headers);
     return new Response(JSON.stringify({ ok: true }), {
       status: 200,
       headers: {
         "content-type": "application/json",
-        "set-cookie": `${DEVICE_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+        "set-cookie": `${DEVICE_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${isHttps ? "; Secure" : ""}`,
       },
     });
   }
 
   return json({ error: { code: "not_found", message: `no route for ${method} ${path}` } }, 404);
+}
+
+function isForwardedHttps(headers: Headers): boolean {
+  const xfProto = headers
+    .get("x-forwarded-proto")
+    ?.split(",", 1)[0]
+    ?.trim()
+    .toLowerCase();
+  if (xfProto === "https") return true;
+  const forwarded = headers.get("forwarded") ?? "";
+  return /(?:^|[;,])\s*proto\s*=\s*"?https"?(?:\s*[;,]|$)/i.test(forwarded);
 }
 
 function resolveAllowedWebAuthnOrigins(

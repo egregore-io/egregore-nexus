@@ -774,6 +774,89 @@ export async function refuseDeviceEnrollment(
   return { enrollmentId: params.enrollmentId, status: "refused" };
 }
 
+export type DeviceEnrollmentStatusResult =
+  | { status: "pending_approval" | "refused" | "expired"; enrollmentId: string; expiresAt: number }
+  | {
+      status: "approved";
+      enrollmentId: string;
+      expiresAt: number;
+      deviceId: string;
+      keyEpoch: number;
+      nodeId: string;
+    };
+
+export async function getDeviceEnrollmentStatus(
+  db: Client,
+  params: {
+    enrollmentId: string;
+    publicKeyFingerprint: string;
+    nodeId: string;
+    keyEpoch: number;
+    now?: number;
+  },
+): Promise<DeviceEnrollmentStatusResult> {
+  const now = params.now ?? Date.now();
+  const enrollmentId = params.enrollmentId.trim();
+  const candidateFingerprint = params.publicKeyFingerprint.trim().toLowerCase();
+  if (!enrollmentId || !candidateFingerprint) {
+    throw new DeviceStoreError(404, "enrollment_not_found", "enrollment not found");
+  }
+
+  const res = await db.execute({
+    sql: `SELECT enrollment_id, auth_kind, public_key_spki_b64, status, expires_at, approved_device_id
+          FROM device_enrollments
+          WHERE enrollment_id = ?
+          LIMIT 1`,
+    args: [enrollmentId],
+  });
+  const row = res.rows[0];
+  if (!row || typeof row.auth_kind !== "string" || typeof row.public_key_spki_b64 !== "string") {
+    throw new DeviceStoreError(404, "enrollment_not_found", "enrollment not found");
+  }
+
+  let actualFingerprint: string;
+  try {
+    actualFingerprint = normalizeAndValidateDevicePublicKey(
+      row.auth_kind as DeviceAuthKind,
+      row.public_key_spki_b64,
+    ).fingerprint;
+  } catch {
+    throw new DeviceStoreError(404, "enrollment_not_found", "enrollment not found");
+  }
+
+  if (!timingSafeEqualString(actualFingerprint, candidateFingerprint)) {
+    throw new DeviceStoreError(404, "enrollment_not_found", "enrollment not found");
+  }
+
+  let status = String(row.status);
+  const expiresAt = Number(row.expires_at);
+  if (status === "claimed" && expiresAt <= now) {
+    await db.execute({
+      sql: "UPDATE device_enrollments SET status = 'expired', resolved_at = ? WHERE enrollment_id = ? AND status = 'claimed'",
+      args: [now, enrollmentId],
+    });
+    status = "expired";
+  }
+
+  if (status === "approved" && typeof row.approved_device_id === "string" && row.approved_device_id) {
+    return {
+      status: "approved",
+      enrollmentId,
+      expiresAt,
+      deviceId: row.approved_device_id,
+      keyEpoch: params.keyEpoch,
+      nodeId: params.nodeId,
+    };
+  }
+  if (status === "claimed") {
+    return { status: "pending_approval", enrollmentId, expiresAt };
+  }
+  if (status === "refused") {
+    return { status: "refused", enrollmentId, expiresAt };
+  }
+  return { status: "expired", enrollmentId, expiresAt };
+}
+
 export async function updateDeviceGrants(
   db: Client,
   params: {

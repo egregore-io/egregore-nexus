@@ -144,6 +144,7 @@ import {
 import {
   handleDeviceRoutes,
   isDeviceAdminRoute,
+  isDeviceAuthPublicRoute,
   isDeviceAuthRoute,
   isRemoteAccessSettingsRoute,
 } from "@server/devices/routes";
@@ -472,7 +473,8 @@ export function makeDispatch(deps: DispatchDeps) {
     } else {
       const publicHealth = apiReq.method === "GET"
         && (apiReq.path === "/api/v1/health" || apiReq.path === "/api/v1/health/live");
-      const identity = publicHealth ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
+      const publicDeviceAuth = isDeviceAuthPublicRoute(apiReq.method, apiReq.path);
+      const identity = (publicHealth || publicDeviceAuth) ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
         rejectInvalidExplicit:
           isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
           || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
