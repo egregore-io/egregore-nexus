@@ -2052,18 +2052,20 @@ impl AppState {
             }
             UnpublishedRuntime::HeadedPty(mut m, u, mut gw) => {
                 let sup = self.pty.as_ref().expect("checked");
+                let defer_online = matches!(fence, PublicationFence::Coordinator { .. });
                 if let Err(err) = sup.publish_mux(u).await {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }
                 if let Some(o) = gw.as_mut() {
                     if let Err(err) = self
-                        .attach_pty_session_machinery_checked(
+                        .attach_pty_session_machinery_with_online_mode(
                             sup,
                             &m.row.session_id,
                             &m.row.project,
                             m.row.agent.as_deref(),
                             m.row.paused,
+                            defer_online,
                         )
                         .await
                     {
@@ -2075,14 +2077,16 @@ impl AppState {
                         return Err(fail(err));
                     }
                 } else {
-                    self.attach_pty_session_machinery(
-                        sup,
-                        &m.row.session_id,
-                        &m.row.project,
-                        m.row.agent.as_deref(),
-                        m.row.paused,
-                    )
-                    .await;
+                    let _ = self
+                        .attach_pty_session_machinery_with_online_mode(
+                            sup,
+                            &m.row.session_id,
+                            &m.row.project,
+                            m.row.agent.as_deref(),
+                            m.row.paused,
+                            defer_online,
+                        )
+                        .await;
                 }
                 self.upgrade_legacy_tmux_capsule_backend(&m.row.session_id)
                     .await;

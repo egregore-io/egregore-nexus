@@ -72,6 +72,18 @@ impl AntigravityNativeBridgePaths {
             bridge_dir,
         }
     }
+
+    /// Daemon-owned agents root (`<state_root>/agents`) derived from a canonical bridge layout
+    /// `<state_root>/antigravity-sessions/<runtime_id>/bridge`.
+    pub fn owned_agents_root(&self) -> Option<PathBuf> {
+        let runtime_dir = self.bridge_dir.parent()?;
+        let sessions_dir = runtime_dir.parent()?;
+        if sessions_dir.file_name().and_then(|s| s.to_str()) != Some("antigravity-sessions") {
+            return None;
+        }
+        let state_root = sessions_dir.parent()?;
+        Some(state_root.join("agents"))
+    }
 }
 
 /// Deterministic bridge directory for a headed Antigravity runtime.
@@ -286,18 +298,102 @@ pub fn validate_transcript_path_for_default_brain(
     validate_transcript_path_under_brain_root(&brain_root, conversation_id, candidate)
 }
 
-/// Build the session-only `--settings` JSON pre-trusting only the daemon-owned private session
+/// Resolve `dir` as a daemon-owned agent folder ONLY when it exists as a real (non-symlink)
+/// directory whose canonical path is strictly contained under the canonical configured
+/// `owned_agents_root` (no lexical `..` traversal, no symlink escape, no path-spelling heuristic).
+fn resolve_owned_agent_workspace(dir: &str, owned_agents_root: Option<&Path>) -> Option<PathBuf> {
+    let root = owned_agents_root?;
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    if !canon_root.is_dir() {
+        return None;
+    }
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(raw_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(raw_path).ok()?;
+    if !canon_dir.is_dir() || !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+        return None;
+    }
+    // Reject intermediate symlink aliases originating outside the configured root.
+    if !raw_path.starts_with(root) && !raw_path.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon_dir)
+}
+
+fn push_trusted_workspace(trusted: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !trusted.iter().any(|existing| existing == trimmed) {
+        trusted.push(trimmed.to_string());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(trimmed) {
+        if let Some(canon_str) = canonical.to_str() {
+            if !canon_str.is_empty() && !trusted.iter().any(|existing| existing == canon_str) {
+                trusted.push(canon_str.to_string());
+            }
+        }
+    }
+}
+
+fn collect_trusted_workspaces(
+    cwd: &str,
+    extra_trusted_dirs: &[String],
+    user_root: &UserSettingsRoot,
+    owned_agents_root: Option<&Path>,
+) -> Vec<String> {
+    let mut trusted = Vec::new();
+    push_trusted_workspace(&mut trusted, cwd);
+    for dir in extra_trusted_dirs {
+        if let Some(canon_owned) = resolve_owned_agent_workspace(dir, owned_agents_root) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && !trusted.iter().any(|existing| existing == trimmed) {
+                trusted.push(trimmed.to_string());
+            }
+            if let Some(canon_str) = canon_owned.to_str() {
+                if !canon_str.is_empty() && !trusted.iter().any(|existing| existing == canon_str) {
+                    trusted.push(canon_str.to_string());
+                }
+            }
+        }
+    }
+    if let UserSettingsRoot::Loaded(root) = user_root {
+        if let Some(items) = root.get("trustedWorkspaces").and_then(Value::as_array) {
+            for item in items {
+                if let Some(path) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !trusted.iter().any(|existing| existing == path) {
+                        trusted.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    trusted
+}
+
+/// Build the session-only `--settings` JSON pre-trusting the daemon-owned private session
 /// directory `cwd`.
 ///
 /// Arbitrary user `--add-dir` workspaces are intentionally NOT added to `trustedWorkspaces`:
 /// empirical `agy 1.5.14` captures (`tests/fixtures/agy-1.5.14/headed_hooks_approved.jsonl`)
-/// verify that `--add-dir` works while trusting only the private session directory, preserving
+/// verify that `--add-dir` works while trusting only daemon-owned agent directories, preserving
 /// the operator's workspace trust policy for user repositories.
-pub fn session_settings(cwd: &str, _extra_trusted_dirs: &[String]) -> Value {
-    let mut trusted = Vec::new();
-    if !cwd.trim().is_empty() {
-        trusted.push(cwd.to_string());
-    }
+pub fn session_settings(cwd: &str, extra_trusted_dirs: &[String]) -> Value {
+    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &UserSettingsRoot::Empty, None);
     json!({
         "trustedWorkspaces": trusted,
         "showFeedbackSurvey": false
@@ -341,15 +437,7 @@ pub fn session_settings_with_mcp_permissions(
 fn collect_hub_suppressed_servers(
     hub: &nexus_common::McpHubLaunchConfig,
     protected_server: &str,
-    include_bare_hub_suppressed: bool,
 ) -> Vec<String> {
-    if !include_bare_hub_suppressed {
-        return hub
-            .suppressed_servers_for_launch()
-            .into_iter()
-            .filter(|s| s != protected_server)
-            .collect();
-    }
     let mut seen = std::collections::BTreeSet::new();
     for raw in &hub.suppressed_servers {
         let trimmed = raw.trim();
@@ -360,57 +448,37 @@ fn collect_hub_suppressed_servers(
     seen.into_iter().collect()
 }
 
-fn build_mcp_hub_exclusion_object(
-    user_root: &UserSettingsRoot,
-    hub: &nexus_common::McpHubLaunchConfig,
-    protected_server: &str,
-    include_bare_hub_suppressed: bool,
-) -> serde_json::Map<String, Value> {
-    let mut mcp_obj = match user_root {
-        UserSettingsRoot::Loaded(root) => root
-            .get("mcp")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default(),
-        _ => serde_json::Map::new(),
-    };
-    let mut excluded: Vec<String> = mcp_obj
-        .get("excluded")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .filter(|s| *s != protected_server)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    for suppressed in
-        collect_hub_suppressed_servers(hub, protected_server, include_bare_hub_suppressed)
-    {
-        if !excluded.iter().any(|existing| existing == &suppressed) {
-            excluded.push(suppressed);
-        }
-    }
-    mcp_obj.insert(
-        "excluded".to_string(),
-        Value::Array(excluded.into_iter().map(Value::String).collect()),
-    );
-    mcp_obj
+fn is_safe_mcp_permission_server_name(server: &str) -> bool {
+    !server.is_empty()
+        && !server
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '(' | ')' | '*'))
 }
 
-/// Build the launch-local ACP `--settings` JSON suppressing migrated global MCP servers without
-/// touching user `permissions` or mutating `user_settings_path`.
-pub fn acp_mcp_hub_settings(
-    user_settings_path: Option<&Path>,
+fn insert_hub_suppressed_mcp_deny_rules(
+    perms: &mut serde_json::Map<String, Value>,
     hub: &nexus_common::McpHubLaunchConfig,
-) -> Value {
-    let user_root = load_user_settings_root(user_settings_path);
-    let mcp_obj =
-        build_mcp_hub_exclusion_object(&user_root, hub, nexus_common::MCP_HUB_ENTRY_NAME, false);
-    json!({
-        "mcp": Value::Object(mcp_obj)
-    })
+    protected_server: &str,
+) {
+    let mut deny_list = perms
+        .get("deny")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+    for suppressed in collect_hub_suppressed_servers(hub, protected_server) {
+        if !is_safe_mcp_permission_server_name(&suppressed) {
+            continue;
+        }
+        let entry = format!("mcp({suppressed}/*)");
+        if !deny_list.iter().any(|v| v.as_str() == Some(entry.as_str())) {
+            deny_list.push(Value::String(entry));
+            changed = true;
+        }
+    }
+    if changed {
+        perms.insert("deny".to_string(), Value::Array(deny_list));
+    }
 }
 
 fn load_custom_settings_object(path: &Path) -> std::io::Result<serde_json::Map<String, Value>> {
@@ -481,171 +549,15 @@ fn load_custom_settings_object(path: &Path) -> std::io::Result<serde_json::Map<S
     }
 }
 
-fn merge_custom_mcp_into_root(
-    root: &mut serde_json::Map<String, Value>,
-    custom_path: &Path,
-    user_root: &UserSettingsRoot,
-    hub: &nexus_common::McpHubLaunchConfig,
-    protected_server: &str,
-    include_bare_hub_suppressed: bool,
-) -> std::io::Result<()> {
-    let mut mcp_obj = build_mcp_hub_exclusion_object(
-        user_root,
-        hub,
-        protected_server,
-        include_bare_hub_suppressed,
-    );
-
-    let mut excluded: Vec<String> = mcp_obj
-        .get("excluded")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if let Some(custom_mcp_val) = root.get("mcp").cloned() {
-        match custom_mcp_val {
-            Value::Null => {}
-            Value::Object(custom_mcp) => {
-                if let Some(custom_excluded) = custom_mcp.get("excluded") {
-                    match custom_excluded {
-                        Value::Null => {}
-                        Value::Array(items) => {
-                            for item in items {
-                                let Some(name) = item.as_str() else {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidData,
-                                        format!(
-                                            "custom Antigravity --settings {} mcp.excluded entries must be strings",
-                                            custom_path.display()
-                                        ),
-                                    ));
-                                };
-                                let trimmed = name.trim();
-                                if !trimmed.is_empty()
-                                    && trimmed != protected_server
-                                    && !excluded.iter().any(|existing| existing == trimmed)
-                                {
-                                    excluded.push(trimmed.to_string());
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!(
-                                    "custom Antigravity --settings {} mcp.excluded must be an array of strings",
-                                    custom_path.display()
-                                ),
-                            ));
-                        }
-                    }
-                }
-                for (key, value) in custom_mcp {
-                    if key != "excluded" {
-                        mcp_obj.insert(key, value);
-                    }
-                }
-            }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "custom Antigravity --settings {} mcp field must be a JSON object",
-                        custom_path.display()
-                    ),
-                ));
-            }
-        }
-    }
-
-    // Re-assert hub suppressions after custom overlay so no custom setting can drop them.
-    for suppressed in
-        collect_hub_suppressed_servers(hub, protected_server, include_bare_hub_suppressed)
-    {
-        if !excluded.iter().any(|existing| existing == &suppressed) {
-            excluded.push(suppressed);
-        }
-    }
-    mcp_obj.insert(
-        "excluded".to_string(),
-        Value::Array(excluded.into_iter().map(Value::String).collect()),
-    );
-    root.insert("mcp".to_string(), Value::Object(mcp_obj));
-    Ok(())
-}
-
-fn compose_acp_mcp_hub_settings(
-    user_settings_path: Option<&Path>,
-    custom_settings_path: Option<&Path>,
-    hub: &nexus_common::McpHubLaunchConfig,
-) -> std::io::Result<Value> {
-    let Some(custom_path) = custom_settings_path else {
-        return Ok(acp_mcp_hub_settings(user_settings_path, hub));
-    };
-
-    let mut root = load_custom_settings_object(custom_path)?;
-    let user_root = load_user_settings_root(user_settings_path);
-    merge_custom_mcp_into_root(
-        &mut root,
-        custom_path,
-        &user_root,
-        hub,
-        nexus_common::MCP_HUB_ENTRY_NAME,
-        false,
-    )?;
-    Ok(Value::Object(root))
-}
-
-/// Validate `hub`, create `settings_path`'s parent directory (`0700` on Unix, rejecting symlinks),
-/// reject any existing symlink at `settings_path`, and atomically write the `0600` ACP MCP Hub
-/// exclusion settings JSON.
-pub fn write_acp_mcp_hub_settings(
-    settings_path: &Path,
-    user_settings_path: Option<&Path>,
-    hub: &nexus_common::McpHubLaunchConfig,
-) -> std::io::Result<Value> {
-    write_acp_mcp_hub_settings_with_custom_base(settings_path, user_settings_path, None, hub)
-}
-
-/// Validate `hub`, optionally compose an operator-supplied `--settings` JSON file (without
-/// mutating it), create `settings_path`'s parent directory (`0700` on Unix, rejecting symlinks),
-/// reject any existing symlink at `settings_path`, and atomically write the composed `0600` ACP
-/// MCP Hub settings JSON.
-pub fn write_acp_mcp_hub_settings_with_custom_base(
-    settings_path: &Path,
-    user_settings_path: Option<&Path>,
-    custom_settings_path: Option<&Path>,
-    hub: &nexus_common::McpHubLaunchConfig,
-) -> std::io::Result<Value> {
-    hub.validate()
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    let settings = compose_acp_mcp_hub_settings(user_settings_path, custom_settings_path, hub)?;
-    let parent = settings_path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("missing parent directory for {}", settings_path.display()),
-        )
-    })?;
-    ensure_owned_dir_no_symlink(parent, 0o700)?;
-    reject_existing_symlink(settings_path)?;
-    write_file_atomic_no_symlink(settings_path, &serde_json::to_vec_pretty(&settings)?, 0o600)?;
-    Ok(settings)
-}
-
 /// MCP Hub variant of [`session_settings_with_mcp_permissions`].
 ///
 /// When `mcp_hub` is `Some`:
 /// - Permits `mcp(<plugin>_nexus-bus/*)` (while honoring operator `deny`/`ask` rules from
 ///   `user_settings_path` read-only and failing closed on unsafe user settings).
-/// - Adds launch-local duplicate suppression under `"mcp": { "excluded": [...] }` merging any
-///   user-excluded server names with `hub.suppressed_servers` (including global `"nexus-bus"`
-///   while keeping `<plugin>_nexus-bus` allowed), never touching
-///   `~/.gemini/config/mcp_config.json` or `~/.gemini/antigravity-cli/settings.json`.
+/// - Suppresses migrated global MCP servers launch-locally via `permissions.deny` rules
+///   (`mcp(<server>/*)`), never writing an unknown top-level `"mcp"` key (which `agy --settings`
+///   rejects) and never touching `~/.gemini/config/mcp_config.json` or
+///   `~/.gemini/antigravity-cli/settings.json`.
 pub fn session_settings_with_mcp_hub_permissions(
     cwd: &str,
     extra_trusted_dirs: &[String],
@@ -653,20 +565,37 @@ pub fn session_settings_with_mcp_hub_permissions(
     session_id: Option<&str>,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
 ) -> Value {
+    session_settings_with_mcp_hub_permissions_and_owned_root(
+        cwd,
+        extra_trusted_dirs,
+        user_settings_path,
+        session_id,
+        mcp_hub,
+        None,
+    )
+}
+
+pub fn session_settings_with_mcp_hub_permissions_and_owned_root(
+    cwd: &str,
+    extra_trusted_dirs: &[String],
+    user_settings_path: Option<&Path>,
+    session_id: Option<&str>,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    owned_agents_root: Option<&Path>,
+) -> Value {
     let mut settings = session_settings(cwd, extra_trusted_dirs);
     let user_root = load_user_settings_root(user_settings_path);
-
-    if let Some(hub) = mcp_hub {
-        let protected = mcp_hub_server_name_for_opt_session(session_id);
-        let mcp_obj = build_mcp_hub_exclusion_object(&user_root, hub, &protected, true);
-        if let Some(obj) = settings.as_object_mut() {
-            obj.insert("mcp".to_string(), Value::Object(mcp_obj));
-        }
+    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root, owned_agents_root);
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert(
+            "trustedWorkspaces".to_string(),
+            Value::Array(trusted.into_iter().map(Value::String).collect()),
+        );
     }
-
-    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    if sid.is_none() && mcp_hub.is_none() {
         return settings;
-    };
+    }
 
     let mut perms = match extract_user_permissions(user_root) {
         UserPermissionsLoad::Empty => serde_json::Map::new(),
@@ -674,19 +603,28 @@ pub fn session_settings_with_mcp_hub_permissions(
         UserPermissionsLoad::UnsafeFailClosed => return settings,
     };
 
-    let deny_rules = extract_permission_rules(&perms, "deny");
-    let ask_rules = extract_permission_rules(&perms, "ask");
-    insert_session_mcp_allow_rule(&mut perms, &deny_rules, &ask_rules, sid, mcp_hub);
+    if let Some(sid) = sid {
+        let deny_rules = extract_permission_rules(&perms, "deny");
+        let ask_rules = extract_permission_rules(&perms, "ask");
+        insert_session_mcp_allow_rule(&mut perms, &deny_rules, &ask_rules, sid, mcp_hub);
+    }
+    if let Some(hub) = mcp_hub {
+        let protected = mcp_hub_server_name_for_opt_session(sid);
+        insert_hub_suppressed_mcp_deny_rules(&mut perms, hub, &protected);
+    }
 
-    if let Some(obj) = settings.as_object_mut() {
-        obj.insert("permissions".to_string(), Value::Object(perms));
+    if !perms.is_empty() {
+        if let Some(obj) = settings.as_object_mut() {
+            obj.insert("permissions".to_string(), Value::Object(perms));
+        }
     }
     settings
 }
 
 /// Compose an optional operator-supplied `--settings` JSON file with headed Antigravity session
-/// trust, `mcp(<plugin>_nexus-bus/*)` permissions, and MCP Hub duplicate exclusions without
-/// mutating `custom_settings_path` or `user_settings_path`.
+/// trust, `mcp(<plugin>_nexus-bus/*)` permissions, and MCP Hub `permissions.deny` suppressions
+/// without mutating `custom_settings_path` or `user_settings_path` or emitting an unknown `"mcp"`
+/// top-level key.
 pub fn session_settings_with_custom_and_mcp_hub_permissions(
     cwd: &str,
     extra_trusted_dirs: &[String],
@@ -695,17 +633,47 @@ pub fn session_settings_with_custom_and_mcp_hub_permissions(
     session_id: Option<&str>,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
 ) -> std::io::Result<Value> {
+    session_settings_with_custom_mcp_hub_and_owned_root(
+        cwd,
+        extra_trusted_dirs,
+        user_settings_path,
+        custom_settings_path,
+        session_id,
+        mcp_hub,
+        None,
+    )
+}
+
+pub fn session_settings_with_custom_mcp_hub_and_owned_root(
+    cwd: &str,
+    extra_trusted_dirs: &[String],
+    user_settings_path: Option<&Path>,
+    custom_settings_path: Option<&Path>,
+    session_id: Option<&str>,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    owned_agents_root: Option<&Path>,
+) -> std::io::Result<Value> {
     let Some(custom_path) = custom_settings_path else {
-        return Ok(session_settings_with_mcp_hub_permissions(
+        return Ok(session_settings_with_mcp_hub_permissions_and_owned_root(
             cwd,
             extra_trusted_dirs,
             user_settings_path,
             session_id,
             mcp_hub,
+            owned_agents_root,
         ));
     };
 
     let mut root = load_custom_settings_object(custom_path)?;
+    if root.contains_key("mcp") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "custom Antigravity --settings {} contains unsupported top-level \"mcp\" key rejected by agy --settings; use permissions.deny rules instead",
+                custom_path.display()
+            ),
+        ));
+    }
     let user_root = load_user_settings_root(user_settings_path);
 
     let mut trusted: Vec<String> = match root.get("trustedWorkspaces") {
@@ -734,8 +702,10 @@ pub fn session_settings_with_custom_and_mcp_hub_permissions(
             ));
         }
     };
-    if !cwd.trim().is_empty() && !trusted.iter().any(|existing| existing == cwd) {
-        trusted.push(cwd.to_string());
+    for path in collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root, owned_agents_root) {
+        if !trusted.iter().any(|existing| existing == &path) {
+            trusted.push(path);
+        }
     }
     root.insert(
         "trustedWorkspaces".to_string(),
@@ -744,28 +714,29 @@ pub fn session_settings_with_custom_and_mcp_hub_permissions(
     root.entry("showFeedbackSurvey".to_string())
         .or_insert(Value::Bool(false));
 
-    if let Some(hub) = mcp_hub {
-        let protected = mcp_hub_server_name_for_opt_session(session_id);
-        merge_custom_mcp_into_root(&mut root, custom_path, &user_root, hub, &protected, true)?;
-    }
-
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let protected = mcp_hub_server_name_for_opt_session(sid);
     let user_perms_load = extract_user_permissions(user_root);
     match root.get("permissions").cloned() {
         None | Some(Value::Null) => {
             root.remove("permissions");
-            if let Some(sid) = sid {
+            if sid.is_some() || mcp_hub.is_some() {
                 let mut perms = match user_perms_load {
                     UserPermissionsLoad::Empty => Some(serde_json::Map::new()),
                     UserPermissionsLoad::Loaded(perms) => Some(perms),
                     UserPermissionsLoad::UnsafeFailClosed => None,
                 };
                 if let Some(ref mut perms) = perms {
-                    let deny_rules = extract_permission_rules(perms, "deny");
-                    let ask_rules = extract_permission_rules(perms, "ask");
-                    insert_session_mcp_allow_rule(perms, &deny_rules, &ask_rules, sid, mcp_hub);
+                    if let Some(sid) = sid {
+                        let deny_rules = extract_permission_rules(perms, "deny");
+                        let ask_rules = extract_permission_rules(perms, "ask");
+                        insert_session_mcp_allow_rule(perms, &deny_rules, &ask_rules, sid, mcp_hub);
+                    }
+                    if let Some(hub) = mcp_hub {
+                        insert_hub_suppressed_mcp_deny_rules(perms, hub, &protected);
+                    }
                 }
-                if let Some(perms) = perms {
+                if let Some(perms) = perms.filter(|p| !p.is_empty()) {
                     root.insert("permissions".to_string(), Value::Object(perms));
                 }
             }
@@ -808,6 +779,9 @@ pub fn session_settings_with_custom_and_mcp_hub_permissions(
                         );
                     }
                 }
+            }
+            if let Some(hub) = mcp_hub {
+                insert_hub_suppressed_mcp_deny_rules(&mut custom_perms, hub, &protected);
             }
             root.insert("permissions".to_string(), Value::Object(custom_perms));
         }
@@ -2702,13 +2676,15 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
         hub.validate()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     }
-    let settings = session_settings_with_custom_and_mcp_hub_permissions(
+    let owned_agents_root = paths.owned_agents_root();
+    let settings = session_settings_with_custom_mcp_hub_and_owned_root(
         &path_to_text(cwd),
         extra_trusted_dirs,
         user_settings_path,
         custom_settings_path,
         session_id.map(|s| s.0.as_str()),
         mcp_hub,
+        owned_agents_root.as_deref(),
     )?;
     ensure_owned_dir_no_symlink(&paths.bridge_dir, 0o700)?;
     if let Some(session_id) = session_id {

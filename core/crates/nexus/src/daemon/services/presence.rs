@@ -187,6 +187,31 @@ impl TransportRegistry {
     }
 }
 
+/// Deterministic test seam for holding or faulting internal `recover_online_checked_under_transition`
+/// boundaries (after DB reads/writes, before `AgentStatus::Online` publication).
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct CheckedRecoveryTestHook {
+    /// `(entered, release)` fired after `find_by_session_id` and before any Online write/emit.
+    pub before_write: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// `(entered, release)` fired after `sessions.set_presence(Online)` and before runtime/emit.
+    pub after_session_write: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Inject a partial-write store failure after `sessions.set_presence(Online)`.
+    pub fail_runtime_write: bool,
+    /// Inject a rollback failure during partial-write compensation.
+    pub fail_compensation: bool,
+}
+
+/// Error returned by [`PresenceWriter::recover_online_checked_under_transition`].
+#[derive(Debug)]
+pub(crate) enum CheckedOnlineRecoveryError<E> {
+    /// Exact witness/authorization check failed before Online publication (or after a verified
+    /// clean compensation rollback with zero `Online` event emitted).
+    WitnessLost(E),
+    /// A storage failure occurred during recovery OR during rollback compensation.
+    Store(NexusError),
+}
+
 /// Sole daemon-side writer for materialized harness presence columns.
 #[derive(Clone)]
 pub(crate) struct PresenceWriter {
@@ -197,6 +222,8 @@ pub(crate) struct PresenceWriter {
     /// One-way shutdown fence that blocks background dead-harness and stale-presence writers
     /// from erasing live recovery witnesses before the shutdown revive snapshot is captured.
     background_offline_fenced: Arc<AtomicBool>,
+    #[cfg(test)]
+    checked_recovery_hook: Arc<std::sync::Mutex<Option<CheckedRecoveryTestHook>>>,
 }
 
 /// Short-lived admission for managed identity binding and its online projection.
@@ -354,7 +381,14 @@ impl PresenceWriter {
             registry,
             model_reporting: None,
             background_offline_fenced: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            checked_recovery_hook: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_checked_recovery_hook_for_test(&self, hook: Option<CheckedRecoveryTestHook>) {
+        *self.checked_recovery_hook.lock().unwrap() = hook;
     }
 
     pub(crate) fn is_background_offline_fenced(&self) -> bool {
@@ -427,13 +461,299 @@ impl PresenceWriter {
     /// `online` after a verified recovery/resume and input-health check.
     pub(crate) async fn recover_online(&self, session: &SessionId) -> Result<(), NexusError> {
         let transition = Arc::new(self.store.lock_presence_transition().await);
+        self.recover_online_under_transition(session, &transition)
+            .await
+    }
+
+    /// Same-writer explicit recovery while the caller already holds `lock_presence_transition()`.
+    pub(crate) async fn recover_online_under_transition(
+        &self,
+        session: &SessionId,
+        transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), NexusError> {
         self.materialize_online_under_transition(
             session,
-            &transition,
+            transition,
             OnlineLifecyclePolicy::Strict,
             OnlineRecoveryPolicy::ExplicitRecovery,
         )
         .await
+    }
+
+    /// Compensate a partial `Online` write while STILL holding the same presence-transition guard.
+    /// Routes through `ModelReporting::materialize_offline_under_shared_transition` when managed
+    /// model reporting is wired so observer closure, lane-serialized stop, `lane.confirmed` reset,
+    /// and canonical stopped-runtime projection stay coherent without reacquiring the guard.
+    /// Never drops `transition` and never swallows errors.
+    async fn compensate_partial_online_under_transition(
+        &self,
+        session: &SessionId,
+        transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), NexusError> {
+        #[cfg(test)]
+        {
+            let fail = self
+                .checked_recovery_hook
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|h| h.fail_compensation);
+            if fail {
+                return Err(NexusError::Store(
+                    "injected compensation failure after partial Online write".into(),
+                ));
+            }
+        }
+        if let Some(reporting) = &self.model_reporting {
+            return reporting
+                .materialize_offline_under_shared_transition(
+                    self.clone(),
+                    session.clone(),
+                    Arc::clone(transition),
+                )
+                .await;
+        }
+        let changed = self.prepare_offline(session).await?;
+        AgentRuntimes::new(&self.store).stop(&session.0).await?;
+        self.finish_offline(session, changed).await
+    }
+
+    /// Witness-checked explicit recovery under an already-held presence transition guard.
+    ///
+    /// Revalidates `check_witness` across EVERY internal await before any `Online` write or
+    /// `WsEvent::AgentStatus(Online)` emission. If witness is lost or a partial DB error occurs
+    /// after writing `Online`, runs explicit rollback compensation under the SAME guard and
+    /// surfaces any compensation error (never discarded with `let _`).
+    pub(crate) async fn recover_online_checked_under_transition<E>(
+        &self,
+        session: &SessionId,
+        transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+        check_witness: &(dyn Fn() -> Result<(), E> + Send + Sync),
+    ) -> Result<(), CheckedOnlineRecoveryError<E>> {
+        if let Err(lost) = check_witness() {
+            return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+        }
+
+        let sessions = Sessions::new(&self.store);
+        let before = sessions
+            .find_by_session_id(session)
+            .await
+            .map_err(CheckedOnlineRecoveryError::Store)?;
+
+        #[cfg(test)]
+        {
+            let before_write = self
+                .checked_recovery_hook
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|h| h.before_write.clone());
+            if let Some((entered, release)) = before_write {
+                entered.notify_waiters();
+                release.notified().await;
+            }
+        }
+
+        if let Err(lost) = check_witness() {
+            return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+        }
+
+        let presence = match before.as_ref().and_then(|row| row.presence.as_deref()) {
+            Some("busy") => Presence::Busy,
+            _ => Presence::Online,
+        };
+        let needs_presence_change = before
+            .as_ref()
+            .is_some_and(|row| row.presence.as_deref() != Some(presence_token(presence)));
+        let before_was_agent = before.as_ref().is_some_and(SessionRow::is_agent);
+        let before_paused = before.as_ref().is_some_and(|row| row.paused);
+
+        sessions
+            .touch_heartbeat(session)
+            .await
+            .map_err(CheckedOnlineRecoveryError::Store)?;
+
+        if let Err(lost) = check_witness() {
+            return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+        }
+
+        let mut wrote_online = false;
+        if needs_presence_change {
+            if let Err(err) = sessions.set_presence(session, presence).await {
+                if let Err(comp_err) = self
+                    .compensate_partial_online_under_transition(session, transition)
+                    .await
+                {
+                    return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
+                        format!(
+                            "online recovery failed ({err}) and offline compensation failed ({comp_err})"
+                        ),
+                    )));
+                }
+                return Err(CheckedOnlineRecoveryError::Store(err));
+            }
+            wrote_online = true;
+        }
+
+        #[cfg(test)]
+        {
+            let after_session_write = self
+                .checked_recovery_hook
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|h| h.after_session_write.clone());
+            if let Some((entered, release)) = after_session_write {
+                entered.notify_waiters();
+                release.notified().await;
+            }
+        }
+
+        if let Err(lost) = check_witness() {
+            if wrote_online {
+                if let Err(comp_err) = self
+                    .compensate_partial_online_under_transition(session, transition)
+                    .await
+                {
+                    return Err(CheckedOnlineRecoveryError::Store(comp_err));
+                }
+            }
+            return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+        }
+
+        let runtimes = AgentRuntimes::new(&self.store);
+        let runtime_lookup = runtimes.find_by_runtime_id(&session.0).await;
+        let runtime = match runtime_lookup {
+            Ok(rt) => rt,
+            Err(err) => {
+                if wrote_online {
+                    if let Err(comp_err) = self
+                        .compensate_partial_online_under_transition(session, transition)
+                        .await
+                    {
+                        return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
+                            format!(
+                                "runtime lookup failed ({err}) and offline compensation failed ({comp_err})"
+                            ),
+                        )));
+                    }
+                }
+                return Err(CheckedOnlineRecoveryError::Store(err));
+            }
+        };
+
+        if let Some(runtime) = runtime {
+            if let Err(lost) = check_witness() {
+                if wrote_online {
+                    if let Err(comp_err) = self
+                        .compensate_partial_online_under_transition(session, transition)
+                        .await
+                    {
+                        return Err(CheckedOnlineRecoveryError::Store(comp_err));
+                    }
+                }
+                return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+            }
+
+            #[cfg(test)]
+            let injected_runtime_err: Option<NexusError> = {
+                let fail = self
+                    .checked_recovery_hook
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|h| h.fail_runtime_write);
+                fail.then(|| {
+                    NexusError::Store("injected runtime activation failure after Online write".into())
+                })
+            };
+            #[cfg(not(test))]
+            let injected_runtime_err: Option<NexusError> = None;
+
+            let activate_res = match injected_runtime_err {
+                Some(err) => Err(err),
+                None => {
+                    self.activate_existing_runtime(session, runtime.agent_id.into(), transition)
+                        .await
+                }
+            };
+            if let Err(err) = activate_res {
+                if wrote_online {
+                    if let Err(comp_err) = self
+                        .compensate_partial_online_under_transition(session, transition)
+                        .await
+                    {
+                        return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
+                            format!(
+                                "runtime activation failed ({err}) and offline compensation failed ({comp_err})"
+                            ),
+                        )));
+                    }
+                }
+                return Err(CheckedOnlineRecoveryError::Store(err));
+            }
+
+            if let Err(lost) = check_witness() {
+                if let Err(comp_err) = self
+                    .compensate_partial_online_under_transition(session, transition)
+                    .await
+                {
+                    return Err(CheckedOnlineRecoveryError::Store(comp_err));
+                }
+                return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+            }
+
+            if let Err(err) = runtimes.set_presence(&session.0, presence).await {
+                if let Err(comp_err) = self
+                    .compensate_partial_online_under_transition(session, transition)
+                    .await
+                {
+                    return Err(CheckedOnlineRecoveryError::Store(NexusError::Store(
+                        format!(
+                            "runtime presence update failed ({err}) and offline compensation failed ({comp_err})"
+                        ),
+                    )));
+                }
+                return Err(CheckedOnlineRecoveryError::Store(err));
+            }
+            wrote_online = true;
+        }
+
+        // Final synchronous witness check immediately before emitting WsEvent::AgentStatus::Online.
+        if let Err(lost) = check_witness() {
+            if wrote_online {
+                if let Err(comp_err) = self
+                    .compensate_partial_online_under_transition(session, transition)
+                    .await
+                {
+                    return Err(CheckedOnlineRecoveryError::Store(comp_err));
+                }
+            }
+            return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+        }
+
+        if needs_presence_change && before_was_agent {
+            self.events
+                .emit(WsEvent::AgentStatus {
+                    session_id: session.clone(),
+                    presence,
+                    paused: before_paused,
+                })
+                .await;
+        }
+
+        // Post-emit witness check before releasing control to dispatch activation.
+        if let Err(lost) = check_witness() {
+            if let Err(comp_err) = self
+                .compensate_partial_online_under_transition(session, transition)
+                .await
+            {
+                return Err(CheckedOnlineRecoveryError::Store(comp_err));
+            }
+            return Err(CheckedOnlineRecoveryError::WitnessLost(lost));
+        }
+
+        Ok(())
     }
 
     /// Resume alone permits Session lifecycle telemetry failure after its required UPDATE.

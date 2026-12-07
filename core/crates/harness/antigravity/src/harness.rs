@@ -123,8 +123,14 @@ impl AntigravityAdapter {
                 .push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
         }
         command.env.extend(ctx.env.iter().cloned());
+        // `agy acp` does not accept `--settings` (flags provided but not defined: -settings), and
+        // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
+        // server directly in `session/new` / `session/load` (`mcpServers`); validate the hub
+        // config here so malformed configs still fail closed before spawn.
         let hub_error = if let Some(hub) = ctx.mcp_hub.as_ref() {
-            prepare_acp_mcp_hub_settings(&mut command, &ctx, hub).err()
+            hub.validate()
+                .map_err(|err| format!("validate Antigravity ACP MCP Hub config: {err}"))
+                .err()
         } else {
             None
         };
@@ -192,88 +198,6 @@ impl AntigravityAdapter {
     pub fn preparation_error(&self) -> Option<&str> {
         self.preparation_error.as_deref()
     }
-}
-
-fn ctx_env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    env.iter()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
-        .filter(|v| !v.trim().is_empty())
-}
-
-fn safe_acp_dir_component(raw: &str) -> String {
-    let safe: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        "session".to_string()
-    } else {
-        safe
-    }
-}
-
-fn prepare_acp_mcp_hub_settings(
-    command: &mut HarnessCommand,
-    ctx: &LaunchCtx,
-    hub: &nexus_common::McpHubLaunchConfig,
-) -> Result<(), String> {
-    let id_hint = ctx_env_value(&ctx.env, "NEXUS_SESSION_ID")
-        .or_else(|| ctx_env_value(&ctx.env, "NEXUS_AGENT_ID"))
-        .or(ctx.bus_name.as_deref())
-        .map(safe_acp_dir_component)
-        .unwrap_or_else(|| format!("acp-{}", std::process::id()));
-    let settings_path = if let Some(nexus_home) = ctx_env_value(&ctx.env, "NEXUS_HOME") {
-        std::path::PathBuf::from(nexus_home)
-            .join("agy-acp")
-            .join(&id_hint)
-            .join(crate::native::bridge::SETTINGS_FILE)
-    } else {
-        std::env::temp_dir()
-            .join("nexus-agy-acp")
-            .join(&id_hint)
-            .join(crate::native::bridge::SETTINGS_FILE)
-    };
-    let (custom_settings, mut remaining_args) =
-        crate::headed::extract_and_strip_settings_args(&command.args)
-            .map_err(|err| format!("parse Antigravity ACP --settings override: {err}"))?;
-    let resolved_custom = custom_settings.map(|raw| {
-        let path = std::path::PathBuf::from(&raw);
-        if path.is_relative() {
-            if let Some(cwd) = command.cwd.as_deref() {
-                return std::path::Path::new(cwd).join(path);
-            }
-        }
-        path
-    });
-    let user_settings_path = ctx_env_value(&ctx.env, "NEXUS_ANTIGRAVITY_USER_SETTINGS_PATH")
-        .map(std::path::PathBuf::from)
-        .or_else(crate::native::bridge::default_user_settings_path);
-    crate::native::bridge::write_acp_mcp_hub_settings_with_custom_base(
-        &settings_path,
-        user_settings_path.as_deref(),
-        resolved_custom.as_deref(),
-        hub,
-    )
-    .map_err(|err| format!("write Antigravity ACP MCP Hub settings: {err}"))?;
-    let settings_arg = settings_path.to_string_lossy().into_owned();
-    if let Some(sep_idx) = remaining_args.iter().position(|a| a == "--") {
-        remaining_args.insert(sep_idx, settings_arg);
-        remaining_args.insert(sep_idx, "--settings".to_string());
-    } else {
-        remaining_args.push("--settings".to_string());
-        remaining_args.push(settings_arg);
-    }
-    command.args = remaining_args;
-    Ok(())
 }
 
 fn default_native_program() -> String {

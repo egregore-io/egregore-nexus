@@ -67,6 +67,7 @@ struct MuxHarnessInner {
     client: Mutex<Option<MuxClient>>,
     child_pid: AtomicU32,
     alive: AtomicBool,
+    last_exit_code: Mutex<Option<Option<i32>>>,
     coherent: AtomicBool,
     detached: AtomicBool,
     killed: AtomicBool,
@@ -282,6 +283,7 @@ impl MuxHarness {
             client: Mutex::new(Some(client)),
             child_pid: AtomicU32::new(hello.child_pid.unwrap_or(0)),
             alive: AtomicBool::new(hello.child_alive),
+            last_exit_code: Mutex::new(None),
             coherent: AtomicBool::new(hello.child_alive),
             detached: AtomicBool::new(false),
             killed: AtomicBool::new(false),
@@ -336,6 +338,14 @@ impl MuxHarness {
 
     pub fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+    }
+
+    /// Exit code reported by `mux-host` when the child process exited:
+    /// - `None`: no `MuxStreamEvent::Exit` observed yet
+    /// - `Some(Some(code))`: exited with status `code`
+    /// - `Some(None)`: exited without a numeric code (e.g. terminated by signal)
+    pub fn last_exit_code(&self) -> Option<Option<i32>> {
+        *self.inner.last_exit_code.lock().unwrap()
     }
 
     #[doc(hidden)]
@@ -671,7 +681,15 @@ async fn run_event_pump(
                         }
                     }
                 }
-                MuxStreamEvent::Exit { .. } => {
+                MuxStreamEvent::Exit { exit_code } => {
+                    *inner.last_exit_code.lock().unwrap() = Some(exit_code);
+                    tracing::warn!(
+                        target: "nexus::mux",
+                        session_id = %inner.manifest.session_id,
+                        child_pid = inner.manifest.child_pid,
+                        exit_code = ?exit_code,
+                        "mux host child process exited"
+                    );
                     retire_handle(&inner);
                     return;
                 }
