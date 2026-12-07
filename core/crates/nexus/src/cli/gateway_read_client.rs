@@ -312,6 +312,32 @@ impl GatewayReadClient {
             .await
     }
 
+    pub(crate) async fn get_local_admin_json(
+        &self,
+        path: &str,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_json_detailed(Method::GET, path, &[], None, &[], true)
+            .await
+    }
+
+    pub(crate) async fn post_local_admin_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_json_detailed(Method::POST, path, &[], Some(body), &[], true)
+            .await
+    }
+
+    pub(crate) async fn put_local_admin_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_json_detailed(Method::PUT, path, &[], Some(body), &[], true)
+            .await
+    }
+
     pub(crate) async fn send_message(
         &self,
         req: &SendRequest,
